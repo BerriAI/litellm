@@ -2138,23 +2138,35 @@ def _merge_rpm_descriptors(
 def _pre_call_refund_operations(
     base_ids: frozenset[tuple[str, str]],
     ttl: int,
-) -> tuple[ReservationOperation, ...]:
+) -> tuple[WindowGuardedIncrement, ...]:
     stash: Final = get_request_stash()
     if stash is None or stash.rate_limit_response is None or not base_ids:
+        return ()
+    reservation_windows: Final = stash.rate_limit_response.get("reservation_windows", frozenset())
+    if not reservation_windows:
         return ()
     ok_request_statuses: Final = tuple(
         status
         for status in stash.rate_limit_response["statuses"]
         if status["rate_limit_type"] == "requests" and status["code"] == "OK"
     )
-    return tuple(
-        CounterIncrement(counter=RateLimitScope(key, value).counter("requests"), amount=-1, ttl=ttl)
+    ok_counters: Final = frozenset(
+        RateLimitScope(key, value).counter("requests")
         for key, value in base_ids
         if any(
             status["descriptor_key"] == key
             and ((status_value := status.get("descriptor_value")) is None or status_value == value)
             for status in ok_request_statuses
         )
+    )
+    return tuple(
+        WindowGuardedIncrement(
+            increment=CounterIncrement(counter=counter, amount=-1, ttl=ttl),
+            expected_window_start=window_start,
+            reservation_backend=backend,
+        )
+        for counter, window_start, backend in sorted(reservation_windows)
+        if counter in ok_counters
     )
 
 
@@ -2176,9 +2188,18 @@ def _update_stashed_fanout_rpm_statuses(response: RateLimitResponse) -> None:
             and (status["descriptor_key"], status.get("descriptor_value")) in updated_ids
         )
     ]
-    stash.rate_limit_response = RateLimitResponse(
-        overall_code=stash.rate_limit_response["overall_code"],
-        statuses=[*preserved, *fanout_statuses],
+    existing_windows: Final = stash.rate_limit_response.get("reservation_windows")
+    stash.rate_limit_response = (
+        RateLimitResponse(
+            overall_code=stash.rate_limit_response["overall_code"],
+            statuses=[*preserved, *fanout_statuses],
+            reservation_windows=existing_windows,
+        )
+        if existing_windows is not None
+        else RateLimitResponse(
+            overall_code=stash.rate_limit_response["overall_code"],
+            statuses=[*preserved, *fanout_statuses],
+        )
     )
 
 

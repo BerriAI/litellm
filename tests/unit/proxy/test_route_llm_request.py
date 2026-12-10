@@ -1507,7 +1507,9 @@ async def test_route_request_pass_through_never_falls_back_to_the_global_model_f
     with respx.mock(assert_all_called=False) as respx_mock:
         requested: Final = respx_mock.post(
             "https://api.openai.com/v1/chat/completions", json__model="gpt-pass-through"
-        ).mock(return_value=httpx.Response(404, json={"error": {"message": "no such model", "code": "model_not_found"}}))
+        ).mock(
+            return_value=httpx.Response(404, json={"error": {"message": "no such model", "code": "model_not_found"}})
+        )
         not_granted: Final = respx_mock.post(
             "https://api.openai.com/v1/chat/completions", json__model="gpt-not-granted"
         ).mock(return_value=_chat_completion_response("gpt-not-granted"))
@@ -2127,7 +2129,9 @@ async def test_route_request_refuses_a_model_name_holding_a_newline() -> None:
     messages: Final = [{"role": "user", "content": "hi"}]
 
     with pytest.raises(ProxyModelNotFoundError) as exc_info:
-        await route_request({"model": "openai/gpt-5.4-mini\nfoo", "messages": messages}, llm_router, None, "acompletion")
+        await route_request(
+            {"model": "openai/gpt-5.4-mini\nfoo", "messages": messages}, llm_router, None, "acompletion"
+        )
 
     assert exc_info.value.status_code == 400
     assert "model=openai/gpt-5.4-mini\nfoo" in exc_info.value.detail["error"]
@@ -2855,7 +2859,9 @@ async def test_missing_vector_store_files_do_not_cool_down_the_team_deployment(
 
     with respx.mock(assert_all_called=True) as respx_mock:
         file_route: Final = respx_mock.route(method=method, url=f"{_TEAM_OPENAI_BASE}{path}").mock(
-            return_value=httpx.Response(404, json={"error": {"message": "No file found", "type": "invalid_request_error"}})
+            return_value=httpx.Response(
+                404, json={"error": {"message": "No file found", "type": "invalid_request_error"}}
+            )
         )
         chat_route: Final = respx_mock.post(f"{_TEAM_OPENAI_BASE}/chat/completions").mock(
             return_value=_chat_completion_response("gpt-5.4-mini")
@@ -3084,7 +3090,6 @@ async def test_registered_store_credential_wins_over_the_team_deployment_on_a_mo
     assert route.calls.last.request.headers["Authorization"] == "Bearer store-credential-key"
 
 
-
 @pytest.mark.asyncio
 async def test_a_model_less_file_call_leaves_the_team_credential_headers_intact_for_later_file_uploads(
     monkeypatch: pytest.MonkeyPatch,
@@ -3147,6 +3152,7 @@ async def test_a_model_less_file_call_leaves_the_team_credential_headers_intact_
     assert upload.calls.last.request.headers["Content-Type"].startswith("multipart/form-data")
     assert upload.calls.last.request.headers["X-Team"] == "team-a"
 
+
 @pytest.fixture(autouse=True)
 def discard_cached_user_config_routers() -> Iterator[None]:
     yield
@@ -3197,7 +3203,9 @@ async def _settle_router_accounting() -> None:
             await GLOBAL_LOGGING_WORKER.flush()
         finally:
             await GLOBAL_LOGGING_WORKER.stop()
-        while pending := {task for task in asyncio.all_tasks() - {asyncio.current_task()} if not _is_periodic_sync(task)}:
+        while pending := {
+            task for task in asyncio.all_tasks() - {asyncio.current_task()} if not _is_periodic_sync(task)
+        }:
             _, still_running = await asyncio.wait(pending, timeout=5)
             assert not still_running, still_running
         if GLOBAL_LOGGING_WORKER.pending_count == 0:
@@ -3880,8 +3888,7 @@ async def test_comma_separated_fanout_rejection_refunds_pre_call_rpm_charge(
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
     from litellm.proxy.hooks.parallel_request_limiter_v3 import (
-        RateLimitResponse,
-        RateLimitStatus,
+        _native_reply,
         claim_request_stash_for_data,
         run_scoped,
     )
@@ -3899,19 +3906,7 @@ async def test_comma_separated_fanout_rejection_refunds_pre_call_rpm_charge(
             {"kind": "charge", "requests": 1, "tokens": 0},
         )
         stash: Final = claim_request_stash_for_data(data)
-        stash.rate_limit_response = RateLimitResponse(
-            overall_code="OK",
-            statuses=[
-                RateLimitStatus(
-                    code="OK",
-                    current_limit=2,
-                    limit_remaining=1,
-                    rate_limit_type="requests",
-                    descriptor_key="api_key",
-                    descriptor_value="test-refund-key",
-                )
-            ],
-        )
+        stash.rate_limit_response = _native_reply(scoped.reply)
         assert scoped.reply.get("overall_code") == "OK"
         await route_request(
             data=data,
@@ -4065,3 +4060,46 @@ async def test_comma_separated_fanout_charges_nested_message_batch_completions(
     assert exc_info.value.status_code == 429
     assert dispatched == []
 
+
+@pytest.mark.asyncio
+async def test_comma_separated_fanout_pre_call_refund_is_window_guarded() -> None:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+        CounterIncrement,
+        RateLimitResponse,
+        RateLimitScope,
+        WindowGuardedIncrement,
+        _pre_call_refund_operations,
+        claim_request_stash_for_data,
+    )
+
+    counter: Final = RateLimitScope("api_key", "key-window-guard").counter("requests")
+    stash: Final = claim_request_stash_for_data({})
+    stash.rate_limit_response = RateLimitResponse(
+        overall_code="OK",
+        statuses=[
+            {
+                "code": "OK",
+                "rate_limit_type": "requests",
+                "descriptor_key": "api_key",
+                "descriptor_value": "key-window-guard",
+                "current_limit": 2,
+                "limit_remaining": 1,
+                "reset_in_seconds": 60,
+            }
+        ],
+        reservation_windows=frozenset({(counter, 1700000000, "local")}),
+    )
+    ops: Final = _pre_call_refund_operations(frozenset({("api_key", "key-window-guard")}), ttl=60)
+    assert ops == (
+        WindowGuardedIncrement(
+            increment=CounterIncrement(counter=counter, amount=-1, ttl=60),
+            expected_window_start=1700000000,
+            reservation_backend="local",
+        ),
+    )
+
+    stash.rate_limit_response = RateLimitResponse(
+        overall_code="OK",
+        statuses=stash.rate_limit_response["statuses"],
+    )
+    assert _pre_call_refund_operations(frozenset({("api_key", "key-window-guard")}), ttl=60) == ()
