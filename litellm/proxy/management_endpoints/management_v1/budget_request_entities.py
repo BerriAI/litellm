@@ -150,7 +150,7 @@ class Entity:
             raise HTTPException(409, "Organization does not have a linked budget")
         copy_id: Final = linked_id if linked_id is not None else source_id
         if copy_id is not None:
-            budget_id: Final = await _copy_budget(db, copy_id, maximum, actor)
+            budget_id: Final = await _copy_budget(db, copy_id, maximum, actor, from_team_default=linked_id is None)
             await _update_entity(table, self._budget_update_where(where, row), {"budget_id": budget_id})
         elif self.type == "team_member":
             created_id: Final = str(uuid4())
@@ -262,7 +262,11 @@ def _base_cap(
     budget_id: Final = _cap_budget_id(entity_type, row)
     budget: Final = budgets.get(budget_id) if budget_id is not None else None
     if entity_type == "team_member" and budget is None and default_id is not None:
-        return budgets.get(default_id), default_id if default_id in budgets else None
+        default_cap: Final = budgets.get(default_id)
+        return (
+            default_cap if default_cap is not None and default_cap > 0 else None,
+            default_id if default_id in budgets else None,
+        )
     if entity_type in ("organization", "team_member") or budget_id is not None:
         return budget, budget_id
     return row.max_budget, None
@@ -280,7 +284,9 @@ def require_budget_increase(current: float | None, requested: float | None) -> N
         raise HTTPException(409, "Entity budget is already at or above the requested cap")
 
 
-async def _copy_budget(db: "PrismaTransaction", budget_id: str, maximum: float | None, actor: str) -> str:
+async def _copy_budget(
+    db: "PrismaTransaction", budget_id: str, maximum: float | None, actor: str, *, from_team_default: bool = False
+) -> str:
     dedicated_id: Final = str(uuid4())
     async with db_span("create", "LiteLLM_BudgetTable"):
         copied: Final = await db.execute_raw(
@@ -289,7 +295,10 @@ async def _copy_budget(db: "PrismaTransaction", budget_id: str, maximum: float |
             SELECT (jsonb_populate_record(b, jsonb_build_object(
                 'budget_id', $2::text, 'max_budget', $3::double precision,
                 'created_by', $4::text, 'updated_by', $4::text,
-                'created_at', CURRENT_TIMESTAMP, 'updated_at', CURRENT_TIMESTAMP
+                'created_at', CURRENT_TIMESTAMP, 'updated_at', CURRENT_TIMESTAMP,
+                'temp_budget_increase', CASE WHEN $5::boolean THEN NULL ELSE b.temp_budget_increase END,
+                'temp_budget_expiry', CASE WHEN $5::boolean THEN NULL ELSE b.temp_budget_expiry END,
+                'rollover_max_budget', CASE WHEN $5::boolean THEN NULL ELSE b.rollover_max_budget END
             ))).*
             FROM "LiteLLM_BudgetTable" b WHERE budget_id = $1
             """,
@@ -297,6 +306,7 @@ async def _copy_budget(db: "PrismaTransaction", budget_id: str, maximum: float |
             dedicated_id,
             maximum,
             actor,
+            from_team_default,
         )
     if copied != 1:
         raise HTTPException(404, "Linked budget not found")

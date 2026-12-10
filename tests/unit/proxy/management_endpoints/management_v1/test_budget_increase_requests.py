@@ -97,10 +97,17 @@ class BudgetRequestDatabase(Database):
         return {"locked": True}
 
     async def execute_raw(self, _query: str, *args: object) -> int:
-        source, target, maximum, actor = args
+        source, target, maximum, actor, from_team_default = args
         budget: Final = self.litellm_budgettable.rows[_STRING.validate_python(source)]
+        fields: Final = {"temp_budget_increase": None, "temp_budget_expiry": None, "rollover_max_budget": None}
         await self.litellm_budgettable.create(
-            data={**budget.model_dump(), "budget_id": target, "max_budget": maximum, "updated_by": actor}
+            data={
+                **budget.model_dump(),
+                "budget_id": target,
+                "max_budget": maximum,
+                "updated_by": actor,
+                **(fields if from_team_default is True else {}),
+            }
         )
         return 1
 
@@ -556,7 +563,8 @@ def test_insights_degrade_cleanly_when_lens_is_unavailable(failure: str, monkeyp
     assert result.json() == {"lens_connected": False, "insights": None}
 
 
-def test_approval_rechecks_the_inherited_team_member_cap() -> None:
+@pytest.mark.parametrize("new_default_cap", (None, 0))
+def test_approval_rechecks_the_inherited_team_member_cap(new_default_cap: float | None) -> None:
     database: Final = BudgetRequestDatabase()
     http, _ = _endpoint_client(database)
     _entity(database, "team", "target")
@@ -568,13 +576,19 @@ def test_approval_rechecks_the_inherited_team_member_cap() -> None:
     )
     asyncio.run(database.litellm_teammembership.create(data={"user_id": "member", "team_id": "target", "spend": 9}))
     path: Final = _request_path(_file(http, "team_member", "target:member"))
-    asyncio.run(database.litellm_budgettable.update(where={"budget_id": "default"}, data={"max_budget": None}))
+    asyncio.run(
+        database.litellm_budgettable.update(where={"budget_id": "default"}, data={"max_budget": new_default_cap})
+    )
 
     approved: Final = http.post(f"{path}/approve")
 
     assert approved.status_code == 409, approved.text
     assert set(database.litellm_budgettable.rows) == {"default"}
     assert http.get(REQUESTS).json()["data"][0]["status"] == "pending_review"
+    assert http.get(REQUESTS).json()["data"][0]["current_max_budget"] is None
+    assert http.post(f"{path}/deny").status_code == 200
+    rejected: Final = _file(http, "team_member", "target:member")
+    assert rejected.status_code == 409, rejected.text
 
 
 @time_machine.travel(datetime(2026, 12, 10, tzinfo=timezone.utc))
@@ -624,7 +638,16 @@ def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pyte
         "rpm_limit": 60,
         "tpm_limit": 5000,
     }
-    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "default", "max_budget": 100, **policy}))
+    default_grants: Final = {
+        "temp_budget_increase": 80,
+        "temp_budget_expiry": datetime(2027, 1, 1, tzinfo=timezone.utc),
+        "rollover_max_budget": 300,
+    }
+    asyncio.run(
+        database.litellm_budgettable.create(
+            data={"budget_id": "default", "max_budget": 100, **policy, **default_grants}
+        )
+    )
     asyncio.run(
         database.litellm_teamtable.update(
             where={"team_id": "team-1"}, data={"metadata": {"team_member_budget_id": "default"}}
@@ -651,7 +674,10 @@ def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pyte
     dedicated: Final = database.litellm_budgettable.rows[linked_budget_id].model_dump()
     assert dedicated["max_budget"] == 175.0
     assert {field: dedicated[field] for field in policy} == policy
-    assert database.litellm_budgettable.rows["default"].model_dump()["max_budget"] == 100.0
+    assert {field: dedicated[field] for field in default_grants} == dict.fromkeys(default_grants)
+    default: Final = database.litellm_budgettable.rows["default"].model_dump()
+    assert default["max_budget"] == 100.0
+    assert {field: default[field] for field in default_grants} == default_grants
 
     monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example")
     seen_urls: list[str] = []  # mutable-ok: test capture
