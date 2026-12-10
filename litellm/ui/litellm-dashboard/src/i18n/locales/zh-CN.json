@@ -2333,6 +2333,7 @@
       "saving": "正在保存…"
     },
     "scanning": {
+      "referenceHint": "要在发布前扫描此技能，请上传 ZIP 文件，或从 GitHub 或 skills.sh 导入副本。",
       "title": "安全扫描",
       "scan": "扫描威胁",
       "running": "正在扫描…",
