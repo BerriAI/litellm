@@ -1,9 +1,9 @@
-use std::{num::NonZeroUsize, time::Duration};
+use std::{collections::BTreeSet, num::NonZeroUsize, time::Duration};
 
 use litellm_python_compat::{
     Value as PyValue,
     flags::lax_bool,
-    lenient::{IsTrue, LaxBool, StrBool, Truthy},
+    lenient::{IsTrue, LaxBool, Lenient, StrBool, Truthy},
     number::seconds,
     pydantic::{validate_float, validate_int},
 };
@@ -416,6 +416,9 @@ pub struct LiteLlmSettings {
     /// As written: the proxy leaves `/metrics` open only when this is exactly `false`.
     pub require_auth_for_metrics_endpoint: Option<Value>,
     pub prometheus_emit_stream_label: Option<IsTrueFlag>,
+    pub prometheus_exclude_metrics: Option<Lenient<BTreeSet<String>>>,
+    pub prometheus_exclude_labels: Option<Lenient<BTreeSet<String>>>,
+    pub prometheus_initialize_budget_metrics: Option<Lenient<bool>>,
     /// In the order written, which the proxy's dict keeps.
     #[serde_as(as = "Option<Map<_, _>>")]
     pub priority_reservation: Option<Vec<(String, PriorityReservation)>>,
