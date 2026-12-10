@@ -397,9 +397,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = (props) => {
 
   const isConfigGuardrail = guardrailData.guardrail_definition_location === "config";
 
-  const cancelEditing = () => {
-    setIsEditing(false);
-    setHasUnsavedContentFilterChanges(false);
+  const startEditing = () => {
     const saved = guardrailInfoToFormValues(guardrailData);
     for (const key of [
       "mode",
@@ -410,7 +408,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = (props) => {
       setValue(key, saved[key]);
     }
     form.clearErrors("mode");
-    resetToolPermissionEditor();
+    setIsEditing(true);
   };
 
   return (
@@ -580,7 +578,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = (props) => {
                   <GuardrailSettingsActions
                     guardrail={guardrailData}
                     isEditing={isEditing}
-                    onEdit={() => setIsEditing(true)}
+                    onEdit={startEditing}
                     onEditCode={() => setCustomCodeModalVisible(true)}
                     accessToken={accessToken}
                     onDeleted={onDeleted}
@@ -785,7 +783,15 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = (props) => {
                         </GuardrailField>
 
                         <div className="mt-6 flex justify-end gap-2">
-                          <Button type="button" variant="outline" onClick={cancelEditing}>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            onClick={() => {
+                              setIsEditing(false);
+                              setHasUnsavedContentFilterChanges(false);
+                              resetToolPermissionEditor();
+                            }}
+                          >
                             {t("guardrails.info.settings.cancel")}
                           </Button>
                           <Button type="submit">{t("guardrails.info.settings.save")}</Button>

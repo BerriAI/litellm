@@ -275,6 +275,9 @@
     "local/filename-pascal-case": {
       "count": 1
     },
+    "local/no-complex-jsx-arrow": {
+      "count": 1
+    },
     "max-params": {
       "count": 1
     },
