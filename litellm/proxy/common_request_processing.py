@@ -241,7 +241,9 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     ProxyLogging,
     _check_and_merge_model_level_guardrails,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     check_and_merge_model_level_guardrails,
+    deferred_stream_guardrail_eligible,
     hook_fields,
+    load_balanced_callbacks,
     routes_through_apply_guardrail,
     run_hook_subscribers,
 )
@@ -5750,7 +5752,14 @@ class ProxyBaseLLMRequestProcessing:
             )
             stream_gated: Final = stream_gated_guardrail_names(captured_data, captured_user_api_key_dict)
             await run_hook_subscribers(
-                hook_subscribers(Hook.post_call_success, litellm.callbacks, parallel=False),
+                hook_subscribers(
+                    Hook.post_call_success,
+                    load_balanced_callbacks(
+                        tuple(litellm.callbacks),
+                        lambda cb: deferred_stream_guardrail_eligible(cb, guardrail_data, stream_gated),
+                    ),
+                    parallel=False,
+                ),
                 hook_fields(guardrail_data, run, Field.response),
                 partial(
                     ProxyBaseLLMRequestProcessing._deferred_stream_guardrail,
@@ -5800,29 +5809,11 @@ class ProxyBaseLLMRequestProcessing:
         cb: object,
         request: object,
     ) -> None:
-        if not isinstance(cb, CustomGuardrail):
-            return
-        if cb.guardrail_name in stream_gated:
-            return
-        if not cb.should_run_guardrail(
-            data=guardrail_data,
-            event_type=GuardrailEventHooks.post_call,
+        if not isinstance(cb, CustomGuardrail) or not deferred_stream_guardrail_eligible(
+            cb, guardrail_data, stream_gated
         ):
             return
         try:
-            if routes_through_apply_guardrail(cb):
-                # Skip — unified-routed guardrails already ran via
-                # unified_guardrail's end-of-stream block in the
-                # streaming iterator pipeline.  Running them again
-                # here would duplicate the guardrail API call
-                # (e.g. double OpenAI Moderation charges).
-                return
-            if subclass_overrides_hook(type(cb), "async_post_call_streaming_iterator_hook"):
-                # Skip — the guardrail already scanned the assembled
-                # response via its own streaming iterator hook in the
-                # streaming pipeline. re running this function async_post_call_success_hook
-                # here would duplicate the scan and can spuriously block the guardrail that already passed / failed.
-                return
             run.adopt(
                 await cb.async_post_call_success_hook(
                     user_api_key_dict=captured_user_api_key_dict,
