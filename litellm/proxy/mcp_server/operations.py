@@ -3907,6 +3907,28 @@ class _McpDeniedDetail(TypedDict):
     error: ReadOnly[str]
 
 
+async def _append_fallback_artifact_tools(
+    result: ListToolsResult,
+    user_api_key_auth: UserAPIKeyAuth | None,
+    mcp_servers: Sequence[str] | None,
+    params: PaginatedRequestParams,
+) -> ListToolsResult:
+    from litellm.proxy.mcp_server.artifact_tools import (
+        ARTIFACTS_MCP_ID,
+        BuiltinArtifactsServer,
+        artifact_tool_definitions,
+    )
+
+    if isinstance(global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID), BuiltinArtifactsServer):
+        return result
+    native: Final = await artifact_tool_definitions(user_api_key_auth, mcp_servers)
+    if not native:
+        return result
+    names: Final = frozenset(tool.name for tool in native)
+    upstream: Final = (tool for tool in result.tools if tool.name not in names)
+    return result.model_copy(update={"tools": [*(native if params.cursor is None else ()), *upstream]})
+
+
 async def _execute_handle_list_tools(
     context: OperationContext,
     params: PaginatedRequestParams,
@@ -3962,12 +3984,7 @@ async def _execute_handle_list_tools(
         )
         result: Final = await catalog.list(context, ListToolsRequest(params=params))
         assert isinstance(result, ListToolsResult)
-        native: Final = await artifact_tool_definitions(user_api_key_auth, mcp_servers)
-        if not native:
-            return result
-        names: Final = frozenset(tool.name for tool in native)
-        upstream: Final = (tool for tool in result.tools if tool.name not in names)
-        return result.model_copy(update={"tools": [*(native if params.cursor is None else ()), *upstream]})
+        return await _append_fallback_artifact_tools(result, user_api_key_auth, mcp_servers, params)
     except MCPError:
         raise
     except HTTPException as e:

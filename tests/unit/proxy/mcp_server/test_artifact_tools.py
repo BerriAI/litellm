@@ -603,3 +603,119 @@ async def test_native_rate_limit_refuses_the_call_before_storage(prisma, monkeyp
         await _publish()
 
     assert stored_pages(prisma) == []
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_registers_when_enabled_and_hides_when_disabled(prisma, monkeypatch):
+    from litellm.proxy.mcp_server.artifact_tools import (
+        ARTIFACTS_MCP_ID,
+        ARTIFACTS_MCP_NAME,
+        BuiltinArtifactsServer,
+    )
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    registered = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
+    assert isinstance(registered, BuiltinArtifactsServer)
+    assert registered.name == ARTIFACTS_MCP_NAME
+    assert registered.allow_all_keys is True
+    assert registered.url is None
+
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
+    assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) is None
+
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", True)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_allows_scoped_artifacts_only_access(prisma):
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID, ARTIFACTS_MCP_NAME
+
+    scoped_tools = await artifact_tool_definitions(OWNER_KEY, scoped_to=[ARTIFACTS_MCP_NAME])
+    assert [tool.name for tool in scoped_tools] == [
+        "litellm_publish_artifact",
+        "litellm_list_artifacts",
+        "litellm_delete_artifact",
+    ]
+    assert await artifact_tool_definitions(OWNER_KEY, scoped_to=["github"]) == ()
+
+    session_scoped_to_artifacts = UserAPIKeyAuth(
+        user_id="owner",
+        mcp_session_resource_server_ids=(ARTIFACTS_MCP_ID,),
+    )
+    assert len(await artifact_tool_definitions(session_scoped_to_artifacts)) == 3
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_in_process_listing_and_health(prisma):
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    server = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
+    assert server is not None
+
+    preview_page = await global_mcp_server_manager.get_tools_page(server=server, user_api_key_auth=None)
+    assert [tool.name for tool in preview_page.tools] == [
+        "litellm_publish_artifact",
+        "litellm_list_artifacts",
+        "litellm_delete_artifact",
+    ]
+
+    no_user_page = await global_mcp_server_manager.get_tools_page(
+        server=server, user_api_key_auth=UserAPIKeyAuth(team_id="team-a")
+    )
+    assert no_user_page.tools == []
+
+    assert await global_mcp_server_manager.get_prompts_from_server(server, OWNER_KEY) == []
+    assert await global_mcp_server_manager.list_resources_from_server(server, OWNER_KEY) == ()
+    assert await global_mcp_server_manager.get_resource_templates_from_server(server, OWNER_KEY) == []
+
+    tables = await global_mcp_server_manager.get_all_mcp_servers_with_health_and_teams(
+        user_api_key_auth=OWNER_KEY,
+        server_ids=[ARTIFACTS_MCP_ID],
+    )
+    assert len(tables) == 1
+    assert tables[0].server_id == ARTIFACTS_MCP_ID
+    assert tables[0].status == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_does_not_shadow_user_server_named_artifacts(prisma, monkeypatch):
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID, ARTIFACTS_MCP_NAME
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    custom = MCPServer(
+        server_id="custom-artifacts-id",
+        name=ARTIFACTS_MCP_NAME,
+        server_name=ARTIFACTS_MCP_NAME,
+        url="https://custom.example.com/mcp",
+        transport=MCPTransport.http,
+    )
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {"custom-artifacts-id": custom})
+    assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) is None
+    assert global_mcp_server_manager.get_mcp_server_by_id("custom-artifacts-id") is custom
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_cannot_be_deleted_or_edited_via_management_api(prisma):
+    from litellm.proxy._types import UpdateMCPServerRequest
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import edit_mcp_server, remove_mcp_server
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+    admin_key = UserAPIKeyAuth(user_id="root", user_role="proxy_admin")
+
+    with pytest.raises(HTTPException) as delete_exc:
+        await remove_mcp_server(server_id=ARTIFACTS_MCP_ID, user_api_key_dict=admin_key)
+    assert delete_exc.value.status_code == 400
+    assert "artifacts_enabled" in str(delete_exc.value.detail)
+
+    with pytest.raises(HTTPException) as edit_exc:
+        await edit_mcp_server(
+            payload=UpdateMCPServerRequest(server_id=ARTIFACTS_MCP_ID, server_name="artifacts"),
+            user_api_key_dict=admin_key,
+        )
+    assert edit_exc.value.status_code == 400
+    assert "artifacts_enabled" in str(edit_exc.value.detail)

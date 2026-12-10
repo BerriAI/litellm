@@ -19,10 +19,15 @@ from litellm.proxy.artifacts.service import (
     Refused,
     Viewer,
 )
+from litellm.types.mcp import MCPAuth, MCPTransport
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 if TYPE_CHECKING:
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
     from litellm.proxy.utils import PrismaClient
+
+ARTIFACTS_MCP_NAME: Final = "artifacts"
+ARTIFACTS_MCP_ID: Final = "a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c"
 
 PUBLISH_ARTIFACT_TOOL_NAME: Final = "litellm_publish_artifact"
 LIST_ARTIFACTS_TOOL_NAME: Final = "litellm_list_artifacts"
@@ -132,6 +137,10 @@ class _ArtifactListing(BaseModel):
     has_more: bool
 
 
+class BuiltinArtifactsServer(MCPServer):
+    model_config = ConfigDict(frozen=True)
+
+
 def artifact_settings() -> ArtifactSettings | None:
     from litellm.proxy import proxy_server
 
@@ -140,14 +149,77 @@ def artifact_settings() -> ArtifactSettings | None:
     return service.load_artifact_settings(proxy_server.general_settings_view())
 
 
+def configured_artifacts_server() -> BuiltinArtifactsServer | None:
+    if artifact_settings() is None:
+        return None
+    return BuiltinArtifactsServer(
+        server_id=ARTIFACTS_MCP_ID,
+        server_name=ARTIFACTS_MCP_NAME,
+        name=ARTIFACTS_MCP_NAME,
+        alias=ARTIFACTS_MCP_NAME,
+        url=None,
+        transport=MCPTransport.http,
+        protocol_version="auto",
+        auth_type=MCPAuth.none,
+        allow_all_keys=True,
+        mcp_info={
+            "server_name": ARTIFACTS_MCP_NAME,
+            "display_name": "LiteLLM Artifacts",
+            "description": "Publish, list, and delete interactive HTML artifact pages hosted on this LiteLLM gateway.",
+        },
+    )
+
+
+async def builtin_artifact_tools_for_caller(
+    user_api_key_auth: UserAPIKeyAuth | None,
+) -> tuple[Tool, ...]:
+    """Tool definitions exposed by the built-in artifacts MCP server. When called without a caller
+    (e.g., dashboard tool preview), returns all artifact tools; when called by an MCP client,
+    requires a caller with a user_id."""
+    if artifact_settings() is None:
+        return ()
+    if user_api_key_auth is not None and not user_api_key_auth.user_id:
+        return ()
+    return _ARTIFACT_TOOLS
+
+
+def _scope_includes_artifacts(
+    scoped_to: Sequence[str],
+    builtin: BuiltinArtifactsServer | None,
+) -> bool:
+    from litellm.proxy.mcp_server.utils import server_answers_to
+
+    for requested in scoped_to:
+        if requested in (ARTIFACTS_MCP_NAME, ARTIFACTS_MCP_ID, ARTIFACT_SERVER_NAME):
+            return True
+        if builtin is not None and server_answers_to(builtin, requested):
+            return True
+    return False
+
+
 async def caller_may_use_artifacts(
     user_api_key_auth: UserAPIKeyAuth | None, scoped_to: Sequence[str] | None = None
 ) -> bool:
-    """Artifact tools act as the key's user across the whole gateway, so they need a caller with a user, on a
-    request and a credential that are not narrowed to named MCP servers or a toolset, whose key has not opted out
-    of MCP servers. ``scoped_to`` is the servers a request names with a server path or ``x-mcp-servers``."""
+    """Artifact tools act as the key's user across the gateway, so they require a caller with a user_id
+    and access to the built-in ``artifacts`` MCP server (respecting server scoping, toolsets, OAuth
+    resource scopes, and ``no_mcp_servers`` opt-outs)."""
     if artifact_settings() is None or user_api_key_auth is None or not user_api_key_auth.user_id:
         return False
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    registered: Final = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
+    builtin: Final = registered if isinstance(registered, BuiltinArtifactsServer) else None
+    if scoped_to and not _scope_includes_artifacts(scoped_to, builtin):
+        return False
+    if builtin is not None:
+        if (
+            user_api_key_auth.mcp_session_resource_server_ids is not None
+            and ARTIFACTS_MCP_ID not in user_api_key_auth.mcp_session_resource_server_ids
+        ):
+            return False
+        allowed_ids: Final = await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_auth)
+        return ARTIFACTS_MCP_ID in allowed_ids
+
     pinned: Final = bool(scoped_to) or user_api_key_auth.mcp_toolset_id is not None
     if pinned or user_api_key_auth.mcp_session_resource_server_ids is not None:
         return False
