@@ -1752,3 +1752,157 @@ func TestResourceKeyUpdateRecreatesCascadeDeletedKeyWithMetadataChange(t *testin
 		t.Errorf("Id = %q, want the recreated key's new-token", d.Id())
 	}
 }
+
+func TestValidateAllowedIPEntry(t *testing.T) {
+	for _, valid := range []string{"203.0.113.10", "10.0.0.0/8", "2001:db8::1", "2001:db8::/32"} {
+		if _, errs := validateAllowedIPEntry(valid, "allowed_ips.0"); len(errs) != 0 {
+			t.Errorf("validateAllowedIPEntry(%q) returned unexpected errors: %v", valid, errs)
+		}
+	}
+	for _, invalid := range []string{"", "not-an-ip", "203.0.113.10/33", "example.com"} {
+		if _, errs := validateAllowedIPEntry(invalid, "allowed_ips.0"); len(errs) == 0 {
+			t.Errorf("validateAllowedIPEntry(%q) succeeded, want error", invalid)
+		}
+	}
+}
+
+func TestResourceKeyAllowedIPsLifecycle(t *testing.T) {
+	var generateBody map[string]interface{}
+	var updateBodies []map[string]interface{}
+	storedIPs := []string{"203.0.113.10", "10.0.0.0/8"}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/key/generate":
+			_ = json.Unmarshal(body, &generateBody)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"key":         "generated-value",
+				"token_id":    "hash-ips",
+				"allowed_ips": storedIPs,
+			})
+		case "/key/update":
+			var req map[string]interface{}
+			_ = json.Unmarshal(body, &req)
+			updateBodies = append(updateBodies, req)
+			if raw, ok := req["allowed_ips"]; ok {
+				storedIPs = toStringSlice(raw)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"key": "hash-ips"})
+		case "/key/info":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"key": "hash-ips",
+				"info": map[string]interface{}{
+					"token":       "hash-ips",
+					"key_alias":   "ip-key",
+					"allowed_ips": storedIPs,
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+	res := resourceKey()
+
+	createData := newKeyResourceData(t, map[string]interface{}{
+		"key_alias":   "ip-key",
+		"allowed_ips": []interface{}{"203.0.113.10", "10.0.0.0/8"},
+	})
+	if diags := resourceKeyCreate(context.Background(), createData, client); diags.HasError() {
+		t.Fatalf("create failed: %+v", diags)
+	}
+	if got := toStringSlice(generateBody["allowed_ips"]); !reflect.DeepEqual(got, []string{"203.0.113.10", "10.0.0.0/8"}) {
+		t.Fatalf("/key/generate allowed_ips = %v, want [203.0.113.10 10.0.0.0/8]", got)
+	}
+	if got := expandStringList(createData.Get("allowed_ips").([]interface{})); !reflect.DeepEqual(got, []string{"203.0.113.10", "10.0.0.0/8"}) {
+		t.Fatalf("state allowed_ips after create = %v, want [203.0.113.10 10.0.0.0/8]", got)
+	}
+
+	prior := createData.State()
+	unchangedDiff, err := res.Diff(context.Background(), prior, terraform.NewResourceConfigRaw(map[string]interface{}{
+		"key_alias":   "ip-key-renamed",
+		"allowed_ips": []interface{}{"203.0.113.10", "10.0.0.0/8"},
+	}), nil)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	prior, diags := res.Apply(context.Background(), prior, unchangedDiff, client)
+	if diags.HasError() {
+		t.Fatalf("unchanged update failed: %+v", diags)
+	}
+	if _, present := updateBodies[0]["allowed_ips"]; present {
+		t.Fatalf("unrelated update sent allowed_ips = %v, want omitted", updateBodies[0]["allowed_ips"])
+	}
+
+	clearDiff, err := res.Diff(context.Background(), prior, terraform.NewResourceConfigRaw(map[string]interface{}{
+		"key_alias": "ip-key-renamed",
+	}), nil)
+	if err != nil {
+		t.Fatalf("clear diff failed: %v", err)
+	}
+	_, diags = res.Apply(context.Background(), prior, clearDiff, client)
+	if diags.HasError() {
+		t.Fatalf("clear update failed: %+v", diags)
+	}
+	rawCleared, present := updateBodies[1]["allowed_ips"]
+	if !present {
+		t.Fatal("clearing allowed_ips omitted the field from /key/update, want []")
+	}
+	if cleared, ok := rawCleared.([]interface{}); !ok || len(cleared) != 0 {
+		t.Fatalf("clearing allowed_ips sent %#v, want empty list", rawCleared)
+	}
+}
+
+func TestDataSourceKeyReadsAllowedIPs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/key/info":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"key": "hash-1",
+				"info": map[string]interface{}{
+					"token":       "hash-1",
+					"key_alias":   "ip-key",
+					"allowed_ips": []string{"198.51.100.0/24"},
+				},
+			})
+		case "/key/list":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"keys": []map[string]interface{}{{
+					"token":       "hash-1",
+					"key_alias":   "ip-key",
+					"allowed_ips": []string{"198.51.100.0/24"},
+				}},
+				"total_count":  1,
+				"current_page": 1,
+				"total_pages":  1,
+			})
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+
+	single := schema.TestResourceDataRaw(t, dataSourceLiteLLMKey().Schema, map[string]interface{}{"key": "hash-1"})
+	if err := dataSourceLiteLLMKeyRead(single, client); err != nil {
+		t.Fatalf("dataSourceLiteLLMKeyRead failed: %v", err)
+	}
+	if got := expandStringList(single.Get("allowed_ips").([]interface{})); !reflect.DeepEqual(got, []string{"198.51.100.0/24"}) {
+		t.Fatalf("dataSourceLiteLLMKey allowed_ips = %v, want [198.51.100.0/24]", got)
+	}
+
+	list := schema.TestResourceDataRaw(t, dataSourceLiteLLMKeys().Schema, map[string]interface{}{})
+	if err := dataSourceLiteLLMKeysRead(list, client); err != nil {
+		t.Fatalf("dataSourceLiteLLMKeysRead failed: %v", err)
+	}
+	keys := list.Get("keys").([]interface{})
+	if len(keys) != 1 {
+		t.Fatalf("dataSourceLiteLLMKeys returned %d keys, want 1", len(keys))
+	}
+	entry := keys[0].(map[string]interface{})
+	if got := expandStringList(entry["allowed_ips"].([]interface{})); !reflect.DeepEqual(got, []string{"198.51.100.0/24"}) {
+		t.Fatalf("dataSourceLiteLLMKeys[0].allowed_ips = %v, want [198.51.100.0/24]", got)
+	}
+}

@@ -50,6 +50,7 @@ In addition to all arguments above, the following attributes are exported:
   * `spend` - Amount spent by the key.
   * `max_budget` - Maximum budget.
   * `models` - Models the key can access.
+  * `allowed_ips` - Client IP addresses and CIDR ranges allowed to use the key.
   * `user_id` - Associated user ID.
   * `team_id` - Associated team ID.
   * `organization_id` - Associated organization ID.

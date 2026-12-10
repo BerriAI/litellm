@@ -177,6 +177,13 @@ func (c *Client) UpdateKey(key *Key) (*Key, error) {
 	if key.UpdateLensEnabled {
 		updateData["lens_enabled"] = key.LensEnabled
 	}
+	if key.UpdateAllowedIPs {
+		ips := key.AllowedIPs
+		if ips == nil {
+			ips = []string{}
+		}
+		updateData["allowed_ips"] = ips
+	}
 	if key.ModelRPMLimit != nil {
 		updateData["model_rpm_limit"] = key.ModelRPMLimit
 	}
@@ -402,6 +409,8 @@ func (c *Client) parseKeyResponse(resp map[string]interface{}) (*Key, error) {
 			createdKey.EnforcedParams = toStringSlice(v)
 		case "allowed_routes":
 			createdKey.AllowedRoutes = toStringSlice(v)
+		case "allowed_ips":
+			createdKey.AllowedIPs = toStringSlice(v)
 		case "allowed_passthrough_routes":
 			createdKey.AllowedPassthroughRoutes = toStringSlice(v)
 		case "rpm_limit_type":

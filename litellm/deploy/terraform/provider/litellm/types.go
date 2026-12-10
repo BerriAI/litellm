@@ -151,6 +151,7 @@ type Key struct {
 	ObjectPermission         map[string]interface{} `json:"object_permission,omitempty"`
 	LensEnabled              *bool                  `json:"-"`
 	UpdateLensEnabled        bool                   `json:"-"`
+	UpdateAllowedIPs         bool                   `json:"-"`
 	Key                      string                 `json:"key,omitempty"`
 	TokenID                  string                 `json:"token_id,omitempty"`
 	KeyType                  string                 `json:"key_type,omitempty"`
@@ -180,6 +181,7 @@ type Key struct {
 	BudgetID                 string                 `json:"budget_id,omitempty"`
 	EnforcedParams           []string               `json:"enforced_params,omitempty"`
 	AllowedRoutes            []string               `json:"allowed_routes,omitempty"`
+	AllowedIPs               []string               `json:"allowed_ips,omitempty"`
 	AllowedPassthroughRoutes []string               `json:"allowed_passthrough_routes,omitempty"`
 	RPMLimitType             string                 `json:"rpm_limit_type,omitempty"`
 	TPMLimitType             string                 `json:"tpm_limit_type,omitempty"`
