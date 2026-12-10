@@ -773,13 +773,14 @@ def test_require_key_mcp_access_defined_is_a_validated_bool_setting() -> None:
         ConfigGeneralSettings.model_validate({"require_key_mcp_access_defined": "not-a-bool"})
 
 
-_IMPORT_PRESIDIO_GUARDRAIL_WITHOUT_FASTAPI: Final = """
+_IMPORT_SDK_CALLERS_OF_PROXY_TYPES_WITHOUT_FASTAPI: Final = """
 import sys
 
 sys.modules["fastapi"] = None
 
 from pydantic import ValidationError
 
+import litellm.llms.anthropic.messages.native.response_cache
 import litellm.proxy.guardrails.guardrail_hooks.presidio
 from litellm.types.proxy.management_endpoints.key_requests import KeyRequestBase
 
@@ -791,9 +792,9 @@ except ValidationError as exc:
 """
 
 
-def test_presidio_guardrail_imports_and_key_requests_validate_allowed_ips_without_fastapi() -> None:
+def test_sdk_callers_of_proxy_types_import_and_validate_allowed_ips_without_fastapi() -> None:
     result: Final = subprocess.run(
-        [sys.executable, "-c", _IMPORT_PRESIDIO_GUARDRAIL_WITHOUT_FASTAPI],
+        [sys.executable, "-c", _IMPORT_SDK_CALLERS_OF_PROXY_TYPES_WITHOUT_FASTAPI],
         capture_output=True,
         text=True,
         timeout=120,
