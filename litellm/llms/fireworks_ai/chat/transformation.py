@@ -9,6 +9,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
+from litellm.litellm_core_utils.core_helpers import set_response_cost_in_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
@@ -48,6 +49,7 @@ from ..common_utils import (
     FireworksAIException,
     FireworksAIMixin,
     get_fireworks_forwarded_user_id,
+    get_fireworks_reported_cost,
     resolve_fireworks_resource_name,
     without_caller_user,
 )
@@ -776,6 +778,7 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
             "additional_headers": additional_headers,
             **_extract_fireworks_hidden_params(completion_fields),
         }
+        set_response_cost_in_hidden_params(response, get_fireworks_reported_cost(completion_fields.get("usage")))
 
         return response
 

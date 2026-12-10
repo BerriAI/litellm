@@ -12,10 +12,13 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import Span
+from litellm.litellm_core_utils.core_helpers import reconstruct_model_name
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.bedrock.common_utils import get_bedrock_base_model
+from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
 from litellm.llms.gemini.empty_image_response import success_cost_without_failed_image_answers
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting, budget_window_seconds
@@ -355,6 +358,25 @@ def _metadata_string_value(metadata: Mapping[str, object], key: str) -> str | No
     return value if isinstance(value, str) else None
 
 
+def _called_firerouter_model(
+    kwargs: Mapping[str, object],
+    payload: Mapping[str, object],
+    response_obj: object,
+    metadata: dict,
+) -> str | None:
+    """The model a FireRouter call asked for, since the logged model is the one FireRouter served."""
+    called_model: Final = kwargs.get("model")
+    if not isinstance(called_model, str) or kwargs.get("custom_llm_provider") != "fireworks_ai":
+        return None
+    response_hidden_params: Final[object] = getattr(response_obj, HIDDEN_PARAMS_ATTR, None)
+    served_model: Final = get_fireworks_served_model(response_hidden_params) or get_fireworks_served_model(
+        payload.get("hidden_params")
+    )
+    if served_model is None:
+        return None
+    return reconstruct_model_name(called_model, "fireworks_ai", metadata)
+
+
 class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
     """
     Handles budgets for model + virtual key
@@ -604,7 +626,11 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         # tracking cache key must resolve from the same name.  Falling back to
         # the deployment-level "model" field preserves behaviour for non-proxy
         # or non-router deployments where model_group is None.
-        model: Final = _metadata_string_value(payload, "model_group") or _metadata_string_value(payload, "model")
+        model: Final = (
+            _metadata_string_value(payload, "model_group")
+            or _called_firerouter_model(kwargs, payload, response_obj, metadata)
+            or _metadata_string_value(payload, "model")
+        )
         if model is None:
             return
 
