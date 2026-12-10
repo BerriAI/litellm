@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
 import litellm
+from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import request_is_streaming
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
@@ -1636,6 +1637,98 @@ async def test_a_guardrail_rewrite_the_agent_cannot_take_is_refused_and_logged_w
     mock_handler.post.assert_not_awaited()
     mock_handler.client.send.assert_not_awaited()
     mock_proxy_logging.post_call_failure_hook.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["message/send", "message/stream"])
+@pytest.mark.parametrize(
+    ("guardrail_status", "message"),
+    [(400, "Blocked by policy"), (503, "Guardrail backend unreachable")],
+    ids=["block", "outage"],
+)
+async def test_a_guardrail_refusal_keeps_its_status_instead_of_an_internal_error(
+    method: str, guardrail_status: int, message: str
+):
+    mock_handler = MagicMock()
+    mock_handler.post = AsyncMock()
+    mock_handler.client.send = AsyncMock()
+    mock_proxy_logging = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=GuardrailRaisedException(
+            guardrail_name="guard",
+            message=message,
+            should_wrap_with_default_message=False,
+            status_code=guardrail_status,
+        )
+    )
+    mock_proxy_logging.post_call_failure_hook = AsyncMock(return_value=None)
+
+    with ExitStack() as stack:
+        for p in _base_patches(_make_agent_mock()):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch(  # test-quality-ok: stands in for the upstream agent so the test can show it is never contacted
+                "litellm.llms.custom_httpx.http_handler.get_async_httpx_client", return_value=mock_handler
+            )
+        )
+        stack.enter_context(
+            patch(  # test-quality-ok: same proxy_logging_obj injection the sibling failure-hook tests use
+                "litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging
+            )
+        )
+
+        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+        response = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=_make_request_mock(method, _HELLO_MESSAGE_PARAMS),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+
+    body = json.loads(response.body.decode())
+    assert (response.status_code, body["id"], body["error"]["code"]) == (guardrail_status, "req-1", -32000)
+    assert body["error"]["message"] == message
+    mock_handler.post.assert_not_awaited()
+    mock_handler.client.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["message/send", "message/stream"])
+async def test_a_guardrail_refusal_is_logged_under_the_clients_call_id(method: str):
+    async def keep_request_dict(data: dict[str, object], **kwargs: object) -> dict[str, object]:
+        return data
+
+    mock_proxy_logging = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=GuardrailRaisedException(
+            guardrail_name="guard", message="Blocked by policy", should_wrap_with_default_message=False
+        )
+    )
+    mock_proxy_logging.post_call_failure_hook = AsyncMock(return_value=None)
+    mock_request = _make_request_mock(method, _HELLO_MESSAGE_PARAMS)
+    mock_request.headers = {"x-litellm-call-id": "client-call-1"}
+
+    with ExitStack() as stack:
+        for p in _base_patches(_make_agent_mock(), add_litellm_data=keep_request_dict):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch(  # test-quality-ok: same proxy_logging_obj injection the sibling failure-hook tests use
+                "litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging
+            )
+        )
+
+        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+        _ = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=mock_request,
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+
+    logged_request: Final = mock_proxy_logging.post_call_failure_hook.await_args.kwargs["request_data"]
+    assert logged_request["litellm_call_id"] == "client-call-1"
 
 
 @pytest.mark.asyncio

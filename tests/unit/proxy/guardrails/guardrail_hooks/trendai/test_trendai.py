@@ -786,6 +786,37 @@ async def test_fail_open_still_masks_later_window_when_earlier_window_fails() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("input_type", ["request", "response"])
+async def test_fail_open_lets_traffic_through_after_one_unanswered_window(
+    input_type: Literal["request", "response"],
+) -> None:
+    attempts: Final[list[httpx.Request]] = []
+
+    def time_out(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(time_out)) as client:
+        guardrail: Final = _guardrail(
+            async_handler=client,
+            unreachable_fallback="fail_open",
+            request_content_chunk_size_bytes=16,
+            response_content_chunk_size_bytes=16,
+            stream_overlap_size=0,
+        )
+        inputs: Final[GenericGuardrailAPIInputs] = {
+            "texts": ["first message", "second message", "third message"],
+            "model": "gpt-5.4",
+        }
+        result, request_data = await _apply(guardrail, inputs, input_type)
+
+    assert result is inputs
+    assert len(attempts) == 1
+    (record,) = _guardrail_records(request_data)
+    assert record["guardrail_status"] == "guardrail_failed_to_respond"
+
+
+@pytest.mark.asyncio
 async def test_multipart_text_split_across_parts_is_scanned_together_and_redacted_in_place() -> None:
     respond, scanned = _engine(redact={"test@example.com": "*" * 16})
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:

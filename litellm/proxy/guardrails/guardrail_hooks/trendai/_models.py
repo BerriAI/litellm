@@ -144,6 +144,7 @@ class TrendAIRedactionFailure:
 class TrendAIProviderFailure:
     reason: str
     status_code: int | None = None
+    unanswered: bool = False
     kind: Literal["provider_failure"] = "provider_failure"
 
 

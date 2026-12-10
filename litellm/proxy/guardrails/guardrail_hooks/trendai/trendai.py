@@ -310,14 +310,15 @@ class TrendAIGuardrail(CustomGuardrail):
         *,
         request_type: str | None = None,
     ) -> AsyncIterator[TrendAIWindowScan]:
-        """Scan ``windows`` in order, stopping as soon as a verdict will block the request."""
+        """Scan ``windows`` in order, stopping once a verdict will block the request or a scan goes unanswered,
+        so an outage costs one timeout rather than one per window."""
         for window in windows:
             result = await self._scan_payload(
                 payload_builder(window.text),
                 request_type=request_type,
             )
             yield TrendAIWindowScan(window=window, result=result)
-            if self._blocks_verdict(result):
+            if self._blocks_verdict(result) or _is_unanswered(result):
                 return
 
     def _raise_scan_limit_exceeded(
@@ -544,7 +545,10 @@ class TrendAIGuardrail(CustomGuardrail):
         except httpx.HTTPStatusError as error:
             return _classify_http_status_error(error.response)
         except (httpx.RequestError, Timeout, asyncio.TimeoutError) as error:
-            return TrendAIProviderFailure(reason=f"Trend AI Guard request failed: {type(error).__name__}")
+            return TrendAIProviderFailure(
+                reason=f"Trend AI Guard request failed: {type(error).__name__}",
+                unanswered=True,
+            )
         except ValidationError:
             return TrendAIProviderFailure(reason="Trend AI Guard returned an invalid response")
 
@@ -619,6 +623,10 @@ def _allow_record(
     if not detected_categories:
         return MappingProxyType({"action": "allow", "redacted": redacted})
     return MappingProxyType({"action": "allow", "redacted": redacted, "detected_categories": dict(detected_categories)})
+
+
+def _is_unanswered(result: TrendAIScanResult) -> bool:
+    return isinstance(result, TrendAIProviderFailure) and result.unanswered
 
 
 def _is_redacting(result: TrendAIScanResult) -> bool:
