@@ -14,8 +14,10 @@ from litellm.integrations.lens.proxy.adapter import Identity, delegated_identity
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.management_endpoints.management_v1.budget_increase_requests import get_budget_request_router
 from litellm.proxy.management_endpoints.management_v1.budget_request_insights import lens_http_client
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.router import Router
 from tests.unit.proxy.management_endpoints.management_v1.test_customers import client
 from tests.unit.proxy.management_helpers.test_customer_hierarchy import Database, Record, Table
 
@@ -170,10 +172,12 @@ def _request_path(response: httpx.Response) -> str:
 def _endpoint_client(
     database: BudgetRequestDatabase,
     *,
+    autorouter: Router | None = None,
     cache: UserApiKeyCache | None = None,
 ) -> tuple[TestClient, FastAPI]:
     http: Final = client(database=database, cache=cache)
     assert isinstance(http.app, FastAPI)
+    http.app.dependency_overrides[get_budget_request_router] = lambda: autorouter
     return http, http.app
 
 
@@ -192,6 +196,10 @@ def test_submission_and_approval_raise_only_the_target_cap(entity_type: str, id_
     assert submitted.json()["entity_type"] == entity_type
     assert submitted.json()["entity_id"] == "target"
     assert submitted.json()["requested_max_budget"] == 25
+    assert (
+        database.litellm_budgetincreaserequest.rows[submitted.json()["request_id"]].model_dump()["requested_max_budget"]
+        == 25
+    )
     assert submitted.json()["current_spend"] == 9
     result: Final = http.post(f"{path}/approve")
     assert result.status_code == 200, result.text
@@ -229,8 +237,8 @@ def test_only_one_pending_request_per_entity() -> None:
     assert _file(http, "team", "shared-name").status_code == 201
 
 
-@pytest.mark.parametrize("field", ("current_max_budget", "current_spend"))
-def test_submission_rejects_client_budget_figures(field: str) -> None:
+@pytest.mark.parametrize("field", ("current_max_budget", "current_spend", "requested_budget_id"))
+def test_submission_rejects_unsupported_budget_fields(field: str) -> None:
     database: Final = BudgetRequestDatabase()
     http, _ = _endpoint_client(database)
     _entity(database, "user", "target")
@@ -295,7 +303,7 @@ def test_filters_and_denials_leave_budgets_unchanged() -> None:
     assert database.litellm_teamtable.rows["shared-name"].model_dump()["max_budget"] == 10
 
 
-@pytest.mark.parametrize("action", ("approve", "deny"))
+@pytest.mark.parametrize("action", ("approve", "assign_autorouter", "deny"))
 def test_non_admin_can_file_for_self_but_cannot_decide(action: str) -> None:
     database: Final = BudgetRequestDatabase()
     http, app = _endpoint_client(database)
@@ -306,60 +314,148 @@ def test_non_admin_can_file_for_self_but_cannot_decide(action: str) -> None:
     )
     assert _file(http, "user", "someone-else").status_code == 403
     path: Final = _request_path(_file(http, "user", "requester"))
-    result: Final = http.post(f"{path}/{action}")
+    result: Final = http.post(
+        f"{path}/{action}", json={"autorouter_model": "efficient"} if action == "assign_autorouter" else None
+    )
     assert result.status_code == 403, result.text
     assert http.get(REQUESTS).status_code == 403
     assert http.get(f"{path}/insights").status_code == 403
 
 
-@pytest.mark.parametrize("entity_type", ("key", "organization", "team_member"))
-def test_requested_budget_id_points_entity_to_budget_table_entry(entity_type: str) -> None:
+@pytest.mark.parametrize("entity_type", ("user", "team"))
+def test_approving_unlimited_budget_clears_inline_cap(entity_type: str) -> None:
     database: Final = BudgetRequestDatabase()
     http, _ = _endpoint_client(database)
+    _entity(database, entity_type, "target")
+    path: Final = _request_path(_file(http, entity_type, "target"))
+
+    approved: Final = http.post(f"{path}/approve", json={"new_max_budget": None})
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["current_max_budget"] is None
+    assert database.entity_table(entity_type).rows["target"].model_dump()["max_budget"] is None
+
+
+def test_approving_higher_cap_preserves_linked_budget_reset_date() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    reset_at: Final = datetime(2030, 2, 1, tzinfo=timezone.utc)
+    asyncio.run(
+        database.litellm_budgettable.create(
+            data={"budget_id": "linked", "max_budget": 15, "budget_duration": "30d", "budget_reset_at": reset_at}
+        )
+    )
+    _entity(database, "key", "target", budget_id="linked")
+    _entity(database, "key", "other", budget_id="linked")
+    path: Final = _request_path(_file(http, "key", "target"))
+    assert set(database.litellm_budgettable.rows) == {"linked"}
+
+    approved: Final = http.post(f"{path}/approve")
+    assert approved.status_code == 200, approved.text
+    budget_id: Final = _STRING.validate_python(
+        database.litellm_verificationtoken.rows["target"].model_dump()["budget_id"]
+    )
+    budget: Final = database.litellm_budgettable.rows[budget_id].model_dump()
+    assert (budget["max_budget"], budget["budget_duration"], budget["budget_reset_at"]) == (25, "30d", reset_at)
+
+
+def test_cloned_budget_preserves_budget_reset_at() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    reset_at: Final = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
     asyncio.run(
         database.litellm_budgettable.create(
             data={
-                "budget_id": "tier-pro-budget",
-                "max_budget": 250.0,
-                "rpm_limit": 500,
-                "tpm_limit": 200000,
-                "model_max_budget": {"gpt-4.1-mini": 150.0},
+                "budget_id": "timed-budget",
+                "max_budget": 100.0,
+                "budget_duration": "30d",
+                "budget_reset_at": reset_at,
             }
         )
     )
-    if entity_type == "team_member":
-        asyncio.run(
-            database.litellm_teammembership.create(
-                data={"user_id": "u-1", "team_id": "t-1", "spend": 10.0, "budget_id": None}
-            )
+    asyncio.run(
+        database.litellm_teammembership.create(
+            data={"user_id": "member-reset", "team_id": "team-reset", "spend": 91.0, "budget_id": "timed-budget"}
         )
-    else:
-        asyncio.run(database.litellm_budgettable.create(data={"budget_id": "starter", "max_budget": 50.0}))
-        _entity(database, entity_type, "ent-1", budget_id="starter")
-    entity_id: Final = "t-1:u-1" if entity_type == "team_member" else "ent-1"
-
-    submitted: Final = http.post(
-        REQUESTS,
-        json={
-            "entity_type": entity_type,
-            "entity_id": entity_id,
-            "requested_budget_id": "tier-pro-budget",
-            "justification": "Upgrade to pro tier limits",
-        },
     )
-    assert submitted.status_code == 201, submitted.text
-    body: Final = submitted.json()
-    assert body["requested_budget_id"] == "tier-pro-budget"
-    assert body["requested_max_budget"] == 250.0
-    assert "autorouter_model" not in body
-
-    approved: Final = http.post(f"{REQUESTS}/{body['request_id']}/approve")
+    path: Final = _request_path(_file(http, "team_member", "team-reset:member-reset"))
+    approved: Final = http.post(f"{path}/approve", json={"new_max_budget": 250.0})
     assert approved.status_code == 200, approved.text
-    assert approved.json()["current_max_budget"] == 250.0
-    if entity_type == "team_member":
-        assert database.litellm_teammembership.rows["u-1"].model_dump()["budget_id"] == "tier-pro-budget"
-    else:
-        assert database.entity_table(entity_type).rows["ent-1"].model_dump()["budget_id"] == "tier-pro-budget"
+    member_budget_id: Final = _STRING.validate_python(
+        database.litellm_teammembership.rows["member-reset"].model_dump()["budget_id"]
+    )
+    cloned: Final = database.litellm_budgettable.rows[member_budget_id].model_dump()
+    assert cloned["budget_duration"] == "30d"
+    assert cloned["budget_reset_at"] == reset_at
+
+
+def test_key_approval_checks_and_updates_the_inline_cap_before_the_linked_cap() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "linked", "max_budget": 15}))
+    _entity(database, "key", "target", budget_id="linked")
+    asyncio.run(database.litellm_verificationtoken.update(where={"token": "target"}, data={"max_budget": 30}))
+    submitted: Final = _file(http, "key", "target")
+    path: Final = _request_path(submitted)
+    assert submitted.json()["current_max_budget"] == 30
+    assert http.get(REQUESTS).json()["data"][0]["current_max_budget"] == 30
+
+    rejected: Final = http.post(f"{path}/approve")
+    assert rejected.status_code == 409, rejected.text
+    approved: Final = http.post(f"{path}/approve", json={"new_max_budget": 40})
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["current_max_budget"] == 40
+    assert database.litellm_verificationtoken.rows["target"].model_dump()["max_budget"] == 40
+    assert database.litellm_budgettable.rows["linked"].model_dump()["max_budget"] == 15
+
+
+@pytest.mark.parametrize("entity_type", ("user", "team"))
+def test_amount_only_approval_preserves_existing_inline_limits(entity_type: str) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, entity_type, "target")
+    table: Final = database.entity_table(entity_type)
+    existing: Final = {"tpm_limit": 700, "model_max_budget": {"original-model": 8}}
+    asyncio.run(table.update(where={dict(ENTITY_FIELDS)[entity_type]: "target"}, data=existing))
+    path: Final = _request_path(_file(http, entity_type, "target"))
+    assert not database.litellm_budgettable.rows
+
+    approved: Final = http.post(f"{path}/approve")
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["current_max_budget"] == 25
+    row: Final = table.rows["target"].model_dump()
+    assert {name: row[name] for name in existing} == existing
+
+
+@pytest.mark.parametrize("entity_type", tuple(name for name, _ in ENTITY_FIELDS))
+@pytest.mark.parametrize("models", (("original-model",), (), ("efficient",)))
+def test_autorouter_assignment_only_adds_to_restricted_allowlists(entity_type: str, models: tuple[str, ...]) -> None:
+    database: Final = BudgetRequestDatabase()
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "efficient",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_default_model": "ordinary",
+                },
+            },
+            {"model_name": "ordinary", "litellm_params": {"model": "openai/example"}},
+        ]
+    )
+    http, _ = _endpoint_client(database, autorouter=llm_router)
+    _entity(database, entity_type, "target", models=models)
+    path: Final = _request_path(_file(http, entity_type, "target"))
+    action: Final = f"{path}/assign_autorouter"
+    assert http.post(action, json={"autorouter_model": "missing"}).status_code == 404
+    assert http.post(action, json={"autorouter_model": "ordinary"}).status_code == 400
+    result: Final = http.post(action, json={"autorouter_model": "efficient"})
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "autorouter_assigned"
+    assert result.json()["autorouter_model"] == "efficient"
+    assert http.post(action, json={"autorouter_model": "efficient"}).status_code == 409
+    target: Final = database.entity_table(entity_type).rows["target"].model_dump()
+    assert target["models"] == ((*models, "efficient") if models == ("original-model",) else models)
+    assert target["max_budget"] == 10
 
 
 def _lens_client(app: FastAPI, transport: httpx.MockTransport) -> None:
