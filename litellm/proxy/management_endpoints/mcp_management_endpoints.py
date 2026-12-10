@@ -395,6 +395,21 @@ if MCP_AVAILABLE:
         )
         payload.oauth2_flow = "client_credentials" if has_m2m_shape else "authorization_code"
 
+    def _reject_config_claimed_server_id(
+        *identifiers: str | None,
+        status_code: int = status.HTTP_400_BAD_REQUEST,
+        error: str | None = None,
+    ) -> None:
+        for identifier in identifiers:
+            if identifier and global_mcp_server_manager.config_server_claiming(identifier) is not None:
+                raise HTTPException(
+                    status_code=status_code,
+                    detail={
+                        "error": error
+                        or f"MCP server id {identifier} is already the id, name or alias of a config.yaml MCP server"
+                    },
+                )
+
     _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields)
 
     def _validate_mcp_required_fields(payload: NewMCPServerRequest) -> None:
@@ -1652,6 +1667,8 @@ if MCP_AVAILABLE:
         stamp_omitted_oauth2_flow(payload)
         _validate_mcp_required_fields(payload)
 
+        _reject_config_claimed_server_id(payload.server_id, payload.server_name, payload.alias)
+
         payload.approval_status = MCPApprovalStatus.pending_review
         payload.submitted_by = user_api_key_dict.user_id
         payload.submitted_at = datetime.now(timezone.utc)
@@ -1879,6 +1896,17 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"error": "MCP server is already active."},
             )
+        _reject_config_claimed_server_id(
+            server_id,
+            existing.server_name,
+            existing.alias,
+            status_code=status.HTTP_409_CONFLICT,
+            error=(
+                f"MCP server '{server_id}' cannot be approved: this id, name, or alias now belongs to a "
+                "config.yaml server. Reject this submission or ask the submitter to "
+                "resubmit under a different id."
+            ),
+        )
 
         approved: Final = await approve_mcp_server(
             prisma_client,
@@ -2996,12 +3024,16 @@ if MCP_AVAILABLE:
         may reach any server and get a 404 for an unknown id. A non-admin may
         only reach a server in their allowed set and otherwise gets 403 (never
         404, so server ids can't be enumerated), using the same allowed-server
-        resolution the MCP gateway enforces on tool calls.
+        resolution the MCP gateway enforces on tool calls. A submission held back for
+        reusing a config.yaml server's name resolves to that config server, the one
+        the gateway actually serves under this id.
         """
-        catalog: Final[TargetCatalog] = MCPServerTargetCatalog(
-            manager=global_mcp_server_manager,
-            db_lookup=lambda sid: get_mcp_server(prisma_client, sid, use_writer=use_writer),
-        )
+
+        async def served_row(sid: str) -> LiteLLM_MCPServerTable | None:
+            row: Final = await get_mcp_server(prisma_client, sid, use_writer=use_writer)
+            return None if row is None or global_mcp_server_manager.quarantines_submission(row) else row
+
+        catalog: Final[TargetCatalog] = MCPServerTargetCatalog(manager=global_mcp_server_manager, db_lookup=served_row)
         authorized: Final = await catalog.resolve(
             server_id,
             user_api_key_dict,

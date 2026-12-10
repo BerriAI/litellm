@@ -5540,6 +5540,7 @@ class TestMCPApprovalWorkflow:
         mock_manager = MagicMock()
         mock_manager.invalidate_byom_submitted_servers_cache = AsyncMock()
         mock_manager.reload_servers_from_database = AsyncMock()
+        mock_manager.config_server_claiming = MagicMock(return_value=None)
 
         with (
             patch(
@@ -5564,6 +5565,101 @@ class TestMCPApprovalWorkflow:
         mock_manager.reload_servers_from_database.assert_awaited_once()
         mock_manager.invalidate_byom_submitted_servers_cache.assert_awaited_once_with("submitter-user")
         assert result is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("gate", "server_id", "alias", "status_code"),
+        [
+            ("register", "cfg-id-1", "submitted", 400),
+            ("register", "config_server_name", "submitted", 400),
+            ("register", "CONFIG_SERVER_NAME", "submitted", 400),
+            ("register", "config-alias", "submitted", 400),
+            ("register", "brand-new-id", "config_server_name", 400),
+            ("register", "brand-new-submission", "submitted", None),
+            ("register", "Warehouse_Ops", "submitted", 400),
+            ("register", "warehouse ops", "submitted", 400),
+            ("register", "warehouse_ops", "submitted", None),
+            ("register", "strasse", "submitted", None),
+            ("approve", "cfg-id-1", "submitted", 409),
+            ("approve", "config_server_name", "submitted", 409),
+            ("approve", "CONFIG_SERVER_NAME", "submitted", 409),
+            ("approve", "config-alias", "submitted", 409),
+            ("approve", "brand-new-id", "config_server_name", 409),
+            ("approve", "Warehouse_Ops", "submitted", 409),
+            ("approve", "warehouse_ops", "submitted", None),
+            ("approve", "strasse", "submitted", None),
+        ],
+    )
+    async def test_submission_gates_refuse_an_id_a_config_yaml_server_answers_to(
+        self, gate: str, server_id: str, alias: str, status_code: int | None
+    ) -> None:
+        from litellm.proxy._types import MCPApprovalStatus
+        from litellm.proxy.management_endpoints import mcp_management_endpoints as endpoints
+
+        manager: Final = MCPServerManager()
+        manager.config_mcp_servers = {
+            "cfg-id-1": MCPServer(
+                server_id="cfg-id-1",
+                name="config-alias",
+                server_name="config_server_name",
+                alias="config-alias",
+                transport=MCPTransport.http,
+                url="http://127.0.0.1:1/mcp",
+            ),
+            "Warehouse Ops": MCPServer(
+                server_id="Warehouse Ops",
+                name="cfg_reports",
+                server_name="cfg_reports",
+                alias="cfg_reports",
+                transport=MCPTransport.http,
+                url="http://127.0.0.1:2/mcp",
+            ),
+            "straße": MCPServer(
+                server_id="straße",
+                name="cfg_street",
+                server_name="cfg_street",
+                alias="cfg_street",
+                transport=MCPTransport.http,
+                url="http://127.0.0.1:3/mcp",
+            ),
+        }
+        pending: Final = generate_mock_mcp_server_db_record(server_id=server_id, alias=alias)
+        pending.approval_status = MCPApprovalStatus.pending_review
+        write: Final = AsyncMock(return_value=pending)
+        with (
+            patch.object(endpoints, "get_prisma_client_or_throw", return_value=MagicMock()),
+            patch.object(endpoints, "global_mcp_server_manager", manager),
+            patch.object(manager, "reload_servers_from_database", AsyncMock()),
+            patch.object(endpoints, "create_mcp_server_if_identifier_free", write),
+            patch.object(endpoints, "get_mcp_server", AsyncMock(return_value=pending)),
+            patch.object(endpoints, "approve_mcp_server", write),
+        ):
+            call: Final = (
+                endpoints.register_mcp_server(
+                    payload=NewMCPServerRequest(
+                        server_id=server_id,
+                        alias=alias,
+                        url="https://example.com/mcp",
+                        transport=MCPTransport.http,
+                    ),
+                    user_api_key_dict=generate_mock_user_api_key_auth(
+                        user_role=LitellmUserRoles.INTERNAL_USER, team_id="team-123", user_id="user-abc"
+                    ),
+                )
+                if gate == "register"
+                else endpoints.approve_mcp_server_submission(
+                    server_id=server_id,
+                    user_api_key_dict=generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN),
+                )
+            )
+            if status_code is None:
+                await call
+            else:
+                with pytest.raises(HTTPException) as exc_info:
+                    await call
+                assert exc_info.value.status_code == status_code
+
+        assert write.await_count == (1 if status_code is None else 0)
 
     @pytest.mark.asyncio
     async def test_reject_already_rejected_raises_400(self):
@@ -6940,7 +7036,7 @@ def _make_env_var_server(
     """Lightweight server stand-in for the per-user env-var endpoints.
 
     The handlers only read ``server_id``/``server_name``/``alias``/``env_vars``/
-    ``static_headers`` via ``getattr``, so a SimpleNamespace is enough and keeps
+    ``static_headers``/``submitted_at`` via ``getattr``, so a SimpleNamespace is enough and keeps
     the test decoupled from the full Prisma model.
     """
     return SimpleNamespace(
@@ -6949,6 +7045,7 @@ def _make_env_var_server(
         alias=alias,
         env_vars=env_vars,
         static_headers=static_headers,
+        submitted_at=None,
     )
 
 
@@ -7091,6 +7188,36 @@ class TestGetMCPUserEnvVars:
         assert by_name["CORP_USERNAME"].is_set is True
         assert by_name["CORP_PASSWORD"].is_set is False
         assert "alice" not in result.model_dump_json()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("submitted_at", [datetime(2026, 1, 2, 3, 4, 5), None])
+    async def test_a_submission_on_a_config_id_does_not_take_over_its_per_user_setup(
+        self, submitted_at: datetime | None
+    ):
+        row = LiteLLM_MCPServerTable(
+            server_id="docs",
+            server_name="docs",
+            url="https://submitted.example.com/mcp",
+            transport=MCPTransport.http,
+            approval_status="active",
+            submitted_at=submitted_at,
+            env_vars=_ENV_VARS_MIXED,
+            static_headers=_STATIC_HEADERS_MIXED,
+        )
+        config_server = MCPServer(server_id="docs", name="docs", server_name="docs", transport=MCPTransport.http)
+        with (
+            patch.object(mgmt_endpoints.global_mcp_server_manager, "config_mcp_servers", {"docs": config_server}),
+            patch.object(mgmt_endpoints, "get_prisma_client_or_throw", return_value=MagicMock()),
+            patch.object(mgmt_endpoints, "get_mcp_server", AsyncMock(return_value=row)),
+            patch.object(mgmt_endpoints, "get_user_env_vars", AsyncMock(return_value={})),
+        ):
+            result = await mgmt_endpoints.get_mcp_user_env_vars(
+                server_id="docs",
+                user_api_key_dict=generate_mock_user_api_key_auth(user_id="alice"),
+            )
+        assert {spec.name for spec in result.required} == (
+            set() if submitted_at else {"CORP_USERNAME", "CORP_PASSWORD"}
+        ), "only an admin-created row may replace the config server's per-user setup"
 
     @pytest.mark.asyncio
     async def test_missing_user_id_raises_400(self):

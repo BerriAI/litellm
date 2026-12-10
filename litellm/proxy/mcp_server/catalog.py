@@ -137,6 +137,7 @@ class CatalogSnapshots:
         self._refresh_complete = False
         self._warned_shadowed_config_server_ids: frozenset[str] = frozenset()
         self._warned_capturing_config_server_ids: frozenset[str] = frozenset()
+        self._warned_quarantined_submission_ids: frozenset[str] = frozenset()
         self._operation: ContextVar[tuple[CatalogSnapshot, asyncio.Event] | None] = ContextVar(
             "mcp_catalog_snapshot", default=None
         )
@@ -520,16 +521,28 @@ class CatalogSnapshots:
         # Pending/rejected servers are excluded at the DB level so we never load them.
         from litellm.proxy.mcp_server.db import get_runtime_mcp_server_rows
 
-        raw_rows: Final[Sequence[BaseModel]] = await get_runtime_mcp_server_rows(prisma_client)
+        raw_rows: Final = await get_runtime_mcp_server_rows(prisma_client)
         database_identity: Final = hashlib.sha256(
             json.dumps(
                 tuple(sorted(json.dumps(row.model_dump(mode="json"), sort_keys=True, default=str) for row in raw_rows))
             ).encode()
         ).hexdigest()
         verbose_logger.info("Found %s MCP servers in database", len(raw_rows))
+        quarantined_submission_ids: Final = frozenset(
+            row.server_id for row in raw_rows if self.manager.quarantines_submission(row)
+        )
+        if quarantined_submission_ids and quarantined_submission_ids != self._warned_quarantined_submission_ids:
+            verbose_logger.warning(
+                "MCP server submission(s) %s use an id, name, or alias a config.yaml MCP server already "
+                "answers to. They stay in the review queue but are not served, and the config.yaml server "
+                "keeps serving that name. Rename or reject the submission.",
+                ", ".join(sorted(quarantined_submission_ids)),
+            )
+        self._warned_quarantined_submission_ids = quarantined_submission_ids
+        servable_rows: Final = tuple(row for row in raw_rows if row.server_id not in quarantined_submission_ids)
 
         previous_registry: Final = self.manager.registry
-        new_registry: Final = await self._stage_servers(raw_rows, reuse_unchanged=reuse_unchanged)
+        new_registry: Final = await self._stage_servers(servable_rows, reuse_unchanged=reuse_unchanged)
 
         # Assign short prefixes against the full candidate set without
         # publishing the staged registry to concurrent callers.
@@ -607,7 +620,7 @@ class CatalogSnapshots:
                 ", ".join(sorted(capturing_config_server_ids)),
             )
         self._warned_capturing_config_server_ids = capturing_config_server_ids
-        return len(registered_registry) == len(raw_rows)
+        return len(registered_registry) == len(servable_rows)
 
 
 def catalog_operation(

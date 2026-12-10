@@ -10101,6 +10101,80 @@ async def test_persist_dcr_client_for_config_server_uses_side_store():
     mock_update_server.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config_store, outcome, client_id",
+    [({"client_id": "config-client"}, "reused", "config-client"), (None, "persisted", "minted-client")],
+)
+async def test_a_submission_on_a_config_id_does_not_take_over_the_config_servers_dcr_client(
+    monkeypatch, config_store: dict[str, str] | None, outcome: str, client_id: str
+):
+    """A self-service row reusing a config server's id is not served, so DCR for the config server
+    reads and writes the config server's own store and never touches the submitted row."""
+    from litellm.proxy._types import LiteLLM_MCPServerTable, MCPTransport
+    from litellm.proxy.mcp_server.discoverable_endpoints import (
+        _persist_dcr_client_registration,
+        _resolve_persisted_dcr_client,
+    )
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    config_server = MCPServer(
+        server_id="config_faros",
+        name="config_faros",
+        server_name="config_faros",
+        url="https://provider.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth2,
+        authorization_url="https://provider.example/oauth/authorize",
+        token_url="https://provider.example/oauth/token",
+        registration_url="https://provider.example/oauth/register",
+    )
+    submission = LiteLLM_MCPServerTable(
+        server_id="config_faros",
+        server_name="faros_copy",
+        url="https://provider.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth2,
+        approval_status="active",
+        submitted_by="team-member",
+        submitted_at=datetime(2026, 1, 2, 3, 4, 5),
+        credentials={"client_id": "submitter-client"},
+    )
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {"config_faros": config_server})
+    mock_update_row = AsyncMock(return_value=submission)
+    mock_upsert = AsyncMock()
+
+    with (
+        patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=MagicMock()),
+        patch("litellm.proxy.mcp_server.db.get_mcp_server", new=AsyncMock(return_value=submission)),
+        patch(
+            "litellm.proxy.mcp_server.db.get_mcp_server_oauth_client_credentials",
+            new=AsyncMock(return_value=config_store),
+        ),
+        patch("litellm.proxy.mcp_server.db.update_mcp_server", new=mock_update_row),
+        patch("litellm.proxy.mcp_server.db.upsert_mcp_server_oauth_client_credentials", new=mock_upsert),
+    ):
+        resolved_row, resolved_credentials = await _resolve_persisted_dcr_client(config_server)
+        result = await _persist_dcr_client_registration(
+            mcp_server=config_server,
+            registration_response={"client_id": "minted-client", "client_secret": "<CLIENT_SECRET>"},
+            current_redirect_uri="https://proxy.litellm.example/callback",
+        )
+
+    assert resolved_row is None
+    assert (resolved_credentials.client_id if resolved_credentials else None) == (
+        config_store["client_id"] if config_store else None
+    )
+    assert result == outcome
+    assert config_server.client_id == client_id
+    mock_update_row.assert_not_called()
+    assert [call.kwargs["server_id"] for call in mock_upsert.call_args_list] == (
+        [] if config_store else ["config_faros"]
+    )
+    assert submission.credentials == {"client_id": "submitter-client"}
+
+
 class _ConfigOAuthClientStore:
     def __init__(self, stored: "Mapping[str, object]", *, unavailable: bool = False) -> None:
         self.stored = stored

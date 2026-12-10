@@ -100,6 +100,7 @@ from litellm.proxy.mcp_server.operations import apply_display_name_overrides
 from litellm.proxy.mcp_server.tool_catalog_guard import apply_description_overrides
 from litellm.proxy.mcp_server.tool_outcome import TextResult
 from litellm.proxy.mcp_server.upstream import resolve_upstream_auth
+from litellm.proxy.mcp_server.utils import compute_short_server_prefix
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.integrations.slack_alerting import AlertType
@@ -9336,6 +9337,26 @@ class TestMCPServerManager:
         )
 
     @pytest.mark.asyncio
+    async def test_a_submission_on_a_config_id_does_not_grant_its_submitter_the_config_server(self):
+        from litellm.proxy import proxy_server as proxy_server_module
+        from litellm.proxy._types import UserAPIKeyAuth
+
+        cache = MagicMock()
+        cache.async_get_cache = AsyncMock(return_value=["docs", "submitted-server"])
+        manager = MCPServerManager()
+        manager.config_mcp_servers = {
+            "docs": MCPServer(server_id="docs", name="docs", server_name="docs", transport=MCPTransport.http)
+        }
+        manager.registry = {
+            "submitted-server": MCPServer(server_id="submitted-server", name="submitted", transport=MCPTransport.http)
+        }
+
+        with patch.object(proxy_server_module, "mcp_state_cache", cache):
+            result = await manager._get_active_submitted_mcp_server_ids_for_user(UserAPIKeyAuth(user_id="user-123"))
+
+        assert result == ["submitted-server"]
+
+    @pytest.mark.asyncio
     async def test_get_allowed_mcp_servers_fallback_keeps_submitted_byom_servers(self):
         from litellm.proxy import proxy_server as proxy_server_module
         from litellm.proxy._types import UserAPIKeyAuth
@@ -15388,6 +15409,133 @@ class TestConfigServerIdPinning:
 
         assert all("database entry takes precedence" not in m for m in caplog.messages)
         assert set(manager.get_registry()) == {"docs-prod-1", "db-uuid-1"}
+
+    @staticmethod
+    def _submitted_row(server_id: str, name: str, *, submitted: bool = True) -> LiteLLM_MCPServerTable:
+        return LiteLLM_MCPServerTable(
+            server_id=server_id,
+            server_name=name,
+            alias=name,
+            url=f"https://{server_id}.submitted.example.com/mcp",
+            transport=MCPTransport.http,
+            approval_status="active",
+            submitted_by="team-member" if submitted else None,
+            submitted_at=datetime(2026, 1, 2, 3, 4, 5) if submitted else None,
+            review_notes="looks good" if submitted else None,
+        )
+
+    @staticmethod
+    async def _reload_with_rows(manager: MCPServerManager, rows: list[LiteLLM_MCPServerTable]) -> MagicMock:
+        repository = MagicMock()
+        repository.table.find_many = AsyncMock(return_value=rows)
+
+        async def build(row: LiteLLM_MCPServerTable, **_: object) -> MCPServer:
+            return MCPServer(
+                server_id=row.server_id,
+                name=row.alias or row.server_id,
+                server_name=row.server_name,
+                alias=row.alias,
+                url=row.url,
+                transport=MCPTransport.http,
+            )
+
+        with (
+            patch(  # test-quality-ok: the db reload path has no seam but its own repository
+                "litellm.proxy.mcp_server.db.MCPServerRepository",
+                return_value=repository,
+            ),
+            patch(  # test-quality-ok: same, the prisma client is fetched inside the reload
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
+                return_value=MagicMock(),
+            ),
+            patch.object(manager, "build_mcp_server_from_table", new=build),
+        ):
+            await manager.reload_servers_from_database()
+        return repository
+
+    @pytest.mark.asyncio
+    async def test_a_stored_submission_on_a_config_id_is_held_back_and_the_config_server_keeps_serving(
+        self, config_only_mcp_manager_factory, caplog
+    ):
+        """A submission approved before the config entry existed must not take over that config
+        server's id at startup or on refresh. Its row and review record stay untouched in the db."""
+        manager = config_only_mcp_manager_factory()
+        await manager.load_servers_from_config(self._config(server_id="docs-prod-1"))
+        submission = self._submitted_row("docs-prod-1", "submitted_docs")
+        before = submission.model_dump()
+
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            repository = await self._reload_with_rows(manager, [submission])
+
+        assert manager.get_registry()["docs-prod-1"].url == "https://example.com/mcp"
+        assert manager.get_mcp_server_by_identifier("submitted_docs") is None
+        assert any("docs-prod-1" in m and "stay in the review queue but are not served" in m for m in caplog.messages)
+        assert all("database entry takes precedence" not in m for m in caplog.messages)
+        assert [call[0] for call in repository.table.method_calls] == ["find_many"]
+        assert submission.model_dump() == before
+
+    @pytest.mark.asyncio
+    async def test_a_config_entry_added_later_takes_back_its_name_on_the_next_refresh(
+        self, config_only_mcp_manager_factory
+    ):
+        manager = config_only_mcp_manager_factory()
+        submission = self._submitted_row("db-uuid-1", "docs_server")
+        await self._reload_with_rows(manager, [submission])
+        assert manager.get_registry()["db-uuid-1"].url == submission.url
+
+        await manager.load_servers_from_config(self._config(server_id="docs-prod-1"))
+        await self._reload_with_rows(manager, [submission])
+
+        assert set(manager.get_registry()) == {"docs-prod-1"}
+        assert manager.get_mcp_server_by_identifier("docs_server").server_id == "docs-prod-1"
+
+    @pytest.mark.asyncio
+    async def test_an_admin_created_row_on_a_config_id_keeps_its_precedence(self, config_only_mcp_manager_factory):
+        manager = config_only_mcp_manager_factory()
+        await manager.load_servers_from_config(self._config(server_id="docs-prod-1"))
+        admin_row = self._submitted_row("docs-prod-1", "admin_docs", submitted=False)
+
+        await self._reload_with_rows(manager, [admin_row])
+
+        assert manager.get_registry()["docs-prod-1"].url == admin_row.url
+
+    @pytest.mark.parametrize(
+        "submitted_name, held_back",
+        [
+            ("docs_server", True),
+            ("Docs_Server", True),
+            ("docs server", True),
+            (compute_short_server_prefix("docs-prod-1"), True),
+            ("docs-server", False),
+            ("docs_server_2", False),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_only_spellings_clients_route_by_are_held_back(
+        self, config_only_mcp_manager_factory, submitted_name: str, held_back: bool
+    ):
+        """Scoping compares names case-insensitively and tool prefixes compare them with spaces as
+        underscores. A spelling neither comparison maps onto the config name stays servable."""
+        manager = config_only_mcp_manager_factory()
+        await manager.load_servers_from_config(self._config(server_id="docs-prod-1"))
+        submission = self._submitted_row("db-uuid-1", submitted_name)
+
+        await self._reload_with_rows(manager, [submission])
+
+        assert manager.quarantines_submission(submission) is held_back
+        assert ("db-uuid-1" in manager.get_registry()) is not held_back
+        assert manager.get_registry()["docs-prod-1"].url == "https://example.com/mcp"
+
+    @pytest.mark.asyncio
+    async def test_a_held_back_submission_is_not_added_by_an_incremental_write(self, config_only_mcp_manager_factory):
+        manager = config_only_mcp_manager_factory()
+        await manager.load_servers_from_config(self._config(server_id="docs-prod-1"))
+        submission = self._submitted_row("db-uuid-1", "docs_server")
+
+        await manager.add_server(submission)
+        await manager.update_server(submission)
+
+        assert set(manager.get_registry()) == {"docs-prod-1"}
 
     @pytest.mark.asyncio
     async def test_pinned_id_matching_another_entrys_server_name_is_rejected(self, config_only_mcp_manager_factory):
@@ -23697,9 +23845,7 @@ def test_the_debug_registry_dump_hides_the_credentials_of_a_servers_profiles(sec
         pytest.param("upstream_unavailable", "upstream_unavailable", id="token-endpoint-down"),
     ],
 )
-async def test_a_profile_token_failure_reports_none_or_the_cred_error_tag(
-    outcome: str, expected: str | None
-) -> None:
+async def test_a_profile_token_failure_reports_none_or_the_cred_error_tag(outcome: str, expected: str | None) -> None:
     from litellm.proxy.mcp_server.outbound_credentials.httpx_auth import StaticHeaderAuth
     from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
     from litellm.proxy.mcp_server.outbound_credentials.types import CredError

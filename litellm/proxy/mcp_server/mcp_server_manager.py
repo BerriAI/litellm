@@ -743,6 +743,32 @@ def _reject_config_server_id_collision(
         )
 
 
+class _SubmittedServerIdentity(Protocol):
+    @property
+    def server_id(self) -> str: ...
+
+    @property
+    def server_name(self) -> str | None: ...
+
+    @property
+    def alias(self) -> str | None: ...
+
+    @property
+    def submitted_at(self) -> datetime.datetime | None: ...
+
+
+def _routing_spellings(*identifiers: str | None) -> frozenset[tuple[Literal["scope", "tool_prefix"], str]]:
+    """The keys a client reaches a server by: ``server_answers_to`` (``/mcp/<name>`` scoping) compares
+    names case-insensitively, and tool prefixes compare them after ``normalize_server_name``."""
+    chosen: Final = tuple(identifier for identifier in identifiers if identifier)
+    return frozenset(
+        chain(
+            (("scope", identifier.lower()) for identifier in chosen),
+            (("tool_prefix", normalize_server_name(identifier)) for identifier in chosen),
+        )
+    )
+
+
 def _uses_issuer_anchor(manual_issuer: str | None, is_discovery_auth_type: bool) -> bool:
     """Whether the endpoints are authoritatively anchored to an admin-pinned issuer (RFC 8414 §3.3).
 
@@ -2796,8 +2822,34 @@ class MCPServerManager:
         Config servers are rowless and persistent, so their DCR client belongs in the server-scoped
         store; a rowless server that is NOT config-declared is a throwaway temp/session server whose
         client must not be persisted. This never overrides the row-existence check: a server that has
-        a LiteLLM_MCPServerTable row is always resolved to that row first."""
+        a LiteLLM_MCPServerTable row is always resolved to that row first, unless that row is a
+        submission ``quarantines_submission`` holds back."""
         return server_id in self.config_mcp_servers
+
+    def config_server_claiming(self, *identifiers: str | None) -> MCPServer | None:
+        """The config.yaml server that already answers to one of ``identifiers`` (a database server's
+        id, server_name and alias) under a spelling clients route by, else ``None``."""
+        claimed: Final = _routing_spellings(*identifiers)
+        return next(
+            (
+                server
+                for server in self.config_mcp_servers.values()
+                if claimed & _routing_spellings(*iter_known_server_prefixes(server))
+            ),
+            None,
+        )
+
+    def quarantines_submission(self, row: _SubmittedServerIdentity) -> bool:
+        """True for a self-service submission whose id, name or alias a config.yaml server answers to.
+        The row and its review record stay in the database, but the registry never serves it and a
+        credential lookup for the config server's id never resolves to it, so the config server keeps
+        serving. Admin-created rows keep their existing precedence over config.yaml."""
+        return row.submitted_at is not None and (
+            self.config_server_claiming(row.server_id, row.server_name, row.alias) is not None
+        )
+
+    def _serves_row(self, row: LiteLLM_MCPServerTable) -> bool:
+        return row.approval_status in (None, "active", "approved") and not self.quarantines_submission(row)
 
     async def load_servers_from_config(
         self,
@@ -3735,7 +3787,7 @@ class MCPServerManager:
         # subprocesses). Match the eligibility set used by the bulk DB
         # filter in reload_servers_from_database() — NULL is legacy and
         # "approved" is a legacy alias for "active".
-        if mcp_server.approval_status not in (None, "active", "approved"):
+        if not self._serves_row(mcp_server):
             return
         try:
             if mcp_server.server_id not in self.registry:
@@ -3763,7 +3815,7 @@ class MCPServerManager:
         # If a previously-active server has been moved out of the active
         # state, evict any stale registry entry so subsequent tool calls and
         # health probes can't reach it.
-        if mcp_server.approval_status not in (None, "active", "approved"):
+        if not self._serves_row(mcp_server):
             evicted = self.registry.pop(mcp_server.server_id, None)
             if evicted is None and mcp_server.server_name:
                 evicted = self.registry.pop(mcp_server.server_name, None)
@@ -3872,7 +3924,11 @@ class MCPServerManager:
             except Exception as e:  # noqa: BLE001
                 verbose_logger.warning("Failed to write BYOM submitted MCP server cache: %s", e)
 
-        return [server_id for server_id in submitted_server_ids if self.get_mcp_server_by_id(server_id) is not None]
+        return [
+            server_id
+            for server_id in submitted_server_ids
+            if server_id not in self.config_mcp_servers and self.get_mcp_server_by_id(server_id) is not None
+        ]
 
     async def operator_open_server_ids(
         self,

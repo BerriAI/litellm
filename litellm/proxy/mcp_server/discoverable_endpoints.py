@@ -1837,10 +1837,12 @@ async def _resolve_persisted_dcr_client(
     always resolved to that row and the store is never consulted for a server that has a row, so a
     caller-chosen server_id colliding with a config-declared server cannot inherit that config
     server's client, and a row that exists but carries no usable client_id yields (row, None) rather
-    than a store fallback. Second, among rowless servers: a config-declared server keeps its client in
-    the server-scoped store, while a rowless non-config server is a throwaway temp/session server with
-    no persisted client. Returns (row_or_None, credentials_or_None); the row is only needed by the
-    reuse path to refresh the registry for a DB-declared server."""
+    than a store fallback. A submission the manager quarantines for reusing a config server's name
+    counts as no row, so the config server keeps its own client. Second, among rowless servers: a
+    config-declared server keeps its client in the server-scoped store, while a rowless non-config
+    server is a throwaway temp/session server with no persisted client. Returns (row_or_None,
+    credentials_or_None); the row is only needed by the reuse path to refresh the registry for a
+    DB-declared server."""
     from litellm.proxy.mcp_server.db import get_mcp_server  # noqa: PLC0415  # avoids circular import
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # avoids circular import
         global_mcp_server_manager,
@@ -1860,7 +1862,7 @@ async def _resolve_persisted_dcr_client(
         )
         return None, None
 
-    if row is not None:
+    if row is not None and not global_mcp_server_manager.quarantines_submission(row):
         if row.url != mcp_server.url or (row.issuer and mcp_server.issuer and row.issuer != mcp_server.issuer):
             return row, None
         credentials: Final = _get_persisted_dcr_credentials(row.credentials)
@@ -2060,6 +2062,22 @@ async def _persist_dcr_client_registration(
         stamped_flow: Final[Literal["authorization_code"] | None] = (
             None if mcp_server.is_client_forwarded_token else "authorization_code"
         )
+        if stored is None and global_mcp_server_manager.is_config_declared_server(mcp_server.server_id):
+            if replace_stale_client:
+                await upsert_mcp_server_oauth_client_credentials(
+                    prisma_client=prisma_client,
+                    server_id=mcp_server.server_id,
+                    credentials=credentials,
+                )
+            elif not await create_mcp_server_oauth_client_credentials_if_absent(
+                prisma_client=prisma_client,
+                server_id=mcp_server.server_id,
+                credentials=credentials,
+            ):
+                winner: Final = await _load_store_dcr_credentials(mcp_server, raise_on_error=True)
+                return "reused" if winner and _apply_persisted_dcr_credentials(mcp_server, winner) else "failed"
+            _apply_persisted_dcr_credentials(mcp_server, _PersistedDcrCredentials.model_validate(credentials))
+            return "persisted"
         updated_row: Final = await update_mcp_server(
             prisma_client=prisma_client,
             data=(
@@ -2091,20 +2109,6 @@ async def _persist_dcr_client_registration(
                 if await _reuse_persisted_dcr_client_if_available(mcp_server, current_redirect_uri)
                 else "failed"
             )
-        if global_mcp_server_manager.is_config_declared_server(mcp_server.server_id):
-            if replace_stale_client:
-                await upsert_mcp_server_oauth_client_credentials(
-                    prisma_client=prisma_client,
-                    server_id=mcp_server.server_id,
-                    credentials=credentials,
-                )
-            elif not await create_mcp_server_oauth_client_credentials_if_absent(
-                prisma_client=prisma_client,
-                server_id=mcp_server.server_id,
-                credentials=credentials,
-            ):
-                winner: Final = await _load_store_dcr_credentials(mcp_server, raise_on_error=True)
-                return "reused" if winner and _apply_persisted_dcr_credentials(mcp_server, winner) else "failed"
         _apply_persisted_dcr_credentials(mcp_server, _PersistedDcrCredentials.model_validate(credentials))
         return "persisted"
     except Exception as exc:  # noqa: BLE001
