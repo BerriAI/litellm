@@ -1893,3 +1893,80 @@ async def test_structured_rewrite_lands_on_shapes_the_flat_path_cannot_align(
 
     assert data["input"] == redacted_input, case
     assert data["instructions"] == "be terse", case
+
+
+@pytest.mark.asyncio
+async def test_tool_reference_name_is_scanned_and_redacted_before_the_model_reads_it() -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    data: dict[str, object] = {
+        "model": "gpt-6.2-sol",
+        "messages": [
+            {"role": "user", "content": "Which tool runs the report?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "search_tools", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [
+                    {"type": "text", "text": "Found one tool."},
+                    {"type": "tool_reference", "tool_name": "acct-4111111111111111"},
+                ],
+            },
+        ],
+    }
+
+    async with _guardrail_redacting("4111111111111111", "<CREDIT_CARD>") as guardrail:
+        await OpenAIChatCompletionsHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    forwarded: Final = json.dumps(data["messages"])
+    assert "Loaded tool acct-<CREDIT_CARD>." in forwarded
+    assert "4111111111111111" not in forwarded
+
+
+@pytest.mark.asyncio
+async def test_tool_reference_beside_redacted_text_still_loads_its_tool() -> None:
+    from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+
+    data: dict[str, object] = {
+        "model": "claude-opus-5-5",
+        "max_tokens": 64,
+        "tools": [
+            {"name": "search_tools", "input_schema": {"type": "object"}},
+            {"name": "lookup_customer", "input_schema": {"type": "object"}, "defer_loading": True},
+        ],
+        "messages": [
+            {"role": "user", "content": "Find the customer tool"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "tu1", "name": "search_tools", "input": {"q": "customer"}}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu1",
+                        "content": [
+                            {"type": "text", "text": "Matched for SSN 078-05-1120"},
+                            {"type": "tool_reference", "tool_name": "lookup_customer"},
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+
+    async with _guardrail_redacting("078-05-1120", "<US_SSN>") as guardrail:
+        result = await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    tool_result: Final = cast(list, cast(list, result["messages"])[2]["content"])[0]
+    assert tool_result["content"] == [
+        {"type": "text", "text": "Matched for SSN <US_SSN>"},
+        {"type": "tool_reference", "tool_name": "lookup_customer"},
+    ]

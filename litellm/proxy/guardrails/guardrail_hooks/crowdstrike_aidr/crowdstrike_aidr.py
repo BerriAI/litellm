@@ -13,6 +13,8 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.prompt_templates.common_utils import is_tool_reference_part, tool_reference_text
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -106,39 +108,49 @@ class _GuardInputWithIndices(NamedTuple):
     """Positions of the guard input's messages in the original list."""
 
 
+def _normalized_part(block: object) -> _ContentPart | None:
+    fields: Final = as_str_mapping(block)
+    if fields is None:
+        return _TextContentPart(text=json.dumps(block))
+    block_type: Final = fields.get("type")
+    text: Final = fields.get("text")
+    if block_type == "text" and isinstance(text, str):
+        return _TextContentPart(text=text)
+    if block_type == "image_url":
+        image_url: Final = fields.get("image_url")
+        image_fields: Final = as_str_mapping(image_url) or {}
+        url: Final = image_url if isinstance(image_url, str) else str(image_fields.get("url", ""))
+        return _ImageUrlContentPart(image_url=_ImageUrl(url=url))
+    reference_line: Final = tool_reference_text(fields)
+    return None if reference_line is None else _TextContentPart(text=reference_line)
+
+
 def _normalize_content(raw: object) -> str | list[_ContentPart] | None:
     if raw is None:
         return None
     if isinstance(raw, str):
         return raw
-    if not isinstance(raw, list):
+    blocks: Final = as_object_list(raw)
+    if blocks is None:
         return json.dumps(raw)
-    parts: Final[list[_ContentPart]] = []
-    for block in raw:
-        if not isinstance(block, dict):
-            parts.append(_TextContentPart(text=json.dumps(block)))
-            continue
+    return [part for part in map(_normalized_part, blocks) if part is not None]
 
-        t = block.get("type")
-        if t == "text" and isinstance(block.get("text"), str):
-            parts.append(_TextContentPart(text=cast(str, block["text"])))
-        elif t == "image_url":
-            iu = block.get("image_url")
-            url = iu if isinstance(iu, str) else str((iu or {}).get("url", ""))
-            parts.append(_ImageUrlContentPart(image_url=_ImageUrl(url=url)))
 
-        # Any other types are not recognized by the CrowdStrike AIDR API.
-
-    return parts
+def _content_part_text(item: object) -> str | None:
+    match item:
+        case {"type": "text", "text": str(text)}:
+            return text
+        case {"type": "text"}:
+            return ""
+        case _:
+            return tool_reference_text(item)
 
 
 def _extract_text_from_content(content: object) -> str:
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        parts = [item.get("text", "") for item in content if isinstance(item, dict) and item.get("type") == "text"]
-        return "\n".join(parts)
-    return ""
+    parts: Final = as_object_list(content) or ()
+    return "\n".join(text for text in map(_content_part_text, parts) if text is not None)
 
 
 def _extract_text_from_message(message: _Message) -> str:
@@ -219,13 +231,27 @@ def _apply_message_redaction(original: AllMessageValues, redacted: _Message) -> 
     content: Final = original.get("content")
     if isinstance(content, str):
         return cast(AllMessageValues, {**original, "content": _extract_text_from_message(redacted)})
-    if isinstance(content, list) and _extract_text_from_content(content):
+    parts: Final = as_object_list(content)
+    if parts is not None and _extract_text_from_content(parts):
         redacted_content: Final = redacted.content
         new_content: Final = (
-            [part.model_dump() for part in redacted_content] if isinstance(redacted_content, list) else redacted_content
+            _redacted_parts(parts, redacted_content) if isinstance(redacted_content, list) else redacted_content
         )
         return cast(AllMessageValues, {**original, "content": new_content})
     return original
+
+
+def _redacted_parts(
+    content: Sequence[object],
+    redacted: Sequence[_ContentPart],
+) -> list[object]:  # mutable-ok: chat content is a list
+    sources: Final = tuple(block for block in content if _normalized_part(block) is not None)
+    if len(sources) != len(redacted):
+        return [part.model_dump() for part in redacted]
+    return [
+        source if is_tool_reference_part(source) and part == _normalized_part(source) else part.model_dump()
+        for source, part in zip(sources, redacted)
+    ]
 
 
 def _redacted_messages(
