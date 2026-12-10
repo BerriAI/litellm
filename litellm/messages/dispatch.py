@@ -238,15 +238,24 @@ async def _python_anthropic_messages(*args: object, **kwargs: object) -> Message
     return await _PYTHON_AMESSAGES(*args, **kwargs)
 
 
+def _positionals_as_keywords(
+    legacy: inspect.Signature, args: tuple[object, ...], kwargs: Mapping[str, object]
+) -> tuple[tuple[object, ...], Mapping[str, object]]:
+    if not args or bind(legacy, args, kwargs) is None:
+        return args, kwargs
+    return (), {**legacy.bind_partial(*args).arguments, **kwargs}
+
+
 def anthropic_messages_handler(
     *args: object,
     **kwargs: object,  # kwargs-ok: preserve the public Anthropic Messages call shape
 ) -> MessagesResult | Coroutine[object, object, MessagesResult]:
     if _FLAG.requested(kwargs):
         return anthropic_messages(**_FLAG.keywords(args, kwargs))
+    call_args, call_kwargs = _positionals_as_keywords(_MESSAGES, args, _FLAG.dropped(kwargs))
     return _DISPATCH.run(
-        args,
-        _FLAG.dropped(kwargs),
+        call_args,
+        call_kwargs,
         python=_python_messages_handler,
         binding=NATIVE_MESSAGES,
         native=native_call_hook,
@@ -254,9 +263,10 @@ def anthropic_messages_handler(
 
 
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
+    call_args, call_kwargs = _positionals_as_keywords(_AMESSAGES, args, _FLAG.dropped(kwargs))
     return await _ADISPATCH.arun(
-        args,
-        _FLAG.dropped(kwargs),
+        call_args,
+        call_kwargs,
         python=_python_anthropic_messages,
         binding=NATIVE_AMESSAGES,
         native=native_acall_hook,

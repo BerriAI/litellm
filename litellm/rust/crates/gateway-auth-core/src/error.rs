@@ -32,6 +32,15 @@ pub enum Error {
     /// A host step raised. The host keeps that failure and surfaces it, so the core never renders this.
     #[error("the auth host failed a step")]
     HostFailed,
+    #[error("authentication database is unavailable")]
+    DatabaseUnavailable,
+    /// The database was unavailable for the read of the key the request presented, so nothing
+    /// says whose it is. A host whose operator allows requests then serves the request as
+    /// [`crate::Caller::database_unavailable`].
+    #[error("authentication database is unavailable, so the presented key was not read")]
+    KeyUnread,
+    #[error("authentication database read failed")]
+    DatabaseFault,
     /// The host holds what a step asked for and does not serve it, so its caller answers the
     /// request another way. No read treats it as absent.
     #[error("the auth host does not serve this request")]
@@ -45,7 +54,12 @@ impl Error {
         read: Result<Option<T>, Self>,
     ) -> Result<Option<T>, Self> {
         match read {
-            Err(Self::NeedsPython) => Err(Self::NeedsPython),
+            Err(
+                error @ (Self::NeedsPython
+                | Self::DatabaseUnavailable
+                | Self::KeyUnread
+                | Self::DatabaseFault),
+            ) => Err(error),
             read => Ok(read.ok().flatten()),
         }
     }
@@ -53,7 +67,11 @@ impl Error {
     /// The host could not answer, so the caller surfaces the host's own failure instead of a denial.
     pub fn is_host_failure(&self) -> bool {
         match self {
-            Self::HostFailed | Self::NeedsPython => true,
+            Self::DatabaseUnavailable
+            | Self::KeyUnread
+            | Self::DatabaseFault
+            | Self::HostFailed
+            | Self::NeedsPython => true,
             Self::PremiumRequired(_)
             | Self::Key(_)
             | Self::Jwt(_)
@@ -68,7 +86,12 @@ impl Error {
             Self::PremiumRequired(_) | Self::EndUserBudgetExceeded(_) => true,
             Self::Key(denial) => denial.failed_authentication(),
             Self::Jwt(denial) => denial.failed_authentication(),
-            Self::BudgetExceeded(_) | Self::HostFailed | Self::NeedsPython => false,
+            Self::BudgetExceeded(_)
+            | Self::DatabaseUnavailable
+            | Self::KeyUnread
+            | Self::DatabaseFault
+            | Self::HostFailed
+            | Self::NeedsPython => false,
         }
     }
 

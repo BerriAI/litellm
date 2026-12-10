@@ -40,7 +40,7 @@ use super::{
 use litellm_inference::{
     caching::{CacheRequest, CallCache},
     context::CallContext,
-    outbound::{raw_leaf_body, serialized_outbound_request},
+    outbound::{ExchangeObserver, TimedExchange, raw_leaf_body, serialized_outbound_request},
 };
 
 pub(super) async fn lookup_cached_response(
@@ -208,7 +208,14 @@ pub(super) async fn execute(
     let (output, source) = match hit {
         Some(hit) => hit,
         None => (
-            call_provider(&route.http, route.transport.as_deref(), request, context).await?,
+            call_provider(
+                &route.http,
+                route.transport.as_deref(),
+                route.exchanges.as_deref(),
+                request,
+                context,
+            )
+            .await?,
             ResultSource::Provider,
         ),
     };
@@ -283,14 +290,18 @@ enum Upstream {
 async fn call_provider(
     http: &litellm_http::Client,
     transport: Option<&dyn Transport>,
+    exchanges: Option<&dyn ExchangeObserver>,
     request: ProviderCall,
     context: &CallContext<'_, impl Interceptors<Error>>,
 ) -> Result<MessagesCallResponse, Error> {
     let timeout = request
         .timeout
         .unwrap_or(Duration::from_secs(MESSAGES_TIMEOUT_SECS));
-    let (upstream, sent_body) =
-        send_recovering(http, transport, &request, timeout, context).await?;
+    let Sent {
+        upstream,
+        body: sent_body,
+        exchange,
+    } = send_recovering(http, transport, exchanges, &request, timeout, context).await?;
     let response = match upstream {
         Upstream::Native(response) => response,
         Upstream::Hosted(response) => {
@@ -315,6 +326,7 @@ async fn call_provider(
         streamed: stream,
     };
     if stream {
+        drop(exchange);
         context
             .raw_response_received(RawResponse::new(String::new()).with_head(head))
             .await?;
@@ -334,6 +346,7 @@ async fn call_provider(
     }
     let status = head.status;
     let text = read_body(response, timeout).await?;
+    drop(exchange);
     log_response_body(&text);
     context
         .raw_response_received(RawResponse::new(text.clone()).with_head(head))
@@ -450,18 +463,29 @@ fn unsendable_url(provider: MessagesProvider, url: &str) -> Option<UnsendableUrl
         .flatten()
 }
 
-async fn send_recovering(
+/// The provider's answer to the exchange the call keeps, the body sent for it, and that exchange's
+/// timing while its answer is still being read.
+struct Sent<'a> {
+    upstream: Upstream,
+    body: Bytes,
+    exchange: Option<TimedExchange<'a>>,
+}
+
+async fn send_recovering<'a>(
     http: &litellm_http::Client,
     transport: Option<&dyn Transport>,
+    exchanges: Option<&'a dyn ExchangeObserver>,
     request: &ProviderCall,
     timeout: Duration,
     context: &CallContext<'_, impl Interceptors<Error>>,
-) -> Result<(Upstream, Bytes), Error> {
+) -> Result<Sent<'a>, Error> {
     let config = request.provider.config();
     let mut body = std::borrow::Cow::Borrowed(&request.wire.body);
     let mut attempt = 1;
+    let mut send_attempt: usize = 0;
     let mut recovered: Vec<(u16, String)> = Vec::new();
     loop {
+        send_attempt += 1;
         log_request_body(request.provider.as_str(), request.stream, &body);
         if let Some(value) = &request.unencodable_request_header {
             return Err(Error::transport(UnencodableHeader::Sent(value.clone())));
@@ -487,6 +511,9 @@ async fn send_recovering(
             signer: request.signer.clone(),
         };
         let sent_body = raw_leaf_body(&body)?;
+        let exchange = exchanges
+            .filter(|_| transport.is_none())
+            .map(TimedExchange::start);
         let response = match transport {
             None => Upstream::Native(
                 send(
@@ -523,7 +550,11 @@ async fn send_recovering(
         }
         let failure = match response {
             Upstream::Native(response) if response.status().is_success() => {
-                return Ok((Upstream::Native(response), sent_body));
+                return Ok(Sent {
+                    upstream: Upstream::Native(response),
+                    body: sent_body,
+                    exchange,
+                });
             }
             Upstream::Native(response) => {
                 provider_failure(response, timeout, request.stream).await?
@@ -541,8 +572,15 @@ async fn send_recovering(
                     raised: Some(error),
                 }
             }
-            hosted @ Upstream::Hosted(_) => return Ok((hosted, sent_body)),
+            hosted @ Upstream::Hosted(_) => {
+                return Ok(Sent {
+                    upstream: hosted,
+                    body: sent_body,
+                    exchange,
+                });
+            }
         };
+        drop(exchange);
         if let Some(fallback) = request.native_output_fallback.as_ref().filter(|_| {
             config.retries_without_native_output(
                 failure.status,
@@ -551,8 +589,25 @@ async fn send_recovering(
                 &request.identity.model,
             )
         }) {
+            let failed_attempt = send_attempt;
+            let trigger = "native_output_rebuild".to_owned();
+            let recovered_error = build_recovered_provider_error(
+                failed_attempt,
+                failure.status,
+                &failure.text,
+                trigger.clone(),
+            );
+            tracing::warn!(
+                status = failure.status,
+                trigger = %trigger,
+                model = %request.identity.model,
+                attempt = failed_attempt + 1,
+                max_attempts = MESSAGES_HTTP_ERROR_ATTEMPTS,
+                "Anthropic /v1/messages: retrying after a recoverable HTTP error"
+            );
             let rebuilt = fallback.body(config)?;
-            let replayed = replayed_recoveries(config, rebuilt, &recovered, request);
+            let mut replayed = replayed_recoveries(config, rebuilt, &recovered, request);
+            replayed.recovered_error = Some(recovered_error);
             body = std::borrow::Cow::Owned(replayed.body.clone());
             context.provider_request_retried(replayed).await?;
             continue;
@@ -567,16 +622,95 @@ async fn send_recovering(
                 &request.transform_context,
             )
         };
-        let Some(retried) = retried else {
+        let Some(mut retried) = retried else {
             return Err(failure.into());
         };
+        let failed_attempt = send_attempt;
         attempt += 1;
         recovered.push((failure.status, failure.text.clone()));
-        tracing::debug!(
-            "Anthropic /v1/messages: retrying after a recoverable HTTP error (attempt {attempt}/{MESSAGES_HTTP_ERROR_ATTEMPTS})."
+        let trigger = recovery_trigger(&retried.reasons);
+        retried.recovered_error = Some(build_recovered_provider_error(
+            failed_attempt,
+            failure.status,
+            &failure.text,
+            trigger.clone(),
+        ));
+        tracing::warn!(
+            status = failure.status,
+            trigger = %trigger,
+            model = %request.identity.model,
+            attempt = failed_attempt + 1,
+            max_attempts = MESSAGES_HTTP_ERROR_ATTEMPTS,
+            "Anthropic /v1/messages: retrying after a recoverable HTTP error"
         );
         body = std::borrow::Cow::Owned(retried.body.clone());
         context.provider_request_retried(retried).await?;
+    }
+}
+
+fn recovery_trigger(reasons: &[litellm_host::interceptors::RetryReason]) -> String {
+    let names: Vec<&'static str> = reasons
+        .iter()
+        .map(|reason| match reason {
+            litellm_host::interceptors::RetryReason::ThinkingSignature => "thinking_strip",
+            litellm_host::interceptors::RetryReason::ToolUseIdRename => "tool_use_id_rename",
+            litellm_host::interceptors::RetryReason::StrictTools { .. } => "strict_tools_drop",
+        })
+        .collect();
+    if names.is_empty() {
+        "http_error_retry".to_owned()
+    } else {
+        names.join(",")
+    }
+}
+
+fn build_recovered_provider_error(
+    attempt: usize,
+    status_code: u16,
+    raw_text: &str,
+    trigger: String,
+) -> litellm_host::interceptors::RecoveredProviderError {
+    let parsed: Option<Value> = serde_json::from_str(raw_text).ok();
+    let (error_type, error_message) = parsed
+        .as_ref()
+        .and_then(Value::as_object)
+        .map(|obj| {
+            if let Some(nested) = obj.get("error").and_then(Value::as_object) {
+                let err_type = nested
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let err_msg = nested
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw_text)
+                    .to_owned();
+                (err_type, err_msg)
+            } else {
+                let err_type = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && *s != "error")
+                    .map(str::to_owned);
+                let err_msg = obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw_text)
+                    .to_owned();
+                (err_type, err_msg)
+            }
+        })
+        .unwrap_or_else(|| (None, raw_text.to_owned()));
+    let truncated_message: String = error_message.chars().take(1000).collect();
+    litellm_host::interceptors::RecoveredProviderError {
+        attempt,
+        status_code,
+        trigger,
+        error_type,
+        error_message: truncated_message,
     }
 }
 
@@ -590,6 +724,7 @@ fn replayed_recoveries(
         litellm_host::interceptors::RetriedRequest {
             reasons: Vec::new(),
             body: rebuilt,
+            recovered_error: None,
         },
         |replayed, (status, text)| match config.retry_after_http_error(
             *status,
@@ -604,6 +739,7 @@ fn replayed_recoveries(
                     .chain(retried.reasons)
                     .collect(),
                 body: retried.body,
+                recovered_error: None,
             },
             None => replayed,
         },

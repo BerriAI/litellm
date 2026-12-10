@@ -24,6 +24,14 @@ class SemanticCacheScope(str, Enum):
     END_USER = "end_user"
 
 
+class ExactCacheScope(str, Enum):
+    KEY = "key"
+    TEAM = "team"
+
+
+EXACT_CACHE_SCOPE_PARAM: Final = "exact_cache_scope"
+
+
 CachingSupportedCallTypes = Literal[
     "completion",
     "acompletion",
@@ -159,3 +167,4 @@ class CachedEmbedding(TypedDict):
     prompt_tokens: ReadOnly[int | None]
     prompt_tokens_details: ReadOnly[dict | None]
     format_version: ReadOnly[int]
+    litellm_model_prefix: ReadOnly[str | None]

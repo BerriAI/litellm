@@ -5,15 +5,15 @@ Tests for Gemini (Veo) video generation transformation.
 import io
 import json
 import os
-from unittest.mock import MagicMock, Mock, patch
 from typing import Final
+from unittest.mock import MagicMock, Mock, patch
 
 import httpx
 import pytest
-from litellm.exceptions import UnsupportedParamsError
 
+from litellm.cost.video.pricing import video_generation_cost
+from litellm.exceptions import UnsupportedParamsError
 from litellm.llms.gemini.videos.transformation import GeminiVideoConfig
-from litellm.llms.openai.cost_calculation import video_generation_cost
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.videos.main import VideoObject
 
