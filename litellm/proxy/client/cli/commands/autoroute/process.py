@@ -171,7 +171,8 @@ def terminate(pid: int, grace_period: float = 5.0) -> None:
         deadline: Final = time.monotonic() + grace_period
         while time.monotonic() < deadline and is_running(pid):
             time.sleep(0.2)
-        _signal_proxy(pid, signal.SIGKILL)
+        if is_running(pid):
+            _signal_proxy(pid, signal.SIGKILL)
 
 
 def stream_log(log_path: Path, stop_event: threading.Event) -> None:

@@ -93,6 +93,27 @@ def test_terminate_signals_the_proxy_group_only_when_the_proxy_leads_one(monkeyp
     ]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_terminate_does_not_escalate_once_the_proxy_has_stopped(monkeypatch):
+    sent: list[int] = []
+
+    def _killpg(_pgid: int, sig: int) -> None:
+        if signal.SIGTERM in sent:
+            raise ProcessLookupError
+        sent.append(sig)
+
+    def _kill(_pid: int, sig: int) -> None:
+        sent.append(sig)
+        raise ProcessLookupError
+
+    monkeypatch.setattr(process_module.os, "killpg", _killpg)
+    monkeypatch.setattr(process_module.os, "kill", _kill)
+
+    terminate(4242, grace_period=5)
+
+    assert [sig for sig in sent if sig != 0] == [signal.SIGTERM]
+
+
 class TestPidRecordRoundTrip:
     def test_write_then_read_round_trips(self, tmp_path):
         path = tmp_path / "pid.json"
