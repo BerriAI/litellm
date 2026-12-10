@@ -7,6 +7,7 @@ enterprise (premium) license check, but should still be applied so that
 users can intentionally clear previously-set fields.
 """
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
