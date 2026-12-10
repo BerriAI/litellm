@@ -733,6 +733,33 @@ def test_upstream_failure_headers_match_the_python_clients_rebuilt_response(
     assert dict(_get_response_headers(mapped) or {}) == expected
 
 
+_SENT_KEY: Final = "sk-ant-sent-key-0123456789"
+
+
+@pytest.mark.parametrize(
+    ("credentials", "echo"),
+    [
+        ({"api_key": _SENT_KEY}, f"invalid x-api-key {_SENT_KEY}"),
+        ({"headers": {"x-api-key": _SENT_KEY}}, f"invalid x-api-key {_SENT_KEY}"),
+        ({"extra_headers": {"Authorization": f"Bearer {_SENT_KEY}"}}, f"invalid token {_SENT_KEY}"),
+        ({}, f"rejected key={_SENT_KEY}"),
+    ],
+)
+def test_upstream_failure_masks_the_key_the_call_sent(credentials: Mapping[str, object], echo: str) -> None:
+    from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers
+
+    body: Final = json.dumps({"type": "error", "error": {"type": "authentication_error", "message": echo}})
+    upstream: Final = ValueError(401, body)
+    upstream.headers = [("content-type", "application/json")]  # pyright: ignore[reportAttributeAccessIssue]  # set by the native host
+
+    mapped: Final = messages_host.map_failure(upstream, {"model": _ADAPTIVE_OPUS, **credentials}, "anthropic")
+
+    assert isinstance(mapped, litellm.AuthenticationError)
+    assert _SENT_KEY not in str(mapped)
+    assert "[REDACTED_API_KEY]" in str(mapped)
+    assert dict(_get_response_headers(mapped) or {})["content-length"] == str(len(body.encode()))
+
+
 @pytest.mark.parametrize("status", [200, 500])
 def test_upstream_failure_without_wire_headers_states_no_headers(status: int) -> None:
     from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers

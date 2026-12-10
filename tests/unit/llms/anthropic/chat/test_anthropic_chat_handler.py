@@ -4845,6 +4845,39 @@ async def test_acompletion_error_exposes_the_anthropic_reply(stream: bool):
     _assert_exposes_anthropic_rejection(caught.value)
 
 
+_LATIN1_REJECTION: Final = '{"type":"error","error":{"type":"invalid_request_error","message":"Café bad"}}'
+
+
+async def _complete_against(transport: httpx.MockTransport, stream: bool, is_async: bool) -> None:
+    call: Final = {
+        "model": "anthropic/claude-sonnet-4-5",
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_key": _ANTHROPIC_WIRE_SECRET,
+        "stream": stream,
+    }
+    if is_async:
+        await litellm.acompletion(**call, client=AsyncHTTPHandler(transport=transport))
+    litellm.completion(**call, client=HTTPHandler(client=httpx.Client(transport=transport)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_an_error_body_reads_by_its_declared_charset_streamed_or_not(stream: bool, is_async: bool):
+    transport: Final = httpx.MockTransport(
+        lambda _request: httpx.Response(
+            400,
+            content=_LATIN1_REJECTION.encode("latin-1"),
+            headers={"content-type": "application/json; charset=iso-8859-1"},
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError) as caught:
+        await _complete_against(transport, stream=stream, is_async=is_async)
+
+    assert "Café bad" in str(caught.value)
+
+
 def test_make_sync_call_exposes_a_rejection_the_client_returned_without_raising():
     request: Final = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
     client: Final = MagicMock()

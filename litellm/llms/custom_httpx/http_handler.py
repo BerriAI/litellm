@@ -11,6 +11,7 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from io import BytesIO
 from types import MappingProxyType
@@ -658,12 +659,13 @@ def realtime_ssl_for_url(url: str) -> bool | str | ssl.SSLContext | None:
 
 _KEY_PARAM_VALUE: Final = re.compile(
     r"""
-    (key=[ \t]*)
+    (key=\s*)
+    (?!(?:["']|\\")\s*[,:}\]])
     (?:
         '[^'"\\\n]+'
       | \\"[^"\\\n]+\\"
-      | "(?![ \t]*[,:}\]])[^"\\\n]+"
-      | (?:'|\\")?[^&\s"'\\<>#]+
+      | "[^"\\\n]+"
+      | (?:["']|\\")?(?:[^&"'\\\n]|\\[^"\n])+
     )
     """,
     re.VERBOSE,
@@ -846,30 +848,30 @@ _CREDENTIAL_QUERY_PARAMS: Final = frozenset(("key", "api_key", "api-key"))
 _MIN_ECHOED_SECRET_LENGTH: Final = 8
 
 
-def _request_secrets(request: httpx.Request) -> tuple[str, ...]:
-    header_values: Final = (
-        value.rsplit(" ", 1)[-1] for name, value in request.headers.items() if name.lower() in _CREDENTIAL_HEADERS
+def credential_header_values(headers: Mapping[str, object] | None) -> tuple[str, ...]:
+    if headers is None:
+        return ()
+    return tuple(
+        value.rsplit(" ", 1)[-1]
+        for name, value in headers.items()
+        if isinstance(value, str) and name.lower() in _CREDENTIAL_HEADERS
     )
-    query_values: Final = (
-        value for name, value in request.url.params.multi_items() if name.lower() in _CREDENTIAL_QUERY_PARAMS
-    )
-    secrets: Final = frozenset(
-        value for value in (*header_values, *query_values) if len(value) >= _MIN_ECHOED_SECRET_LENGTH
-    )
-    return tuple(sorted(secrets, key=len, reverse=True))
 
 
-def _mask_request_secrets(text: str, secrets: tuple[str, ...]) -> str:
+def mask_echoed_credentials(text: str, credentials: Iterable[str]) -> str:
+    secrets: Final = sorted(
+        frozenset(credential for credential in credentials if len(credential) >= _MIN_ECHOED_SECRET_LENGTH),
+        key=len,
+        reverse=True,
+    )
     return functools.reduce(lambda masked, secret: masked.replace(secret, "[REDACTED_API_KEY]"), secrets, text)
 
 
-def _encode_as_declared(text: str, body: bytes, response: httpx.Response) -> bytes | None:
-    if _decode_as_declared(body, response) is None:
-        return None
-    try:
-        return text.encode(response.charset_encoding or "utf-8")
-    except (LookupError, UnicodeError):
-        return None
+def _request_credentials(request: httpx.Request) -> tuple[str, ...]:
+    query_values: Final = tuple(
+        value for name, value in request.url.params.multi_items() if name.lower() in _CREDENTIAL_QUERY_PARAMS
+    )
+    return (*credential_header_values(request.headers), *query_values)
 
 
 def _text_httpx_reads(response: httpx.Response) -> str | None:
@@ -879,11 +881,42 @@ def _text_httpx_reads(response: httpx.Response) -> str | None:
         return None
 
 
-def _rebuilt_body(masked_text: str | None, body: bytes, response: httpx.Response) -> bytes | None:
+def _encoded(text: str, encoding: str) -> bytes | None:
+    try:
+        return text.encode(encoding)
+    except (LookupError, UnicodeError):
+        return None
+
+
+def _reads_back(content: bytes, content_type: str, text: str) -> bool:
+    return _text_httpx_reads(httpx.Response(200, content=content, headers={"content-type": content_type})) == text
+
+
+@dataclass(frozen=True, slots=True)
+class _RebuiltBody:
+    content: bytes
+    content_type: str | None
+
+
+def _rebuilt_body(masked_text: str | None, response: httpx.Response) -> _RebuiltBody | None:
     if masked_text is None or masked_text == _text_httpx_reads(response):
         return None
-    as_declared: Final = _encode_as_declared(masked_text, body, response)
-    return masked_text.encode("utf-8") if as_declared is None else as_declared
+    utf8: Final = masked_text.encode("utf-8")
+    if "content-type" not in response.headers:
+        return _RebuiltBody(utf8, None)
+    content_type: Final = response.headers["content-type"]
+    declared: Final = _encoded(masked_text, response.charset_encoding or "utf-8")
+    readable: Final = next(
+        (
+            content
+            for content in (declared, utf8)
+            if content is not None and _reads_back(content, content_type, masked_text)
+        ),
+        None,
+    )
+    if readable is None:
+        return _RebuiltBody(utf8, _with_utf8_charset(content_type))
+    return _RebuiltBody(readable, content_type)
 
 
 class MaskedHTTPStatusError(httpx.HTTPStatusError):
@@ -894,12 +927,12 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         original_url: Final = str(original_error.request.url)
         masked_url: Final = _mask_url(original_url)
         # Mask the original exception message too (it contains the full URL)
-        secrets: Final = _request_secrets(original_error.request)
-        masked_original_message: Final = _mask_request_secrets(
-            mask_sensitive_info(str(original_error).replace(original_url, masked_url)), secrets
+        credentials: Final = _request_credentials(original_error.request)
+        masked_original_message: Final = mask_echoed_credentials(
+            mask_sensitive_info(str(original_error).replace(original_url, masked_url)), credentials
         )
-        masked_message: Final = None if message is None else _mask_request_secrets(message, secrets)
-        masked_text: Final = None if text is None else _mask_request_secrets(text, secrets)
+        masked_message: Final = None if message is None else mask_echoed_credentials(message, credentials)
+        masked_text: Final = None if text is None else mask_echoed_credentials(text, credentials)
 
         # Safely access response content — decompression can fail (e.g. zlib error).
         # `.content` returns already-decoded bytes, so we must strip transport
@@ -910,15 +943,16 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         except Exception:
             response_content = b""
 
-        rebuilt_content: Final = _rebuilt_body(masked_text, response_content, original_error.response)
-        rewrite_charset: Final = (
-            rebuilt_content is not None and _decode_as_declared(rebuilt_content, original_error.response) != masked_text
+        rebuilt: Final = _rebuilt_body(masked_text, original_error.response)
+        content_type: Final = None if rebuilt is None else rebuilt.content_type
+        response_headers: Final = (
+            *(
+                (k, content_type if content_type is not None and k.lower() == "content-type" else v)
+                for k, v in original_error.response.headers.items()
+                if k.lower() not in ("content-encoding", "content-length")
+            ),
+            *((("content-length", str(len(response_content))),) if response_content else ()),
         )
-        response_headers: Final = {
-            k: _with_utf8_charset(v) if rewrite_charset and k.lower() == "content-type" else v
-            for k, v in original_error.response.headers.items()
-            if k.lower() not in ("content-encoding", "content-length")
-        }
 
         try:
             request_content = original_error.request.content
@@ -940,7 +974,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
             # exception_mapping_utils) hits `RuntimeError: .request not set`.
             response=httpx.Response(
                 status_code=original_error.response.status_code,
-                content=response_content if rebuilt_content is None else rebuilt_content,
+                content=response_content if rebuilt is None else rebuilt.content,
                 headers=response_headers,
                 request=masked_request,
             ),

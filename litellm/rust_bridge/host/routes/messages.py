@@ -130,8 +130,11 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
+    credential_header_values,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params dict is untyped
     get_ssl_configuration,
+    mask_echoed_credentials,
+    mask_sensitive_info,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import (
@@ -1181,10 +1184,11 @@ def _upstream_failure(
         headers: Final = _UPSTREAM_HEADERS.validate_python(getattr(error, "headers", None))
     except ValidationError:
         return None
+    masked: Final = mask_echoed_credentials(mask_sensitive_info(text), _sent_credentials(request))
     if not headers:
-        return status, text, headers
-    # Python's `MaskedHTTPStatusError` rebuilds the response from its decoded body without the
-    # wire's content-encoding and content-length, so httpx states a length only for a non-empty body.
+        return status, masked, headers
+    # Python's `MaskedHTTPStatusError` drops the wire's content-encoding and states the decoded body's
+    # length before masking, which httpx states only for a non-empty body.
     rebuilt: Final = httpx.Response(
         status,
         content=text.encode(),
@@ -1192,7 +1196,16 @@ def _upstream_failure(
             (name, value) for name, value in headers if name.lower() not in ("content-encoding", "content-length")
         ],
     )
-    return status, text, tuple(rebuilt.headers.items())
+    return status, masked, tuple(rebuilt.headers.items())
+
+
+def _sent_credentials(request: Mapping[str, object]) -> tuple[str, ...]:
+    api_key: Final = optional_str(request.get("api_key"))
+    return (
+        *(() if api_key is None else (api_key,)),
+        *credential_header_values(as_str_mapping(request.get("headers"))),
+        *credential_header_values(as_str_mapping(request.get("extra_headers"))),
+    )
 
 
 def _provider_error(
