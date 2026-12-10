@@ -1517,8 +1517,8 @@ def _gemini_stream_error(status_code: int, sync_mode: bool) -> Exception:
     response: Final = httpx.Response(status_code, request=request, content=body)
     return MaskedHTTPStatusError(
         httpx.HTTPStatusError("upstream said no", request=request, response=response),
-        message=body,  # pyright: ignore[reportArgumentType]  # the sync stream handler passes the raw body bytes
-        text=body,  # pyright: ignore[reportArgumentType]  # the sync stream handler passes the raw body bytes
+        message=body.decode(),
+        text=body.decode(),
     )
 
 

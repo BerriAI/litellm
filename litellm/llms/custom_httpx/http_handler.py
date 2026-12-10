@@ -1,4 +1,5 @@
 import asyncio
+import codecs
 import concurrent.futures
 import inspect
 import os
@@ -669,6 +670,13 @@ def _mask_url(url: str) -> str:
     return _URL_KEY_PARAM_VALUE.sub(r"\1[REDACTED_API_KEY]", url)
 
 
+def decode_error_body(body: bytes, response: httpx.Response) -> str:
+    try:
+        return body.decode(response.charset_encoding or "utf-8")
+    except (LookupError, UnicodeError):
+        return body.decode("utf-8", errors="replace")
+
+
 def _safe_get_response_text(response: httpx.Response) -> str:
     """Safely read response text, falling back to empty string on decoding errors."""
     try:
@@ -712,10 +720,10 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
     if stream:
         try:
             _body: Final = mask_sensitive_info(
-                _safe_read_response(
+                decode_error_body(
+                    _safe_read_response(e.response, timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS),
                     e.response,
-                    timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
-                ).decode("utf-8", errors="replace")
+                )
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
         finally:
@@ -764,12 +772,10 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     if stream:
         try:
             _body: Final = mask_sensitive_info(
-                (
-                    await _safe_aread_response(
-                        e.response,
-                        timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
-                    )
-                ).decode("utf-8", errors="replace")
+                decode_error_body(
+                    await _safe_aread_response(e.response, timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS),
+                    e.response,
+                )
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
         finally:
@@ -817,6 +823,16 @@ def _with_utf8_charset(content_type: str) -> str:
     return f"{content_type.split(';', 1)[0].strip()}; charset=utf-8"
 
 
+def _declares_utf8(response: httpx.Response) -> bool:
+    charset: Final = response.charset_encoding
+    if charset is None:
+        return True
+    try:
+        return codecs.lookup(charset).name == "utf-8"
+    except LookupError:
+        return False
+
+
 class MaskedHTTPStatusError(httpx.HTTPStatusError):
     def __init__(
         self, original_error: httpx.HTTPStatusError, message: str | None = None, text: str | None = None
@@ -836,8 +852,9 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         except Exception:
             response_content = b""
 
+        rewrite_charset: Final = text is not None and not _declares_utf8(original_error.response)
         response_headers: Final = {
-            k: _with_utf8_charset(v) if text is not None and k.lower() == "content-type" else v
+            k: _with_utf8_charset(v) if rewrite_charset and k.lower() == "content-type" else v
             for k, v in original_error.response.headers.items()
             if k.lower() not in ("content-encoding", "content-length")
         }

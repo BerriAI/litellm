@@ -60,6 +60,7 @@ from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMExcepti
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
+    decode_error_body,
     get_async_httpx_client,
     get_httpx_client,
 )
@@ -4140,17 +4141,12 @@ def _log_generate_request(
     )
 
 
-def _decoded_body(response: httpx.Response) -> str:
-    try:
-        return response.content.decode(response.charset_encoding or "utf-8")
-    except (LookupError, UnicodeError):
-        return response.content.decode("utf-8", errors="replace")
-
-
 def _rejected_stream_error(rejection: httpx.HTTPStatusError) -> VertexAIError:
     return VertexAIError(
         status_code=rejection.response.status_code,
-        message=VertexGeminiConfig().translate_exception_str(_decoded_body(rejection.response)),
+        message=VertexGeminiConfig().translate_exception_str(
+            decode_error_body(rejection.response.content, rejection.response)
+        ),
         headers=rejection.response.headers,
     )
 

@@ -374,13 +374,17 @@ class TestStreamErrorBodyIsText:
         assert "LEAKED_KEY" not in exc_info.value.message
 
     @pytest.mark.parametrize("stream", [True, False])
-    def test_rebuilt_body_is_utf8_whatever_charset_upstream_declares(self, stream: bool):
+    @pytest.mark.parametrize(("charset", "wire_encoding"), [("latin-1", "latin-1"), ("punycode", "utf-8")])
+    def test_rebuilt_body_is_utf8_whatever_charset_upstream_declares(
+        self, stream: bool, charset: str, wire_encoding: str
+    ):
+        body = '{"error":{"code":429,"message":"Café quota"}}'
         request = httpx.Request("POST", "https://example.com/v1/models")
         response = httpx.Response(
             503,
             request=request,
-            content=self.body.encode(),
-            headers={"content-type": "application/json; charset=punycode"},
+            content=body.encode(wire_encoding),
+            headers={"content-type": f"application/json; charset={charset}"},
         )
         orig = httpx.HTTPStatusError(message="Server error", request=request, response=response)
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
@@ -390,7 +394,19 @@ class TestStreamErrorBodyIsText:
         assert err.response.headers["content-type"] == "application/json; charset=utf-8"
         assert err.response.text == err.text
         if stream:
-            assert json.loads(err.response.content) == json.loads(self.body)
+            assert json.loads(err.response.content)["error"]["message"] == "Café quota"
+
+    def test_rebuilt_response_keeps_a_utf8_content_type_as_sent(self):
+        request = httpx.Request("POST", "https://example.com/v1/models")
+        response = httpx.Response(
+            503, request=request, content=self.body.encode(), headers={"content-type": "application/json"}
+        )
+        orig = httpx.HTTPStatusError(message="Server error", request=request, response=response)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=True)
+
+        assert exc_info.value.response.headers["content-type"] == "application/json"
+        assert exc_info.value.response.text == self.body
 
 
 class TestRequestUrlKeyMasking:

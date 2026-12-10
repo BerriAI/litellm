@@ -56,8 +56,6 @@ class BaseLLMException(Exception):
     ):
         self.status_code = status_code
         self.status_code_is_synthesized = status_code_is_synthesized
-        # Some streaming handlers pass the raw response body as bytes. Store it as text
-        # so str(exc) and the JSON body checks in exception mapping see the payload.
         self.message: str = (
             message.decode("utf-8", errors="replace") if isinstance(message, (bytes, bytearray)) else message
         )
