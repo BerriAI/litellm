@@ -1105,6 +1105,10 @@ class UnifiedLLMGuardrails(CustomLogger):
         return False
 
     @staticmethod
+    def _chunk_carries_commentary(item: object) -> bool:
+        return any(message_commentary(getattr(choice, "delta", None)) for choice in _chunk_choices(item))
+
+    @staticmethod
     def _tool_call_passthrough_chunk(
         item: object,
         finish_reason_per_choice: "dict[int, str | None] | None" = None,
@@ -1455,7 +1459,9 @@ class UnifiedLLMGuardrails(CustomLogger):
                 # Process chunk based on sampling rate
                 if buffer_until_moderated:
                     withheld_items.append(item)
-                if _remainder(chunk_counter, sampling_rate) == 0 and pending_scan is None:
+                if (
+                    _remainder(chunk_counter, sampling_rate) == 0 or self._chunk_carries_commentary(item)
+                ) and pending_scan is None:
                     endpoint_translation = stream_translation(call_type)
                     scan_key = endpoint_translation.get_streaming_scan_key(responses_so_far)
                     if scan_key is not None:

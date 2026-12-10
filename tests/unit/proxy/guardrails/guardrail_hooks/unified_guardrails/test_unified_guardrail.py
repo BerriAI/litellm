@@ -2920,6 +2920,27 @@ class TestStreamingScanDedup:
         assert [scan["texts"] for scan in guardrail.scans] == [["abc"]]
 
     @pytest.mark.asyncio
+    async def test_chat_chunk_releasing_a_progress_note_is_scanned_before_the_client_gets_it(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+        note_chunk = ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        content="{", role="assistant", provider_specific_fields={"commentary": "Fetching BLOCKME now."}
+                    ),
+                )
+            ]
+        )
+        chunks = [note_chunk, _stream_chunk('"a"'), _stream_chunk(":"), _stream_chunk("1"), _stream_chunk("}")]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
     async def test_chat_finish_chunk_carrying_tool_calls_is_still_scanned(self):
         from litellm.types.utils import ChatCompletionDeltaToolCall, Function
 
