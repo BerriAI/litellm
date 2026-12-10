@@ -214,6 +214,10 @@ class ScheduleCheckedCache(Generic[P, R, Info]):
         return self.cached(*args, **kwargs)
 
 
+def model_cost_writes() -> int:
+    return _WRITES.count
+
+
 def publish(table: dict[str, object]) -> None:
     """Makes ``table`` the live ``litellm.model_cost``."""
     import litellm

@@ -1,3 +1,15 @@
+mod endpoint;
+mod provider_info;
+mod resolve;
+mod secrets;
+pub mod tables;
+
+pub use resolve::{
+    ProviderFailure, ProviderRequest, Resolution, Resolved, get_llm_provider as resolve_llm_provider,
+};
+pub use secrets::{Deferred, ProcessEnvironment, SecretReader};
+pub use tables::{ProviderSnapshot, ProviderTables};
+
 use litellm_llms_types::providers::bedrock::BedrockRegion;
 use strum::{EnumString, IntoStaticStr};
 
