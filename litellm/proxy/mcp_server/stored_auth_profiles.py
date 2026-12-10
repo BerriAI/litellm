@@ -144,3 +144,13 @@ def decrypt_auth_profiles(
             for profile in profiles
         ),
     )
+
+
+def restore_auth_profiles(
+    server: str, stored: object, *, signing_key: str
+) -> tuple[MCPAuthProfile, ...] | InvalidAuthProfiles:
+    """Restore a complete set or report that its credentials cannot be used."""
+    restored: Final = decrypt_auth_profiles(server, stored, signing_key=signing_key)
+    if isinstance(restored, InvalidAuthProfiles):
+        return restored
+    return profile_credentials_error(server, restored) or restored

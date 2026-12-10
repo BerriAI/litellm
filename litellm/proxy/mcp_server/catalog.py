@@ -24,17 +24,19 @@ from typing_extensions import Self
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.litellm_core_utils.core_helpers import single_log_line
 from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
-from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
+from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
 from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
+from litellm.proxy.mcp_server.stored_auth_profiles import restore_auth_profiles
 
 if TYPE_CHECKING:
     from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
 
     from litellm.proxy.mcp_server.contracts import CatalogListRequest, CatalogListResult, OperationContext
-    from litellm.proxy.mcp_server.db import OAuthCredentialPayload
+    from litellm.proxy.mcp_server.db import OAuthCredentialPayload, RuntimeMCPServerRows
     from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing, ServerOutcome
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -95,6 +97,13 @@ def _configuration_identity(server: MCPServer) -> str:
             **_auth_profile_secrets_digest(server),
         },
         sort_keys=True,
+    )
+
+
+def _profile_fields_match(first: MCPServer, second: MCPServer) -> bool:
+    return (first.additional_auth, first.auth_profiles_unreadable) == (
+        second.additional_auth,
+        second.auth_profiles_unreadable,
     )
 
 
@@ -201,6 +210,16 @@ class CatalogSnapshots:
         async with self.operation() as snapshot:
             return snapshot.servers
 
+    def profile_is_current(self, selected: MCPServer) -> bool:
+        registered: Final = self.manager.registry.get(selected.server_id) or self.manager.config_mcp_servers.get(
+            selected.server_id
+        )
+        return (
+            registered is not None
+            and registered.updated_at == selected.updated_at
+            and _profile_fields_match(registered, selected)
+        )
+
     def assert_current(self, server: MCPServer) -> None:
         from fastapi import HTTPException
 
@@ -218,6 +237,7 @@ class CatalogSnapshots:
             or type(registered) is not type(expected)
             or registered.updated_at != expected.updated_at
             or server.updated_at != expected.updated_at
+            or not _profile_fields_match(registered, expected)
         ):
             raise HTTPException(status_code=503, detail="MCP server configuration changed; retry the operation")
 
@@ -445,7 +465,8 @@ class CatalogSnapshots:
             closed.set()
             self._staged_routing.reset(routing_token)
 
-    async def _stage_servers(self, rows: Sequence[BaseModel], *, reuse_unchanged: bool) -> Mapping[str, MCPServer]:
+    async def _stage_servers(self, stored: RuntimeMCPServerRows, *, reuse_unchanged: bool) -> Mapping[str, MCPServer]:
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
         from litellm.proxy.mcp_server.db import LiteLLM_MCPServerTable
         from litellm.proxy.mcp_server.mcp_server_manager import (
             carry_forward_resolved_oauth_endpoints,
@@ -455,17 +476,33 @@ class CatalogSnapshots:
 
         previous_registry: Final = self.manager.registry
         new_registry: Final[dict[str, MCPServer]] = {}
+        signing_key: Final = (get_salt_key() or "") if stored.profiles else ""
 
         # Stage one: build every server.  Stage two assigns short prefixes
         # against the *full* set so dedup is deterministic regardless of
         # iteration order.
-        for row in rows:
+        for row in stored.rows:
             try:
                 server = LiteLLM_MCPServerTable.model_validate(row.model_dump())
                 existing_server = previous_registry.get(server.server_id)
+                raw_profiles = stored.profiles.get(server.server_id)
+                profiles = (
+                    restore_auth_profiles(server.server_id, raw_profiles, signing_key=signing_key)
+                    if raw_profiles is not None
+                    else ()
+                )
+                unreadable = isinstance(profiles, InvalidAuthProfiles)
+                if unreadable:
+                    verbose_logger.warning(
+                        "MCP server %s has unreadable auth profiles",
+                        single_log_line(server.server_id),
+                    )
+                additional_auth = None if unreadable else profiles or None
 
                 if (
                     existing_server is not None
+                    and existing_server.additional_auth == additional_auth
+                    and existing_server.auth_profiles_unreadable == unreadable
                     and (reuse_unchanged or not existing_server.spec_path)
                     and existing_server.updated_at is not None
                     and server.updated_at is not None
@@ -487,12 +524,19 @@ class CatalogSnapshots:
                 )
                 self.manager.warn_if_newly_blocked_stdio(server, existing_server)
                 verbose_logger.debug("Building server from DB: %s (%s)", server.server_id, server.server_name)
-                # raw_rows come straight from the DB, so their global env var
+                # Rows come straight from the DB, so their global env var
                 # values (like credentials) are still encrypted here, unlike the
                 # already-decrypted records add_server/update_server are handed.
                 # Decrypt them while building the registry entry.
-                new_server = await self.manager.build_mcp_server_from_table(
+                built = await self.manager.build_mcp_server_from_table(
                     server, env_vars_are_encrypted=True, register_oauth_discovery=False
+                )
+                new_server = (
+                    built.model_copy(
+                        update={"additional_auth": additional_auth, "auth_profiles_unreadable": unreadable}
+                    )
+                    if additional_auth or unreadable
+                    else built
                 )
                 # Carry the cached short_prefix from the previous registry entry
                 # (if any) so the prefix is stable across reloads.
@@ -526,16 +570,22 @@ class CatalogSnapshots:
         # Pending/rejected servers are excluded at the DB level so we never load them.
         from litellm.proxy.mcp_server.db import get_runtime_mcp_server_rows
 
-        raw_rows: Final[Sequence[BaseModel]] = await get_runtime_mcp_server_rows(prisma_client)
+        stored: Final = await get_runtime_mcp_server_rows(prisma_client)
+        new_registry: Final = await self._stage_servers(stored, reuse_unchanged=reuse_unchanged)
+        row_data: Final = tuple(
+            sorted(json.dumps(row.model_dump(mode="json"), sort_keys=True, default=str) for row in stored.rows)
+        )
+        profile_data: Final = tuple(
+            _configuration_identity(server)
+            for _, server in sorted(new_registry.items())
+            if server.additional_auth or server.auth_profiles_unreadable
+        )
         database_identity: Final = hashlib.sha256(
-            json.dumps(
-                tuple(sorted(json.dumps(row.model_dump(mode="json"), sort_keys=True, default=str) for row in raw_rows))
-            ).encode()
+            json.dumps((row_data, profile_data) if profile_data else row_data).encode()
         ).hexdigest()
-        verbose_logger.info("Found %s MCP servers in database", len(raw_rows))
+        verbose_logger.info("Found %s MCP servers in database", len(stored.rows))
 
         previous_registry: Final = self.manager.registry
-        new_registry: Final = await self._stage_servers(raw_rows, reuse_unchanged=reuse_unchanged)
 
         # Assign short prefixes against the full candidate set without
         # publishing the staged registry to concurrent callers.
@@ -613,7 +663,7 @@ class CatalogSnapshots:
                 ", ".join(sorted(capturing_config_server_ids)),
             )
         self._warned_capturing_config_server_ids = capturing_config_server_ids
-        return len(registered_registry) == len(raw_rows)
+        return len(registered_registry) == len(stored.rows)
 
 
 def catalog_operation(

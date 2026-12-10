@@ -12075,6 +12075,9 @@ class _EmptyTables:
 def _session_credential_storage(stores: RustAuthStores, live_user: LiteLLM_UserTable) -> SimpleNamespace:
     stores.user.rows[live_user.user_id] = live_user.model_dump()
     tables: Final = _EmptyTables()
+    from tests.unit.proxy.mcp_server.conftest import stub_mcp_catalog_transaction
+
+    stub_mcp_catalog_transaction(tables)
     return SimpleNamespace(db=tables, writer_db=tables)
 
 

@@ -1,8 +1,10 @@
 import asyncio
 import os
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -15,6 +17,16 @@ if TYPE_CHECKING:
 
 _LITELLM_STATE: Final = snapshot_mutable_state(litellm)
 _FLUSHABLE_CACHES: Final = collect_flushable_caches((litellm,))
+
+
+def stub_mcp_catalog_transaction(writer: SimpleNamespace) -> None:
+    @asynccontextmanager
+    async def transaction():
+        yield writer
+
+    writer.tx = transaction
+    writer.execute_raw = AsyncMock()
+    writer.query_raw = AsyncMock(side_effect=lambda sql, *_args: [{"present": 1}] if "pg_attribute" in sql else [])
 
 
 @pytest.fixture(scope="session")
