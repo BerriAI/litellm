@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Final
 from uuid import uuid4
@@ -168,6 +169,38 @@ def test_a_joiner_does_not_inherit_the_quiet_window_of_a_worker_that_stopped_bea
     _beat(connection, "joiner")
 
     assert _census(connection) == {"other_workers": 0, "unsettled_workers": 1, "same_workers": 1}
+
+
+def test_a_joiner_that_has_not_committed_is_still_restarted_by_another_version_registering(
+    connection: Connection, schema: str
+):
+    _settled_fleet_of_one(connection)
+
+    with _connect(schema) as joining, _connect(schema) as other, ThreadPoolExecutor(max_workers=1) as background:
+        with joining.transaction():
+            _beat(joining, "joiner")
+            registering: Final = background.submit(other.execute, _PREVIOUS_RELEASE_BEAT, ("previous",))
+            _ = wait((registering,), timeout=0.5)
+        registering.result(timeout=10)
+    connection.execute(DEREGISTER_SQL, ("previous",))
+
+    assert _census(connection) == {"other_workers": 0, "unsettled_workers": 2, "same_workers": 2}
+
+
+def test_a_joiner_that_registers_while_another_version_is_registering_does_not_inherit_the_old_quiet_window(
+    connection: Connection, schema: str
+):
+    _settled_fleet_of_one(connection)
+
+    with _connect(schema) as joining, _connect(schema) as other, ThreadPoolExecutor(max_workers=1) as background:
+        with other.transaction():
+            other.execute(_PREVIOUS_RELEASE_BEAT, ("previous",))
+            registering: Final = background.submit(_beat, joining, "joiner")
+            _ = wait((registering,), timeout=0.5)
+        registering.result(timeout=10)
+    connection.execute(DEREGISTER_SQL, ("previous",))
+
+    assert _census(connection) == {"other_workers": 0, "unsettled_workers": 2, "same_workers": 2}
 
 
 def test_no_worker_can_register_while_the_final_check_holds_the_heartbeat_table(connection: Connection, schema: str):
