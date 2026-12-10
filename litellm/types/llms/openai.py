@@ -1349,12 +1349,14 @@ OpenAIImageGenerationOptionalParams = Literal[
     "guidance",
     "steps",
     "imageConfig",
+    "partial_images",
 ]
 
 OpenAIImageEditOptionalParams = Literal[
     "background",
     "n",
-    "maskoutput_compression",
+    "mask",
+    "output_compression",
     "output_format",
     "quality",
     "partial_images",
