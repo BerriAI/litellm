@@ -962,17 +962,24 @@ impl Registry {
     }
 
     /// The routing group a member call of `model_group` routes by: the stale member map's
-    /// group when there is one (`_model_to_group`), else the non-priority group listing it.
+    /// group when there is one (`_model_to_group`), else the only non-priority group listing it.
+    /// A model listed by several non-priority groups routes by none of them.
     pub(crate) fn member_routing_group(&self, model_group: &str) -> Option<&RoutingGroupSpec> {
         match &self.member_groups {
             Some(members) => members
                 .get(model_group)
                 .and_then(|name| self.routing_groups.iter().find(|g| g.group_name == *name)),
-            None => self
-                .routing_groups
-                .iter()
-                .filter(|group| !crate::routing_groups::is_priority(group))
-                .find(|group| group.models.iter().any(|model| model == model_group)),
+            None => {
+                let mut owners = self
+                    .routing_groups
+                    .iter()
+                    .filter(|group| !crate::routing_groups::is_priority(group))
+                    .filter(|group| group.models.iter().any(|model| model == model_group));
+                match (owners.next(), owners.next()) {
+                    (Some(only), None) => Some(only),
+                    _ => None,
+                }
+            }
         }
     }
 
