@@ -7487,6 +7487,22 @@ def test_transcription_cost_bills_the_seconds_the_provider_billed(
     assert cost == pytest.approx(0.01 * 3)
 
 
+def test_transcription_cost_bills_the_seconds_the_provider_metered_over_the_reported_audio_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcription: Final = _per_second_transcription(
+        monkeypatch, "openai", "whisper-fake", {"usage": {"type": "duration", "seconds": 3}, "duration": 3}
+    )
+    transcription.set_audio_transcription_billed_seconds(7.0)
+
+    cost: Final = completion_cost(
+        completion_response=transcription, model="openai/whisper-fake", call_type="atranscription"
+    )
+
+    assert transcription.usage is not None and transcription.usage.seconds == 3
+    assert cost == pytest.approx(0.01 * 7)
+
+
 @pytest.mark.parametrize(
     ("measured", "expected_seconds"),
     [({"_audio_transcription_duration": 2.4}, 2.4), ({"duration": 2.4}, 2.4), ({}, 0.0)],
