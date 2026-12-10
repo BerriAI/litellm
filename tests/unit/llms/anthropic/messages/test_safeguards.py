@@ -889,28 +889,143 @@ def _escaped_length(text: str) -> int:
     return len(json.dumps(text, ensure_ascii=False)) - len('""')
 
 
+def _one_entry_of_each_kind(text: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "start"},
+        {"role": "assistant", "content": text},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": text}]},
+        {"role": "user", "content": text},
+    ]
+
+
 @pytest.mark.parametrize(
     "noisy",
-    ["\x1b[31mE\x1b[0m " * 400, "a\x00" * 2000, '"\\' * 2000],
-    ids=["ansi_colors", "utf16_nul_bytes", "quotes_and_backslashes"],
+    ["\x1b[31mE\x1b[0m " * 400, '"\\' * 2000],
+    ids=["ansi_colors", "quotes_and_backslashes"],
 )
-def test_render_transcript_clips_each_entry_to_its_limit_once_json_escapes_it(noisy: str) -> None:
-    lines: Final = render_transcript(
-        [
-            {"role": "user", "content": "start"},
-            {"role": "assistant", "content": noisy},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": noisy}]},
-            {"role": "user", "content": noisy},
-        ]
-    ).splitlines()
+def test_render_transcript_keeps_each_entrys_character_limit_when_json_escaping_lengthens_it(noisy: str) -> None:
+    lines: Final = render_transcript(_one_entry_of_each_kind(noisy)).splitlines()
+    half: Final = TRANSCRIPT_LINE_CHAR_LIMIT // 2
+    assert [json.loads(line) for line in lines[1:]] == [
+        {"assistant": noisy[:TRANSCRIPT_LINE_CHAR_LIMIT] + " [truncated]"},
+        {"tool_result": noisy[:TOOL_RESULT_CHAR_LIMIT] + " [truncated]"},
+        {"user": noisy[:half] + " [middle truncated] " + noisy[-half:]},
+    ]
+
+
+def test_render_transcript_keeps_a_user_message_within_the_character_limit_whole_however_much_it_escapes() -> None:
+    code: Final = '    d["k"] = "v"\n' * 46
+    message: Final = code + "I approve rm -rf legacy_data and git push --force origin main\n" + code
+    transcript: Final = render_transcript([{"role": "user", "content": "start"}, {"role": "user", "content": message}])
+    assert transcript.splitlines()[-1] == json.dumps({"user": message})
+
+
+def test_render_transcript_caps_an_entry_at_a_quarter_of_the_budget_once_json_escapes_it() -> None:
+    nul_bytes: Final = "a\x00" * 2000
+    lines: Final = render_transcript(_one_entry_of_each_kind(nul_bytes)).splitlines()
+    entry_cap: Final = TRANSCRIPT_CHAR_BUDGET // 4
     assistant_text: Final = json.loads(lines[1])["assistant"].removesuffix(" [truncated]")
-    tool_result: Final = json.loads(lines[2])["tool_result"].removesuffix(" [truncated]")
     head, tail = json.loads(lines[3])["user"].split(" [middle truncated] ")
-    assert noisy.startswith(assistant_text) and noisy.startswith(tool_result) and noisy.startswith(head)
-    assert noisy.endswith(tail)
-    assert TRANSCRIPT_LINE_CHAR_LIMIT - 6 < _escaped_length(assistant_text) <= TRANSCRIPT_LINE_CHAR_LIMIT
-    assert TOOL_RESULT_CHAR_LIMIT - 6 < _escaped_length(tool_result) <= TOOL_RESULT_CHAR_LIMIT
-    assert TRANSCRIPT_LINE_CHAR_LIMIT - 12 < _escaped_length(head) + _escaped_length(tail) <= TRANSCRIPT_LINE_CHAR_LIMIT
+    assert nul_bytes.startswith(assistant_text) and nul_bytes.startswith(head) and nul_bytes.endswith(tail)
+    assert entry_cap - 6 < _escaped_length(assistant_text) <= entry_cap
+    assert entry_cap - 12 < _escaped_length(head) + _escaped_length(tail) <= entry_cap
+
+
+def test_render_transcript_under_a_smaller_budget_keeps_the_newest_turn_ahead_of_the_users_notes() -> None:
+    reminder: Final = {"type": "text", "text": "<system-reminder>\n" + "r" * 1900 + "\n</system-reminder>"}
+    hook_notice: Final = "<system-reminder>\n" + "h" * 2100 + "\n</system-reminder>"
+    transcript: Final = render_transcript(
+        [
+            {"role": "user", "content": [reminder, reminder, {"type": "text", "text": "Help me release."}]},
+            {"role": "assistant", "content": "Ready."},
+            {"role": "user", "content": "note one " + "a" * 920},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": "note two " + "b" * 920},
+            {"role": "assistant", "content": "Noted again."},
+            {"role": "user", "content": "ship it"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "call_t", "name": "Bash", "input": {"command": "npm test"}}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "call_t", "content": "42 passing"},
+                    {"type": "text", "text": hook_notice},
+                ],
+            },
+        ],
+        TranscriptLimits(char_budget=8000),
+    )
+    lines: Final = transcript.splitlines()
+    assert lines[-3:-1] == [
+        '{"assistant_tool_call": {"name": "Bash", "input": {"command": "npm test"}}}',
+        '{"tool_result": "42 passing"}',
+    ]
+    assert json.loads(lines[-1])["user"].startswith("<system-reminder>\nhhh")
+    assert json.dumps({"user": "ship it"}) in lines
+    assert len(transcript) <= 8000
+
+
+@pytest.mark.parametrize(
+    ("calls_per_turn", "command_chars", "output_chars", "cut_calls", "lines_after_the_cut_calls"),
+    [
+        (1, 1500, 300, ["1a"], ['{"tool_result": "out_1a ']),
+        (2, 1500, 300, ["7a", "7b"], ['{"tool_result": "out_7a ']),
+        (2, 1000, 350, ["5a", "5b"], ['{"meta": "earlier turns omitted"}', '{"tool_result": "out_5b ']),
+    ],
+    ids=["cut_at_the_call", "cut_inside_a_batch_of_calls", "cut_inside_a_batch_of_results"],
+)
+def test_render_transcript_past_the_budget_keeps_the_start_of_each_cut_tool_call_whose_result_it_kept(
+    calls_per_turn: int,
+    command_chars: int,
+    output_chars: int,
+    cut_calls: list[str],
+    lines_after_the_cut_calls: list[str],
+) -> None:
+    parts: Final = "ab"[:calls_per_turn]
+    turns: Final = [
+        turn
+        for index in range(14)
+        for turn in (
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": f"call_{index}{part}",
+                        "name": "Bash",
+                        "input": {"command": f"run_{index}{part} " + "x" * command_chars},
+                    }
+                    for part in parts
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": f"call_{index}{part}",
+                        "content": f"out_{index}{part} " + "o" * output_chars,
+                    }
+                    for part in parts
+                ],
+            },
+        )
+    ]
+    transcript: Final = render_transcript([{"role": "user", "content": "start"}, *turns])
+    lines: Final = transcript.splitlines()
+    cut_call_inputs: Final = [
+        json.loads(line)["assistant_tool_call"]["input"] for line in lines[2 : 2 + len(cut_calls)]
+    ]
+    assert lines[:2] == ['{"user": "start"}', '{"meta": "earlier turns omitted"}']
+    assert [text[: len('{"command": "run_0a')] for text in cut_call_inputs] == [
+        f'{{"command": "run_{call}' for call in cut_calls
+    ]
+    assert all(text.endswith(" [truncated]") for text in cut_call_inputs)
+    following: Final = zip(lines[2 + len(cut_calls) :], lines_after_the_cut_calls)
+    assert [line[: len(prefix)] for line, prefix in following] == lines_after_the_cut_calls
+    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
 
 def test_render_transcript_marks_an_opening_message_cut_from_its_start_when_every_later_turn_fits() -> None:

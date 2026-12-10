@@ -3,7 +3,7 @@ import json
 from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from itertools import accumulate, chain
+from itertools import accumulate, chain, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
@@ -107,9 +107,17 @@ class TranscriptLimits:
 
 
 @dataclass(frozen=True, slots=True)
+class _ToolCall:
+    name: object
+    rendered_input: str
+
+
+@dataclass(frozen=True, slots=True)
 class _TranscriptLine:
     text: str
     from_user: bool = False
+    tool_call: _ToolCall | None = None
+    tool_result: bool = False
 
 
 class ClassifierCallKwargs(ProxySubCallLoggingKwargs):
@@ -409,7 +417,7 @@ def render_transcript(
 def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> TranscriptLimits:
     """An entry longer than its share of the budget is dropped whole, so a small budget also caps each entry
     at a quarter of it."""
-    entry_cap: Final = max(limits.char_budget // 4, 1)
+    entry_cap: Final = _entry_cap(limits)
     return TranscriptLimits(
         char_budget=limits.char_budget,
         line_char_limit=min(limits.line_char_limit, entry_cap),
@@ -423,7 +431,8 @@ def _lines_within_budget(
     """Keep the opening message's newest lines within half the budget, then the user's own later messages
     within half of what is left, then the newest other lines that fit, with a marker wherever lines were
     dropped. Claude Code puts the user's request after its reminders, so the opening message is cut from its
-    start. The user's messages outlive the agent's turns because they carry what the user approved."""
+    start. The user's messages outlive the agent's turns because they carry what the user approved, but never
+    take the room the newest line needs, since that line is what the agent just did."""
     if _rendered_size(opening) + _rendered_size(later) <= budget:
         return tuple(line.text for line in (*opening, *later))
     kept_opening: Final = _newest_lines_within(opening, budget // 2)
@@ -431,7 +440,9 @@ def _lines_within_budget(
     budget_for_later: Final = budget - _rendered_size(kept_opening) - marker_size
     user_indexes: Final = tuple(index for index, line in enumerate(later) if line.from_user)
     user_sizes: Final = tuple(len(later[index].text) + 1 + marker_size for index in reversed(user_indexes))
-    kept_user_count: Final = sum(1 for size in accumulate(user_sizes) if size <= budget_for_later // 2)
+    newest_agent_size: Final = 0 if later[-1:] and later[-1].from_user else _rendered_size(later[-1:])
+    budget_for_user: Final = min(budget_for_later // 2, budget_for_later - newest_agent_size)
+    kept_user_count: Final = sum(1 for size in accumulate(user_sizes) if size <= budget_for_user)
     kept_user: Final = frozenset(user_indexes[len(user_indexes) - kept_user_count :])
     budget_for_rest: Final = budget_for_later - sum(user_sizes[:kept_user_count])
     rest_sizes: Final = (
@@ -439,18 +450,62 @@ def _lines_within_budget(
     )
     newest_start: Final = len(later) - sum(1 for size in accumulate(rest_sizes) if size <= budget_for_rest)
     kept: Final = tuple(index for index in range(len(later)) if index >= newest_start or index in kept_user)
-    opening_or_first_turns_dropped: Final = len(kept_opening) < len(opening) or kept[:1] != (0,)
-    leading_marker: Final = (_TRANSCRIPT_OMISSION_MARKER,) if opening_or_first_turns_dropped else ()
+    texts: Final = tuple(line.text for line in later)
+    opening_cut: Final = len(kept_opening) < len(opening)
+    without_cut_calls: Final = _with_omission_markers(kept_opening, opening_cut, texts, kept)
+    room: Final = budget - sum(len(text) + 1 for text in without_cut_calls)
+    cut_results: Final = _results_cut_from_the_kept_batch(later, newest_start)
+    calls_end: Final = newest_start - cut_results
+    marker_room: Final = len(_TRANSCRIPT_OMISSION_MARKER) + 1 if cut_results else 0
+    cut_calls: Final = _cut_tool_calls_within(later[:calls_end], room - marker_room)
+    first_cut_call: Final = calls_end - len(cut_calls)
+    return _with_omission_markers(
+        kept_opening,
+        opening_cut,
+        (*texts[:first_cut_call], *cut_calls, *texts[calls_end:]),
+        tuple(sorted((*kept, *range(first_cut_call, calls_end)))),
+    )
+
+
+def _with_omission_markers(
+    kept_opening: Sequence[_TranscriptLine], opening_cut: bool, texts: Sequence[str], kept: tuple[int, ...]
+) -> Sequence[str]:
+    leading_marker: Final = (_TRANSCRIPT_OMISSION_MARKER,) if opening_cut or kept[:1] != (0,) else ()
     kept_later: Final = chain.from_iterable(
-        (later[index].text,) if index == before + 1 else (_TRANSCRIPT_OMISSION_MARKER, later[index].text)
+        (texts[index],) if index == before + 1 else (_TRANSCRIPT_OMISSION_MARKER, texts[index])
         for before, index in zip(kept, kept[1:])
     )
     return (
         *(line.text for line in kept_opening),
         *leading_marker,
-        *(later[index].text for index in kept[:1]),
+        *(texts[index] for index in kept[:1]),
         *kept_later,
     )
+
+
+def _results_cut_from_the_kept_batch(later: Sequence[_TranscriptLine], newest_start: int) -> int:
+    if not any(line.tool_result for line in later[newest_start : newest_start + 1]):
+        return 0
+    return sum(1 for _ in takewhile(lambda line: line.tool_result, reversed(later[:newest_start])))
+
+
+def _cut_tool_calls_within(cut: Sequence[_TranscriptLine], room: int) -> Sequence[str]:
+    """Tool calls dropped right before the kept turns keep the start of their input in the room left over, so
+    the results kept after them still show what ran."""
+    calls: Final = _trailing_tool_calls(cut)
+    share: Final = room // max(len(calls), 1) - 1
+    fitting: Final = tuple(takewhile(lambda call: len(_tool_call_text(call.name, _TRUNCATION_MARKER)) <= share, calls))
+    return tuple(_tool_call_clipped_to(call, share) for call in reversed(fitting))
+
+
+def _trailing_tool_calls(lines: Sequence[_TranscriptLine]) -> Sequence[_ToolCall]:
+    count: Final = sum(1 for _ in takewhile(lambda line: line.tool_call is not None, reversed(lines)))
+    return tuple(line.tool_call for line in reversed(lines[len(lines) - count :]) if line.tool_call is not None)
+
+
+def _tool_call_clipped_to(call: _ToolCall, size: int) -> str:
+    overhead: Final = len(_tool_call_text(call.name, _TRUNCATION_MARKER))
+    return _tool_call_text(call.name, _escaped_prefix(call.rendered_input, size - overhead) + _TRUNCATION_MARKER)
 
 
 def _newest_lines_within(lines: Sequence[_TranscriptLine], budget: int) -> Sequence[_TranscriptLine]:
@@ -475,9 +530,9 @@ def _transcript_lines(message: Mapping[str, object], limits: TranscriptLimits) -
 
 def _text_line(role: str, text: str, limits: TranscriptLimits) -> _TranscriptLine:
     if role != "user":
-        return _TranscriptLine(_prompt_json({role: _clipped(text, limits.line_char_limit)}))
+        return _TranscriptLine(_prompt_json({role: _clipped(text, limits.line_char_limit, _entry_cap(limits))}))
     return _TranscriptLine(
-        _prompt_json({role: _clipped_in_the_middle(text, limits.line_char_limit)}),
+        _prompt_json({role: _clipped_in_the_middle(text, limits.line_char_limit, _entry_cap(limits))}),
         from_user=not text.lstrip().startswith(_CLAUDE_CODE_REMINDER_PREFIX),
     )
 
@@ -491,39 +546,53 @@ def _block_line(role: str, block: object, limits: TranscriptLimits) -> _Transcri
         text: Final = fields.get("text")
         return _text_line(role, text if isinstance(text, str) else "", limits)
     if block_type == "tool_use":
-        tool_input: Final = _clipped_input(fields.get("input"), limits.line_char_limit)
-        return _TranscriptLine(_prompt_json({"assistant_tool_call": {"name": fields.get("name"), "input": tool_input}}))
+        call: Final = _ToolCall(name=fields.get("name"), rendered_input=_prompt_json(fields.get("input")))
+        tool_input: Final = _clipped_input(fields.get("input"), call.rendered_input, limits)
+        return _TranscriptLine(_tool_call_text(call.name, tool_input), tool_call=call)
     if block_type == "tool_result":
-        result: Final = _clipped(_content_text(fields.get("content")), limits.tool_result_char_limit)
-        return _TranscriptLine(_prompt_json({"tool_result": result}))
+        result: Final = _clipped(
+            _content_text(fields.get("content")), limits.tool_result_char_limit, _entry_cap(limits)
+        )
+        return _TranscriptLine(_prompt_json({"tool_result": result}), tool_result=True)
     if block_type == "compaction":
         summary: Final = fields.get("content")
         return _TranscriptLine(
             _prompt_json(
-                {"conversation_summary": _clipped(summary if isinstance(summary, str) else "", limits.line_char_limit)}
+                {
+                    "conversation_summary": _clipped(
+                        summary if isinstance(summary, str) else "", limits.line_char_limit, _entry_cap(limits)
+                    )
+                }
             )
         )
     return None
 
 
-def _clipped_input(tool_input: object, limit: int) -> object:
-    rendered: Final = _prompt_json(tool_input)
-    if len(rendered) <= limit:
+def _entry_cap(limits: TranscriptLimits) -> int:
+    return max(limits.char_budget // 4, 1)
+
+
+def _tool_call_text(name: object, tool_input: object) -> str:
+    return _prompt_json({"assistant_tool_call": {"name": name, "input": tool_input}})
+
+
+def _clipped_input(tool_input: object, rendered: str, limits: TranscriptLimits) -> object:
+    if len(rendered) <= limits.line_char_limit:
         return tool_input
-    return _clipped(rendered, limit)
+    return _clipped(rendered, limits.line_char_limit, _entry_cap(limits))
 
 
-def _clipped(text: str, limit: int) -> str:
-    kept: Final = _escaped_prefix(text, limit)
+def _clipped(text: str, limit: int, entry_cap: int) -> str:
+    kept: Final = _escaped_prefix(text[:limit], entry_cap)
     return text if len(kept) == len(text) else kept + _TRUNCATION_MARKER
 
 
-def _clipped_in_the_middle(text: str, limit: int) -> str:
+def _clipped_in_the_middle(text: str, limit: int, entry_cap: int) -> str:
     """A long message from the user keeps both ends, since the ask or the approval often closes the message."""
-    if _escaped_length(text[: limit + 1]) <= limit:
+    if len(text) <= limit and _escaped_length(text) <= entry_cap:
         return text
-    head: Final = _escaped_prefix(text, limit // 2)
-    tail: Final = _escaped_prefix(text[-(limit - limit // 2) :][::-1], limit - limit // 2)[::-1]
+    head: Final = _escaped_prefix(text[: limit // 2], entry_cap // 2)
+    tail: Final = _escaped_prefix(text[-(limit - limit // 2) :][::-1], entry_cap - entry_cap // 2)[::-1]
     return head + _USER_TEXT_TRUNCATION_MARKER + tail
 
 
