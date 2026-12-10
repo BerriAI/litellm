@@ -3876,6 +3876,34 @@
     "default_model_placeholder": "lyceum/z-ai/glm-5.3-flash"
   },
   {
+    "provider": "XIUAI",
+    "provider_display_name": "XiuAI",
+    "litellm_provider": "xiuai",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://router-api.xiu.ai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "xiuai/claude-sonnet-4-6"
+  },
+  {
     "provider": "Sail",
     "provider_display_name": "Sail",
     "litellm_provider": "sail",
