@@ -26,6 +26,15 @@ from opentelemetry.context import attach, detach  # noqa: E402
 from opentelemetry._logs import LogRecord, SeverityNumber  # noqa: E402  # optional SDK checked above
 from opentelemetry.sdk._logs import ReadableLogRecord  # noqa: E402  # optional SDK checked above
 from opentelemetry.sdk._logs.export import LogRecordExportResult  # noqa: E402  # optional SDK checked above
+from opentelemetry.exporter.http.transport._requests import (  # noqa: E402  # optional SDK checked above
+    RequestsHTTPTransport,
+)
+from opentelemetry.exporter.otlp.proto.http._log_exporter import (  # noqa: E402  # optional SDK checked above
+    OTLPLogExporter as HTTPLogExporter,
+)
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (  # noqa: E402  # optional SDK checked above
+    ExportLogsServiceRequest,
+)
 from opentelemetry.sdk.resources import Resource  # noqa: E402  # optional SDK checked above
 from opentelemetry.sdk.metrics import MeterProvider  # noqa: E402
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader  # noqa: E402
@@ -48,6 +57,7 @@ from opentelemetry.trace.propagation.tracecontext import (  # noqa: E402
 import litellm  # noqa: E402
 from tests.unit.integrations.conftest import TlsSink  # noqa: E402
 from litellm.integrations.otel.plumbing import context as ctx_mod  # noqa: E402
+from litellm.integrations.otel.plumbing import metric_reader  # noqa: E402  # optional SDK checked above
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.otlp_json import OTLPJsonSpanExporter  # noqa: E402  # optional SDK checked above
 from litellm.integrations.otel.model.config import OpenTelemetryV2Config  # noqa: E402
@@ -932,6 +942,58 @@ def _export_one_span(cfg: OpenTelemetryV2Config) -> None:
     provider.shutdown()
 
 
+def test_traces_endpoint_alone_creates_an_otlp_http_exporter_spec():
+    endpoint: Final = "https://collector.example.test/custom/traces"
+    config: Final = OpenTelemetryV2Config(traces_endpoint=endpoint)
+    (spec,) = config.exporters
+    assert spec.kind == "otlp_http" and spec.traces_endpoint == endpoint
+
+
+@pytest.mark.parametrize("env_name", ("OTEL_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"))
+def test_logs_endpoint_alias_alone_posts_to_the_configured_url(
+    monkeypatch: pytest.MonkeyPatch,
+    env_name: str,
+) -> None:
+    endpoint: Final = "https://collector.example.test/services/collector/logs"
+    for var in (
+        "OTEL_EXPORTER",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_LOGS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(env_name, endpoint)
+
+    config: Final = OpenTelemetryV2Config.from_env()
+    assert config.exporter == "otlp_http" and config.logs_endpoint == endpoint
+    adapter: Final = Adapter()
+    adapter.register_uri("POST", endpoint, content=b"")
+    session: Final = requests.Session()
+    session.mount("https://", adapter)
+    exporter: Final = providers.build_log_exporter(config)
+    assert isinstance(exporter, HTTPLogExporter)
+    exporter._client._transport.close()
+    exporter._client._transport = RequestsHTTPTransport(session=session)
+    logger_provider: Final = providers.build_logger_provider(
+        config,
+        log_exporter=exporter,
+    )
+    logger_provider.get_logger("endpoint-test").emit(body="logs-endpoint")
+    assert logger_provider.force_flush()
+    logger_provider.shutdown()
+
+    assert [request.url for request in adapter.request_history] == [endpoint]
+    body: Final = adapter.request_history[0].body
+    assert isinstance(body, bytes)
+    request: Final = ExportLogsServiceRequest.FromString(body)
+    records: Final = request.resource_logs[0].scope_logs[0].log_records
+    assert [record.body.string_value for record in records] == ["logs-endpoint"]
+
+
 def test_traces_endpoint_env_posts_to_the_configured_url_verbatim(monkeypatch, otlp_collector):
     base_url, received_paths = otlp_collector
     for var in ("OTEL_EXPORTER", "OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_EXPORTER_OTLP_ENDPOINT"):
@@ -1004,6 +1066,54 @@ def test_otlp_metric_exporter_uses_cumulative_histogram_temporality():
     assert temporality[Histogram] is AggregationTemporality.CUMULATIVE
 
 
+def test_unset_metric_export_interval_keeps_5s_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("OTEL_METRIC_EXPORT_INTERVAL", raising=False)
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 5000
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_empty_metric_export_interval_keeps_5s_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "")
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 5000
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_metric_export_interval_honours_otel_metric_export_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "60000")
+    assert metric_reader.resolve_metric_export_interval_millis() == 60000
+
+
+@pytest.mark.parametrize("raw", ["abc", "0", "-5", "nan", "inf", "-inf", "30", "999"])
+def test_bad_or_sub_second_metric_export_interval_keeps_5s_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, raw: str
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", raw)
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 5000
+    assert [
+        r.levelname for r in caplog.records if f"OTEL_METRIC_EXPORT_INTERVAL={raw!r}" in r.getMessage()
+    ] == ["WARNING"]
+
+
+def test_metric_export_interval_of_a_second_or_more_logs_no_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "1000")
+    with caplog.at_level("INFO"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 1000
+    assert [r.levelname for r in caplog.records if "OTEL_METRIC_EXPORT_INTERVAL" in r.getMessage()] == ["INFO"]
+
+
 def test_otlp_logs_endpoint_normalization():
     norm = providers._otlp_logs_endpoint
     # A base endpoint gets the signal path appended (the common OTLP env shape).
@@ -1036,6 +1146,31 @@ def test_build_log_exporter_variants():
     )
     http_exporter = providers.build_log_exporter(OpenTelemetryV2Config(exporter="otlp_http", endpoint="http://h:4318"))
     assert "OTLPLogExporter" in type(http_exporter).__name__
+
+
+def test_grpc_log_exporter_uses_the_base_endpoint_without_an_http_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter as GRPCLogExporter
+
+    for env_name in (
+        "OTEL_EXPORTER",
+        "OTEL_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_LOGS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://host:4317")
+
+    config: Final = OpenTelemetryV2Config.from_env()
+    exporter: Final = providers.build_log_exporter(config)
+    try:
+        assert isinstance(exporter, GRPCLogExporter)
+        assert exporter._endpoint == "host:4317"
+    finally:
+        exporter.shutdown()
 
 
 def test_build_logger_provider_picks_processor_by_exporter_kind():
@@ -1202,8 +1337,8 @@ def test_error_details_stamped_as_span_attributes_for_labels_ingest():
     attributes so backends that flatten attrs into label indexes (Elastic APM
     ``labels.*``, Datadog span tags) render them. The exception event with the
     full untruncated message stays alongside."""
-    from litellm.integrations.otel.model.semconv import Error, ExceptionEvent, LiteLLMError
     from litellm.integrations.otel.emitter import SpanEmitter
+    from litellm.integrations.otel.model.semconv import Error, ExceptionEvent, LiteLLMError
 
     cfg = OpenTelemetryV2Config(exporter="in_memory")
     provider, exporter = providers.in_memory_provider(cfg)

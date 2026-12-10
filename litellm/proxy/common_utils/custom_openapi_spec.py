@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, TypeAlias, Union, cast
 
@@ -457,21 +458,55 @@ def _inlined(node: JsonValue, defs: Mapping[str, JsonValue], depth: int = 0) -> 
     return {key: _inlined(value, defs, depth + 1) for key, value in node.items() if key != "$defs"}
 
 
-def inline_request_body(model_class: type, example: Mapping[str, object]) -> JsonObject:
+@dataclass(frozen=True, slots=True)
+class FormJsonPart:
+    name: str
+    model_class: type
+
+
+def _inlined_schema(model_class: type) -> JsonValue | None:
+    schema: Final = CustomOpenAPISpec.get_pydantic_schema(model_class)
+    if schema is None:
+        return None
+    raw_defs: Final = schema.get("$defs")
+    defs: Final[Mapping[str, JsonValue]] = raw_defs if isinstance(raw_defs, dict) else MappingProxyType({})
+    return _inlined(schema, defs)
+
+
+def _form_content(part: FormJsonPart | None) -> JsonObject:
+    part_schema: Final = None if part is None else _inlined_schema(part.model_class)
+    if part is None or part_schema is None:
+        return {}
+    return {
+        "multipart/form-data": {
+            "schema": {
+                "type": "object",
+                "required": [part.name],
+                "properties": {part.name: part_schema},
+                "additionalProperties": {"type": "string", "format": "binary"},
+            },
+            "encoding": {part.name: {"contentType": "application/json"}},
+        }
+    }
+
+
+def inline_request_body(
+    model_class: type, example: Mapping[str, object], form_json_part: FormJsonPart | None = None
+) -> JsonObject:
     """
     Build an ``openapi_extra["requestBody"]`` for a route that reads its body with ``request.body()``.
+    With ``form_json_part`` the route also takes a multipart form whose part of that name holds JSON matching
+    its model, every other part being a file.
 
     Swagger UI resolves ``$ref`` against the whole document, so a schema placed inline in an operation
     cannot keep Pydantic's ``#/$defs/...`` references. Every reference is expanded in place instead,
     which also keeps the operation self-contained inside the lazy OpenAPI snapshot.
     """
-    schema: Final = CustomOpenAPISpec.get_pydantic_schema(model_class)
+    json_schema: Final = _inlined_schema(model_class)
     media: Final[JsonObject] = {"example": cast(JsonValue, dict(example))}  # cast-ok: JSON example literal
-    if schema is None:
+    if json_schema is None:
         return {"required": True, "content": {"application/json": media}}
-    raw_defs: Final = schema.get("$defs")
-    defs: Final[Mapping[str, JsonValue]] = raw_defs if isinstance(raw_defs, dict) else MappingProxyType({})
     return {
         "required": True,
-        "content": {"application/json": {"schema": _inlined(schema, defs), **media}},
+        "content": {"application/json": {"schema": json_schema, **media}, **_form_content(form_json_part)},
     }
