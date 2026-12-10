@@ -1,6 +1,6 @@
 import logging
 
-import orjson
+import meteorjson
 import pytest
 from starlette.requests import Request
 
@@ -38,7 +38,7 @@ def _router(*entries: tuple[str, str] | tuple[str, str, dict[str, object]]) -> l
 
 def _chat_request(model: str) -> tuple[Request, dict[str, object]]:
     body = {"model": model, "messages": [{"role": "user", "content": "hi"}]}
-    raw = orjson.dumps(body)
+    raw = meteorjson.dumps(body)
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": raw, "more_body": False}
@@ -185,7 +185,7 @@ async def test_a_latest_alias_in_a_google_native_url_is_authorized_and_served_as
 ) -> None:
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _router(("flash-latest", ALIAS), ("a", VERSIONED)))
     body: dict[str, object] = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
-    raw = orjson.dumps(body)
+    raw = meteorjson.dumps(body)
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": raw, "more_body": False}
