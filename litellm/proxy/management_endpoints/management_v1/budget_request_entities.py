@@ -167,7 +167,10 @@ class Entity:
                 )
             case "team_member":
                 team_id, user_id = parse_team_member_id(self.id)
-                return (AuthObject.team_membership(team_id=team_id, user_id=user_id).key,)
+                return (
+                    AuthObject.team_membership(team_id=team_id, user_id=user_id).key,
+                    AuthObject.team_membership_reservation(user_id=user_id, team_id=team_id).key,
+                )
             case "organization":
                 return (
                     AuthObject.org(self.id).key,
@@ -185,7 +188,7 @@ class Entity:
             team_id, user_id = parse_team_member_id(self.id)
             flat_where: Final[Mapping[str, object]] = {"user_id": user_id, "team_id": team_id}
             if row.budget_id is not None:
-                budget_id: Final = await _increase_linked_budget(db, row.budget_id, maximum, actor)
+                budget_id: Final = await _increase_linked_budget(db, row.budget_id, maximum, actor, always_copy=True)
                 if budget_id != row.budget_id:
                     await _update_entity(table, {**flat_where, "budget_id": row.budget_id}, {"budget_id": budget_id})
                 return
@@ -306,13 +309,22 @@ def _require_increase(current: float | None, maximum: float) -> None:
         raise HTTPException(409, "Requested budget must be above the current budget")
 
 
-async def _increase_linked_budget(db: "PrismaTransaction", budget_id: str, maximum: float, actor: str) -> str:
+async def _increase_linked_budget(
+    db: "PrismaTransaction",
+    budget_id: str,
+    maximum: float,
+    actor: str,
+    *,
+    always_copy: bool = False,
+) -> str:
     async with db_span("get_data", "LiteLLM_BudgetTable"):
         await db.query_first('SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id = $1 FOR UPDATE', budget_id)
     budget: Final = await db.litellm_budgettable.find_unique(where={"budget_id": budget_id}, include=_BUDGET_INCLUDES)
     if budget is None:
         raise HTTPException(404, "Linked budget not found")
     _require_increase(budget.max_budget, maximum)
+    if always_copy:
+        return await _copy_budget(db, budget_id, maximum, actor)
     references: Final = _REFERENCES.validate_python(
         budget.model_dump(include=set(_BUDGET_RELATIONS), exclude_none=True)
     )

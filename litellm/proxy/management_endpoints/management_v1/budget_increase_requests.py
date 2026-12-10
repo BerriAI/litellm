@@ -33,8 +33,6 @@ from litellm.types.proxy.management_endpoints.management_v1 import ListResponse
 from .budget_request_entities import Entity, EntityType, load_current_budget_figures
 from .budget_request_insights import BudgetRequestInsights, fetch_budget_request_insights, lens_http_client
 from .budget_request_notifications import (
-    DEFAULT_BUDGET_APPROVAL_MULTIPLIER,
-    DEFAULT_BUDGET_APPROVAL_THRESHOLD_PCT,
     DailySpendPoint,
     ModelSpendSlice,
     UsageChartData,
@@ -56,7 +54,10 @@ _Status: TypeAlias = Literal["pending_review", "approved", "denied", "autorouter
 _Decision: TypeAlias = Literal["approved", "denied", "autorouter_assigned"]
 _EntityId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 _Actor: TypeAlias = Annotated[str, Depends(customer_actor)]
-_Caller: TypeAlias = Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]
+_Caller: TypeAlias = Annotated[
+    UserAPIKeyAuth,
+    Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # user_api_key_auth has untyped decorator wrapper
+]
 _Hierarchy: TypeAlias = Annotated[CustomerHierarchy, Depends(get_customer_hierarchy)]
 _Cache: TypeAlias = Annotated[UserApiKeyCache, Depends(get_user_api_key_cache)]
 _T = TypeVar("_T")
@@ -206,7 +207,14 @@ async def _submit(
     table: Final = _table(store)
     if await table.count(where={"entity_type": entity.type, "entity_id": entity.id, "status": "pending_review"}):
         raise HTTPException(409, "This entity already has a pending budget increase request")
-    quota: Final = await _quota(store, is_enterprise=is_enterprise)
+    enterprise: Final = is_enterprise_budget_approval_license() if is_enterprise is None else is_enterprise
+    if not enterprise:
+        async with db_span("get_data", "LiteLLM_BudgetIncreaseRequest"):
+            await db.query_first(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+                "budget_increase_request:oss_quota",
+            )
+    quota: Final = await _quota(store, is_enterprise=enterprise)
     if not quota.is_enterprise and quota.remaining == 0:
         raise HTTPException(402, quota.upgrade_message or "OSS budget approval request limit reached")
     figures: Final = (await load_current_budget_figures(db, (entity,))).get(entity)
@@ -487,60 +495,3 @@ async def _maybe_notify_liteadmin_for_request(
         chart_png=chart_png,
         http_client=http_client,
     )
-
-
-async def maybe_trigger_key_budget_threshold(
-    valid_token: UserAPIKeyAuth,
-    *,
-    hierarchy: CustomerHierarchy,
-    http_client: httpx.AsyncClient | None = None,
-) -> SmartBudgetIncreaseRequest | None:
-    """Auto-open a pending budget increase request when a virtual key reaches 90% of its cap."""
-    token: Final = valid_token.token
-    if not token or valid_token.max_budget is None or valid_token.max_budget <= 0:
-        return None
-    metadata: Final = _CallerBudgetMetadata.model_validate(valid_token)
-    key_meta: Final = metadata.metadata or {}
-    team_meta: Final = metadata.team_metadata or {}
-    channel: Final = _resolve_approver_channel(key_meta, team_meta)
-    if channel is None and not key_meta.get("budget_approval_enabled") and not team_meta.get("budget_approval_enabled"):
-        return None
-    threshold_raw: Final = key_meta.get("budget_approval_threshold_pct") or team_meta.get(
-        "budget_approval_threshold_pct"
-    )
-    threshold_pct: Final = (
-        max(1, min(100, int(threshold_raw)))
-        if isinstance(threshold_raw, int) and not isinstance(threshold_raw, bool)
-        else DEFAULT_BUDGET_APPROVAL_THRESHOLD_PCT
-    )
-    if valid_token.spend < valid_token.max_budget * (threshold_pct / 100.0):
-        return None
-    justification_raw: Final = key_meta.get("budget_approval_justification") or team_meta.get(
-        "budget_approval_justification"
-    )
-    justification: Final = (
-        justification_raw.strip()
-        if isinstance(justification_raw, str) and justification_raw.strip()
-        else f"Auto-triggered at {threshold_pct}% of virtual-key budget cap"
-    )
-    submission: Final = BudgetIncreaseSubmission(
-        entity_type="key",
-        entity_id=token,
-        requested_max_budget=round(valid_token.max_budget * DEFAULT_BUDGET_APPROVAL_MULTIPLIER, 6),
-        justification=justification,
-    )
-    try:
-        created: Final = await _transaction(
-            hierarchy,
-            lambda store: _submit(store, submission, valid_token.user_id or valid_token.key_alias or "key"),
-        )
-    except HTTPException:
-        return None
-    await _maybe_notify_liteadmin_for_request(
-        created,
-        key_metadata=key_meta,
-        team_metadata=team_meta,
-        entity_label=valid_token.key_alias or token[:12],
-        http_client=http_client,
-    )
-    return created

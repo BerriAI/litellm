@@ -239,7 +239,7 @@ async def notify_liteadmin(
     headers: Final = {"X-LiteLLM-Admin-Agent-Token": service_token}
     client: Final = http_client or get_async_httpx_client("liteadmin-budget-approvals").client
     try:
-        resp: Final = await client.post(url, json=dict(body), headers=headers)
+        resp: Final = await client.post(url, json=dict(body), headers=headers, timeout=5.0)
     except httpx.HTTPError as exc:
         verbose_proxy_logger.debug("budget_increase_requests: LiteAdmin notification failed: %s", exc)
         return False
