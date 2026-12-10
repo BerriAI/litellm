@@ -13266,7 +13266,7 @@ async def test_cancelled_oauth2_proxy_role_lookup_is_not_swallowed(monkeypatch: 
         (False, False, True, "gpt-4o", False),
         (True, True, None, "gpt-4o", True),
         (True, True, True, "gpt-4o", True),
-        (True, True, False, "gpt-4o", False),
+        (True, True, False, "gpt-4o", True),
     ],
 )
 async def test_custom_auth_enforces_key_model_allowlist_when_common_checks_enabled(
@@ -13333,3 +13333,106 @@ async def test_custom_auth_enforces_key_model_allowlist_when_common_checks_enabl
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("post_checks", "token_models", "fallbacks", "with_access_group_rule", "expected_code"),
+    [
+        (False, [], ["not-on-router"], False, None),
+        (False, [], [{"model": "not-on-router"}], False, None),
+        (False, [], ["not-on-router"], True, None),
+        (False, ["gpt-3.5-turbo"], ["not-on-router"], False, "403"),
+        (False, ["gpt-3.5-turbo"], [{"model": "not-on-router"}], False, "403"),
+        (False, ["gpt-3.5-turbo"], ["gpt-3.5-turbo"], False, None),
+        (True, [], ["not-on-router"], False, "400"),
+    ],
+)
+async def test_custom_auth_client_fallbacks_respect_key_allowlist_without_routability_check(
+    monkeypatch: pytest.MonkeyPatch,
+    post_checks: bool,
+    token_models: list[str],
+    fallbacks: list[object],
+    with_access_group_rule: bool,
+    expected_code: str | None,
+) -> None:
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request, _custom_auth_identity
+
+    monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", post_checks, raising=False)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-3.5-turbo",
+                "litellm_params": {"model": "openai/gpt-3.5-turbo", "api_key": "test-fake-key"},
+            }
+        ]
+    )
+    settings: Final[dict[str, object]] = {
+        "disable_budget_reservation": True,
+        "custom_auth_run_common_checks": True,
+    }
+    cache: Final = UserApiKeyCache()
+    if with_access_group_rule:
+        group: Final = LiteLLM_AccessGroupTable(
+            access_group_id="custom-auth-group-id",
+            access_group_name="custom-auth-group",
+            access_model_names=[],
+        )
+        cache.set_cache(
+            AuthObject.access_group_rule_name("custom-auth-group"), group, model_type=LiteLLM_AccessGroupTable
+        )
+        cache.set_cache(AuthObject.access_group("custom-auth-group-id"), group, model_type=LiteLLM_AccessGroupTable)
+        cache.set_cache(AuthObject.user("user-1"), LiteLLM_UserTable(user_id="user-1"), model_type=LiteLLM_UserTable)
+        settings["access_group_rules"] = [
+            {"attribute": "user_id", "equals": "user-1", "access_group": "custom-auth-group"}
+        ]
+    for name, value in {
+        "prisma_client": prisma_with_empty_config() if with_access_group_rule else None,
+        "proxy_logging_obj": MagicMock(post_call_failure_hook=AsyncMock(return_value=None)),
+        "general_settings": settings,
+        "user_api_key_cache": cache,
+        "llm_model_list": [{"model_name": "gpt-3.5-turbo"}],
+        "llm_router": router,
+        "user_model": None,
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+    request_data: Final[dict[str, object]] = {"model": "gpt-3.5-turbo", "fallbacks": fallbacks}
+    token: Final = UserAPIKeyAuth(
+        api_key="test-custom-auth-token",
+        user_id="user-1",
+        models=token_models,
+    )
+
+    validated: Final = await _custom_auth_identity(
+        token=token,
+        request=request,
+        request_data=request_data,
+        route="/v1/chat/completions",
+        parent_otel_span=None,
+    )
+    if expected_code is not None:
+        with pytest.raises(ProxyException) as exc_info:
+            await _authorize_authenticated_request(
+                validated, request, request_data, "/v1/chat/completions", "test-custom-auth-token"
+            )
+        assert exc_info.value.code == expected_code
+        return
+
+    assert (
+        await _authorize_authenticated_request(
+            validated, request, request_data, "/v1/chat/completions", "test-custom-auth-token"
+        )
+        is None
+    )
+    assert validated.access_group_ids == (["custom-auth-group-id"] if with_access_group_rule else None)

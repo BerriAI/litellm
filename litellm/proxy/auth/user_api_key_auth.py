@@ -2368,6 +2368,7 @@ async def _custom_auth_identity(
     if not getattr(litellm, "enable_post_custom_auth_checks", False) and _should_enforce_custom_auth_key_models():
         await normalize_model_for_auth(request_data, token, request, route)
         request.state.requires_key_model_check = True  # rebind-ok: defer until central grants
+        request.state.skip_fallback_routability_check = True  # rebind-ok: key allowlist only on this path
     validated: Final = (
         await _run_post_custom_auth_checks(
             valid_token=token,
@@ -3812,6 +3813,9 @@ async def _authorize_authenticated_request_checks(
                 if key_check_required
                 else user_api_key_auth_obj.model_copy(update={"models": list(user_api_key_auth_obj.team_models or ())})
             )
+            check_fallback_routability: Final = (
+                not getattr(request.state, "skip_fallback_routability_check", False) or force_virtual_key_checks
+            )
             await enforce_key_and_fallback_model_access(
                 valid_token=model_identity,
                 request_data=request_data,
@@ -3819,6 +3823,7 @@ async def _authorize_authenticated_request_checks(
                 request=request,
                 llm_model_list=llm_model_list,
                 llm_router=llm_router,
+                check_fallback_routability=check_fallback_routability,
             )
 
         store: Final = AgentIdentityStore.from_client(prisma_client) if prisma_client is not None else None
@@ -4370,6 +4375,7 @@ async def enforce_key_and_fallback_model_access(
     request: Request | None,
     llm_model_list: Sequence[object] | None,
     llm_router: litellm.Router | None,
+    check_fallback_routability: bool = True,
 ) -> None:
     """
     Key-level model allowlist and client fallbacks (same as standard auth).
@@ -4409,11 +4415,12 @@ async def enforce_key_and_fallback_model_access(
                 valid_token=valid_token,
                 llm_router=llm_router,
             )
-            await is_valid_fallback_model(
-                model=_name,
-                llm_router=llm_router,
-                user_model=None,
-            )
+            if check_fallback_routability:
+                await is_valid_fallback_model(
+                    model=_name,
+                    llm_router=llm_router,
+                    user_model=None,
+                )
 
 
 _enforce_key_and_fallback_model_access: Final = enforce_key_and_fallback_model_access  # pyright: ignore[reportUnknownVariableType]  # existing tests use this alias
@@ -4475,8 +4482,7 @@ async def _run_post_custom_auth_checks(
 
     if general_settings.get("custom_auth_run_common_checks", False):
         await normalize_model_for_auth(request_data, valid_token, request, route)
-        enforce: Final = _should_enforce_custom_auth_key_models()
-        request.state.requires_key_model_check = enforce  # rebind-ok: defer until central grants
+        request.state.requires_key_model_check = True  # rebind-ok: defer until central grants
     else:
         await _resolve_latest_alias_model(request_data, valid_token, request, route)
 
