@@ -35,7 +35,6 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
 from litellm.proxy.guardrails.guardrail_hooks.presidio import (
     OPTIONAL_PresidioPIIMasking,
-    PresidioPerRequestConfig,
     _classify_completed_frames,
     _coalesce_first_sse_frame,
     _SsePreface,
@@ -6807,31 +6806,27 @@ async def test_presidio_language_configuration():
 
 
 @pytest.mark.asyncio
-async def test_presidio_language_configuration_with_per_request_override():
-    """Test that per-request language configuration overrides the default configured language"""
-    litellm.turn_on_debug()
+@pytest.mark.parametrize(
+    "request_data",
+    [
+        {"metadata": {"guardrail_config": {"language": "fr"}}, "litellm_metadata": {"user_api_key_user_id": "user"}},
+        {
+            "litellm_metadata": {"guardrail_config": {"language": "fr"}},
+            "metadata": {"guardrail_config": {"language": "es"}},
+        },
+    ],
+    ids=["chat-metadata", "litellm-metadata"],
+)
+async def test_presidio_language_configuration_with_per_request_override(request_data: dict[str, object]) -> None:
+    analyzed: Final[asyncio.Queue[PresidioAnalyzeRequest]] = asyncio.Queue()
+    guardrail: Final = _guardrail_with_in_memory_presidio(analyzed, language="de")
+    try:
+        await guardrail.apply_guardrail(inputs={"texts": ["Bonjour"]}, request_data=request_data, input_type="request")
+        await guardrail.apply_guardrail(inputs={"texts": ["Hello"]}, request_data={}, input_type="request")
+    finally:
+        await guardrail._close_http_session()
 
-    presidio_guardrail = OPTIONAL_PresidioPIIMasking(
-        pii_entities_config={}, presidio_language="de", mock_testing=True
-    )
-
-    test_text = "Test text with PII"
-
-    presidio_config = PresidioPerRequestConfig(language="fr")
-
-    analyze_request = presidio_guardrail._get_presidio_analyze_request_payload(
-        text=test_text, presidio_config=presidio_config, request_data={}
-    )
-
-    assert analyze_request["language"] == "fr"
-    assert analyze_request["text"] == test_text
-
-    analyze_request_default = presidio_guardrail._get_presidio_analyze_request_payload(
-        text=test_text, presidio_config=None, request_data={}
-    )
-
-    assert analyze_request_default["language"] == "de"
-    assert analyze_request_default["text"] == test_text
+    assert [request["language"] for request in _drain(analyzed)] == ["fr", "de"]
 
 
 _CARD_NUMBER: Final = "4111-1111-1111-1111"
@@ -6953,9 +6948,12 @@ def _drain(analyzed: asyncio.Queue[PresidioAnalyzeRequest]) -> tuple[PresidioAna
 
 def _guardrail_with_in_memory_presidio(
     analyzed: asyncio.Queue[PresidioAnalyzeRequest],
+    *,
+    language: str | None = None,
 ) -> OPTIONAL_PresidioPIIMasking:
     guardrail: Final = OPTIONAL_PresidioPIIMasking(
         pii_entities_config=_BLOCK_CARD_MASK_EMAIL,
+        presidio_language=language,
         presidio_analyzer_api_base="http://presidio-analyzer.test/",
         presidio_anonymizer_api_base="http://presidio-anonymizer.test/",
     )

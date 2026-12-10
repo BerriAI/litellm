@@ -45,6 +45,7 @@ from litellm.constants import (
     PRESIDIO_ANALYZE_CHUNK_OVERLAP_CHARS,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     attribute_items,
     attribute_or_none,
     float_of,
@@ -214,6 +215,11 @@ _FrameClassifier: TypeAlias = Callable[[bytearray, int, int], tuple[bytes, bytes
 def _is_responses_event(chunk: object) -> bool:
     event_type: Final = attribute_or_none(chunk, "type")
     return isinstance(event_type, str) and event_type.startswith("response.")
+
+
+def _guardrail_config(metadata: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(metadata)
+    return as_str_mapping(fields.get("guardrail_config")) if fields else None
 
 
 async def _prepended(first: object, rest: AsyncIterator[object]) -> AsyncGenerator[object, None]:
@@ -2146,16 +2152,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 setattr(assembled_model_response, "usage", last_chunk_usage)
 
     def get_presidio_settings_from_request_data(self, data: dict) -> PresidioPerRequestConfig | None:
-        if "metadata" in data:
-            _metadata: Final = data.get("metadata", None)
-            if _metadata is None:
-                return None
-            _guardrail_config: Final = _metadata.get("guardrail_config")
-            if _guardrail_config:
-                _presidio_config: Final = PresidioPerRequestConfig(**_guardrail_config)
-                return _presidio_config
-
-        return None
+        configs: Final = (_guardrail_config(data.get(key)) for key in ("litellm_metadata", "metadata"))
+        config: Final = next(filter(None, configs), None)
+        return PresidioPerRequestConfig.model_validate(config) if config else None
 
     @log_guardrail_information
     async def apply_guardrail(
@@ -2181,7 +2180,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         ):
             return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens) for text in texts]}
 
-        masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
+        presidio_config: Final = self.get_presidio_settings_from_request_data(request_data)
+        masker: Final = self._pii_masker(self.output_parse_pii, presidio_config, request_data)
         scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await masker.text(text) for text in texts]}
         tool_calls: Final = inputs.get("tool_calls")
         masks_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
