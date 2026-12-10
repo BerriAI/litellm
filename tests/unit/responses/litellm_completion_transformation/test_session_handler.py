@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import EMPTY_TEXT_PLACE
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
 from litellm.litellm_core_utils.tool_fields import chat_member_name, truncate_tool_name
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.proxy._types import SpendLogsPayload
 from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _get_proxy_server_request_for_spend_logs_payload,
@@ -1190,6 +1191,30 @@ async def test_reads_and_cancels_of_a_response_the_session_already_holds_replay_
     session: Final = await _history_from_stored_turns(spend_logs, "resp_create")
 
     assert _replayed_roles_and_texts(session) == [("user", "Reply with OK"), ("assistant", "OK")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_in", ["input", "output"])
+async def test_previous_response_history_leaves_out_the_web_searches_gemini_ran(stored_in: str):
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_gemini", ["persimmon", "fig"])]
+    prompt: Final = [{"role": "user", "content": "Find a fruit tree"}]
+    answer: Final = [_identified_output_message("msg_answer", "A persimmon.")]
+    gemini_turn: Final = {
+        "request_id": "resp_gemini",
+        "call_type": "aresponses",
+        "session_id": "session-with-searches",
+        "proxy_server_request": json.dumps({"input": [*prompt, *searches] if stored_in == "input" else prompt}),
+        "response": {
+            "id": "resp_gemini",
+            "object": "response",
+            "status": "completed",
+            "output": [*searches, *answer] if stored_in == "output" else answer,
+        },
+    }
+
+    session: Final = await _history_from_stored_turns((gemini_turn,), "resp_gemini")
+
+    assert _replayed_roles_and_texts(session) == [("user", "Find a fruit tree"), ("assistant", "A persimmon.")]
 
 
 @pytest.mark.asyncio

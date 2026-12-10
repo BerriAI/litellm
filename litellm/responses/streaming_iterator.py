@@ -83,6 +83,7 @@ from litellm.litellm_core_utils.socket_logging import (
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
+from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
@@ -2125,6 +2126,7 @@ def _estimate_usage_from_text(
         input=request_input,  # pyright: ignore[reportArgumentType]  # the raw Responses API input is a str or ResponseInputParam list, matching the helper's declared union
         responses_api_request=dict(responses_api_request),
         only_since_compaction=True,
+        drop_gemini_searches=True,
     )
     input_tokens: Final = litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
         model=model, messages=messages, use_default_image_token_count=use_default_image_token_count
@@ -2938,9 +2940,10 @@ def _ws_event_error(event: Mapping[str, object]) -> object:
 
 
 def _replayable_input_items(items: Sequence[object], model: str, custom_llm_provider: str | None) -> object:
+    sendable_items: Final = [item for item in items if not is_gemini_web_search_call(item)]
     return replayable_responses_input(
         responses_input_without_foreign_thought_signatures(
-            ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(list(items))),
+            ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(sendable_items)),
             model,
             custom_llm_provider,
         )

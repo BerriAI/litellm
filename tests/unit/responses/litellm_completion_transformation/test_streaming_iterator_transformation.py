@@ -23,6 +23,7 @@ import pytest
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.responses.litellm_completion_transformation.streaming_iterator import (
     LiteLLMCompletionStreamingIterator,
 )
@@ -2562,6 +2563,32 @@ def test_a_cut_stream_bills_the_relayed_text_when_the_wrapper_kept_no_chunks_of_
     assert incomplete.response.usage.output_tokens == litellm.token_counter(
         model="claude-haiku-4-5", text=first_delta.delta
     )
+
+
+def _input_tokens_billed_for_a_cut_stream(request_input: list[dict[str, object]]) -> int:
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(  # pyright: ignore[reportArgumentType]  # the fake stands in for CustomStreamWrapper, as in _build_iterator
+            [_chunk("Hello"), _chunk(" world", finish_reason="stop")]
+        ),
+        request_input=request_input,
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+    next(event for event in iterator if isinstance(event, OutputTextDeltaEvent))
+    incomplete: Final = iterator.partial_response_on_disconnect()
+    assert incomplete is not None and incomplete.response.usage is not None
+    return incomplete.response.usage.input_tokens
+
+
+def test_a_cut_stream_bills_no_input_for_resent_gemini_web_searches() -> None:
+    question: Final = {"role": "user", "content": "Find a fruit tree"}
+    follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+
+    with_searches: Final = _input_tokens_billed_for_a_cut_stream([question, *searches, follow_up])
+
+    assert with_searches == _input_tokens_billed_for_a_cut_stream([question, follow_up])
 
 
 def test_a_cut_stream_still_bills_the_relayed_text_when_the_kept_chunks_cannot_be_rebuilt() -> None:

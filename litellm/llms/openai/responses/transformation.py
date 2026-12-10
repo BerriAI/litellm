@@ -115,7 +115,7 @@ _NO_TOOL_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
 _MODEL_FAMILIES_REJECTING_TOP_LEVEL_SCHEMA_COMBINATORS: Final = ("gpt-4", "gpt-3.5", "chatgpt-4o", "o1", "o3", "o4")
 _PROVIDERS_WITH_OPENAI_SCHEMA_VALIDATOR: Final = frozenset({LlmProviders.AZURE, LlmProviders.OPENAI})
 _PROVIDERS_VALIDATING_TOOL_CALL_ITEM_IDS: Final = frozenset({LlmProviders.AZURE, LlmProviders.OPENAI})
-_PROVIDERS_REPLAYING_ONLY_THEIR_OWN_ITEMS: Final = frozenset(
+_PROVIDERS_REPLAYING_ONLY_THEIR_OWN_REASONING: Final = frozenset(
     {LlmProviders.AZURE, LlmProviders.BEDROCK, LlmProviders.BEDROCK_MANTLE, LlmProviders.OPENAI}
 )
 _ROLES_READING_PROMPT_CACHE_BREAKPOINTS: Final = frozenset({"system", "developer", "user"})
@@ -985,10 +985,14 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         return new_input, new_tools
 
     def _drop_bridge_minted_items(self, input: str | ResponseInputParam) -> str | ResponseInputParam:
-        if self.custom_llm_provider not in _PROVIDERS_REPLAYING_ONLY_THEIR_OWN_ITEMS or not isinstance(input, list):
+        if not isinstance(input, list):
             return input
+        drops_minted_reasoning: Final = self.custom_llm_provider in _PROVIDERS_REPLAYING_ONLY_THEIR_OWN_REASONING
         replayable_items: Final = [
-            item for item in input if not (is_litellm_minted_reasoning_item(item) or is_gemini_web_search_call(item))
+            item
+            for item in input
+            if not is_gemini_web_search_call(item)
+            and not (drops_minted_reasoning and is_litellm_minted_reasoning_item(item))
         ]
         return cast("ResponseInputParam", replayable_items)  # cast-ok: the surviving items keep their shape
 

@@ -24,6 +24,8 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import thread_pool_executor as thread_pool_executor_module
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.responses import streaming_iterator as responses_streaming_iterator_module
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 from litellm.types.llms.openai import (
@@ -627,6 +629,35 @@ def test_partial_response_on_disconnect_bills_the_relayed_text_at_the_served_ser
         model="gpt-5.4-nano", messages=[{"role": "user", "content": "tell me a story"}]
     )
     assert partial.usage.total_tokens == partial.usage.input_tokens + partial.usage.output_tokens
+
+
+def _input_tokens_billed_on_disconnect(
+    config: OpenAIResponsesAPIConfig, input_items: list[Mapping[str, object]]
+) -> int:
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=config,
+        logging_obj=_make_logging_obj(),
+        request_data={"model": "gpt-5.4-nano", "input": input_items},
+        custom_llm_provider=config.custom_llm_provider,
+    )
+    for event in (_CREATED_WITH_PRIORITY_TIER, _text_delta("A persimmon.", 1)):
+        iterator._process_chunk(json.dumps(event))
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
+    assert incomplete_event is not None
+    return incomplete_event.response.usage.input_tokens
+
+
+@pytest.mark.parametrize("config", [OpenAIResponsesAPIConfig(), XAIResponsesAPIConfig()], ids=["openai", "xai"])
+def test_a_disconnect_bills_no_input_for_resent_gemini_searches(config: OpenAIResponsesAPIConfig):
+    question: Final = {"role": "user", "content": "Find a fruit tree"}
+    follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+
+    with_searches: Final = _input_tokens_billed_on_disconnect(config, [question, *searches, follow_up])
+
+    assert with_searches == _input_tokens_billed_on_disconnect(config, [question, follow_up])
 
 
 async def test_native_responses_failure_without_local_counting_bills_zero_tokens_and_the_fixed_margin_before_returning(

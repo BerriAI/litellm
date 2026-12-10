@@ -2320,6 +2320,7 @@ def _responses_input_to_chat_messages(data: object) -> Sequence[object]:
         input=data.get("input") or "",
         responses_api_request=data,
         only_since_compaction=True,
+        drop_gemini_searches=True,
     )
 
 

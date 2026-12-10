@@ -47,6 +47,7 @@ from litellm.llms.openrouter.responses.transformation import (
     OpenRouterResponsesAPIConfig,
 )
 from litellm.llms.perplexity.responses.transformation import PerplexityResponsesConfig
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.llms.volcengine.responses.transformation import (
     VolcEngineResponsesAPIConfig,
 )
@@ -4866,6 +4867,22 @@ class TestNativeWebSocketDeploymentDefaults:
             {**call_fields, "id": "fc_call_7", "call_id": "call_7"},
             {"type": "function_call_output", "call_id": "call_7", "output": "18C"},
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", (False, True), ids=("flat", "nested"))
+    async def test_resent_gemini_web_searches_are_left_out_of_the_forwarded_frame(self, nested: bool):
+        handler: Final = _make_streaming(authorized_model="gpt-6.2-sol", custom_llm_provider="openai")
+        question: Final = {"role": "user", "content": "Find a fruit tree"}
+        follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+        searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+        request: Final = {"model": "gpt-6.2-sol", "input": [question, *searches, follow_up]}
+        frame: Final = (
+            {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
+        )
+
+        forwarded: Final = json.loads(await handler._mask_response_create(json.dumps(frame)))
+
+        assert (forwarded["response"] if nested else forwarded)["input"] == [question, follow_up]
 
     @pytest.mark.asyncio
     async def test_gemini_function_call_keeps_its_thought_signature_on_a_gemini_deployment(self):

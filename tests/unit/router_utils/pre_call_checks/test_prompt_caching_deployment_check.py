@@ -21,6 +21,7 @@ from litellm.constants import (
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import (
     PromptCachingDeploymentCheck,
     _honors_one_hour_cache_ttl,
@@ -2215,6 +2216,20 @@ async def test_responses_pin_goes_only_to_a_deployment_whose_model_caches_the_pr
 
     pinned = await _read_responses_pin(check, {**request, "litellm_metadata": {}}, mixed_group)
     assert pinned == expected_pin
+
+
+@pytest.mark.asyncio
+async def test_resent_gemini_web_searches_do_not_make_a_short_responses_prompt_cacheable():
+    queries: Final = [f"fruit tree {index}" for index in range(60)]
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", queries)]
+    request_input: Final = [
+        {"role": "user", "content": [_marked_input_text("Find a fruit tree")]},
+        *searches,
+        {"role": "user", "content": [_marked_input_text("Which one fruits first?")]},
+    ]
+    request: Final = {"input": request_input}
+
+    assert await _pinned_deployment_ids(request, request_input, request) == ("dep-1", "dep-2")
 
 
 @pytest.mark.asyncio

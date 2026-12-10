@@ -32,6 +32,7 @@ from litellm.caching.caching import DualCache
 from litellm.constants import EMPTY_MAPPING
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks import PROXY_HOOKS
@@ -7043,6 +7044,16 @@ class TestResponsesInputTokens:
             {"role": "system", "content": "Long handbook"},
             {"role": "user", "content": "What does a reviewer do first?"},
         ]
+
+    def test_resent_gemini_web_searches_are_left_out_of_the_counted_messages(self) -> None:
+        question: Final = {"role": "user", "content": "Find a fruit tree"}
+        follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+        searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+
+        response, counter = self._post_input_tokens({"model": "gpt-4o", "input": [question, *searches, follow_up]})
+
+        assert response.status_code == 200, response.text
+        assert counter.call_args.kwargs["request"].messages == [question, follow_up]
 
     def test_missing_model_returns_openai_400(self):
         response, counter = self._post_input_tokens({"input": "Hello"})

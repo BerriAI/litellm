@@ -21,9 +21,13 @@ from litellm.llms.azure_ai.responses.transformation import AzureAIResponsesAPICo
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.bedrock.responses.transformation import BedrockOpenAIResponsesConfig
 from litellm.llms.bedrock_mantle.responses.transformation import BedrockMantleResponsesAPIConfig
+from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
+from litellm.llms.databricks.responses.transformation import DatabricksResponsesAPIConfig
+from litellm.llms.fireworks_ai.responses.transformation import FireworksAIResponsesAPIConfig
 from litellm.llms.hosted_vllm.responses.transformation import HostedVLLMResponsesAPIConfig
 from litellm.llms.litellm_proxy.responses.transformation import LiteLLMProxyResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.openrouter.responses.transformation import OpenRouterResponsesAPIConfig
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
@@ -1413,10 +1417,30 @@ class TestOpenAIResponsesAPIConfig:
         assert len(request["input"]) == len(history) - 1
         assert all(item.get("type") != "reasoning" for item in request["input"])
 
-    @pytest.mark.parametrize("as_json", [True, False], ids=["json", "pydantic"])
-    def test_gemini_web_searches_are_dropped_before_the_history_reaches_openai(self, as_json: bool):
+    @pytest.mark.parametrize(
+        ("config", "model", "keeps_bridge_reasoning", "as_json"),
+        [
+            pytest.param(OpenAIResponsesAPIConfig(), "gpt-6.2-sol", False, True, id="openai"),
+            pytest.param(OpenAIResponsesAPIConfig(), "gpt-6.2-sol", False, False, id="openai-pydantic-items"),
+            pytest.param(AzureOpenAIResponsesAPIConfig(), "gpt-6.2-sol", False, True, id="azure"),
+            pytest.param(AzureAIResponsesAPIConfig(), "gpt-6.2-sol", True, True, id="azure_ai"),
+            pytest.param(OpenRouterResponsesAPIConfig(), "openai/gpt-6.2-sol", True, True, id="openrouter"),
+            pytest.param(XAIResponsesAPIConfig(), "grok-5", True, True, id="xai"),
+            pytest.param(ChatGPTResponsesAPIConfig(), "gpt-6.2-sol", True, True, id="chatgpt"),
+            pytest.param(DatabricksResponsesAPIConfig(), "databricks-gpt-6", True, True, id="databricks"),
+            pytest.param(HostedVLLMResponsesAPIConfig(), "qwen3-coder", True, True, id="hosted_vllm"),
+            pytest.param(FireworksAIResponsesAPIConfig(), "kimi-k3", True, True, id="fireworks_ai"),
+            pytest.param(LiteLLMProxyResponsesAPIConfig(), "team-fast", True, True, id="litellm_proxy"),
+        ],
+    )
+    def test_every_native_route_drops_gemini_web_searches_and_only_openai_hosts_drop_bridge_reasoning(
+        self, config: OpenAIResponsesAPIConfig, model: str, keeps_bridge_reasoning: bool, as_json: bool
+    ):
         gemini_searches: Final = gemini_web_search_calls("resp_1", ["persimmon tree"])
-        openai_search: Final = {
+        bridge_reasoning: Final = [
+            item.model_dump() for item in self._claude_turn_bridged_to_responses_output() if item.type == "reasoning"
+        ]
+        native_search: Final = {
             "id": "ws_08d3a89dbb92277a006abf04f4266087d0b4eedacd7848f306",
             "type": "web_search_call",
             "status": "completed",
@@ -1425,19 +1449,21 @@ class TestOpenAIResponsesAPIConfig:
         history: Final = [
             {"role": "user", "content": "Find a fruit tree"},
             *(search.model_dump() if as_json else search for search in gemini_searches),
-            openai_search,
+            *bridge_reasoning,
+            native_search,
             {"role": "user", "content": "Thanks"},
         ]
 
-        request: Final = self.config.transform_responses_api_request(
-            model="gpt-6.2-sol",
+        request: Final = config.transform_responses_api_request(
+            model=model,
             input=history,
             response_api_optional_request_params={},
             litellm_params=GenericLiteLLMParams(),
             headers={},
         )
 
-        assert [item.get("id") for item in request["input"]] == [None, openai_search["id"], None]
+        kept_reasoning_ids: Final = [item["id"] for item in bridge_reasoning] if keeps_bridge_reasoning else []
+        assert [item.get("id") for item in request["input"]] == [None, *kept_reasoning_ids, native_search["id"], None]
 
     @pytest.mark.parametrize(
         ("reasoning_item", "expected"),
