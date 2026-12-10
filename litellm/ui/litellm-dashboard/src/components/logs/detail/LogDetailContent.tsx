@@ -33,7 +33,7 @@ import { CustomerSection } from "./CustomerSection";
 import { TokenFlow } from "./TokenFlow";
 import { JsonViewer } from "./JsonViewer";
 import { RoutingDecisionCard, type RoutingDecision } from "./RoutingDecisionCard";
-import { formatRoutingDuration, resolveRoutingTiming, type RoutingTiming } from "./routingTiming";
+import { formatRoutingDuration, isStreamingLogEntry, resolveRoutingTiming, type RoutingTiming } from "./routingTiming";
 import {
   formatData,
   checkHasMessages,
@@ -118,11 +118,14 @@ export function LogDetailContent({
   };
 
   const routingDecision = metadata?.routing_decision as RoutingDecision | undefined;
-  const routingTiming = resolveRoutingTiming({
+  const durationIncludesClassifier = isStreamingLogEntry(logEntry);
+  const routingTimingInput = {
     decision: routingDecision,
     modelDurationMs: logEntry.request_duration_ms,
     fallbackClassifierDurationMs: siblingClassifierDurationMs,
-  });
+    durationIncludesClassifier,
+  };
+  const routingTiming = resolveRoutingTiming(routingTimingInput);
 
   return (
     <div className="px-6 pt-6">
@@ -207,6 +210,7 @@ export function LogDetailContent({
         decision={routingDecision}
         modelDurationMs={logEntry.request_duration_ms}
         fallbackClassifierDurationMs={siblingClassifierDurationMs}
+        durationIncludesClassifier={durationIncludesClassifier}
       />
 
       {/* Metrics */}

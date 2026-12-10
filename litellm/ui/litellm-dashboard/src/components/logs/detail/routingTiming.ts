@@ -27,6 +27,8 @@ export interface SessionLogTimingLike {
   request_id: string;
   startTime?: string;
   endTime?: string;
+  completionStartTime?: string | null;
+  proxy_server_request?: unknown;
   request_duration_ms?: number | null;
   metadata?: {
     internal_call_origin?: string;
@@ -37,6 +39,38 @@ export interface SessionLogTimingLike {
 function finiteNonNegative(value: number | null | undefined): number | null {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
   return value;
+}
+
+function parseStreamFlag(rawRequest: unknown): boolean | null {
+  if (rawRequest && typeof rawRequest === "object" && !Array.isArray(rawRequest)) {
+    const stream = (rawRequest as Record<string, unknown>).stream;
+    if (typeof stream === "boolean") return stream;
+  }
+  if (typeof rawRequest === "string") {
+    try {
+      const parsed: unknown = JSON.parse(rawRequest);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const stream = (parsed as Record<string, unknown>).stream;
+        if (typeof stream === "boolean") return stream;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function isStreamingLogEntry(
+  logEntry?: {
+    proxy_server_request?: unknown;
+    completionStartTime?: string | null;
+    endTime?: string | null;
+  } | null,
+): boolean {
+  if (!logEntry) return false;
+  const explicit = parseStreamFlag(logEntry.proxy_server_request);
+  if (explicit !== null) return explicit;
+  return Boolean(logEntry.completionStartTime && logEntry.endTime && logEntry.completionStartTime !== logEntry.endTime);
 }
 
 export function isDecisionModelRouting(decision?: RoutingDecision | null): boolean {
@@ -50,22 +84,40 @@ export function resolveRoutingTiming({
   decision,
   modelDurationMs,
   fallbackClassifierDurationMs,
+  durationIncludesClassifier = false,
 }: {
   decision?: RoutingDecision | null;
   modelDurationMs?: number | null;
   fallbackClassifierDurationMs?: number | null;
+  durationIncludesClassifier?: boolean;
 }): RoutingTiming {
   const recordedClassifierMs = finiteNonNegative(decision?.classifier_latency_ms);
   const classifierLatencyMs =
     recordedClassifierMs ?? (isDecisionModelRouting(decision) ? finiteNonNegative(fallbackClassifierDurationMs) : null);
-  const cleanModelMs = finiteNonNegative(modelDurationMs);
-  const hasBothDurations = classifierLatencyMs !== null && cleanModelMs !== null;
-  const totalDurationMs = hasBothDurations ? classifierLatencyMs + cleanModelMs : null;
+  const cleanDurationMs = finiteNonNegative(modelDurationMs);
+  const hasBothDurations = classifierLatencyMs !== null && cleanDurationMs !== null;
 
-  if (!hasBothDurations || totalDurationMs === null || totalDurationMs <= 0) {
+  if (!hasBothDurations) {
     return {
       classifierLatencyMs,
-      modelDurationMs: cleanModelMs,
+      modelDurationMs: cleanDurationMs,
+      totalDurationMs: null,
+      routingSharePct: 0,
+      modelSharePct: 0,
+    };
+  }
+
+  const resolvedModelMs = durationIncludesClassifier
+    ? Math.max(0, cleanDurationMs - classifierLatencyMs)
+    : cleanDurationMs;
+  const totalDurationMs = durationIncludesClassifier
+    ? Math.max(cleanDurationMs, classifierLatencyMs)
+    : classifierLatencyMs + cleanDurationMs;
+
+  if (totalDurationMs <= 0) {
+    return {
+      classifierLatencyMs,
+      modelDurationMs: resolvedModelMs,
       totalDurationMs,
       routingSharePct: 0,
       modelSharePct: 0,
@@ -76,7 +128,7 @@ export function resolveRoutingTiming({
   const modelSharePct = 100 - routingSharePct;
   return {
     classifierLatencyMs,
-    modelDurationMs: cleanModelMs,
+    modelDurationMs: resolvedModelMs,
     totalDurationMs,
     routingSharePct,
     modelSharePct,
@@ -89,6 +141,50 @@ function getLogDurationMs(row: SessionLogTimingLike): number | null {
   if (!row.startTime || !row.endTime) return null;
   const diff = Date.parse(row.endTime) - Date.parse(row.startTime);
   return finiteNonNegative(diff);
+}
+
+function parseTimestamp(value?: string): number {
+  return value ? Date.parse(value) : Number.NaN;
+}
+
+function hasOverlappingNonClassifier(
+  currentLog: SessionLogTimingLike,
+  currentStartMs: number,
+  currentEndMs: number,
+  nonClassifiers: readonly SessionLogTimingLike[],
+): boolean {
+  if (!Number.isFinite(currentEndMs)) return false;
+  return nonClassifiers.some((other) => {
+    if (other.request_id === currentLog.request_id) return false;
+    const otherStartMs = parseTimestamp(other.startTime);
+    const otherEndMs = parseTimestamp(other.endTime);
+    if (!Number.isFinite(otherStartMs) || !Number.isFinite(otherEndMs)) return false;
+    return otherStartMs < currentEndMs && currentStartMs < otherEndMs;
+  });
+}
+
+interface SiblingMatchContext {
+  currentStartMs: number;
+  currentEndMs: number;
+  isStreaming: boolean;
+  otherNonClassifierStarts: readonly number[];
+}
+
+function matchesSiblingClassifier(candidate: SessionLogTimingLike, ctx: SiblingMatchContext): boolean {
+  const candidateStartMs = parseTimestamp(candidate.startTime);
+  const candidateEndMs = parseTimestamp(candidate.endTime);
+  if (!Number.isFinite(candidateEndMs)) return false;
+
+  if (ctx.isStreaming) {
+    if (!Number.isFinite(ctx.currentEndMs) || !Number.isFinite(candidateStartMs)) return false;
+    return candidateStartMs >= ctx.currentStartMs && candidateEndMs <= ctx.currentEndMs;
+  }
+
+  const gapMs = ctx.currentStartMs - candidateEndMs;
+  if (gapMs < 0 || gapMs > 30_000) return false;
+  return !ctx.otherNonClassifierStarts.some(
+    (otherStartMs) => otherStartMs >= candidateEndMs && otherStartMs <= ctx.currentStartMs,
+  );
 }
 
 export function findSiblingClassifierDurationMs(
@@ -111,22 +207,30 @@ export function findSiblingClassifierDurationMs(
     return getLogDurationMs(classifiers[0]) ?? undefined;
   }
 
-  const currentStartMs = currentLog.startTime ? Date.parse(currentLog.startTime) : Number.NaN;
+  const currentStartMs = parseTimestamp(currentLog.startTime);
   if (!Number.isFinite(currentStartMs)) return undefined;
-
-  let best: { durationMs: number; gapMs: number } | null = null;
-  for (const candidate of classifiers) {
-    const candidateEndMs = candidate.endTime ? Date.parse(candidate.endTime) : Number.NaN;
-    if (!Number.isFinite(candidateEndMs)) continue;
-    const gapMs = currentStartMs - candidateEndMs;
-    if (gapMs < -250 || gapMs > 30_000) continue;
-    const durationMs = getLogDurationMs(candidate);
-    if (durationMs === null) continue;
-    if (!best || Math.abs(gapMs) < Math.abs(best.gapMs)) {
-      best = { durationMs, gapMs };
-    }
+  const currentEndMs = parseTimestamp(currentLog.endTime);
+  if (hasOverlappingNonClassifier(currentLog, currentStartMs, currentEndMs, nonClassifiers)) {
+    return undefined;
   }
-  return best?.durationMs;
+
+  const otherNonClassifierStarts = nonClassifiers
+    .filter((row) => row.request_id !== currentLog.request_id)
+    .map((row) => parseTimestamp(row.startTime))
+    .filter(Number.isFinite);
+
+  const matchContext: SiblingMatchContext = {
+    currentStartMs,
+    currentEndMs,
+    isStreaming: isStreamingLogEntry(currentLog),
+    otherNonClassifierStarts,
+  };
+  const matchedDurations = classifiers
+    .filter((candidate) => matchesSiblingClassifier(candidate, matchContext))
+    .map(getLogDurationMs)
+    .filter((duration): duration is number => duration !== null);
+
+  return matchedDurations.length === 1 ? matchedDurations[0] : undefined;
 }
 
 export function formatRoutingDuration(ms: number): string {

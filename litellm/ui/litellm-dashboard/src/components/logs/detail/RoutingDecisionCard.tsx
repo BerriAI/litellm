@@ -530,11 +530,13 @@ export function RoutingDecisionCard({
   decision,
   modelDurationMs,
   fallbackClassifierDurationMs,
+  durationIncludesClassifier = false,
   className,
 }: {
   decision?: RoutingDecision | null;
   modelDurationMs?: number | null;
   fallbackClassifierDurationMs?: number | null;
+  durationIncludesClassifier?: boolean;
   className?: string;
 }) {
   const { t } = useTranslation();
@@ -551,11 +553,13 @@ export function RoutingDecisionCard({
     heuristic_v2_forecast: forecast,
   } = decision;
 
-  const timing = resolveRoutingTiming({
+  const timingInput = {
     decision,
     modelDurationMs,
     fallbackClassifierDurationMs,
-  });
+    durationIncludesClassifier,
+  };
+  const timing = resolveRoutingTiming(timingInput);
 
   // On an override row the score did not decide the tier, so showing it against a
   // boundary would claim something untrue. Keyed off the cause rather than a marker
