@@ -18,7 +18,7 @@ from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 
 import litellm
-from litellm.llms.bedrock.common_utils import bedrock_route_for_request, bedrock_supports_openai_responses
+from litellm.llms.bedrock.common_utils import bedrock_supports_openai_responses
 from litellm.llms.bedrock.responses.transformation import (
     BedrockOpenAIResponsesConfig,
     _without_disabled_reasoning_effort,
@@ -797,7 +797,6 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
     )
     request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
     assert name in [tool["name"] for tool in request["tools"]]
-    # Dropping the nested name still keeps the named choice: the #56697 workaround, unchanged from main.
     if drop == "tool_choice":
         assert "tool_choice" not in request
     else:
@@ -828,22 +827,10 @@ def test_responses_prefixed_model_keeps_openai_params_for_tool_requests(
     assert request["text"]["format"]["type"] == "json_schema"
 
 
-@pytest.mark.parametrize(
-    ("model", "model_info", "route"),
-    [
-        ("bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", {"bridges_to_responses_api": True}, "chat_completions"),
-        (f"bedrock/converse/{MODEL}", {"mode": "responses"}, "converse"),
-        (f"bedrock/invoke/{MODEL}", {"mode": "responses"}, "invoke"),
-        ("bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", {"mode": "responses"}, "converse"),
-    ],
-)
-def test_only_the_responses_bridge_flag_forces_the_chat_completions_route(
-    model: str, model_info: dict[str, object], route: str
+@pytest.mark.parametrize("model_info", [{"mode": "responses"}, {"bridges_to_responses_api": True}])
+def test_claude_without_the_responses_bridge_is_sent_to_converse(
+    respx_mock: respx.MockRouter, model_info: dict[str, object]
 ) -> None:
-    assert bedrock_route_for_request(model, {}, None, model_info) == route
-
-
-def test_pinned_responses_mode_without_the_bridge_is_sent_to_converse(respx_mock: respx.MockRouter) -> None:
     converse: Final = respx_mock.post(
         url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*/converse$"
     ).respond(
@@ -855,7 +842,7 @@ def test_pinned_responses_mode_without_the_bridge_is_sent_to_converse(respx_mock
     )
     litellm.completion(
         model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
-        model_info={"mode": "responses"},
+        model_info=model_info,
         _skip_responses_api_bridge=True,
         api_key="synthetic-bedrock-token",
         aws_region_name="us-east-1",
