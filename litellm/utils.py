@@ -8020,7 +8020,8 @@ def _is_potential_model_name_in_model_cost(
 _ABOVE_THRESHOLD_COST_KEY: Final = ABOVE_THRESHOLD_COST_KEY_PATTERN
 # TODO: project supports_sampling_params once a deployment's override of it stops leaking onto the shared model row
 _PUBLIC_MODEL_INFO_KEYS: Final = frozenset(ModelInfo.__required_keys__ | ModelInfo.__optional_keys__) - {
-    "supports_sampling_params"
+    "supports_sampling_params",
+    "supported_openai_params",
 }
 
 

@@ -429,6 +429,18 @@ def test_a_registered_bedrock_opt_out_beats_the_native_output_default(local_mode
     assert supports_native_structured_output(f"bedrock/{model}") is native
 
 
+def test_a_registered_supported_openai_params_entry_does_not_break_get_model_info(local_model_cost_map):
+    model: Final = "registered-openai-params-model"
+    litellm.register_model(
+        {model: {"litellm_provider": "openai", "mode": "chat", "supported_openai_params": ["temperature"]}},
+        persist_across_reloads=False,
+    )
+
+    assert get_model_info(model)["supported_openai_params"] == litellm.get_supported_openai_params(
+        model=model, custom_llm_provider="openai"
+    )
+
+
 def _is_positive_cost(value: object) -> bool:
     return isinstance(value, (int, float)) and value > 0
 
