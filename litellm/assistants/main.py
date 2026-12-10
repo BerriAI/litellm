@@ -1403,3 +1403,9 @@ def run_thread(
             ),
         )
     return response
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

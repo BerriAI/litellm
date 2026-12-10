@@ -24,14 +24,16 @@ from litellm import create_thread, get_thread
 from litellm.caching.caching import Cache, LiteLLMCacheType
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
-from litellm.types.llms.openai import AssistantEventHandler, AsyncAssistantEventHandler, Run
-from litellm.types.llms.openai import OpenAIMessage as Message
 from litellm.llms.openai.openai import (
+    AssistantEventHandler,
+    AsyncAssistantEventHandler,
     AsyncCursorPage,
     MessageData,
     OpenAIBatchesAPI,
     OpenAIChatCompletion,
     OpenAIConfig,
+    OpenAIMessage as Message,
+    Run,
     SyncCursorPage,
     Thread,
 )

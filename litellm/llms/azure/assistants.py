@@ -1038,3 +1038,9 @@ class AzureAssistantsAPI(BaseAzureLLM):
 
         response: Final = azure_openai_client.beta.assistants.delete(assistant_id=assistant_id)
         return response
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)
