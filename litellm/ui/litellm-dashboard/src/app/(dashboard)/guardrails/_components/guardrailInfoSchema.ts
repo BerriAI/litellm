@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
 import { z } from "zod";
-import { changedGuardrailModes, guardrail_provider_map } from "./guardrail_info_helpers";
+import { guardrail_provider_map } from "./guardrail_info_helpers";
 import {
   isBlankGuardrailValue,
   validateOptionalParams,
@@ -11,36 +11,16 @@ import {
 interface GuardrailInfoSchemaOptions {
   guardrailProvider: string | null;
   providerParams: GuardrailProviderParamsMap | null;
-  storedMode: unknown;
-  supportedModes: string[] | undefined;
   t: TFunction;
 }
 
-export const createGuardrailInfoSchema = ({
-  guardrailProvider,
-  providerParams,
-  storedMode,
-  supportedModes,
-  t,
-}: GuardrailInfoSchemaOptions) =>
+export const createGuardrailInfoSchema = ({ guardrailProvider, providerParams, t }: GuardrailInfoSchemaOptions) =>
   z.looseObject({}).superRefine((values, ctx) => {
     if (isBlankGuardrailValue(values.guardrail_name)) {
       ctx.addIssue({
         code: "custom",
         path: ["guardrail_name"],
         message: t("guardrails.info.settings.nameRequired"),
-      });
-    }
-
-    const selected = changedGuardrailModes(storedMode, values.mode);
-    const unsupported = selected?.filter((mode) => !supportedModes?.includes(mode));
-    if (selected?.length === 0 || unsupported?.length) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["mode"],
-        message: unsupported?.length
-          ? t("guardrails.addForm.fields.mode.unsupported", { modes: unsupported.join(", ") })
-          : t("guardrails.addForm.fields.mode.required"),
       });
     }
 

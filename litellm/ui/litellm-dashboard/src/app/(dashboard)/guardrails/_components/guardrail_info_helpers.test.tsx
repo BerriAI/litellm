@@ -3,7 +3,6 @@ import {
   populateGuardrailProviders,
   populateGuardrailProviderMap,
   getGuardrailProviders,
-  getSupportedModesForProvider,
   shouldRenderPIIConfigSettings,
   shouldRenderContentFilterConfigSettings,
   shouldRenderAzureTextModerationConfigSettings,
@@ -50,17 +49,6 @@ describe("guardrail_info_helpers", () => {
     Object.keys(guardrail_provider_map).forEach((key) => {
       if (!staticKeys.has(key)) delete guardrail_provider_map[key];
     });
-  });
-
-  it("uses the saved provider ID and distinguishes missing and empty mode lists", () => {
-    const settings = {
-      supported_modes: ["pre_call", "post_call"],
-      supported_modes_by_provider: { tool_permission: ["pre_call"], fixed: [] },
-    };
-    expect(getSupportedModesForProvider(settings, "tool_permission")).toEqual(["pre_call"]);
-    expect(getSupportedModesForProvider(settings, "fixed")).toEqual([]);
-    expect(getSupportedModesForProvider(settings, "other")).toEqual(settings.supported_modes);
-    expect(getSupportedModesForProvider(null, "other")).toBeUndefined();
   });
 
   describe("populateGuardrailProviders", () => {

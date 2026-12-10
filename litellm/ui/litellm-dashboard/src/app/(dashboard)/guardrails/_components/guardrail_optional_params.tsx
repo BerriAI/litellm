@@ -265,7 +265,7 @@ const OptionalParamInput: React.FC<OptionalParamInputProps> = ({ descriptor, fie
         step={1}
         placeholder={descriptor.description}
         value={asText(value)}
-        onChange={(event: React.ChangeEvent<HTMLInputElement>) => onChange(toNumberValue(event.target.value))}
+        onChange={(event: React.ChangeEvent<HTMLInputElement>) => onChange(toNumberValue(event.target.value) ?? null)}
         onBlur={onBlur}
         {...aria}
       />

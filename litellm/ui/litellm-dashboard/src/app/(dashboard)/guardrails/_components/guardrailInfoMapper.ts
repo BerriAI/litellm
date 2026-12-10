@@ -1,6 +1,5 @@
 import { asText, readRecord, type GuardrailFormValues } from "./GuardrailFormField";
 import {
-  changedGuardrailModes,
   getLoggingOnlyScopeUpdate,
   guardrail_provider_map,
   loggingOnlyContinueFromParams,
@@ -10,9 +9,8 @@ import {
   skipSystemMessageToChoice,
   skipToolMessageToChoice,
   streamScopeByModeFromConfig,
-  isGuardrailStreamScope,
   streamScopeForMode,
-  streamScopePayload,
+  streamScopeForUpdate,
   toModeArray,
   type GuardrailStreamScope,
   type SkipSystemMessageChoice,
@@ -50,6 +48,7 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
 
 interface BuildGuardrailUpdateParams {
   values: GuardrailFormValues;
+  changedModes?: string[];
   dirtyFields: Readonly<Record<string, unknown>>;
   guardrailData: any;
   selectedPiiEntities: string[];
@@ -61,31 +60,9 @@ interface BuildGuardrailUpdateParams {
   guardrailProviderSpecificParams: GuardrailProviderParamsMap | null;
 }
 
-const editedStreamScope = (
-  stored: unknown,
-  storedModes: string[],
-  modes: string[],
-  draft: Record<string, GuardrailStreamScope>,
-): GuardrailStreamScope | Record<string, GuardrailStreamScope> | undefined => {
-  const edits = Object.entries(draft).filter(
-    ([mode, scope]) => modes.includes(mode) && scope !== streamScopeForMode(stored, mode),
-  );
-  if (!edits.length) return undefined;
-  if (stored !== null && typeof stored === "object" && !Array.isArray(stored)) {
-    const restrictions = Object.entries({ ...stored, ...Object.fromEntries(edits) }).filter(
-      (entry): entry is [string, GuardrailStreamScope] => isGuardrailStreamScope(entry[1]) && entry[1] !== "both",
-    );
-    return restrictions.length ? Object.fromEntries(restrictions) : "both";
-  }
-  const retained = Array.from(new Set([...storedModes, ...modes]));
-  return (
-    streamScopePayload(retained, { ...streamScopeByModeFromConfig(stored, retained), ...Object.fromEntries(edits) }) ??
-    "both"
-  );
-};
-
 export const buildGuardrailUpdatePayload = ({
   values,
+  changedModes,
   dirtyFields,
   guardrailData,
   selectedPiiEntities,
@@ -98,7 +75,6 @@ export const buildGuardrailUpdatePayload = ({
 }: BuildGuardrailUpdateParams): Record<string, any> | null => {
   const { logging_only_scope_choice: scopeChoice, logging_only_continue_on_input_failure: continueFlag } = values;
   const storedMode: unknown = guardrailData.litellm_params?.mode;
-  const changedModes = changedGuardrailModes(storedMode, values.mode);
   const updateData: any = {
     litellm_params: modeIncludesLoggingOnly(changedModes ?? storedMode)
       ? getLoggingOnlyScopeUpdate(guardrailData.litellm_params, scopeChoice, continueFlag)
@@ -116,15 +92,23 @@ export const buildGuardrailUpdatePayload = ({
     updateData.litellm_params.default_on = values.default_on;
   }
 
-  const modes = toModeArray(storedMode);
-  const nextStreamScope = editedStreamScope(
-    guardrailData.litellm_params?.stream_scope,
-    modes,
-    changedModes ?? modes,
-    (values.stream_scope_by_mode as Record<string, GuardrailStreamScope> | undefined) ?? {},
+  const modes = changedModes ?? toModeArray(storedMode);
+  const storedScope: unknown = guardrailData.litellm_params?.stream_scope;
+  const draftScopes = values.stream_scope_by_mode as Record<string, GuardrailStreamScope> | undefined;
+  const scopeEdits = Object.entries(draftScopes ?? {}).filter(
+    ([mode, scope]) => modes.includes(mode) && scope !== streamScopeForMode(storedScope, mode),
   );
-  if (nextStreamScope !== undefined) {
-    updateData.litellm_params.stream_scope = nextStreamScope;
+  if (scopeEdits.length) {
+    const edits = Object.fromEntries(scopeEdits);
+    const retained = [...new Set([...toModeArray(storedMode), ...modes])];
+    updateData.litellm_params.stream_scope =
+      changedModes && storedScope && typeof storedScope === "object" && !Array.isArray(storedScope)
+        ? { ...storedScope, ...edits }
+        : streamScopeForUpdate(
+            retained,
+            { ...streamScopeByModeFromConfig(storedScope, retained), ...edits },
+            storedScope,
+          );
   }
 
   const prevSkipChoice = skipSystemMessageToChoice(guardrailData.litellm_params?.skip_system_message_in_guardrail);

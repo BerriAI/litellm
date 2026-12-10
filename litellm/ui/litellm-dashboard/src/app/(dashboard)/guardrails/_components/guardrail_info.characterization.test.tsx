@@ -1,4 +1,6 @@
 import * as networking from "@/components/networking";
+import { ApiError } from "@/lib/http/client";
+import { toast } from "@/lib/toast";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -84,8 +86,22 @@ const saveChanges = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.click(screen.getByText("Save Changes"));
 };
 
-const renderView = () =>
-  render(<GuardrailInfoView guardrailId="123" onClose={() => {}} onDeleted={() => {}} accessToken="123" isAdmin />);
+const renderView = (canEditMode = true) =>
+  render(
+    <GuardrailInfoView
+      guardrailId="123"
+      onClose={vi.fn()}
+      onDeleted={vi.fn()}
+      accessToken="123"
+      isAdmin
+      canEditMode={canEditMode}
+    />,
+  );
+
+const selectMode = async (user: ReturnType<typeof userEvent.setup>, mode: string) => {
+  await chooseSelectOption(user, screen.getByRole("combobox", { name: /^Mode\b/ }), new RegExp(`^${mode}`));
+  await user.keyboard("{Escape}");
+};
 
 const lastPayload = () => vi.mocked(networking.updateGuardrailCall).mock.calls.at(-1)?.[2];
 
@@ -100,7 +116,14 @@ describe("GuardrailInfoView update payload characterization", () => {
     );
   });
 
-  it("sends nothing at all when the user saves without touching a field", async () => {
+  it("sends nothing for an untouched form or a reordered mode selection", async () => {
+    vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
+      guardrail({
+        guardrailIdentifier: "rule",
+        mode: ["pre_call", "post_call"],
+        stream_scope: { post_call: "non_streaming", pre_call: "streaming" },
+      }),
+    );
     const user = userEvent.setup({ delay: null });
     renderView();
     await openEditor(user);
@@ -108,6 +131,81 @@ describe("GuardrailInfoView update payload characterization", () => {
 
     await screen.findByText("Edit Settings");
     expect(networking.updateGuardrailCall).not.toHaveBeenCalled();
+    await user.click(screen.getByText("Edit Settings"));
+    await selectMode(user, "pre_call");
+    await selectMode(user, "pre_call");
+    await saveChanges(user);
+    await screen.findByText("Edit Settings");
+    expect(networking.updateGuardrailCall).not.toHaveBeenCalled();
+  });
+
+  it("keeps an unsupported saved mode until it is replaced and sends only the new mode", async () => {
+    vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
+      guardrail({ mode: "legacy", guardrailIdentifier: "rule", stream_scope: "streaming" }),
+    );
+    const user = userEvent.setup({ delay: null });
+    renderView();
+    await openEditor(user);
+    await selectMode(user, "post_call");
+    await saveChanges(user);
+    expect(await screen.findByText("Remove the unsupported selection (legacy).")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /^Clear all/ }));
+    await saveChanges(user);
+    expect(await screen.findByText("Please select a mode")).toBeVisible();
+    expect(networking.updateGuardrailCall).not.toHaveBeenCalled();
+    await selectMode(user, "post_call");
+    expect(screen.getByRole("combobox", { name: "post_call applies to" })).toHaveTextContent("Streaming only");
+    const rejection = new ApiError("An input mode is required.", 422, {});
+    vi.mocked(networking.updateGuardrailCall).mockRejectedValueOnce(rejection);
+    await saveChanges(user);
+    await waitFor(() => expect(lastPayload()).toEqual({ litellm_params: { mode: "post_call" } }));
+    expect(toast.fromError).toHaveBeenCalledWith(rejection);
+    await selectMode(user, "pre_call");
+    await saveChanges(user);
+    await waitFor(() => expect(lastPayload()).toEqual({ litellm_params: { mode: ["post_call", "pre_call"] } }));
+  });
+
+  it.each([
+    { name: "the provider's fixed mode", mode: "pre_call", supported: ["pre_call"] },
+    { name: "a tagged mode", mode: { default: "pre_call", tags: { group: "post_call" } } },
+    { name: "an empty mode list", mode: "pre_call", supported: [] },
+    { name: "unavailable settings", mode: "pre_call", unavailable: true },
+    { name: "an admin viewer", mode: "pre_call", viewer: true },
+  ])("preserves the mode on a rename for $name", async ({ mode, supported, viewer, unavailable }) => {
+    vi.mocked(networking.getGuardrailInfo).mockResolvedValue(guardrail({ mode, guardrailIdentifier: "rule" }));
+    vi.mocked(networking.getGuardrailUISettings).mockResolvedValue({
+      ...uiSettings,
+      supported_modes_by_provider: { bedrock: supported ?? uiSettings.supported_modes },
+    });
+    if (unavailable) vi.mocked(networking.getGuardrailUISettings).mockRejectedValueOnce(new Error("Unavailable"));
+    const user = userEvent.setup({ delay: null });
+    renderView(!viewer);
+    await openEditor(user);
+    expect(screen.queryByRole("combobox", { name: /^Mode\b/ })).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText("Guardrail Name"), " updated");
+    await saveChanges(user);
+    await waitFor(() => expect(lastPayload()).toEqual({ guardrail_name: "Test Guardrail updated" }));
+  });
+
+  it.each([false, true])("preserves stream scope semantics when the mode selection changes: %s", async (changeMode) => {
+    const streamScope = { pre_call: "streaming", post_call: "non_streaming" };
+    const mode = changeMode ? "pre_call" : ["pre_call", "post_call"];
+    vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
+      guardrail({ mode, stream_scope: streamScope, guardrailIdentifier: "rule" }),
+    );
+    const user = userEvent.setup({ delay: null });
+    renderView();
+    await openEditor(user);
+    if (changeMode) {
+      await user.click(screen.getByRole("button", { name: /^Clear all/ }));
+      await selectMode(user, "post_call");
+    }
+    await chooseSelectOption(user, screen.getByRole("combobox", { name: "post_call applies to" }), "Streaming only");
+    await saveChanges(user);
+    const params = changeMode
+      ? { mode: "post_call", stream_scope: { ...streamScope, post_call: "streaming" } }
+      : { stream_scope: "streaming" };
+    await waitFor(() => expect(lastPayload()).toEqual({ litellm_params: params }));
   });
 
   it("sends only guardrail_name and drops the empty litellm_params object", async () => {
@@ -311,6 +409,23 @@ describe("GuardrailInfoView update payload characterization", () => {
     expect(lastPayload()).toEqual({ litellm_params: { severity_threshold: 4 } });
   });
 
+  it("sends null when a saved numeric optional parameter is cleared", async () => {
+    vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
+      guardrail({ guardrailIdentifier: "rule", severity_threshold: 4 }),
+    );
+    const user = userEvent.setup({ delay: null });
+    renderView();
+    await openEditor(user);
+
+    const threshold = screen.getByRole("spinbutton", { name: "severity_threshold" });
+    expect(threshold).toHaveValue(4);
+    await user.clear(threshold);
+    await saveChanges(user);
+
+    await screen.findByText("Edit Settings");
+    expect(lastPayload()).toEqual({ litellm_params: { severity_threshold: null } });
+  });
+
   it("keeps a dotted nested provider field out of the payload entirely", async () => {
     vi.mocked(networking.getGuardrailProviderSpecificParams).mockResolvedValue(nestedProviderParams);
     const user = userEvent.setup({ delay: null });
@@ -327,7 +442,7 @@ describe("GuardrailInfoView update payload characterization", () => {
     expect(lastPayload()).toEqual({ litellm_params: { guardrailIdentifier: "gr-new" } });
   });
 
-  it("preserves an unedited nested provider setting when another field changes", async () => {
+  it("saves mode and provider edits together and preserves unedited nested settings", async () => {
     vi.mocked(networking.getGuardrailProviderSpecificParams).mockResolvedValue(nestedProviderParams);
     vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
       guardrail({ guardrailIdentifier: "gr-abc", tuning: { retries: 2 } }),
@@ -339,10 +454,13 @@ describe("GuardrailInfoView update payload characterization", () => {
     const identifier = screen.getByLabelText("guardrailIdentifier");
     await user.clear(identifier);
     await user.type(identifier, "gr-new");
+    await selectMode(user, "post_call");
     await saveChanges(user);
 
     await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
-    expect(lastPayload()).toEqual({ litellm_params: { guardrailIdentifier: "gr-new" } });
+    expect(lastPayload()).toEqual({
+      litellm_params: { mode: ["pre_call", "post_call"], guardrailIdentifier: "gr-new" },
+    });
   });
 
   it("sends an unnormalised numeric provider field as the raw string the input produced", async () => {
@@ -397,7 +515,9 @@ describe("GuardrailInfoView update payload characterization", () => {
     expect(lastPayload()).toEqual({ guardrail_name: "Renamed Guardrail" });
   });
 
-  it("keeps edits made before Cancel when the editor is reopened", async () => {
+  it("keeps draft edits when provider fields load and discards the mode change on Cancel", async () => {
+    const fields = Promise.withResolvers<typeof bedrockParams>();
+    vi.mocked(networking.getGuardrailProviderSpecificParams).mockReturnValue(fields.promise);
     const user = userEvent.setup({ delay: null });
     renderView();
     await openEditor(user);
@@ -405,9 +525,14 @@ describe("GuardrailInfoView update payload characterization", () => {
     const nameInput = screen.getByLabelText("Guardrail Name");
     await user.clear(nameInput);
     await user.type(nameInput, "Draft Name");
+    await selectMode(user, "post_call");
+    fields.resolve(bedrockParams);
+    await screen.findByLabelText("guardrailIdentifier");
+    expect(screen.getByRole("combobox", { name: "post_call applies to" })).toBeVisible();
     await user.click(screen.getByText("Cancel"));
 
     await user.click(await screen.findByText("Edit Settings"));
     expect(await screen.findByLabelText("Guardrail Name")).toHaveValue("Draft Name");
+    expect(screen.queryByRole("combobox", { name: "post_call applies to" })).not.toBeInTheDocument();
   });
 });

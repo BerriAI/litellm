@@ -4,7 +4,6 @@ import { GuardrailField, labelWithHint, type GuardrailFormControl } from "./Guar
 import {
   STREAM_SCOPE_OPTIONS,
   formatGuardrailStreamScope,
-  streamScopeForMode,
   type GuardrailStreamScope,
   isGuardrailStreamScope,
 } from "./guardrail_info_helpers";
@@ -13,12 +12,10 @@ export const StreamScopeFields = ({
   modes,
   value,
   onChange,
-  storedScope,
 }: {
   modes: string[];
   value: Record<string, GuardrailStreamScope>;
   onChange: (next: Record<string, GuardrailStreamScope>) => void;
-  storedScope?: unknown;
 }) => {
   const { t } = useTranslation();
   if (modes.length === 0) return null;
@@ -31,7 +28,7 @@ export const StreamScopeFields = ({
   return (
     <div className="space-y-3">
       {modes.map((mode) => {
-        const selected = value[mode] ?? streamScopeForMode(storedScope, mode);
+        const selected = value[mode] ?? "both";
         return (
           <div key={mode} className="space-y-1">
             <label htmlFor={`stream-scope-${mode}`} className="block text-sm font-medium text-foreground">
@@ -63,15 +60,7 @@ export const StreamScopeFields = ({
   );
 };
 
-export const StreamScopeFormField = ({
-  control,
-  modes,
-  storedScope,
-}: {
-  control: GuardrailFormControl;
-  modes: string[];
-  storedScope?: unknown;
-}) => {
+export const StreamScopeFormField = ({ control, modes }: { control: GuardrailFormControl; modes: string[] }) => {
   const { t } = useTranslation();
   return (
     <GuardrailField
@@ -82,7 +71,6 @@ export const StreamScopeFormField = ({
       {({ value, onChange }) => (
         <StreamScopeFields
           modes={modes}
-          storedScope={storedScope}
           value={(value as Record<string, GuardrailStreamScope> | undefined) ?? {}}
           onChange={onChange}
         />

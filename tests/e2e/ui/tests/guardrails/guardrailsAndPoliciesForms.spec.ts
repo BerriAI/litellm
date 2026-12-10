@@ -98,6 +98,7 @@ test.describe("Guardrails and policies forms", () => {
     await wizard.getByRole("button", { name: "Create Guardrail" }).click();
     const createResponse = await createResponsePromise;
     expect(createResponse.ok(), `POST /guardrails (${createResponse.status()})`).toBe(true);
+    const { guardrail_id: guardrailId } = (await createResponse.json()) as StoredGuardrail;
     const createBody = createResponse.request().postDataJSON();
     expect(createBody.guardrail.guardrail_name).toBe(initialName);
     expect(createBody.guardrail.litellm_params.guardrail).toBe("litellm_content_filter");
@@ -129,52 +130,23 @@ test.describe("Guardrails and policies forms", () => {
     expect(patchRequests).toEqual([]);
 
     await editNameInput.fill(renamedName);
+    const mode = page.getByRole("combobox", { name: /^Mode\b/i });
+    await page.getByRole("button", { name: /^Clear all/i }).click();
+    await mode.click();
+    await page.getByRole("option", { name: /^post_call/ }).click();
+    await mode.press("Escape");
     const patchResponsePromise = page.waitForResponse(
-      (res) => res.request().method() === "PATCH" && new URL(res.url()).pathname.includes("/guardrails/"),
+      (res) => res.request().method() === "PATCH" && new URL(res.url()).pathname.endsWith(`/guardrails/${guardrailId}`),
     );
     await page.getByRole("button", { name: "Save Changes" }).click();
     const patchResponse = await patchResponsePromise;
     expect(patchResponse.ok(), `PATCH /guardrails/{id} (${patchResponse.status()})`).toBe(true);
-    const patchBody = patchResponse.request().postDataJSON();
-    expect(patchBody.guardrail_name).toBe(renamedName);
-  });
-
-  test("editing only the execution mode keeps the guardrail ID and persists after reload", async ({ page }) => {
-    const name = `e2e-mode-${crypto.randomUUID()}`;
-    createdGuardrailNames.push(name);
-    const created = await page.request.post(`${rootPath()}/guardrails`, {
-      headers: { Authorization: `Bearer ${masterKey()}` },
-      data: {
-        guardrail: {
-          guardrail_name: name,
-          litellm_params: {
-            guardrail: "litellm_content_filter",
-            mode: "pre_call",
-            blocked_words: [{ keyword: "sample-marker", action: "BLOCK" }],
-          },
-        },
-      },
+    expect(patchResponse.request().postDataJSON()).toEqual({
+      guardrail_name: renamedName,
+      litellm_params: { mode: "post_call" },
     });
-    expect(created.ok(), `Create guardrail (HTTP ${created.status()})`).toBe(true);
-    const { guardrail_id: id } = (await created.json()) as StoredGuardrail;
-    await page.goto(`${rootPath()}/ui/guardrails?guardrail=${encodeURIComponent(id)}`);
-    await page.getByRole("tab", { name: "Settings" }).click();
-    await page.getByRole("button", { name: "Edit Settings" }).click();
-    const modes = page.getByRole("combobox", { name: /^Mode\b/i });
-    await expect(modes).toBeVisible();
-    await page.getByRole("button", { name: /^Clear all/i }).click();
-    await modes.click();
-    await page.getByRole("option", { name: /^post_call/ }).click();
-    await modes.press("Escape");
-    const saved = page.waitForResponse(
-      (response) => response.request().method() === "PATCH" && new URL(response.url()).pathname === `${rootPath()}/guardrails/${id}`,
-    );
-    await page.getByRole("button", { name: "Save Changes" }).click();
-    const response = await saved;
-    expect(response.ok(), `Update guardrail (HTTP ${response.status()})`).toBe(true);
-    expect(response.request().postDataJSON()).toEqual({ litellm_params: { mode: "post_call" } });
     await page.reload();
-    await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: renamedName, exact: true })).toBeVisible();
     await expect(page.getByRole("heading", { name: "post_call", exact: true })).toBeVisible();
   });
 
