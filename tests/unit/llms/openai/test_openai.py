@@ -3058,3 +3058,24 @@ async def test_streamed_chat_chunks_decode_exactly_like_the_sdk_for_strict_and_l
     assert [_model_state(chunk) for chunk in decoded] == [
         _model_state(construct_type(type_=ChatCompletionChunk, value=payload)) for payload in _STREAM_CHUNK_PAYLOADS
     ]
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_completion_keeps_the_provider_message_from_a_200_error_body(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, json={"error": {"message": "Conversation roles must alternate user/assistant", "code": 400}}
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        litellm.completion(
+            model="openai/gpt-5.4",
+            api_base="https://api.openai.com/v1",
+            api_key="<API_KEY>",
+            messages=[{"role": "user", "content": "Hi"}, {"role": "user", "content": "Hi again"}],
+            num_retries=0,
+        )
+
+    assert exc_info.value.message.endswith("OpenAIException - Conversation roles must alternate user/assistant")
+    assert route.call_count == 1
