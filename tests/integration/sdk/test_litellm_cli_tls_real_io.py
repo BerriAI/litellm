@@ -169,7 +169,11 @@ def test_lite_reaches_a_proxy_signed_by_a_root_only_the_requests_ca_bundle_trust
         *bundled_through(bundle, _requests_install(requests_version, tmp_path), tmp_path),
         *filter(None, inherited.get("PYTHONPATH", "").split(os.pathsep)),
     )
-    run_lite: Final = f"import sys; sys.path[:0] = {import_paths!r}; from litellm.cli.main import cli; cli()"
+    run_lite: Final = (
+        f"import sys; sys.path[:0] = {import_paths!r}; import requests; "
+        f"assert requests.__version__ == {requests_version!r}, requests.__version__; "
+        "from litellm.cli.main import cli; cli()"
+    )
 
     lite: Final = subprocess.run(
         [sys.executable, "-I", "-c", run_lite, "--base-url", base_url, "--version"],
