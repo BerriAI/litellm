@@ -25,7 +25,6 @@ from litellm.proxy.management_helpers.customer_hierarchy import CustomerHierarch
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
 from litellm.repositories.prisma_protocols import TableActions, TransactionDatabase
 from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.router import Router
 from litellm.types.proxy.management_endpoints.management_v1 import ListResponse
 
 from .budget_request_entities import Entity, EntityType, load_current_budget_figures, require_budget_increase
@@ -48,8 +47,8 @@ if TYPE_CHECKING:
 
 router: Final = APIRouter(prefix=f"{MANAGEMENT_V1_PREFIX}/budget_increase_requests", tags=["budget management"])
 
-_Status: TypeAlias = Literal["pending_review", "approved", "denied", "autorouter_assigned"]
-_Decision: TypeAlias = Literal["approved", "denied", "autorouter_assigned"]
+_Status: TypeAlias = Literal["pending_review", "approved", "denied"]
+_Decision: TypeAlias = Literal["approved", "denied"]
 _EntityId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 _Actor: TypeAlias = Annotated[str, Depends(customer_actor)]
 _Caller: TypeAlias = Annotated[
@@ -86,13 +85,6 @@ class SmartBudgetIncreaseRequest(BaseModel):
     reviewed_by: str | None = None
     reviewed_at: datetime | None = None
     denial_reason: str | None = None
-    autorouter_model: str | None = None
-
-
-class AutorouterAssignment(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    autorouter_model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
 
 
 class BudgetIncreaseDenial(BaseModel):
@@ -277,8 +269,6 @@ async def _decide(
     *,
     denial_reason: str | None = None,
     approval: BudgetIncreaseApproval | None = None,
-    assignment: AutorouterAssignment | None = None,
-    llm_router: Router | None = None,
 ) -> tuple[SmartBudgetIncreaseRequest, tuple[str, ...]]:
     claimed: Final = await _table(store).update_many(
         where={"request_id": request_id, "status": "pending_review"},
@@ -287,7 +277,6 @@ async def _decide(
             "reviewed_by": actor,
             "reviewed_at": store.now,
             "denial_reason": denial_reason,
-            "autorouter_model": assignment.autorouter_model if assignment is not None else None,
         },
     )
     result: Final = await _get(store, request_id)
@@ -303,8 +292,6 @@ async def _decide(
             else result.requested_max_budget
         )
         await entity.approve_budget(db, row, maximum, actor)
-    elif row is not None and assignment is not None:
-        await entity.assign_autorouter(db, row, llm_router, assignment.autorouter_model)
     figures: Final = await load_current_budget_figures(db, (entity,))
     return (
         _with_figures(result, figures.get(entity, (None, None))),
@@ -323,7 +310,7 @@ async def get_budget_increase_quota(_actor: _Actor, hierarchy: _Hierarchy) -> Bu
 async def submit_budget_increase_request(
     body: BudgetIncreaseSubmission, user_api_key_dict: _Caller, hierarchy: _Hierarchy
 ) -> SmartBudgetIncreaseRequest:
-    """Submit a budget increase request pointing to a LiteLLM_BudgetTable entry."""
+    """Submit a budget increase request for a user, team, team member, organization, or virtual key."""
     Entity(body.entity_type, body.entity_id).authorize_submission(user_api_key_dict)
     created: Final = await _transaction(
         hierarchy, lambda store: _submit(store, body, user_api_key_dict.user_id or user_api_key_dict.key_alias or "key")
@@ -370,31 +357,6 @@ async def approve_budget_increase_request(
     """Approve a pending request. Omit the cap to approve the requested amount, or pass null for unlimited."""
     result, keys = await _transaction(
         hierarchy, lambda store: _decide(store, request_id, actor, "approved", approval=body)
-    )
-    await evict_and_broadcast(keys, cache)
-    return result
-
-
-def get_budget_request_router() -> Router | None:
-    from litellm.proxy.proxy_server import llm_router
-
-    return llm_router
-
-
-@router.post("/{request_id}/assign_autorouter", response_model=SmartBudgetIncreaseRequest)
-@management_endpoint_span_wrapper
-async def assign_budget_request_autorouter(
-    request_id: str,
-    body: AutorouterAssignment,
-    actor: _Actor,
-    hierarchy: _Hierarchy,
-    cache: _Cache,
-    llm_router: Annotated[Router | None, Depends(get_budget_request_router)],
-) -> SmartBudgetIncreaseRequest:
-    """Grant access to an existing Autorouter without changing the entity's cap."""
-    result, keys = await _transaction(
-        hierarchy,
-        lambda store: _decide(store, request_id, actor, "autorouter_assigned", assignment=body, llm_router=llm_router),
     )
     await evict_and_broadcast(keys, cache)
     return result

@@ -11,17 +11,15 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import check_model_access_helper, resolve_effective_team_member_budget
+from litellm.proxy.auth.auth_checks import resolve_effective_team_member_budget
 from litellm.proxy.db.db_span import db_span
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.prisma_protocols import TableActions, TransactionDatabase
 from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
 from litellm.utils import get_utc_datetime
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
-    from litellm.router import Router
 
 EntityType: TypeAlias = Literal["user", "team", "team_member", "organization", "key"]
 _SimpleEntityType: TypeAlias = Literal["user", "team", "organization", "key"]
@@ -35,28 +33,6 @@ def parse_team_member_id(entity_id: str) -> tuple[str, str]:
     if not sep or not team_id.strip() or not user_id.strip():
         raise HTTPException(400, "team_member entity_id must be formatted as '<team_id>:<user_id>'")
     return team_id.strip(), user_id.strip()
-
-
-class _ModelOwner(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    team_id: str | None = None
-    team_public_model_name: str | None = None
-    blocked: bool | None = None
-
-
-class _ModelParams(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    model: str
-
-
-class _ModelTarget(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    model_name: str
-    model_info: _ModelOwner = _ModelOwner()
-    litellm_params: _ModelParams
 
 
 class EntityRow(BaseModel):
@@ -198,56 +174,6 @@ class Entity:
                 self._budget_update_where(where, row) if self.type == "key" else {**where, "max_budget": row.max_budget}
             )
             await _update_entity(table, cap_where, {"max_budget": maximum})
-
-    async def assign_autorouter(
-        self, db: "PrismaTransaction", row: EntityRow, router: "Router | None", model: str
-    ) -> None:
-        if self.type == "team_member":
-            raise HTTPException(400, "Autorouter assignment is not supported for team_member entities")
-        team_id: Final = row.team_id if self.type in ("team", "key") else None
-        _validate_autorouter(router, model, team_id)
-        team: Final = await Entity("team", team_id).load(db) if self.type == "key" and team_id else None
-        org_id: Final = (
-            None
-            if self.type == "organization"
-            else row.organization_id or (team.organization_id if team is not None else None)
-        )
-        org: Final = await Entity("organization", org_id).load(db) if org_id else None
-        for parent in (team, org):
-            if parent is not None and not check_model_access_helper(
-                model=model, llm_router=router, models=list(parent.models), team_id=team_id
-            ):
-                raise HTTPException(403, "Autorouter is not allowed by the entity's parent")
-        if row.models and model not in row.models:
-            table, where = self.table(db)
-            await _update_entity(table, {**where, "models": {"equals": row.models}}, {"models": (*row.models, model)})
-
-
-def _validate_autorouter(router: "Router | None", model: str, team_id: str | None) -> None:
-    if router is None:
-        raise HTTPException(404, "Autorouter deployment not found")
-    registry: Final = router.registry()
-    team_owned: Final = team_id is not None and (team_id, model) in registry.index("team_model")
-    deployments: Final = (
-        registry.deployments(model, source="all", team_id=team_id)
-        if team_owned
-        else registry.deployments(model, source="named") or ()
-    )
-    targets: Final = (_ModelTarget.model_validate(item) for item in deployments)
-    available: Final = tuple(target for target in targets if _is_available(target, model, team_id))
-    if not available:
-        raise HTTPException(404, "Autorouter deployment not found for this entity")
-    if not all(classify_strategy_router_model(target.litellm_params.model) for target in available):
-        raise HTTPException(400, "The model must be an Autorouter deployment")
-
-
-def _is_available(target: _ModelTarget, model: str, team_id: str | None) -> bool:
-    info: Final = target.model_info
-    return (
-        info.team_id in (None, team_id)
-        and not info.blocked
-        and model in (target.model_name, info.team_public_model_name)
-    )
 
 
 def _cap_budget_id(entity_type: EntityType, row: EntityRow) -> str | None:
