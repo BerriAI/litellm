@@ -66,7 +66,7 @@ interface Ticket {
 const TICKET_REUSE_MARGIN_MS = 15_000;
 
 export const requestWorkspacesTicket = async (): Promise<Ticket> => {
-  const { data } = await backgroundFetchClient.POST("/workspaces/ticket");
+  const { data } = await backgroundFetchClient.GET("/workspaces/ticket");
   if (!data) throw new ApiError("Workspaces ticket was empty", 502, null);
   return {
     workspacesUrl: data.workspaces_url,

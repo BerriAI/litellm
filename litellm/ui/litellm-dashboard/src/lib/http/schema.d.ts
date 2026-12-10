@@ -27327,15 +27327,15 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
         /**
          * Workspaces Ticket
          * @description Sign a short-lived ticket that lets the caller open their LiteLLM Workspace.
          *
          *     Returns 404 until `LITELLM_WORKSPACES_URL` and `LITELLM_WORKSPACES_SIGNING_KEY` are set on the proxy.
          */
-        post: operations["workspaces_ticket_workspaces_ticket_post"];
+        get: operations["workspaces_ticket_workspaces_ticket_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -99056,7 +99056,7 @@ export interface operations {
             };
         };
     };
-    workspaces_ticket_workspaces_ticket_post: {
+    workspaces_ticket_workspaces_ticket_get: {
         parameters: {
             query?: never;
             header?: never;

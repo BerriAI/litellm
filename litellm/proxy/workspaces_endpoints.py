@@ -15,10 +15,10 @@ from datetime import datetime, timezone
 from typing import Annotated, Final
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict
 
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
 router: Final = APIRouter()
@@ -103,12 +103,13 @@ async def _teams_of(user_id: str) -> tuple[WorkspaceTeam, ...]:
     return tuple(WorkspaceTeam(id=row.team_id, alias=row.team_alias or row.team_id) for row in rows)
 
 
-@router.post(
+@router.get(
     "/workspaces/ticket",
     response_model=WorkspacesTicketResponse,
     tags=["workspaces"],
 )
 async def workspaces_ticket(
+    response: Response,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> WorkspacesTicketResponse:
     """
@@ -124,11 +125,15 @@ async def workspaces_ticket(
             detail="LiteLLM Workspaces is not set up. Set LITELLM_WORKSPACES_URL and LITELLM_WORKSPACES_SIGNING_KEY.",
         )
     user_id: Final = user_api_key_dict.user_id
-    if not user_id:
+    is_dashboard_session: Final = (
+        user_api_key_dict.team_id == UI_TEAM_ID or user_api_key_dict.dashboard_session_origin is not None
+    )
+    if not user_id or not is_dashboard_session:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Workspaces belong to a user. Sign in to the dashboard as a user to open one.",
         )
+    response.headers["Cache-Control"] = "no-store"
     role: Final = user_api_key_dict.user_role
     return WorkspacesTicketResponse(
         workspaces_url=workspaces_url,
