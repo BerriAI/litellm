@@ -353,7 +353,7 @@ class _Moved:
         return self.target.regional_id
 
 
-ProgressState = Literal["pending", "unreachable", "applied", "drifted", "error"]
+ProgressState: TypeAlias = Literal["pending", "unreachable", "applied", "drifted", "error"]
 
 
 def progress(

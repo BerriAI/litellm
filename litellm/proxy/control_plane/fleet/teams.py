@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -30,7 +30,7 @@ from litellm.types.proxy.control_plane.fleet import (
     ManagedFleetTeam,
 )
 
-BudgetChanges = Mapping[str, float | str | None]
+BudgetChanges: TypeAlias = Mapping[str, float | str | None]
 
 
 @dataclass(frozen=True, slots=True)
