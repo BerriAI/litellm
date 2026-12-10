@@ -11350,9 +11350,7 @@ async def get_available_models_for_user(
     )
 
     key_model_names: Final = cast("list[str]", user_api_key_dict.models)  # cast-ok: key models are a string array
-    key_model_check_skipped: Final = (
-        bool(user_api_key_dict.config) or SpecialModelNames.all_team_models.value in key_model_names
-    )
+    key_model_check_skipped: Final = SpecialModelNames.all_team_models.value in key_model_names
     granted_key_models: Final = (
         (
             *key_models,

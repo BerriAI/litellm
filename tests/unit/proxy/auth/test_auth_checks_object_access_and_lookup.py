@@ -657,6 +657,72 @@ async def test_can_key_call_resolved_model_teamless_all_team_models_passes():
         mock_call.assert_not_awaited()
 
 
+_LEGACY_KEY_CONFIG: Final = {"model_list": [{"model_name": "gpt-4o-mini", "litellm_params": {"model": "gpt-4o-mini"}}]}
+
+
+async def _check_key_model_gate(
+    monkeypatch: pytest.MonkeyPatch, gate: str, token: UserAPIKeyAuth, request_data: dict[str, object]
+) -> None:
+    from litellm import Router
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_key": "test-key"}}
+            for name in ("gpt-4o", "gpt-4o-mini")
+        ]
+    )
+    if gate == "resolved model":
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+        await can_key_call_resolved_model(
+            model=str(request_data["model"]), llm_model_list=None, valid_token=token, llm_router=router
+        )
+        return
+    await enforce_key_and_fallback_model_access(
+        valid_token=token,
+        request_data=request_data,
+        route="/chat/completions",
+        request=None,
+        llm_model_list=None,
+        llm_router=router,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config", [{}, _LEGACY_KEY_CONFIG], ids=["no config", "legacy config"])
+@pytest.mark.parametrize(
+    "gate, key_models, request_data, allowed",
+    [
+        pytest.param("request", ["gpt-4o"], {"model": "gpt-4o"}, True, id="listed model"),
+        pytest.param("request", ["gpt-4o"], {"model": "gpt-4o-mini"}, False, id="unlisted model"),
+        pytest.param(
+            "request", ["gpt-4o"], {"model": "gpt-4o", "fallbacks": ["gpt-4o-mini"]}, False, id="unlisted fallback"
+        ),
+        pytest.param("request", [], {"model": "gpt-4o-mini"}, True, id="no model list"),
+        pytest.param("resolved model", ["gpt-4o"], {"model": "gpt-4o"}, True, id="resolved listed model"),
+        pytest.param("resolved model", ["gpt-4o"], {"model": "gpt-4o-mini"}, False, id="resolved unlisted model"),
+        pytest.param("resolved model", [], {"model": "gpt-4o-mini"}, True, id="resolved with no model list"),
+    ],
+)
+async def test_key_model_list_is_enforced_whatever_config_the_key_stores(
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, object],
+    gate: str,
+    key_models: list[str],
+    request_data: dict[str, object],
+    allowed: bool,
+) -> None:
+    token: Final = UserAPIKeyAuth(api_key="test-key", models=key_models, config=config)
+
+    if allowed:
+        await _check_key_model_gate(monkeypatch, gate, token, request_data)
+        return
+    with pytest.raises(ProxyException) as denied:
+        await _check_key_model_gate(monkeypatch, gate, token, request_data)
+    assert denied.value.type == ProxyErrorTypes.key_model_access_denied
+
+
 @pytest.mark.asyncio
 async def test_can_team_access_model_all_team_models_expands_router_models():
     from litellm import Router

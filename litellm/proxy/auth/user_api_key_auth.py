@@ -207,7 +207,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     configured_proxy_auth_header,
     pre_call_served_model,
     request_served_model,
-    sanitize_for_log,
 )
 from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.proxy.spend_tracking.carried_budget_state import (
@@ -4316,15 +4315,8 @@ async def enforce_key_and_fallback_model_access(
     await _normalize_claude_model(request_data, valid_token, request, route)
     await _resolve_router_settings_model_group_alias(request_data, valid_token, request, route)
     _resolve_codex_native_chatgpt_model(request_data, valid_token, request, route)
-    config: Final = valid_token.config
 
-    if config != {}:
-        model_list: Final = config.get("model_list", [])
-        new_model_list: Final = model_list
-        verbose_proxy_logger.debug("new llm router model list %s", sanitize_for_log(new_model_list))
-    elif isinstance(valid_token.models, list) and "all-team-models" in valid_token.models:
-        pass
-    else:
+    if not (isinstance(valid_token.models, list) and "all-team-models" in valid_token.models):
         model: Final = get_model_from_request_context(
             request_data=request_data,
             route=route,
