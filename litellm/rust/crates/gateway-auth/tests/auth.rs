@@ -95,7 +95,7 @@ impl Authenticator<Held> for Verifier {
     ) -> AuthFuture<'a, Caller<Held>> {
         Box::pin(async move {
             match (self.failure, credential) {
-                (Some(401), _) => Err(Error::InvalidToken),
+                (Some(401), _) => Err(Error::InvalidToken(None)),
                 (Some(_), _) => Err(Error::Unavailable(litellm_error::Source::new(
                     std::io::Error::other("verifier offline"),
                 ))),
@@ -104,7 +104,7 @@ impl Authenticator<Held> for Verifier {
                     MASTER_TOKEN => Ok(master_key()),
                     KEY_TOKEN => Ok(stored_key()),
                     ADMIN_JWT => Ok(admin_jwt()),
-                    _ => Err(Error::InvalidToken),
+                    _ => Err(Error::InvalidToken(None)),
                 },
             }
         })
@@ -196,7 +196,7 @@ impl CredentialExtractor for CustomHeader {
             .headers
             .get("x-test-key")
             .and_then(|value| value.to_str().ok())
-            .ok_or(Error::InvalidToken)?;
+            .ok_or(Error::InvalidToken(None))?;
         Ok(Credential::Token(SecretValue::new(value)))
     }
 }

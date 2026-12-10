@@ -1692,7 +1692,7 @@ class LiteLLMCompletionResponsesConfig:
         response_format = None
         text_param: Final = responses_api_request.get("text")
         if text_param:
-            response_format = LiteLLMCompletionResponsesConfig._transform_text_format_to_response_format(text_param)
+            response_format = LiteLLMCompletionResponsesConfig.transform_text_format_to_response_format(text_param)
 
         reasoning: Final = LiteLLMCompletionResponsesConfig._transform_reasoning_for_chat_completion(
             reasoning_param=responses_api_request.get("reasoning"),
@@ -2518,69 +2518,6 @@ class LiteLLMCompletionResponsesConfig:
         return cast(  # cast-ok: preserves the assistant fields and content blocks
             ChatCompletionAssistantMessage, merged
         )
-
-    @staticmethod
-    def _deduplicate_tool_call_output_messages(
-        tool_call_output_messages: list[
-            AllMessageValues
-            | GenericChatCompletionMessage
-            | ChatCompletionMessageToolCall
-            | ChatCompletionResponseMessage
-        ],
-        existing_tool_call_ids: set[str],
-    ) -> list[
-        AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
-    ]:
-        """Return tool call outputs after dropping assistant entries with duplicate call_ids."""
-        if not tool_call_output_messages:
-            return []
-
-        filtered_messages: list[
-            AllMessageValues
-            | GenericChatCompletionMessage
-            | ChatCompletionMessageToolCall
-            | ChatCompletionResponseMessage
-        ] = []
-        seen_tool_call_ids: Final[set[str]] = set(existing_tool_call_ids)
-
-        for tool_call_message in tool_call_output_messages:
-            if isinstance(tool_call_message, dict):
-                role = tool_call_message.get("role", "")
-            else:
-                role = getattr(tool_call_message, "role", "")
-            call_id = ""
-
-            if role == "assistant":
-                tool_calls: object = None
-                if isinstance(tool_call_message, dict):
-                    tool_calls = tool_call_message.get("tool_calls")
-                else:
-                    tool_calls = getattr(tool_call_message, "tool_calls", None)
-
-                if (
-                    isinstance(tool_calls, Sequence)
-                    and not isinstance(tool_calls, (str, bytes))
-                    and len(tool_calls) > 0
-                ):
-                    first_call = tool_calls[0]
-                    call_id_raw = None
-                    if isinstance(first_call, dict):
-                        call_id_raw = first_call.get("id")
-                    else:
-                        call_id_raw = getattr(first_call, "id", None)
-
-                    if call_id_raw:
-                        call_id = str(call_id_raw)
-
-            if call_id and call_id in seen_tool_call_ids and role == "assistant":
-                continue
-
-            if call_id and role == "assistant":
-                seen_tool_call_ids.add(call_id)
-
-            filtered_messages.append(tool_call_message)
-
-        return filtered_messages
 
     @staticmethod
     def _ensure_tool_call_output_has_corresponding_tool_call(
@@ -4688,7 +4625,7 @@ class LiteLLMCompletionResponsesConfig:
     _transform_chat_completion_usage_to_responses_usage = transform_chat_completion_usage_to_responses_usage
 
     @staticmethod
-    def _transform_text_format_to_response_format(
+    def transform_text_format_to_response_format(
         text_param: object,
     ) -> dict[str, object] | None:
         """
