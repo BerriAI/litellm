@@ -13,6 +13,7 @@ import { DrawerHeader } from "./DrawerHeader";
 import { SidebarToggle } from "./SidebarToggle";
 import { useKeyboardNavigation } from "./useKeyboardNavigation";
 import { LogDetailContent, GuardrailJumpLink } from "./LogDetailContent";
+import { findSiblingClassifierDurationMs } from "./routingTiming";
 import { sessionSpendLogsCall } from "../../networking";
 import { useQuery } from "@tanstack/react-query";
 import { getSpendString } from "@/utils/dataUtils";
@@ -469,6 +470,7 @@ export function LogDetailsDrawer({
                 isLoadingDetails={isLoadingDetails}
                 accessToken={accessToken ?? null}
                 userEmail={logUser?.user_email || readMetaString(metadata, "user_api_key_user_email")}
+                siblingClassifierDurationMs={findSiblingClassifierDurationMs(currentLog, logsForList)}
               />
             </div>
           </div>

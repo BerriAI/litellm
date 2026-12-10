@@ -1,12 +1,21 @@
 "use client";
 
 import type { ParseKeys, TFunction } from "i18next";
-import { Waypoints } from "lucide-react";
+import { ChevronDown, ChevronRight, Waypoints } from "lucide-react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "@/components/ui/badge";
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import i18n from "@/i18n/i18n";
 import { cn } from "@/lib/cva.config";
+import {
+  formatRoutingDuration,
+  partitionRoutingSignals,
+  resolveRoutingTiming,
+  sortClassifierProbabilities,
+  type RoutingTiming,
+} from "./routingTiming";
 
 export interface RoutingDecisionTierBoundaries {
   simple_medium?: number;
@@ -41,6 +50,7 @@ export interface RoutingDecision {
   classifier_confidence?: number;
   classifier_probabilities?: Record<string, number>;
   classifier_cost?: number;
+  classifier_latency_ms?: number;
   escalated?: boolean;
   tier_boundaries?: RoutingDecisionTierBoundaries;
   reasoning_override_min_score?: number;
@@ -183,21 +193,179 @@ function describeEscalation(escalated: boolean, keyword: string | undefined, t: 
     : t("logs.detail.routing.escalation.requested");
 }
 
-function Row({ label, children }: { label: string; children: React.ReactNode }) {
+function DetailField({
+  label,
+  children,
+  className,
+}: {
+  label: string;
+  children: React.ReactNode;
+  className?: string;
+}) {
   return (
-    <div className="flex gap-3 py-1 text-sm">
-      <span className="w-28 shrink-0 text-muted-foreground">{label}</span>
-      <span className="min-w-0 break-words">{children}</span>
+    <div className={cn("min-w-0 space-y-0.5", className)}>
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 break-words text-sm text-foreground">{children}</dd>
     </div>
   );
 }
 
-function PercentageRow({ label, value, unit = "%" }: { label: string; value?: number; unit?: string }) {
+function PercentageField({ label, value, unit = "%" }: { label: string; value?: number; unit?: string }) {
   if (value === undefined) return null;
   return (
-    <Row label={label}>
+    <DetailField label={label}>
       <span className="tabular-nums">{`${(value * 100).toFixed(1)}${unit}`}</span>
-    </Row>
+    </DetailField>
+  );
+}
+
+function TimingSummary({ timing }: { timing: RoutingTiming }) {
+  const { t } = useTranslation();
+  if (timing.totalDurationMs !== null) {
+    return (
+      <div className="shrink-0 space-y-0.5 text-left sm:text-right">
+        <div className="text-xs text-muted-foreground">{t("logs.detail.routing.totalRequestTime")}</div>
+        <div className="text-base font-semibold tabular-nums text-foreground">
+          {formatRoutingDuration(timing.totalDurationMs)}
+        </div>
+      </div>
+    );
+  }
+  if (timing.classifierLatencyMs !== null) {
+    return (
+      <div className="shrink-0 space-y-0.5 text-left sm:text-right">
+        <div className="text-xs text-muted-foreground">{t("logs.detail.routing.routingTime")}</div>
+        <div className="text-base font-semibold tabular-nums text-foreground">
+          {formatRoutingDuration(timing.classifierLatencyMs)}
+        </div>
+      </div>
+    );
+  }
+  return null;
+}
+
+function HeuristicV2ForecastSection({
+  forecast,
+}: {
+  forecast?: RoutingDecision["heuristic_v2_forecast"];
+}) {
+  const { t } = useTranslation();
+  if (!forecast) return null;
+
+  return (
+    <div className="border-t border-border pt-3">
+      <div className="mb-2.5 text-sm font-medium text-foreground">{t("logs.detail.routing.heuristicV2.title")}</div>
+      <dl className="grid grid-cols-1 gap-x-6 gap-y-2.5 sm:grid-cols-2">
+        <DetailField label={t("logs.detail.routing.heuristicV2.successByTier")} className="sm:col-span-2">
+          <span className="flex flex-wrap gap-1.5 pt-0.5">
+            {["SIMPLE", "MEDIUM", "COMPLEX", "REASONING"].map((predictedTier) => (
+              <Badge key={predictedTier} variant="outline" className="font-normal tabular-nums">
+                {predictedTier} {(forecast.probabilities[predictedTier] * 100).toFixed(1)}%
+              </Badge>
+            ))}
+          </span>
+        </DetailField>
+        <DetailField label={t("logs.detail.routing.heuristicV2.threshold")}>
+          <span className="tabular-nums">{(forecast.threshold * 100).toFixed(1)}%</span>
+        </DetailField>
+        <DetailField label={t("logs.detail.routing.heuristicV2.predictedTier")}>{forecast.predicted_tier}</DetailField>
+        <DetailField label={t("logs.detail.routing.requestType")}>{forecast.request_type}</DetailField>
+      </dl>
+    </div>
+  );
+}
+
+function TimingBreakdown({ timing }: { timing: RoutingTiming }) {
+  const { t } = useTranslation();
+  if (timing.totalDurationMs === null || timing.classifierLatencyMs === null || timing.modelDurationMs === null) {
+    return null;
+  }
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted">
+        {timing.classifierLatencyMs > 0 && (
+          <div
+            className="h-full bg-primary"
+            style={{ width: `${Math.max(timing.routingSharePct, 2)}%` }}
+            aria-hidden="true"
+          />
+        )}
+        {timing.modelDurationMs > 0 && (
+          <div
+            className="h-full bg-muted-foreground/35"
+            style={{ width: `${timing.modelSharePct}%` }}
+            aria-hidden="true"
+          />
+        )}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs text-muted-foreground tabular-nums">
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block size-2 rounded-[2px] bg-primary" aria-hidden="true" />
+          <span>{t("logs.detail.routing.routingTime")}</span>
+          <span className="font-medium text-foreground">{formatRoutingDuration(timing.classifierLatencyMs)}</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block size-2 rounded-[2px] bg-muted-foreground/35" aria-hidden="true" />
+          <span>{t("logs.detail.routing.modelTime")}</span>
+          <span className="font-medium text-foreground">{formatRoutingDuration(timing.modelDurationMs)}</span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function ProbabilitiesSection({
+  probabilities,
+  selectedTier,
+}: {
+  probabilities: Record<string, number>;
+  selectedTier?: string;
+}) {
+  const { t } = useTranslation();
+  const entries = sortClassifierProbabilities(probabilities);
+  if (entries.length === 0) return null;
+
+  const selectedKey = selectedTier?.toUpperCase();
+
+  return (
+    <div className="border-t border-border pt-3">
+      <div className="mb-2 text-xs font-medium text-muted-foreground">{t("logs.detail.routing.probabilities")}</div>
+      <div className="space-y-1.5">
+        {entries.map(([name, probability]) => {
+          const pct = Math.max(0, Math.min(100, probability * 100));
+          const isSelected = selectedKey !== undefined && name.toUpperCase() === selectedKey;
+          return (
+            <div key={name} className="grid grid-cols-[minmax(0,6.5rem)_1fr_3.5rem] items-center gap-3">
+              <span
+                className={cn("truncate text-xs", isSelected ? "font-medium text-foreground" : "text-muted-foreground")}
+              >
+                {name}
+              </span>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  role="meter"
+                  aria-label={name}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Number(pct.toFixed(1))}
+                  className={cn("h-full rounded-full", isSelected ? "bg-primary" : "bg-muted-foreground/35")}
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+              <span
+                className={cn(
+                  "text-right text-xs tabular-nums",
+                  isSelected ? "font-medium text-foreground" : "text-muted-foreground",
+                )}
+              >
+                {pct.toFixed(1)}%
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 
@@ -214,15 +382,17 @@ function CapabilityForecast({ decision }: { decision: RoutingDecision }) {
   if ([raw, calibrated, threshold, boundary, rule].every((value) => value === undefined)) return null;
 
   return (
-    <div className="mt-3 border-t pt-3">
-      <div className="mb-1 text-sm font-medium">{t("logs.detail.routing.capability.title")}</div>
-      <div className="mb-2 text-xs text-muted-foreground">{t("logs.detail.routing.capability.subtitle")}</div>
-      <PercentageRow label={t("logs.detail.routing.capability.raw")} value={raw} />
-      <PercentageRow label={t("logs.detail.routing.capability.calibrated")} value={calibrated} />
-      <PercentageRow label={t("logs.detail.routing.capability.threshold")} value={threshold} />
-      {boundary && <Row label={t("logs.detail.routing.capability.boundary")}>{boundary}</Row>}
-      {rule && <Row label={t("logs.detail.routing.capability.rule")}>{rule}</Row>}
-      {version && <Row label={t("logs.detail.routing.calibration")}>{version}</Row>}
+    <div className="border-t border-border pt-3">
+      <div className="mb-0.5 text-sm font-medium text-foreground">{t("logs.detail.routing.capability.title")}</div>
+      <div className="mb-2.5 text-xs text-muted-foreground">{t("logs.detail.routing.capability.subtitle")}</div>
+      <dl className="grid grid-cols-1 gap-x-6 gap-y-2.5 sm:grid-cols-2">
+        <PercentageField label={t("logs.detail.routing.capability.raw")} value={raw} />
+        <PercentageField label={t("logs.detail.routing.capability.calibrated")} value={calibrated} />
+        <PercentageField label={t("logs.detail.routing.capability.threshold")} value={threshold} />
+        {boundary && <DetailField label={t("logs.detail.routing.capability.boundary")}>{boundary}</DetailField>}
+        {rule && <DetailField label={t("logs.detail.routing.capability.rule")}>{rule}</DetailField>}
+        {version && <DetailField label={t("logs.detail.routing.calibration")}>{version}</DetailField>}
+      </dl>
     </div>
   );
 }
@@ -246,32 +416,133 @@ function FuseV2Forecast({ decision }: { decision: RoutingDecision }) {
   const gap = efficient !== undefined && capable !== undefined ? capable - efficient : undefined;
 
   return (
-    <div className="mt-3 border-t pt-3">
-      <div className="mb-1 text-sm font-medium">{t("logs.detail.routing.fuseV2.title")}</div>
-      <PercentageRow label={t("logs.detail.routing.fuseV2.efficientRaw")} value={rawEfficient} />
-      <PercentageRow label={t("logs.detail.routing.fuseV2.capableRaw")} value={rawCapable} />
-      <PercentageRow label={t("logs.detail.routing.fuseV2.efficientCalibrated")} value={calibratedEfficient} />
-      <PercentageRow label={t("logs.detail.routing.fuseV2.capableCalibrated")} value={calibratedCapable} />
-      <PercentageRow
-        label={t("logs.detail.routing.fuseV2.appliedGap")}
-        value={gap}
-        unit={t("logs.detail.routing.fuseV2.percentagePoints")}
-      />
-      <PercentageRow
-        label={t("logs.detail.routing.fuseV2.allowedGap")}
-        value={allowedGap}
-        unit={t("logs.detail.routing.fuseV2.percentagePoints")}
-      />
-      {version && <Row label={t("logs.detail.routing.calibration")}>{version}</Row>}
+    <div className="border-t border-border pt-3">
+      <div className="mb-2.5 text-sm font-medium text-foreground">{t("logs.detail.routing.fuseV2.title")}</div>
+      <dl className="grid grid-cols-1 gap-x-6 gap-y-2.5 sm:grid-cols-2">
+        <PercentageField label={t("logs.detail.routing.fuseV2.efficientRaw")} value={rawEfficient} />
+        <PercentageField label={t("logs.detail.routing.fuseV2.capableRaw")} value={rawCapable} />
+        <PercentageField label={t("logs.detail.routing.fuseV2.efficientCalibrated")} value={calibratedEfficient} />
+        <PercentageField label={t("logs.detail.routing.fuseV2.capableCalibrated")} value={calibratedCapable} />
+        <PercentageField
+          label={t("logs.detail.routing.fuseV2.appliedGap")}
+          value={gap}
+          unit={t("logs.detail.routing.fuseV2.percentagePoints")}
+        />
+        <PercentageField
+          label={t("logs.detail.routing.fuseV2.allowedGap")}
+          value={allowedGap}
+          unit={t("logs.detail.routing.fuseV2.percentagePoints")}
+        />
+        {version && <DetailField label={t("logs.detail.routing.calibration")}>{version}</DetailField>}
+      </dl>
     </div>
+  );
+}
+
+function SignalsSection({ decision }: { decision: RoutingDecision }) {
+  const { t } = useTranslation();
+  const [showRawSignals, setShowRawSignals] = useState(false);
+  const { primary, raw } = partitionRoutingSignals(decision.signals, decision);
+  if (primary.length === 0 && raw.length === 0) return null;
+
+  return (
+    <div className="space-y-2 border-t border-border pt-3">
+      {primary.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium text-muted-foreground">{t("logs.detail.routing.signals")}</div>
+          <div className="flex flex-wrap gap-1.5">
+            {primary.map((signal) => (
+              <Badge key={signal} variant="outline" className="font-normal">
+                {signal}
+              </Badge>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {raw.length > 0 && (
+        <div>
+          <button
+            type="button"
+            onClick={() => setShowRawSignals((open) => !open)}
+            aria-expanded={showRawSignals}
+            className="inline-flex items-center gap-1 rounded-sm text-xs text-muted-foreground transition-colors hover:text-foreground active:text-foreground/80 disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          >
+            {showRawSignals ? <ChevronDown className="size-3.5" aria-hidden /> : <ChevronRight className="size-3.5" aria-hidden />}
+            <span>{t("logs.detail.routing.rawSignals", { count: raw.length })}</span>
+          </button>
+          {showRawSignals && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {raw.map((signal) => (
+                <Badge key={signal} variant="outline" className="font-normal text-muted-foreground">
+                  {signal}
+                </Badge>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DecisionDetailsGrid({
+  decision,
+  scoreExplanation,
+}: {
+  decision: RoutingDecision;
+  scoreExplanation: string | null;
+}) {
+  const { t } = useTranslation();
+  const { request_type: requestType, score, escalated, escalation_keyword: escalationKeyword } = decision;
+
+  return (
+    <dl className="grid grid-cols-1 gap-x-6 gap-y-2.5 sm:grid-cols-2">
+      <DetailField label={t("logs.detail.routing.decidedBy")}>{describeCause(decision, t)}</DetailField>
+
+      {decision.classifier_model && (
+        <DetailField label={t("logs.detail.routing.classifierModel")}>{decision.classifier_model}</DetailField>
+      )}
+
+      {decision.classifier_confidence != null && (
+        <DetailField label={t("logs.detail.routing.confidence")}>
+          <span className="tabular-nums">{(decision.classifier_confidence * 100).toFixed(1)}%</span>
+        </DetailField>
+      )}
+
+      {decision.classifier_cost != null && (
+        <DetailField label={t("logs.detail.routing.classifierCost")}>
+          <span className="tabular-nums">${decision.classifier_cost.toFixed(8)}</span>
+        </DetailField>
+      )}
+
+      {requestType && <DetailField label={t("logs.detail.routing.requestType")}>{requestType}</DetailField>}
+
+      {score !== undefined && (
+        <DetailField label={t("logs.detail.routing.score")}>
+          <span className="tabular-nums">{score.toFixed(2)}</span>
+          {scoreExplanation && <span className="ml-2 text-muted-foreground">({scoreExplanation})</span>}
+        </DetailField>
+      )}
+
+      {escalated !== undefined && (
+        <DetailField label={t("logs.detail.routing.escalated")}>
+          {describeEscalation(escalated, escalationKeyword, t)}
+        </DetailField>
+      )}
+    </dl>
   );
 }
 
 export function RoutingDecisionCard({
   decision,
+  modelDurationMs,
+  fallbackClassifierDurationMs,
   className,
 }: {
   decision?: RoutingDecision | null;
+  modelDurationMs?: number | null;
+  fallbackClassifierDurationMs?: number | null;
   className?: string;
 }) {
   const { t } = useTranslation();
@@ -283,14 +554,16 @@ export function RoutingDecisionCard({
     routed_model: routedModel,
     tier,
     tier_label: tierLabel,
-    request_type: requestType,
     score,
-    signals,
-    escalated,
-    escalation_keyword: escalationKeyword,
     tier_boundaries: tierBoundaries,
     heuristic_v2_forecast: forecast,
   } = decision;
+
+  const timing = resolveRoutingTiming({
+    decision,
+    modelDurationMs,
+    fallbackClassifierDurationMs,
+  });
 
   // On an override row the score did not decide the tier, so showing it against a
   // boundary would claim something untrue. Keyed off the cause rather than a marker
@@ -300,101 +573,64 @@ export function RoutingDecisionCard({
       ? describeScoreAgainstBoundaries(score, tierBoundaries, tierLabel !== undefined, t)
       : null;
 
-  return (
-    <div className={cn("mb-6 w-full max-w-full overflow-hidden rounded-lg bg-card shadow-sm", className)}>
-      <div className="border-b px-4 py-2.5 text-sm font-medium">{t("logs.detail.routing.title")}</div>
-      <div className="px-4 py-3">
-        {routerModelName && (
-          <div className="mb-2 flex items-center gap-2 text-sm font-medium">
-            <Waypoints size={14} aria-hidden />
-            <span>{routerModelName}</span>
-            {routerType && (
-              <span className="font-normal text-muted-foreground">
-                ({Object.hasOwn(ROUTER_TYPE_LABELS, routerType) ? t(ROUTER_TYPE_LABELS[routerType]) : routerType})
-              </span>
-            )}
-          </div>
-        )}
+  const hasTimingSummary = timing.totalDurationMs !== null || timing.classifierLatencyMs !== null;
+  const hasSummaryBand = Boolean(routedModel) || hasTimingSummary;
 
+  return (
+    <Card size="sm" className={cn("mb-6 w-full max-w-full overflow-hidden", className)}>
+      <CardHeader className="border-b border-border pb-3">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+          <CardTitle>{t("logs.detail.routing.title")}</CardTitle>
+          {routerModelName && (
+            <div className="inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+              <Waypoints className="size-3.5 shrink-0" aria-hidden />
+              <span className="truncate font-medium text-foreground">{routerModelName}</span>
+              {routerType && (
+                <span>
+                  ({Object.hasOwn(ROUTER_TYPE_LABELS, routerType) ? t(ROUTER_TYPE_LABELS[routerType]) : routerType})
+                </span>
+              )}
+            </div>
+          )}
+        </div>
         {tier && (
-          <Row label={t("logs.detail.routing.tier")}>
+          <CardAction>
             <Badge variant="secondary" className="font-normal">
               {tierLabel ?? tier}
             </Badge>
-          </Row>
+          </CardAction>
         )}
+      </CardHeader>
 
-        {requestType && <Row label={t("logs.detail.routing.requestType")}>{requestType}</Row>}
-
-        <Row label={t("logs.detail.routing.decidedBy")}>{describeCause(decision, t)}</Row>
-        {decision.classifier_model && (
-          <Row label={t("logs.detail.routing.classifierModel")}>{decision.classifier_model}</Row>
-        )}
-        {decision.classifier_confidence != null && (
-          <Row label={t("logs.detail.routing.confidence")}>{(decision.classifier_confidence * 100).toFixed(1)}%</Row>
-        )}
-        {decision.classifier_probabilities && (
-          <Row label={t("logs.detail.routing.probabilities")}>
-            {Object.entries(decision.classifier_probabilities).map(([name, probability]) => (
-              <div key={name}>
-                {name}: {(probability * 100).toFixed(1)}%
-              </div>
-            ))}
-          </Row>
-        )}
-        {decision.classifier_cost != null && (
-          <Row label={t("logs.detail.routing.classifierCost")}>${decision.classifier_cost.toFixed(8)}</Row>
-        )}
-
-        {score !== undefined && (
-          <Row label={t("logs.detail.routing.score")}>
-            <span className="tabular-nums">{score.toFixed(2)}</span>
-            {scoreExplanation && <span className="ml-2 text-muted-foreground">({scoreExplanation})</span>}
-          </Row>
-        )}
-
-        {routedModel && <Row label={t("logs.detail.routing.routedTo")}>{routedModel}</Row>}
-
-        {escalated !== undefined && (
-          <Row label={t("logs.detail.routing.escalated")}>{describeEscalation(escalated, escalationKeyword, t)}</Row>
-        )}
-
-        {forecast && (
-          <div className="mt-3 border-t pt-3">
-            <div className="mb-1 text-sm font-medium">{t("logs.detail.routing.heuristicV2.title")}</div>
-            <Row label={t("logs.detail.routing.heuristicV2.successByTier")}>
-              <span className="flex flex-wrap gap-1">
-                {["SIMPLE", "MEDIUM", "COMPLEX", "REASONING"].map((predictedTier) => (
-                  <Badge key={predictedTier} variant="outline" className="font-normal tabular-nums">
-                    {predictedTier} {(forecast.probabilities[predictedTier] * 100).toFixed(1)}%
-                  </Badge>
-                ))}
-              </span>
-            </Row>
-            <Row label={t("logs.detail.routing.heuristicV2.threshold")}>
-              <span className="tabular-nums">{(forecast.threshold * 100).toFixed(1)}%</span>
-            </Row>
-            <Row label={t("logs.detail.routing.heuristicV2.predictedTier")}>{forecast.predicted_tier}</Row>
-            <Row label={t("logs.detail.routing.requestType")}>{forecast.request_type}</Row>
+      <CardContent className="space-y-3.5">
+        {hasSummaryBand && (
+          <div className="space-y-3 border-b border-border pb-3.5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              {routedModel && (
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-xs text-muted-foreground">{t("logs.detail.routing.routedTo")}</div>
+                  <div className="break-all text-sm font-medium text-foreground">{routedModel}</div>
+                </div>
+              )}
+              <TimingSummary timing={timing} />
+            </div>
+            <TimingBreakdown timing={timing} />
           </div>
         )}
 
+        <DecisionDetailsGrid decision={decision} scoreExplanation={scoreExplanation} />
+
+        {decision.classifier_probabilities && (
+          <ProbabilitiesSection probabilities={decision.classifier_probabilities} selectedTier={tier} />
+        )}
+
+        <HeuristicV2ForecastSection forecast={forecast} />
+
         <CapabilityForecast decision={decision} />
         <FuseV2Forecast decision={decision} />
-
-        {signals && signals.length > 0 && (
-          <Row label={t("logs.detail.routing.signals")}>
-            <span className="flex flex-wrap gap-1">
-              {signals.map((signal) => (
-                <Badge key={signal} variant="outline" className="font-normal">
-                  {signal}
-                </Badge>
-              ))}
-            </span>
-          </Row>
-        )}
-      </div>
-    </div>
+        <SignalsSection decision={decision} />
+      </CardContent>
+    </Card>
   );
 }
 

@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
 import { RoutingDecisionCard, type RoutingDecision } from "./RoutingDecisionCard";
 
@@ -7,7 +7,11 @@ vi.mock("@/components/ui/badge", () => ({
   Badge: ({ children }: { children: React.ReactNode }) => <span>{children}</span>,
 }));
 
-vi.mock("lucide-react", () => ({ Waypoints: () => null }));
+vi.mock("lucide-react", () => ({
+  Waypoints: () => null,
+  ChevronDown: () => null,
+  ChevronRight: () => null,
+}));
 
 const heuristic: RoutingDecision = {
   router_model_name: "smart-router",
@@ -520,5 +524,84 @@ describe("RoutingDecisionCard", () => {
   it("falls back to the raw cause for a value this build does not know", () => {
     render(<RoutingDecisionCard decision={{ cause: "some_future_cause", routed_model: "m" }} />);
     expect(screen.getByText("some_future_cause")).toBeInTheDocument();
+  });
+
+  it("shows total request time and routing/model breakdown for decision-model routing", () => {
+    render(
+      <RoutingDecisionCard
+        decision={{
+          router_model_name: "smart-router-laya",
+          router_type: "complexity",
+          routed_model: "openai/gpt-5.4-nano",
+          cause: "jev_classifier",
+          tier: "REASONING",
+          classifier_model: "laya-v0-small",
+          classifier_confidence: 0.029,
+          classifier_cost: 0,
+          classifier_latency_ms: 283,
+          classifier_probabilities: {
+            REASONING: 0.265,
+            SIMPLE: 0.246,
+            COMPLEX: 0.254,
+            MEDIUM: 0.236,
+          },
+          signals: [
+            "laya-classifier:REASONING",
+            "laya-confidence=0.029",
+            "tier-probability:SIMPLE=0.246",
+            "tier-probability:REASONING=0.265",
+          ],
+        }}
+        modelDurationMs={5961}
+      />,
+    );
+
+    expect(screen.getByText("Total request time")).toBeInTheDocument();
+    expect(screen.getByText("6.24 s")).toBeInTheDocument();
+    expect(screen.getByText("283 ms")).toBeInTheDocument();
+    expect(screen.getByText("5.96 s")).toBeInTheDocument();
+
+    const meters = screen.getAllByRole("meter");
+    expect(meters.map((el) => el.getAttribute("aria-label"))).toEqual([
+      "SIMPLE",
+      "MEDIUM",
+      "COMPLEX",
+      "REASONING",
+    ]);
+    expect(meters[3]).toHaveAttribute("aria-valuenow", "26.5");
+
+    expect(screen.queryByText("laya-classifier:REASONING")).not.toBeInTheDocument();
+    const toggle = screen.getByRole("button", { name: "Raw signals (4)" });
+    fireEvent.click(toggle);
+    expect(screen.getByText("laya-classifier:REASONING")).toBeInTheDocument();
+  });
+
+  it("uses sibling classifier fallback duration for legacy decision-model rows", () => {
+    render(
+      <RoutingDecisionCard
+        decision={{
+          cause: "jev_classifier",
+          routed_model: "openai/gpt-5.4-nano",
+          tier: "REASONING",
+        }}
+        modelDurationMs={5961}
+        fallbackClassifierDurationMs={283}
+      />,
+    );
+
+    expect(screen.getByText("Total request time")).toBeInTheDocument();
+    expect(screen.getByText("6.24 s")).toBeInTheDocument();
+  });
+
+  it("does not invent decision-model total time on ordinary heuristic routes", () => {
+    render(
+      <RoutingDecisionCard
+        decision={heuristic}
+        modelDurationMs={5961}
+        fallbackClassifierDurationMs={283}
+      />,
+    );
+
+    expect(screen.queryByText("Total request time")).not.toBeInTheDocument();
   });
 });
