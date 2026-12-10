@@ -950,6 +950,13 @@ def _reads_messages_before_masking(callback: object, call_type: str) -> bool:
     return isinstance(callback, CustomLogger) and callback.reads_messages_before_masking(call_type) is True
 
 
+def _isolated_logging_payload(payload: StandardLoggingPayload | None) -> StandardLoggingPayload | None:
+    try:
+        return copy.deepcopy(payload)
+    except Exception:  # noqa: BLE001  # SDK metadata can hold values deepcopy rejects, such as a lock
+        return None if payload is None else payload.copy()
+
+
 def _log_prepare_callbacks(callbacks: Iterable[object], call_type: str) -> tuple[object, ...]:
     return tuple(
         sorted(dict.fromkeys(callbacks), key=lambda callback: not _reads_messages_before_masking(callback, call_type))
@@ -6421,10 +6428,10 @@ class Logging(LiteLLMLoggingBaseClass):
         self._held_sync_success = None
         if held is None or not self.claim_sync_success_log():
             return
-        prepared_payload: Final[StandardLoggingPayload | None] = copy.deepcopy(
-            self.model_call_details.get("standard_logging_object")
+        self._submit_held_sync_success(
+            *held,
+            standard_logging_object=_isolated_logging_payload(self.model_call_details.get("standard_logging_object")),
         )
-        self._submit_held_sync_success(*held, standard_logging_object=prepared_payload)
 
     def _submit_held_sync_success(
         self,
