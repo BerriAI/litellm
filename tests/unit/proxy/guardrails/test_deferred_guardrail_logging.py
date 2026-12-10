@@ -15,6 +15,7 @@ Streaming: CSW.__anext__ stores args on logging_obj at stream end.
 """
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
@@ -413,6 +414,97 @@ async def test_deferred_anthropic_messages_bridged_to_the_responses_api_logs_the
         recorder.standard_logging_object["metadata"]["usage_object"]["prompt_tokens_details"]["cached_tokens"] == 7333
     )
     assert recorder.standard_logging_object["response_cost"] == pytest.approx(3 * 2e-7 + 7333 * 2e-8 + 23 * 1.25e-6)
+
+
+def _responses_sse_stream(usage: Mapping[str, object]) -> httpx.Response:
+    message: Final = {
+        "id": "msg_bridged",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+    }
+    completed: Final = {
+        "id": "resp_bridged",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-4o-mini",
+        "output": [message],
+        "usage": usage,
+    }
+    events: Final = (
+        {"type": "response.created", "response": {**completed, "status": "in_progress", "output": [], "usage": None}},
+        {"type": "response.output_item.added", "output_index": 0, "item": {**message, "content": []}},
+        {
+            "type": "response.output_text.delta",
+            "item_id": "msg_bridged",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "hi",
+        },
+        {"type": "response.completed", "response": completed},
+    )
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "billed_tokens"),
+    [
+        ({"input_tokens": 12, "output_tokens": 6, "total_tokens": 18}, (12, 6)),
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": None}, (12, 0)),
+    ],
+    ids=["reported_usage", "null_output_tokens"],
+)
+async def test_guarded_chat_stream_bridged_to_the_responses_api_bills_its_usage_when_the_client_leaves_at_the_finish(
+    usage: Mapping[str, object],
+    billed_tokens: tuple[int, int],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.openai.com/v1/responses").mock(return_value=_responses_sse_stream(usage))
+    recorder: Final = _RecordingLogger()
+    logging_obj: Final = Logging(
+        model="openai/responses/gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="guarded-bridged-chat-left-at-finish",
+        function_id="guarded-bridged-chat-left-at-finish",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    request_data: Final = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
+    response: Final = await litellm.acompletion(
+        model="openai/responses/gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        api_key="sk-guarded-bridged-chat",
+        litellm_logging_obj=logging_obj,
+    )
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        response, "acompletion", UserAPIKeyAuth(), logging_obj
+    )
+
+    async for chunk in response:
+        if chunk.choices and chunk.choices[0].finish_reason is not None:
+            break
+    ProxyLogging.fire_deferred_stream_logging(request_data)
+    await _wait_until(lambda: recorder.standard_logging_object is not None)
+
+    assert recorder.standard_logging_object is not None
+    assert (
+        recorder.standard_logging_object["prompt_tokens"],
+        recorder.standard_logging_object["completion_tokens"],
+    ) == billed_tokens
 
 
 # ---------------------------------------------------------------------------

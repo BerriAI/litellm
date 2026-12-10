@@ -2693,6 +2693,30 @@ def test_response_completed_emits_is_finished():
     assert result.choices[0].finish_reason == "stop", "response.completed should emit finish_reason='stop'"
 
 
+def test_response_completed_with_null_output_tokens_finishes_and_reports_the_input_tokens():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+
+    result = iterator.chunk_parser(
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_null_output",
+                "status": "completed",
+                "output": [],
+                "usage": {"input_tokens": 12, "output_tokens": None, "total_tokens": None},
+            },
+        }
+    )
+
+    assert result.choices[0].finish_reason == "stop"
+    assert result.usage is not None
+    assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (12, 0, 12)
+
+
 def test_response_completed_with_function_calls_emits_tool_calls_finish_reason():
     """
     Test that response.completed with function_call items in output emits finish_reason='tool_calls'.

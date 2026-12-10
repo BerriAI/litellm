@@ -819,7 +819,9 @@ class BaseResponsesAPIStreamingIterator:
     def _record_failed_response_usage(self, response_obj: ResponsesAPIResponse | None) -> None:
         if response_obj is None or self.logging_obj is None:
             return
-        usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response_obj, "usage", None))
+        usage_obj: Final[ResponseAPIUsage | None] = ResponseAPILoggingUtils.billable_usage(
+            getattr(response_obj, "usage", None)
+        )
         if usage_obj is None:
             return
         try:
@@ -1270,7 +1272,7 @@ class BaseResponsesAPIStreamingIterator:
         if not self._failed_while_read_on():
             return None
         failed: Final[object] = getattr(self.completed_response, "response", None)
-        return _usage_as_model(getattr(failed, "usage", None))
+        return ResponseAPILoggingUtils.billable_usage(getattr(failed, "usage", None))
 
     def _note_yielded_event(self, event: ResponsesAPIStreamingResponse) -> None:
         self._yielded_first_chunk = True

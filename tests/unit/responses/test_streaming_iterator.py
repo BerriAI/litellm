@@ -1665,12 +1665,25 @@ async def test_streaming_logging_copy_keeps_client_usage_when_response_fails_val
 class _SuccessRecordingLogger(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.success_logged = False
+        self.logged_payloads: tuple[object, ...] = ()
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
-        self.success_logged = True
+        self.logged_payloads = (*self.logged_payloads, kwargs.get("standard_logging_object"))
+
+
+def _openai_logging_obj(callbacks: tuple[CustomLogger, ...] | None = None) -> LiteLLMLoggingObj:
+    logging_obj: Final = _real_logging_obj(callbacks=callbacks)
+    logging_obj.update_environment_variables(
+        litellm_params={"aresponses": True}, optional_params={}, model="gpt-4o-mini", custom_llm_provider="openai"
+    )
+    return logging_obj
+
+
+def _billed(payload: object) -> tuple[object, ...]:
+    assert isinstance(payload, dict)
+    return (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"], payload["response_cost"])
 
 
 async def _run_parked_dispatch(parked: BilledRoundsDispatch) -> None:
@@ -1717,34 +1730,75 @@ async def _guarded_stream_terminal_event(usage: dict[str, object], logging_obj: 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("usage", "billed_tokens"),
+    ("usage", "billed"),
     [
-        ({"input_tokens": 12, "output_tokens": None, "total_tokens": None}, (0, 0, 0)),
-        ({"input_tokens": 12, "output_tokens": 30, "total_tokens": None}, (12, 30, 42)),
-        ({"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42}, (12, 30, 42)),
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": None, "cost": 0.0042}, (12, 0, 12, 0.0042)),
+        ({"input_tokens": None, "output_tokens": 30, "total_tokens": None, "cost": 0.0042}, (0, 30, 30, 0.0042)),
+        ({"input_tokens": 12, "output_tokens": 30, "total_tokens": None, "cost": 0.0042}, (12, 30, 42, 0.0042)),
+        (
+            {
+                "input_tokens": 12,
+                "input_tokens_details": {"cached_tokens": None},
+                "output_tokens": 30,
+                "total_tokens": 42,
+                "cost": 0.0042,
+            },
+            (12, 30, 42, 0.0042),
+        ),
+        ({"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42, "cost": 0.0042}, (12, 30, 42, 0.0042)),
     ],
-    ids=["null_output_and_total", "null_total_only", "chat_shaped"],
+    ids=["null_output_and_total", "null_input_and_total", "null_total_only", "null_cached_tokens", "chat_shaped"],
 )
-async def test_guarded_stream_with_malformed_usage_completes_and_bills_the_tokens_it_can_read(
-    usage: dict[str, object], billed_tokens: tuple[int, int, int]
+async def test_guarded_stream_with_null_usage_counts_serves_them_as_sent_and_bills_them_as_zero(
+    usage: dict[str, object], billed: tuple[object, ...]
 ):
     recorder: Final = _SuccessRecordingLogger()
-    allowed: Final = _real_logging_obj(callbacks=(recorder,))
+    allowed: Final = _openai_logging_obj(callbacks=(recorder,))
     allowed_terminal: Final = await _guarded_stream_terminal_event(usage, allowed)
 
-    assert getattr(allowed_terminal, "type", None) == "response.completed"
+    assert getattr(getattr(allowed_terminal, "response", None), "usage", None) == usage
     ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": allowed})
-    await _wait_until(lambda: recorder.success_logged)
+    await _wait_until(lambda: len(recorder.logged_payloads) == 1)
+    assert _billed(recorder.logged_payloads[0]) == pytest.approx(billed)
 
-    blocked: Final = _real_logging_obj()
+    blocked: Final = _openai_logging_obj()
     blocked_terminal: Final = await _guarded_stream_terminal_event(usage, blocked)
 
-    assert getattr(blocked_terminal, "type", None) == "response.completed"
+    assert getattr(getattr(blocked_terminal, "response", None), "usage", None) == usage
     assert ProxyLogging._discard_deferred_stream_logging_for_failure(
         {"litellm_logging_obj": blocked}, HTTPException(status_code=400, detail="blocked by guardrail")
     )
     failure_usage: Final = blocked.model_call_details["combined_usage_object"]
-    assert (failure_usage.prompt_tokens, failure_usage.completion_tokens, failure_usage.total_tokens) == billed_tokens
+    assert (
+        failure_usage.prompt_tokens,
+        failure_usage.completion_tokens,
+        failure_usage.total_tokens,
+        blocked.model_call_details["response_cost"],
+    ) == pytest.approx(billed)
+
+
+@pytest.mark.asyncio
+async def test_guarded_stream_with_unparseable_usage_completes_and_bills_nothing_when_blocked():
+    usage: Final[dict[str, object]] = {
+        "input_tokens": 12,
+        "output_tokens": "many",
+        "total_tokens": None,
+        "cost": 0.0042,
+    }
+    blocked: Final = _openai_logging_obj()
+    terminal: Final = await _guarded_stream_terminal_event(usage, blocked)
+
+    assert getattr(terminal, "type", None) == "response.completed"
+    assert ProxyLogging._discard_deferred_stream_logging_for_failure(
+        {"litellm_logging_obj": blocked}, HTTPException(status_code=400, detail="blocked by guardrail")
+    )
+    failure_usage: Final = blocked.model_call_details["combined_usage_object"]
+    assert (
+        failure_usage.prompt_tokens,
+        failure_usage.completion_tokens,
+        failure_usage.total_tokens,
+        blocked.model_call_details["response_cost"],
+    ) == (0, 0, 0, 0.0)
 
 
 @pytest.mark.asyncio

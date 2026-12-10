@@ -149,6 +149,37 @@ def test_billed_for_every_round_does_not_rebill_the_final_round_object():
 
 
 @pytest.mark.parametrize(
+    ("final_usage", "billed_counts"),
+    [
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": None}, (22, 2, 24)),
+        ({"input_tokens": 12, "output_tokens": "many", "total_tokens": None}, (10, 2, 12)),
+    ],
+    ids=["null_output_tokens", "unparseable_output_tokens"],
+)
+def test_billed_for_every_round_counts_each_round_usage_it_can_read(
+    final_usage: dict[str, object], billed_counts: tuple[int, int, int]
+):
+    unvalidated_final: Final = ResponsesAPIResponse.model_construct(
+        id="resp_final",
+        object="response",
+        created_at=1,
+        status="completed",
+        model="gpt-5.6",
+        output=[],
+        usage=final_usage,
+    )
+    unvalidated_final.hidden_params["response_cost"] = 0.004
+
+    billed: Final = billed_for_every_round(
+        first=_round("resp_first", 0.001), first_breakdown=None, final=unvalidated_final, final_breakdown=None
+    )
+
+    assert billed.usage is not None
+    assert (billed.usage.input_tokens, billed.usage.output_tokens, billed.usage.total_tokens) == billed_counts
+    assert billed.hidden_params["response_cost"] == pytest.approx(0.005)
+
+
+@pytest.mark.parametrize(
     ("final_cached", "request_cost", "request_margin"),
     [
         (False, 0.012, 0.002),
