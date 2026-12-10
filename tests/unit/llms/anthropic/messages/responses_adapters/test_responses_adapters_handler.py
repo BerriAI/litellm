@@ -96,6 +96,50 @@ def test_auto_truncation_keeps_system_prompt_in_instructions(nested: bool) -> No
     ]
 
 
+@pytest.mark.parametrize(
+    ("system", "request_params", "expected_instructions"),
+    [
+        ("Be brief.", {"truncation": "auto"}, "Be brief."),
+        ("Be brief.", {"conversation": "conv_prior"}, "Be brief."),
+        ("Be brief.", {}, "Caller instructions"),
+        (None, {"truncation": "auto"}, "Caller instructions"),
+    ],
+)
+def test_caller_instructions_reach_the_provider_only_when_no_system_prompt_is_sent_as_instructions(
+    system: str | None, request_params: dict[str, str], expected_instructions: str
+) -> None:
+    kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model="openai/gpt-6.2-sol",
+        system=system,
+        extra_kwargs={
+            "custom_llm_provider": "openai",
+            "store": False,
+            "instructions": "Caller instructions",
+            **request_params,
+        },
+    )
+    assert kwargs["instructions"] == expected_instructions
+
+
+def test_extra_body_instructions_are_sent_as_given_beside_the_system_prompt() -> None:
+    kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model="openai/gpt-6.2-sol",
+        system="Be brief.",
+        extra_kwargs={
+            "custom_llm_provider": "openai",
+            "store": False,
+            "truncation": "auto",
+            "extra_body": {"instructions": "Caller instructions"},
+        },
+    )
+    assert kwargs["instructions"] == "Be brief."
+    assert kwargs["extra_body"] == {"instructions": "Caller instructions"}
+
+
 def _messages_history(history: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], ...]:
     return tuple(
         chain.from_iterable(
