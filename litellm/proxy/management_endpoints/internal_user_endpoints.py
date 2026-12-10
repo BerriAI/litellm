@@ -1599,6 +1599,7 @@ def _update_internal_user_params(
             "budget_duration",
             "tpm_limit",
             "rpm_limit",
+            "max_parallel_requests",
             "budget_limits",
             "rollover_max_budget",
         ):
