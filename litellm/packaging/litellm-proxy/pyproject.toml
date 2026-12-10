@@ -18,6 +18,7 @@ editable-profile = "dev"
 include = [
     { path = "litellm/rust/rust-toolchain.toml", format = "sdist" },
     { path = "litellm/rust/.cargo/config.toml", format = "sdist" },
+    { path = "litellm/rust/patches/**/*", format = "sdist" },
     { path = "model_prices_and_context_window.json", format = "sdist" },
     { path = "litellm/proxy/auth/public_key.pem", format = "sdist" },
     { path = "litellm/litellm_core_utils/tokenizers/anthropic_tokenizer.json", format = "sdist" },
