@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.cost.shared.constants import IMAGE_CALL_TYPES
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
-from litellm.cost.shared.utils import ImageTokenCostReporter, deployment_pricing
+from litellm.cost.shared.utils import ImageTokenCostReporter, deployment_pricing, prices_tokens
 from litellm.types.utils import CallTypes, ImageResponse, ModelInfo
 
 _IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
@@ -25,6 +25,10 @@ def _deployment_prices_images_without_an_output_price(
     return pricing is not None and (
         "input_cost_per_pixel" in pricing or ("input_cost_per_image" in pricing and output_prices.isdisjoint(pricing))
     )
+
+
+def _deployment_prices_image_from_usage(pricing: ModelInfo | None, image_response: ImageResponse) -> bool:
+    return pricing is not None and prices_tokens(pricing) and image_response.usage is not None
 
 
 _IMAGE_SIZE_PATTERN: Final = re.compile(r"\d+(?:x|-x-|\*)\d+")
@@ -263,9 +267,7 @@ class CostCalculatorUtils:
             custom_llm_provider == litellm.LlmProviders.OPENAI.value
             or custom_llm_provider == litellm.LlmProviders.AZURE.value
         ):
-            # gpt-image models use token-based pricing.
-            model_lower: Final = model.lower()
-            if "gpt-image" in model_lower:
+            if "gpt-image" in model.lower() or _deployment_prices_image_from_usage(pricing, completion_response):
                 from litellm.cost.image.providers.openai import (
                     cost_calculator as openai_gpt_image_cost_calculator,
                 )
@@ -277,7 +279,6 @@ class CostCalculatorUtils:
                     model_info=pricing,
                     report_token_cost=report_token_cost,
                 )
-            # Fall through to default for DALL-E models
             return default_image_cost_calculator(
                 model=model,
                 quality=resolved_quality,
