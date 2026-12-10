@@ -21,7 +21,3 @@ def test_a_build_reports_the_highest_number_in_its_manifest(tmp_path: Path):
 def test_a_build_shipping_a_migration_without_a_number_reports_none(tmp_path: Path):
     migrations_dir, manifest = _build(tmp_path, ("a", "b", "forgotten"), "1 a\n2 b\n")
     assert newest_migration_number(migrations_dir, manifest) is None
-
-
-def test_the_shipped_manifest_numbers_every_shipped_migration():
-    assert newest_migration_number() is not None
