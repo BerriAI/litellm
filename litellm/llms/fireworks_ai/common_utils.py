@@ -150,11 +150,11 @@ FIREWORKS_SERVED_MODEL_HEADER: Final = "llm_provider-x-firerouter-served-model"
 _ADDITIONAL_HEADERS: Final = TypeAdapter(Mapping[object, object])
 
 
-def get_fireworks_served_model(hidden_params: Mapping[str, object] | None) -> str | None:
+def get_fireworks_served_model(hidden_params: object) -> str | None:
     """Return the model that actually served a FireRouter turn from forwarded response headers."""
     if not isinstance(hidden_params, Mapping):
         return None
-    additional_headers: Final = hidden_params.get("additional_headers")
+    additional_headers: Final = _ADDITIONAL_HEADERS.validate_python(hidden_params).get("additional_headers")
     if not isinstance(additional_headers, Mapping):
         return None
     headers: Final = _ADDITIONAL_HEADERS.validate_python(additional_headers)

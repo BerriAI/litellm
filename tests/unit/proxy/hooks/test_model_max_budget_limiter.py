@@ -1530,3 +1530,35 @@ async def test_direct_call_without_a_served_model_header_charges_the_logged_mode
     )
 
     assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{logged_model}:1d") == pytest.approx(CHAT_COST)
+
+
+@pytest.mark.asyncio
+async def test_direct_firerouter_call_charges_the_called_models_budget_when_hidden_params_are_excluded() -> None:
+    called_model: Final = "accounts/fireworks/routers/auto"
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    response: Final = ModelResponse()
+    response._hidden_params = {"additional_headers": {"llm_provider-x-firerouter-served-model": "glm-5p3-flash"}}
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "model": called_model,
+            "custom_llm_provider": "fireworks_ai",
+            "standard_logging_object": {
+                "call_type": "acompletion",
+                "response_cost": CHAT_COST,
+                "model": "glm-5p3-flash",
+                "model_group": "",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {called_model: {"budget_limit": 0.0001, "time_period": "1d"}}
+                }
+            },
+        },
+        response_obj=response,
+    )
+
+    assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{called_model}:1d") == pytest.approx(CHAT_COST)

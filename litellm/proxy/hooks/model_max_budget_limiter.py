@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.batch_utils import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, reconstruct_model_name, require_attributes
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
@@ -973,7 +974,10 @@ def budget_names_of(provider_model: str) -> tuple[str, ...]:
 
 
 def _requested_model_name(
-    metadata: Mapping[str, object], standard_logging_payload: StandardLoggingPayload, kwargs: Mapping[str, object]
+    metadata: Mapping[str, object],
+    standard_logging_payload: StandardLoggingPayload,
+    kwargs: Mapping[str, object],
+    response_obj: object,
 ) -> str | None:
     """The model name the request was gated on: a team-scoped deployment's public name, since the router renames
     its model group to a unique internal one, else the model group, else the deployment's model, which for a
@@ -986,13 +990,18 @@ def _requested_model_name(
     ):
         return team_public_model_name
     called_model: Final = kwargs.get("model")
+    response_hidden_params: Final[object] = getattr(response_obj, HIDDEN_PARAMS_ATTR, None)
     return (
         standard_logging_payload.get("model_group")
         or (
             reconstruct_model_name(called_model, "fireworks_ai", metadata)
             if isinstance(called_model, str)
             and kwargs.get("custom_llm_provider") == "fireworks_ai"
-            and get_fireworks_served_model(standard_logging_payload.get("hidden_params")) is not None
+            and (
+                get_fireworks_served_model(response_hidden_params)
+                or get_fireworks_served_model(standard_logging_payload.get("hidden_params"))
+            )
+            is not None
             else None
         )
         or standard_logging_payload.get("model")
@@ -1388,6 +1397,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             metadata=_metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
             standard_logging_payload=standard_logging_payload,
             kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
+            response_obj=response_obj,
         )
         if model is None:
             return
