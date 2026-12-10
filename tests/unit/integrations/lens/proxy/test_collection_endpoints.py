@@ -403,6 +403,39 @@ async def test_a_member_key_update_that_flips_or_nulls_metadata_holding_a_lens_s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("role", "lens_enabled", "allowed"),
+    (
+        (LitellmUserRoles.INTERNAL_USER, True, False),
+        (LitellmUserRoles.INTERNAL_USER, None, False),
+        (LitellmUserRoles.INTERNAL_USER, False, True),
+        (LitellmUserRoles.PROXY_ADMIN, True, True),
+    ),
+    ids=("member-flips-it", "member-clears-it", "member-resends-it", "gateway-administrator"),
+)
+async def test_the_typed_lens_switch_on_a_key_update_is_gated_like_the_metadata_switch(
+    role: LitellmUserRoles,
+    lens_enabled: bool | None,
+    allowed: bool,
+    lens_collection: Callable[..., CollectionState],
+) -> None:
+    lens_collection(store=_gateway(CollectionSettings(mode="everyone")))
+    stored: Final = {"note": "old", "lens_enabled": False}
+    update: Final = prepare_key_update_data(
+        UpdateKeyRequest(key="hashed-key", lens_enabled=lens_enabled),
+        LiteLLM_VerificationToken(token="hashed-key", metadata=stored),
+        user_api_key_dict=UserAPIKeyAuth(user_role=role, user_id="member"),
+    )
+
+    if allowed:
+        assert await update == {"metadata": {**stored, "lens_enabled": lens_enabled}}
+        return
+    with pytest.raises(HTTPException) as refused:
+        await update
+    assert refused.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("role", "mode", "requested", "stored", "allowed"),
     (
         (LitellmUserRoles.ORG_ADMIN, "selected", {"lens_enabled": True}, None, False),
