@@ -1859,6 +1859,22 @@ def test_config_legacy_compat_env_toggle(monkeypatch):
     assert OpenTelemetryV2Config.from_env().legacy_compat is False
 
 
+def test_config_mcp_parent_to_meta_traceparent_env_and_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LITELLM_OTEL_MCP_PARENT_TO_META_TRACEPARENT", raising=False)
+    monkeypatch.delenv("MCP_PARENT_TO_META_TRACEPARENT", raising=False)
+    assert OpenTelemetryV2Config.from_env().mcp_parent_to_meta_traceparent is False
+
+    monkeypatch.setenv("MCP_PARENT_TO_META_TRACEPARENT", "true")
+    assert OpenTelemetryV2Config.from_env().mcp_parent_to_meta_traceparent is False
+
+    monkeypatch.setenv("LITELLM_OTEL_MCP_PARENT_TO_META_TRACEPARENT", "true")
+    assert OpenTelemetryV2Config.from_env().mcp_parent_to_meta_traceparent is True
+    assert OpenTelemetryV2Config(mcp_parent_to_meta_traceparent=False).mcp_parent_to_meta_traceparent is False
+
+    monkeypatch.delenv("LITELLM_OTEL_MCP_PARENT_TO_META_TRACEPARENT", raising=False)
+    assert OpenTelemetryV2Config(mcp_parent_to_meta_traceparent=True).mcp_parent_to_meta_traceparent is True
+
+
 # --- baggage allowlist (the antipattern boundary) --------------------------- #
 
 

@@ -322,17 +322,11 @@ def _mcp_meta_trace_carrier(req_ctx: object) -> dict[str, str] | None:
     """The W3C trace context (``traceparent``/``tracestate``) the MCP client
     propagated in the request's ``params._meta`` (SEP-414), or ``None``.
 
-    When present, the MCP span records this propagated context as a span *link*,
-    never the parent — a remote parent would root the span in a trace whose root
-    never reaches the gateway's tracing backend. The span itself nests under the
-    transport span of the request carrying this specific message, so a
-    streamable-HTTP session that multiplexes many messages still does not glue
-    every message under the session's first request;
-    see ``resolve_mcp_span_context``. The client's W3C Baggage is
-    deliberately excluded: it is caller-controlled, and the otel baggage processor
-    stamps allowlisted baggage keys (``litellm.team.id``, ``litellm.metadata.*``,
-    ...) onto the span, so honoring remote baggage would let a client spoof a
-    span's identity attribution.
+    ``resolve_mcp_span_context`` records this propagated context as a span link
+    by default, or adopts it as the parent when ``mcp_parent_to_meta_traceparent``
+    is enabled. The client's W3C Baggage is deliberately excluded because
+    ``params._meta`` is caller-controlled and honoring remote baggage would allow
+    spoofing allowlisted identity attributes.
     """
     meta: Final = getattr(req_ctx, "meta", None)
     extra: Final = meta if isinstance(meta, Mapping) else getattr(meta, "model_extra", None)
