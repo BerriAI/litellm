@@ -38,6 +38,7 @@ use tokio::task::futures::TaskLocalFuture;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use self::attempt::test_deployment;
+pub(crate) use self::failure::denied_type;
 pub(crate) use self::request_facts::as_sent;
 pub use self::{
     attempt::{AttemptRecord, Recorder, ServedDeployment},
@@ -82,6 +83,10 @@ pub fn read<R>(look: impl FnOnce(&CallState) -> R) -> Option<R> {
     litellm_call_scope::with(|record: &CallRecord| look(&record.0.lock()))
         .map_err(|error| report_missing_scope("call record", error))
         .ok()
+}
+
+pub fn try_read<R>(look: impl FnOnce(&CallState) -> R) -> Option<R> {
+    litellm_call_scope::with(|record: &CallRecord| look(&record.0.lock())).ok()
 }
 
 /// Adds a header to the response of the call this code runs in. Refused once the response's head

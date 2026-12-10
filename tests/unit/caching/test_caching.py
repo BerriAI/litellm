@@ -121,6 +121,22 @@ def test_cache_key_debug_log_does_not_include_prompt_material(caplog):
     assert any(cache_key in message for message in created_cache_key_logs)
 
 
+def test_cache_opt_in_debug_log_does_not_include_prompt_material(caplog: pytest.LogCaptureFixture) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, mode=CacheMode.default_off)
+    prompt_marker: Final = "secret prompt material"
+
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+        used: Final = cache.should_use_cache(
+            model="anthropic/claude-sonnet-4-5",
+            messages=[{"role": "user", "content": prompt_marker}],
+            system=prompt_marker,
+            cache={"use-cache": True},
+        )
+
+    assert used is True
+    assert prompt_marker not in caplog.text
+
+
 @pytest.mark.parametrize(
     ("backend", "expected_level"),
     [

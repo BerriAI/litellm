@@ -8,6 +8,7 @@ use litellm_config::{
     PriorityReservationSettings, RouterSettings, Unread, Value,
     db::switches::{DbObject, SupportedDbObjects},
 };
+use litellm_python_compat::lenient::Lenient;
 
 use super::{
     Admit, Reason, Refused,
@@ -62,7 +63,7 @@ const LAYERED: [&str; 11] = [
 
 pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
     match admit.stored {
-        StoredConfig::Unread => {
+        StoredConfig::Unavailable | StoredConfig::Unread => {
             return Some(Reason::new(Refused::DbConfigNotLoaded, STORE_MODEL_IN_DB));
         }
         StoredConfig::UiSettingsUnread => {
@@ -71,6 +72,7 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
         StoredConfig::Unused | StoredConfig::Loaded(_) => {}
     }
     unhonored_settings(&admit.config, &admit.environment, admit.companion)
+        .chain(admit.unserved_exclusion.map(Box::from))
         .chain(stored_objects(admit))
         .chain(forwarded_mcp_headers(admit))
         .next()
@@ -83,7 +85,10 @@ fn stored_objects(admit: &Admit) -> impl Iterator<Item = Box<str>> + '_ {
     let supported = SupportedDbObjects::of(&admit.config.general_settings);
     let held = match admit.stored {
         StoredConfig::Loaded(objects) => Some(objects),
-        StoredConfig::Unused | StoredConfig::Unread | StoredConfig::UiSettingsUnread => None,
+        StoredConfig::Unused
+        | StoredConfig::Unavailable
+        | StoredConfig::Unread
+        | StoredConfig::UiSettingsUnread => None,
     };
     <DbObject as strum::VariantArray>::VARIANTS
         .iter()
@@ -131,7 +136,7 @@ fn unhonored_settings<'a>(
 ) -> impl Iterator<Item = Box<str>> + 'a {
     unread(config)
         .chain(variables(environment))
-        .chain(general(config))
+        .chain(general(config, companion))
         .chain(unenforced(config, companion))
         .chain(router(&config.router_settings))
         .chain(litellm(config))
@@ -253,7 +258,7 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// read, are named while they decide the address. The settings that start the spend log cleanup
 /// jobs are [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune
 /// those jobs.
-fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
+fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
         litellm_license: _,
@@ -350,7 +355,6 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             pass_through_endpoints,
             enable_oauth2_auth,
             enable_oauth2_proxy_auth,
-            allow_requests_on_db_unavailable,
             allow_client_side_credentials,
             custom_auth,
             litellm_key_header_name,
@@ -368,6 +372,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             dangerously_permit_weak_or_unset_master_key,
         ],
         by: [
+            allow_requests_on_db_unavailable => |on: &bool| *on && companion == Companion::Alone,
             proxy_batch_write_at => unschedulable,
             store_prompts_in_spend_logs => stores_prompts,
             trusted_proxy_ranges => unread_proxy_ranges,
@@ -503,6 +508,9 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         set_verbose: _,
         require_auth_for_metrics_endpoint: _,
         prometheus_emit_stream_label,
+        prometheus_initialize_budget_metrics,
+        prometheus_exclude_metrics: _,
+        prometheus_exclude_labels: _,
         enable_redis_auth_cache: _,
         store_audit_logs: _,
         use_chat_completions_url_for_anthropic_messages: _,
@@ -541,6 +549,9 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
             model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config),
+            prometheus_initialize_budget_metrics => |flag: &Option<Lenient<bool>>| {
+                flag.as_ref().is_some_and(|value| value.valid() != Some(&false))
+            },
             prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
             },
