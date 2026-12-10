@@ -2889,7 +2889,12 @@ def test_sync_streamed_error_body_is_text_like_the_unstreamed_one():
 async def test_streamed_error_body_masks_a_key_parameter_like_the_unstreamed_one_and_keeps_the_rest():
     other_key: Final = "other" + "-tenant-key"
     body: Final = json.dumps(
-        {"error": {"code": 429, "message": f"relay failed calling https://up.test/v1?key={other_key}&alt=sse, limit: 10"}}
+        {
+            "error": {
+                "code": 429,
+                "message": f"relay failed calling https://up.test/v1?key={other_key}&alt=sse, limit: 10",
+            }
+        }
     )
     sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport(body)))
     async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport(body)))
@@ -2938,10 +2943,10 @@ async def _streamed_error_messages(body: str) -> tuple[str, str]:
 @pytest.mark.asyncio
 async def test_streamed_error_body_masks_a_quoted_key_parameter_and_keeps_the_rest():
     other_key: Final = "other" + "-tenant key, second half"
-    message: Final = f"denied key=\"{other_key}\" and key='{other_key}' and key=first,{other_key[:12]} for model x, limit: 10"
-    masked: Final = (
-        "denied key=\"[REDACTED_API_KEY]\" and key='[REDACTED_API_KEY]' and key=[REDACTED_API_KEY] for model x, limit: 10"
+    message: Final = (
+        f"denied key=\"{other_key}\" and key='{other_key}' and key=first,{other_key[:12]} for model x, limit: 10"
     )
+    masked: Final = "denied key=\"[REDACTED_API_KEY]\" and key='[REDACTED_API_KEY]' and key=[REDACTED_API_KEY] for model x, limit: 10"
     assert await _streamed_error_messages(json.dumps({"error": {"code": 429, "message": message}})) == (masked, masked)
 
 
@@ -2981,7 +2986,10 @@ async def test_streamed_error_body_masks_a_single_quoted_key_parameter_that_hold
 @pytest.mark.asyncio
 async def test_streamed_error_body_with_an_empty_key_parameter_stays_valid_json():
     message: Final = "Relay failed calling https://relay.example/v1/models?alt=sse&key="
-    assert await _streamed_error_messages(json.dumps({"error": {"message": message, "code": 429}})) == (message, message)
+    assert await _streamed_error_messages(json.dumps({"error": {"message": message, "code": 429}})) == (
+        message,
+        message,
+    )
 
 
 @pytest.mark.asyncio
@@ -3001,3 +3009,98 @@ def _echoing_url_error_transport() -> httpx.MockTransport:
             json={"error": {"code": 429, "message": f"limit: 10, retry in 31s, called {request.url}"}},
         )
     )
+
+
+def test_get_async_httpx_client_separates_cache_by_keepalive_timeout(monkeypatch):
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+
+    cache = LLMClientCache()
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", cache)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    client_short = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 2},
+    )
+    client_long = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 30},
+    )
+    client_short_again = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 2.0},
+    )
+    client_zero = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 0},
+    )
+
+    assert client_short is client_short_again
+    assert client_short is not client_long
+    assert client_zero is not client_short
+    assert client_short.client._transport._pool._keepalive_expiry == 2.0
+    assert client_long.client._transport._pool._keepalive_expiry == 30.0
+    assert client_zero.client._transport._pool._keepalive_expiry == 0.0
+
+
+@pytest.mark.asyncio
+async def test_get_async_httpx_client_separates_cache_by_shared_session_keepalive_timeout(monkeypatch):
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+
+    cache = LLMClientCache()
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", cache)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
+
+    session_short = ClientSession(connector=TCPConnector(keepalive_timeout=3))
+    session_long = ClientSession(connector=TCPConnector(keepalive_timeout=40))
+    try:
+        client_short = get_async_httpx_client(
+            llm_provider="openai",
+            params={"ssl_verify": None},
+            shared_session=session_short,
+        )
+        client_long = get_async_httpx_client(
+            llm_provider="openai",
+            params={"ssl_verify": None},
+            shared_session=session_long,
+        )
+        assert client_short is not client_long
+        assert client_short.shared_session is session_short
+        assert client_long.shared_session is session_long
+
+        mismatched_transport = AsyncHTTPHandler.create_aiohttp_transport(
+            shared_session=session_long,
+            keepalive_timeout=3,
+        )
+        assert mismatched_transport.client is not session_long
+    finally:
+        await session_short.close()
+        await session_long.close()
+
+
+def test_generic_litellm_params_keepalive_timeout_validation():
+    from pydantic import ValidationError
+
+    from litellm.types.router import GenericLiteLLMParams
+
+    assert GenericLiteLLMParams(keepalive_timeout=0).keepalive_timeout == 0.0
+    assert GenericLiteLLMParams(keepalive_timeout=12.5).keepalive_timeout == 12.5
+    assert GenericLiteLLMParams(keepalive_timeout=None).keepalive_timeout is None
+    assert GenericLiteLLMParams().keepalive_timeout is None
+
+    for invalid in (-1, -0.5, True, False, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            GenericLiteLLMParams(keepalive_timeout=invalid)  # type: ignore[arg-type]
+
+
+def test_openai_client_cache_key_separates_keepalive_timeout():
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+
+    base = {"api_key": "k", "api_base": "https://example.test/v1", "is_async": True}
+    key_short = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 2.0}, client_type="openai")
+    key_long = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 30.0}, client_type="openai")
+    key_azure_short = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 2.0}, client_type="azure")
+    key_azure_long = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 30.0}, client_type="azure")
+
+    assert key_short != key_long
+    assert key_azure_short != key_azure_long

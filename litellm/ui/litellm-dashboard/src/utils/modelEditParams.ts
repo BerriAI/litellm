@@ -9,6 +9,7 @@ const FORM_PARAMS = new Set([
   "max_retries",
   "timeout",
   "stream_timeout",
+  "keepalive_timeout",
   "model",
   "input_cost_per_token",
   "output_cost_per_token",

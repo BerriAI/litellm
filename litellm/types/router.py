@@ -301,6 +301,14 @@ def _whole_float_as_int(value: object) -> object:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+def _reject_bool_keepalive_timeout(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError(  # noqa: TRY004  # Pydantic BeforeValidator only converts ValueError to ValidationError
+            "keepalive_timeout must be a non-negative number, not a boolean"
+        )
+    return value
+
+
 class ModelInfo(MirroredPricingParams):
     enforce_supported_endpoints: bool | None = None
     id: str | None  # Allow id to be optional on input, but it will always be present as a str in the model instance
@@ -630,6 +638,14 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     stream_timeout: float | str | None = None
     # time to first model output on async streams, excluding lifecycle and keepalive frames
     stream_ttft_timeout: float | str | None = None
+    keepalive_timeout: (
+        Annotated[
+            float,
+            BeforeValidator(_reject_bool_keepalive_timeout),
+            Field(ge=0, allow_inf_nan=False),
+        ]
+        | None
+    ) = None
     # per service_tier overrides of timeout / stream_timeout, used when the request's service_tier matches a key
     timeout_by_service_tier: Mapping[str, float] | None = None
     stream_timeout_by_service_tier: Mapping[str, float] | None = None
