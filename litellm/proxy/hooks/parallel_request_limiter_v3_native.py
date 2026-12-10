@@ -608,13 +608,6 @@ def _descriptors() -> "TypeAdapter[tuple[RateLimitDescriptor, ...]]":
     return TypeAdapter(tuple[RateLimitDescriptor, ...])
 
 
-@functools.cache
-def _rate_limit_response() -> "TypeAdapter[RateLimitResponse]":
-    from litellm.proxy.hooks.parallel_request_limiter_v3 import RateLimitResponse
-
-    return TypeAdapter(RateLimitResponse)
-
-
 def _scalar_setting(raw: object) -> object:
     if raw is None or isinstance(raw, (bool, int, str)):
         return raw
@@ -952,13 +945,13 @@ class NativeBatchEnqueuedTokenStore(BatchEnqueuedTokenStore):
 
 
 def mirror_rate_limit_response(bridge: "ParallelRequestLimiter", state: "ParallelRequestLimiterState") -> None:
-    from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _native_reply, get_request_stash
 
     stash: Final = get_request_stash()
     response: Final = bridge.rate_limit_response(state)
     if stash is None or response is None:
         return
-    stash.rate_limit_response = _rate_limit_response().validate_python(response)
+    stash.rate_limit_response = _native_reply(response)
 
 
 def policy(

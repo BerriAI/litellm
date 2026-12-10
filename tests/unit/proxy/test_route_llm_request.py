@@ -4103,3 +4103,36 @@ async def test_comma_separated_fanout_pre_call_refund_is_window_guarded() -> Non
         statuses=stash.rate_limit_response["statuses"],
     )
     assert _pre_call_refund_operations(frozenset({("api_key", "key-window-guard")}), ttl=60) == ()
+
+
+def test_mirror_rate_limit_response_preserves_reservation_windows() -> None:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+        RateLimitScope,
+        claim_request_stash_for_data,
+    )
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import mirror_rate_limit_response
+
+    class _FakeBridge:
+        def rate_limit_response(self, _state: object) -> dict[str, object]:
+            return {
+                "overall_code": "OK",
+                "statuses": [
+                    {
+                        "code": "OK",
+                        "rate_limit_type": "requests",
+                        "descriptor_key": "api_key",
+                        "descriptor_value": "key-mirror",
+                        "current_limit": 2,
+                        "limit_remaining": 1,
+                        "reset_in_seconds": 60,
+                    }
+                ],
+                "windows": [["api_key", "key-mirror", "requests", "1700000000", "local"]],
+            }
+
+    stash: Final = claim_request_stash_for_data({})
+    mirror_rate_limit_response(_FakeBridge(), object())  # pyright: ignore[reportArgumentType]
+    assert stash.rate_limit_response is not None
+    assert stash.rate_limit_response.get("reservation_windows") == frozenset(
+        {(RateLimitScope("api_key", "key-mirror").counter("requests"), "1700000000", "local")}
+    )
