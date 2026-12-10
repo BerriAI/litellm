@@ -180,3 +180,23 @@ def test_missing_character_price_is_refused_instead_of_being_treated_as_free(mon
     deployment: Final = configured_deployment("speech", model_router)
     assert isinstance(deployment, ProtocolError)
     assert "input_cost_per_character" in deployment.message
+
+
+def test_missing_provider_credentials_are_reported_before_synthesis(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from litellm.llms.gnani.text_to_speech.websocket import ProtocolError
+    from litellm.proxy.pass_through_endpoints.gnani_websocket import configured_deployment
+
+    monkeypatch.delenv("GNANI_API_KEY", raising=False)
+    model_router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "speech",
+                "litellm_params": {"model": "gnani/timbre-v3.0", "api_key": "", "input_cost_per_character": 0.001},
+            }
+        ]
+    )
+    deployment: Final = configured_deployment("speech", model_router)
+    assert isinstance(deployment, ProtocolError)
+    assert deployment.status == 503
+    assert "GNANI_API_KEY" in deployment.message
