@@ -4,9 +4,8 @@ import { useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
-import type { ControlPlaneApi, FleetDriftItem } from "@/lib/http/controlPlane";
+import type { ControlPlaneApi } from "@/lib/http/controlPlane";
 import { Page, PageContent } from "@/components/shared/Page";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ControlPlaneSectionHeader, ErrorNotice, ResultsTable } from "./ControlPlaneShared";
@@ -86,14 +85,6 @@ function FleetInventory({ api, section }: { api: ControlPlaneApi; section: "flee
 }
 
 const driftStates = ["drifted", "missing", "unmanaged", "error"] as const;
-const driftBadge = {
-  in_sync: "secondary",
-  pending: "secondary",
-  unmanaged: "outline",
-  drifted: "destructive",
-  missing: "destructive",
-  error: "destructive",
-} as const satisfies Record<FleetDriftItem["state"], "secondary" | "outline" | "destructive">;
 
 function FleetDrift({ api }: { api: ControlPlaneApi }) {
   const { t } = useTranslation("translation", { keyPrefix: "controlPlane" });
@@ -133,9 +124,7 @@ function FleetDrift({ api }: { api: ControlPlaneApi }) {
               t(`fleetDriftReport.kindName.${item.kind}`),
               item.name ?? item.regional_id,
               item.dataplane_id,
-              <Badge key="state" variant={driftBadge[item.state]}>
-                {t(`fleetDriftReport.state.${item.state}`)}
-              </Badge>,
+              t(`fleetDriftReport.state.${item.state}`),
               item.error ?? item.fields.join(", "),
               item.regional_id,
             ])}

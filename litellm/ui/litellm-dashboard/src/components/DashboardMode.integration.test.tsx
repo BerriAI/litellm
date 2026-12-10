@@ -1128,6 +1128,9 @@ describe("control plane dashboard mode", () => {
     expect(unnamedKey.getAllByRole("cell", { name: "east-key" })).toHaveLength(2);
     expect(unnamedKey.getByRole("cell", { name: "Unmanaged" })).toBeInTheDocument();
     expect(screen.getByText("Unreachable: west (Dataplane could not be reached.)")).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("Search"), { target: { value: "unmanaged" } });
+    expect(screen.queryByRole("row", { name: /engineering/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /shadow-gpt/ })).toBeInTheDocument();
   });
 
   it("defines a fleet model and shows synchronization failures per dataplane", async () => {
