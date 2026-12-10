@@ -9953,7 +9953,7 @@ class TestPreRoutingStrategyRegistryLifecycle:
         from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
         from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
-        def model_list() -> list:
+        def model_list() -> list[Mapping[str, object]]:
             return [
                 {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
                 {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
@@ -9967,7 +9967,7 @@ class TestPreRoutingStrategyRegistryLifecycle:
                 },
             ]
 
-        router = litellm.Router(model_list=model_list(), ignore_invalid_deployments=True)
+        router: Final = litellm.Router(model_list=model_list(), ignore_invalid_deployments=True)
         router.init_adaptive_router_deployment(
             Deployment(
                 model_name="legacy-router",
@@ -9981,29 +9981,29 @@ class TestPreRoutingStrategyRegistryLifecycle:
 
         router.set_model_list(model_list())
 
-        hooks = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
         assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
 
     def test_upsert_keeps_feedback_for_a_router_registered_before_a_broken_marker(self):
         import litellm as litellm_module
         from litellm.router_api import ChangeSet
         from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
-        from litellm.types.router import Deployment
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
         def adaptive_marker(name: str, quality_weight: float) -> Deployment:
             return Deployment(
                 model_name=name,
-                litellm_params={
-                    "model": "auto_router/adaptive_router",
-                    "adaptive_router_config": {
+                litellm_params=LiteLLM_Params(
+                    model="auto_router/adaptive_router",
+                    adaptive_router_config={
                         "available_models": ["gpt-4o", "gpt-4o-mini"],
                         "weights": {"quality": quality_weight, "cost": 0.3},
                     },
-                },
-                model_info={"id": f"{name}-id"},
+                ),
+                model_info=ModelInfo(id=f"{name}-id"),
             )
 
-        router = litellm.Router(
+        router: Final = litellm.Router(
             model_list=[
                 {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
                 {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
@@ -10019,7 +10019,55 @@ class TestPreRoutingStrategyRegistryLifecycle:
             router.apply(ChangeSet(upsert=[marker]))
 
         assert "smart-router" in router.adaptive_routers
-        hooks = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
+
+    def test_failed_adaptive_upsert_on_another_router_keeps_this_routers_feedback(self):
+        import litellm as litellm_module
+        from litellm.router_api import ChangeSet
+        from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        candidates: Final = (
+            {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+        )
+        other_router: Final = litellm.Router(model_list=[*candidates], ignore_invalid_deployments=True)
+        router: Final = litellm.Router(
+            model_list=[
+                *candidates,
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "smart-router-id"},
+                },
+            ],
+        )
+
+        other_router.apply(
+            ChangeSet(
+                upsert=[
+                    Deployment(
+                        model_name="broken-router",
+                        litellm_params=LiteLLM_Params(
+                            model="auto_router/adaptive_router",
+                            adaptive_router_config={
+                                "available_models": ["gpt-4o", "gpt-4o-mini"],
+                                "weights": {"quality": 0.6, "cost": 0.3},
+                            },
+                        ),
+                        model_info=ModelInfo(id="broken-router-id"),
+                    )
+                ]
+            )
+        )
+
+        assert "broken-router" not in other_router.adaptive_routers
+        assert "smart-router" in router.adaptive_routers
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
         assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
 
 

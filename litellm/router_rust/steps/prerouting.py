@@ -344,6 +344,7 @@ class PreRoutingStrategies:
             previous is None or not _participates_in_adaptive_routing(previous.litellm_params)
         ):
             return
+        slots_before: Final = frozenset(_slots_of(_registrations(self.adaptive)))
         try:
             for marker in self._adaptive_markers():
                 if not _has_registered_strategy(self.adaptive, marker.model_name, _deployment_tags(marker)):
@@ -351,7 +352,8 @@ class PreRoutingStrategies:
             for model_name, companion in self._adaptive_companions(frozenset(_slots_of(_registrations(self.adaptive)))):
                 self.adaptive[model_name] = [*self.adaptive.get(model_name, []), companion]
         finally:
-            self._sync_adaptive_router_hooks()
+            if frozenset(_slots_of(_registrations(self.adaptive))) != slots_before:
+                self._sync_adaptive_router_hooks()
 
     def finalize(self) -> None:
         """``_finalize_adaptive_router_if_configured`` for ``set_model_list``: an adaptive router for
