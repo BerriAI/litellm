@@ -716,6 +716,27 @@ def test_completion_raises_when_the_reformatted_retry_gets_the_same_200_error_bo
     assert route.call_count == 2
 
 
+@pytest.mark.respx(assert_all_called=True)
+def test_completion_raises_when_the_drop_params_retry_gets_a_second_422(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(422, json={"error": {"message": "Unprocessable request", "code": 422}})
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="Unprocessable request"):
+        litellm.completion(
+            model="openai/gpt-5.4",
+            api_base="https://api.openai.com/v1",
+            api_key="<API_KEY>",
+            messages=[{"role": "user", "content": "Hi"}],
+            num_retries=0,
+        )
+
+    assert route.call_count == 2
+
+
 @respx.mock
 def test_completion_defaults_missing_message_role_and_preserves_omitted_fields() -> None:
     route: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(

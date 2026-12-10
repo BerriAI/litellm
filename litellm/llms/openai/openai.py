@@ -988,6 +988,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                         return final_response_obj
                 except openai.UnprocessableEntityError as e:
                     ## check if body contains unprocessable params - related issue https://github.com/BerriAI/litellm/issues/4800
+                    if attempt == 1:
+                        raise
                     if litellm.drop_params is True or drop_params is True:
                         inference_params = drop_params_from_unprocessable_entity_error(
                             e, inference_params, model=model, drop_params_gated=True
