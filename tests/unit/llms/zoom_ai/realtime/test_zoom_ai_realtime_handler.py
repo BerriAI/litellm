@@ -6,7 +6,7 @@ from litellm.llms.zoom_ai.realtime.handler import ZoomAIRealtime
 
 
 def test_the_voice_agent_url_ignores_the_model_query() -> None:
-    url: Final = ZoomAIRealtime().construct_url(ZOOM_AI_VOICE_AGENT_URL, {"model": "gemma-4"})
+    url: Final = ZoomAIRealtime().construct_url(ZOOM_AI_VOICE_AGENT_URL, {"model": "voice-agent"})
 
     assert url == "wss://api.zoom.us/v2/ws/aiservices/voice-agent/live"
 

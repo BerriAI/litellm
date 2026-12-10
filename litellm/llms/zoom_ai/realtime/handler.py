@@ -5,7 +5,7 @@ connection and the session shape. This requires websockets and is only supported
 """
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from litellm.constants import ZOOM_AI_VOICE_AGENT_URL
 from litellm.llms.base_llm.realtime.transformation import RealtimeBackend
@@ -13,6 +13,7 @@ from litellm.types.realtime import RealtimeQueryParams
 
 from ...openai.realtime.handler import OpenAIRealtime
 from ..common_utils import zoom_ai_tracking_id
+from .byol import ZoomAIVoiceAgentLLM
 from .transformation import ZOOM_AI_VOICE_AGENT_SUBPROTOCOL, ZoomAIVoiceAgentBackend
 
 if TYPE_CHECKING:
@@ -21,6 +22,12 @@ if TYPE_CHECKING:
 
 
 class ZoomAIRealtime(OpenAIRealtime):
+    """One per session, since a deployment can bring its own LLM."""
+
+    def __init__(self, voice_agent_llm: ZoomAIVoiceAgentLLM | None = None) -> None:
+        super().__init__()
+        self._voice_agent_llm: Final = voice_agent_llm
+
     def _get_default_api_base(self) -> str:
         return ZOOM_AI_VOICE_AGENT_URL
 
@@ -39,4 +46,5 @@ class ZoomAIRealtime(OpenAIRealtime):
         return (Subprotocol(ZOOM_AI_VOICE_AGENT_SUBPROTOCOL),)
 
     def _wrap_backend(self, backend: "ClientConnection", model: str) -> RealtimeBackend:
-        return ZoomAIVoiceAgentBackend(backend, model)
+        llm: Final = self._voice_agent_llm
+        return ZoomAIVoiceAgentBackend(backend, model, think_provider=None if llm is None else llm.think_provider())

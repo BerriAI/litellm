@@ -79,9 +79,9 @@ def _zoom_listen(audio_input: Mapping[str, object] | None, *, first_update: bool
     )
 
 
-def _zoom_think(session: Mapping[str, object], model: str, *, first_update: bool) -> Mapping[str, object]:
-    provider: Final = MappingProxyType({"type": "zoom", "model": model}) if first_update else None
-    return _present((("provider", provider), *((zoom, session.get(ga)) for ga, zoom in _THINK_FIELDS.items())))
+def _zoom_think(session: Mapping[str, object], think_provider: Mapping[str, object] | None) -> Mapping[str, object]:
+    # Without `think.provider` the Voice Agent runs its own default LLM
+    return _present((("provider", think_provider), *((zoom, session.get(ga)) for ga, zoom in _THINK_FIELDS.items())))
 
 
 def _zoom_speak_part(session: Mapping[str, object]) -> Mapping[str, object]:
@@ -97,13 +97,18 @@ def _zoom_speak_part(session: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({"speak": speak}) if speak or session.get("output_modalities") == ["audio"] else {}
 
 
-def zoom_session(session: Mapping[str, object], model: str, *, first_update: bool) -> Mapping[str, object]:
-    """A GA `session.update` session as a Voice Agent session."""
+def zoom_session(
+    session: Mapping[str, object], *, first_update: bool, think_provider: Mapping[str, object] | None = None
+) -> Mapping[str, object]:
+    """A GA `session.update` session as a Voice Agent session.
+
+    `think_provider` selects a bring-your-own LLM. Like the input format, it can only be set in the first update.
+    """
     listen: Final = _zoom_listen(_child(_child(session, "audio"), "input"), first_update=first_update)
     return MappingProxyType(
         {
             **({} if listen is None else {"listen": listen}),
-            "think": _zoom_think(session, model, first_update=first_update),
+            "think": _zoom_think(session, think_provider if first_update else None),
             **_zoom_speak_part(session),
         }
     )
@@ -130,8 +135,12 @@ def _ga_audio_output(speak: Mapping[str, object] | None) -> Mapping[str, object]
     )
 
 
-def ga_session(session: Mapping[str, object]) -> Mapping[str, object]:
-    """A Voice Agent session, as reported in session.created and session.updated, in the GA shape."""
+def ga_session(session: Mapping[str, object], model: str) -> Mapping[str, object]:
+    """A Voice Agent session, as reported in session.created and session.updated, in the GA shape.
+
+    `model` is the LiteLLM model the client asked for. The LLM the Voice Agent runs behind it is left out,
+    so spend is looked up under the Voice Agent's own price.
+    """
     think: Final = _child(session, "think")
     speak: Final = _child(session, "speak")
     audio: Final = _present(
@@ -142,7 +151,7 @@ def ga_session(session: Mapping[str, object]) -> Mapping[str, object]:
             ("type", "realtime"),
             ("object", "realtime.session"),
             ("id", session.get("id")),
-            ("model", (_child(think, "provider") or {}).get("model")),
+            ("model", model),
             ("output_modalities", ("audio",) if speak is not None else ("text",)),
             *((ga, None if think is None else think.get(zoom)) for ga, zoom in _THINK_FIELDS.items()),
             ("audio", audio or None),
@@ -150,14 +159,14 @@ def ga_session(session: Mapping[str, object]) -> Mapping[str, object]:
     )
 
 
-def ga_server_event(event: Mapping[str, object]) -> Mapping[str, object]:
+def ga_server_event(event: Mapping[str, object], model: str) -> Mapping[str, object]:
     """A Voice Agent server event as the GA event a client expects."""
     # The docs describe a `{"type", "payload"}` envelope around every event
     inner: Final = as_str_mapping(event.get("payload")) or event
     match inner.get("type"):
         case "session.created" | "session.updated":
             session: Final = as_str_mapping(inner.get("session"))
-            return inner if session is None else {**inner, "session": ga_session(session)}
+            return inner if session is None else {**inner, "session": ga_session(session, model)}
         case "conversation.item.created":
             # GA acknowledges a client-created item with conversation.item.added
             return {**inner, "type": "conversation.item.added"}
@@ -169,12 +178,17 @@ def ga_server_event(event: Mapping[str, object]) -> Mapping[str, object]:
             return inner
 
 
-def zoom_client_event(event: Mapping[str, object], model: str, *, first_update: bool) -> Mapping[str, object]:
+def zoom_client_event(
+    event: Mapping[str, object], *, first_update: bool, think_provider: Mapping[str, object] | None = None
+) -> Mapping[str, object]:
     """A GA client event as the Voice Agent expects it."""
     match event.get("type"):
         case "session.update":
             session: Final = as_str_mapping(event.get("session")) or {}
-            return {**event, "session": zoom_session(session, model, first_update=first_update)}
+            return {
+                **event,
+                "session": zoom_session(session, first_update=first_update, think_provider=think_provider),
+            }
         case "response.create" if "response" in event:
             # The Voice Agent takes response settings from the session only and refuses a `response` object
             verbose_logger.debug("Zoom AI Voice Agent: dropping per-response settings from response.create")
@@ -190,9 +204,13 @@ def _json(event: Mapping[str, object]) -> str:
 class ZoomAIVoiceAgentBackend:
     """Wraps the Voice Agent websocket so the rest of LiteLLM sees OpenAI Realtime GA events."""
 
-    def __init__(self, backend: RealtimeBackend, model: str) -> None:
+    def __init__(
+        self, backend: RealtimeBackend, model: str, think_provider: Mapping[str, object] | None = None
+    ) -> None:
         self._backend: Final = backend
         self._model: Final = model
+        # Added only on the way to Zoom, after LiteLLM has logged the client's event, so a provider key isn't logged
+        self._think_provider: Final = think_provider
         self.close: Final = backend.close
         self._session_configured: bool = False
 
@@ -212,9 +230,11 @@ class ZoomAIVoiceAgentBackend:
             return
         first_update: Final = event.get("type") == "session.update" and not self._session_configured
         self._session_configured = self._session_configured or first_update
-        await self._backend.send(_json(zoom_client_event(event, self._model, first_update=first_update)))
+        await self._backend.send(
+            _json(zoom_client_event(event, first_update=first_update, think_provider=self._think_provider))
+        )
 
     async def recv(self, decode: bool | None = None) -> str | bytes:
         message: Final = await self._backend.recv(decode=decode)
         event: Final = loads_json_object(message)
-        return message if event is None else _json(ga_server_event(event))
+        return message if event is None else _json(ga_server_event(event, self._model))

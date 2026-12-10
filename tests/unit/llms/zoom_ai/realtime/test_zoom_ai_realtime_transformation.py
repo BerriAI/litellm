@@ -47,7 +47,7 @@ def test_first_session_update_becomes_listen_think_and_speak() -> None:
         },
     }
 
-    assert _plain(zoom_client_event(event, "gemma-4", first_update=True)) == {
+    assert _plain(zoom_client_event(event, first_update=True)) == {
         "type": "session.update",
         "event_id": "evt_1",
         "session": {
@@ -57,7 +57,6 @@ def test_first_session_update_becomes_listen_think_and_speak() -> None:
                 "turn_detection": {"interrupt_response": False},
             },
             "think": {
-                "provider": {"type": "zoom", "model": "gemma-4"},
                 "instructions": "Be brief.",
                 "tools": [_TOOL],
                 "tool_choice": "auto",
@@ -71,11 +70,11 @@ def test_first_session_update_becomes_listen_think_and_speak() -> None:
 def test_text_only_session_turns_speech_off() -> None:
     event: Final[Mapping[str, object]] = {"type": "session.update", "session": {"output_modalities": ["text"]}}
 
-    zoom_session: Final = _plain(zoom_client_event(event, "gemma-4", first_update=True))
+    zoom_session: Final = _plain(zoom_client_event(event, first_update=True))
 
     assert zoom_session == {
         "type": "session.update",
-        "session": {"listen": {}, "think": {"provider": {"type": "zoom", "model": "gemma-4"}}, "speak": None},
+        "session": {"listen": {}, "think": {}, "speak": None},
     }
 
 
@@ -90,7 +89,7 @@ def test_later_session_update_keeps_only_the_settings_zoom_lets_change() -> None
         },
     }
 
-    assert _plain(zoom_client_event(event, "gemma-4", first_update=False)) == {
+    assert _plain(zoom_client_event(event, first_update=False)) == {
         "type": "session.update",
         "session": {
             "listen": {"turn_detection": {"create_response": False}},
@@ -105,7 +104,7 @@ def test_turning_vad_off_stops_zoom_answering_on_its_own() -> None:
         "session": {"audio": {"input": {"turn_detection": None}}},
     }
 
-    zoom_session: Final = _plain(zoom_client_event(event, "gemma-4", first_update=False))
+    zoom_session: Final = _plain(zoom_client_event(event, first_update=False))
 
     assert zoom_session == {
         "type": "session.update",
@@ -119,13 +118,13 @@ def test_g711_input_is_sent_without_a_rate() -> None:
         "session": {"audio": {"input": {"format": {"type": "audio/pcmu"}}}},
     }
 
-    zoom_session: Final = _plain(zoom_client_event(event, "gemma-4", first_update=True))
+    zoom_session: Final = _plain(zoom_client_event(event, first_update=True))
 
     assert zoom_session == {
         "type": "session.update",
         "session": {
             "listen": {"format": {"type": "g711_ulaw"}},
-            "think": {"provider": {"type": "zoom", "model": "gemma-4"}},
+            "think": {},
         },
     }
 
@@ -137,13 +136,13 @@ def test_response_create_drops_the_response_object_zoom_refuses() -> None:
         "response": {"instructions": "Say hi"},
     }
 
-    assert zoom_client_event(event, "gemma-4", first_update=False) == {"type": "response.create", "event_id": "evt_2"}
+    assert zoom_client_event(event, first_update=False) == {"type": "response.create", "event_id": "evt_2"}
 
 
 def test_other_client_events_pass_through() -> None:
     event: Final[Mapping[str, object]] = {"type": "input_audio_buffer.append", "audio": "AAAA"}
 
-    assert zoom_client_event(event, "gemma-4", first_update=False) is event
+    assert zoom_client_event(event, first_update=False) is event
 
 
 def test_session_updated_is_reported_in_the_ga_shape() -> None:
@@ -168,14 +167,14 @@ def test_session_updated_is_reported_in_the_ga_shape() -> None:
         },
     }
 
-    assert _plain(ga_server_event(event)) == {
+    assert _plain(ga_server_event(event, "voice-agent")) == {
         "type": "session.updated",
         "event_id": "event_1",
         "session": {
             "type": "realtime",
             "object": "realtime.session",
             "id": "sess_1",
-            "model": "gemma-4",
+            "model": "voice-agent",
             "output_modalities": ["audio"],
             "instructions": "Be brief.",
             "tool_choice": "auto",
@@ -198,9 +197,15 @@ def test_a_session_without_speech_reports_text_output() -> None:
         "session": {"id": "sess_1", "listen": {}, "think": {}, "speak": None},
     }
 
-    assert _plain(ga_server_event(event)) == {
+    assert _plain(ga_server_event(event, "voice-agent")) == {
         "type": "session.created",
-        "session": {"type": "realtime", "object": "realtime.session", "id": "sess_1", "output_modalities": ["text"]},
+        "session": {
+            "type": "realtime",
+            "object": "realtime.session",
+            "id": "sess_1",
+            "model": "voice-agent",
+            "output_modalities": ["text"],
+        },
     }
 
 
@@ -211,7 +216,7 @@ def test_the_documented_envelope_is_unwrapped() -> None:
         "response_id": "resp_1",
     }
 
-    assert ga_server_event({"type": "response.output_audio.delta", "payload": inner}) == inner
+    assert ga_server_event({"type": "response.output_audio.delta", "payload": inner}, "voice-agent") == inner
 
 
 def test_an_acknowledged_client_item_is_reported_as_added() -> None:
@@ -220,7 +225,10 @@ def test_an_acknowledged_client_item_is_reported_as_added() -> None:
         "item": {"id": "item_1", "type": "message"},
     }
 
-    assert ga_server_event(event) == {"type": "conversation.item.added", "item": {"id": "item_1", "type": "message"}}
+    assert ga_server_event(event, "voice-agent") == {
+        "type": "conversation.item.added",
+        "item": {"id": "item_1", "type": "message"},
+    }
 
 
 def test_transcript_usage_is_dropped_so_the_session_minutes_are_not_billed_twice() -> None:
@@ -231,7 +239,7 @@ def test_transcript_usage_is_dropped_so_the_session_minutes_are_not_billed_twice
         "usage": {"type": "duration", "seconds": 3.0},
     }
 
-    assert ga_server_event(event) == {
+    assert ga_server_event(event, "voice-agent") == {
         "type": "conversation.item.input_audio_transcription.completed",
         "item_id": "item_1",
         "transcript": "Hi",
@@ -268,7 +276,7 @@ def _sent_sessions(socket: _FakeVoiceAgentSocket) -> tuple[Mapping[str, object],
 @pytest.mark.asyncio
 async def test_backend_sends_the_model_and_listen_settings_in_the_first_update_only() -> None:
     socket: Final = _FakeVoiceAgentSocket(())
-    backend: Final = ZoomAIVoiceAgentBackend(socket, "gemma-4")
+    backend: Final = ZoomAIVoiceAgentBackend(socket, "voice-agent")
     update: Final = json.dumps(
         {"type": "session.update", "session": {"audio": {"input": {"format": {"type": "audio/pcm", "rate": 8000}}}}}
     )
@@ -279,9 +287,25 @@ async def test_backend_sends_the_model_and_listen_settings_in_the_first_update_o
     assert _sent_sessions(socket) == (
         {
             "listen": {"format": {"type": "pcm16", "rate": 8000}},
-            "think": {"provider": {"type": "zoom", "model": "gemma-4"}},
+            "think": {},
         },
         {"think": {}},
+    )
+
+
+@pytest.mark.asyncio
+async def test_backend_sends_a_bring_your_own_llm_in_the_first_update_only() -> None:
+    socket: Final = _FakeVoiceAgentSocket(())
+    think_provider: Final = {"type": "openai", "model": "gpt-4.1-mini", "headers": {"X-Api-Key": "<OPENAI_API_KEY>"}}
+    backend: Final = ZoomAIVoiceAgentBackend(socket, "voice-agent-byol", think_provider=think_provider)
+    update: Final = json.dumps({"type": "session.update", "session": {"instructions": "Be brief."}})
+
+    await backend.send(update)
+    await backend.send(update)
+
+    assert _sent_sessions(socket) == (
+        {"listen": {}, "think": {"provider": think_provider, "instructions": "Be brief."}},
+        {"think": {"instructions": "Be brief."}},
     )
 
 
@@ -290,7 +314,7 @@ async def test_backend_reports_zoom_events_in_the_ga_shape() -> None:
     socket: Final = _FakeVoiceAgentSocket(
         (json.dumps({"type": "conversation.item.created", "payload": {"type": "conversation.item.created"}}), "pong")
     )
-    backend: Final = ZoomAIVoiceAgentBackend(socket, "gemma-4")
+    backend: Final = ZoomAIVoiceAgentBackend(socket, "voice-agent")
 
     assert json.loads(await backend.recv(decode=False)) == {"type": "conversation.item.added"}
     assert await backend.recv(decode=False) == "pong"

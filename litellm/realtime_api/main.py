@@ -89,6 +89,7 @@ from ..llms.vertex_ai.realtime.transformation import (
 )
 from ..llms.vertex_ai.vertex_llm_base import VertexBase
 from ..llms.xai.realtime.handler import XAIRealtime
+from ..llms.zoom_ai.realtime.byol import zoom_ai_voice_agent_llm
 from ..llms.zoom_ai.realtime.handler import ZoomAIRealtime
 from ..utils import client as wrapper_client
 
@@ -100,7 +101,6 @@ openai_realtime: Final = OpenAIRealtime()
 openai_live_sessions: Final = OpenAILiveSessions()
 bedrock_realtime: Final = BedrockRealtime()
 xai_realtime: Final = XAIRealtime()
-zoom_ai_realtime: Final = ZoomAIRealtime()
 vertex_llm_base: Final = VertexBase()
 base_llm_http_handler = BaseLLMHTTPHandler()
 _EMPTY_MODEL_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
@@ -1203,11 +1203,11 @@ async def _arealtime(
         )
     elif _custom_llm_provider == "zoom_ai":
         # The Voice Agent's websocket URL doesn't derive from ZOOM_AI_API_BASE, the HTTP base Scribe uses
-        await zoom_ai_realtime.async_realtime(
+        await ZoomAIRealtime(voice_agent_llm=zoom_ai_voice_agent_llm(deployment_params)).async_realtime(
             model=model,
             websocket=websocket,
             logging_obj=litellm_logging_obj,
-            api_base=litellm_params.api_base or ZOOM_AI_VOICE_AGENT_URL,
+            api_base=api_base or ZOOM_AI_VOICE_AGENT_URL,
             api_key=dynamic_api_key or get_secret_str("ZOOM_AI_API_KEY"),
             client=None,
             timeout=timeout,
