@@ -1,17 +1,30 @@
+import asyncio
 import json
+from collections.abc import Mapping
 from datetime import datetime
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, ConfigDict
+from litellm_enterprise.proxy.audit_logging_endpoints import _require_audit_log_admin
 from litellm_enterprise.proxy.audit_logging_endpoints import router as audit_router
 from litellm_enterprise.types.proxy.audit_logging_endpoints import AuditLogResponse
+from pydantic import BaseModel, ConfigDict
 
-from litellm.proxy._types import UserAPIKeyAuth
+import litellm.proxy.proxy_server as _proxy_server_mod
+from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.repositories import rust_database
+from litellm.rust_bridge._rust import RustUserRepository
+from tests.unit.proxy.auth.test_user_api_key_auth_request_flow import (
+    _proxy_attrs_for_db_lookup,
+    prisma_with_empty_config,
+)
+from tests.unit.proxy.rust_auth_stores import FakeUserStore
 
 # Create an app with just the audit router for testing
 app = FastAPI()
@@ -256,3 +269,206 @@ def test_proxy_admin_and_viewer_roles_can_read_audit_logs(mock_prisma_client: Ma
 
     assert list_response.status_code == 200, list_response.text
     assert detail_response.status_code == 200, detail_response.text
+
+
+def _oauth2_audit_client(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    user_row: LiteLLM_UserTable | None,
+    lookup_error: BaseException | None = None,
+    database_connected: bool = True,
+    settings: Mapping[str, object] = MappingProxyType({}),
+    auth_override: UserAPIKeyAuth | None = None,
+) -> tuple[TestClient, MagicMock]:
+    pending_errors: Final = [lookup_error] if lookup_error is not None else []
+
+    class _UserStore(FakeUserStore):
+        async def resolve(
+            self,
+            user_id: str,
+            *,
+            sso_user_id: str | None = None,
+            user_email: str | None = None,
+            email_verified: bool | None = None,
+            links_any_user: bool = False,
+            use_writer: bool = False,
+        ) -> str | None:
+            if pending_errors:
+                raise pending_errors.pop()
+            if user_row is None:
+                return None
+            return user_row.model_dump_json()
+
+    user_store: Final = _UserStore()
+    other_stores: Final = rust_database.repository
+    monkeypatch.setattr(
+        rust_database,
+        "repository",
+        lambda kind: user_store if kind is RustUserRepository else other_stores(kind),
+    )
+
+    prisma: Final = prisma_with_empty_config()
+    row: Final = AuditLogResponse(**MOCK_AUDIT_LOG)
+    prisma.db.litellm_auditlog.find_many = AsyncMock(return_value=[row])
+    prisma.db.litellm_auditlog.count = AsyncMock(return_value=1)
+    prisma.db.litellm_auditlog.find_unique = AsyncMock(return_value=row)
+
+    proxy_attrs: Final = _proxy_attrs_for_db_lookup()
+    proxy_attrs["proxy_logging_obj"].service_logging_obj.async_service_success_hook = AsyncMock()
+    for name, value in proxy_attrs.items():
+        monkeypatch.setattr(_proxy_server_mod, name, value)
+    monkeypatch.setattr(_proxy_server_mod, "prisma_client", prisma if database_connected else None)
+    monkeypatch.setattr(
+        _proxy_server_mod,
+        "general_settings",
+        {
+            "enable_oauth2_proxy_auth": True,
+            "trusted_proxy_ranges": ["127.0.0.1/32"],
+            "oauth2_config_mappings": {"user_id": "X-User"},
+            **settings,
+        },
+    )
+
+    oauth2_app: Final = FastAPI()
+    oauth2_app.include_router(audit_router)
+
+    @oauth2_app.exception_handler(ProxyException)
+    async def _handle_proxy_exception(_request: Request, exc: ProxyException) -> JSONResponse:
+        return JSONResponse(status_code=int(exc.code), content=exc.to_dict())
+
+    if auth_override is not None:
+        oauth2_app.dependency_overrides[user_api_key_auth] = lambda: auth_override
+    return TestClient(oauth2_app, client=("127.0.0.1", 12345)), prisma
+
+
+@pytest.mark.parametrize("role", [LitellmUserRoles.PROXY_ADMIN.value, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value])
+@pytest.mark.parametrize("resolve_setting", [{}, {"oauth2_proxy_resolve_user_role": False}])
+@pytest.mark.parametrize("path", ["/audit", "/audit/test-audit-log-1"])
+def test_oauth2_proxy_db_admins_can_read_audit_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    resolve_setting: Mapping[str, object],
+    path: str,
+) -> None:
+    test_client, _ = _oauth2_audit_client(
+        monkeypatch,
+        user_row=LiteLLM_UserTable(user_id="admin-user", user_role=role),
+        settings=resolve_setting,
+    )
+
+    response: Final = test_client.get(path, headers={"X-User": "admin-user"})
+
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    ("user_row", "lookup_error", "database_connected", "auth_override", "expected_status"),
+    [
+        (LiteLLM_UserTable(user_id="u-1", user_role=LitellmUserRoles.INTERNAL_USER.value), None, True, None, 401),
+        (
+            LiteLLM_UserTable(user_id="u-1", user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value),
+            None,
+            True,
+            None,
+            401,
+        ),
+        (LiteLLM_UserTable(user_id="u-1", user_role=LitellmUserRoles.ORG_ADMIN.value), None, True, None, 401),
+        (LiteLLM_UserTable(user_id="u-1", user_role=None), None, True, None, 401),
+        (LiteLLM_UserTable(user_id="u-1", user_role="unknown_role"), None, True, None, 401),
+        (None, None, True, None, 401),
+        (
+            LiteLLM_UserTable(user_id="u-1", user_role=LitellmUserRoles.INTERNAL_USER.value),
+            None,
+            True,
+            UserAPIKeyAuth(user_id="u-1", user_role=None),
+            403,
+        ),
+        (
+            LiteLLM_UserTable(user_id="u-1", user_role=LitellmUserRoles.ORG_ADMIN.value),
+            None,
+            True,
+            UserAPIKeyAuth(user_id="u-1", user_role=None),
+            403,
+        ),
+        (
+            LiteLLM_UserTable(user_id="u-1", user_role=None),
+            None,
+            True,
+            UserAPIKeyAuth(user_id="u-1", user_role=None),
+            403,
+        ),
+        (
+            LiteLLM_UserTable(user_id="u-1", user_role="unknown_role"),
+            None,
+            True,
+            UserAPIKeyAuth(user_id="u-1", user_role=None),
+            403,
+        ),
+        (
+            None,
+            None,
+            True,
+            UserAPIKeyAuth(user_id="u-1", user_role=None),
+            403,
+        ),
+        (
+            LiteLLM_UserTable(user_id="different-user", user_role=LitellmUserRoles.PROXY_ADMIN.value),
+            None,
+            True,
+            UserAPIKeyAuth(user_id="u-1", user_role=None),
+            403,
+        ),
+        (
+            LiteLLM_UserTable(user_id="u-1", user_role=LitellmUserRoles.PROXY_ADMIN.value),
+            RuntimeError("db down"),
+            True,
+            UserAPIKeyAuth(user_id="u-1", user_role=None),
+            403,
+        ),
+        (
+            LiteLLM_UserTable(user_id="u-1", user_role=LitellmUserRoles.PROXY_ADMIN.value),
+            None,
+            False,
+            UserAPIKeyAuth(user_id="u-1", user_role=None),
+            403,
+        ),
+        (
+            LiteLLM_UserTable(user_id="u-1", user_role=LitellmUserRoles.PROXY_ADMIN.value),
+            None,
+            True,
+            UserAPIKeyAuth(user_id="u-1", user_role=LitellmUserRoles.INTERNAL_USER),
+            403,
+        ),
+    ],
+)
+@pytest.mark.parametrize("path", ["/audit", "/audit/test-audit-log-1"])
+def test_non_admin_and_unresolved_oauth2_proxy_callers_cannot_read_audit_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    user_row: LiteLLM_UserTable | None,
+    lookup_error: BaseException | None,
+    database_connected: bool,
+    auth_override: UserAPIKeyAuth | None,
+    expected_status: int,
+    path: str,
+) -> None:
+    test_client, prisma = _oauth2_audit_client(
+        monkeypatch,
+        user_row=user_row,
+        lookup_error=lookup_error,
+        database_connected=database_connected,
+        auth_override=auth_override,
+    )
+
+    response: Final = test_client.get(path, headers={"X-User": "u-1"})
+
+    assert response.status_code == expected_status, response.text
+    prisma.db.litellm_auditlog.find_many.assert_not_called()
+    prisma.db.litellm_auditlog.find_unique.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_audit_log_role_lookup_is_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    _oauth2_audit_client(monkeypatch, user_row=None, lookup_error=asyncio.CancelledError())
+
+    with pytest.raises(asyncio.CancelledError):
+        await _require_audit_log_admin(UserAPIKeyAuth(user_id="u-cancelled", user_role=None))
