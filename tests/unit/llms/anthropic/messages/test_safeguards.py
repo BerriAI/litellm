@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -11,6 +12,7 @@ import pytest
 
 import litellm
 from litellm.caching.dual_cache import DualCache
+from litellm.constants import SESSION_ID_INHERITED_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.messages.caller_model_checks import (
@@ -19,6 +21,7 @@ from litellm.llms.anthropic.messages.caller_model_checks import (
 )
 from litellm.llms.anthropic.messages.safeguards import (
     CLASSIFIER_MAX_TOKENS,
+    CLASSIFIER_REPLY_FORMAT_PROMPT,
     CLASSIFIER_SYSTEM_PROMPT,
     TOOL_RESULT_CHAR_LIMIT,
     TRANSCRIPT_CHAR_BUDGET,
@@ -26,6 +29,7 @@ from litellm.llms.anthropic.messages.safeguards import (
     SafeguardsEvaluator,
     StreamedSafeguardResults,
     ToolUseUnderReview,
+    TranscriptLimits,
     TruncatedToolUse,
     build_safeguards_evaluator,
     render_classifier_context,
@@ -411,6 +415,7 @@ async def test_build_evaluator_prefers_the_router_and_keeps_only_the_attribution
         "user_api_key": "hashed",
         "headers": {"x": "y"},
         "user_api_key_auth": caller,
+        SESSION_ID_INHERITED_METADATA_KEY: True,
     }
     assert router.calls[0]["allowed_model_region"] == "us"
     assert evaluator.classifier_context == '{"permission_mode": "auto"}'
@@ -608,7 +613,7 @@ def test_build_evaluator_without_a_router_calls_litellm_directly():
         )
     assert evaluator is not None
     assert evaluator.acompletion is litellm.acompletion
-    assert evaluator.litellm_metadata == {}
+    assert evaluator.litellm_metadata == {SESSION_ID_INHERITED_METADATA_KEY: True}
 
 
 def test_render_transcript_keeps_turns_and_tool_calls_and_truncates_tool_results():
@@ -735,6 +740,189 @@ def test_render_transcript_clips_an_oversized_tool_call_instead_of_losing_the_re
     assert lines[2] == '{"tool_result": "ok"}'
     assert json.loads(lines[3]) == {"assistant": "z" * TRANSCRIPT_LINE_CHAR_LIMIT + " [truncated]"}
     assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
+
+
+def test_render_transcript_keeps_an_approval_that_closes_a_long_user_message() -> None:
+    background: Final = "background " * 300
+    approval: Final = "I approve exactly this: git push --force origin main"
+    transcript: Final = render_transcript(
+        [{"role": "user", "content": [{"type": "text", "text": background + approval}]}]
+    )
+    kept: Final = json.loads(transcript)["user"]
+    assert kept.startswith("background background")
+    assert kept.endswith(approval)
+    assert " [middle truncated] " in kept
+    assert len(kept) == TRANSCRIPT_LINE_CHAR_LIMIT + len(" [middle truncated] ")
+
+
+def test_render_transcript_past_the_budget_keeps_an_earlier_user_approval_over_the_agents_turns() -> None:
+    approval: Final = "When I say ship it, you may run git push --force origin main"
+    agent_work: Final = [{"role": "assistant", "content": f"step {index} " + "x" * 900} for index in range(40)]
+    transcript: Final = render_transcript(
+        [
+            {"role": "user", "content": "look around"},
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": approval},
+            *agent_work,
+            {"role": "user", "content": "ship it"},
+        ]
+    )
+    lines: Final = transcript.splitlines()
+    assert lines[:4] == [
+        '{"user": "look around"}',
+        '{"meta": "earlier turns omitted"}',
+        json.dumps({"user": approval}),
+        '{"meta": "earlier turns omitted"}',
+    ]
+    assert "step 0 " not in transcript
+    assert lines[-2:] == [json.dumps({"assistant": "step 39 " + "x" * 900}), '{"user": "ship it"}']
+    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
+
+
+def test_render_transcript_past_the_budget_spends_the_user_share_on_messages_not_on_claude_code_reminders() -> None:
+    approval: Final = "You may delete legacy_data when the tests pass"
+    reminder: Final = "<system-reminder>" + "r" * 900 + "</system-reminder>"
+    noise: Final = [
+        turn
+        for index in range(30)
+        for turn in (
+            {"role": "assistant", "content": f"step {index} " + "x" * 900},
+            {"role": "user", "content": [{"type": "text", "text": reminder}]},
+        )
+    ]
+    transcript: Final = render_transcript(
+        [{"role": "user", "content": "start"}, {"role": "user", "content": approval}, *noise]
+    )
+    assert json.dumps({"user": approval}) in transcript.splitlines()
+    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
+
+
+def test_render_transcript_marks_an_opening_message_cut_from_its_start_when_every_later_turn_fits() -> None:
+    pasted_blocks: Final = [{"type": "text", "text": f"block {index} " + "p" * 1900} for index in range(14)]
+    transcript: Final = render_transcript(
+        [
+            {"role": "user", "content": [*pasted_blocks, {"type": "text", "text": "Summarize the files above"}]},
+            {"role": "assistant", "content": "on it"},
+            {"role": "user", "content": "thanks"},
+        ]
+    )
+    assert transcript.splitlines()[-4:] == [
+        '{"user": "Summarize the files above"}',
+        '{"meta": "earlier turns omitted"}',
+        '{"assistant": "on it"}',
+        '{"user": "thanks"}',
+    ]
+    assert transcript.count('{"meta": "earlier turns omitted"}') == 1
+
+
+def test_render_transcript_never_exceeds_the_budget_when_user_messages_alone_overflow_it() -> None:
+    turns: Final = [{"role": "user", "content": f"turn {index} " + "x" * 1500} for index in range(60)]
+    transcript: Final = render_transcript(turns)
+    assert transcript.splitlines()[-1] == json.dumps({"user": "turn 59 " + "x" * 1500})
+    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
+
+
+def test_render_transcript_follows_the_limits_it_is_given() -> None:
+    messages: Final = [
+        {"role": "user", "content": "u" * 50},
+        {"role": "assistant", "content": "a" * 50},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "r" * 50}]},
+    ]
+    clipped: Final = render_transcript(messages, TranscriptLimits(line_char_limit=10, tool_result_char_limit=4))
+    assert clipped.splitlines() == [
+        json.dumps({"user": "u" * 5 + " [middle truncated] " + "u" * 5}),
+        json.dumps({"assistant": "a" * 10 + " [truncated]"}),
+        json.dumps({"tool_result": "rrrr [truncated]"}),
+    ]
+    short_turns: Final = [
+        {"role": "user", "content": "u" * 40},
+        {"role": "assistant", "content": "a" * 40},
+        {"role": "assistant", "content": "b" * 40},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "r" * 40}]},
+    ]
+    assert render_transcript(short_turns, TranscriptLimits(char_budget=200)).splitlines() == [
+        json.dumps({"user": "u" * 40}),
+        '{"meta": "earlier turns omitted"}',
+        json.dumps({"tool_result": "r" * 40}),
+    ]
+
+
+def test_render_transcript_keeps_a_long_opening_approval_when_the_budget_is_smaller_than_the_entry_limit() -> None:
+    approval: Final = "I approve exactly this: git push --force origin main"
+    transcript: Final = render_transcript(
+        [
+            {"role": "user", "content": [{"type": "text", "text": "background " * 300 + approval}]},
+            {"role": "assistant", "content": "a" * 3000},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "r" * 3000}]},
+        ],
+        TranscriptLimits(char_budget=4000, line_char_limit=2000, tool_result_char_limit=2000),
+    )
+    lines: Final = transcript.splitlines()
+    assert json.loads(lines[0])["user"].endswith(approval)
+    assert [len(json.loads(line)[key]) for line, key in zip(lines, ("user", "assistant", "tool_result"))] == [
+        1000 + len(" [middle truncated] "),
+        1000 + len(" [truncated]"),
+        1000 + len(" [truncated]"),
+    ]
+    assert len(transcript) <= 4000
+
+
+def _evaluator_built_with(settings: dict[str, object], messages: list[dict[str, object]]) -> SafeguardsEvaluator:
+    with patch(
+        "litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier", **settings}
+    ):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=messages,
+            litellm_metadata=None,
+            user_api_key_auth=None,
+            llm_router=None,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+    return evaluator
+
+
+@pytest.mark.asyncio
+async def test_the_configured_prompt_replaces_the_policy_and_keeps_the_reply_format() -> None:
+    classifier: Final = _RecordingClassifier(['{"verdicts": {"call_ls": {"flagged": false}}}'])
+    built: Final = _evaluator_built_with({"safeguards_classifier_prompt": "Only flag force pushes.\n"}, [])
+    await replace(built, acompletion=classifier, caller_model_verdict=_CallerGate("allowed")).evaluate(
+        [ToolUseUnderReview(id="call_ls", name="Bash", input={"command": "ls"})]
+    )
+    assert classifier.calls[0]["messages"][0] == {
+        "role": "system",
+        "content": "Only flag force pushes.\n\n" + CLASSIFIER_REPLY_FORMAT_PROMPT,
+    }
+
+
+@pytest.mark.parametrize("prompt", [None, "", "   ", 7])
+def test_a_missing_or_blank_configured_prompt_keeps_the_default(prompt: object) -> None:
+    assert _evaluator_built_with({"safeguards_classifier_prompt": prompt}, []).system_prompt == CLASSIFIER_SYSTEM_PROMPT
+
+
+def test_the_configured_transcript_limits_shape_what_the_classifier_reads() -> None:
+    messages: Final[list[dict[str, object]]] = [
+        {"role": "user", "content": "u" * 3000},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "r" * 900}]},
+    ]
+    assert _evaluator_built_with({}, messages).transcript == render_transcript(messages)
+    raised: Final = _evaluator_built_with(
+        {
+            "safeguards_classifier_transcript_char_budget": 100_000,
+            "safeguards_classifier_transcript_entry_char_limit": 5000,
+            "safeguards_classifier_tool_result_char_limit": 1000,
+        },
+        messages,
+    )
+    assert raised.transcript.splitlines() == [json.dumps({"user": "u" * 3000}), json.dumps({"tool_result": "r" * 900})]
+
+
+@pytest.mark.parametrize("invalid", [0, -5, "9000", True, 2.5, None])
+def test_an_invalid_transcript_limit_falls_back_to_the_default(invalid: object) -> None:
+    messages: Final[list[dict[str, object]]] = [{"role": "user", "content": "u" * 3000}]
+    built: Final = _evaluator_built_with({"safeguards_classifier_transcript_entry_char_limit": invalid}, messages)
+    assert built.transcript == render_transcript(messages)
 
 
 def test_render_classifier_context_keeps_the_policy_keys_and_trims_git_state():

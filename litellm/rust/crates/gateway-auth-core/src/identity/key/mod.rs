@@ -1,12 +1,12 @@
 use crate::{
-    AuthHost, KeyHash, Token,
+    Affiliation, AuthHost, Holder, KeyHash, Named, Team, Token,
     authn::key::Keyed,
-    host::{EndUserRow, KeyRow, Rows},
+    host::{AffiliationRead, EndUserRow, KeyRow, Rows},
     outcome::Refused,
 };
 
 mod owner;
-mod project;
+pub(crate) mod project;
 mod team;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -16,23 +16,18 @@ pub struct Owner<U> {
     pub row: U,
 }
 
-/// The team values a virtual key carries into the request.
 #[derive(Clone, Debug, PartialEq)]
-pub enum TeamGrant<R: Rows> {
-    NoTeam,
-    Loaded(R::Team),
-    /// The UI team, or a team `get_team_object` did not report: the key's own copy, with the
-    /// object permission it names.
-    KeyCopy(Option<R::ObjectPermission>),
+pub struct KeyTeam<T> {
+    pub row: T,
+    pub organization_id: Option<String>,
 }
 
+/// A virtual key that passed its checks, with what it belongs to and the request's end user.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyContext<R: Rows> {
     pub key: R::Key,
+    pub affiliation: Affiliation<R>,
     pub end_user: R::EndUser,
-    pub owner: Option<R::User>,
-    pub team: TeamGrant<R>,
-    pub project: Option<R::Project>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,8 +49,8 @@ pub enum KeyIdentity<R: Rows> {
     VirtualKey(Box<KeyContext<R>>),
 }
 
-/// Who holds a verified virtual key: its owner, team and project, read before any budget.
-pub(crate) async fn principal<H: AuthHost>(
+/// Who holds a verified virtual key: its owner, team, organization and project, read before any budget.
+pub(crate) async fn resolve_principal<H: AuthHost>(
     host: &H,
     key: Keyed<KeyRow<H>>,
     end_user: EndUserRow<H>,
@@ -65,33 +60,58 @@ pub(crate) async fn principal<H: AuthHost>(
         .await
         .map_err(|denial| Refused::new(denial, Some(&key.row)))?;
     let team = team::read(host, &key.record).await?;
+    let org = if H::READ_KEY_AFFILIATIONS {
+        let org_id = key.record.org_id.clone().or_else(|| match &team {
+            Some(team::Read::Stored(team)) => team.organization_id.clone(),
+            _ => None,
+        });
+        match org_id {
+            Some(id) => {
+                let org = Box::pin(host.find_org(&id, AffiliationRead::Key)).await?;
+                Named::of(Some(id), org.map(|org| org.row))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let membership = match (&owner, &team, &key.record.user_id, &key.record.team_id) {
+        (Some(_), Some(team::Read::Stored(_)), Some(user_id), Some(team_id))
+            if H::READ_KEY_AFFILIATIONS =>
+        {
+            Box::pin(host.load_team_membership(user_id, team_id, AffiliationRead::Key)).await?
+        }
+        _ => None,
+    };
+    let team = team.map(|team| match team {
+        team::Read::Stored(team) => Team::Row(team.row),
+        team::Read::KeyCopy(copy) => Team::KeyCopy(copy),
+    });
     let project = project::read(host, &key.record).await?;
     Ok(KeyPrincipal {
         key,
+        affiliation: Affiliation {
+            holder: Holder::new(owner, team.map(|team| (team, membership))),
+            org,
+            project,
+        },
         end_user,
-        owner,
-        team,
-        project,
     })
 }
 
 /// A virtual key with everything read about who holds it, which admission checks next.
 pub(crate) struct KeyPrincipal<R: Rows> {
     pub(crate) key: Keyed<R::Key>,
+    pub(crate) affiliation: Affiliation<R>,
     pub(crate) end_user: R::EndUser,
-    pub(crate) owner: Option<R::User>,
-    pub(crate) team: TeamGrant<R>,
-    pub(crate) project: Option<R::Project>,
 }
 
 impl<R: Rows> From<KeyPrincipal<R>> for KeyContext<R> {
     fn from(principal: KeyPrincipal<R>) -> Self {
         Self {
             key: principal.key.row,
+            affiliation: principal.affiliation,
             end_user: principal.end_user,
-            owner: principal.owner,
-            team: principal.team,
-            project: principal.project,
         }
     }
 }

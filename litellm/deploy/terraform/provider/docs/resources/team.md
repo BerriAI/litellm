@@ -98,6 +98,22 @@ resource "litellm_team" "model_dependent_team" {
 }
 ```
 
+### Team with Concurrent Budget Windows
+
+```hcl
+resource "litellm_team" "budget_windows" {
+  team_alias = "budget-windows"
+  max_budget = 1000.0
+
+  budget_limits = [
+    { budget_duration = "1d", max_budget = 10.0 },
+    { budget_duration = "1mo", max_budget = 50.0 },
+  ]
+}
+```
+
+The team has a lifetime cap of $1,000 and separate daily and monthly caps.
+
 ### Team with Per-Member Model Budgets
 
 ```hcl
@@ -151,6 +167,8 @@ The following arguments are supported:
   * `monthly`
   * `yearly`
 
+* `budget_limits` - (Optional) List of concurrent team budget windows. Each entry requires a `budget_duration` (for example `1d` or `1mo`) and a `max_budget` in USD. The proxy manages each window's reset time. Remove the argument or set it to `[]` to clear the windows.
+
 * `team_member_permissions` - (Optional) List of permissions granted to team members. This controls what actions team members can perform within the team context.
 
 * `model_aliases` - (Optional) Map of alias names to model names, letting the team call models under stable alias names.
@@ -200,7 +218,9 @@ resource "litellm_team" "example" {
 
 Set `callback_name` to the proxy callback name. `callback_type` accepts `success`, `failure`, or `success_and_failure` (the default). `callback_vars_wo` is a write-only JSON object with string values. Use `jsonencode({})` for callbacks without variables. Terraform does not save the value in plans or state. Bump `callback_vars_wo_version` when the values change, since Terraform cannot detect changes to the variables themselves. Use sensitive, ephemeral Terraform variables for secret inputs rather than hardcoding values.
 
-The blocks manage the team's entire logging callback list. With no blocks, an existing unmanaged list is preserved. Removing previously managed blocks removes the team's logging configuration. To migrate, remove `metadata.logging` from your configuration and declare the blocks instead. If you previously stored secret values in metadata, rotate them and review access to old plans, state, and logs.
+Terraform manages only the team callbacks you declare, matching them by name and type. Refresh does not add other callbacks to the managed blocks, and rotating or removing managed callbacks leaves the others on the team. If you remove every block, Terraform removes only the callbacks it managed.
+
+To migrate, remove `metadata.logging` from your configuration and declare the blocks instead. If you previously stored secret values in metadata, rotate them and review access to old plans, state, and logs.
 
 ## Attribute Reference
 

@@ -26,6 +26,8 @@ import {
   useLogFilterLogic,
 } from "./useLogFilterLogic";
 import { useLogDetailRouting } from "./logDetailRouting";
+import { RequestLogTimeZone } from "./RequestLogTimeZone";
+import type { DateCellTimeZone } from "@/components/shared/table_cells/date_cell";
 import { LogDetailsDrawer } from "../detail";
 import {
   defaultLogsTimeRange,
@@ -60,6 +62,7 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
   const [sessionCursors, setSessionCursors] = useState<Record<number, string>>({});
 
+  const [timeZone, setTimeZone] = useState<DateCellTimeZone>("local");
   const [timeRange, setTimeRange] = useState<LogsTimeRange>(defaultLogsTimeRange);
   const { startTime, endTime, isCustomDate } = timeRange;
 
@@ -311,83 +314,89 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   }
 
   return (
-    <AutoRouterModelGroupsProvider>
-      <RequestLogsTable
-        data={rows}
-        rowCount={rowCount}
-        isLoading={logsQuery.isLoading}
-        isError={logsQuery.isError}
-        errorMessage={logsQuery.error instanceof Error ? logsQuery.error.message : undefined}
-        isRefreshing={logsQuery.isFetching}
-        pagination={pagination}
-        onPaginationChange={handlePaginationChange}
-        sorting={sorting}
-        onSortingChange={handleSortingChange}
-        columnFilters={columnFilters}
-        onColumnFiltersChange={handleColumnFiltersChange}
-        searchValue={searchTerm}
-        onSearchChange={handleSearchChange}
-        onRefresh={() => void logsQuery.refetch()}
-        onRowClick={handleRowClick}
-        onKeyHashClick={handleKeyHashClick}
-        onSessionClick={handleSessionClick}
-        teams={allTeams ?? []}
-        logsWindow={logsWindow}
-        toolbarChildren={
-          <LogsToolbar>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={isExporting || filteredLogs.total === 0}
-              onClick={async () => {
-                setIsExporting(true);
-                try {
-                  const result = await exportLogsCsv(getRequestOptions());
-                  if (result.capped) toast.info(t("logs.request.toolbar.exportCapped", { count: LOGS_EXPORT_LIMIT }));
-                  else if (result.count === 0) toast.info(t("logs.request.toolbar.exportEmpty"));
-                } catch (error) {
-                  toast.fromError(error);
-                } finally {
-                  setIsExporting(false);
-                }
-              }}
-            >
-              {isExporting ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
-              {t("logs.request.toolbar.export")}
-            </Button>
-            <LogsTimeRangePicker value={timeRange} onValueChange={handleTimeRangeChange} />
-            <LogsToolbarSwitch
-              label={t("logs.request.panel.liveTail")}
-              checked={isLiveTail}
-              onCheckedChange={setIsLiveTail}
-            />
-            {isLiveTail && pagination.pageIndex === 0 && (
-              <span role="status" className="whitespace-nowrap text-xs text-muted-foreground">
-                {t("logs.request.panel.refreshingEvery15s")}
-              </span>
-            )}
-            <LogsToolbarSwitch
-              label={t("logs.request.panel.hideHealthChecks")}
-              checked={excludeInternalHealthChecks}
-              onCheckedChange={handleExcludeInternalHealthChecksChange}
-            />
-            <Button variant="outline" size="sm" onClick={handleResetFilters}>
-              {t("logs.request.panel.resetFilters")}
-            </Button>
-          </LogsToolbar>
-        }
-      />
+    <RequestLogTimeZone.Provider value={timeZone}>
+      <AutoRouterModelGroupsProvider>
+        <RequestLogsTable
+          data={rows}
+          rowCount={rowCount}
+          isLoading={logsQuery.isLoading}
+          isError={logsQuery.isError}
+          errorMessage={logsQuery.error instanceof Error ? logsQuery.error.message : undefined}
+          isRefreshing={logsQuery.isFetching}
+          pagination={pagination}
+          onPaginationChange={handlePaginationChange}
+          sorting={sorting}
+          onSortingChange={handleSortingChange}
+          columnFilters={columnFilters}
+          onColumnFiltersChange={handleColumnFiltersChange}
+          searchValue={searchTerm}
+          onSearchChange={handleSearchChange}
+          onRefresh={() => void logsQuery.refetch()}
+          onRowClick={handleRowClick}
+          onKeyHashClick={handleKeyHashClick}
+          onSessionClick={handleSessionClick}
+          teams={allTeams ?? []}
+          logsWindow={logsWindow}
+          toolbarChildren={
+            <LogsToolbar>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={isExporting || filteredLogs.total === 0}
+                onClick={async () => {
+                  setIsExporting(true);
+                  try {
+                    const result = await exportLogsCsv(getRequestOptions());
+                    if (result.capped) toast.info(t("logs.request.toolbar.exportCapped", { count: LOGS_EXPORT_LIMIT }));
+                    else if (result.count === 0) toast.info(t("logs.request.toolbar.exportEmpty"));
+                  } catch (error) {
+                    toast.fromError(error);
+                  } finally {
+                    setIsExporting(false);
+                  }
+                }}
+              >
+                {isExporting ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
+                {t("logs.request.toolbar.export")}
+              </Button>
+              <LogsTimeRangePicker
+                onTimeZoneChange={setTimeZone}
+                value={timeRange}
+                onValueChange={handleTimeRangeChange}
+              />
+              <LogsToolbarSwitch
+                label={t("logs.request.panel.liveTail")}
+                checked={isLiveTail}
+                onCheckedChange={setIsLiveTail}
+              />
+              {isLiveTail && pagination.pageIndex === 0 && (
+                <span role="status" className="whitespace-nowrap text-xs text-muted-foreground">
+                  {t("logs.request.panel.refreshingEvery15s")}
+                </span>
+              )}
+              <LogsToolbarSwitch
+                label={t("logs.request.panel.hideHealthChecks")}
+                checked={excludeInternalHealthChecks}
+                onCheckedChange={handleExcludeInternalHealthChecksChange}
+              />
+              <Button variant="outline" size="sm" onClick={handleResetFilters}>
+                {t("logs.request.panel.resetFilters")}
+              </Button>
+            </LogsToolbar>
+          }
+        />
 
-      <LogDetailsDrawer
-        open={isDrawerOpen}
-        onClose={closeUrlLog}
-        logEntry={displayLog}
-        sessionId={displaySessionId}
-        accessToken={accessToken}
-        allLogs={rows}
-        onSelectLog={handleSelectLog}
-        startTime={moment(startTime).utc().format("YYYY-MM-DD HH:mm:ss")}
-      />
-    </AutoRouterModelGroupsProvider>
+        <LogDetailsDrawer
+          open={isDrawerOpen}
+          onClose={closeUrlLog}
+          logEntry={displayLog}
+          sessionId={displaySessionId}
+          accessToken={accessToken}
+          allLogs={rows}
+          onSelectLog={handleSelectLog}
+          startTime={moment(startTime).utc().format("YYYY-MM-DD HH:mm:ss")}
+        />
+      </AutoRouterModelGroupsProvider>
+    </RequestLogTimeZone.Provider>
   );
 }

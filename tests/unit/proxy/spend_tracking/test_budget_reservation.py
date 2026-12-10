@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import math
+import os
 import wave
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -13,14 +14,16 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import patch
 
+import jwt
 import pytest
 from fastapi import Request
 
 import litellm
 from litellm.caching import DualCache
-from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
-from litellm.proxy import proxy_server
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
+from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
+from litellm.models.credentials import CredentialItem
+from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
@@ -34,13 +37,13 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
     _get_budget_counters,
     _get_team_member_budget_counter,
-    _input_cost_for_cost_info,
-    _max_cost_for_cost_info,
     count_request_input_tokens,
     customer_window_counters,
     estimate_request_input_cost,
     estimate_request_max_cost,
     get_budget_window_start,
+    input_cost_for_cost_info,
+    max_cost_for_cost_info,
     reconcile_budget_reservation,
     reserve_budget_for_request,
 )
@@ -75,6 +78,7 @@ def _budgeted_token() -> UserAPIKeyAuth:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions", "/anthropic/v1/messages"])
 @pytest.mark.parametrize("oauth,operator,skip", [(True, False, True), (False, False, False), (True, True, False)])
+@pytest.mark.parametrize("api_rates", [False, True])
 @pytest.mark.parametrize(
     "fallback",
     [
@@ -99,7 +103,9 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
     spend_counter_store: SpendCounterStore,
     monkeypatch: pytest.MonkeyPatch,
     fallback: str | None,
+    api_rates: bool,
 ):
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
     credential: Final = "sk-ant-oat-test" if oauth else "sk-ant-api-test"
     request: Final = Request(
         {
@@ -170,7 +176,7 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
         proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
         request=request,
     )
-    expected_skip: Final = (fallback is None or route.startswith("/anthropic/")) and (
+    expected_skip: Final = (not api_rates and (fallback is None or route.startswith("/anthropic/"))) and (
         skip or (oauth and operator and not route.startswith("/anthropic/"))
     )
     if expected_skip:
@@ -185,19 +191,73 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions"])
-@pytest.mark.parametrize("source", ["bare", "bearer", "key", "team", "global", "group", "cli", "completion"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "bare",
+        "bearer",
+        "iap",
+        "operator",
+        "iap_operator",
+        "named",
+        "team_operator",
+        "named_disabled_on_deployment",
+        "named_enabled_on_deployment",
+        "named_truthy",
+        "key",
+        "team",
+        "global",
+        "group",
+        "cli",
+        "completion",
+    ],
+)
 async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
     route: str,
     source: str,
     spend_counter_store: SpendCounterStore,
     monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores,
 ):
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="operator-oauth",
+                credential_values={
+                    "oauth_client_credentials": "true"
+                    if source == "named_truthy"
+                    else source != "named_enabled_on_deployment"
+                },
+                credential_info={},
+            )
+        ],
+    )
     router: Final = Router(
         model_list=[
             {
                 "model_name": "claude",
                 "litellm_params": {
                     "model": "anthropic/claude-sonnet-4-5",
+                    **({"oauth_client_credentials": True} if source in ("operator", "iap_operator") else {}),
+                    **({"litellm_credential_name": "operator-oauth"} if source.startswith("named") else {}),
+                    **(
+                        {"oauth_client_credentials": source == "named_enabled_on_deployment"}
+                        if source in ("named_disabled_on_deployment", "named_enabled_on_deployment")
+                        else {}
+                    ),
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            },
+            {
+                "model_name": "team-private",
+                "model_info": {"team_id": "operator-team", "team_public_model_name": "claude"},
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-5",
+                    "oauth_client_credentials": True,
                     "input_cost_per_token": 0.001,
                     "output_cost_per_token": 0.002,
                 },
@@ -216,17 +276,42 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
         update={
             **({"aliases": {"claude": "paid"}} if source == "key" else {}),
             **({"team_model_aliases": {"claude": "paid"}} if source == "team" else {}),
+            **({"team_id": "operator-team"} if source == "team_operator" else {}),
             **({"router_settings": {"model_group_alias": {"claude": "paid"}}} if source == "group" else {}),
         }
     )
     monkeypatch.setattr(litellm, "model_alias_map", {"claude": "paid"} if source == "global" else {})
     monkeypatch.setattr(proxy_server, "user_model", "paid" if source == "cli" else None)
     monkeypatch.setattr(
-        proxy_server, "general_settings", {"completion_model": "paid"} if source == "completion" else {}
+        proxy_server,
+        "general_settings",
+        {
+            **({"completion_model": "paid"} if source == "completion" else {}),
+            **(
+                {"litellm_key_header_name": "X-Iap-Assertion", "enable_jwt_auth": True}
+                if source in ("iap", "iap_operator")
+                else {}
+            ),
+        },
     )
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "operator-bearer")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    credential: Final = "sk-ant-oat-test" if source == "bare" else "Bearer sk-ant-oat-test"
+    subscription: Final = "-".join(("sk", "ant", "oat", "test"))
+    credential: Final = subscription if source == "bare" else f"Bearer {subscription}"
+    assertion: Final = jwt.encode({"sub": "caller"}, os.urandom(32), algorithm="HS256")
+    request: Final = Request(
+        {
+            "type": "http",
+            "path": route,
+            "headers": [
+                (b"authorization", credential.encode()),
+                (b"x-iap-assertion", assertion.encode())
+                if source in ("iap", "iap_operator")
+                else (b"x-litellm-api-key", b"sk-test"),
+            ],
+        }
+    )
+    request.state.iap_authenticated = source in ("iap", "iap_operator")
     result: Final = await reserve_budget_for_request(
         request_body={"model": "claude", "messages": ANTHROPIC_MESSAGES, "max_tokens": 1},
         route=route,
@@ -237,18 +322,9 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
         prisma_client=None,
         user_api_key_cache=UserApiKeyCache(),
         proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
-        request=Request(
-            {
-                "type": "http",
-                "path": route,
-                "headers": [
-                    (b"authorization", credential.encode()),
-                    (b"x-litellm-api-key", b"sk-test"),
-                ],
-            }
-        ),
+        request=request,
     )
-    if source == "bearer":
+    if source in ("bearer", "iap", "named_disabled_on_deployment", "named_truthy"):
         assert result is None
         return
     assert result is not None
@@ -525,11 +601,14 @@ async def test_team_member_reservation_counter_honours_temp_budget_increase(
     [
         (2.0, timedelta(days=1), 3.0),
         (2.0, timedelta(days=-1), 2.0),
-        (0.0, timedelta(days=1), None),
+        (0.0, timedelta(days=1), 1.0),
+        (None, timedelta(days=1), 1.0),
+        (0.0, timedelta(days=-1), None),
+        (None, timedelta(days=-1), None),
     ],
 )
 async def test_team_member_reservation_counter_adds_temp_increase_to_live_team_default(
-    default_cap: float, expiry_offset: timedelta, expected_max_budget: float | None
+    default_cap: float | None, expiry_offset: timedelta, expected_max_budget: float | None
 ) -> None:
     user_id: Final = "member-bare"
     team_id: Final = "team-bare"
@@ -754,7 +833,10 @@ async def test_a_gemini_pdf_body_for_an_openai_deployment_reserves_what_the_chat
     gemini: Final = await count_request_input_tokens(
         request_body={
             "contents": [
-                {"role": "user", "parts": [{"inlineData": {"mimeType": "application/pdf", "data": pdf}}, {"text": question}]}
+                {
+                    "role": "user",
+                    "parts": [{"inlineData": {"mimeType": "application/pdf", "data": pdf}}, {"text": question}],
+                }
             ]
         },
         route="/v1beta/models/pdf-reports:generateContent",
@@ -1091,7 +1173,7 @@ _THRESHOLD_PRICED: Final = {
 def test_cached_content_reservation_prices_the_rest_of_the_window(
     model_info: dict[str, object], expected: float
 ) -> None:
-    reserved: Final = _max_cost_for_cost_info(
+    reserved: Final = max_cost_for_cost_info(
         request_body=_CACHED_BODY,
         route=GEMINI_ROUTES[0],
         model_info=model_info,
@@ -1104,7 +1186,7 @@ def test_cached_content_reservation_prices_the_rest_of_the_window(
 
 
 def test_a_gemini_prompt_past_a_price_threshold_is_held_at_the_higher_rates() -> None:
-    reserved: Final = _max_cost_for_cost_info(
+    reserved: Final = max_cost_for_cost_info(
         request_body=GEMINI_QUESTION | {"generationConfig": {"maxOutputTokens": 100}},
         route=GEMINI_ROUTES[0],
         model_info=_THRESHOLD_PRICED,
@@ -1124,10 +1206,10 @@ def test_a_gemini_body_held_at_the_whole_window_it_could_not_count_keeps_the_bas
     model_info: Final = _THRESHOLD_PRICED | {"max_input_tokens": 300_000}
     cost_inputs: Final = {"request_body": image_body, "route": GEMINI_ROUTES[0], "input_tokens": None}
 
-    reserved: Final = _max_cost_for_cost_info(
+    reserved: Final = max_cost_for_cost_info(
         **cost_inputs, model_info=model_info, requested_output_tokens=100, output_multiplier=1
     )
-    floor: Final = _input_cost_for_cost_info(**cost_inputs, model_info=model_info)
+    floor: Final = input_cost_for_cost_info(**cost_inputs, model_info=model_info)
 
     assert reserved == pytest.approx(300_000 * 1e-06 + 100 * 4e-06)
     assert floor == pytest.approx(300_000 * 1e-06)
@@ -1235,7 +1317,9 @@ async def test_an_extra_body_that_shrinks_a_gemini_body_keeps_the_hold_of_the_bo
     await reconcile_budget_reservation(reservation, actual_cost=0.0)
 
 
-@pytest.mark.parametrize(("small", "large"), [("generationConfig", "generation_config"), ("config", "generationConfig")])
+@pytest.mark.parametrize(
+    ("small", "large"), [("generationConfig", "generation_config"), ("config", "generationConfig")]
+)
 def test_a_gemini_body_sending_its_config_under_two_names_is_held_at_the_larger_output_cap(
     small: str, large: str
 ) -> None:
@@ -1250,7 +1334,9 @@ def test_a_gemini_body_sending_its_config_under_two_names_is_held_at_the_larger_
     )
 
 
-@pytest.mark.parametrize(("uncapped", "capped"), [("config", "generationConfig"), ("generationConfig", "generation_config")])
+@pytest.mark.parametrize(
+    ("uncapped", "capped"), [("config", "generationConfig"), ("generationConfig", "generation_config")]
+)
 def test_a_gemini_config_name_without_an_output_cap_keeps_the_uncapped_hold(uncapped: str, capped: str) -> None:
     uncapped_body: Final = GEMINI_QUESTION | {uncapped: {"temperature": 0.5}}
 
@@ -1266,7 +1352,9 @@ def test_a_gemini_config_name_without_an_output_cap_keeps_the_uncapped_hold(unca
     )
 
 
-@pytest.mark.parametrize(("uncapped", "capped"), [("generationConfig", "config"), ("generation_config", "generationConfig")])
+@pytest.mark.parametrize(
+    ("uncapped", "capped"), [("generationConfig", "config"), ("generation_config", "generationConfig")]
+)
 def test_a_gemini_config_name_without_an_output_cap_keeps_a_larger_cap_from_another_name(
     uncapped: str, capped: str
 ) -> None:
@@ -1292,7 +1380,7 @@ def test_a_gemini_config_name_without_an_output_cap_keeps_a_larger_cap_from_anot
 def test_the_input_floor_prices_a_gemini_prompt_at_the_rates_its_size_bills_at(
     request_body: dict[str, object], input_tokens: int, expected: float
 ) -> None:
-    floor: Final = _input_cost_for_cost_info(
+    floor: Final = input_cost_for_cost_info(
         request_body=request_body,
         route=GEMINI_ROUTES[0],
         model_info=_THRESHOLD_PRICED | {"max_input_tokens": 300_000},
@@ -1326,7 +1414,7 @@ def test_a_routed_gemini_deployment_prices_its_cached_window_at_its_above_thresh
 
 
 def test_cached_content_without_an_input_or_cache_read_price_cannot_be_reserved() -> None:
-    reserved: Final = _max_cost_for_cost_info(
+    reserved: Final = max_cost_for_cost_info(
         request_body=_CACHED_BODY,
         route=GEMINI_ROUTES[0],
         model_info={"output_cost_per_token": 4e-06, "max_input_tokens": 10_000},
@@ -1461,10 +1549,10 @@ def test_a_gemini_body_with_inline_audio_holds_its_input_at_the_higher_of_the_te
         body: Final = {"contents": [{"role": "user", "parts": parts}], "generationConfig": {"maxOutputTokens": 100}}
         pricing: Final = {"request_body": body, "route": GEMINI_ROUTES[0]}
         return (
-            _max_cost_for_cost_info(
+            max_cost_for_cost_info(
                 **pricing, model_info=model_info, requested_output_tokens=100, output_multiplier=1, input_tokens=200
             ),
-            _input_cost_for_cost_info(**pricing, model_info=model_info, input_tokens=200),
+            input_cost_for_cost_info(**pricing, model_info=model_info, input_tokens=200),
         )
 
     assert held([{"text": "Transcribe this."}, audio_part]) == (
@@ -1518,12 +1606,17 @@ def _wav_base64(seconds: int) -> str:
 @pytest.mark.asyncio
 async def test_inline_audio_sent_to_an_alias_counts_at_the_rate_of_the_gemini_model_it_serves() -> None:
     served: Final = "gemini/gemini-2.5-flash"
-    router: Final = Router(model_list=[{"model_name": "voice-notes", "litellm_params": {"model": served, "api_key": "k"}}])
+    router: Final = Router(
+        model_list=[{"model_name": "voice-notes", "litellm_params": {"model": served, "api_key": "k"}}]
+    )
     body: Final = {
         "contents": [
             {
                 "role": "user",
-                "parts": [{"text": "Transcribe this."}, {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(4)}}],
+                "parts": [
+                    {"text": "Transcribe this."},
+                    {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(4)}},
+                ],
             }
         ]
     }
@@ -1542,7 +1635,10 @@ async def test_inline_audio_sent_to_an_alias_counts_at_the_rate_of_the_gemini_mo
 @pytest.mark.parametrize(
     ("route", "body"),
     [
-        ("/v1/chat/completions", {"model": GEMINI_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}),
+        (
+            "/v1/chat/completions",
+            {"model": GEMINI_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64},
+        ),
         ("/v1/responses", {"model": GEMINI_MODEL, "input": "hi", "max_output_tokens": 64}),
     ],
     ids=["chat", "responses"],
@@ -1907,7 +2003,6 @@ def _chat_estimates(llm_router: Router | None, model: str) -> tuple[float | None
     "backend_models",
     [
         ("replicate/meta/llama-3-70b-instruct",),
-        ("watsonx/ibm/granite-3-8b-instruct",),
         ("anthropic/claude-haiku-5-5", "replicate/meta/llama-3-70b-instruct"),
     ],
 )
@@ -1923,7 +2018,11 @@ def test_chat_max_completion_tokens_cannot_lower_the_hold_when_a_deployment_drop
 
 @pytest.mark.parametrize(
     "backend_models",
-    [("openai/gpt-5.6",), ("anthropic/claude-haiku-5-5", "openai/gpt-5.6")],
+    [
+        ("openai/gpt-5.6",),
+        ("watsonx/ibm/granite-3-8b-instruct",),
+        ("anthropic/claude-haiku-5-5", "openai/gpt-5.6"),
+    ],
 )
 def test_chat_max_completion_tokens_lowers_the_hold_when_every_deployment_supports_it(
     backend_models: tuple[str, ...],

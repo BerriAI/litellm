@@ -6,16 +6,18 @@ from enum import Enum
 from itertools import groupby
 from typing import Any, Final, Literal, cast
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, model_validator
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm.batches.native_batch_input import bedrock_batch_input, vertex_batch_input
+from litellm.cost.chat.providers.anthropic import advisor_iterations, is_priced
+from litellm.cost.shared.utils import parse_prompt_tokens_details
 from litellm.litellm_core_utils import batch_utils as core_batch_utils
 from litellm.litellm_core_utils.cloud_storage_security import stored_s3_bucket_kwargs
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
+from litellm.litellm_core_utils.file_id_codec import get_original_file_id, is_base64_encoded_unified_file_id
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
-from litellm.litellm_core_utils.llm_cost_calc.utils import parse_prompt_tokens_details
 from litellm.llms.base_llm.ocr.transformation import OCRUsageInfo
 from litellm.llms.bedrock.batches.transformation import titan_embedding_usage_from_batch_output
 from litellm.llms.vertex_ai.batches.transformation import (
@@ -40,6 +42,42 @@ class BatchCostUsageResult:
     failed_requests: int
     prompt_cost: float = 0.0
     completion_cost: float = 0.0
+
+
+class RecordedBatchCost(BaseModel):
+    """The charge an unmanaged batch's cost row already holds."""
+
+    model_config = ConfigDict(frozen=True)
+
+    cost: float
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    usage_object: Mapping[str, object] | None = None
+    successful_requests: int | None = None
+    failed_requests: int | None = None
+    prompt_cost: float | None = None
+    completion_cost: float | None = None
+
+    @model_validator(mode="after")
+    def _usage_is_readable(self) -> "RecordedBatchCost":
+        _ = self.usage
+        return self
+
+    @property
+    def models(self) -> Sequence[str]:
+        return (self.model,) if self.model else ()
+
+    @property
+    def usage(self) -> Usage:
+        if self.usage_object:
+            return Usage.model_validate(self.usage_object)
+        return Usage(
+            prompt_tokens=self.prompt_tokens,
+            completion_tokens=self.completion_tokens,
+            total_tokens=self.total_tokens,
+        )
 
 
 _DECODED_BATCH_LINE: Final = TypeAdapter(object)
@@ -201,6 +239,7 @@ class _BatchOutputLineStats:
     reasoning_tokens: int
     model: str | None
     usage: Usage | None
+    provider_failed: bool = False
 
 
 def _classify_output_line_stats(
@@ -214,13 +253,38 @@ def _classify_output_line_stats(
     a second read of a potentially huge output file. A line the provider reported as
     failed yields ``PROVIDER_FAILED``; a successful line litellm could not price
     yields ``UNCOSTABLE`` and still counts as a successful request billed at $0, so
-    the counts stay reconcilable with the provider's own ``request_counts``."""
-    for entry in entries:
-        if not _batch_response_was_successful(entry, custom_llm_provider):
-            yield _LineOutcome.PROVIDER_FAILED
-            continue
-        stats = _safe_output_line_stats(entry, custom_llm_provider, model_name, model_info, vertex_location)
-        yield stats if stats is not None else _LineOutcome.UNCOSTABLE
+    the counts stay reconcilable with the provider's own ``request_counts``. A failed
+    line that still reports usage was billed by the provider, so it is priced and
+    counted as failed."""
+    return (
+        _classify_output_line(entry, custom_llm_provider, model_name, model_info, vertex_location) for entry in entries
+    )
+
+
+def _classify_output_line(
+    entry: Mapping[str, object],
+    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "bedrock", "mistral"],
+    model_name: str | None,
+    model_info: ModelInfo | None,
+    vertex_location: str | None,
+) -> _BatchOutputLineStats | _LineOutcome:
+    if _batch_response_was_successful(entry, custom_llm_provider):
+        stats: Final = _safe_output_line_stats(entry, custom_llm_provider, model_name, model_info, vertex_location)
+        return stats if stats is not None else _LineOutcome.UNCOSTABLE
+    billed: Final = (
+        _safe_output_line_stats(entry, custom_llm_provider, model_name, model_info, vertex_location)
+        if _failed_line_reports_usage(entry, custom_llm_provider)
+        else None
+    )
+    return _LineOutcome.PROVIDER_FAILED if billed is None else dataclasses_replace(billed, provider_failed=True)
+
+
+def _failed_line_reports_usage(entry: Mapping[str, object], custom_llm_provider: str) -> bool:
+    if custom_llm_provider in ("anthropic", "bedrock"):
+        return False
+    envelope: Final = as_str_mapping(entry.get("response"))
+    body: Final = None if envelope is None else as_str_mapping(envelope.get("body"))
+    return body is not None and as_str_mapping(body.get("usage")) is not None
 
 
 def _safe_output_line_stats(
@@ -316,7 +380,7 @@ def _output_line_cost_or_pending(
 
 
 def _combined_reported_batch_usage(usages: tuple[Usage | None, ...]) -> Mapping[str, object] | None:
-    from litellm.cost_calculator import BaseTokenUsageProcessor
+    from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 
     reported: Final = [usage for usage in usages if usage is not None]
     if not reported:
@@ -355,7 +419,8 @@ def _output_line_cost(
     vertex_location: str | None = None,
 ) -> tuple[float, float]:
     """(prompt_cost, completion_cost) for one output line, priced at batch rates."""
-    from litellm.cost_calculator import batch_cost_calculator, ocr_batch_cost
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.cost.ocr.calculator import ocr_batch_cost
 
     cost_model: Final = (
         model_name if custom_llm_provider == "bedrock" and model_name else response_model or model_name or ""
@@ -368,13 +433,24 @@ def _output_line_cost(
             usage_info=ocr_usage,
             model_info=model_info,
         )
-    return batch_cost_calculator(
-        usage=usage,
-        model=cost_model,
-        custom_llm_provider=custom_llm_provider,
-        model_info=model_info,
-        vertex_location=vertex_location,
+    line_costs: Final = (
+        batch_cost_calculator(
+            usage=usage,
+            model=cost_model,
+            custom_llm_provider=custom_llm_provider,
+            model_info=model_info,
+            vertex_location=vertex_location,
+        ),
+        *(
+            batch_cost_calculator(usage=advisor_usage, model=advisor, custom_llm_provider=custom_llm_provider)
+            if model_info is None and is_priced(advisor, custom_llm_provider)
+            else batch_cost_calculator(
+                usage=advisor_usage, model=cost_model, custom_llm_provider=custom_llm_provider, model_info=model_info
+            )
+            for advisor, advisor_usage in advisor_iterations(usage)
+        ),
     )
+    return sum(prompt for prompt, _ in line_costs), sum(completion for _, completion in line_costs)
 
 
 def _aggregate_batch_cost_usage_models(
@@ -391,7 +467,12 @@ def _aggregate_batch_cost_usage_models(
         _classify_output_line_stats(entries, custom_llm_provider, model_name, model_info, vertex_location)
     )
     line_stats: Final = tuple(result for result in all_results if isinstance(result, _BatchOutputLineStats))
-    failed_requests: Final = sum(1 for result in all_results if result is _LineOutcome.PROVIDER_FAILED)
+    failed_requests: Final = sum(
+        1
+        for result in all_results
+        if result is _LineOutcome.PROVIDER_FAILED
+        or (isinstance(result, _BatchOutputLineStats) and result.provider_failed)
+    )
     successful_requests: Final = len(all_results) - failed_requests
 
     cache_token_params: Final = {
@@ -448,7 +529,7 @@ def calculate_vertex_ai_batch_cost_and_usage(
     embedding row per line. `model_name` (the deployment model) prices every row, else each row's own
     `modelVersion` does; a row without a usable response counts as failed.
     """
-    from litellm.cost_calculator import batch_cost_calculator
+    from litellm.cost.batch.calculator import batch_cost_calculator
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     observations: Final = tuple(
@@ -514,11 +595,6 @@ def _provider_output_file_id(output_file_id: str) -> str:
     Resolve the file id the provider actually knows: unified ids yield their embedded
     llm_output_file_id, model-encoded ids decode to the raw provider id, raw ids pass through.
     """
-    from litellm.proxy.openai_files_endpoints.common_utils import (
-        get_original_file_id,
-        is_base64_encoded_unified_file_id,
-    )
-
     unified_file_id: Final = is_base64_encoded_unified_file_id(output_file_id)
     if not unified_file_id:
         return get_original_file_id(output_file_id)
@@ -844,7 +920,7 @@ def _get_batch_job_usage_from_response_body(
         )
         if titan_usage is not None:
             return titan_usage
-        usage_object: Final = response_body.get("usage", None) or {}
+        usage_object: Final = response_body.get("usage", None) or dict[str, object]()
         if custom_llm_provider == "bedrock" and AmazonConverseConfig.is_converse_usage_shape(usage_object):
             return AmazonConverseConfig().usage_from_batch_output(usage_object)
         anthropic_usage: Final = AnthropicConfig().calculate_usage(
@@ -904,7 +980,7 @@ def _get_response_from_batch_job_output_file(
     _response: Final = cast(  # cast-ok: batch output response comes from provider JSON
         Mapping[str, object], batch_job_output_file.get("response", None) or {}
     )
-    _response_body: Final = _response.get("body", None) or {}
+    _response_body: Final = _response.get("body", None) or dict[str, object]()
     return cast(Mapping[str, object], _response_body)  # cast-ok: batch response body comes from provider JSON
 
 
