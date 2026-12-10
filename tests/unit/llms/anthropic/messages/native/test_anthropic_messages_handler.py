@@ -1607,9 +1607,24 @@ async def test_messages_passthrough_reads_always_on_thinking_from_the_called_pro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("thinking_always_on", "keeps_edit"), [(True, True), (False, False)])
+@pytest.mark.parametrize(
+    ("thinking_flags", "expected_thinking", "keeps_edit"),
+    [
+        pytest.param({"thinking_always_on": True}, None, True, id="always-on"),
+        pytest.param(
+            {"thinking_always_on": True, "supports_between_tools_thinking": True},
+            {"type": "between_tools"},
+            False,
+            id="between-tools",
+        ),
+        pytest.param({"thinking_always_on": False}, {"type": "disabled"}, False, id="optional"),
+    ],
+)
 async def test_messages_passthrough_keeps_clear_thinking_edits_for_an_always_on_deployment_that_drops_params(
-    monkeypatch: pytest.MonkeyPatch, thinking_always_on: bool, keeps_edit: bool
+    monkeypatch: pytest.MonkeyPatch,
+    thinking_flags: dict[str, bool],
+    expected_thinking: dict[str, str] | None,
+    keeps_edit: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     wire_model: Final = f"prefixed-thinking-{uuid.uuid4().hex}"
@@ -1624,7 +1639,7 @@ async def test_messages_passthrough_keeps_clear_thinking_edits_for_an_always_on_
                     "api_key": "test-api-key",
                     "drop_params": True,
                 },
-                "model_info": {"supported_endpoints": ["/v1/messages"], "thinking_always_on": thinking_always_on},
+                "model_info": {"supported_endpoints": ["/v1/messages"], **thinking_flags},
             },
         ],
     )
@@ -1652,7 +1667,7 @@ async def test_messages_passthrough_keeps_clear_thinking_edits_for_an_always_on_
 
     sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
     assert (sent.get("thinking"), sent.get("context_management")) == (
-        None if thinking_always_on else {"type": "disabled"},
+        expected_thinking,
         context_management if keeps_edit else None,
     )
 
