@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Final, Protocol, TypeVar, cast  # noqa: TID251  # trusts the native stub at the binding boundary
 
-_Call: Final = TypeVar("_Call")
+_Call = TypeVar("_Call")
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,7 +108,7 @@ def asynchronous(
 
 
 def _execution(value: object) -> Execution:
-    return cast("Execution", value)  # cast-ok: native entrypoints return Execution per _native.pyi
+    return cast("Execution", value)  # cast-ok: native entrypoints return Execution per _rust.pyi
 
 
 class AsyncStream(AsyncIterator[object]):
@@ -143,10 +143,11 @@ class AsyncStream(AsyncIterator[object]):
     async def aclose(self) -> None:
         if self._done:
             return
+        self._done = True
         try:
             await _settle(self._execution, self._execution.throw(StreamClosed()))
         finally:
-            self._finish()
+            self._execution.close()
 
     def _finish(self) -> None:
         self._done = True

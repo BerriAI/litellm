@@ -5,10 +5,9 @@ from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding sele
 
 from litellm.exceptions import BadRequestError, UnsupportedParamsError
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools_mode
 from litellm.llms.anthropic.messages.native import handler as main
-from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
-    AmazonAnthropicClaudeMessagesConfig,
-)
+from litellm.llms.anthropic.messages.native.utils import provider_messages_config
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.rust_bridge import catalog, detectors
 from litellm.rust_bridge.catalog import Feature, Route, RouteContext, Target
@@ -108,14 +107,17 @@ def _route_target(
     api_base: str | None,
     compacting: bool,
 ) -> Target:
-    provider_config: Final = main._provider_messages_config(model, provider, api_base)  # pyright: ignore[reportPrivateUsage]  # the handler's own config lookup
-    if provider_config is not None:
-        return (
-            Target.BEDROCK_INVOKE if type(provider_config) is AmazonAnthropicClaudeMessagesConfig else Target.MESSAGES
-        )
+    if provider_messages_config(model, provider, api_base) is not None:
+        return Target.MESSAGES
     if main._deployment_passes_through_anthropic_messages(model_info):  # pyright: ignore[reportPrivateUsage]  # the handler's own passthrough opt-in
         return Target.MESSAGES_PASSTHROUGH
-    if not compacting and main._should_route_to_responses_api(provider, requested_model, model, model_info):  # pyright: ignore[reportPrivateUsage]  # the handler's own translation choice
+    if not compacting and main._should_route_to_responses_api(  # pyright: ignore[reportPrivateUsage]  # the handler's own translation choice
+        provider,
+        requested_model,
+        model,
+        model_info,
+        native_deferred_tools=usable_deferred_tools_mode(model_info, provider) == "native",
+    ):
         return Target.RESPONSES
     return Target.CHAT_COMPLETIONS
 
@@ -236,15 +238,24 @@ async def _python_anthropic_messages(*args: object, **kwargs: object) -> Message
     return await _PYTHON_AMESSAGES(*args, **kwargs)
 
 
+def _positionals_as_keywords(
+    legacy: inspect.Signature, args: tuple[object, ...], kwargs: Mapping[str, object]
+) -> tuple[tuple[object, ...], Mapping[str, object]]:
+    if not args or bind(legacy, args, kwargs) is None:
+        return args, kwargs
+    return (), {**legacy.bind_partial(*args).arguments, **kwargs}
+
+
 def anthropic_messages_handler(
     *args: object,
     **kwargs: object,  # kwargs-ok: preserve the public Anthropic Messages call shape
 ) -> MessagesResult | Coroutine[object, object, MessagesResult]:
     if _FLAG.requested(kwargs):
         return anthropic_messages(**_FLAG.keywords(args, kwargs))
+    call_args, call_kwargs = _positionals_as_keywords(_MESSAGES, args, _FLAG.dropped(kwargs))
     return _DISPATCH.run(
-        args,
-        _FLAG.dropped(kwargs),
+        call_args,
+        call_kwargs,
         python=_python_messages_handler,
         binding=NATIVE_MESSAGES,
         native=native_call_hook,
@@ -252,9 +263,10 @@ def anthropic_messages_handler(
 
 
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
+    call_args, call_kwargs = _positionals_as_keywords(_AMESSAGES, args, _FLAG.dropped(kwargs))
     return await _ADISPATCH.arun(
-        args,
-        _FLAG.dropped(kwargs),
+        call_args,
+        call_kwargs,
         python=_python_anthropic_messages,
         binding=NATIVE_AMESSAGES,
         native=native_acall_hook,

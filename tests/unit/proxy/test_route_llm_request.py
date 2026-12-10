@@ -5,7 +5,7 @@ import json
 import threading
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock
@@ -21,20 +21,23 @@ from fastapi import HTTPException
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import model_less_team_deployment
 from litellm.proxy.route_llm_request import (
     JSON_OBJECT_ADAPTER,
     ProxyCommaSeparatedModelsStreamError,
+    ProxyMistypedBodyParamError,
     ProxyModelNotFoundError,
     UserConfigRouters,
     endpoint_unsupported_by_model,
+    raise_if_body_param_mistyped,
     route_request,
     user_config_routers,
 )
 from litellm.proxy.utils import ProxyLogging
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.router_api import RouterSettings
 from litellm.router_strategy.adaptive_router.config import (
     ADAPTIVE_ROUTER_CHOSEN_MODEL_KEY,
@@ -1581,6 +1584,92 @@ def test_create_interaction_accepts_input_or_a_continuation_token(data: dict[str
     assert raise_if_required_body_param_missing(route_type="acreate_interaction", data=data, llm_router=None) is None
 
 
+@pytest.mark.parametrize(
+    ("route_type", "data", "message"),
+    [
+        (
+            "acompletion",
+            {"messages": 123},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got an integer instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": True},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got a boolean instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": "Hello"},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got a string instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": {"role": "user", "content": "Hello"}},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got an object instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": 123, "max_tokens": 16},
+            "anthropic_messages: Invalid type for 'messages': expected an array, but got an integer instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": "Hello", "max_tokens": 16},
+            "anthropic_messages: Invalid type for 'messages': expected an array, but got a string instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": None, "max_tokens": 16},
+            "anthropic_messages: Invalid type for 'messages': expected an array, but got null instead.",
+        ),
+        (
+            "aresponses",
+            {"input": 123},
+            "/responses: Invalid type for 'input': expected a string or an array, but got an integer instead.",
+        ),
+        (
+            "aresponses",
+            {"input": 1.5},
+            "/responses: Invalid type for 'input': expected a string or an array, but got a decimal instead.",
+        ),
+        (
+            "aresponses",
+            {"input": False},
+            "/responses: Invalid type for 'input': expected a string or an array, but got a boolean instead.",
+        ),
+    ],
+)
+def test_wrong_typed_conversation_field_is_a_400_naming_it(
+    route_type: str, data: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ProxyMistypedBodyParamError) as exc_info:
+        raise_if_body_param_mistyped(route_type, {"model": "gpt-4o", **data})
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.type == "invalid_request_error"
+    assert exc_info.value.param == next(iter(data))
+    assert exc_info.value.message == message
+
+
+@pytest.mark.parametrize(
+    ("route_type", "data"),
+    [
+        ("acompletion", {"messages": [{"role": "user", "content": "Hello"}]}),
+        ("acompletion", {"messages": []}),
+        ("acompletion", {"messages": None}),
+        ("acompletion", {}),
+        ("anthropic_messages", {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 16}),
+        ("aresponses", {"input": "Hello"}),
+        ("aresponses", {"input": [{"role": "user", "content": "Hello"}]}),
+        ("aresponses", {"input": {"role": "user", "content": "Hello"}}),
+        ("aresponses", {"previous_response_id": "resp_1"}),
+        ("atext_completion", {"messages": 123}),
+    ],
+)
+def test_well_typed_or_unchecked_body_passes_the_type_check(route_type: str, data: dict[str, object]) -> None:
+    assert raise_if_body_param_mistyped(route_type, {"model": "gpt-4o", **data}) is None
+
+
 def test_create_interaction_without_input_or_continuation_token_names_input() -> None:
     from litellm.proxy.route_llm_request import (
         ProxyMissingRequiredParamError,
@@ -2023,6 +2112,34 @@ async def test_route_request_streams_comma_separated_models_with_fastest_respons
     assert response == "fastest stream"
     llm_router.abatch_completion_fastest_response.assert_called_once_with(**data)
     llm_router.abatch_completion.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_route_request_refuses_a_model_name_holding_a_newline() -> None:
+    llm_router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "fake", "mock_response": "served"},
+            }
+        ]
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    with pytest.raises(ProxyModelNotFoundError) as exc_info:
+        await route_request({"model": "openai/gpt-5.4-mini\nfoo", "messages": messages}, llm_router, None, "acompletion")
+
+    assert exc_info.value.status_code == 400
+    assert "model=openai/gpt-5.4-mini\nfoo" in exc_info.value.detail["error"]
+    served: Final = await (
+        await route_request(
+            {"model": "openai/gpt-5.4-mini", "fallbacks": ["openai/gpt-5.4-mini\nfoo"], "messages": messages},
+            llm_router,
+            None,
+            "acompletion",
+        )
+    )
+    assert served.choices[0].message.content == "served"
 
 
 class FakeProxyModelTable:
@@ -3074,13 +3191,17 @@ def _mock_deployment(model_name: str, **deployment_limits: int) -> dict[str, obj
 
 
 async def _settle_router_accounting() -> None:
-    try:
-        await GLOBAL_LOGGING_WORKER.flush()
-    finally:
-        await GLOBAL_LOGGING_WORKER.stop()
-    while pending := {task for task in asyncio.all_tasks() - {asyncio.current_task()} if not _is_periodic_sync(task)}:
-        _, still_running = await asyncio.wait(pending, timeout=5)
-        assert not still_running, still_running
+    while True:
+        try:
+            await drain_logging_tasks()
+            await GLOBAL_LOGGING_WORKER.flush()
+        finally:
+            await GLOBAL_LOGGING_WORKER.stop()
+        while pending := {task for task in asyncio.all_tasks() - {asyncio.current_task()} if not _is_periodic_sync(task)}:
+            _, still_running = await asyncio.wait(pending, timeout=5)
+            assert not still_running, still_running
+        if GLOBAL_LOGGING_WORKER.pending_count == 0:
+            return
 
 
 def _is_periodic_sync(task: asyncio.Task[object]) -> bool:
@@ -3227,7 +3348,10 @@ async def test_user_config_router_enforces_its_limit_across_proxy_requests(
     deployment_limits: Mapping[str, int],
     arrives_with_logging_obj: bool,
     with_redis: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    now: Final = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", lambda: now)
     await _wait_out_a_rate_limit_minute_rollover()
     callbacks_before: Final = _global_router_callbacks()
     outcomes: Final = [
@@ -3269,8 +3393,14 @@ async def test_overlapping_user_config_requests_share_one_rpm_limit(fake_redis_p
 @pytest.mark.parametrize("proxy_router_shares_redis", [True, False])
 @pytest.mark.asyncio
 async def test_a_proxy_router_on_the_same_strategy_leaves_the_user_config_limit_unchanged(
-    fake_redis_port: int, routing_strategy: str, limited_by: str, proxy_router_shares_redis: bool
+    fake_redis_port: int,
+    routing_strategy: str,
+    limited_by: str,
+    proxy_router_shares_redis: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    now: Final = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", lambda: now)
     deployment_limits: Final = {"rpm": 3} if limited_by == "rpm" else {"tpm": await _tpm_for_three_requests()}
 
     def request() -> Coroutine[None, None, str]:

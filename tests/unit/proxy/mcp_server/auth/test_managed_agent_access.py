@@ -8,7 +8,8 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTable, LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.mcp_server import mcp_server_manager
-from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements, MCPRequestHandler
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
 from litellm.types.proxy.agent_identity import ManagedAgentContext
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
@@ -155,7 +156,7 @@ async def test_managed_agent_tool_ceiling_reads_the_admitted_policy_not_the_regi
 async def test_delegated_mcp_revokes_warm_human_policy_before_tool_execution(
     monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, change: str
 ) -> None:
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, object_permission_cache_key
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     permission: Final = LiteLLM_ObjectPermissionTable(
         object_permission_id="user-grant", mcp_servers=["slack"], mcp_tool_permissions={"slack": ["read", "write"]}
@@ -164,8 +165,8 @@ async def test_delegated_mcp_revokes_warm_human_policy_before_tool_execution(
         user_id="human", teams=[], organization_memberships=[], object_permission_id="user-grant"
     )
     cache: Final = UserApiKeyCache()
-    cache.set_cache("human", user)
-    cache.set_cache(object_permission_cache_key("user-grant"), permission)
+    cache.set_cache(AuthObject.user("human"), user)
+    cache.set_cache(AuthObject.object_permission("user-grant"), permission)
     client: Final = MagicMock()
     users: Final = rust_auth_stores.user
     users.writer = {"human": user.model_dump()}
@@ -219,6 +220,7 @@ async def test_autonomous_agent_toolset_and_access_group_revocations_bind_on_the
     writer revokes a tool or drops the server from the group, the next managed request must be denied
     even though the legacy cache still holds the warm grant and the replica still shows the old rows"""
     from litellm.caching.caching import DualCache
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.mcp_server import toolset_db
 
     warm_toolset: Final = _toolset_row("slack", "read")
@@ -228,7 +230,8 @@ async def test_autonomous_agent_toolset_and_access_group_revocations_bind_on_the
     client.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[_server_row("linear", ("grp",))])
     client.writer_db.litellm_mcpservertable.find_many = AsyncMock(return_value=[_server_row("linear", ("grp",))])
     monkeypatch.setattr(proxy_server, "prisma_client", client)
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "mcp_state_cache", DualCache())
     permission: Final = LiteLLM_ObjectPermissionTable(
         object_permission_id="agent-permissions", mcp_toolsets=["ts"], mcp_access_groups=["grp"]
     )
@@ -460,6 +463,27 @@ async def test_delegation_never_borrows_another_teams_server_or_tools(
 
 
 @pytest.mark.asyncio
+async def test_delegated_server_grant_revoked_after_rate_limit_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    user: Final = LiteLLM_UserTable(user_id="human", teams=["team"], organization_memberships=[])
+    team: Final = LiteLLM_TeamTable(
+        team_id="team",
+        members_with_roles=[{"user_id": "human", "role": "user"}],
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="team-grant", mcp_servers=["slack"]),
+        metadata={"mcp_rpm_limit": {"slack": 10}},
+    )
+    revoked: Final = team.model_copy(
+        update={"object_permission": LiteLLM_ObjectPermissionTable(object_permission_id="team-grant", mcp_servers=[])}
+    )
+    monkeypatch.setattr(auth_checks, "get_user_object", AsyncMock(return_value=user))
+    monkeypatch.setattr(auth_checks, "get_team_object", AsyncMock(side_effect=(team, team, team, revoked, revoked)))
+    auth: Final = actor(None, delegated=True)
+    auth.team_id = "team"
+
+    with CatalogEntitlements().bind():
+        assert await MCPRequestHandler.get_allowed_mcp_servers(auth) == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("entitlement", ("group", "toolset"))
 async def test_managed_mcp_rejects_unavailable_authoritative_entitlements(
     monkeypatch: pytest.MonkeyPatch, entitlement: str
@@ -541,7 +565,7 @@ async def test_caller_mcp_revocation_uses_fresh_policy(
     caller_kind: str,
 ) -> None:
     from litellm.proxy._types import LiteLLM_TeamTable
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, object_permission_cache_key
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.types.agents import AgentCaller
 
     cached_permission: Final = LiteLLM_ObjectPermissionTable(
@@ -570,9 +594,9 @@ async def test_caller_mcp_revocation_uses_fresh_policy(
     rust_auth_stores.user.writer = {user.user_id: user.model_dump()}
     rust_auth_stores.object_permission.writer["caller-permission"] = current_permission
     cache: Final = UserApiKeyCache()
-    cache.set_cache("team_id:caller", team.model_copy(update={"object_permission": cached_permission}))
-    cache.set_cache("caller", user.model_copy(update={"object_permission": cached_permission}))
-    cache.set_cache(object_permission_cache_key("caller-permission"), cached_permission)
+    cache.set_cache(AuthObject.team("caller"), team.model_copy(update={"object_permission": cached_permission}))
+    cache.set_cache(AuthObject.user("caller"), user.model_copy(update={"object_permission": cached_permission}))
+    cache.set_cache(AuthObject.object_permission("caller-permission"), cached_permission)
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     auth: Final = actor(("read", "write"))

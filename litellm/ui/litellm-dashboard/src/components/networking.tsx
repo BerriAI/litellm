@@ -155,6 +155,7 @@ import type {
   ExportType,
   ModelTopKeysResponse,
 } from "./UsagePage/dailyActivityApi";
+import { fetchDailyActivityPages } from "./UsagePage/dailyActivityApi";
 import { resolveApiBase } from "@/lib/http/resolveApiBase";
 import {
   registerAuthHeaderNameGetter,
@@ -1168,6 +1169,9 @@ export interface UserInfoV2Response {
   user_role: string | null;
   spend: number;
   max_budget: number | null;
+  rollover_max_budget?: number | null;
+  rollover_credit?: number | null;
+  effective_max_budget?: number | null;
   tpm_limit?: number | null;
   rpm_limit?: number | null;
   models: string[];
@@ -1413,14 +1417,24 @@ const dailyActivityQuery = (
 export const dailyActivityAggregatedCall = (
   entity: DailyActivityEntity,
   req: DailyActivityRequest,
-): Promise<DailyActivityAggregatedResponse> =>
-  apiClient.get<DailyActivityAggregatedResponse>(`/${entity}/daily/activity/aggregated`, {
-    accessToken: req.accessToken,
-    query: dailyActivityQuery(entity, req, {
-      api_key_limit: req.apiKeyLimit,
-      include_entity_breakdown: req.includeEntityBreakdown,
-    }),
-  });
+): Promise<DailyActivityAggregatedResponse> => {
+  const baseUrl = getProxyBaseUrl();
+  const fetchPage = async (page?: number) => {
+    if (getProxyBaseUrl() !== baseUrl) {
+      throw new Error("The API base changed while loading daily activity. Please retry.");
+    }
+    return apiClient.get<DailyActivityAggregatedResponse>(`/${entity}/daily/activity/aggregated`, {
+      accessToken: req.accessToken,
+      signal: req.signal,
+      query: dailyActivityQuery(entity, req, {
+        page,
+        api_key_limit: req.apiKeyLimit,
+        include_entity_breakdown: req.includeEntityBreakdown,
+      }),
+    });
+  };
+  return req.apiKey == null ? fetchDailyActivityPages(fetchPage) : fetchPage();
+};
 
 export const subscriptionUsageCall = (
   accessToken: string,
@@ -1492,11 +1506,15 @@ export const dailyActivityExportCall = (
   entity: DailyActivityEntity,
   req: DailyActivityRequest,
   exportType: ExportType,
-  format: ExportFormat,
+  { format, includeMetadata = false }: { format: ExportFormat; includeMetadata?: boolean },
 ): Promise<Blob> =>
   apiClient.getBlob(`/${entity}/daily/activity/export`, {
     accessToken: req.accessToken,
-    query: dailyActivityQuery(entity, req, { export_type: exportType, format }),
+    query: dailyActivityQuery(entity, req, {
+      export_type: exportType,
+      format,
+      ...(includeMetadata ? { include_metadata: "true" } : {}),
+    }),
   });
 
 export const userDailyActivityUserPageCall = (
@@ -1803,12 +1821,15 @@ export const skillHubPublicCall = async () => {
   return response.json();
 };
 
-export const modelHubCall = async (accessToken: string) => {
+export const modelHubCall = async (accessToken: string, teamId?: string) => {
   /**
    * Get all models on proxy
    */
   try {
-    const data = await apiClient.get(`/model_group/info`, { accessToken });
+    const data = await apiClient.get(`/model_group/info`, {
+      accessToken,
+      query: teamId ? { team_id: teamId } : undefined,
+    });
     return data;
     // Handle success - you might want to update some state or UI based on the created key
   } catch (error) {
@@ -1852,7 +1873,7 @@ export const deleteAllowedIP = async (accessToken: string, ip: string) => {
 
 export const updateUsefulLinksCall = async (
   accessToken: string,
-  useful_links: Record<string, string | { url: string; index: number }>,
+  useful_links: Record<string, string | { url: unknown; index: number }>,
 ) => {
   try {
     return await apiClient.post(`/model_hub/update_useful_links`, {
@@ -1897,7 +1918,7 @@ export const modelAvailableCall = async (
 
 export const userFilterUICall = async (accessToken: string, params: URLSearchParams) => {
   try {
-    return await apiClient.get(`/user/filter/ui`, {
+    return await apiClient.get<components["schemas"]["LiteLLM_UserTableFiltered"][]>(`/user/filter/ui`, {
       accessToken,
       query: {
         user_email: params.get("user_email") || undefined,
@@ -1928,6 +1949,7 @@ interface UiSpendLogsParams {
   span_type?: string;
   /** Filter by model name (e.g. "gpt-4") */
   model?: string;
+  model_group?: string;
   /** Filter by model ID (litellm model deployment id) */
   model_id?: string;
   key_alias?: string;
@@ -1950,6 +1972,7 @@ interface UiSpendLogsCallOptions {
   page?: number;
   page_size?: number;
   params?: UiSpendLogsParams;
+  signal?: AbortSignal;
 }
 
 export const uiSpendLogsCall = async ({
@@ -1959,6 +1982,7 @@ export const uiSpendLogsCall = async ({
   page = 1,
   page_size = 50,
   params = {},
+  signal,
 }: UiSpendLogsCallOptions) => {
   try {
     // Construct base URL
@@ -1993,6 +2017,7 @@ export const uiSpendLogsCall = async ({
         [globalLitellmHeaderName]: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
       },
+      signal,
     });
 
     if (!response.ok) {
@@ -2523,7 +2548,7 @@ export const keyUpdateCall = async (
   formValues: Record<string, any>, // Assuming formValues is an object
 ) => {
   try {
-    if (formValues.model_tpm_limit) {
+    if (typeof formValues.model_tpm_limit === "string" && formValues.model_tpm_limit) {
       // if there's an exception JSON.parse, show it in the message
       try {
         formValues.model_tpm_limit = JSON.parse(formValues.model_tpm_limit);
@@ -2532,7 +2557,7 @@ export const keyUpdateCall = async (
       }
     }
 
-    if (formValues.model_rpm_limit) {
+    if (typeof formValues.model_rpm_limit === "string" && formValues.model_rpm_limit) {
       // if there's an exception JSON.parse, show it in the message
       try {
         formValues.model_rpm_limit = JSON.parse(formValues.model_rpm_limit);
@@ -4386,6 +4411,7 @@ export const createGuardrailCall = async (accessToken: string, guardrailData: an
       headers: {
         [globalLitellmHeaderName]: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
+        Accept: "application/json",
       },
       body: JSON.stringify({
         guardrail: guardrailData,
@@ -5872,6 +5898,7 @@ export const applyGuardrail = async (
   language?: string | null,
   entities?: string[] | null,
   metadata?: Record<string, unknown> | null,
+  images?: readonly string[] | null,
 ) => {
   try {
     const url = proxyBaseUrl ? `${proxyBaseUrl}/guardrails/apply_guardrail` : `/guardrails/apply_guardrail`;
@@ -5891,6 +5918,10 @@ export const applyGuardrail = async (
 
     if (metadata != null) {
       requestBody.metadata = metadata;
+    }
+
+    if (images && images.length > 0) {
+      requestBody.images = images;
     }
 
     const response = await fetch(url, {
@@ -7007,6 +7038,16 @@ export const withdrawSkillSubmission = (
 
 export const getSkillScan = (accessToken: string, id: string): Promise<components["schemas"]["SkillScanResponse"]> =>
   apiClient.get(`/skill-hub/submissions/${encodeURIComponent(id)}/scan`, { accessToken });
+
+export const scanDraftSkill = (accessToken: string, source: File | string) => {
+  const body = new FormData();
+  if (typeof source === "string") body.append("source", source);
+  else body.append("file", source);
+  return apiClient.post<components["schemas"]["SkillScanReport"]>("/skill-hub/skills/scan", {
+    accessToken,
+    rawBody: body,
+  });
+};
 
 export const startSkillScan = (accessToken: string, id: string): Promise<components["schemas"]["SkillScanResponse"]> =>
   apiClient.post(`/skill-hub/submissions/${encodeURIComponent(id)}/scan`, { accessToken });

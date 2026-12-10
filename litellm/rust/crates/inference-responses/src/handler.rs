@@ -37,6 +37,8 @@ pub(super) async fn execute(
             AuthScheme::Credential { secret, .. } => Some(secret.clone()),
             _ => None,
         },
+        host_transport: false,
+        prompt_cache: Default::default(),
     };
     let body = config.transform_responses_api_request(
         &identity.model,
