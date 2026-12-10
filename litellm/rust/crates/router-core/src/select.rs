@@ -299,9 +299,8 @@ fn without_batch_only_deployments(
         .collect()
 }
 
-/// An upstream object (a video, a vector store file, a realtime call) lives on the account of the
-/// deployment that created it, which is the only one that can answer a call on it, so cooldowns,
-/// health checks and tags never drop that deployment from `pool`.
+/// Only the deployment that created an upstream object (a video, a vector store file, or a realtime
+/// call) can answer a call on it, so cooldowns, health checks, and tags never drop it from `pool`.
 fn keeping_pinned(
     request: &RouterRequest,
     pool: &[Arc<Deployment>],
