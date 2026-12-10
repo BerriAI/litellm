@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import itertools
 import json
 import re
@@ -30,6 +31,8 @@ from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    EXACT_CACHE_NO_PARTITION,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
@@ -304,6 +307,11 @@ LITELLM_TRACE_CONTROL_METADATA_FIELDS: Final = frozenset(
         "trace_version",
     }
 )
+
+
+def _exact_cache_partition_digest(tenant: tuple[str | None, ...]) -> str:
+    return hashlib.sha256(json.dumps(tenant).encode("utf-8")).hexdigest()
+
 
 _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "weights",
@@ -2350,8 +2358,13 @@ async def add_litellm_data_to_request(
     )
 
     # Header mappings can overwrite user_id below; the key/JWT identity is the only
-    # one allowed to load per-user provider credentials.
+    # one allowed to load per-user provider credentials or choose the cache partition.
     authenticated_user_id: Final = user_api_key_dict.user_id
+    exact_cache_partition: Final = (
+        None
+        if litellm.cache is None
+        else LiteLLMProxyRequestSetup.get_configured_exact_cache_partition(user_api_key_dict, proxy_config)
+    )
     user_api_key_dict = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
         general_settings, user_api_key_dict, _headers
     )
@@ -2496,6 +2509,10 @@ async def add_litellm_data_to_request(
         user_api_key_dict=user_api_key_dict,
         _metadata_variable_name=_metadata_variable_name,
     )
+    if exact_cache_partition is not None:
+        data[_metadata_variable_name][EXACT_CACHE_PARTITION_METADATA_KEY] = (  # rebind-ok: data is an out-param
+            exact_cache_partition
+        )
     data[_metadata_variable_name]["litellm_api_version"] = version
 
     if general_settings is not None:

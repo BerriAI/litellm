@@ -111,6 +111,14 @@ def _request_message_count(kwargs: Mapping[str, object]) -> int:
     return sum(1 for item in items if _is_conversation_item(item))
 
 
+def stamped_exact_cache_partition(request: object) -> str | None:
+    """The exact-cache partition the proxy stamped on ``request`` metadata, or ``None`` when none was stamped."""
+    fields: Final = as_str_mapping(request) or {}
+    buckets: Final = (as_str_mapping(fields.get(name)) for name in ("litellm_metadata", "metadata"))
+    partitions: Final = (bucket.get(EXACT_CACHE_PARTITION_METADATA_KEY) for bucket in buckets if bucket is not None)
+    return next((partition for partition in partitions if isinstance(partition, str)), None)
+
+
 class Cache:
     def __init__(
         self,
@@ -393,6 +401,28 @@ class Cache:
         )
         return "".join(f"{field}: {value}" for field, value in scope_values if value is not None)
 
+    def scoped_cache_key(self, cache_key: str, kwargs: Mapping[str, object]) -> str:
+        """Place ``cache_key`` inside the exact-cache partition stamped on ``kwargs``.
+
+        Every key in a partition ends with ``:<partition>``, so a key the caller chose, or one already scoped,
+        stays in the caller's own partition. Semantic caches and unstamped requests keep ``cache_key`` as is.
+        """
+        partition: Final = None if self._is_semantic_cache() else stamped_exact_cache_partition(kwargs)
+        if partition is None or cache_key.endswith(f":{partition}"):
+            return cache_key
+        return f"{cache_key}:{partition}"
+
+    def _exact_cache_withheld(self, kwargs: Mapping[str, object]) -> bool:
+        return stamped_exact_cache_partition(kwargs) == EXACT_CACHE_NO_PARTITION and not self._is_semantic_cache()
+
+    def resolve_cache_key(self, kwargs: Mapping[str, object]) -> object:
+        if self._exact_cache_withheld(kwargs):
+            return None
+        if "cache_key" not in kwargs:
+            return self.get_cache_key(**kwargs)
+        caller_key: Final = kwargs["cache_key"]
+        return caller_key if caller_key is None else self.scoped_cache_key(str(caller_key), kwargs)
+
     def get_cache_key(self, **kwargs: object) -> str:
         """
         Get the cache key for the given arguments.
@@ -409,7 +439,7 @@ class Cache:
         preset_cache_key: Final = self.get_preset_cache_key_from_kwargs(**kwargs)
         if preset_cache_key is not None:
             verbose_logger.debug("\nReturning preset cache key: %s", preset_cache_key)
-            return preset_cache_key
+            return self.scoped_cache_key(str(preset_cache_key), kwargs)
 
         combined_kwargs: Final = ModelParamHelper.get_all_llm_api_params()
         is_semantic_cache: Final = self._is_semantic_cache()
@@ -675,10 +705,7 @@ class Cache:
             if self.should_use_cache(**kwargs) is not True:
                 return
             with response_cache_phase("get"):
-                if "cache_key" in kwargs:
-                    cache_key = kwargs["cache_key"]
-                else:
-                    cache_key = self.get_cache_key(**kwargs)
+                cache_key = self.resolve_cache_key(kwargs)
                 if cache_key is not None:
                     cache_control_args: Final[DynamicCacheControl] = kwargs.get("cache", {})
                     max_age = cache_control_args.get("s-maxage") or cache_control_args.get("s-max-age") or float("inf")
@@ -708,10 +735,7 @@ class Cache:
                 return
 
             with response_cache_phase("get"):
-                if "cache_key" in kwargs:
-                    cache_key = kwargs["cache_key"]
-                else:
-                    cache_key = self.get_cache_key(**kwargs)
+                cache_key = self.resolve_cache_key(kwargs)
                 if cache_key is not None:
                     cache_control_args: Final = kwargs.get("cache", {})
                     max_age: Final = cache_control_args.get(
@@ -731,10 +755,7 @@ class Cache:
         Common implementation across sync + async add_cache functions
         """
         try:
-            if "cache_key" in kwargs:
-                cache_key = kwargs["cache_key"]
-            else:
-                cache_key = self.get_cache_key(**kwargs)
+            cache_key = self.resolve_cache_key(kwargs)
             if cache_key is not None:
                 if isinstance(result, BaseModel):
                     result = result.model_dump_json(exclude_unset=True)
@@ -1003,6 +1024,8 @@ class Cache:
         If cache is default_off then this is only true when user has opted in to use cache
         Always False once the request carries more than `max_messages` messages
         """
+        if self._exact_cache_withheld(kwargs):
+            return False
         if self.max_messages is not None and _request_message_count(kwargs) > self.max_messages:
             return False
         if self.mode == CacheMode.default_on:
