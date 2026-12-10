@@ -656,7 +656,18 @@ def realtime_ssl_for_url(url: str) -> bool | str | ssl.SSLContext | None:
     return unverified
 
 
-_KEY_PARAM_VALUE: Final = re.compile(r"(key=)[^&\s\"'\\<>#]*")
+_KEY_PARAM_VALUE: Final = re.compile(
+    r"""
+    (key=[ \t]*)
+    (?:
+        '[^'"\\\n]*'
+      | \\"[^"\\\n]*\\"
+      | "(?![\s,:}\]])[^"\\\n]*"
+      | (?:'|\\")?[^&\s"'\\<>#]*
+    )
+    """,
+    re.VERBOSE,
+)
 _URL_KEY_PARAM_VALUE: Final = re.compile(r"(key=)[^&#]*")
 
 
@@ -670,11 +681,16 @@ def _mask_url(url: str) -> str:
     return _URL_KEY_PARAM_VALUE.sub(r"\1[REDACTED_API_KEY]", url)
 
 
-def decode_error_body(body: bytes, response: httpx.Response) -> str:
+def _decode_as_declared(body: bytes, response: httpx.Response) -> str | None:
     try:
         return body.decode(response.charset_encoding or "utf-8")
     except (LookupError, UnicodeError):
-        return body.decode("utf-8", errors="replace")
+        return None
+
+
+def decode_error_body(body: bytes, response: httpx.Response) -> str:
+    declared: Final = _decode_as_declared(body, response)
+    return body.decode("utf-8", errors="replace") if declared is None else declared
 
 
 def _safe_get_response_text(response: httpx.Response) -> str:
@@ -852,7 +868,12 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         except Exception:
             response_content = b""
 
-        rewrite_charset: Final = text is not None and not _declares_utf8(original_error.response)
+        rebuilt_content: Final = (
+            text.encode("utf-8")
+            if text is not None and _decode_as_declared(response_content, original_error.response) != text
+            else None
+        )
+        rewrite_charset: Final = rebuilt_content is not None and not _declares_utf8(original_error.response)
         response_headers: Final = {
             k: _with_utf8_charset(v) if rewrite_charset and k.lower() == "content-type" else v
             for k, v in original_error.response.headers.items()
@@ -879,7 +900,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
             # exception_mapping_utils) hits `RuntimeError: .request not set`.
             response=httpx.Response(
                 status_code=original_error.response.status_code,
-                content=response_content if text is None else text.encode("utf-8"),
+                content=response_content if rebuilt_content is None else rebuilt_content,
                 headers=response_headers,
                 request=masked_request,
             ),

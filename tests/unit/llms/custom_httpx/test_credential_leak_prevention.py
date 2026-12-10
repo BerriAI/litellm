@@ -383,12 +383,17 @@ class TestStreamErrorBodyIsText:
 
     @pytest.mark.parametrize("stream", [True, False])
     @pytest.mark.parametrize(
-        ("charset", "wire_encoding"), [("latin-1", "latin-1"), ("punycode", "utf-8"), ("utf-32", "utf-8")]
+        ("charset", "wire_encoding", "message"),
+        [
+            ("latin-1", "latin-1", "Café quota for key=LEAKED_KEY"),
+            ("punycode", "utf-8", "Café quota"),
+            ("utf-32", "utf-8", "Café quota"),
+        ],
     )
     def test_rebuilt_body_is_utf8_whatever_charset_upstream_declares(
-        self, stream: bool, charset: str, wire_encoding: str
+        self, stream: bool, charset: str, wire_encoding: str, message: str
     ):
-        body = '{"error":{"code":429,"message":"Café quota"}}'
+        body = json.dumps({"error": {"code": 429, "message": message}}, ensure_ascii=False)
         request = httpx.Request("POST", "https://example.com/v1/models")
         response = httpx.Response(
             503,
@@ -403,7 +408,24 @@ class TestStreamErrorBodyIsText:
         err = exc_info.value
         assert err.response.headers["content-type"] == "application/json; charset=utf-8"
         assert err.response.text == err.text
-        assert json.loads(err.response.content)["error"]["message"] == "Café quota"
+        assert "LEAKED_KEY" not in err.response.text
+        assert json.loads(err.response.content)["error"]["message"].startswith("Café quota")
+
+    @pytest.mark.parametrize("stream", [True, False])
+    def test_a_body_with_nothing_to_mask_keeps_the_upstream_bytes_and_headers(self, stream: bool):
+        content = '{"error":{"code":429,"message":"Café quota"}}'.encode("latin-1")
+        content_type = "application/json; charset=iso-8859-1; profile=x"
+        request = httpx.Request("POST", "https://example.com/v1/models")
+        response = httpx.Response(503, request=request, content=content, headers={"content-type": content_type})
+        orig = httpx.HTTPStatusError(message="Server error", request=request, response=response)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=stream)
+
+        err = exc_info.value
+        assert err.response.content == content
+        assert err.response.headers["content-type"] == content_type
+        assert err.response.headers["content-length"] == str(len(content))
+        assert err.response.text == err.text
 
     def test_rebuilt_response_keeps_a_utf8_content_type_as_sent(self):
         request = httpx.Request("POST", "https://example.com/v1/models")
@@ -416,6 +438,37 @@ class TestStreamErrorBodyIsText:
 
         assert exc_info.value.response.headers["content-type"] == "application/json"
         assert exc_info.value.response.text == self.body
+
+
+class TestEchoedKeyMasking:
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize(
+        "echoed",
+        ["api_key='SECRET_VALUE'", 'api_key="SECRET_VALUE"', "api_key= SECRET_VALUE", "api_key='SECRET_VALUE"],
+    )
+    def test_a_quoted_or_spaced_key_value_is_masked(self, stream: bool, echoed: str):
+        orig = _make_httpx_status_error(body=f"Invalid credentials: {echoed} was rejected")
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=stream)
+
+        err = exc_info.value
+        assert "SECRET_VALUE" not in err.text
+        assert "SECRET_VALUE" not in err.response.text
+        assert err.text.endswith(" was rejected")
+
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize(
+        "message", ['bad api_key=\\"SECRET_VALUE\\" given', "bad api_key='SECRET_VALUE' given", "missing key="]
+    )
+    def test_masking_a_key_inside_a_json_body_keeps_it_parseable(self, stream: bool, message: str):
+        body = f'{{"error": {{"message": "{message}", "code": 429}}}}'
+        orig = _make_httpx_status_error(status_code=503, body=body)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=stream)
+
+        parsed = json.loads(exc_info.value.response.text)
+        assert "SECRET_VALUE" not in parsed["error"]["message"]
+        assert parsed["error"]["code"] == 429
 
 
 class TestRequestUrlKeyMasking:
