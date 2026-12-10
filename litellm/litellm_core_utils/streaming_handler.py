@@ -3348,7 +3348,7 @@ class CustomStreamWrapper:
             litellm.stream_chunk_builder(
                 chunks=(
                     [chunk.model_copy(update={"usage": None}) for chunk in self.chunks]
-                    if self.custom_llm_provider == "cached_response"
+                    if self.replays_a_cached_reply
                     else self.chunks
                 ),
                 messages=self.messages if isinstance(self.messages, list) else None,
