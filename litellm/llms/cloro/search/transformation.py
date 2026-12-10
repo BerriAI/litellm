@@ -1,7 +1,7 @@
 """
 cloro Google Search API.
 Endpoint: POST https://api.cloro.dev/v1/monitor/google
-Docs: https://cloro.dev/docs/api-reference/endpoint/monitor-google?utm_source=litellm&utm_medium=byok
+Docs: https://cloro.com/docs/api-reference/endpoint/monitor-google?utm_source=litellm&utm_medium=byok
 """
 
 from __future__ import annotations
