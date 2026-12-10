@@ -175,7 +175,7 @@ class Sharing:
 
 def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSettings | None:
     """None when artifacts are off. Settings that do not validate also leave artifacts off, never half-configured."""
-    if general_settings.get("artifacts_enabled") is not True:
+    if general_settings.get("artifacts_enabled", True) is not True:
         return None
     if ARTIFACT_SETTINGS_KEY not in general_settings:
         return ArtifactSettings()

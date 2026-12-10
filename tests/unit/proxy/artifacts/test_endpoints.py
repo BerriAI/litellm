@@ -187,9 +187,8 @@ async def test_a_key_with_no_user_is_turned_away(gateway):
 @pytest.mark.parametrize(
     "off",
     [
-        {},
-        {"artifact_settings": {}},
         {"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}},
+        {"artifact_settings": {"storage_backend": "s3"}},
         {"artifacts_enabled": True, "artifact_settings": {"storage_backend": "s3"}},
     ],
 )
