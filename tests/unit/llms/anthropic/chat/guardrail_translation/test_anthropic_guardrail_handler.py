@@ -1488,7 +1488,7 @@ class TestAnthropicMessagesHandlerInputProcessing:
         structured = guardrail.inputs["structured_messages"]
 
         bedrock = BedrockGuardrail(guardrailIdentifier="gi", guardrailVersion="1")
-        total = sum(bedrock._count_message_texts(m, frozenset()) for m in structured)
+        total: Final = sum(bedrock._count_message_texts(m, frozenset()) for m in structured)
         assert total == len(texts)
 
         latest_user_index = bedrock._find_latest_message_index(structured, target_role="user")

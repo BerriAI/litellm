@@ -1963,7 +1963,7 @@ async def test_tool_reference_beside_redacted_text_still_loads_its_tool() -> Non
     }
 
     async with _guardrail_redacting("078-05-1120", "<US_SSN>") as guardrail:
-        result = await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+        result: Final = await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
 
     tool_result: Final = cast(list, cast(list, result["messages"])[2]["content"])[0]
     assert tool_result["content"] == [
