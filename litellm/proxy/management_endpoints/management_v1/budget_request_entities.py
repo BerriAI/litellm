@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import chain
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from uuid import uuid4
@@ -43,6 +44,7 @@ class BudgetRow(BaseModel):
     model_tpm_limit: JsonValue = None
     model_rpm_limit: JsonValue = None
     budget_duration: str | None = None
+    budget_reset_at: datetime | None = None
     budget_limits: JsonValue = None
     cap_policy: str | None = None
     allowed_models: tuple[str, ...] = ()
@@ -236,6 +238,7 @@ async def _clone_budget_with_max(
         "model_tpm_limit": source.model_tpm_limit,
         "model_rpm_limit": source.model_rpm_limit,
         "budget_duration": source.budget_duration,
+        "budget_reset_at": source.budget_reset_at,
         "budget_limits": source.budget_limits,
         "cap_policy": source.cap_policy,
         "allowed_models": list(source.allowed_models),
@@ -255,14 +258,14 @@ async def _current_max_budget(db: "PrismaTransaction", entity_type: EntityType, 
 
 
 def _inline_budget_updates(budget: BudgetRow) -> Mapping[str, object]:
-    raw: Final[Mapping[str, object]] = {
-        "max_budget": budget.max_budget,
+    optional: Final[Mapping[str, object]] = {
         "rpm_limit": budget.rpm_limit,
         "tpm_limit": budget.tpm_limit,
         "budget_duration": budget.budget_duration,
+        "budget_reset_at": budget.budget_reset_at,
         "model_max_budget": budget.model_max_budget,
     }
-    return {k: v for k, v in raw.items() if v is not None}
+    return {"max_budget": budget.max_budget, **{k: v for k, v in optional.items() if v is not None}}
 
 
 async def load_budget_max_budgets(db: "PrismaTransaction", budget_ids: frozenset[str]) -> Mapping[str, float | None]:
@@ -302,6 +305,12 @@ async def _load_membership_rows(
     return tuple((entity, by_pair[pair]) for entity, pair in pairs.items() if pair in by_pair)
 
 
+def _resolve_current_cap(entity_type: EntityType, row: EntityRow, caps: Mapping[str, float | None]) -> float | None:
+    if row.budget_id is not None and (entity_type in ("team_member", "organization") or row.max_budget is None):
+        return caps.get(row.budget_id)
+    return row.max_budget
+
+
 async def load_current_budget_figures(
     db: "PrismaTransaction",
     entities: tuple[Entity, ...],
@@ -316,10 +325,7 @@ async def load_current_budget_figures(
     rows: Final = tuple(chain.from_iterable((*batches, await _load_membership_rows(db, entities))))
     budget_ids: Final = frozenset(row.budget_id for _, row in rows if row.budget_id is not None) | extra_budget_ids
     caps: Final = await load_budget_max_budgets(db, budget_ids)
-    figures: Final = {
-        entity: (row.max_budget if row.budget_id is None else caps.get(row.budget_id), row.spend)
-        for entity, row in rows
-    }
+    figures: Final = {entity: (_resolve_current_cap(entity.type, row, caps), row.spend) for entity, row in rows}
     return figures, caps
 
 
