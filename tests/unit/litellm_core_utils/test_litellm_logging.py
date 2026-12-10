@@ -19008,3 +19008,7 @@ def test_litellm_logging_still_rejects_unknown_attributes() -> None:
 
     with pytest.raises(AttributeError, match="not_a_logging_name"):
         getattr(logging_module, "not_a_logging_name")
+
+
+def test_dir_of_litellm_logging_lists_every_integration_loaded_on_first_use() -> None:
+    assert set(litellm_logging._LAZY_INTEGRATION_MODULES) <= set(dir(litellm_logging))

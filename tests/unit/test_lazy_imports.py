@@ -167,3 +167,27 @@ def test_import_litellm_loads_no_vendor_logging_integration_until_its_callback_i
     assert loaded["vendor_modules"] > 0
     assert loaded["loaded_at_import"] == []
     assert loaded["loaded_after_first_use"] == ["litellm.integrations.openmeter"]
+
+
+def test_vendor_integration_submodule_is_reachable_as_an_attribute_after_a_bare_import_litellm():
+    result: Final = run_child_interpreter(
+        "import sys, litellm\n"
+        "assert 'litellm.integrations.openmeter' not in sys.modules\n"
+        "print(litellm.integrations.openmeter.OpenMeterLogger.__name__)\n"
+        "print(hasattr(litellm.integrations, 'no_such_integration'))\n",
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-2:] == ["OpenMeterLogger", "False"]
+
+
+def test_disable_lazy_loading_loads_every_vendor_logging_integration_at_import():
+    result: Final = run_child_interpreter(
+        "import json, sys, litellm\n"
+        "from litellm.litellm_core_utils import litellm_logging\n"
+        "print(json.dumps(sorted(set(litellm_logging._LAZY_INTEGRATION_MODULES.values()) - set(sys.modules))))\n",
+        env={**os.environ, "LITELLM_DISABLE_LAZY_LOADING": "1"},
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == []

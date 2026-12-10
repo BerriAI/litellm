@@ -10017,6 +10017,15 @@ def __getattr__(name: str) -> object:
     return getattr(importlib.import_module(module_name), name)
 
 
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_LAZY_INTEGRATION_MODULES})
+
+
+def load_lazy_integrations() -> None:
+    for module_name in frozenset(_LAZY_INTEGRATION_MODULES.values()):
+        _ = importlib.import_module(module_name)
+
+
 # integration helper function
 def modify_integration(integration_name: object, integration_params: Mapping[str, str]):
     global supabaseClient
