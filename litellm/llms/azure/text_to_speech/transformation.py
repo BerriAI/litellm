@@ -95,14 +95,13 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
             api_base or litellm_params_dict.get("api_base") or litellm.api_base or get_secret_str("AZURE_API_BASE")
         )
 
+        from litellm.litellm_core_utils.call_kwargs import optional_str
+        from litellm.llms.azure.common_utils import resolve_azure_api_key
+
         # Resolve api_key from multiple sources (Azure-specific)
-        api_key = (
-            api_key
-            or litellm_params_dict.get("api_key")
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret_str("AZURE_OPENAI_API_KEY")
-            or get_secret_str("AZURE_API_KEY")
+        api_key = resolve_azure_api_key(
+            api_key or optional_str(litellm_params_dict.get("api_key")),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # litellm_params_dict is untyped dict
+            litellm_params_dict,  # pyright: ignore[reportUnknownArgumentType]  # litellm_params_dict is untyped dict
         )
 
         # Convert voice to string if it's a dict (for Azure AVA, voice must be a string)

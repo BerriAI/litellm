@@ -505,3 +505,75 @@ def test_transcription_sends_the_entra_token_only_as_the_bearer_header(respx_moc
     request: Final = route.calls.last.request
     assert request.headers["Authorization"] == "Bearer entra-token"
     assert b"entra-token" not in request.content
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_azure_ai_embedding_prefers_deployment_entra_over_ambient_azure_ai_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.setenv("AZURE_AI_API_KEY", "ambient-foundry-key")
+    route: Final = respx_mock.post(url__startswith="https://example-resource.services.ai.azure.com").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "embed-v-4-0",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "usage": {"prompt_tokens": 2, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.embedding(
+        model="azure_ai/embed-v-4-0",
+        input=["hello"],
+        api_base="https://example-resource.services.ai.azure.com/models",
+        azure_ad_token="entra-token",
+    )
+
+    request: Final = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer entra-token"
+    assert "api-key" not in request.headers
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_azure_ai_responses_prefers_deployment_entra_over_ambient_azure_ai_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.setenv("AZURE_AI_API_KEY", "ambient-foundry-key")
+    route: Final = respx_mock.post(url__startswith="https://example-resource.services.ai.azure.com").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "resp_test",
+                "object": "response",
+                "created_at": 1700000000,
+                "status": "completed",
+                "model": "gpt-4.1",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.responses(
+        model="azure_ai/gpt-4.1",
+        input="hi",
+        api_base="https://example-resource.services.ai.azure.com",
+        azure_ad_token="entra-token",
+    )
+
+    request: Final = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer entra-token"
+    assert "api-key" not in request.headers
+
