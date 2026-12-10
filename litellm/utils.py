@@ -9067,11 +9067,6 @@ def validate_environment(
                 keys_in_environment = True  # rebind-ok: same flag rebinding every sibling provider branch does
             else:
                 missing_keys.append("NADIR_API_KEY")
-        elif custom_llm_provider == "baseten":
-            if "BASETEN_API_KEY" in os.environ:
-                keys_in_environment = True
-            else:
-                missing_keys.append("BASETEN_API_KEY")
         elif custom_llm_provider == "xai":
             if "XAI_API_KEY" in os.environ:
                 keys_in_environment = True
