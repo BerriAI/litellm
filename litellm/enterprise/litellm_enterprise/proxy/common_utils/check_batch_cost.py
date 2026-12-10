@@ -78,6 +78,13 @@ TERMINAL_MANAGED_OBJECT_STATUSES: Final[Tuple[str, ...]] = (
 
 UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
 
+# A batch the provider cancelled or failed part way through still produced an output file
+# for the request lines that did complete, so it has spend to attribute. The primary query
+# can select it because batch_processed=False retires the row once billed. The fallback
+# query has no such column, so there the stored status is the only retirement signal and
+# cancelled or failed stay excluded, or a billed row is selected again on every cycle.
+UNBILLED_PICKUP_EXCLUDED_STATUSES: Final[Tuple[str, ...]] = ("expired", "stale_expired")
+
 
 class _ReadableFileContent(Protocol):
     async def read(self) -> bytes: ...
@@ -185,12 +192,9 @@ class CheckBatchCost:
                 "file_purpose": "batch",
                 "status": {
                     "not_in": [
-                        "failed",
-                        "expired",
-                        "cancelled",
+                        *UNPOLLED_BATCH_STATUSES,
                         "complete",
                         "completed",
-                        "stale_expired",
                     ]
                 },
             },
@@ -1228,7 +1232,7 @@ class CheckBatchCost:
                         **self._polled_unified_ids(),
                         "file_purpose": "batch",
                         "batch_processed": False,
-                        "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},
+                        "status": {"not_in": list(UNBILLED_PICKUP_EXCLUDED_STATUSES)},
                     },
                 )
                 self.batch_processed_support_confirmed = True
