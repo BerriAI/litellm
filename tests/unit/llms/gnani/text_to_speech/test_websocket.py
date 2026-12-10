@@ -20,7 +20,7 @@ from litellm.llms.gnani.text_to_speech.websocket import (
 @pytest.mark.parametrize("container", ("raw", "wav", "mp3", "ogg", "mulaw", "alaw"))
 def test_native_audio_options_and_omitted_defaults_reach_the_provider(model: str, container: str) -> None:
     body: Final = {
-        "text": "Hello [laughing] नमस्ते",
+        "text": "Hello <giggle> नमस्ते",
         "voice": "Native voice",
         "audio_config": {"container": container, "sample_rate": 16000, "num_channels": 1, "sample_width": 2},
     }
@@ -68,7 +68,7 @@ def test_text_limit_counts_unicode_characters_and_tags() -> None:
     text: Final = "अ" * 2048
     accepted: Final = synthesis_request(json.dumps({"text": text, "voice": "alloy"}), "speech", "gnani/timbre-v3.0")
     refused: Final = synthesis_request(
-        json.dumps({"text": text + "[laughing]", "voice": "alloy"}), "speech", "gnani/timbre-v3.0"
+        json.dumps({"text": text + "<giggle>", "voice": "alloy"}), "speech", "gnani/timbre-v3.0"
     )
     assert isinstance(accepted, SynthesisRequest)
     assert accepted.text == text
