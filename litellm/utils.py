@@ -2827,17 +2827,13 @@ def client(original_function):
                     and not is_completion_litellm_router_call
                     and not is_agentic_followup_failure(e)
                     and not is_resent_failure(e)
+                    and isinstance(e, (openai.APIError, openai.Timeout, openai.APIConnectionError))
                 ):  # only enter this if call is not from litellm router/proxy. router has it's own logic for retrying
-                    if (
-                        isinstance(e, openai.APIError)
-                        or isinstance(e, openai.Timeout)
-                        or isinstance(e, openai.APIConnectionError)
-                    ):
-                        kwargs["num_retries"] = num_retries
-                        if importlib.util.find_spec("tenacity") is not None:
-                            return litellm.completion_with_retries(*args, **kwargs)
-                        verbose_logger.warning(_SYNC_RETRIES_NEED_TENACITY)
-                elif (
+                    kwargs["num_retries"] = num_retries
+                    if importlib.util.find_spec("tenacity") is not None:
+                        return litellm.completion_with_retries(*args, **kwargs)
+                    verbose_logger.warning(_SYNC_RETRIES_NEED_TENACITY)
+                if (
                     isinstance(e, litellm.exceptions.ContextWindowExceededError)
                     and context_window_fallback_dict
                     and model in context_window_fallback_dict

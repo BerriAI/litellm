@@ -13130,6 +13130,45 @@ def test_sync_retries_without_tenacity_raise_the_provider_error(
     ]
 
 
+def test_sync_retries_without_tenacity_still_use_the_context_window_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setitem(sys.modules, "tenacity", None)
+    with respx.mock as upstream:
+        upstream.post("https://openai-test.invalid/v1/chat/completions", json__model="small-model").respond(
+            400,
+            json={
+                "error": {
+                    "message": "This model's maximum context length is 10 tokens.",
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                }
+            },
+        )
+        upstream.post("https://openai-test.invalid/v1/chat/completions", json__model="big-model").respond(
+            200,
+            json={
+                "id": "chatcmpl-fallback",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "big-model",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+        response: Final = litellm.completion(
+            model="openai/small-model",
+            messages=[{"role": "user", "content": "ping"}],
+            api_key="test-key",
+            api_base="https://openai-test.invalid/v1",
+            context_window_fallback_dict={"openai/small-model": "openai/big-model"},
+            num_retries=1,
+            max_retries=0,
+        )
+    assert response.choices[0].message.content == "pong"
+
+
 @pytest.mark.asyncio
 async def test_async_responses_still_retries_provider_server_errors(monkeypatch):
     monkeypatch.setattr(litellm, "num_retries", None)
