@@ -769,12 +769,20 @@ def _merge_cost_entries(base: Mapping[str, object], override: Mapping[str, objec
     return MappingProxyType({key: _merge_cost_value(base.get(key), override.get(key)) for key in keys})
 
 
+def _shallow_merge_cost_entries(base: Mapping[str, object], override: Mapping[str, object]) -> Mapping[str, object]:
+    merged: Final = {
+        **{k: v for k, v in base.items() if v is not None},
+        **{k: v for k, v in override.items() if v is not None},
+    }
+    return MappingProxyType(merged)
+
+
 def _deployment_has_explicit_positive_cost(deployment: DeploymentTypedDict) -> bool:
     if _prices_tokens_above_zero(_deployment_rate_card(deployment)):
         return True
     litellm_params: Final = deployment["litellm_params"]
     model_info: Final = as_str_mapping(deployment.get("model_info")) or _EMPTY_COST_ENTRY
-    effective_entry: Final = _merge_cost_entries(model_info, litellm_params)
+    effective_entry: Final = _shallow_merge_cost_entries(model_info, litellm_params)
     if _entry_has_priced_metric(effective_entry, ignore_keys=_QUERY_PRICE_KEYS):
         return True
     model_id: Final = model_info.get("id")

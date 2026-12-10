@@ -933,3 +933,28 @@ class TestUnmappedModelBudgetEnforcement:
         )
 
         assert model_has_no_cost_mapping(model="free-tiered-model", llm_router=router) is False
+
+    def test_litellm_params_zero_clip_table_replaces_model_info_paid_clip_table(self) -> None:
+        """litellm_params.output_cost_per_video_clip replaces model_info's clip table wholesale, matching registration."""
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "free-clip-override-model",
+                    "litellm_params": {
+                        "model": "ollama/llama2",
+                        "api_base": "http://localhost:11434",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                        "output_cost_per_video_clip": {"5s": {"720p": 0.0}},
+                    },
+                    "model_info": {
+                        "id": "free-clip-override-id",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                        "output_cost_per_video_clip": {"5s": {"1080p": 0.25}},
+                    },
+                }
+            ]
+        )
+
+        assert is_model_cost_zero(model="free-clip-override-model", llm_router=router) is True
