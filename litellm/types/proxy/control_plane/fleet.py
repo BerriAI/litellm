@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeAlias
 
 from pydantic import ConfigDict, Field, model_validator
 from typing_extensions import Self
@@ -144,8 +144,8 @@ class FleetReleased(LiteLLMBaseModel):
     remaining: tuple[str, ...]
 
 
-FleetDriftKind = Literal["team", "model", "key"]
-FleetDriftState = Literal["in_sync", "drifted", "missing", "pending", "error", "unmanaged"]
+FleetDriftKind: TypeAlias = Literal["team", "model", "key"]
+FleetDriftState: TypeAlias = Literal["in_sync", "drifted", "missing", "pending", "error", "unmanaged"]
 
 
 class FleetDriftItem(LiteLLMBaseModel):

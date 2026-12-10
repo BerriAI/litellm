@@ -40,7 +40,7 @@ class Fleet:
             if service.kind.label in kinds
         )
         gathered: Final = await asyncio.gather(*(service.drift(principal, dataplanes) for service in services))
-        misses: Final = tuple(miss for result in gathered for miss in result.missed)
+        misses: Final = tuple(miss for result in gathered for miss in result.missed)  # comprehension-ok: flatten
         if misses and not any(result.reached for result in gathered):
             raise ControlPlaneException(service_unavailable(f"No dataplane answered: {describe_missed(misses)}"))
         missed: Final = {miss.dataplane.id: miss.reason for miss in misses}
