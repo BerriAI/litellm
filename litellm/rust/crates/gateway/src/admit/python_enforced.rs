@@ -78,10 +78,9 @@ impl PythonEnforced {
                 settings.maximum_daily_tag_spend_retention_period,
                 Some(Some(_))
             ),
-            Self::DailySpendRetentionPeriod => matches!(
-                settings.maximum_daily_spend_retention_period,
-                Some(Some(_))
-            ),
+            Self::DailySpendRetentionPeriod => {
+                matches!(settings.maximum_daily_spend_retention_period, Some(Some(_)))
+            }
             Self::SpendLogsSize => matches!(settings.maximum_spend_logs_size, Some(Some(_))),
         }
     }
