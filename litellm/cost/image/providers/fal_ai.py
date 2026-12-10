@@ -201,7 +201,10 @@ def _passthrough_cost_per_image(entry: Mapping[str, object], request_body: Mappi
 
 
 def _passthrough_entry(model: str) -> Mapping[str, object] | None:
-    return _entry(f"{litellm.LlmProviders.FAL_AI.value}/{model}")
+    entry: Final = _entry(f"{litellm.LlmProviders.FAL_AI.value}/{model}")
+    metadata: Final = None if entry is None else entry.get("metadata")
+    names_another_endpoint: Final = isinstance(metadata, Mapping) and metadata.get("runs_on") is not None
+    return None if names_another_endpoint else entry
 
 
 def fal_ai_passthrough_bills_from_result(model: str) -> bool:

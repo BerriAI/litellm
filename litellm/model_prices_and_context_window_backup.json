@@ -29836,7 +29836,7 @@
     },
     "fal_ai/fal-ai/ideogram": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"alias that LiteLLM sends to fal-ai/ideogram/v3 on /v1/images/generations, priced like that entry"},
+        "metadata": {"notes":"alias that LiteLLM sends to fal-ai/ideogram/v3 on /v1/images/generations, priced like that entry","runs_on":"fal-ai/ideogram/v3"},
         "mode": "image_generation",
         "output_cost_per_image": 0.06,
         "source": "https://fal.ai/models/fal-ai/ideogram/v3",
@@ -108960,7 +108960,7 @@
     },
     "fal_ai/ideogram/v3": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"alias that LiteLLM sends to fal-ai/ideogram/v3 on /v1/images/generations, priced like that entry"},
+        "metadata": {"notes":"alias that LiteLLM sends to fal-ai/ideogram/v3 on /v1/images/generations, priced like that entry","runs_on":"fal-ai/ideogram/v3"},
         "mode": "image_generation",
         "output_cost_per_image": 0.06,
         "source": "https://fal.ai/models/fal-ai/ideogram/v3",

@@ -620,3 +620,10 @@ def test_ideogram_v3_aliases_cost_what_the_endpoint_they_run_on_costs(alias: str
         cost_calculator(model=f"fal_ai/{alias}", image_response=_image_response_with_headers({}, num_images=2))
         == canonical
     )
+
+
+@pytest.mark.parametrize("alias", ["ideogram/v3", "fal-ai/ideogram"])
+def test_passthrough_does_not_price_an_alias_that_is_not_a_fal_endpoint(alias: str) -> None:
+    assert fal_ai_passthrough_cost("fal-ai/ideogram/v3", {"prompt": "a red boat"}) is not None
+    assert fal_ai_passthrough_cost(alias, {"prompt": "a red boat"}) is None
+    assert fal_ai_passthrough_bills_from_result(alias) is False
