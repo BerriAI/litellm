@@ -30,13 +30,14 @@ describe("AddPluginForm", () => {
   beforeEach(() => vi.clearAllMocks());
 
   it("shows the draft scan without publishing and hides findings when the ZIP changes", async () => {
-    vi.mocked(scanDraftSkill).mockResolvedValueOnce({
+    const report: Awaited<ReturnType<typeof scanDraftSkill>> = {
       scanner_version: "example",
       scan_mode: "static-only",
       complete: true,
       risk_score: 35,
       findings: [{ rule_id: "example", severity: "MEDIUM", message: "Review this instruction", file: "SKILL.md" }],
-    });
+    };
+    vi.mocked(scanDraftSkill).mockResolvedValueOnce(report);
     renderWithProviders(<AddPluginForm {...props} />);
     chooseFile();
     fireEvent.click(screen.getByRole("button", { name: "Scan for threats" }));

@@ -396,8 +396,8 @@ export default function AddPluginForm({
               <SkillSourceFields form={form} skill={skill} changeMode={changeMode} />
               <SkillMetadataFields form={form} skill={skill} />
               <SkillVersionField form={form} skill={skill} submission={submission} />
+              {accessToken && <DraftSkillScan form={form} accessToken={accessToken} />}
             </FieldGroup>
-            {accessToken && <DraftSkillScan form={form} accessToken={accessToken} />}
           </fieldset>
           {error && (
             <p role="alert" className="text-sm text-destructive">
