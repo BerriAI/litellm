@@ -201,6 +201,22 @@ async def test_integer_duration_models_send_integer_and_bill_the_sent_duration(
     assert video._hidden_params["response_cost"] == pytest.approx(rate * expected_duration)
 
 
+@pytest.mark.parametrize(
+    ("model", "reference_key"),
+    [
+        ("alibaba/happy-wan/us/prime/image-to-video", "start_image_url"),
+        ("blackforestlabs/flux-3-max/image-to-video", "image_url"),
+    ],
+)
+def test_integer_duration_models_send_input_reference_in_the_field_the_endpoint_reads(
+    model: str, reference_key: str
+) -> None:
+    params: Final = FalAIVideoConfig().map_openai_params(
+        {"input_reference": "https://example.com/frame.png"}, model, drop_params=False
+    )
+    assert params == {reference_key: "https://example.com/frame.png", "duration": 5}
+
+
 @pytest.mark.parametrize("drop_params", [False, True])
 def test_native_video_parameters_keep_precedence(drop_params: bool) -> None:
     params: Final = {"aspect_ratio": "1:1", "seed": 0, "duration": 6}

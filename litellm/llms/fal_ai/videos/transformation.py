@@ -98,12 +98,16 @@ _SEEDANCE_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
     reference_key="image_urls",
     reference_as_list=True,
 )
-_INTEGER_DURATION_PROFILE: Final[_ModelProfile] = replace(
+_FLUX_3_MAX_PROFILE: Final[_ModelProfile] = replace(
     _SEEDANCE_PROFILE,
     integer_duration=True,
-    default_duration="5",  # https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=<model> (2026-12-10)
+    default_duration="5",  # https://fal.ai/models/blackforestlabs/flux-3-max/text-to-video/api (2026-12-10)
 )
-_INTEGER_DURATION_MODEL_PREFIXES: Final[tuple[str, ...]] = ("alibaba/happy-wan/", "blackforestlabs/flux-3-max/")
+_HAPPY_WAN_PROFILE: Final[_ModelProfile] = replace(
+    _FLUX_3_MAX_PROFILE,
+    reference_key="start_image_url",
+    default_duration="5",  # https://fal.ai/models/alibaba/happy-wan/us/prime/text-to-video/api (2026-12-10)
+)
 _QUEUE_NAMESPACES: Final[frozenset[str]] = frozenset(("workflows", "comfy"))
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -146,8 +150,10 @@ def _profile_for_model(model: str) -> _ModelProfile:
         return _H3_MAX_PROFILE
     if model.startswith("luma/agent/ray/"):
         return _LUMA_RAY_PROFILE
-    if model.startswith(_INTEGER_DURATION_MODEL_PREFIXES):
-        return _INTEGER_DURATION_PROFILE
+    if model.startswith("blackforestlabs/flux-3-max/"):
+        return _FLUX_3_MAX_PROFILE
+    if model.startswith("alibaba/happy-wan/"):
+        return _HAPPY_WAN_PROFILE
     is_seedance_reference: Final = model.startswith("bytedance/seedance-") and model.endswith("/reference-to-video")
     return _SEEDANCE_REFERENCE_PROFILE if is_seedance_reference else _SEEDANCE_PROFILE
 
