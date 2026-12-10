@@ -1,6 +1,6 @@
 """OTel v2 metrics carry the request metadata keys an operator lists in ``callback_settings.otel.metric_metadata_keys``,
 as ``litellm.metadata.<key>``, on success and on failure, and nothing else the caller sent. A worker keeps a bounded
-number of label sets carrying those values and records the listed keys of the rest as ``_OTHER``."""
+number of label sets carrying those values and records the rest without the listed keys."""
 
 from __future__ import annotations
 
@@ -272,7 +272,7 @@ def test_request_without_the_key_records_no_label(rig: Rig) -> None:
     assert [point.attributes.get(COMPONENT) for point in unlabelled] == [None] * len(unlabelled), unlabelled
 
 
-def test_values_past_the_per_worker_limit_are_recorded_as_other(flood_rig: Rig) -> None:
+def test_values_past_the_per_worker_limit_are_recorded_without_the_key(flood_rig: Rig) -> None:
     rig: Final = flood_rig
     with rig.proxy.scenario() as scenario:
         model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
@@ -290,10 +290,10 @@ def test_values_past_the_per_worker_limit_are_recorded_as_other(flood_rig: Rig) 
                 for point in rig.sink.datapoints()
                 if point.metric == DURATION and point.attributes.get(KEY_ALIAS) == alias
             ),
-            lambda found: "_OTHER" in {point.attributes.get(FLOOD) for point in found},
+            lambda found: None in {point.attributes.get(FLOOD) for point in found},
             seconds=60,
         )
 
-    kept: Final = {point.attributes.get(FLOOD) for point in recorded} - {"_OTHER"}
+    kept: Final = {point.attributes.get(FLOOD) for point in recorded} - {None}
     assert len(kept) <= PROXY_WORKERS * PER_WORKER_VALUE_LIMIT, len(kept)
     assert kept <= {f"{alias}-{index}" for index in range(sent)}, kept

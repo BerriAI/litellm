@@ -118,14 +118,13 @@ ERROR_TYPE_FALLBACK: Final = "_OTHER"
 # The callers choose the values of the keys an operator lists in ``metric_metadata_keys``.
 # A worker keeps at most METRIC_METADATA_COMBINATION_LIMIT distinct label sets that carry
 # those values, each counted with every other label of the datapoint (model, key, team, ...),
-# since that whole set is what makes a series, and the OpenTelemetry SDK folds every label
-# set past 2,000 per metric into one unlabeled overflow series. A later new label set gets
-# METRIC_METADATA_OTHER_VALUE on every listed key, sent or not, so the overflow adds at most
-# one series per label set the metric had anyway. A value longer than
+# since that whole set is what makes a series. A request past the limit is recorded without
+# any listed key, on the series it would have had with the setting unset, so the setting adds
+# at most METRIC_METADATA_COMBINATION_LIMIT label sets per metric and can't push one into the
+# OpenTelemetry SDK's 2,000-series overflow on its own. A value longer than
 # METRIC_METADATA_VALUE_MAX_LENGTH is dropped.
 METRIC_METADATA_COMBINATION_LIMIT: Final = 100
 METRIC_METADATA_VALUE_MAX_LENGTH: Final = 128
-METRIC_METADATA_OTHER_VALUE: Final = "_OTHER"
 
 # Every attribute a metric datapoint may carry, on either path. A label value that
 # is unique per request is a new time series that will never be written to again, so
@@ -271,9 +270,6 @@ class GenAIMetricRecorder:
         self._metadata_keys = metadata_keys
         self._metadata_combinations: Final[set[_LabelSet]] = set()  # mutable-ok: grows per request
         self._metadata_lock: Final = threading.Lock()
-        self._metadata_overflow: Final = promoted_metadata(
-            dict.fromkeys(metadata_keys, METRIC_METADATA_OTHER_VALUE), metadata_keys
-        )
         self._include: frozenset[str] | None = None
         self._exclude: frozenset[str] | None = None
         self._filter_resolved = False
@@ -396,7 +392,7 @@ class GenAIMetricRecorder:
         return self._kept_metadata(listed, labels) if listed else _NO_LABELS
 
     def _kept_metadata(self, values: Mapping[str, str], labels: MetricAttributes) -> Mapping[str, str]:
-        """``values``, or every listed key as ``_OTHER``, sent or not, once the worker holds its limit of label sets."""
+        """``values``, or no listed key at all once the worker holds its limit of label sets."""
         combination: Final = tuple(sorted({**labels, **values}.items()))
         with self._metadata_lock:
             kept: Final = combination in self._metadata_combinations
@@ -407,13 +403,10 @@ class GenAIMetricRecorder:
         if filled:
             verbose_logger.warning(
                 "OTel metrics: metric_metadata_keys reached %d distinct label sets in this worker; "
-                "new ones record the listed keys as %s",
+                "requests with new ones are recorded without the listed keys",
                 METRIC_METADATA_COMBINATION_LIMIT,
-                METRIC_METADATA_OTHER_VALUE,
             )
-        if kept or room:
-            return values
-        return self._metadata_overflow
+        return values if kept or room else _NO_LABELS
 
     def _bounded_attributes(self, kwargs: _MetricKwargs) -> MetricAttributes:
         """The datapoint attributes, capped at :data:`METRIC_ATTRIBUTE_CEILING`.
