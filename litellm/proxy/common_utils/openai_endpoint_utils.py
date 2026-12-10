@@ -27,7 +27,7 @@ def strip_url_userinfo(url: str) -> str:
 def remove_sensitive_info_from_deployment(
     deployment_dict: dict,
     excluded_keys: set[str] | None = None,
-) -> dict:
+) -> dict[str, object]:
     """
     Removes sensitive information from a deployment dictionary.
 
@@ -44,9 +44,13 @@ def remove_sensitive_info_from_deployment(
     deployment_dict["litellm_params"].pop("vertex_ai_credentials", None)
     deployment_dict["litellm_params"].pop("aws_access_key_id", None)
     deployment_dict["litellm_params"].pop("aws_secret_access_key", None)
-    outbound_proxy: Final = deployment_dict["litellm_params"].get("outbound_proxy")
-    if isinstance(outbound_proxy, str):
-        deployment_dict["litellm_params"]["outbound_proxy"] = strip_url_userinfo(outbound_proxy)
+    litellm_params: Final = deployment_dict["litellm_params"]
+    outbound_proxy: Final = litellm_params.get("outbound_proxy")
+    shareable_params: Final = (
+        {**litellm_params, "outbound_proxy": strip_url_userinfo(outbound_proxy)}
+        if isinstance(outbound_proxy, str)
+        else litellm_params
+    )
 
     # Rate-limit config fields must never be masked — they are integers, not credentials.
     # The field names contain "key" which matches the masker's sensitive pattern, so we
@@ -57,9 +61,7 @@ def remove_sensitive_info_from_deployment(
     }
     _excluded: Final = (excluded_keys or set()) | _rate_limit_config_keys
 
-    deployment_dict["litellm_params"] = SENSITIVE_DATA_MASKER.mask_dict(
-        deployment_dict["litellm_params"], excluded_keys=_excluded
-    )
+    deployment_dict["litellm_params"] = SENSITIVE_DATA_MASKER.mask_dict(shareable_params, excluded_keys=_excluded)
 
     return deployment_dict
 
