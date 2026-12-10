@@ -1209,10 +1209,9 @@ async def test_team_budget_alert_names_the_team_and_goes_only_to_the_configured_
 
 
 @pytest.mark.asyncio
-async def test_organization_retries_only_the_refused_recipient_without_another_charge(
-    base_email_logger: BaseEmailLogger, monkeypatch: pytest.MonkeyPatch
+async def test_organization_retries_only_the_refused_recipient(
+    base_email_logger: BaseEmailLogger,
 ) -> None:
-    monkeypatch.setattr("litellm_enterprise.enterprise_callbacks.send_emails.base_email._ORG_EMAIL_RETRY_DELAYS", (0,))
     alert: Final = CallInfo(
         event_group=Litellm_EntityType.ORGANIZATION,
         organization_id="operations",
@@ -1229,28 +1228,29 @@ async def test_organization_retries_only_the_refused_recipient_without_another_c
                 raise ValueError("temporary refusal")
 
     with mock.patch.object(base_email_logger, "send_email_and_confirm", side_effect=deliver):
-        await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert)
+        assert await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert) is False
         assert sorted(attempts) == ["accounting@example.com", "finance@example.com"]
-        await asyncio.gather(*base_email_logger._org_email_retries.values())
+        assert await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert) is True
         assert sorted(attempts) == ["accounting@example.com", "finance@example.com", "finance@example.com"]
         await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert)
     assert sorted(attempts) == ["accounting@example.com", "finance@example.com", "finance@example.com"]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("budget", "spend"), [(0.90, 0.18), (0.35, 0.06 + 0.01)])
 async def test_decimal_organization_threshold_alerts_at_the_exact_amount(
-    base_email_logger: BaseEmailLogger, mock_send_email: mock.AsyncMock
+    base_email_logger: BaseEmailLogger, mock_send_email: mock.AsyncMock, budget: float, spend: float
 ) -> None:
     alert: Final = CallInfo(
         event_group=Litellm_EntityType.ORGANIZATION,
         organization_id="research",
-        spend=0.17999,
-        max_budget=0.90,
+        spend=spend - 0.00001,
+        max_budget=budget,
         max_budget_alert_emails={"20": ["finance@example.com"]},
     )
     await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert)
     mock_send_email.assert_not_called()
-    await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert.model_copy(update={"spend": 0.18}))
+    await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert.model_copy(update={"spend": spend}))
     assert [c.kwargs["to_email"] for c in mock_send_email.call_args_list] == [["finance@example.com"]]
 
 

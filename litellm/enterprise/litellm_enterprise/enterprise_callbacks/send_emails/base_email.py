@@ -3,13 +3,12 @@ Base class for sending emails to user after creating keys or invite links
 
 """
 
-import asyncio
 import hashlib
 import html
 import json
 import os
 from datetime import datetime, timezone
-from decimal import Decimal
+from math import isclose
 from typing import Final, List, Literal, Optional
 
 from litellm_enterprise.types.enterprise_callbacks.send_emails import (
@@ -52,6 +51,7 @@ from litellm.integrations.email_templates.user_invitation_email import (
     USER_INVITATION_MESSAGE,
 )
 from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_alert_type
+from litellm.integrations.SlackAlerting.budget_delivery import BudgetDelivery, DeliveryOutcome, RedisDeliveryLease
 from litellm.proxy._types import (
     CallInfo,
     InvitationNew,
@@ -68,7 +68,6 @@ from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import LITELLM_LOGO_URL
 
 _BUDGET_ALERT_CLAIMS_TARGET: Final = "budget_alert_claims"
-_ORG_EMAIL_RETRY_DELAYS: Final = (2, 8, 30, 120, 600)
 
 
 def _render_email_body(
@@ -152,7 +151,7 @@ class BaseEmailLogger(CustomLogger):
         """
         super().__init__(**kwargs)
         self.internal_usage_cache = internal_usage_cache or DualCache()
-        self._org_email_retries: dict[str, asyncio.Task[None]] = {}
+        self._org_email_delivery: Final = BudgetDelivery(self.internal_usage_cache)
 
     async def send_user_invitation_email(self, event: WebhookEvent):
         """
@@ -667,10 +666,9 @@ class BaseEmailLogger(CustomLogger):
             if user_info.max_budget is not None and user_info.spend is not None:
                 if user_info.max_budget_alert_emails:
                     # New path: multi-threshold alerts
-                    await self._handle_multi_threshold_max_budget_alert(
+                    return await self._handle_multi_threshold_max_budget_alert(
                         user_info=user_info, _cache=_cache
                     )
-                    return
 
                 alert_threshold = (
                     user_info.max_budget * EMAIL_BUDGET_ALERT_MAX_SPEND_ALERT_PERCENTAGE
@@ -741,18 +739,19 @@ class BaseEmailLogger(CustomLogger):
             return
 
         ttl: Final = _threshold_claim_ttl(user_info)
+        delivered = True
         for threshold_str, raw_emails in user_info.max_budget_alert_emails.items():
             try:
                 threshold_pct = int(threshold_str)
             except (ValueError, TypeError):
                 continue
 
-            threshold_amount = (
-                float(Decimal(str(user_info.max_budget)) * threshold_pct / 100)
-                if user_info.event_group == Litellm_EntityType.ORGANIZATION
-                else user_info.max_budget * (threshold_pct / 100.0)
+            threshold_amount = user_info.max_budget * (threshold_pct / 100.0)
+            # Both the threshold and the sum of committed charges are binary floats.
+            at_org_threshold = user_info.event_group == Litellm_EntityType.ORGANIZATION and isclose(
+                user_info.spend, threshold_amount, rel_tol=1e-12
             )
-            if user_info.spend < threshold_amount:
+            if user_info.spend < threshold_amount and not at_org_threshold:
                 continue
 
             _id = _max_budget_alert_id(user_info)
@@ -802,13 +801,15 @@ class BaseEmailLogger(CustomLogger):
             if user_info.event_group == Litellm_EntityType.ORGANIZATION:
                 for recipient in dict.fromkeys(emails):
                     digest = hashlib.sha256(recipient.encode()).hexdigest()
-                    await self._send_organization_threshold(
+                    if not await self._send_organization_threshold(
                         f"{_cache_key}:{digest}", ttl, webhook_event, threshold_pct, recipient
-                    )
+                    ):
+                        delivered = False
             else:
                 await self._send_claimed_threshold(
                     _cache, _cache_key, ttl, webhook_event, threshold_pct, list(set(emails))
                 )
+        return delivered
 
     @with_service_target(_BUDGET_ALERT_CLAIMS_TARGET)
     async def _send_claimed_threshold(
@@ -827,29 +828,16 @@ class BaseEmailLogger(CustomLogger):
 
     async def _send_organization_threshold(
         self, key: str, ttl: int, event: WebhookEvent, percentage: int, recipient: str
-    ) -> None:
-        async def deliver() -> bool:
-            return await self._send_claimed_threshold(
-                self.internal_usage_cache, key, ttl, event, percentage, [recipient]
-            )
+    ) -> bool:
+        async def send() -> DeliveryOutcome:
+            await self.send_max_budget_alert_email(event, threshold_pct=percentage, recipient_emails=[recipient])
+            return "sent"
 
-        if await deliver() or key in self._org_email_retries:
-            return
-
-        async def retry() -> None:
-            # A capped organization may never commit another charge to trigger a retry.
-            try:
-                for delay in _ORG_EMAIL_RETRY_DELAYS:
-                    await asyncio.sleep(delay)
-                    if await deliver():
-                        return
-                verbose_proxy_logger.error(
-                    "Organization budget email still undelivered after retries at %d%%", percentage
-                )
-            finally:
-                del self._org_email_retries[key]
-
-        self._org_email_retries[key] = asyncio.create_task(retry())
+        redis: Final = self.internal_usage_cache.redis_cache
+        outcome: Final = await self._org_email_delivery.deliver(
+            key=key, send=send, ttl=ttl, lease=RedisDeliveryLease(redis) if redis is not None else None
+        )
+        return outcome == "sent" or (outcome == "skipped" and await self._org_email_delivery.already_sent(key))
 
     @with_service_target(_BUDGET_ALERT_CLAIMS_TARGET)
     async def _release_budget_alert_claim(self, cache: DualCache, cache_key: str) -> None:

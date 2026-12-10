@@ -1,4 +1,5 @@
 from pathlib import Path
+from threading import Event
 from typing import Final
 
 import pytest
@@ -17,7 +18,15 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
     }
     path: Final = tmp_path / "organization-emails.yaml"
     path.write_text(yaml.safe_dump(config))
-    with smtp_sink() as inbox:
+    cap_refused: Final = Event()
+
+    def accept_recipient(recipient: str) -> bool:
+        if recipient == "cap@example.com" and not cap_refused.is_set():
+            cap_refused.set()
+            return False
+        return True
+
+    with smtp_sink(accept_recipient=accept_recipient) as inbox:
         smtp: Final = {
             "SMTP_HOST": inbox.host,
             "SMTP_PORT": str(inbox.port),
@@ -65,4 +74,5 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
                 ("cap@example.com",),
             ]
             assert "100%" in capped[-1].subject
+            assert cap_refused.is_set()
             assert proxy.rows(org_spend_query, (org,)) == [{"spend": pytest.approx(0.24)}]
