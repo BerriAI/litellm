@@ -5,6 +5,7 @@ import copy
 import datetime
 import functools
 import gc
+import importlib
 import importlib.abc
 import inspect
 import io
@@ -18936,3 +18937,67 @@ def test_non_fireworks_provider_ignores_firerouter_served_model_header():
     )
     assert slp is not None
     assert slp["model"] == "gpt-4o"
+
+
+@pytest.mark.parametrize(
+    ("integration", "module_name", "class_name", "env"),
+    [
+        (
+            "lago",
+            "litellm.integrations.lago",
+            "LagoLogger",
+            {
+                "LAGO_API_KEY": "<LAGO_API_KEY>",
+                "LAGO_API_BASE": "http://lago.invalid",
+                "LAGO_API_EVENT_CODE": "litellm_usage",
+            },
+        ),
+        ("openmeter", "litellm.integrations.openmeter", "OpenMeterLogger", {"OPENMETER_API_KEY": "<OPENMETER_KEY>"}),
+    ],
+)
+def test_named_callback_builds_its_integration_logger_once(
+    integration: str, module_name: str, class_name: str, env: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils import litellm_logging as logging_module
+
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(logging_module, "_in_memory_loggers", [])
+    expected_class: Final = getattr(importlib.import_module(module_name), class_name)
+
+    built: Final = logging_module._init_custom_logger_compatible_class(
+        logging_integration=integration, internal_usage_cache=None, llm_router=None
+    )
+
+    assert type(built) is expected_class
+    assert logging_module.get_custom_logger_compatible_class(integration) is built
+    assert (
+        logging_module._init_custom_logger_compatible_class(
+            logging_integration=integration, internal_usage_cache=None, llm_router=None
+        )
+        is built
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "module_name"),
+    [
+        ("LangFuseLogger", "litellm.integrations.langfuse.langfuse"),
+        ("LangFuseHandler", "litellm.integrations.langfuse.langfuse_handler"),
+        ("DataDogLogger", "litellm.integrations.datadog.datadog"),
+        ("S3Logger", "litellm.integrations.s3"),
+        ("LogfireLevel", "litellm.integrations.logfire_logger"),
+        ("langtrace_trace_endpoint", "litellm.integrations.langtrace"),
+    ],
+)
+def test_integration_names_stay_importable_from_litellm_logging(name: str, module_name: str) -> None:
+    from litellm.litellm_core_utils import litellm_logging as logging_module
+
+    assert getattr(logging_module, name) is getattr(importlib.import_module(module_name), name)
+
+
+def test_litellm_logging_still_rejects_unknown_attributes() -> None:
+    from litellm.litellm_core_utils import litellm_logging as logging_module
+
+    with pytest.raises(AttributeError, match="not_a_logging_name"):
+        getattr(logging_module, "not_a_logging_name")
