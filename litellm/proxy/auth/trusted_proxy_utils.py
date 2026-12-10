@@ -122,7 +122,7 @@ def require_trusted_proxy_request(
         )
 
     direct_client_ip: Final = _get_direct_client_ip(request)
-    if not ip_in_networks(direct_client_ip, trusted_networks):
+    if not ip_in_networks(direct_client_ip, trusted_networks, allow_ipv6_scope=True):
         verbose_proxy_logger.warning(
             "%s rejected identity headers from untrusted direct client IP %r",
             feature_name,
