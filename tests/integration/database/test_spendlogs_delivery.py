@@ -364,9 +364,10 @@ async def test_a_lock_held_on_one_team_leaves_only_that_teams_retries_waiting_se
         result: Final = await repository.apply_pending(charge, retry_only=True, retry_batch_size=4, lock_group=_team)
 
     assert (result.applied, result.failed, result.deferred, result.parked, result.error) == (2, 0, 2, (), "LockTimeout")
-    assert [batches.get_nowait() for _ in range(2)] == [
+    assert [batches.get_nowait() for _ in range(3)] == [
         ("free-1", "free-2", "held-1", "held-2"),
-        ("free-1", "free-2"),
+        ("free-1",),
+        ("free-2",),
     ]
     assert batches.empty(), "the held team's retries back off without waiting on its lock again"
     assert delivery_database.execute(

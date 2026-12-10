@@ -562,17 +562,20 @@ async def test_retries_whose_batch_expired_go_one_at_a_time_instead_of_splitting
 
 
 @pytest.mark.asyncio
-async def test_a_team_whose_batch_expires_after_a_split_uses_up_the_split_time_of_the_teams_after_it() -> None:
+async def test_retries_under_a_held_team_lock_go_one_at_a_time_instead_of_nesting_a_batch_that_can_expire() -> None:
     ledger: Final = _TeamLedger("c", _lock_timeout(), "a-1", "a-2", "a-3", "b-1", "c-1", retried=8)
     database: Final = _SlowDatabase()
-    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
+    repository: Final = AccountingDeliveryRepository(
+        _database_over(ledger), clock=lambda: database.clock() + ledger.lock_wait_seconds
+    )
 
     result: Final = await repository.apply_pending(database.apply, retry_batch_size=5, lock_group=_team_of)
 
-    assert database.batches == (5, 3, 1, 1)
+    assert database.batches == (5, 1, 1)
     assert (result.applied, result.failed, result.deferred) == (2, 0, 3)
     assert ledger.pending == {"a-3", "b-1", "c-1"}
     assert (ledger.deferred, ledger.attempts) == ({"c-1"}, {})
+    assert ledger.lock_wait_seconds == SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000
 
 
 class _SlowDatabase:
@@ -634,11 +637,15 @@ async def test_retries_that_hit_a_locked_key_row_go_one_at_a_time_and_bill_the_f
 
 
 @pytest.mark.asyncio
-async def test_a_team_whose_batch_fails_midway_through_a_split_retries_its_rows_only_until_the_split_deadline() -> None:
+async def test_retries_under_a_held_team_lock_each_settle_on_their_own_outcome_until_the_one_at_a_time_deadline() -> (
+    None
+):
     names: Final = ("b-busy-1", "a-bad-1", "a-hot-1", "a-hot-2", "a-hot-3", "c-cold-1")
     ledger: Final = _TeamLedger("c", _lock_timeout(), *names, retried=8)
     database: Final = _LockedKeyRows(2.0, "a-hot", busy_keys=frozenset({"b-busy"}), poisoned_keys=frozenset({"a-bad"}))
-    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
+    repository: Final = AccountingDeliveryRepository(
+        _database_over(ledger), clock=lambda: database.clock() + ledger.lock_wait_seconds
+    )
 
     await repository.apply_pending(database.apply, retry_batch_size=len(names), lock_group=_team_of)
 
@@ -648,17 +655,22 @@ async def test_a_team_whose_batch_fails_midway_through_a_split_retries_its_rows_
 
 
 @pytest.mark.asyncio
-async def test_a_team_left_no_time_in_a_team_lock_split_backs_off_whole_so_the_next_flush_starts_past_it() -> None:
-    names: Final = ("alpha-hot-1", "alpha-cold-1", "c-cold-1", "gamma-cold-1")
+async def test_a_free_key_retried_ahead_of_a_locked_key_on_its_team_is_billed_while_another_teams_lock_is_held() -> (
+    None
+):
+    names: Final = ("alpha-cold-1", "alpha-hot-1", "c-cold-1", "gamma-cold-1")
     ledger: Final = _TeamLedger("c", _lock_timeout(), *names, retried=8)
     database: Final = _LockedKeyRows(5.0, "alpha-hot")
-    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
+    repository: Final = AccountingDeliveryRepository(
+        _database_over(ledger), clock=lambda: database.clock() + ledger.lock_wait_seconds
+    )
 
     await repository.apply_pending(database.apply, retry_batch_size=len(names), lock_group=_team_of)
 
     assert len(database.waits) == 1
-    assert ledger.pending == set(names)
-    assert (ledger.deferred, ledger.attempts) == ({"alpha-hot-1", "alpha-cold-1", "c-cold-1"}, {})
+    assert ledger.lock_wait_seconds == SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000
+    assert ledger.pending == set(names) - {"alpha-cold-1"}
+    assert (ledger.deferred, ledger.attempts) == ({"alpha-hot-1", "c-cold-1"}, {})
 
 
 class _LockedKeyRows:
