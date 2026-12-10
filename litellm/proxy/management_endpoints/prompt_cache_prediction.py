@@ -69,7 +69,7 @@ def _capacity_request_data(
 
 @router.post(
     "/cost/predict-cache",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
     tags=["Cost Tracking"],
     response_model=CachePredictionResponse,
 )

@@ -570,7 +570,7 @@ async def get_policy_info(
 
 @router.post(
     "/policy/test",
-    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
+    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
     tags=["policy management"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=PolicyTestResponse,

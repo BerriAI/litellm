@@ -54759,7 +54759,7 @@
           "tags": [
             "policies"
           ],
-          "x-litellm-control-plane": "runs_caller_input"
+          "x-litellm-control-plane": "management"
         }
       },
       "/policy/validate": {
