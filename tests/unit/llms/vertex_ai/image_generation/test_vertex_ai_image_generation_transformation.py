@@ -882,6 +882,18 @@ def _sent_gemini_generation_config(**params: object) -> Mapping[str, object]:
     return _SENT_JSON.validate_python(_sent_gemini_generation_request(**params)["generationConfig"])
 
 
+@pytest.mark.parametrize(
+    "label_params",
+    ({"labels": {"team": "qa"}}, {"metadata": {"requester_metadata": {"team": "qa"}}}),
+)
+def test_vertex_gemini_generation_sends_the_callers_labels_without_the_identity_setting(
+    label_params: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", None)
+
+    assert _sent_gemini_generation_request(**label_params)["labels"] == {"team": "qa"}
+
+
 @pytest.mark.parametrize("size", ("unknown", "0x1024", "-1x1024", "1024x", "3:2", 1024))
 def test_vertex_gemini_generation_rejects_an_unmappable_size_unless_dropping_params(size: object) -> None:
     with pytest.raises(litellm.UnsupportedParamsError, match="`size`"):

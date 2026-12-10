@@ -1,8 +1,10 @@
 import asyncio
 import copy
+import hashlib
 import itertools
 import json
 import re
+import secrets
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
@@ -23,6 +25,7 @@ from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 from starlette.datastructures import Headers
+from starlette.requests import HTTPConnection
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -36,8 +39,11 @@ from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    EXACT_CACHE_NO_PARTITION,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
+    LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
@@ -53,6 +59,7 @@ from litellm.constants import (
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TYPESAFE_DANGER_ZONE_HEADER_PREFIX,
+    UI_SESSION_TOKEN_TEAM_ID,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
     VECTOR_STORE_CALLER_METADATA_KWARG,
     X_LITELLM_DISABLE_CALLBACKS,
@@ -101,7 +108,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.common_utils.ai_tool_identity import AI_TOOL_TAG_PREFIX, ai_tool_id, is_system_tag
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
@@ -128,6 +135,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
+from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
 from litellm.types.semantic_cache import (
@@ -574,19 +582,10 @@ LITELLM_METADATA_ROUTES: Final = (
 
 CURSOR_CHAT_COMPLETIONS_ROUTE: Final = "/cursor/chat/completions"
 
-LITELLM_TRACE_CONTROL_METADATA_FIELDS: Final = frozenset(
-    {
-        "mask_input",
-        "mask_output",
-        "session_id",
-        "trace_id",
-        "trace_metadata",
-        "trace_name",
-        "trace_release",
-        "trace_user_id",
-        "trace_version",
-    }
-)
+
+def _exact_cache_partition_digest(tenant: tuple[str | None, ...]) -> str:
+    return hashlib.sha256(json.dumps(tenant).encode("utf-8")).hexdigest()
+
 
 _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "weights",
@@ -1664,10 +1663,11 @@ def _dynamically_disabled_backends(
     """The callbacks this request turned off, read the way dispatch reads them.
 
     Same sources, precedence, and premium gate ``EnterpriseCallbackControls`` applies
-    before it skips a callback: the ``x-litellm-disable-callbacks`` header wins over the
-    key's stored list, team settings are not a source, and a non-premium proxy honours
-    neither. A destination has to agree with that decision, or a backend the key turned
-    off would still be exported to, now through the fan-out instead of the callback.
+    before it skips a callback: the ``x-litellm-disable-callbacks`` header adds to the
+    key's stored list and can never re-enable what the key turned off, team settings are
+    not a source, and a non-premium proxy honours neither. A destination has to agree with
+    that decision, or a backend the key turned off would still be exported to, now through
+    the fan-out instead of the callback.
     """
     from litellm.proxy.proxy_server import premium_user
 
@@ -1676,13 +1676,14 @@ def _dynamically_disabled_backends(
     header: Final = (request_headers if request_headers is not None else _NO_REQUEST_HEADERS).get(
         X_LITELLM_DISABLE_CALLBACKS
     )
-    if header is not None:
-        return frozenset(name.strip().lower() for name in header.split(","))
+    from_header: Final = (
+        frozenset(name.strip().lower() for name in header.split(",")) if header is not None else frozenset[str]()
+    )
     metadata: Final = user_api_key_dict.metadata
     disabled: Final = metadata.get("litellm_disabled_callbacks") if metadata else None
     if not isinstance(disabled, list):
-        return frozenset()
-    return frozenset(name.lower() for name in disabled if isinstance(name, str))
+        return from_header
+    return from_header | frozenset(name.strip().lower() for name in disabled if isinstance(name, str))
 
 
 def bind_v2_request_scope(
@@ -1818,7 +1819,13 @@ def _tenant_service_name(user_api_key_dict: UserAPIKeyAuth) -> str | None:
     )
 
 
-def litellm_auth_header_name(headers: Headers) -> str:
+def configured_proxy_auth_header(headers: Headers, configured: object) -> str | None:
+    return configured.lower() if isinstance(configured, str) and configured in headers else None
+
+
+def litellm_auth_header_name(headers: Headers, configured: object = None) -> str:
+    if (selected := configured_proxy_auth_header(headers, configured)) is not None:
+        return selected
     if "x-litellm-api-key" in headers:
         return "x-litellm-api-key"
     if "authorization" in headers:
@@ -1826,10 +1833,18 @@ def litellm_auth_header_name(headers: Headers) -> str:
     return "x-api-key"
 
 
-def forwarded_anthropic_oauth_token(headers: Headers) -> str | None:
+def forwarded_anthropic_oauth_token(
+    headers: Headers, litellm_key_header_name: object = None, *, iap_authenticated: bool = False
+) -> str | None:
     from litellm.llms.anthropic.common_utils import anthropic_oauth_token_from_header
 
-    forwarded: Final = clean_headers(headers, authenticated_with_header=litellm_auth_header_name(headers))
+    forwarded: Final = clean_headers(
+        headers,
+        litellm_key_header_name=litellm_key_header_name,
+        authenticated_with_header=litellm_auth_header_name(
+            headers, litellm_key_header_name if iap_authenticated else None
+        ),
+    )
     return next(
         (
             token
@@ -1838,6 +1853,101 @@ def forwarded_anthropic_oauth_token(headers: Headers) -> str | None:
         ),
         None,
     )
+
+
+async def forwarded_request_anthropic_oauth_token(request: Request, settings: Mapping[str, object]) -> str | None:
+    from litellm.proxy.auth.user_api_key_auth import is_iap_authenticated
+
+    iap_authenticated: Final = is_iap_authenticated(request)
+    token: Final = forwarded_anthropic_oauth_token(
+        request.headers, settings.get("litellm_key_header_name"), iap_authenticated=iap_authenticated
+    )
+    if token is None or not iap_authenticated:
+        return token
+    if await _is_iap_provider_credential(request, settings, token):
+        return None
+    return token
+
+
+async def _is_iap_provider_credential(request: HTTPConnection, settings: Mapping[str, object], value: str) -> bool:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: PLC0415  # MCP auth imports this module
+        _bearer_is_litellm_credential,  # pyright: ignore[reportPrivateUsage]  # shared credential classification
+        _normalize_caller_admission_credential,  # pyright: ignore[reportPrivateUsage]  # shared credential normalization
+    )
+
+    token: Final = _normalize_caller_admission_credential(value)
+    iap_header: Final = configured_proxy_auth_header(request.headers, settings.get("litellm_key_header_name"))
+    if iap_header is not None and secrets.compare_digest(
+        token.encode(), _normalize_caller_admission_credential(request.headers[iap_header]).encode()
+    ):
+        return True
+    return await _bearer_is_litellm_credential(
+        token, check_virtual_keys=proxy_server.prisma_client is not None or proxy_server.database_url_configured
+    )
+
+
+async def _is_iap_provider_header_credential(
+    request: HTTPConnection, settings: Mapping[str, object], name: str, value: str
+) -> bool:
+    if await _is_iap_provider_credential(request, settings, value):
+        return True
+    values: Final = request.headers.getlist(name)
+    if len(values) > 1 and values[0] == value:
+        for entry in values[1:]:
+            if await _is_iap_provider_credential(request, settings, entry):
+                return True
+    return False
+
+
+async def filter_iap_provider_headers(
+    request: HTTPConnection, headers: Mapping[str, str], settings: Mapping[str, object]
+) -> dict[str, str]:
+    from litellm.proxy.auth.user_api_key_auth import is_iap_authenticated
+
+    if not is_iap_authenticated(request):
+        return dict(headers)
+    configured: Final = settings.get("litellm_key_header_name")
+    assertion_header: Final = configured.lower() if isinstance(configured, str) else None
+    return {
+        name: value
+        for name, value in headers.items()
+        if not matches_proxy_key_header(name, assertion_header)
+        and not matches_proxy_key_header(name, "cookie")
+        and not await _is_iap_provider_header_credential(request, settings, name, value)
+    }
+
+
+async def filter_iap_provider_query(
+    request: Request, query: Mapping[str, object], settings: Mapping[str, object]
+) -> Mapping[str, object]:
+    from litellm.proxy.auth.user_api_key_auth import is_iap_authenticated
+
+    if not is_iap_authenticated(request):
+        return query
+    return {
+        name: value
+        for name, value in query.items()
+        if not isinstance(value, str) or not await _is_iap_provider_credential(request, settings, value)
+    }
+
+
+async def _reject_iap_proxy_credentials_in_body(
+    request: Request, data: Mapping[str, object], settings: Mapping[str, object]
+) -> None:
+    api_key: Final = data.get("api_key")
+    header_maps: Final = (
+        data.get("headers"),
+        data.get("extra_headers"),
+        *(
+            _request_fields(entry).get("extra_headers")
+            for entry in _request_entries(data.get("provider_specific_header"))
+        ),
+    )
+    values: Final = itertools.chain((api_key,), *(_request_fields(headers).values() for headers in header_maps))
+    for value in values:
+        if isinstance(value, str) and await _is_iap_provider_credential(request, settings, value):
+            raise HTTPException(status_code=400, detail="LiteLLM and provider credentials must be separate")
 
 
 class _SupportsLower(Protocol):
@@ -1849,6 +1959,8 @@ def clean_headers(
     litellm_key_header_name: object = None,
     forward_llm_provider_auth_headers: bool = False,
     authenticated_with_header: str | None = None,
+    *,
+    iap_authenticated: bool = False,
 ) -> dict[str, str]:
     """
     Removes litellm api key from headers
@@ -1859,6 +1971,7 @@ def clean_headers(
         forward_llm_provider_auth_headers: Whether to forward provider auth headers
         authenticated_with_header: Which header was used for LiteLLM authentication
             (e.g., "x-litellm-api-key", "authorization", "x-api-key")
+        iap_authenticated: Whether the configured header supplied the IAP JWT.
 
     Returns:
         Cleaned headers dict
@@ -1872,8 +1985,19 @@ def clean_headers(
         if litellm_key_header_name is not None
         else None
     )
+    separate_configured_credential: Final = (
+        iap_authenticated
+        and authenticated_with_header is not None
+        and authenticated_with_header.lower() == litellm_key_lower
+    )
     for header, value in headers.items():
         header_lower = header.lower()
+        if matches_proxy_key_header(header, litellm_key_lower):
+            continue
+
+        if header_lower == "authorization" and forward_llm_provider_auth_headers and separate_configured_credential:
+            clean_headers[header] = value
+            continue
 
         if header_lower == "authorization" and (is_anthropic_oauth_key(value) or is_chatgpt_oauth_key(value)):
             if authenticated_with_header is None or authenticated_with_header.lower() != "authorization":
@@ -1886,18 +2010,13 @@ def clean_headers(
             ):
                 clean_headers[header] = value
         elif forward_llm_provider_auth_headers and header_lower in _SPECIAL_HEADERS_CACHE:
-            if litellm_key_lower and header_lower == litellm_key_lower:
-                continue
             if header_lower == "authorization":
                 continue
             # Never forward x-litellm-api-key (it's for proxy auth only)
             if header_lower == "x-litellm-api-key":
                 continue
             clean_headers[header] = value
-        # Check if header should be excluded: either in special headers cache or matches custom litellm key
-        elif header_lower not in _SPECIAL_HEADERS_CACHE and (
-            litellm_key_lower is None or header_lower != litellm_key_lower
-        ):
+        elif header_lower not in _SPECIAL_HEADERS_CACHE:
             clean_headers[header] = value
     return clean_headers
 
@@ -1946,6 +2065,14 @@ def _is_credential_header(header: str) -> bool:
     return header.lower().removeprefix("x-pass-") in _CREDENTIAL_HEADER_NAMES
 
 
+def configured_proxy_key_header() -> str | None:
+    from litellm.proxy import proxy_server
+
+    settings: Final = as_str_mapping(attribute_or_none(proxy_server, "general_settings"))
+    configured: Final = settings.get("litellm_key_header_name") if settings is not None else None
+    return configured.lower() if isinstance(configured, str) else None
+
+
 def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     """Return a copy of `headers` with credential-bearing values masked.
 
@@ -1959,13 +2086,50 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     The returned object is a plain dict; guardrail hooks stamp their own headers onto
     the stored copy and the logging callbacks JSON-serialize it.
     """
+    custom: Final = configured_proxy_key_header()
     return {
-        header: (REDACTED_HEADER_VALUE if _is_credential_header(header) else value) for header, value in headers.items()
+        header: (
+            REDACTED_HEADER_VALUE
+            if _is_credential_header(header) or matches_proxy_key_header(header, custom)
+            else value
+        )
+        for header, value in headers.items()
     }
 
 
+def matches_proxy_key_header(header: str, configured: object) -> bool:
+    name: Final = header.lower()
+    return name == configured or name.removeprefix("x-pass-") == configured
+
+
+def without_configured_proxy_header(headers: Mapping[str, str], configured: str | None) -> dict[str, str]:
+    return {name: value for name, value in dict(headers).items() if not matches_proxy_key_header(name, configured)}
+
+
+async def passthrough_request_headers(
+    request: Request, headers: Mapping[str, str]
+) -> dict[str, str]:  # mutable-ok: the passthrough relay removes and merges headers in this copy
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import has_iap_jwt
+
+    settings: Final = as_str_mapping(attribute_or_none(proxy_server, "general_settings")) or {}
+    cookie_header: Final = "cookie" if has_iap_jwt(request, settings) else None
+    configured: Final = configured_proxy_key_header()
+    incoming: Final = {
+        name: value
+        for name, value in headers.items()
+        if not matches_proxy_key_header(name, configured) and not matches_proxy_key_header(name, cookie_header)
+    }
+    return await filter_iap_provider_headers(request, incoming, settings)
+
+
 def without_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
-    return {header: value for header, value in headers.items() if not _is_credential_header(header)}
+    custom: Final = configured_proxy_key_header()
+    return {
+        header: value
+        for header, value in headers.items()
+        if not _is_credential_header(header) and not matches_proxy_key_header(header, custom)
+    }
 
 
 class TenantLoggingMetadata(TypedDict):
@@ -2426,7 +2590,7 @@ class LiteLLMProxyRequestSetup:
             user_api_key_user_max_budget=user_api_key_dict.user_max_budget,
             user_api_key_team_spend=user_api_key_dict.team_spend,
             user_api_key_team_max_budget=user_api_key_dict.team_max_budget,
-            user_api_key_team_id=user_api_key_dict.team_id,
+            user_api_key_team_id=user_api_key_dict.team_id or user_api_key_dict.mcp_passthrough_team_id,
             user_api_key_project_id=user_api_key_dict.project_id,
             user_api_key_project_alias=user_api_key_dict.project_alias,
             user_api_key_user_id=user_api_key_dict.user_id,
@@ -2522,6 +2686,34 @@ class LiteLLMProxyRequestSetup:
                     else {}
                 ),
             }
+        )
+
+    @staticmethod
+    def get_exact_cache_partition(user_api_key_dict: UserAPIKeyAuth, scope: ExactCacheScope) -> str:
+        """The caller's exact-cache partition, or ``EXACT_CACHE_NO_PARTITION`` for a caller with no key or user."""
+        team: Final = user_api_key_dict.team_id or user_api_key_dict.mcp_passthrough_team_id
+        if scope == ExactCacheScope.TEAM and team and team != UI_SESSION_TOKEN_TEAM_ID:
+            return _exact_cache_partition_digest((scope.value, team))
+        api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        if not (api_key or user_api_key_dict.user_id or user_api_key_dict.user_email):
+            return EXACT_CACHE_NO_PARTITION
+        return _exact_cache_partition_digest(
+            (
+                ExactCacheScope.KEY.value,
+                user_api_key_dict.org_id,
+                team,
+                api_key,
+                user_api_key_dict.user_id,
+                user_api_key_dict.user_email,
+            )
+        )
+
+    @staticmethod
+    def get_configured_exact_cache_partition(user_api_key_dict: UserAPIKeyAuth, proxy_config: object) -> str:
+        """The partition for ``user_api_key_dict`` under the proxy's ``exact_cache_scope``; read it before header mappings."""
+        configured: Final[object] = getattr(proxy_config, "exact_cache_scope", None)
+        return LiteLLMProxyRequestSetup.get_exact_cache_partition(
+            user_api_key_dict, configured if isinstance(configured, ExactCacheScope) else ExactCacheScope.KEY
         )
 
     @staticmethod
@@ -2878,8 +3070,8 @@ class LiteLLMProxyRequestSetup:
             raise
         if not mapped:
             return
-        client_metadata: Final[object] = request_data.get("metadata")
         _detach_auth_metadata_from_client_body(request, request_data)
+        client_metadata: Final[object] = request_data.get("metadata")
         budgeted_tags: Final = tuple(tag for tag, require_budget in mapped if require_budget)
         unbudgeted_tag: Final = (
             await _unbudgeted_mapped_tag(budgeted_tags, prisma_client, user_api_key_cache) if budgeted_tags else None
@@ -3003,13 +3195,7 @@ class LiteLLMProxyRequestSetup:
         if not raw_header_tags:
             return
 
-        if isinstance(raw_header_tags, str):
-            header_tags: list[str] = [t.strip() for t in raw_header_tags.split(",") if t.strip()]
-        elif isinstance(raw_header_tags, list):
-            header_tags = [t for t in raw_header_tags if isinstance(t, str) and t]
-        else:
-            return
-
+        header_tags: Final = [t.strip() for t in raw_header_tags.split(",") if t.strip()]
         client_tags: Final = [tag for tag in header_tags if not is_system_tag(tag)]
         if not client_tags:
             return
@@ -3094,14 +3280,17 @@ def _cleaned_request_headers(
     general_settings: Mapping[str, object] | None,
     *,
     allow_client_message_redaction_opt_out: bool,
+    iap_authenticated: bool = False,
 ) -> Mapping[str, str]:
+    custom_header: Final = general_settings.get("litellm_key_header_name") if general_settings is not None else None
     headers: Final = clean_headers(
         request.headers,
-        litellm_key_header_name=(
-            general_settings.get("litellm_key_header_name") if general_settings is not None else None
-        ),
+        litellm_key_header_name=custom_header,
         forward_llm_provider_auth_headers=_forwards_llm_provider_auth_headers(general_settings),
-        authenticated_with_header=litellm_auth_header_name(request.headers),
+        authenticated_with_header=litellm_auth_header_name(
+            request.headers, custom_header if iap_authenticated else None
+        ),
+        iap_authenticated=iap_authenticated,
     )
     _strip_untrusted_request_header_controls(
         headers,
@@ -3160,6 +3349,7 @@ async def add_litellm_data_to_request(
 
     """
 
+    from litellm.proxy.auth.user_api_key_auth import is_iap_authenticated
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
@@ -3193,16 +3383,21 @@ async def add_litellm_data_to_request(
             if _mk.startswith("user_api_key_"):
                 del _user_metadata[_mk]
 
-    _raw_headers: Final[dict[str, str]] = RedactedDict(safe_get_request_headers(request))
-
     general_settings_view: Final = as_str_mapping(general_settings)
+    iap_authenticated: Final = is_iap_authenticated(request)
+    if iap_authenticated:
+        await _reject_iap_proxy_credentials_in_body(request, data, general_settings_view or {})
+    _raw_headers: Final = RedactedDict(safe_get_request_headers(request))
     forward_llm_auth: Final = _forwards_llm_provider_auth_headers(general_settings)
-    _headers: Final[dict[str, str]] = dict(
+    _headers: Final = await filter_iap_provider_headers(
+        request,
         _cleaned_request_headers(
             request,
             general_settings,
             allow_client_message_redaction_opt_out=_allow_client_message_redaction_opt_out,
-        )
+            iap_authenticated=iap_authenticated,
+        ),
+        general_settings_view or {},
     )
     _logging_safe_headers: Final = _logging_safe_headers_from(_headers)
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)
@@ -3293,8 +3488,13 @@ async def add_litellm_data_to_request(
         )
 
     # Header mappings can overwrite user_id below; the key/JWT identity is the only
-    # one allowed to load per-user provider credentials.
+    # one allowed to load per-user provider credentials or choose the cache partition.
     authenticated_user_id: Final = user_api_key_dict.user_id
+    exact_cache_partition: Final = (
+        None
+        if litellm.cache is None
+        else LiteLLMProxyRequestSetup.get_configured_exact_cache_partition(user_api_key_dict, proxy_config)
+    )
     user_api_key_dict = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
         general_settings, user_api_key_dict, _headers
     )
@@ -3469,6 +3669,10 @@ async def add_litellm_data_to_request(
         user_api_key_dict=_customer_request_auth,
         _metadata_variable_name=_metadata_variable_name,
     )
+    if exact_cache_partition is not None:
+        data[_metadata_variable_name][EXACT_CACHE_PARTITION_METADATA_KEY] = (  # rebind-ok: data is an out-param
+            exact_cache_partition
+        )
     data[_metadata_variable_name]["litellm_api_version"] = version
 
     if general_settings is not None:
@@ -3582,22 +3786,16 @@ async def add_litellm_data_to_request(
     if user_api_key_dict.allowed_model_region is not None:
         data["allowed_model_region"] = user_api_key_dict.allowed_model_region
     start_time: Final = time.time()
-    ## [Enterprise Only]
-    # Add User-IP Address
     requester_ip_address = ""
-    if True:  # Always set the IP Address if available
-        # logic for tracking IP Address
-
-        # logic for tracking IP Address
-        if (
-            general_settings is not None
-            and general_settings.get("use_x_forwarded_for") is True
-            and hasattr(request, "headers")
-            and "x-forwarded-for" in request.headers
-        ):
-            requester_ip_address = request.headers["x-forwarded-for"]
-        elif hasattr(request, "client") and hasattr(request.client, "host") and request.client is not None:
-            requester_ip_address = request.client.host
+    if (
+        general_settings is not None
+        and general_settings.get("use_x_forwarded_for") is True
+        and hasattr(request, "headers")
+        and "x-forwarded-for" in request.headers
+    ):
+        requester_ip_address = request.headers["x-forwarded-for"]
+    elif hasattr(request, "client") and hasattr(request.client, "host") and request.client is not None:
+        requester_ip_address = request.client.host
     data[_metadata_variable_name]["requester_ip_address"] = requester_ip_address
 
     # Add User-Agent
@@ -3638,13 +3836,6 @@ async def add_litellm_data_to_request(
         "dict[str, object]", data[_metadata_variable_name]
     )
     _strip_system_tags(trusted_metadata)
-    tool: Final = ai_tool_id(user_agent)
-    current_tags: Final = trusted_metadata.get("tags")
-    if tool is not None:
-        trusted_metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=_OBJECT_LIST_ADAPTER.validate_python(current_tags) if isinstance(current_tags, list) else None,
-            tags_to_add=[f"{AI_TOOL_TAG_PREFIX}{tool}"],
-        )
 
     data.update(
         {

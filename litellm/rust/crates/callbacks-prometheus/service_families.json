@@ -1,0 +1,733 @@
+{
+  "families": [
+    {
+      "declared": "litellm_redis_circuit_breaker_state",
+      "documentation": "Number of Redis circuit breakers currently in each state",
+      "kind": "gauge",
+      "labelnames": [
+        "state"
+      ],
+      "multiprocess_mode": "livesum"
+    },
+    {
+      "declared": "litellm_redis_circuit_breaker_transitions",
+      "documentation": "Redis circuit breaker state transitions",
+      "kind": "counter",
+      "labelnames": [
+        "state"
+      ]
+    },
+    {
+      "declared": "litellm_redis_circuit_breaker_failures",
+      "documentation": "Redis health failures counted by the circuit breaker",
+      "kind": "counter",
+      "labelnames": [
+        "failure_class"
+      ]
+    },
+    {
+      "declared": "litellm_redis_latency",
+      "documentation": "Latency for redis service",
+      "kind": "histogram",
+      "labelnames": [
+        "redis"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_redis_failed_requests",
+      "documentation": "Total failed_requests for redis service",
+      "kind": "counter",
+      "labelnames": [
+        "redis",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_redis_total_requests",
+      "documentation": "Total total_requests for redis service",
+      "kind": "counter",
+      "labelnames": [
+        "redis"
+      ]
+    },
+    {
+      "declared": "litellm_postgres_latency",
+      "documentation": "Latency for postgres service",
+      "kind": "histogram",
+      "labelnames": [
+        "postgres"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_postgres_failed_requests",
+      "documentation": "Total failed_requests for postgres service",
+      "kind": "counter",
+      "labelnames": [
+        "postgres",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_postgres_total_requests",
+      "documentation": "Total total_requests for postgres service",
+      "kind": "counter",
+      "labelnames": [
+        "postgres"
+      ]
+    },
+    {
+      "declared": "litellm_batch_write_to_db_latency",
+      "documentation": "Latency for batch_write_to_db service",
+      "kind": "histogram",
+      "labelnames": [
+        "batch_write_to_db"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_batch_write_to_db_failed_requests",
+      "documentation": "Total failed_requests for batch_write_to_db service",
+      "kind": "counter",
+      "labelnames": [
+        "batch_write_to_db",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_batch_write_to_db_total_requests",
+      "documentation": "Total total_requests for batch_write_to_db service",
+      "kind": "counter",
+      "labelnames": [
+        "batch_write_to_db"
+      ]
+    },
+    {
+      "declared": "litellm_reset_budget_job_latency",
+      "documentation": "Latency for reset_budget_job service",
+      "kind": "histogram",
+      "labelnames": [
+        "reset_budget_job"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_reset_budget_job_failed_requests",
+      "documentation": "Total failed_requests for reset_budget_job service",
+      "kind": "counter",
+      "labelnames": [
+        "reset_budget_job",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_reset_budget_job_total_requests",
+      "documentation": "Total total_requests for reset_budget_job service",
+      "kind": "counter",
+      "labelnames": [
+        "reset_budget_job"
+      ]
+    },
+    {
+      "declared": "litellm_self_latency",
+      "documentation": "Latency for self service",
+      "kind": "histogram",
+      "labelnames": [
+        "self"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_self_failed_requests",
+      "documentation": "Total failed_requests for self service",
+      "kind": "counter",
+      "labelnames": [
+        "self",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_self_total_requests",
+      "documentation": "Total total_requests for self service",
+      "kind": "counter",
+      "labelnames": [
+        "self"
+      ]
+    },
+    {
+      "declared": "litellm_router_latency",
+      "documentation": "Latency for router service",
+      "kind": "histogram",
+      "labelnames": [
+        "router"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_router_failed_requests",
+      "documentation": "Total failed_requests for router service",
+      "kind": "counter",
+      "labelnames": [
+        "router",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_router_total_requests",
+      "documentation": "Total total_requests for router service",
+      "kind": "counter",
+      "labelnames": [
+        "router"
+      ]
+    },
+    {
+      "declared": "litellm_auth_latency",
+      "documentation": "Latency for auth service",
+      "kind": "histogram",
+      "labelnames": [
+        "auth"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_auth_failed_requests",
+      "documentation": "Total failed_requests for auth service",
+      "kind": "counter",
+      "labelnames": [
+        "auth",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_auth_total_requests",
+      "documentation": "Total total_requests for auth service",
+      "kind": "counter",
+      "labelnames": [
+        "auth"
+      ]
+    },
+    {
+      "declared": "litellm_proxy_pre_call_latency",
+      "documentation": "Latency for proxy_pre_call service",
+      "kind": "histogram",
+      "labelnames": [
+        "proxy_pre_call"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_proxy_pre_call_failed_requests",
+      "documentation": "Total failed_requests for proxy_pre_call service",
+      "kind": "counter",
+      "labelnames": [
+        "proxy_pre_call",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_proxy_pre_call_total_requests",
+      "documentation": "Total total_requests for proxy_pre_call service",
+      "kind": "counter",
+      "labelnames": [
+        "proxy_pre_call"
+      ]
+    },
+    {
+      "declared": "litellm_pod_lock_manager_size",
+      "documentation": "Gauge for pod_lock_manager service",
+      "kind": "gauge",
+      "labelnames": [
+        "pod_lock_manager"
+      ]
+    },
+    {
+      "declared": "litellm_anthropic_wif_latency",
+      "documentation": "Latency for anthropic_wif service",
+      "kind": "histogram",
+      "labelnames": [
+        "anthropic_wif"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_anthropic_wif_failed_requests",
+      "documentation": "Total failed_requests for anthropic_wif service",
+      "kind": "counter",
+      "labelnames": [
+        "anthropic_wif",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_anthropic_wif_total_requests",
+      "documentation": "Total total_requests for anthropic_wif service",
+      "kind": "counter",
+      "labelnames": [
+        "anthropic_wif"
+      ]
+    },
+    {
+      "declared": "litellm_anthropic_wif_cache_failed_requests",
+      "documentation": "Total failed_requests for anthropic_wif_cache service",
+      "kind": "counter",
+      "labelnames": [
+        "anthropic_wif_cache",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_anthropic_wif_cache_total_requests",
+      "documentation": "Total total_requests for anthropic_wif_cache service",
+      "kind": "counter",
+      "labelnames": [
+        "anthropic_wif_cache"
+      ]
+    },
+    {
+      "declared": "litellm_in_memory_daily_spend_update_queue_size",
+      "documentation": "Gauge for in_memory_daily_spend_update_queue service",
+      "kind": "gauge",
+      "labelnames": [
+        "in_memory_daily_spend_update_queue"
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_spend_update_queue_size",
+      "documentation": "Gauge for redis_daily_spend_update_queue service",
+      "kind": "gauge",
+      "labelnames": [
+        "redis_daily_spend_update_queue"
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_end_user_spend_update_queue_size",
+      "documentation": "Gauge for redis_daily_end_user_spend_update_queue service",
+      "kind": "gauge",
+      "labelnames": [
+        "redis_daily_end_user_spend_update_queue"
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_org_spend_update_queue_latency",
+      "documentation": "Latency for redis_daily_org_spend_update_queue service",
+      "kind": "histogram",
+      "labelnames": [
+        "redis_daily_org_spend_update_queue"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_org_spend_update_queue_failed_requests",
+      "documentation": "Total failed_requests for redis_daily_org_spend_update_queue service",
+      "kind": "counter",
+      "labelnames": [
+        "redis_daily_org_spend_update_queue",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_org_spend_update_queue_total_requests",
+      "documentation": "Total total_requests for redis_daily_org_spend_update_queue service",
+      "kind": "counter",
+      "labelnames": [
+        "redis_daily_org_spend_update_queue"
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_team_spend_update_queue_latency",
+      "documentation": "Latency for redis_daily_team_spend_update_queue service",
+      "kind": "histogram",
+      "labelnames": [
+        "redis_daily_team_spend_update_queue"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_team_spend_update_queue_failed_requests",
+      "documentation": "Total failed_requests for redis_daily_team_spend_update_queue service",
+      "kind": "counter",
+      "labelnames": [
+        "redis_daily_team_spend_update_queue",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_team_spend_update_queue_total_requests",
+      "documentation": "Total total_requests for redis_daily_team_spend_update_queue service",
+      "kind": "counter",
+      "labelnames": [
+        "redis_daily_team_spend_update_queue"
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_agent_spend_update_queue_size",
+      "documentation": "Gauge for redis_daily_agent_spend_update_queue service",
+      "kind": "gauge",
+      "labelnames": [
+        "redis_daily_agent_spend_update_queue"
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_customer_member_spend_update_queue_latency",
+      "documentation": "Latency for redis_daily_customer_member_spend_update_queue service",
+      "kind": "histogram",
+      "labelnames": [
+        "redis_daily_customer_member_spend_update_queue"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_customer_member_spend_update_queue_failed_requests",
+      "documentation": "Total failed_requests for redis_daily_customer_member_spend_update_queue service",
+      "kind": "counter",
+      "labelnames": [
+        "redis_daily_customer_member_spend_update_queue",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_customer_member_spend_update_queue_total_requests",
+      "documentation": "Total total_requests for redis_daily_customer_member_spend_update_queue service",
+      "kind": "counter",
+      "labelnames": [
+        "redis_daily_customer_member_spend_update_queue"
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_tag_spend_update_queue_latency",
+      "documentation": "Latency for redis_daily_tag_spend_update_queue service",
+      "kind": "histogram",
+      "labelnames": [
+        "redis_daily_tag_spend_update_queue"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_tag_spend_update_queue_failed_requests",
+      "documentation": "Total failed_requests for redis_daily_tag_spend_update_queue service",
+      "kind": "counter",
+      "labelnames": [
+        "redis_daily_tag_spend_update_queue",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_redis_daily_tag_spend_update_queue_total_requests",
+      "documentation": "Total total_requests for redis_daily_tag_spend_update_queue service",
+      "kind": "counter",
+      "labelnames": [
+        "redis_daily_tag_spend_update_queue"
+      ]
+    },
+    {
+      "declared": "litellm_in_memory_spend_update_queue_size",
+      "documentation": "Gauge for in_memory_spend_update_queue service",
+      "kind": "gauge",
+      "labelnames": [
+        "in_memory_spend_update_queue"
+      ]
+    },
+    {
+      "declared": "litellm_redis_spend_update_queue_size",
+      "documentation": "Gauge for redis_spend_update_queue service",
+      "kind": "gauge",
+      "labelnames": [
+        "redis_spend_update_queue"
+      ]
+    },
+    {
+      "declared": "litellm_redis_window_spend_update_queue_latency",
+      "documentation": "Latency for redis_window_spend_update_queue service",
+      "kind": "histogram",
+      "labelnames": [
+        "redis_window_spend_update_queue"
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        420.0,
+        600.0
+      ]
+    },
+    {
+      "declared": "litellm_redis_window_spend_update_queue_failed_requests",
+      "documentation": "Total failed_requests for redis_window_spend_update_queue service",
+      "kind": "counter",
+      "labelnames": [
+        "redis_window_spend_update_queue",
+        "error_class",
+        "function_name"
+      ]
+    },
+    {
+      "declared": "litellm_redis_window_spend_update_queue_total_requests",
+      "documentation": "Total total_requests for redis_window_spend_update_queue service",
+      "kind": "counter",
+      "labelnames": [
+        "redis_window_spend_update_queue"
+      ]
+    }
+  ]
+}
