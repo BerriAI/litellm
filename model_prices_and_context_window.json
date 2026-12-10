@@ -44674,6 +44674,99 @@
             "/v1/audio/speech"
         ]
     },
+    "boson/higgs-avatar": {
+        "litellm_provider": "boson",
+        "mode": "video_generation",
+        "output_cost_per_second": 0.0015,
+        "output_cost_per_second_480x640": 0.0011666666666666668,
+        "output_cost_per_second_640x480": 0.0011666666666666668,
+        "output_cost_per_second_640x640": 0.0015,
+        "source": "https://docs.boson.ai/pricing",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "boson/higgs-realtime": {
+        "cache_read_input_audio_token_cost": 2.5e-07,
+        "cache_read_input_token_cost": 2.5e-07,
+        "input_cost_per_audio_token": 7.5e-07,
+        "input_cost_per_token": 7.5e-07,
+        "litellm_provider": "boson",
+        "mode": "realtime",
+        "output_cost_per_audio_token": 4.5e-06,
+        "output_cost_per_token": 4.5e-06,
+        "source": "https://docs.boson.ai/pricing",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "text",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text",
+            "audio"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true
+    },
+    "boson/higgs-realtime-1.5": {
+        "cache_read_input_audio_token_cost": 2.5e-07,
+        "cache_read_input_token_cost": 2.5e-07,
+        "input_cost_per_audio_token": 7.5e-07,
+        "input_cost_per_token": 7.5e-07,
+        "litellm_provider": "boson",
+        "mode": "realtime",
+        "output_cost_per_audio_token": 4.5e-06,
+        "output_cost_per_token": 4.5e-06,
+        "source": "https://docs.boson.ai/pricing",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "text",
+            "audio",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text",
+            "audio"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_vision": true
+    },
+    "boson/higgs-tts-3": {
+        "input_cost_per_character": 1.4e-05,
+        "litellm_provider": "boson",
+        "mode": "audio_speech",
+        "output_cost_per_character": 0.0,
+        "source": "https://docs.boson.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "boson/higgs-tts-3.1": {
+        "input_cost_per_character": 1.4e-05,
+        "litellm_provider": "boson",
+        "mode": "audio_speech",
+        "output_cost_per_character": 0.0,
+        "source": "https://docs.boson.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
     "lemonade/Qwen3-Coder-30B-A3B-Instruct-GGUF": {
         "input_cost_per_token": 0,
         "litellm_provider": "lemonade",

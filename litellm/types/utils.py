@@ -4927,6 +4927,7 @@ class LlmProviders(str, Enum):
     DEEPGRAM = "deepgram"
     ELEVENLABS = "elevenlabs"
     GRADIUM = "gradium"
+    BOSON = "boson"
     NOVITA = "novita"
     AIOHTTP_OPENAI = "aiohttp_openai"
     LANGFUSE = "langfuse"
