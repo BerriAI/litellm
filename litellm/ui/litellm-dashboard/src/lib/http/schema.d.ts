@@ -10436,7 +10436,7 @@ export interface paths {
         put?: never;
         /**
          * Submit Budget Increase Request
-         * @description Submit a budget increase request. For a key, use the stored token hash as its entity ID.
+         * @description Submit a budget increase request pointing to a LiteLLM_BudgetTable entry.
          */
         post: operations["submit_budget_increase_request_management_v1_budget_increase_requests_post"];
         delete?: never;
@@ -10476,29 +10476,9 @@ export interface paths {
         put?: never;
         /**
          * Approve Budget Increase Request
-         * @description Approve a pending request and raise its entity's budget cap as a proxy admin.
+         * @description Approve a pending request and point the entity at the requested budget.
          */
         post: operations["approve_budget_increase_request_management_v1_budget_increase_requests__request_id__approve_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/management/v1/budget_increase_requests/{request_id}/assign_autorouter": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Assign Budget Request Autorouter
-         * @description Grant access to an existing Autorouter without changing the entity's cap.
-         */
-        post: operations["assign_budget_request_autorouter_management_v1_budget_increase_requests__request_id__assign_autorouter_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -30528,11 +30508,6 @@ export interface components {
              */
             turns: number;
         };
-        /** AutorouterAssignment */
-        AutorouterAssignment: {
-            /** Autorouter Model */
-            autorouter_model: string;
-        };
         /** AwsSessionTag */
         AwsSessionTag: {
             /** Key */
@@ -31609,8 +31584,10 @@ export interface components {
             entity_type: "user" | "team" | "team_member" | "organization" | "key";
             /** Justification */
             justification: string;
+            /** Requested Budget Id */
+            requested_budget_id?: string | null;
             /** Requested Max Budget */
-            requested_max_budget: number;
+            requested_max_budget?: number | null;
         };
         /** BudgetLimit */
         BudgetLimit: {
@@ -52250,8 +52227,6 @@ export interface components {
         };
         /** SmartBudgetIncreaseRequest */
         SmartBudgetIncreaseRequest: {
-            /** Autorouter Model */
-            autorouter_model?: string | null;
             /** Current Max Budget */
             current_max_budget?: number | null;
             /** Current Spend */
@@ -52269,8 +52244,10 @@ export interface components {
             justification: string;
             /** Request Id */
             request_id: string;
+            /** Requested Budget Id */
+            requested_budget_id: string;
             /** Requested Max Budget */
-            requested_max_budget: number;
+            requested_max_budget?: number | null;
             /** Reviewed At */
             reviewed_at?: string | null;
             /** Reviewed By */
@@ -52279,7 +52256,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending_review" | "approved" | "denied" | "autorouter_assigned";
+            status: "pending_review" | "approved" | "denied";
             /**
              * Submitted At
              * Format: date-time
@@ -74088,7 +74065,7 @@ export interface operations {
         parameters: {
             query?: {
                 entity_type?: ("user" | "team" | "team_member" | "organization" | "key") | null;
-                status?: ("pending_review" | "approved" | "denied" | "autorouter_assigned") | null;
+                status?: ("pending_review" | "approved" | "denied") | null;
                 entity_id?: string | null;
                 page?: number;
                 page_size?: number;
@@ -74184,41 +74161,6 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": components["schemas"]["BudgetIncreaseApproval"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SmartBudgetIncreaseRequest"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    assign_budget_request_autorouter_management_v1_budget_increase_requests__request_id__assign_autorouter_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                request_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AutorouterAssignment"];
             };
         };
         responses: {
