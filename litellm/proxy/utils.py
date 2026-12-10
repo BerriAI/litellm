@@ -167,7 +167,12 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     inferred_provider,
     resolve_model_and_provider_for_metadata,
 )
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, Logging, deployment_pricing_model_info
+from litellm.litellm_core_utils.litellm_logging import (
+    BilledRoundsDispatch,
+    EveryRoundSpend,
+    Logging,
+    deployment_pricing_model_info,
+)
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -5211,8 +5216,8 @@ class ProxyLogging:
 
     @staticmethod
     def _discard_deferred_stream_logging_for_failure(request_data: Mapping[str, object], error: Exception) -> bool:
-        """Drop the parked success dispatch for an assembled chat stream that ends in an error
-        ``post_call_failure_hook`` logs as a failure, billing its usage on the failure row instead.
+        """Drop the parked success dispatch for an assembled chat stream or a stream that billed several rounds when it
+        ends in an error ``post_call_failure_hook`` logs as a failure, billing its usage on the failure row instead.
         Returns False when the parked dispatch should still be flushed by the caller."""
         logging_obj: Final = request_data.get("litellm_logging_obj")
         if not isinstance(logging_obj, Logging) or not isinstance(error, _STREAM_REFUSAL_ERRORS):
@@ -5224,6 +5229,9 @@ class ProxyLogging:
             case (BilledRoundsDispatch() as billed,):
                 billed.dispatch.close()
                 logging_obj.record_billed_rounds_for_failure(billed.spend)
+            case (dispatch,) if asyncio.iscoroutine(dispatch) and logging_obj.every_round_spend is not None:
+                dispatch.close()
+                logging_obj.record_every_round_spend_for_failure(logging_obj.every_round_spend)
             case _:
                 return False
         logging_obj._on_deferred_stream_complete = None
@@ -5244,6 +5252,8 @@ class ProxyLogging:
             if not ProxyLogging._refuse_messages_stream(request_data, error):
                 return None
             logging_obj: Final = request_data.get("litellm_logging_obj")
+            if isinstance(logging_obj, Logging) and (every_round_spend := logging_obj.every_round_spend) is not None:
+                return partial(ProxyLogging._bill_every_round_of_refused_stream, every_round_spend, read_tap=read_tap)
             if not isinstance(logging_obj, Logging) or (stop_provider_stream := logging_obj.on_stream_refused) is None:
                 return partial(ProxyLogging._bill_read_messages_stream, request_data, read_tap=read_tap)
             logging_obj.on_stream_refused = None
@@ -5355,12 +5365,7 @@ class ProxyLogging:
             AnthropicPassthroughLoggingHandler,
         )
 
-        try:
-            await read_tap.aclose()
-        except Exception as exc:  # noqa: BLE001  # closing is best-effort, so the refusal still reaches the client
-            verbose_proxy_logger.warning(
-                "Closing a refused /v1/messages stream failed: %s(%s)", type(exc).__name__, exc
-            )
+        await ProxyLogging._close_refused_messages_stream(read_tap)
         pricing_request: Final[Mapping[str, object]] = (
             {"speed": request_data["speed"]} if "speed" in request_data else {}
         )
@@ -5368,6 +5373,22 @@ class ProxyLogging:
         await asyncify(AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure)(
             litellm_logging_obj=logging_obj, request_body=pricing_request, all_chunks=(read_text,) if read_text else ()
         )
+
+    @staticmethod
+    async def _bill_every_round_of_refused_stream(
+        every_round_spend: EveryRoundSpend, logging_obj: Logging, read_tap: "_ReadBytesTap[object]"
+    ) -> None:
+        await ProxyLogging._close_refused_messages_stream(read_tap)
+        logging_obj.record_every_round_spend_for_failure(every_round_spend)
+
+    @staticmethod
+    async def _close_refused_messages_stream(read_tap: "_ReadBytesTap[object]") -> None:
+        try:
+            await read_tap.aclose()
+        except Exception as exc:  # noqa: BLE001  # closing is best-effort, so the refusal still reaches the client
+            verbose_proxy_logger.warning(
+                "Closing a refused /v1/messages stream failed: %s(%s)", type(exc).__name__, exc
+            )
 
     @staticmethod
     async def _fail_refused_stream_after_disconnect(

@@ -8,6 +8,7 @@ from typing import Final, cast
 
 from pydantic import TypeAdapter, ValidationError
 
+from litellm._internal_context import agentic_loop_outside_a_parent_round
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.agentic_followup_kwargs import build_agentic_followup_kwargs
@@ -320,6 +321,7 @@ async def _execute_chat_completion_agentic_plan(
             )
 
 
+@agentic_loop_outside_a_parent_round
 async def maybe_run_chat_completion_agentic_loop(
     *,
     response: ModelResponse,
