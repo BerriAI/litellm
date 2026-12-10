@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Awaitable, Sequence
-from typing import Final, Protocol, TypeAlias, TypeVar
+from typing import Final, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 from mcp import MCPError
 from mcp.types import (
@@ -70,13 +70,23 @@ INPUT_REQUIRED_UNSUPPORTED_MESSAGE: Final = (
 )
 
 
+@runtime_checkable
+class _ExceptionGroupLike(Protocol):
+    @property
+    def exceptions(self) -> tuple[BaseException, ...]: ...
+
+
 def extract_mcp_error(exc: BaseException) -> MCPError | None:
-    if isinstance(exc, MCPError):
-        return exc
-    nested: Final[object] = getattr(exc, "exceptions", None)
-    if isinstance(nested, tuple) and len(nested) == 1 and isinstance(nested[0], BaseException):
-        return extract_mcp_error(nested[0])
-    return None
+    current: BaseException = exc  # rebind-ok: iterative unwrap of single-child exception groups
+    while True:
+        if isinstance(current, MCPError):
+            return current
+        if not isinstance(current, _ExceptionGroupLike):
+            return None
+        children = current.exceptions
+        if len(children) != 1:
+            return None
+        current = children[0]
 
 
 def _format_mcp_error(exc: MCPError) -> str:

@@ -194,7 +194,7 @@ def _tool_output_schema(tool: Tool) -> Mapping[str, object] | None:
     return tool.output_schema if isinstance(tool.output_schema, Mapping) else None
 
 
-def _tool_annotations(tool: Tool) -> dict[str, JsonValue] | None:
+def _tool_annotations(tool: Tool) -> Mapping[str, JsonValue] | None:
     if not isinstance(tool.annotations, ToolAnnotations):
         return None
     dumped: Final = _ANNOTATIONS_ADAPTER.validate_python(tool.annotations.model_dump(by_alias=True, exclude_none=True))
@@ -296,17 +296,19 @@ async def _with_checked_override_model(
 
 
 def _tool_result(tool: Tool) -> ToolSearchResult:
-    title: Final = _tool_title(tool)
-    output_schema: Final = _tool_output_schema(tool)
-    annotations: Final = _tool_annotations(tool)
-    return {
+    base: Final[ToolSearchResult] = {
         "name": tool.name,
         "description": tool.description or "",
         "inputSchema": tool.input_schema,
-        **({"title": title} if title is not None else {}),
-        **({"outputSchema": output_schema} if output_schema is not None else {}),
-        **({"annotations": annotations} if annotations is not None else {}),
     }
+    title: Final = _tool_title(tool)
+    with_title: Final[ToolSearchResult] = {**base, "title": title} if title is not None else base
+    output_schema: Final = _tool_output_schema(tool)
+    with_output: Final[ToolSearchResult] = (
+        {**with_title, "outputSchema": output_schema} if output_schema is not None else with_title
+    )
+    annotations: Final = _tool_annotations(tool)
+    return {**with_output, "annotations": annotations} if annotations is not None else with_output
 
 
 def _scored_result(tool: Tool, score: float) -> ToolSearchResult:
@@ -339,31 +341,35 @@ def mcp_proxy_tool_id(tool: Tool) -> str:
 
 
 def _proxy_search_result(hit: MCPToolSearchHit) -> MCPProxySearchResult:
-    title: Final = _tool_title(hit.tool)
-    annotations: Final = _tool_annotations(hit.tool)
-    return {
+    base: Final[MCPProxySearchResult] = {
         "tool_id": mcp_proxy_tool_id(hit.tool),
         "name": hit.tool.name,
         "description": hit.tool.description or "",
-        **({"title": title} if title is not None else {}),
-        **({"annotations": annotations} if annotations is not None else {}),
-        **({"score": hit.score} if hit.score is not None else {}),
     }
+    title: Final = _tool_title(hit.tool)
+    with_title: Final[MCPProxySearchResult] = {**base, "title": title} if title is not None else base
+    annotations: Final = _tool_annotations(hit.tool)
+    with_annotations: Final[MCPProxySearchResult] = (
+        {**with_title, "annotations": annotations} if annotations is not None else with_title
+    )
+    return {**with_annotations, "score": hit.score} if hit.score is not None else with_annotations
 
 
 def _proxy_schema_result(tool: Tool) -> MCPProxySchemaResult:
-    title: Final = _tool_title(tool)
-    output_schema: Final = _tool_output_schema(tool)
-    annotations: Final = _tool_annotations(tool)
-    return {
+    base: Final[MCPProxySchemaResult] = {
         "tool_id": mcp_proxy_tool_id(tool),
         "name": tool.name,
         "description": tool.description or "",
         "inputSchema": tool.input_schema,
-        **({"title": title} if title is not None else {}),
-        **({"outputSchema": output_schema} if output_schema is not None else {}),
-        **({"annotations": annotations} if annotations is not None else {}),
     }
+    title: Final = _tool_title(tool)
+    with_title: Final[MCPProxySchemaResult] = {**base, "title": title} if title is not None else base
+    output_schema: Final = _tool_output_schema(tool)
+    with_output: Final[MCPProxySchemaResult] = (
+        {**with_title, "outputSchema": output_schema} if output_schema is not None else with_title
+    )
+    annotations: Final = _tool_annotations(tool)
+    return {**with_output, "annotations": annotations} if annotations is not None else with_output
 
 
 def _tool_text(tool: Tool) -> str:

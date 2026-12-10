@@ -1715,7 +1715,12 @@ async def test_call_tool_still_swallows_other_upstream_error_codes_into_an_error
         result: Final = await client.call_tool(CallToolRequestParams(name="add", arguments={}))
     assert isinstance(result, CallToolResult)
     assert result.is_error is True
-    assert result.content == [TextContent(type="text", text="MCPError: upstream refused")]
+    assert result.content == [
+        TextContent(
+            type="text",
+            text=f"MCPError (code {INVALID_PARAMS}): upstream refused | data: {json.dumps(_URL_ELICITATION_DATA)}",
+        )
+    ]
     assert any(
         record.levelno == logging.ERROR and "MCP client call_tool failed" in record.message for record in caplog.records
     )

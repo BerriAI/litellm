@@ -2802,7 +2802,12 @@ class TestMCPServerManager:
         result: Final = await self._run_call_regular(manager, server)
 
         assert result.is_error is True
-        assert result.content == [TextContent(type="text", text="MCPError: upstream refused")]
+        assert result.content == [
+            TextContent(
+                type="text",
+                text=f"MCPError (code {INVALID_PARAMS}): upstream refused | data: {json.dumps(_URL_ELICITATION_DATA)}",
+            )
+        ]
 
     @pytest.mark.asyncio
     async def test_call_non_passthrough_does_not_opt_into_raise_on_error(self):
@@ -12890,7 +12895,12 @@ class TestOBOCallToolRetry:
         result: Final = await self._call_obo_once(manager, first)
 
         assert result.is_error is True
-        assert result.content == [TextContent(type="text", text="MCPError: upstream refused")]
+        assert result.content == [
+            TextContent(
+                type="text",
+                text=f"MCPError (code {INVALID_PARAMS}): upstream refused | data: {json.dumps(_URL_ELICITATION_DATA)}",
+            )
+        ]
         assert first.attempts == 1
 
     @pytest.mark.asyncio
