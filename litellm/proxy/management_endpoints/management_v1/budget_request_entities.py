@@ -1,6 +1,5 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
@@ -295,12 +294,6 @@ async def _load_membership_rows(
     members: Final = tuple(EntityRow.model_validate(row) for row in rows)
     by_pair: Final = {(row.team_id, row.user_id): row for row in members}
     return tuple((entity, by_pair[pair]) for entity, pair in pairs.items() if pair in by_pair)
-
-
-def _resolve_current_cap(entity_type: EntityType, row: EntityRow, caps: Mapping[str, float | None]) -> float | None:
-    if row.budget_id is not None and (entity_type in ("team_member", "organization") or row.max_budget is None):
-        return caps.get(row.budget_id)
-    return row.max_budget
 
 
 async def load_current_budget_figures(
