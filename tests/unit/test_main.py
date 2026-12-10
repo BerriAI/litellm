@@ -54,7 +54,11 @@ from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messag
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_llm import CustomLLM
-from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD, ControlOptions
+from litellm.types.litellm_params import (
+    PROMPT_MANAGEMENT_APPLIED_FIELD,
+    PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD,
+    ControlOptions,
+)
 from litellm.types.llms.openai import AllMessageValues, HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.utils import (
@@ -9124,6 +9128,10 @@ PROMPT_TEMPLATES: Final[Mapping[str, tuple[AllMessageValues, Mapping[str, object
                 }
             ),
         ),
+        "one-sentence-tagged-for-its-dashboard": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"metadata": {"prompt_template": "one-sentence"}}),
+        ),
         "one-sentence-with-low-reasoning": (
             ONE_SENTENCE_INSTRUCTION,
             MappingProxyType({"reasoning": {"effort": "low", "summary": "concise"}}),
@@ -9352,6 +9360,25 @@ async def test_a_fallback_with_its_own_prompt_settings_sends_the_template_they_r
         {"model": "primary", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]},
         {"model": "backup", "messages": [ONE_SENTENCE_INSTRUCTION, SKY_QUESTION], "temperature": 0.25},
     )
+
+
+@pytest.mark.asyncio
+async def test_a_caller_supplied_responses_settings_field_is_not_sent_without_a_template(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/responses"])
+    )
+
+    _ = await litellm.acompletion(
+        model="openai/responses/gpt-5.5",
+        messages=[SKY_QUESTION],
+        api_key="<API_KEY>",
+        **{PROMPT_MANAGEMENT_APPLIED_FIELD: True, PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD: {"metadata": {"a": "b"}}},
+    )
+
+    assert "metadata" not in json.loads(route.calls.last.request.content)
 
 
 @pytest.mark.asyncio
@@ -9822,6 +9849,58 @@ async def test_a_chat_call_to_a_responses_model_sends_the_responses_api_fields_i
 
     sent: Final = json.loads(route.calls.last.request.content)
     assert sent["reasoning"] == {"effort": "low", "summary": "concise"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+@pytest.mark.parametrize(
+    ("model", "path", "sent_metadata"),
+    [
+        ("openai/responses/gpt-5.5", "/responses", {"prompt_template": "one-sentence"}),
+        ("openai/backup", "/chat/completions", None),
+    ],
+    ids=["responses-model", "chat-model"],
+)
+async def test_a_chat_call_sends_its_templates_metadata_only_to_the_responses_api_and_logs_the_callers(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+    model: str,
+    path: str,
+    sent_metadata: Mapping[str, object] | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _PreCallParamsRecorder()
+    route: Final = respx_mock.post(f"https://api.openai.com/v1{path}").respond(json=dict(_OPENAI_ANSWERS_BLUE[path]))
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": model,
+            "messages": [SKY_QUESTION],
+            "prompt_id": "one-sentence-tagged-for-its-dashboard",
+            "metadata": {"caller": "sky-app"},
+            "callbacks": [prompt_manager(), recorder],
+            "api_key": "<API_KEY>",
+            "api_base": "https://api.openai.com/v1",
+        }
+    )
+
+    _ = await litellm.acompletion(**request) if asynchronous else litellm.completion(**request)
+
+    assert json.loads(route.calls.last.request.content).get("metadata") == sent_metadata
+    logged_metadata: Final = tuple(
+        cast("Mapping[str, object]", params).get("metadata")  # cast-ok: litellm_params is an untyped dict
+        for params in recorder.litellm_params
+        if isinstance(params, Mapping)
+    )
+    assert len(logged_metadata) > 0
+    assert all(
+        isinstance(metadata, Mapping) and metadata.get("caller") == "sky-app" and "prompt_template" not in metadata
+        for metadata in logged_metadata
+    )
 
 
 @pytest.mark.parametrize(

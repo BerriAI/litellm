@@ -61,6 +61,7 @@ ADDRESSED_COMPARISON_RESPONSE_ID_FIELD: Final = "_litellm_addressed_comparison_r
 STREAM_USAGE_INJECTED_FIELD: Final = "_litellm_stream_usage_injected"
 STREAM_USAGE_STRIPPED_FIELD: Final = "_litellm_strip_stream_usage"
 PROMPT_MANAGEMENT_APPLIED_FIELD: Final = "_litellm_prompt_management_applied"
+PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD: Final = "_litellm_prompt_template_responses_settings"
 
 
 class PromptManagement(Enum):
@@ -74,6 +75,29 @@ PROMPT_MANAGEMENT_APPLIED: Final[Mapping[str, PromptManagement]] = MappingProxyT
 PROMPT_TEMPLATE_APPLIED: Final[Mapping[str, PromptManagement]] = MappingProxyType(
     {PROMPT_MANAGEMENT_APPLIED_FIELD: PromptManagement.TEMPLATE_APPLIED}
 )
+
+
+@dataclass(frozen=True, slots=True)
+class PromptTemplateResponsesSettings:
+    settings: Mapping[str, object]
+
+
+def prompt_management_applied_with(responses_settings: Mapping[str, object]) -> Mapping[str, object]:
+    if not responses_settings:
+        return PROMPT_MANAGEMENT_APPLIED
+    return MappingProxyType(
+        {
+            **PROMPT_MANAGEMENT_APPLIED,
+            PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD: PromptTemplateResponsesSettings(responses_settings),
+        }
+    )
+
+
+def prompt_template_responses_settings(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    carried: Final = request_kwargs.get(PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD)
+    if not prompt_management_applied(request_kwargs) or not isinstance(carried, PromptTemplateResponsesSettings):
+        return MappingProxyType({})
+    return carried.settings
 
 
 def prompt_management_applied(request_kwargs: Mapping[str, object]) -> bool:
@@ -408,6 +432,9 @@ class CallState:
     context_compaction_state: "CompactionState | None" = field(default=None, metadata=wire("_context_compaction_state"))
     prompt_management_applied: PromptManagement | None = field(
         default=None, metadata=wire(PROMPT_MANAGEMENT_APPLIED_FIELD)
+    )
+    prompt_template_responses_settings: PromptTemplateResponsesSettings | None = field(
+        default=None, metadata=wire(PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD)
     )
 
 

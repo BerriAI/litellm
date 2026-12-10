@@ -10781,6 +10781,9 @@ _PROMPT_TEMPLATE_REQUEST_SETTINGS: Final = frozenset(
 _PROMPT_TEMPLATE_RESPONSES_SETTINGS: Final = frozenset(ResponsesAPIOptionalRequestParams.__annotations__) - frozenset(
     OPENAI_CHAT_COMPLETION_PARAMS
 )
+_PROMPT_TEMPLATE_RESPONSES_SETTINGS_NAMED_LIKE_LITELLM_PARAMS: Final = frozenset(
+    name for name in _PROMPT_TEMPLATE_RESPONSES_SETTINGS if is_litellm_owned_kwarg(name)
+)
 _PROMPT_TEMPLATE_CALL_SETTINGS: Final = frozenset(
     {
         "tools",
@@ -10806,6 +10809,16 @@ class PromptTemplateSettings:
 
     def call_setting(self, name: str, callers: _CallerSetting) -> _CallerSetting:
         return cast(_CallerSetting, self.call.get(name, callers))  # cast-ok: unvalidated, like acompletion's overrides
+
+    @property
+    def responses_only_named_like_litellm_params(self) -> Mapping[str, object]:
+        return MappingProxyType(
+            {
+                key: value
+                for key, value in self.responses_only.items()
+                if key in _PROMPT_TEMPLATE_RESPONSES_SETTINGS_NAMED_LIKE_LITELLM_PARAMS
+            }
+        )
 
 
 def _prompt_template_settings_among(names: frozenset[str], changed: Mapping[str, object]) -> Mapping[str, object]:

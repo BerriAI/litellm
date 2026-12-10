@@ -199,12 +199,13 @@ from litellm.types.completion import (
     _CompletionDispatchResult,
 )
 from litellm.types.litellm_params import (
-    PROMPT_MANAGEMENT_APPLIED,
     ControlOptions,
     RetryStrategy,
     params_the_prompt_hook_changed,
     prompt_management_applied,
+    prompt_management_applied_with,
     prompt_template_applied,
+    prompt_template_responses_settings,
 )
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import GenericLiteLLMParams, validate_litellm_params_strictly
@@ -939,9 +940,16 @@ async def acompletion(
     request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
     prompt_params: Final[Mapping[str, object]] = prompt_hook_result[2] if prompt_hook_result is not None else {}
     prompt_changes: Final = params_the_prompt_hook_changed(request_kwargs, prompt_params)
-    prompt_overrides: Final = {key: value for key, value in prompt_changes.items() if value is not None}
+    responses_settings_named_like_litellm_params: Final = prompt_template_settings(
+        request_kwargs, prompt_params
+    ).responses_only_named_like_litellm_params
+    prompt_overrides: Final = {
+        key: value
+        for key, value in prompt_changes.items()
+        if value is not None and key not in responses_settings_named_like_litellm_params
+    }
     prompt_management_marker: Final[Mapping[str, object]] = (
-        PROMPT_MANAGEMENT_APPLIED
+        prompt_management_applied_with(responses_settings_named_like_litellm_params)
         if prompt_hook_result is not None
         and not model_routes_through_a_prompt_manager
         and (
@@ -6963,7 +6971,11 @@ def completion(
 
             optional_params, rs_val = strip_reasoning_summary_aliases_from_optional_params(optional_params)
             bridge_optional_params: Final = _responses_bridge_optional_params(
-                {**optional_params, **template_settings.responses_only},
+                {
+                    **optional_params,
+                    **prompt_template_responses_settings(routing_kwargs),
+                    **template_settings.responses_only,
+                },
                 rs_val,
                 resolved_reasoning_effort,
                 tool_choice=tool_choice,
