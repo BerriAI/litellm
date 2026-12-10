@@ -40,9 +40,9 @@ export const controlPlanePages: Record<string, { label: ParseKeys; description: 
     description: "controlPlane.fleetTeamsDescription",
     scope: "fleet:read",
   },
-  "fleet-drift": {
-    label: "controlPlane.fleetDrift",
-    description: "controlPlane.fleetDriftDescription",
+  drift: {
+    label: "controlPlane.drift",
+    description: "controlPlane.driftDescription",
     scope: "fleet:read",
   },
   "fleet-usage": {

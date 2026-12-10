@@ -93,7 +93,7 @@ function FleetDrift({ api }: { api: ControlPlaneApi }) {
     report.data?.items.filter((item) => item.state === state).length ?? 0;
   return (
     <>
-      <ControlPlaneSectionHeader section="fleet-drift" />
+      <ControlPlaneSectionHeader section="drift" />
       <ErrorNotice error={report.error} />
       {report.isPending && <p role="status">{t("loadingFleet")}</p>}
       {report.data && <Coverage result={report.data} />}
@@ -108,7 +108,7 @@ function FleetDrift({ api }: { api: ControlPlaneApi }) {
             ))}
           </dl>
           <ResultsTable
-            stateKey="cp-fleet-drift"
+            stateKey="cp-drift"
             onRefresh={() => void report.refetch()}
             isFetching={report.isFetching}
             columns={[
@@ -253,7 +253,7 @@ export function ControlPlanePage({ section }: { section: string }) {
           />
         )}
         {(section === "fleet-models" || section === "fleet-teams") && <FleetInventory api={api} section={section} />}
-        {section === "fleet-drift" && <FleetDrift api={api} />}
+        {section === "drift" && <FleetDrift api={api} />}
         {section === "fleet-usage" && <Usage api={api} />}
         {isAdminSection && (
           <ControlPlaneAdmin section={section} api={api} principal={principal} planes={session.planes} />

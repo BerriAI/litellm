@@ -454,6 +454,7 @@ describe("control plane dashboard mode", () => {
     expect(sidebar().getByRole("link", { name: "Models" })).toHaveAttribute("href", "/ui/control-plane/fleet-models");
     expect(sidebar().getByRole("link", { name: "Teams" })).toHaveAttribute("href", "/ui/control-plane/fleet-teams");
     expect(sidebar().getByRole("link", { name: "Dataplanes" })).toBeInTheDocument();
+    expect(sidebar().getByRole("link", { name: "Drift" })).toHaveAttribute("href", "/ui/control-plane/drift");
     expect(sidebar().queryByText("Usage", { exact: true })).not.toBeInTheDocument();
     expect(sidebar().queryByText("DEVELOPER TOOLS", { exact: true })).not.toBeInTheDocument();
     expect(sidebar().getByRole("link", { name: "Virtual Keys" })).toHaveAttribute(
@@ -476,6 +477,7 @@ describe("control plane dashboard mode", () => {
       "/ui/api-keys?dataplane=west",
     );
     expect(sidebar().queryByRole("link", { name: "Dataplanes" })).not.toBeInTheDocument();
+    expect(sidebar().queryByRole("link", { name: "Drift" })).not.toBeInTheDocument();
     expect(sidebar().queryByText("Tools", { exact: true })).not.toBeInTheDocument();
     expect(sidebar().queryByText("DEVELOPER TOOLS", { exact: true })).not.toBeInTheDocument();
     unmount();
@@ -1120,7 +1122,7 @@ describe("control plane dashboard mode", () => {
         ],
       }),
     );
-    await signIn("fleet-drift");
+    await signIn("drift");
     const drifted = within(await screen.findByRole("row", { name: /engineering/ }));
     expect(drifted.getByRole("cell", { name: "Drifted" })).toBeInTheDocument();
     expect(drifted.getByRole("cell", { name: "budget_duration, max_budget" })).toBeInTheDocument();

@@ -22,7 +22,7 @@ const sectionIcons = {
   "fleet-models": Layers,
   "fleet-keys": KeyRound,
   "fleet-teams": Users,
-  "fleet-drift": GitCompareArrows,
+  drift: GitCompareArrows,
   "fleet-usage": ChartNoAxesCombined,
   dataplanes: Server,
   roles: Shield,
