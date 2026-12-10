@@ -947,6 +947,8 @@ class TestSnowflakeChatCompletion:
                 },
             ),
             ("snowflake/openai-gpt-5", {"response_format": {"type": "json_object"}, "reasoning_effort": "low"}),
+            ("snowflake/openai-gpt-5-mini", {"reasoning_effort": "low", "parallel_tool_calls": False}),
+            ("snowflake/openai-o4-mini", {"reasoning_effort": "low", "stop": ["END"]}),
         ],
     )
     def test_openai_model_forwards_the_params_cortex_supports_for_it(self, model: str, params: dict[str, object]):
@@ -977,6 +979,8 @@ class TestSnowflakeChatCompletion:
             ("snowflake/mistral-7b", {"response_format": {"type": "json_object"}}),
             ("snowflake/mistral-7b", {"stop": ["END"]}),
             ("snowflake/openai-gpt-5", {"stop": ["END"]}),
+            ("snowflake/openai-gpt-5-mini", {"frequency_penalty": 0.5}),
+            ("snowflake/openai-o4-mini", {"presence_penalty": 0.5}),
             ("snowflake/openai-gpt-4.1", {"reasoning_effort": "low"}),
         ],
     )

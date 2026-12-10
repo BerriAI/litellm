@@ -21,6 +21,7 @@ import litellm
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_process_openai_file_message,
     convert_to_anthropic_tool_result,
@@ -76,6 +77,10 @@ _CORTEX_OPENAI_ONLY_PARAMS: Final = (
     "stop",
 )
 
+_PARAMS_OPENAI_REASONING_MODELS_REJECT: Final = frozenset(
+    {"frequency_penalty", "logit_bias", "presence_penalty", "stop"}
+)
+
 
 class _AnthropicContentBlock(TypedDict, total=False):
     type: ReadOnly[str]
@@ -124,10 +129,24 @@ def is_snowflake_claude_model(model: str) -> bool:
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
 
 
+def _cost_map_allows(row: Mapping[str, object], param: str) -> bool:
+    is_reasoning_model: Final = row.get("supports_reasoning") is True
+    if param == "reasoning_effort":
+        return is_reasoning_model
+    if param == "response_format":
+        return row.get("supports_response_schema") is True
+    if param == "parallel_tool_calls":
+        return row.get("supports_function_calling") is True
+    return not (is_reasoning_model and param in _PARAMS_OPENAI_REASONING_MODELS_REJECT)
+
+
 def _openai_only_params(model: str) -> tuple[str, ...]:
     name: Final = model.lower().removeprefix("snowflake/")
     if not name.startswith(_OPENAI_MODEL_PREFIX):
         return ()
+    row: Final = as_str_mapping(published().get(f"snowflake/{name}"))
+    if row is not None:
+        return tuple(param for param in _CORTEX_OPENAI_ONLY_PARAMS if _cost_map_allows(row, param))
     accepted_by_openai: Final = frozenset(
         litellm.OpenAIConfig().get_supported_openai_params(name.removeprefix(_OPENAI_MODEL_PREFIX))
     )

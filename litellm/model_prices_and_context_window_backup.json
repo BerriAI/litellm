@@ -70425,6 +70425,7 @@
         "mode": "chat",
         "supports_function_calling": true,
         "supports_system_messages": true,
+        "supports_reasoning": true,
         "supports_response_schema": true
     },
     "snowflake/openai-gpt-5-nano": {
@@ -70437,6 +70438,7 @@
         "mode": "chat",
         "supports_function_calling": true,
         "supports_system_messages": true,
+        "supports_reasoning": true,
         "supports_response_schema": true
     },
     "snowflake/llama4-maverick": {
