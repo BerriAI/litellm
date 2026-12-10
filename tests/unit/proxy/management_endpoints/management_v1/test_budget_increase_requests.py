@@ -628,6 +628,65 @@ def test_team_member_requests_use_base_cap_without_rollover_or_temporary_increas
     assert approved.json()["current_max_budget"] == 25
 
 
+@pytest.mark.parametrize(
+    ("member_cap", "default_cap", "grant_expiry", "comparison_cap"),
+    (
+        pytest.param(10, 50, "2027-01-01", 10, id="member-base-overrides-default-and-grant"),
+        pytest.param(None, 10, "2027-01-01", 10, id="positive-default-with-grant"),
+        pytest.param(None, 0, "2027-01-01", 20, id="zero-default-active-grant"),
+        pytest.param(None, 0, None, None, id="zero-default-without-grant"),
+        pytest.param(None, 0, "2026-12-09", 0, id="zero-default-lapsed-grant"),
+        pytest.param(None, None, None, None, id="no-default"),
+        pytest.param(None, None, "2027-01-01", 20, id="no-default-active-grant"),
+    ),
+)
+@time_machine.travel(datetime(2026, 12, 10, tzinfo=timezone.utc))
+def test_team_member_requests_compare_against_the_applicable_cap(
+    member_cap: float | None, default_cap: float | None, grant_expiry: str | None, comparison_cap: float | None
+) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, "team", "target")
+    if default_cap is not None:
+        asyncio.run(database.litellm_budgettable.create(data={"budget_id": "default", "max_budget": default_cap}))
+        asyncio.run(
+            database.litellm_teamtable.update(
+                where={"team_id": "target"}, data={"metadata": {"team_member_budget_id": "default"}}
+            )
+        )
+    budget_id: Final = "member-budget" if member_cap is not None or grant_expiry is not None else None
+    if budget_id is not None:
+        asyncio.run(
+            database.litellm_budgettable.create(
+                data={
+                    "budget_id": budget_id,
+                    "max_budget": member_cap,
+                    "temp_budget_increase": 20 if grant_expiry is not None else None,
+                    "temp_budget_expiry": datetime.fromisoformat(grant_expiry).replace(tzinfo=timezone.utc)
+                    if grant_expiry is not None
+                    else None,
+                }
+            )
+        )
+    asyncio.run(
+        database.litellm_teammembership.create(
+            data={"user_id": "member", "team_id": "target", "budget_id": budget_id, "spend": 9}
+        )
+    )
+
+    if comparison_cap is not None and comparison_cap > 0:
+        same_cap: Final = _file(http, "team_member", "target:member", maximum=comparison_cap)
+        assert same_cap.status_code == 409, same_cap.text
+    requested: Final = 1 if comparison_cap is None else comparison_cap + 1
+    submitted: Final = _file(http, "team_member", "target:member", maximum=requested)
+    assert submitted.status_code == (409 if comparison_cap is None else 201), submitted.text
+    if comparison_cap is not None:
+        assert submitted.json()["current_max_budget"] == comparison_cap
+        approved: Final = http.post(f"{_request_path(submitted)}/approve")
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["current_max_budget"] == requested
+
+
 def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pytest.MonkeyPatch) -> None:
     database: Final = BudgetRequestDatabase()
     http, app = _endpoint_client(database)
