@@ -12805,14 +12805,16 @@ async def test_cached_key_refused_before_the_body_keeps_its_status_when_team_cal
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked, expected_code", ((True, "401"), (False, "429")), ids=("blocked", "rate-limited"))
 @pytest.mark.parametrize(
-    "team_settings",
+    "team_entry",
     (
-        pytest.param({"success_callback": "langfuse"}, id="lone-callback-name"),
-        pytest.param({"success_callback": ["langfuse"], "langfuse_hosst": "x"}, id="unknown-var"),
+        pytest.param({"team_id": "team-config", "success_callback": "langfuse"}, id="lone-callback-name"),
+        pytest.param({"team_id": "team-config", "success_callback": ["langfuse"], "langfuse_hosst": "x"}, id="unknown-var"),
+        pytest.param({"team_id": "team-config", "callback_vars": "x"}, id="callback-vars-not-an-object"),
+        pytest.param({"success_callback": ["langfuse"]}, id="entry-without-team-id"),
     ),
 )
 async def test_cached_key_refused_before_the_body_keeps_its_status_when_config_team_settings_are_malformed(
-    team_settings: dict[str, object], blocked: bool, expected_code: str
+    team_entry: dict[str, object], blocked: bool, expected_code: str
 ) -> None:
     from litellm.proxy.proxy_server import ProxyConfig
     from litellm.proxy.utils import hash_token
@@ -12829,7 +12831,7 @@ async def test_cached_key_refused_before_the_body_keeps_its_status_when_config_t
         "acompletion",
     )
     proxy_config: Final = ProxyConfig()
-    proxy_config.config = {"litellm_settings": {"default_team_settings": [{"team_id": "team-config", **team_settings}]}}
+    proxy_config.config = {"litellm_settings": {"default_team_settings": [team_entry]}}
 
     with patch("litellm.proxy.proxy_server.proxy_config", proxy_config):
         refusal: Final = await _refusal_before_body(cached_key, api_key, limiter)

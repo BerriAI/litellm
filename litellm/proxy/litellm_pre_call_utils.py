@@ -480,7 +480,7 @@ from litellm.proxy.pricing_currency import (
     usd_request_prices,
 )
 from litellm.router import Router
-from litellm.secret_managers.main import get_secret_bool
+from litellm.secret_managers.main import get_secret_bool, str_to_bool
 from litellm.types.litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
     PROMPT_MANAGEMENT_APPLIED_FIELD,
@@ -1527,6 +1527,11 @@ def _invalid_logging_callback_fields(error: PydanticValidationError, item: Mappi
     return _sanitize_for_log(", ".join((*located, *invalid_vars)) or "callback_vars")
 
 
+def _detached_logging_entry(entry: Mapping[str, object]) -> Mapping[str, object]:
+    variables: Final = as_str_mapping(entry.get("callback_vars"))
+    return entry if variables is None else {**entry, "callback_vars": dict(variables)}
+
+
 def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCallback | None:
     entry: Final = as_str_mapping(item)
     if entry is None:
@@ -1538,7 +1543,7 @@ def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCall
         )
         return None
     try:
-        return AddTeamCallback.model_validate(entry)
+        return AddTeamCallback.model_validate(_detached_logging_entry(entry))
     except PydanticValidationError as e:
         verbose_proxy_logger.warning(
             "Ignoring invalid %s callback metadata, invalid fields: %s",
@@ -1605,7 +1610,7 @@ def _dropped_team_callback_vars(value: object) -> tuple[str, ...]:
 def _team_redaction_only_vars(fields: Mapping[str, object]) -> Mapping[str, str]:
     variables: Final = as_str_mapping(fields.get("callback_vars")) or {}
     flag: Final = _team_redaction_flag(variables.get("turn_off_message_logging"))
-    return MappingProxyType({} if flag is None else {"turn_off_message_logging": flag})
+    return MappingProxyType({"turn_off_message_logging": flag} if flag is not None and str_to_bool(flag) else {})
 
 
 def _is_guessed_redaction_flag(value: object) -> bool:
@@ -1659,6 +1664,9 @@ def _parsed_team_callbacks(owner: str, fields: Mapping[str, object]) -> TeamCall
     )
 
 
+_CONFIG_TEAM_SETTING_NAMES: Final = frozenset({"team_id", "success_callback", "failure_callback"})
+
+
 @dataclass(frozen=True, slots=True)
 class IgnoredTeamCallbackSettings:
     fallback: TeamCallbackMetadata | None
@@ -1671,7 +1679,7 @@ def _kept_team_callback_settings(
 
 
 def _usable_config_team_callbacks(
-    team_id: str, team_config: Mapping[str, object], callback_vars: Mapping[str, object]
+    team_id: str, team_config: Mapping[str, object], callback_vars: object
 ) -> TeamCallbackMetadata | IgnoredTeamCallbackSettings:
     fields: Final = {
         "success_callback": team_config.get("success_callback"),
@@ -1804,6 +1812,20 @@ def _callback_settings_fields(callback_settings_obj: TeamCallbackMetadata) -> Ma
         "failure_callback": callback_settings_obj.failure_callback,
         **({**callback_vars, TRUSTED_CALLBACK_VARS_FIELD: callback_vars} if callback_vars is not None else {}),
     }
+
+
+def refused_request_logging_fields(
+    user_api_key_dict: UserAPIKeyAuth, proxy_config: ProxyConfig
+) -> Mapping[str, object]:
+    try:
+        return key_and_team_logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config)
+    except Exception as e:  # noqa: BLE001  # a refused request keeps its 401 or 429 whatever the logging settings raise
+        verbose_proxy_logger.warning(
+            "Logging a refused request of team %s with message logging off, its logging settings failed to load: %s",
+            _sanitize_for_log(str(user_api_key_dict.team_id)),
+            type(e).__name__,
+        )
+        return _callback_settings_fields(TeamCallbackMetadata(callback_vars={"turn_off_message_logging": "True"}))
 
 
 def key_and_team_logging_fields(user_api_key_dict: UserAPIKeyAuth, proxy_config: ProxyConfig) -> Mapping[str, object]:
@@ -2962,22 +2984,21 @@ class LiteLLMProxyRequestSetup:
         team_id: str,
         proxy_config: ProxyConfig,
     ) -> TeamCallbackMetadata | IgnoredTeamCallbackSettings | None:
-        team_config: Final = proxy_config.load_team_config(team_id=team_id)
-        if not isinstance(team_config, dict) or len(team_config) == 0:
+        team_config: Final = as_str_mapping(proxy_config.load_team_config(team_id=team_id))
+        if not team_config:
             return None
-
-        callback_vars_dict = {**team_config.get("callback_vars", team_config)}
-        callback_vars_dict.pop("team_id", None)
-        callback_vars_dict.pop("success_callback", None)
-        callback_vars_dict.pop("failure_callback", None)
-        callback_vars_dict = {
+        raw_vars: Final = team_config.get("callback_vars", team_config)
+        variables: Final = as_str_mapping({} if raw_vars is None else raw_vars)
+        if variables is None:
+            return _usable_config_team_callbacks(team_id, team_config, raw_vars)
+        resolved_vars: Final = {
             key: (
                 litellm.utils.get_secret(value, default_value=value) or value if isinstance(value, str) else str(value)
             )
-            for key, value in callback_vars_dict.items()
+            for key, value in variables.items()
+            if key not in _CONFIG_TEAM_SETTING_NAMES
         }
-
-        return _usable_config_team_callbacks(team_id, team_config, callback_vars_dict)
+        return _usable_config_team_callbacks(team_id, team_config, resolved_vars)
 
     @staticmethod
     def add_request_tag_to_metadata(

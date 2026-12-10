@@ -3280,6 +3280,27 @@ _INVALID_CONFIG_TEAM_VARS_WARNING: Final = (
             ("Ignoring invalid callback names of config.yaml team team-config, fields: success_callback",),
             id="non-string-callback-name",
         ),
+        pytest.param(
+            {"success_callback": ["langfuse"], "langfuse_hosst": "x", "turn_off_message_logging": "false"},
+            [],
+            {},
+            (f"{_INVALID_CONFIG_TEAM_VARS_WARNING}callback_vars.langfuse_hosst",),
+            id="unknown-var-drops-a-redaction-flag-that-is-off",
+        ),
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": None},
+            ["langfuse"],
+            {},
+            (),
+            id="null-callback-vars",
+        ),
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": "config-marker-value"},
+            [],
+            {},
+            (f"{_INVALID_CONFIG_TEAM_VARS_WARNING}callback_vars",),
+            id="callback-vars-not-an-object",
+        ),
     ],
 )
 def test_config_team_callback_settings_skip_what_the_proxy_cannot_use(
@@ -3468,26 +3489,58 @@ async def test_team_callback_settings_turn_off_message_logging_redacts_despite_m
     assert should_redact_message_logging({"standard_callback_dynamic_params": dynamic_params}) is True
 
 
+def _langfuse_logging_entry(callback_vars: dict[str, object]) -> dict[str, object]:
+    return {"callback_name": "langfuse", "callback_type": "success", "callback_vars": callback_vars}
+
+
 @pytest.mark.parametrize("owner", ("key", "team"))
+@pytest.mark.parametrize(
+    "entries, global_redaction, keeps_langfuse",
+    [
+        pytest.param(
+            (_langfuse_logging_entry({"turn_off_message_logging": "true", "not_a_real_callback_var": "x"}),),
+            False,
+            False,
+            id="invalid-entry-turns-redaction-on",
+        ),
+        pytest.param(
+            (_langfuse_logging_entry({"turn_off_message_logging": ["true"], "not_a_real_callback_var": "x"}),),
+            False,
+            False,
+            id="invalid-entry-list-flag-before-the-bad-var",
+        ),
+        pytest.param(
+            (_langfuse_logging_entry({"turn_off_message_logging": "false", "not_a_real_callback_var": "x"}),),
+            True,
+            False,
+            id="invalid-entry-cannot-turn-global-redaction-off",
+        ),
+        pytest.param(
+            (
+                _langfuse_logging_entry({"turn_off_message_logging": "true"}),
+                _langfuse_logging_entry({"turn_off_message_logging": "false", "not_a_real_callback_var": "x"}),
+            ),
+            False,
+            True,
+            id="invalid-entry-cannot-turn-a-valid-entry-redaction-off",
+        ),
+    ],
+)
 @pytest.mark.asyncio
 async def test_invalid_logging_entry_still_redacts_when_it_turns_off_message_logging(
-    owner: str, monkeypatch: pytest.MonkeyPatch
+    owner: str,
+    entries: tuple[dict[str, object], ...],
+    global_redaction: bool,
+    keeps_langfuse: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
         initialize_standard_callback_dynamic_params,
     )
     from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 
-    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
-    logging_metadata: Final = {
-        "logging": [
-            {
-                "callback_name": "langfuse",
-                "callback_type": "success",
-                "callback_vars": {"turn_off_message_logging": "true", "not_a_real_callback_var": "x"},
-            }
-        ]
-    }
+    monkeypatch.setattr(litellm, "turn_off_message_logging", global_redaction)
+    logging_metadata: Final = {"logging": copy.deepcopy(list(entries))}
 
     updated: Final = await add_litellm_data_to_request(
         data={"model": "gpt-5.5", "messages": [{"role": "user", "content": "hello"}]},
@@ -3503,7 +3556,36 @@ async def test_invalid_logging_entry_still_redacts_when_it_turns_off_message_log
 
     dynamic_params: Final = initialize_standard_callback_dynamic_params(updated)
     assert should_redact_message_logging({"standard_callback_dynamic_params": dynamic_params}) is True
-    assert "langfuse" not in (updated.get("success_callback") or [])
+    assert ("langfuse" in (updated.get("success_callback") or [])) is keeps_langfuse
+
+
+def test_refused_request_logs_with_redaction_when_team_logging_settings_fail_to_load(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+        initialize_standard_callback_dynamic_params,
+    )
+    from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+    from litellm.proxy.litellm_pre_call_utils import refused_request_logging_fields
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    proxy_config: Final = ProxyConfig()
+    proxy_config.config = {
+        "litellm_settings": {
+            "default_team_settings": [{"success_callback": ["langfuse"], "langfuse_secret_key": "config-marker-value"}]
+        }
+    }
+
+    with caplog.at_level(logging.WARNING):
+        fields: Final = refused_request_logging_fields(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", team_id="team-config"), proxy_config=proxy_config
+        )
+
+    dynamic_params: Final = initialize_standard_callback_dynamic_params(dict(fields))
+    assert should_redact_message_logging({"standard_callback_dynamic_params": dynamic_params}) is True
+    assert "langfuse" not in (fields.get("success_callback") or [])
+    assert "config-marker-value" not in caplog.text
 
 
 @pytest.mark.parametrize(
