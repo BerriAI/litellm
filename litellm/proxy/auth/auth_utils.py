@@ -1474,13 +1474,11 @@ def get_request_route(request: Request) -> str:
             return str(request.url.path)
         scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
         raw_path: Final[str] = str(scope_fields.get("path", request.url.path))
-        root_path: Final[str] = str(scope_fields.get("app_root_path", scope_fields.get("root_path", ""))).rstrip("/")
+        root_path: Final[str] = str(scope_fields.get("app_root_path", scope_fields.get("root_path", "")))
         if not isinstance(raw_path, str):
             return str(request.url.path)
-        # Strip root_path only when it matches whole path segments — guarding
-        # against sibling paths like "/apifoo" being truncated under
-        # root_path="/api". Trailing slashes on root_path are stripped above,
-        # so bare "/" or "/prefix/" still leave the leading "/" intact.
+        # Starlette's get_route_path: auth must see the route the request is dispatched to, so root_path
+        # comes off only as written and on a whole segment.
         if root_path and (raw_path == root_path or raw_path.startswith(root_path + "/")):
             stripped: Final = raw_path[len(root_path) :]
             return stripped or "/"
