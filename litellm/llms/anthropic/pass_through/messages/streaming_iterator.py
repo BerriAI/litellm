@@ -515,7 +515,7 @@ class BaseAnthropicMessagesStreamingIterator:
     def __init__(
         self,
         litellm_logging_obj: LiteLLMLoggingObj,
-        request_body: dict[str, object],
+        request_body: dict[str, object],  # mutable-ok: pass-through success and failure logging share the request dict
     ):
         self.litellm_logging_obj = litellm_logging_obj
         self.request_body = request_body

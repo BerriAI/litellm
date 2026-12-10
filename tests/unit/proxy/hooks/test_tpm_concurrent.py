@@ -3436,6 +3436,38 @@ def test_get_explicit_output_cap_tolerates_unparseable_values(
 
 
 @pytest.mark.asyncio
+async def test_refused_provider_stream_counts_tpm_without_a_reservation(monkeypatch):
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
+    cache = DualCache()
+    handler = RateLimitHandler(internal_usage_cache=InternalUsageCache(cache))
+    api_key = hash_token("sk-refused-stream")
+    team_id = "refused-stream-team"
+    auth = UserAPIKeyAuth(api_key=api_key, team_id=team_id, tpm_limit=100, team_tpm_limit=100)
+    await handler.async_pre_call_hook(
+        user_api_key_dict=auth, cache=cache, data={"model": "gpt-4o-mini", "stream": True}, call_type="completion"
+    )
+    counters = [
+        handler.create_rate_limit_keys(key=scope, value=identity, rate_limit_type="tokens")
+        for scope, identity in (("api_key", api_key), ("team", team_id))
+    ]
+    pre_call_counts = [int(await cache.async_get_cache(key=counter, local_only=True) or 0) for counter in counters]
+    await handler.async_log_failure_event(
+        kwargs={
+            "stream_success_refused": True,
+            "response_cost": 0.002,
+            "combined_usage_object": Usage(prompt_tokens=20, completion_tokens=5, total_tokens=25),
+            "standard_logging_object": {"metadata": {"user_api_key_hash": api_key, "user_api_key_team_id": team_id}},
+        },
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+    assert [await cache.async_get_cache(key=counter, local_only=True) for counter in counters] == [
+        count + 25 for count in pre_call_counts
+    ]
+
+
+@pytest.mark.asyncio
 async def test_project_io_counters_not_double_charged_when_reservation_disabled(
     monkeypatch,
 ):

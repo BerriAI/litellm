@@ -3,12 +3,20 @@
 
 import json
 import os
+from collections.abc import Coroutine, Mapping
 from typing import Final
 
 import httpx
 
-import litellm
+from litellm._uuid import uuid
+from litellm.integrations.additional_logging_utils import (
+    SupportsBillingEventGet,
+    billed_stream_failure_total_cost,
+    billed_stream_failure_usage,
+    billing_event_usage,
+)
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
@@ -27,6 +35,8 @@ def get_utc_datetime():
 
 
 class OpenMeterLogger(CustomLogger):
+    billed_stream_failure_delivery = "background"
+
     def __init__(self) -> None:
         super().__init__()
         self.validate_environment()
@@ -48,20 +58,16 @@ class OpenMeterLogger(CustomLogger):
         if len(missing_keys) > 0:
             raise Exception(f"Missing keys={missing_keys} in environment.")
 
-    def _common_logic(self, kwargs: dict, response_obj):
+    def _common_logic(
+        self, kwargs: Mapping[str, object], response_obj: object, *, refusal_cost: float | None = None
+    ) -> Mapping[str, object]:
+        if not isinstance(response_obj, SupportsBillingEventGet):
+            raise TypeError("OpenMeter: response must support get()")
         call_id: Final = response_obj.get("id", kwargs.get("litellm_call_id"))
         dt: Final = get_utc_datetime().isoformat()
-        cost: Final = kwargs.get("response_cost", None)
+        cost: Final = refusal_cost if refusal_cost is not None else kwargs.get("response_cost")
         model: Final = kwargs.get("model")
-        usage = {}
-        if (
-            isinstance(response_obj, litellm.ModelResponse) or isinstance(response_obj, litellm.EmbeddingResponse)
-        ) and hasattr(response_obj, "usage"):
-            usage = {
-                "prompt_tokens": response_obj["usage"].get("prompt_tokens", 0),
-                "completion_tokens": response_obj["usage"].get("completion_tokens", 0),
-                "total_tokens": response_obj["usage"].get("total_tokens"),
-            }
+        usage: Final = billing_event_usage(kwargs, response_obj)
 
         # OPENMETER_TRUST_REQUEST_USER (default "true"): when set to "false",
         # the request-supplied `user` field is ignored and the subject is
@@ -74,8 +80,8 @@ class OpenMeterLogger(CustomLogger):
         # If no user provided directly, try to get it from token user_id
         if user_param is None:
             # Check if user_id is available from the API key metadata
-            litellm_params: Final = kwargs.get("litellm_params", {})
-            metadata: Final = litellm_params.get("metadata", {})
+            litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+            metadata: Final = as_str_mapping(litellm_params.get("metadata")) or {}
             user_api_key_user_id: Final = metadata.get("user_api_key_user_id", None)
 
             if user_api_key_user_id is not None:
@@ -122,7 +128,34 @@ class OpenMeterLogger(CustomLogger):
         except Exception as e:
             raise e
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        await self._send_event(kwargs, response_obj)
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        event: Final = self.prepare_billed_stream_failure_event(kwargs)
+        if event is not None:
+            await event
+
+    def prepare_billed_stream_failure_event(self, kwargs: Mapping[str, object]) -> Coroutine[object, None, None] | None:
+        if billed_stream_failure_usage(kwargs) is None:
+            return None
+        event_kwargs: Final = {**kwargs, "user": None} if kwargs.get("user") == "" else kwargs
+        return self._post_event(
+            json.dumps(
+                self._common_logic(
+                    event_kwargs, {"id": str(uuid.uuid4())}, refusal_cost=billed_stream_failure_total_cost(kwargs)
+                )
+            )
+        )
+
+    async def _send_event(self, kwargs: Mapping[str, object], response_obj: object) -> None:
+        await self._post_event(json.dumps(self._common_logic(kwargs, response_obj)))
+
+    async def _post_event(self, event: str) -> None:
         _url = os.getenv("OPENMETER_API_ENDPOINT", "https://openmeter.cloud")
         if _url.endswith("/"):
             _url += "api/v1/events"
@@ -131,7 +164,6 @@ class OpenMeterLogger(CustomLogger):
 
         api_key: Final = os.getenv("OPENMETER_API_KEY")
 
-        _data: Final = self._common_logic(kwargs=kwargs, response_obj=response_obj)
         _headers: Final = {
             "Content-Type": "application/cloudevents+json",
             "Authorization": f"Bearer {api_key}",
@@ -140,7 +172,7 @@ class OpenMeterLogger(CustomLogger):
         try:
             await self.async_http_handler.post(
                 url=_url,
-                data=json.dumps(_data),
+                data=event,
                 headers=_headers,
             )
         except httpx.HTTPStatusError as e:

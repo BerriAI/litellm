@@ -56,10 +56,15 @@ _CALLBACK_FIELDS: Final = TypeAdapter(dict[str, object])
 _BATCH_CHARGE_VALUES: Final = TypeAdapter(tuple[object, float])
 
 
-def _billed_failure_cost(kwargs: Mapping[str, object]) -> float:
-    payload: Final = kwargs.get("standard_logging_object")
-    cost: Final = _CALLBACK_FIELDS.validate_python(payload).get("response_cost") if isinstance(payload, dict) else None
-    return float(cost) if isinstance(cost, int | float) else 0.0
+def _billed_failure_inference_cost(payload: Mapping[str, object]) -> float:
+    cost: Final = payload.get("response_cost")
+    if not isinstance(cost, int | float):
+        return 0.0
+    breakdown: Final = payload.get("cost_breakdown")
+    guardrail_cost: Final = (
+        _CALLBACK_FIELDS.validate_python(breakdown).get("guardrail_cost") if isinstance(breakdown, dict) else None
+    )
+    return float(cost - guardrail_cost) if isinstance(guardrail_cost, int | float) else float(cost)
 
 
 class _LiteLLMParamsDictView:
@@ -580,8 +585,14 @@ class RouterBudgetLimiting(CustomLogger):
     async def async_log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        if _billed_failure_cost(kwargs) > 0:
-            await self.async_log_success_event(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType]  # the success hook keeps CustomLogger's unannotated signature
+        payload: Final = kwargs.get("standard_logging_object")
+        if not isinstance(payload, dict):
+            return
+        logged: Final = _CALLBACK_FIELDS.validate_python(payload)
+        inference_cost: Final = _billed_failure_inference_cost(logged)
+        if inference_cost > 0:
+            budget_kwargs: Final = {**kwargs, "standard_logging_object": {**logged, "response_cost": inference_cost}}
+            await self.async_log_success_event(budget_kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType]  # the success hook keeps CustomLogger's unannotated signature
 
     async def _increment_spend_for_key(
         self,
