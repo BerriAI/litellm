@@ -7,7 +7,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache, partial
+from functools import cache, lru_cache, partial
 from itertools import accumulate, chain, product
 from types import MappingProxyType
 from typing import Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias, cast
@@ -36,6 +36,7 @@ from litellm.litellm_core_utils.duration_parser import (
 )
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
+from litellm.litellm_core_utils.token_counter import shared_pdf_reads
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
@@ -390,70 +391,75 @@ async def _estimate_hold(
     path_params: Mapping[str, object] | None,
     fail_closed_budget_enforcement: bool,
 ) -> _HoldEstimate:
-    request_body: Final = dict(sent_body)
-    counted: Final = await _count_request_input_tokens(
-        request_body=request_body,
-        route=route,
-        llm_router=llm_router,
-        team_id=team_id,
-        raw_body=raw_body,
-        path_params=path_params,
-    )
-    input_token_counts: Final = counted.by_model
-    held: Final = (
-        await _hold_request_input_tokens(
+    with shared_pdf_reads():
+        request_body: Final = dict(sent_body)
+        model_shapes: Final = cache(partial(_model_shapes, llm_router=llm_router))
+        counted: Final = await _count_request_input_tokens(
             request_body=request_body,
             route=route,
             llm_router=llm_router,
             team_id=team_id,
-            counted=counted,
+            raw_body=raw_body,
             path_params=path_params,
         )
-        if fail_closed_budget_enforcement
-        else counted
-    )
-    held_token_counts: Final = held.by_model
-    reservation_cost: Final = estimate_request_max_cost(
-        request_body=request_body,
-        route=route,
-        llm_router=llm_router,
-        input_token_counts=held_token_counts,
-        path_params=path_params,
-        named_input_tokens=held,
-    )
-    bounds_uncounted: Final = reservation_cost is None and (
-        fail_closed_budget_enforcement
-        or await _uncounted_past_pdf_work_limit(
-            request_body=request_body, llm_router=llm_router, team_id=team_id, input_token_counts=input_token_counts
-        )
-    )
-    return _HoldEstimate(
-        input_token_counts=input_token_counts,
-        reservation_cost=(
-            estimate_request_max_cost(
+        input_token_counts: Final = counted.by_model
+        held: Final = (
+            await _hold_request_input_tokens(
                 request_body=request_body,
                 route=route,
                 llm_router=llm_router,
-                input_token_counts=await _bound_uncounted_input_tokens(
-                    request_body=request_body,
-                    llm_router=llm_router,
-                    team_id=team_id,
-                    input_token_counts=held_token_counts,
-                ),
+                team_id=team_id,
+                counted=counted,
                 path_params=path_params,
             )
-            if bounds_uncounted
-            else reservation_cost
-        ),
-        input_cost=estimate_request_input_cost(
+            if fail_closed_budget_enforcement
+            else counted
+        )
+        held_token_counts: Final = held.by_model
+        reservation_cost: Final = estimate_request_max_cost(
             request_body=request_body,
             route=route,
             llm_router=llm_router,
-            input_token_counts=input_token_counts,
+            input_token_counts=held_token_counts,
             path_params=path_params,
-            named_input_tokens=counted,
-        ),
-    )
+            named_input_tokens=held,
+            model_shapes=model_shapes,
+        )
+        bounds_uncounted: Final = reservation_cost is None and (
+            fail_closed_budget_enforcement
+            or await _uncounted_past_pdf_work_limit(
+                request_body=request_body, llm_router=llm_router, team_id=team_id, input_token_counts=input_token_counts
+            )
+        )
+        return _HoldEstimate(
+            input_token_counts=input_token_counts,
+            reservation_cost=(
+                estimate_request_max_cost(
+                    request_body=request_body,
+                    route=route,
+                    llm_router=llm_router,
+                    input_token_counts=await _bound_uncounted_input_tokens(
+                        request_body=request_body,
+                        llm_router=llm_router,
+                        team_id=team_id,
+                        input_token_counts=held_token_counts,
+                    ),
+                    path_params=path_params,
+                    model_shapes=model_shapes,
+                )
+                if bounds_uncounted
+                else reservation_cost
+            ),
+            input_cost=estimate_request_input_cost(
+                request_body=request_body,
+                route=route,
+                llm_router=llm_router,
+                input_token_counts=input_token_counts,
+                path_params=path_params,
+                named_input_tokens=counted,
+                model_shapes=model_shapes,
+            ),
+        )
 
 
 def _largest_hold(estimates: Sequence[_HoldEstimate]) -> _HoldEstimate:
@@ -1372,8 +1378,9 @@ def estimate_request_max_cost(
     input_token_counts: Mapping[str, int | None] | None = None,
     path_params: Mapping[str, object] | None = None,
     named_input_tokens: _RequestInputTokens | None = None,
+    model_shapes: Callable[[str], _ModelShapes] | None = None,
 ) -> float | None:
-    return _bound(request_body, route, llm_router, input_token_counts, path_params, named_input_tokens)[0]
+    return _bound(request_body, route, llm_router, input_token_counts, path_params, named_input_tokens, model_shapes)[0]
 
 
 def estimate_request_input_cost(
@@ -1383,6 +1390,7 @@ def estimate_request_input_cost(
     input_token_counts: Mapping[str, int | None] | None = None,
     path_params: Mapping[str, object] | None = None,
     named_input_tokens: _RequestInputTokens | None = None,
+    model_shapes: Callable[[str], _ModelShapes] | None = None,
 ) -> float | None:
     """Cost of the request's input tokens alone.
 
@@ -1391,7 +1399,7 @@ def estimate_request_input_cost(
     cancelled in-flight request has already incurred. A cancelled reservation is
     reconciled to this instead of being refunded to zero.
     """
-    return _bound(request_body, route, llm_router, input_token_counts, path_params, named_input_tokens)[1]
+    return _bound(request_body, route, llm_router, input_token_counts, path_params, named_input_tokens, model_shapes)[1]
 
 
 _GroupRates = TypedDict(
@@ -1458,9 +1466,11 @@ def _bound(
     input_token_counts: Mapping[str, int | None] | None,
     path_params: Mapping[str, object] | None,
     named_input_tokens: _RequestInputTokens | None = None,
+    model_shapes: Callable[[str], _ModelShapes] | None = None,
 ) -> tuple[float | None, float | None]:
     """The budget hold and the input cost floor, priced by the Rust pricing core's ``bound``. Every cost shape of every
     requested model is held against and the highest wins."""
+    shapes_of: Final = model_shapes or partial(_model_shapes, llm_router=llm_router)
     models: Final = _get_request_models(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
@@ -1469,7 +1479,7 @@ def _bound(
         chain.from_iterable(
             _priced_shapes(
                 model,
-                _model_shapes(model, llm_router),
+                shapes_of(model),
                 _model_input_tokens(request_body, model, input_token_counts),
                 named_input_tokens,
                 partial(_output_caps, body, route, llm_router=llm_router),

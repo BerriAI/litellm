@@ -10,8 +10,10 @@ import sys
 import threading
 import time
 import wave
+from bisect import bisect_left
 from collections.abc import Callable, Collection, Mapping, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from functools import partial
 from itertools import chain
 from queue import SimpleQueue
 from typing import Final, Literal, cast
@@ -35,6 +37,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.token_counter import (
+    PdfCountBudgetExceeded,
     PdfDocumentPricing,
     TokenCountMemo,
     UnsupportedContentTypeError,
@@ -54,6 +57,7 @@ from litellm.litellm_core_utils.token_counter import (
     messages_reach_token_count,
     offload_token_count,
     openai_tokenizer_encoding,
+    pdf_count_budget,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
@@ -3759,6 +3763,27 @@ def test_a_line_wrapped_base64_pdf_keeps_its_page_price():
 
     assert _pdf_cost("", wrapped, _as_pdf_file) == _pdf_cost("", encoded, _as_pdf_file)
     assert _pdf_cost("", wrapped, _as_pdf_file) == _text_cost("", _REVENUE_LINE) + 2 * 1534
+
+
+def _counts_within_pdf_work(pdf_base64: str, max_work: int) -> bool:
+    with pdf_count_budget(max_work):
+        try:
+            _count_user_content([_as_pdf_document(pdf_base64)])
+        except PdfCountBudgetExceeded:
+            return False
+    return True
+
+
+def _least_pdf_work_that_counts(pdf_base64: str) -> int:
+    return bisect_left(range(10**6), True, key=partial(_counts_within_pdf_work, pdf_base64))
+
+
+def test_each_token_in_a_page_content_stream_adds_to_the_pdf_work_it_needs():
+    one_long_string: Final = _pdf_base64((_REVENUE_LINE,), drawing=b" (" + b"a" * 9_997 + b")")
+    many_short_tokens: Final = _pdf_base64((_REVENUE_LINE,), drawing=b" n" * 5_000)
+
+    assert _least_pdf_work_that_counts(many_short_tokens) > _least_pdf_work_that_counts(one_long_string)
+    assert _pdf_cost("", many_short_tokens) == _pdf_cost("", one_long_string)
 
 
 _THREE_PAGE_PDF: Final = _pdf_base64((_REVENUE_LINE,) * 3)

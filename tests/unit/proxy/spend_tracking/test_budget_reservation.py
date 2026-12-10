@@ -21,6 +21,7 @@ from fastapi import Request
 import litellm
 from litellm.caching import DualCache
 from litellm.constants import BUDGET_HOLD_MAX_PDF_WORK, PDF_DATA_URL_PREFIX
+from litellm.litellm_core_utils.token_counter import _inline_pdf_reader
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
 from litellm.models.credentials import CredentialItem
@@ -2947,6 +2948,34 @@ async def test_a_group_whose_deployments_count_a_pdf_differently_holds_the_deare
     assert reservations["dear-claude-regional"]["reserved_cost"] == pytest.approx(
         reservations["dear-claude-global"]["reserved_cost"] * 1.1
     )
+
+
+@pytest.mark.asyncio
+async def test_a_strict_hold_on_a_group_whose_deployments_count_a_pdf_differently_reads_the_pdf_once(
+    spend_counter_store: SpendCounterStore,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            _priced_deployment("mixed", _GPT_4O_MINI, {"input_cost_per_token": 1.5e-07, "output_cost_per_token": 6e-07}),
+            _priced_deployment("mixed", _vertex_claude("global"), _claude_prices(1e-07)),
+        ]
+    )
+    pdf: Final = pdf_base64(tuple(f"Page {page}." for page in range(5)))
+    pdf_part: Final = {"type": "input_file", "filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}
+
+    with patch("litellm.litellm_core_utils.token_counter._inline_pdf_reader", wraps=_inline_pdf_reader) as reader:
+        held: Final = await _reserve_long_prompt(
+            router,
+            "mixed",
+            max_budget=1000.0,
+            fail_closed=True,
+            request_body={"model": "mixed", "input": [{"role": "user", "content": [pdf_part]}], "max_output_tokens": 16},
+            route="/v1/responses",
+        )
+    assert held is not None
+    await reconcile_budget_reservation(held, actual_cost=0.0)
+
+    assert reader.call_count == 1
 
 
 @pytest.mark.asyncio

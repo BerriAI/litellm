@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, 
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from functools import cached_property, partial, reduce
+from functools import cache, cached_property, partial, reduce
 from itertools import accumulate, chain, islice, repeat, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
@@ -1887,15 +1887,27 @@ def _pdf_page_draws_raster_image(page: _PdfPage) -> bool:
     return bool(walk.frontier)
 
 
+@dataclass(frozen=True, slots=True)
+class _PdfPageText:
+    page: _PdfPage
+    text: str
+    draws_raster_image: Callable[[], bool]
+
+
+@dataclass(frozen=True, slots=True)
+class _PdfRead:
+    pages: tuple[_PdfPageText, ...] | None
+    work: int
+
+
 def _openai_pdf_page_tokens(
-    page: _PdfPage, count_function: TokenCounterFunction, media_models: Sequence[str] = ()
+    page: _PdfPageText, count_function: TokenCounterFunction, media_models: Sequence[str] = ()
 ) -> int:
-    if _pdf_page_draws_raster_image(page):
-        return count_function(_page_text(page)) + _openai_rendered_page_image_tokens(
-            float(page.mediabox.width), float(page.mediabox.height), media_models
+    if page.draws_raster_image():
+        return count_function(page.text) + _openai_rendered_page_image_tokens(
+            float(page.page.mediabox.width), float(page.page.mediabox.height), media_models
         )
-    text: Final = _page_text(page)
-    return count_function(text) + OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS if text.strip() else 0
+    return count_function(page.text) + OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS if page.text.strip() else 0
 
 
 def _openai_rendered_page_image_tokens(width: float, height: float, media_models: Sequence[str]) -> int:
@@ -1911,14 +1923,16 @@ def _openai_rendered_page_image_tokens(width: float, height: float, media_models
     return max(_anthropic_rendered_page_image_tokens(width, height), model_tokens)
 
 
-def _claude_pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction) -> int:
-    return count_function(_page_text(page)) + _anthropic_rendered_page_image_tokens(
-        float(page.mediabox.width), float(page.mediabox.height)
-    )
+def _anthropic_pdf_page_image_tokens(page: _PdfPage) -> int:
+    return _anthropic_rendered_page_image_tokens(float(page.mediabox.width), float(page.mediabox.height))
+
+
+def _claude_pdf_page_tokens(page: _PdfPageText, count_function: TokenCounterFunction) -> int:
+    return count_function(page.text) + _anthropic_pdf_page_image_tokens(page.page)
 
 
 def _pdf_page_tokens(
-    page: _PdfPage,
+    page: _PdfPageText,
     count_function: TokenCounterFunction,
     pdf_pricing: PdfPagePricing,
     media_models: Sequence[str] = (),
@@ -1946,14 +1960,19 @@ class _PdfWidthScan:
 
 
 _pdf_reading: Final[ContextVar[_PdfReading | None]] = ContextVar("pdf_reading", default=None)
+_pdf_reads: Final[ContextVar[Callable[[str, int | None], _PdfRead] | None]] = ContextVar("pdf_reads", default=None)
 _NO_PDF_RESOURCES: Final[Mapping[str, object]] = MappingProxyType({})
 _PDF_FONT_PROGRAMS: Final = ("/FontFile", "/FontFile3")
 _PDF_FONT_PROGRAM_LENGTHS: Final = ("/Length1", "/Length2", "/Length3")
 _PDF_FONT_PROGRAM_BYTES_PER_WORK: Final = 12
 _PDF_NAME_WORK: Final = 5
-_PDF_FONT_WORK: Final = 64
+_PDF_FONT_WORK: Final = 256
 _PDF_FORM_DRAW_WORK: Final = 128
-_PDF_PAGE_WORK: Final = 256
+_PDF_PAGE_WORK: Final = 640
+_PDF_TOKEN_WORK: Final = 2
+_PDF_TOKEN_CLASSES: Final = bytes(
+    ord(" ") if byte in b"\t\n\x0c\r " else ord("(") if byte in b"()<>[]{}/%" else ord("a") for byte in range(256)
+)
 _PDF_CMAP_RANGE_ENTRY_WORK: Final = 3
 _PDF_CMAP_MAX_CODE_HEX_DIGITS: Final = 16
 _PDF_CMAP_HEX_TOKEN: Final = re.compile(rb"[0-9A-Fa-f]+")
@@ -1969,12 +1988,28 @@ _PDF_MAX_CID_WIDTH_RANGE: Final = 65_536
 @contextmanager
 def pdf_count_budget(max_work: int) -> Generator[None]:
     """Counts inline PDFs only while reading their text takes at most `max_work` units, one per content or CMap byte
-    pypdf parses plus its font and form work."""
+    pypdf parses plus more per content token, page, font and form."""
     token: Final = _pdf_reading.set(_PdfReading(max_work))
     try:
         yield
     finally:
         _pdf_reading.reset(token)
+
+
+@contextmanager
+def shared_pdf_reads() -> Generator[None]:
+    """Reads each inline PDF's text and pages once for every count inside that reads it with the same work left, each
+    count still charged that work and pricing the pages itself. Counts inside must run one at a time."""
+    token: Final = _pdf_reads.set(cache(_read_inline_pdf))
+    try:
+        yield
+    finally:
+        _pdf_reads.reset(token)
+
+
+def _pdf_work_left() -> int:
+    reading: Final = _pdf_reading.get()
+    return reading.work_left if reading is not None else 0
 
 
 def _spend_pdf_work(units: int) -> bool:
@@ -2198,7 +2233,6 @@ def _pdf_font_work(font_resource: object) -> Iterator[int]:
     font: Final = _pdf_dictionary(_pdf_object(font_resource))
     if font is None:
         return
-    yield _PDF_FONT_WORK
     yield from _pdf_to_unicode_work(font)
     yield _pdf_differences_work(font)
     yield _pdf_char_procs_work(font)
@@ -2207,20 +2241,33 @@ def _pdf_font_work(font_resource: object) -> Iterator[int]:
 
 
 def _pdf_extraction_work(resources: Mapping[str, object], content: Callable[[], bytes]) -> Iterator[int]:
-    """The work pypdf does to read text with `resources`: every font's encoding and widths, then the content, once
-    more for each four characters past the first four that the longest string a font maps one code to adds, and the
-    text read so far once more for every show, line and flush, since pypdf copies it at each. Each name in the content
-    costs more again, for the name object pypdf builds from it and for `_pdf_drawn_forms` to look it up."""
+    """The work pypdf does to read text with `resources`: every font it builds, charged before any is resolved, and
+    each one's encoding and widths, then the content, once more for each four characters past the first four that
+    the longest string a font maps one code to adds, more for each token pypdf parses in it, and the text read so far
+    once more for every show, line and flush, since pypdf copies it at each. Each name in the content costs more
+    again, for the name object pypdf builds from it and for `_pdf_drawn_forms` to look it up."""
     if not resources:
         return
     fonts: Final = _pdf_dictionary(_pdf_value(resources, "/Font"))
+    yield len(fonts or ()) * _PDF_FONT_WORK
     font_resources: Final = tuple(_pdf_value(fonts, name) for name in fonts) if fonts is not None else ()
     yield from chain.from_iterable(map(_pdf_font_work, font_resources))
     data: Final = content()
     text_read: Final = len(data) * _pdf_glyph_expansion(font_resources)
     yield text_read
+    yield _pdf_tokens(data) * _PDF_TOKEN_WORK
     yield sum(map(data.count, _PDF_TEXT_COPY_OPERATORS)) * text_read // _PDF_COPIED_CHARS_PER_WORK
     yield data.count(b"/") * _PDF_NAME_WORK
+
+
+def _pdf_tokens(content: bytes) -> int:
+    """How many tokens `content` splits into: each delimiter, and each run of other bytes up to whitespace or a
+    delimiter. Content with a NUL takes the slower pattern, since a NUL ends a number but, as in pypdf, not a name or
+    an operator."""
+    if b"\x00" in content:
+        return sum(1 for _ in _PDF_CONTENT_TOKEN.finditer(content))
+    classes: Final = content.translate(_PDF_TOKEN_CLASSES)
+    return classes.count(b"(") + classes.count(b" a") + classes.count(b"(a") + int(classes.startswith(b"a"))
 
 
 def _pdf_glyph_expansion(font_resources: Sequence[object]) -> int:
@@ -2245,6 +2292,12 @@ def _pdf_longest_glyph_chars(font_resource: object) -> int:
 
 _PYPDF_NAME_END: Final = rb" \t\n\r\x0b\x0c()<>\[\]{}/%"
 _PDF_NAME: Final = re.compile(rb"/([^" + _PYPDF_NAME_END + rb"]*)")
+_PDF_CONTENT_TOKEN: Final = re.compile(
+    rb"[()<>\[\]{}/%]"
+    rb"|(?<=/)[^" + _PYPDF_NAME_END + rb"]+"
+    rb"|[+,\-.0-9][^" + _PDF_TOKEN_END + rb"]*"
+    rb"|[^" + _PDF_TOKEN_END + rb"][^" + _PYPDF_NAME_END + rb"]*"
+)
 
 
 def _pdf_xobjects_read(resources: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -2311,7 +2364,6 @@ def _pdf_nested_draws(forms: tuple[Mapping[str, object], ...], _: None) -> tuple
 def _pdf_page_text_work(page: _PdfPage) -> Iterator[int]:
     """The work pypdf does to read `page`'s text: its fonts and content, then every form it draws, level by level. A
     page without resources has no text, so only its content is read, by the raster image check."""
-    yield _PDF_PAGE_WORK
     resources: Final = _pdf_resources(page)
     content: Final = _pdf_page_content(page)
     if not resources:
@@ -2328,7 +2380,7 @@ def _pdf_pages_charged(reader: "_PdfReader") -> Sequence[_PdfPage]:
     past it stops before pypdf reads any page."""
     pages: Final = reader.pages
     if _pdf_reading.get() is not None:
-        _charge_pdf_work(chain.from_iterable(map(_pdf_page_text_work, pages)))
+        _charge_pdf_work(chain((len(pages) * _PDF_PAGE_WORK,), chain.from_iterable(map(_pdf_page_text_work, pages))))
     return pages
 
 
@@ -2372,52 +2424,82 @@ def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
     )
 
 
+def _pdf_page_text(page: _PdfPage) -> _PdfPageText:
+    return _PdfPageText(page, _page_text(page), cache(partial(_pdf_page_draws_raster_image, page)))
+
+
+def _inline_pdf_pages(data_url: str) -> tuple[_PdfPageText, ...] | None:
+    """Every page of an inline PDF with its text, or None where the document is priced like one image."""
+    reader: Final = _inline_pdf_reader(data_url)
+    if reader is None:
+        return None
+    return _pdf_or_none(lambda: tuple(map(_pdf_page_text, _pdf_pages_charged(reader))))
+
+
+def _read_inline_pdf(data_url: str, work_left: int | None) -> _PdfRead:
+    """`_inline_pdf_pages` read with `work_left`, and the work it took, or more than `work_left` past it."""
+    if work_left is None:
+        return _PdfRead(_inline_pdf_pages(data_url), 0)
+    with pdf_count_budget(work_left):
+        try:
+            pages: Final = _inline_pdf_pages(data_url)
+        except PdfCountBudgetExceeded:
+            return _PdfRead(None, work_left + 1)
+        return _PdfRead(pages, work_left - _pdf_work_left())
+
+
+def _pdf_pages_read(data_url: str) -> tuple[_PdfPageText, ...] | None:
+    """`_inline_pdf_pages`, read once in a `shared_pdf_reads` scope and charged to every count that reads it."""
+    reads: Final = _pdf_reads.get()
+    if reads is None:
+        return _inline_pdf_pages(data_url)
+    reading: Final = _pdf_reading.get()
+    read: Final = reads(data_url, None if reading is None else reading.work_left)
+    _charge_pdf_work((read.work,))
+    return read.pages
+
+
 def _count_inline_pdf_tokens(
     data_url: str,
     count_function: TokenCounterFunction,
     pdf_pricing: PdfPagePricing = "claude",
     media_models: Sequence[str] = (),
 ) -> int | None:
-    reader: Final = _inline_pdf_reader(data_url)
-    if reader is None:
+    pages: Final = _pdf_pages_read(data_url)
+    if pages is None:
         return None
     return _pdf_or_none(
-        lambda: sum(
-            _pdf_page_tokens(page, count_function, pdf_pricing, media_models) for page in _pdf_pages_charged(reader)
-        )
+        lambda: sum(_pdf_page_tokens(page, count_function, pdf_pricing, media_models) for page in pages)
     )
 
 
 @dataclass(frozen=True, slots=True)
 class _ReadPdfPage:
-    page: _PdfPage
+    page: _PdfPageText
     has_text: bool
     text_tokens: int
 
 
-def _read_pdf_page(page: _PdfPage, count_function: TokenCounterFunction) -> _ReadPdfPage:
-    text: Final = _page_text(page)
-    return _ReadPdfPage(page, bool(text.strip()), count_function(text))
+def _read_pdf_page(page: _PdfPageText, count_function: TokenCounterFunction) -> _ReadPdfPage:
+    return _ReadPdfPage(page, bool(page.text.strip()), count_function(page.text))
 
 
 def _read_pdf_pages(data_url: str, count_function: TokenCounterFunction) -> tuple[_ReadPdfPage, ...] | None:
     """Every page of an inline PDF with its extracted text counted once, or None where `_count_inline_pdf_tokens`
     would price the document like one image for any page pricing."""
-    reader: Final = _inline_pdf_reader(data_url)
-    if reader is None:
+    pages: Final = _pdf_pages_read(data_url)
+    if pages is None:
         return None
-    return _pdf_or_none(lambda: tuple(_read_pdf_page(page, count_function) for page in _pdf_pages_charged(reader)))
+    return _pdf_or_none(lambda: tuple(_read_pdf_page(page, count_function) for page in pages))
 
 
 def _read_claude_page_tokens(page: _ReadPdfPage) -> int:
-    return page.text_tokens + _anthropic_rendered_page_image_tokens(
-        float(page.page.mediabox.width), float(page.page.mediabox.height)
-    )
+    return page.text_tokens + _anthropic_pdf_page_image_tokens(page.page.page)
 
 
 def _read_page_tokens(page: _ReadPdfPage, pdf_pricing: PdfPagePricing) -> int:
     match pdf_pricing:
-        case "openai" if not _pdf_page_draws_raster_image(page.page):
+        case "openai" if not page.page.draws_raster_image():
             return page.text_tokens + OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS if page.has_text else 0
         case "openai" | "claude":
             return _read_claude_page_tokens(page)
