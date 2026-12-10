@@ -5624,7 +5624,7 @@ source = { editable = "litellm/packaging/litellm-proxy" }
 
 [[package]]
 name = "litellm-proxy-extras"
-version = "0.4.126"
+version = "0.4.126.post1"
 source = { editable = "litellm/proxy-extras" }
 dependencies = [
     { name = "psycopg" },
