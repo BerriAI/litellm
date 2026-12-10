@@ -23,9 +23,9 @@ from unittest.mock import AsyncMock, MagicMock, call, create_autospec, mock_open
 import fastapi.routing
 import httpx
 import pytest
-import yaml
 import redis
 import redis.asyncio
+import yaml
 from fakeredis import FakeRedis, FakeServer
 from fakeredis.aioredis import FakeConnection
 from fastapi import FastAPI, HTTPException, Request
@@ -33,6 +33,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 from starlette.datastructures import URL
+from starlette.routing import Mount
 
 import litellm
 import litellm.proxy.proxy_server as proxy_server_module
@@ -47,6 +48,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     ModelCostMapReloadResult,
     install_model_cost_map,
 )
+from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.proxy._types import (
     AwsErrorTypeProxyException,
     LitellmUserRoles,
@@ -59,18 +61,21 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.login_throttle import LoginThrottle
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.banner import LITELLM_BANNER
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import WindowSpendUpdateQueue
 from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
 from litellm.proxy.proxy_server import app, aws_error_type_exception_handler, initialize, openai_exception_handler
-from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.proxy.spend_tracking import legacy_spend_counters
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
-from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
+from tests.unit.redis.stores.auth_cache_double import shared_cache
+from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 PUBLICLY_KNOWN_KEY: Final = "sk-" + "1234"
 
@@ -619,16 +624,6 @@ def test_login_v3_returns_json_on_proxy_exception(monkeypatch):
     assert data["error"]["type"] == "auth_error"
 
 
-def test_fallback_login_has_no_deprecation_banner(client_no_auth):
-    response = client_no_auth.get("/fallback/login")
-
-    assert response.status_code == 200
-    html = response.text
-    assert '<div class="deprecation-banner">' not in html
-    assert "Deprecated:" not in html
-    assert "<form" in html
-
-
 def test_text_completion_without_a_prompt_returns_400_naming_prompt(client_no_auth):
     response = client_no_auth.post("/v1/completions", json={"model": "vllm_embed_model"})
 
@@ -687,37 +682,143 @@ def test_get_logo_url_returns_empty_when_unset(client_no_auth, monkeypatch):
     assert response.json() == {"logo_url": ""}
 
 
-def test_sso_key_generate_shows_deprecation_banner(client_no_auth, monkeypatch):
-    # Ensure the route returns the HTML form instead of redirecting
-    monkeypatch.setattr(
-        "litellm.proxy.management_endpoints.ui_sso.show_missing_vars_in_env",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        "litellm.proxy.management_endpoints.ui_sso.SSOAuthenticationHandler.get_redirect_url_for_sso",
-        lambda *args, **kwargs: "http://test/redirect",
-    )
-    monkeypatch.setattr(
-        "litellm.proxy.management_endpoints.ui_sso.SSOAuthenticationHandler._get_cli_state",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "litellm.proxy.management_endpoints.ui_sso.SSOAuthenticationHandler.should_use_sso_handler",
-        lambda *args, **kwargs: False,
-    )
-    # Mock premium_user to bypass enterprise check (prevents 403 Forbidden)
-    monkeypatch.setattr(
-        "litellm.proxy.proxy_server.premium_user",
-        True,
-    )
-    monkeypatch.setenv("UI_USERNAME", "admin")
+def _without_sso(monkeypatch):
+    monkeypatch.setattr("litellm.proxy.management_endpoints.ui_sso.show_missing_vars_in_env", lambda: None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-test-master")
+    for name in ("MICROSOFT_CLIENT_ID", "GOOGLE_CLIENT_ID", "GENERIC_CLIENT_ID", "SAML_IDP_METADATA_URL"):
+        monkeypatch.delenv(name, raising=False)
 
-    response = client_no_auth.get("/sso/key/generate")
 
-    assert response.status_code == 200
-    html = response.text
-    assert '<div class="deprecation-banner">' in html
-    assert "Deprecated:" in html
+def test_sso_key_generate_without_sso_opens_the_dashboard_login_page_and_keeps_return_to(client_no_auth, monkeypatch):
+    _without_sso(monkeypatch)
+    client_no_auth.cookies.clear()
+
+    response = client_no_auth.get(
+        "/sso/key/generate", params={"return_to": "/mcp/authorize?client_id=abc"}, follow_redirects=False
+    )
+    client_no_auth.cookies.clear()
+
+    assert response.status_code == 303
+    assert response.headers["location"].endswith("/ui/login")
+    assert "litellm_cp_return_to=" in response.headers["set-cookie"]
+
+
+def _dashboard_session_cookie(monkeypatch, session_key: str) -> str:
+    import jwt
+
+    from litellm.proxy import proxy_server
+
+    if proxy_server.prisma_client is None:
+        monkeypatch.setattr(proxy_server, "prisma_client", object())
+    return jwt.encode(
+        {"user_id": "u-1", "key": session_key, "login_method": "username_password", "exp": 4102444800},
+        "sk-test-master",
+        algorithm="HS256",
+    )
+
+
+def _stored_session_key(monkeypatch, session_key_expires: datetime | None, key_user_id: str = "u-1") -> str:
+    from litellm.proxy._types import UserAPIKeyAuth, hash_token
+
+    session_key: Final = "sk-ui-session-key"
+
+    async def stored_key(hashed_token: str, *args: object, **kwargs: object) -> UserAPIKeyAuth:
+        if session_key_expires is None or hashed_token != hash_token(session_key):
+            raise ValueError("key not found")
+        return UserAPIKeyAuth(user_id=key_user_id, expires=session_key_expires)
+
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_key_object", stored_key)
+    return session_key
+
+
+def _experimental_ui_session_key(session_key_expires: datetime) -> str:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+
+    return encrypt_bearer_token(
+        UserAPIKeyAuth(user_id="u-1", expires=session_key_expires).model_dump_json(exclude_none=True),
+        LITELLM_SESSION_TOKEN_PREFIX,
+    )
+
+
+_LIVE: Final = datetime(2099, 1, 1, tzinfo=timezone.utc)
+_EXPIRED: Final = datetime(2000, 1, 1, tzinfo=timezone.utc)
+
+
+def test_sso_key_generate_without_sso_resumes_a_signed_in_browser_without_a_login_page(client_no_auth, monkeypatch):
+    _without_sso(monkeypatch)
+    session: Final = _dashboard_session_cookie(monkeypatch, _stored_session_key(monkeypatch, _LIVE))
+    client_no_auth.cookies.clear()
+
+    response = client_no_auth.get(
+        "/sso/key/generate",
+        params={"return_to": "/mcp/authorize?client_id=abc"},
+        headers={"cookie": f"token={session}"},
+        follow_redirects=False,
+    )
+    client_no_auth.cookies.clear()
+
+    assert response.status_code == 303
+    assert response.headers["location"].endswith("/login/resume")
+    set_cookies: Final = response.headers.get_list("set-cookie")
+    assert [cookie.split("=")[0] for cookie in set_cookies] == ["litellm_cp_return_to"], set_cookies
+
+
+@pytest.mark.parametrize("dead_session_key", ["deleted", "expired", "expired_experimental_ui_session"])
+def test_sso_key_generate_without_sso_sends_an_unexpired_cookie_with_a_dead_session_key_to_the_login_page(
+    client_no_auth, monkeypatch, dead_session_key
+):
+    _without_sso(monkeypatch)
+    session: Final = _dashboard_session_cookie(
+        monkeypatch,
+        _experimental_ui_session_key(_EXPIRED)
+        if dead_session_key == "expired_experimental_ui_session"
+        else _stored_session_key(monkeypatch, None if dead_session_key == "deleted" else _EXPIRED),
+    )
+    client_no_auth.cookies.clear()
+
+    response = client_no_auth.get(
+        "/sso/key/generate",
+        params={"return_to": "/mcp/authorize?client_id=abc"},
+        headers={"cookie": f"token={session}"},
+        follow_redirects=False,
+    )
+    client_no_auth.cookies.clear()
+
+    assert response.status_code == 303
+    assert response.headers["location"].endswith("/ui/login")
+    set_cookies: Final = response.headers.get_list("set-cookie")
+    cleared_token_paths: Final = sorted(
+        cookie.split("Path=")[1].split(";")[0]
+        for cookie in set_cookies
+        if cookie.startswith('token="";') and "Max-Age=0" in cookie
+    )
+    assert cleared_token_paths == ["/", "/ui"], set_cookies
+    assert any(cookie.startswith("litellm_cp_return_to=return_to.") for cookie in set_cookies), set_cookies
+
+
+def test_sso_key_generate_without_sso_keeps_the_cookie_of_a_live_session_key_owned_by_another_user_id(
+    client_no_auth, monkeypatch
+):
+    _without_sso(monkeypatch)
+    session: Final = _dashboard_session_cookie(
+        monkeypatch, _stored_session_key(monkeypatch, _LIVE, key_user_id="proxy-admin-id")
+    )
+    client_no_auth.cookies.clear()
+
+    response = client_no_auth.get(
+        "/sso/key/generate",
+        params={"return_to": "/mcp/authorize?client_id=abc"},
+        headers={"cookie": f"token={session}"},
+        follow_redirects=False,
+    )
+    client_no_auth.cookies.clear()
+
+    assert response.status_code == 303
+    assert response.headers["location"].endswith("/ui/login")
+    set_cookies: Final = response.headers.get_list("set-cookie")
+    assert [cookie.split("=")[0] for cookie in set_cookies] == ["litellm_cp_return_to"], set_cookies
 
 
 def test_restructure_ui_html_files_handles_nested_routes(tmp_path):
@@ -778,8 +879,15 @@ def test_ui_extensionless_route_requires_restructure(tmp_path):
     assert "login" in response.text
 
 
-def test_admin_ui_export_serves_nested_extensionless_routes():
-    out_dir = Path(litellm.__file__).parent / "proxy" / "_experimental" / "out"
+def test_admin_ui_export_serves_nested_extensionless_routes(tmp_path: Path):
+    out_dir = tmp_path / "out"
+    (out_dir / "_next").mkdir(parents=True)
+    (out_dir / "index.html").write_text("<html>Dashboard</html>")
+    callback_html = out_dir / "mcp" / "oauth" / "callback.html"
+    callback_html.parent.mkdir(parents=True)
+    callback_html.write_text("<html>MCP OAuth callback</html>")
+    proxy_server_module._restructure_ui_html_files(str(out_dir))
+
     assert out_dir.is_dir(), f"missing UI export at {out_dir}"
 
     nested_html_offenders = [
@@ -812,6 +920,29 @@ def test_admin_ui_export_serves_nested_extensionless_routes():
     landed = client.get("/ui/mcp/oauth/callback?code=abc&state=xyz")
     assert landed.status_code == 200
     assert "<html" in landed.text.lower()
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_location"),
+    (
+        ("/ui", "/ui/"),
+        ("/ui/connect?connect_flow=x%2By&state=z", "/ui/connect/?connect_flow=x%2By&state=z"),
+    ),
+)
+def test_ui_slash_redirects_stay_on_the_public_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, expected_location: str
+) -> None:
+    (tmp_path / "connect").mkdir()
+    (tmp_path / "connect" / "index.html").write_text("Connect")
+    (tmp_path / "index.html").write_text("Dashboard")
+    ui: Final = Mount("/ui", app=StaticFiles(directory=tmp_path, html=True))
+    monkeypatch.setattr(app.router, "routes", [ui, *app.routes])
+    client: Final = TestClient(app, base_url="http://dashboard.example")
+
+    response: Final = client.head(path, headers={"Host": "internal.example"}, follow_redirects=False)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == expected_location
 
 
 def test_restructure_always_happens(monkeypatch):
@@ -867,6 +998,7 @@ def _mock_scheduled_proxy_config() -> MagicMock:
         add_deployment=create_autospec(config.add_deployment),
         reload_search_tools_from_db=create_autospec(config.reload_search_tools_from_db),
         reload_mcp_servers_from_db=create_autospec(config.reload_mcp_servers_from_db),
+        reload_guardrails_and_policies_from_db=create_autospec(config.reload_guardrails_and_policies_from_db),
     )
 
 
@@ -925,6 +1057,43 @@ async def test_initialize_scheduled_jobs_loads_credentials_only_through_add_depl
         assert mock_proxy_config.add_deployment.call_count == 1
     finally:
         scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("store_model_in_db", "loads_and_schedules"), [(False, True), (True, False)])
+async def test_initialize_scheduled_jobs_loads_db_guardrails_and_policies_when_models_are_not_in_db(
+    monkeypatch: pytest.MonkeyPatch, store_model_in_db: bool, loads_and_schedules: bool
+) -> None:
+    """With store_model_in_db off, add_deployment never runs, so guardrails and policies need their own load."""
+    monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
+    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.utils import ProxyLogging
+
+    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    mock_proxy_config: Final = _mock_scheduled_proxy_config()
+    scheduler: Final = MagicMock(spec=AsyncIOScheduler)
+    with (
+        patch("litellm.proxy.proxy_server.proxy_config", mock_proxy_config),
+        patch("litellm.proxy.proxy_server.store_model_in_db", store_model_in_db),
+        patch("litellm.proxy.proxy_server.AsyncIOScheduler", return_value=scheduler),
+    ):
+        await ProxyStartupEvent.initialize_scheduled_background_jobs(
+            general_settings={},
+            prisma_client=MagicMock(),
+            proxy_budget_rescheduler_min_time=1,
+            proxy_budget_rescheduler_max_time=2,
+            proxy_batch_write_at=5,
+            proxy_logging_obj=mock_proxy_logging,
+        )
+
+    scheduled_job_ids: Final = {job.kwargs.get("id") for job in scheduler.add_job.call_args_list}
+    assert mock_proxy_config.reload_guardrails_and_policies_from_db.await_count == int(loads_and_schedules)
+    assert ("reload_guardrails_and_policies_job" in scheduled_job_ids) is loads_and_schedules
 
 
 @pytest.mark.asyncio
@@ -1107,6 +1276,14 @@ async def test_initialize_scheduled_jobs_uses_configured_config_reload_interval(
         if "id" in job_call.kwargs
     }
     assert scheduled_seconds["add_deployment_job"] == configured_interval
+    scheduled = next(
+        call for call in mock_scheduler.add_job.call_args_list if call.kwargs.get("id") == "add_deployment_job"
+    )
+    assert scheduled.kwargs["kwargs"] == {"skip_unchanged_mcp_catalog": True}
+    mock_proxy_config.add_deployment.assert_awaited_once_with(
+        prisma_client=mock_prisma_client,
+        proxy_logging_obj=mock_proxy_logging,
+    )
     assert "get_credentials_job" not in scheduled_seconds
 
 
@@ -1674,6 +1851,8 @@ class MockPrisma:
         self.proxy_logging_obj = proxy_logging_obj
         self.http_client = http_client
         self.writer_db = MagicMock()
+        self.spend_log_transactions = []
+        self._spend_log_transactions_lock = asyncio.Lock()
 
     async def connect(self):
         pass
@@ -1712,6 +1891,7 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
     # Mock the Prisma import
     monkeypatch.setattr("litellm.proxy.proxy_server.PrismaClient", MockPrisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
 
     # Create test app
     app = FastAPI()
@@ -1975,6 +2155,8 @@ async def test_proxy_startup_says_a_lingering_migrate_from_variable_can_be_delet
 class _PrismaClientWhoseDatabaseRejectsQueries:
     def __init__(self) -> None:
         self.disconnect_calls = 0
+        self.spend_log_transactions: list[dict[str, object]] = []
+        self._spend_log_transactions_lock = asyncio.Lock()
 
     async def disconnect(self) -> None:
         self.disconnect_calls += 1
@@ -2005,6 +2187,7 @@ async def test_proxy_startup_stops_when_the_requested_migration_fails(monkeypatc
     prisma: Final = _PrismaClientWhoseDatabaseRejectsQueries()
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setenv("LITELLM_MIGRATE_FROM_MASTER_KEY", PUBLICLY_KNOWN_KEY)
 
     with (
@@ -2029,6 +2212,7 @@ async def test_proxy_startup_after_a_failed_migration_does_not_reuse_the_closed_
     _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _PrismaClientWhoseDatabaseRejectsQueries())
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setenv("LITELLM_MIGRATE_FROM_MASTER_KEY", PUBLICLY_KNOWN_KEY)
     with pytest.raises(RuntimeError, match="permission denied"):
         async with proxy_startup_event(FastAPI()):
@@ -2083,6 +2267,8 @@ class _ShutdownAwarePrisma(MockPrisma):
     def __init__(self):
         super().__init__()
         self.stop_background_tasks = AsyncMock()
+        self.health_check = AsyncMock()
+        self.attempt_db_reconnect = AsyncMock(return_value=False)
 
 
 @pytest.mark.asyncio
@@ -2099,6 +2285,7 @@ async def test_proxy_shutdown_stops_database_background_tasks(monkeypatch, tmp_p
     monkeypatch.setenv("CONFIG_FILE_PATH", str(config_path))
     monkeypatch.setattr(proxy_server_module, "prisma_client", fake_prisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setattr(proxy_server_module, "store_model_in_db", False)
 
     async with proxy_startup_event(FastAPI()):
@@ -2109,6 +2296,91 @@ async def test_proxy_shutdown_stops_database_background_tasks(monkeypatch, tmp_p
         "stopped_after_shutdown": fake_prisma.stop_background_tasks.await_count,
     }
     assert actual == {"stopped_while_serving": 0, "stopped_after_shutdown": 1}
+
+
+def _unreachable_pool_failure(pool: str) -> Exception:
+    from litellm.rust_bridge._rust import RustDatabaseFailure
+
+    if pool == "Prisma":
+        return httpx.ConnectError("All connection attempts failed")
+    failure: Final = RustDatabaseFailure("database query failed: connection refused")
+    failure.unavailable = True
+    failure.tls_rejected = pool == "Rust TLS"
+    return failure
+
+
+def _boot_with_one_unreachable_pool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pool: str, general_settings: Mapping[str, bool]
+) -> Exception:
+    from litellm.rust_bridge._rust import RustDatabase
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": MASTER_KEY, **general_settings})
+    prisma: Final = _ShutdownAwarePrisma()
+    failure: Final = _unreachable_pool_failure(pool)
+    if pool == "Prisma":
+        prisma.health_check.side_effect = failure
+    monkeypatch.setattr(proxy_server_module, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server_module, "store_model_in_db", False)
+    monkeypatch.setattr(RustDatabase, "health_check", AsyncMock(side_effect=None if pool == "Prisma" else failure))
+    monkeypatch.setenv("DATABASE_URL", "postgresql://litellm@db.invalid/proxy")
+    monkeypatch.delenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", raising=False)
+    return failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pool", "general_settings"),
+    [
+        pytest.param("Prisma", {}, id="Prisma"),
+        pytest.param("Rust", {}, id="Rust"),
+        pytest.param("Rust TLS", {"allow_requests_on_db_unavailable": True}, id="Rust TLS with outages tolerated"),
+    ],
+)
+async def test_proxy_startup_refuses_a_database_one_pool_cannot_reach(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pool: str, general_settings: Mapping[str, bool]
+) -> None:
+    """Key reads run on the Rust pool and most other queries on Prisma, so a proxy that boots without either
+    fails requests while the other pool makes it look healthy. A TLS failure never clears on its own, so the
+    outage opt-in does not cover it."""
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    failure: Final = _boot_with_one_unreachable_pool(monkeypatch, tmp_path, pool, general_settings)
+
+    with pytest.raises(type(failure)) as refused:
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+    assert refused.value is failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pool", ["Prisma", "Rust"])
+@pytest.mark.parametrize(
+    ("general_settings", "environment"),
+    [
+        pytest.param({"allow_requests_on_db_unavailable": True}, {}, id="outage tolerated by the operator"),
+        pytest.param({}, {"DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP": "true"}, id="startup health check disabled"),
+    ],
+)
+async def test_proxy_startup_keeps_booting_with_an_unreachable_pool_when_the_operator_asks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pool: str,
+    general_settings: Mapping[str, bool],
+    environment: Mapping[str, str],
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_one_unreachable_pool(monkeypatch, tmp_path, pool, general_settings)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    async with proxy_startup_event(FastAPI()) as state:
+        assert state["database"].native is not None
 
 
 def test_team_info_masking():
@@ -6506,11 +6778,10 @@ async def test_tag_cache_update_called():
     """
     Test that update_cache updates tag cache when tags are provided.
     """
-    from litellm.caching.in_memory_cache import InMemoryCache
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
-    cache = UserApiKeyCache(in_memory_cache=InMemoryCache())
-    cache.in_memory_cache.set_cache("tag:test-tag", {"tag_name": "test-tag", "spend": 10.0})
+    cache = UserApiKeyCache()
+    cache.set_local(AuthObject.tag("test-tag"), {"tag_name": "test-tag", "spend": 10.0}, None)
 
     await litellm.proxy.proxy_server.update_cache(
         token=None,
@@ -6523,7 +6794,7 @@ async def test_tag_cache_update_called():
         cache=cache,
     )
 
-    assert cache.in_memory_cache.get_cache("tag:test-tag")["spend"] == 15.0
+    assert cache.get_local(AuthObject.tag("test-tag"))["spend"] == 15.0
 
 
 @pytest.mark.asyncio
@@ -6531,12 +6802,11 @@ async def test_tag_cache_update_multiple_tags():
     """
     Test that multiple tags are updated in cache.
     """
-    from litellm.caching.in_memory_cache import InMemoryCache
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
-    cache = UserApiKeyCache(in_memory_cache=InMemoryCache())
-    cache.in_memory_cache.set_cache("tag:tag1", {"tag_name": "tag1", "spend": 10.0})
-    cache.in_memory_cache.set_cache("tag:tag2", {"tag_name": "tag2", "spend": 20.0})
+    cache = UserApiKeyCache()
+    cache.set_local(AuthObject.tag("tag1"), {"tag_name": "tag1", "spend": 10.0}, None)
+    cache.set_local(AuthObject.tag("tag2"), {"tag_name": "tag2", "spend": 20.0}, None)
 
     await litellm.proxy.proxy_server.update_cache(
         token=None,
@@ -6549,23 +6819,18 @@ async def test_tag_cache_update_multiple_tags():
         cache=cache,
     )
 
-    assert cache.in_memory_cache.get_cache("tag:tag1")["spend"] == 15.0
-    assert cache.in_memory_cache.get_cache("tag:tag2")["spend"] == 25.0
+    assert cache.get_local(AuthObject.tag("tag1"))["spend"] == 15.0
+    assert cache.get_local(AuthObject.tag("tag2"))["spend"] == 25.0
 
 
 @pytest.mark.asyncio
-async def test_update_cache_pipeline_honors_user_api_key_cache_ttl():
+async def test_update_cache_adds_spend_without_moving_the_entry_deadline():
     """
-    Regression for LIT-3338: the spend-update writeback must honor
-    ``user_api_key_cache_ttl`` (configured as ``default_in_memory_ttl``) instead of
-    a hardcoded 60s, otherwise every priced request resets an active key's cache
-    entry back to 60s and the configured TTL is never observed.
+    Regression for LIT-3338: a priced request must not reset an active entry's
+    deadline, so the entry expires on the TTL it was loaded with.
     """
-    from litellm.caching.in_memory_cache import InMemoryCache
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-
-    cache = UserApiKeyCache(in_memory_cache=InMemoryCache(clock=lambda: 1000.0), default_in_memory_ttl=300)
-    cache.in_memory_cache.cache_dict["tag:active-tag"] = {"tag_name": "active-tag", "spend": 1.0}
+    cache, fake = shared_cache(default_in_memory_ttl=300)
+    cache.set_local(AuthObject.tag("active-tag"), {"tag_name": "active-tag", "spend": 1.0}, 60)
 
     await litellm.proxy.proxy_server.update_cache(
         token=None,
@@ -6578,8 +6843,36 @@ async def test_update_cache_pipeline_honors_user_api_key_cache_ttl():
         cache=cache,
     )
 
-    assert cache.in_memory_cache.ttl_dict["tag:active-tag"] == 1300.0
-    assert cache.in_memory_cache.get_cache("tag:active-tag")["spend"] == 6.0
+    assert fake.memory["tag:active-tag"] == ({"tag_name": "active-tag", "spend": 6.0}, 60)
+    assert fake.commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "ids"),
+    [
+        pytest.param(AuthObject.user("u1"), {"user_id": "u1"}, id="user"),
+        pytest.param(AuthObject.end_user("e1"), {"end_user_id": "e1"}, id="end_user"),
+        pytest.param(AuthObject.team("t1"), {"team_id": "t1"}, id="team"),
+        pytest.param(AuthObject.tag("g1"), {"tags": ["g1"]}, id="tag"),
+    ],
+)
+async def test_update_cache_does_not_recreate_an_evicted_object(key: AuthObject, ids: dict[str, object]):
+    """An object a peer's update evicted must stay evicted when a finished request adds its spend."""
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cache = UserApiKeyCache()
+    cache.set_local(key, {"models": ["old-model"], "spend": 1.0}, None)
+    cache.delete_local(key.key)
+
+    await litellm.proxy.proxy_server.update_cache(
+        **{"token": None, "user_id": None, "end_user_id": None, "team_id": None, **ids},
+        response_cost=5.0,
+        parent_otel_span=None,
+        cache=cache,
+    )
+
+    assert cache.get_local(key) is None
 
 
 @pytest.mark.asyncio
@@ -6593,43 +6886,30 @@ async def test_spend_tracking_never_writes_the_auth_object_back():
     Spend is tracked through the spend:key:* counters, so the auth object is
     only ever written by the DB-load paths.
     """
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    cache, fake = shared_cache()
+    hashed_token: Final = "spend-tracking-no-writeback-token"
+    await cache.async_set_cache(
+        key=AuthObject.virtual_key(hashed_token),
+        value=UserAPIKeyAuth(token=hashed_token, spend=1.0),
+        model_type=UserAPIKeyAuth,
+    )
+    seeded_commands: Final = len(fake.commands)
 
-    original_cache = litellm.proxy.proxy_server.user_api_key_cache
-    cache = UserApiKeyCache()
-    setattr(litellm.proxy.proxy_server, "user_api_key_cache", cache)
-    try:
-        hashed_token = "spend-tracking-no-writeback-token"
-        await cache.async_set_cache(
-            key=hashed_token,
-            value=UserAPIKeyAuth(token=hashed_token, spend=1.0),
-            model_type=UserAPIKeyAuth,
+    with patch.object(litellm.proxy.proxy_server, "user_api_key_cache", cache):
+        await litellm.proxy.proxy_server.update_cache(
+            token=hashed_token,
+            user_id=None,
+            end_user_id=None,
+            team_id=None,
+            response_cost=5.0,
+            parent_otel_span=None,
         )
-        with (
-            patch.object(cache, "async_set_cache_pipeline", new=AsyncMock()) as mock_pipeline,
-            patch.object(cache, "async_set_cache", new=AsyncMock()) as mock_set,
-        ):
-            await litellm.proxy.proxy_server.update_cache(
-                token=hashed_token,
-                user_id=None,
-                end_user_id=None,
-                team_id=None,
-                response_cost=5.0,
-                parent_otel_span=None,
-            )
-            pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
-            if pending:
-                await asyncio.wait(pending, timeout=5)
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if pending:
+            await asyncio.wait(pending, timeout=5)
 
-        key_pipeline_writes = [
-            call
-            for call in mock_pipeline.call_args_list
-            if any(k == hashed_token for k, _ in call.kwargs["cache_list"])
-        ]
-        assert key_pipeline_writes == []
-        mock_set.assert_not_called()
-    finally:
-        setattr(litellm.proxy.proxy_server, "user_api_key_cache", original_cache)
+    assert [command for command in fake.commands[seeded_commands:] if command[0] != "GET"] == []
+    assert cache.get_local(AuthObject.virtual_key(hashed_token))["spend"] == 1.0
 
 
 @pytest.mark.asyncio
@@ -6988,6 +7268,7 @@ def test_root_redirect_when_docs_url_not_root_and_redirect_url_set(monkeypatch):
 
     docs_url = get_docs_url()
     root_redirect_url = os.getenv("ROOT_REDIRECT_URL")
+    monkeypatch.setattr(app.router, "routes", list(app.routes))
 
     # Remove any existing "/" route that might interfere
     routes_to_remove = []
@@ -7490,7 +7771,7 @@ async def test_async_data_generator_cleanup_on_early_exit():
     from litellm.proxy.proxy_server import async_data_generator
     from litellm.proxy.utils import ProxyLogging
 
-    mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+    mock_user_api_key_dict = UserAPIKeyAuth()
     mock_request_data = {
         "model": "gpt-3.5-turbo",
         "messages": [{"role": "user", "content": "test"}],
@@ -7639,7 +7920,7 @@ async def test_async_data_generator_closes_the_guardrail_chain_before_returning_
             cleanup_ran.append(True)
 
     with patch("litellm.proxy.proxy_server.proxy_logging_obj", _guarded_chain_logging(guarded_chain)):
-        gen = async_data_generator(MagicMock(), MagicMock(spec=UserAPIKeyAuth), {"model": "gpt-4o-mini"})
+        gen = async_data_generator(MagicMock(), UserAPIKeyAuth(), {"model": "gpt-4o-mini"})
         first_chunk = await gen.__anext__()
         await gen.aclose()
 
@@ -7700,7 +7981,7 @@ async def test_async_data_generator_closes_the_guardrail_chain_while_a_keepalive
         patch.object(litellm, "sse_keepalive_ping_interval_seconds", 1.0),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", _guarded_chain_logging(guarded_chain)),
     ):
-        gen = async_data_generator(MagicMock(), MagicMock(spec=UserAPIKeyAuth), {"model": "gpt-4o-mini"})
+        gen = async_data_generator(MagicMock(), UserAPIKeyAuth(), {"model": "gpt-4o-mini"})
         first_chunk = await gen.__anext__()
         heartbeat = await gen.__anext__()
         await gen.aclose()
@@ -8077,6 +8358,61 @@ async def test_async_data_generator_google_genai_stream_omits_openai_done():
     yielded_text = [chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk for chunk in yielded_data]
     assert yielded_text == [gemini_event.decode("utf-8")]
     assert "[DONE]" not in "".join(yielded_text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunks_before_the_client_left", "reported_statuses"),
+    [
+        pytest.param(0, [499], id="the provider had sent nothing"),
+        pytest.param(1, [], id="the provider had streamed a chunk"),
+    ],
+)
+async def test_client_leaving_before_the_first_provider_chunk_reports_a_499_failure(
+    chunks_before_the_client_left: int, reported_statuses: list[int]
+):
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.proxy_server import async_data_generator
+    from litellm.proxy.utils import ProxyLogging
+
+    reported: Final[list[int]] = []
+
+    async def record_failure(*, original_exception: HTTPException, **_kwargs: object) -> None:
+        reported.append(original_exception.status_code)
+
+    async def provider_stream() -> AsyncIterator[dict[str, object]]:
+        for _ in range(chunks_before_the_client_left):
+            yield {"choices": [{"delta": {"content": "Hello"}}]}
+        await asyncio.Event().wait()
+
+    ProxyLogging._callback_capabilities_cache.clear()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=MagicMock())
+    proxy_logging.post_call_failure_hook = record_failure
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 12, 7, 12, 0, 0),
+        litellm_call_id="left-before-the-first-chunk",
+        function_id="left-before-the-first-chunk",
+    )
+
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging):
+        gen: Final = async_data_generator(
+            provider_stream(), UserAPIKeyAuth(api_key="hashed"), {"model": "m", "litellm_logging_obj": logging_obj}
+        )
+        for _ in range(chunks_before_the_client_left):
+            await gen.__anext__()
+        waiting_on_the_provider: Final = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0)
+        waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await gen.aclose()
+
+    assert reported == reported_statuses
 
 
 @pytest.mark.asyncio
@@ -8551,9 +8887,9 @@ async def test_update_general_settings_db_pass_through_endpoint_overrides_yaml_e
         assert locked_down.value.code == "401"
 
 
-def _fill_user_api_key_cache(cache: DualCache, count: int) -> None:
+def _fill_user_api_key_cache(cache: UserApiKeyCache, count: int) -> None:
     for index in range(count):
-        cache.set_cache(key=f"key-{index}", value={"token": f"key-{index}"}, local_only=True)
+        cache.set_cache(key=AuthObject.virtual_key(f"key-{index}"), value={"token": f"key-{index}"}, local_only=True)
 
 
 @pytest.mark.asyncio
@@ -8571,7 +8907,52 @@ async def test_update_general_settings_user_api_key_cache_max_size_resizes_the_r
     assert proxy_server_module.general_settings["user_api_key_cache_max_size"] == 300
 
     _fill_user_api_key_cache(cache, 250)
-    assert cache.get_cache(key="key-0", local_only=True) == {"token": "key-0"}
+    assert cache.get_cache(key=AuthObject.virtual_key("key-0"), local_only=True) == {"token": "key-0"}
+
+
+_CACHES_SPLIT_FROM_THE_AUTH_CACHE: Final = (
+    "hook_cache",
+    "mcp_state_cache",
+    "jwks_cache",
+    "ui_settings_cache",
+    "sso_flow_cache",
+    "budget_windows_absent_cache",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", _CACHES_SPLIT_FROM_THE_AUTH_CACHE)
+async def test_a_cache_split_from_the_auth_cache_still_follows_user_api_key_cache_max_size(name, monkeypatch):
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    cache = DualCache()
+    monkeypatch.setattr(proxy_server_module, "general_settings", {})
+    monkeypatch.setattr(proxy_server_module, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(proxy_server_module, name, cache)
+    await ProxyConfig()._update_general_settings(db_general_settings={"user_api_key_cache_max_size": 300})
+
+    for index in range(250):
+        cache.set_cache(key=f"entry-{index}", value=index, local_only=True)
+    assert cache.get_cache(key="entry-0", local_only=True) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", _CACHES_SPLIT_FROM_THE_AUTH_CACHE)
+async def test_a_cache_split_from_the_auth_cache_still_follows_user_api_key_cache_ttl(name, monkeypatch, tmp_path):
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("model_list: []\ngeneral_settings:\n  user_api_key_cache_ttl: 7\n")
+    cache = DualCache()
+    monkeypatch.setattr(proxy_server_module, "general_settings", {})
+    monkeypatch.setattr(proxy_server_module, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(proxy_server_module, name, cache)
+
+    await ProxyConfig().load_config(router=MagicMock(), config_file_path=str(config_file))
+
+    assert (cache.default_in_memory_ttl, cache.default_redis_ttl) == (7.0, 7.0)
 
 
 @pytest.mark.asyncio
@@ -8591,7 +8972,7 @@ async def test_update_general_settings_clearing_user_api_key_cache_max_size_rest
     assert "user_api_key_cache_max_size" not in proxy_server_module.general_settings
 
     _fill_user_api_key_cache(cache, 201)
-    assert cache.get_cache(key="key-0", local_only=True) is None
+    assert cache.get_cache(key=AuthObject.virtual_key("key-0"), local_only=True) is None
 
 
 @pytest.mark.asyncio
@@ -8611,7 +8992,7 @@ async def test_update_general_settings_ignores_an_invalid_user_api_key_cache_max
     assert "user_api_key_cache_max_size" not in proxy_server_module.general_settings
 
     _fill_user_api_key_cache(cache, 250)
-    assert cache.get_cache(key="key-0", local_only=True) == {"token": "key-0"}
+    assert cache.get_cache(key=AuthObject.virtual_key("key-0"), local_only=True) == {"token": "key-0"}
 
 
 @pytest.mark.asyncio
@@ -8662,7 +9043,7 @@ async def test_update_general_settings_user_api_key_cache_max_size_yaml_wins(mon
     assert proxy_server_module.general_settings["user_api_key_cache_max_size"] == 300
 
     _fill_user_api_key_cache(cache, 250)
-    assert cache.get_cache(key="key-0", local_only=True) == {"token": "key-0"}
+    assert cache.get_cache(key=AuthObject.virtual_key("key-0"), local_only=True) == {"token": "key-0"}
 
 
 @pytest.mark.asyncio
@@ -8982,10 +9363,10 @@ async def test_increment_spend_counters_initializes_and_increments():
     Uses a pre-hashed token to match production: metadata["user_api_key"]
     is always hashed by the auth flow before reaching the cost callback.
     """
-    from litellm.caching.dual_cache import DualCache
     from litellm.proxy._types import LiteLLM_VerificationTokenView, hash_token
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
-    key_cache = DualCache()
+    key_cache = UserApiKeyCache()
     counter_cache = SpendCounterStore(connect(None).spend_counters())
 
     # In production, the auth flow hashes the raw key before it reaches
@@ -8998,7 +9379,12 @@ async def test_increment_spend_counters_initializes_and_increments():
         spend=5.0,
         max_budget=10.0,
     )
-    key_cache.in_memory_cache.set_cache(key=hashed_token, value=cached_key)
+    key_cache.set_cache(
+        key=AuthObject.virtual_key(hashed_token),
+        value=cached_key,
+        local_only=True,
+        model_type=LiteLLM_VerificationTokenView,
+    )
 
     import litellm.proxy.proxy_server as ps
 
@@ -9040,19 +9426,20 @@ async def test_increment_spend_counters_initializes_and_increments():
 @pytest.mark.asyncio
 async def test_increment_spend_counters_team_and_member():
     """Counter should track team and team member spend separately."""
-    from litellm.caching.dual_cache import DualCache
     from litellm.proxy._types import LiteLLM_TeamTable
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
-    key_cache = DualCache()
+    key_cache = UserApiKeyCache()
     counter_cache = SpendCounterStore(connect(None).spend_counters())
 
     # Cached team object
     team_obj = LiteLLM_TeamTable(team_id="team-1", spend=2.0)
-    key_cache.in_memory_cache.set_cache(key="team_id:team-1", value=team_obj)
+    key_cache.set_cache(key=AuthObject.team("team-1"), value=team_obj, local_only=True, model_type=LiteLLM_TeamTable)
 
     # Cached team membership
-    key_cache.in_memory_cache.set_cache(
-        key="team_membership:user-1:team-1",
+    key_cache.set_cache(
+        key=AuthObject.team_membership_reservation(user_id="user-1", team_id="team-1"),
+        local_only=True,
         value={"user_id": "user-1", "team_id": "team-1", "spend": 1.0},
     )
 
@@ -9089,24 +9476,28 @@ async def test_prepare_spend_counter_increment_reseeds_from_db_on_counter_miss(m
     authoritative spend from the DB (not a stale cache), so the next
     increment continues from the correct base value."""
     import litellm.proxy.proxy_server as ps
-    from litellm.caching.dual_cache import DualCache
+    from litellm.models.team import LiteLLM_TeamTableCachedObj
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     spend = FakeSpendCounters()
     db_row = MagicMock()
     db_row.spend = 42.0
     fake_prisma = MagicMock()
     fake_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=db_row)
-    stale_cache = DualCache()
-    stale_team = MagicMock()
-    stale_team.spend = 10.0
-    stale_cache.in_memory_cache.set_cache(key="team_id:team-9", value=stale_team)
+    stale_cache = UserApiKeyCache()
+    stale_cache.set_cache(
+        key=AuthObject.team("team-9"),
+        value=LiteLLM_TeamTableCachedObj(team_id="team-9", spend=10.0),
+        local_only=True,
+        model_type=LiteLLM_TeamTableCachedObj,
+    )
     monkeypatch.setattr(ps, "user_api_key_cache", stale_cache)
     monkeypatch.setattr(ps, "spend_counter_store", spend.store())
     monkeypatch.setattr(ps, "prisma_client", fake_prisma)
 
-    pending = await ps._prepare_spend_counter_increment(
+    pending = await legacy_spend_counters._prepare_spend_counter_increment(
         counter_key="spend:team:team-9",
-        source_cache_key="team_id:team-9",
+        source_cache_key=AuthObject.team("team-9"),
         increment=1.5,
     )
     await ps._apply_spend_counter_increments(pending=(pending,))
@@ -9237,10 +9628,8 @@ async def test_reseed_spend_from_db_skips_window_variant_keys():
 
 @pytest.mark.asyncio
 async def test_window_spend_counter_reseeds_from_spend_logs_on_counter_miss():
-    from litellm.proxy.proxy_server import (
-        _apply_spend_counter_increments,
-        _prepare_window_spend_counter_increment,
-    )
+    from litellm.proxy.proxy_server import _apply_spend_counter_increments
+    from litellm.proxy.spend_tracking.legacy_spend_counters import _prepare_window_spend_counter_increment
 
     counter_cache = SpendCounterStore(connect(None).spend_counters())
     window_start = datetime.now(timezone.utc) - timedelta(hours=1)
@@ -9280,7 +9669,6 @@ async def test_window_spend_counter_reseeds_from_spend_logs_on_counter_miss():
 @pytest.mark.asyncio
 async def test_init_spend_counter_redis_clean_miss_skips_stale_in_memory(monkeypatch):
     import litellm.proxy.proxy_server as ps
-    from litellm.caching.dual_cache import DualCache
 
     counter_key = "spend:team:team-stale-local"
     spend = FakeSpendCounters(memory={counter_key: 10.0})
@@ -9290,11 +9678,11 @@ async def test_init_spend_counter_redis_clean_miss_skips_stale_in_memory(monkeyp
     fake_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=db_row)
     monkeypatch.setattr(ps, "spend_counter_store", spend.store())
     monkeypatch.setattr(ps, "prisma_client", fake_prisma)
-    monkeypatch.setattr(ps, "user_api_key_cache", DualCache())
+    monkeypatch.setattr(ps, "user_api_key_cache", UserApiKeyCache())
 
-    pending = await ps._prepare_spend_counter_increment(
+    pending = await legacy_spend_counters._prepare_spend_counter_increment(
         counter_key=counter_key,
-        source_cache_key="team_id:team-stale-local",
+        source_cache_key=AuthObject.team("team-stale-local"),
         increment=1.5,
     )
     await ps._apply_spend_counter_increments(pending=(pending,))
@@ -9320,7 +9708,7 @@ async def test_window_spend_counter_redis_clean_miss_skips_stale_in_memory(monke
     monkeypatch.setattr(ps, "spend_counter_store", spend.store())
     monkeypatch.setattr(ps, "prisma_client", fake_prisma)
 
-    pending = await ps._prepare_window_spend_counter_increment(
+    pending = await legacy_spend_counters._prepare_window_spend_counter_increment(
         counter_key=counter_key,
         entity_type="Key",
         entity_id="key-window-stale-local",
@@ -9366,7 +9754,7 @@ async def test_window_spend_counter_seed_asks_the_store_to_increment_a_lost_seed
     monkeypatch.setattr(ps, "spend_counter_store", spend.store())
     monkeypatch.setattr(ps, "prisma_client", fake_prisma)
 
-    await ps._prepare_window_spend_counter_increment(
+    await legacy_spend_counters._prepare_window_spend_counter_increment(
         counter_key=counter_key,
         entity_type="Key",
         entity_id="key-window-concurrent-seed",
@@ -9384,7 +9772,7 @@ async def test_window_spend_counter_seed_asks_the_store_to_increment_a_lost_seed
 
 @pytest.mark.asyncio
 async def test_window_spend_counter_skips_invalid_window_start():
-    from litellm.proxy.proxy_server import _prepare_window_spend_counter_increment
+    from litellm.proxy.spend_tracking.legacy_spend_counters import _prepare_window_spend_counter_increment
 
     counter_cache = SpendCounterStore(connect(None).spend_counters())
 
@@ -9439,7 +9827,6 @@ async def test_window_spend_counter_does_not_seed_zero_when_db_unavailable():
 @pytest.mark.asyncio
 async def test_increment_spend_counters_finalizes_after_unreserved_increments(monkeypatch, native_budgets_on):
     import litellm.proxy.proxy_server as ps
-    from litellm.caching.dual_cache import DualCache
 
     counter_cache = SpendCounterStore(connect(None).spend_counters())
     counter_cache.set_local("spend:key:key-finalize-after-increments", 0.0)
@@ -9464,9 +9851,9 @@ async def test_increment_spend_counters_finalizes_after_unreserved_increments(mo
         return ps.PendingSpendIncrement(counter_key=kwargs["counter_key"], increment=kwargs["increment"])
 
     monkeypatch.setattr(ps, "spend_counter_store", counter_cache)
-    monkeypatch.setattr(ps, "user_api_key_cache", DualCache())
+    monkeypatch.setattr(ps, "user_api_key_cache", UserApiKeyCache())
     with patch(
-        "litellm.proxy.proxy_server._prepare_spend_counter_increment",
+        "litellm.proxy.spend_tracking.legacy_spend_counters._prepare_spend_counter_increment",
         new=AsyncMock(side_effect=assert_reservation_not_finalized_yet),
     ):
         await ps.increment_spend_counters(
@@ -9570,7 +9957,7 @@ async def test_increment_spend_counter_invalidates_stale_cache_on_redis_failure(
     spend = FakeSpendCounters(memory={"spend:team:redis-fail": 4.0}, fail=True)
     monkeypatch.setattr(ps, "spend_counter_store", spend.store())
 
-    with pytest.raises(NativeRedisStoreError):
+    with pytest.raises(RedisStoreError):
         await ps.increment_spend_counter_cache(counter_key="spend:team:redis-fail", increment=0.5)
 
     assert spend.memory == {}
@@ -9746,11 +10133,8 @@ async def test_concurrent_read_and_write_paths_share_one_db_query():
     """
     import asyncio as _asyncio
 
-    from litellm.caching.dual_cache import DualCache
-    from litellm.proxy.proxy_server import (
-        _prepare_spend_counter_increment,
-        get_current_spend,
-    )
+    from litellm.proxy.proxy_server import get_current_spend
+    from litellm.proxy.spend_tracking.legacy_spend_counters import _prepare_spend_counter_increment
 
     counter_cache = SpendCounterStore(connect(None).spend_counters())
     counter_key = "spend:team_member:user-1:team-cross-path"
@@ -9798,13 +10182,13 @@ async def test_concurrent_read_and_write_paths_share_one_db_query():
     )
     ps.spend_counter_store = counter_cache
     ps.prisma_client = fake_prisma
-    ps.user_api_key_cache = DualCache()
+    ps.user_api_key_cache = UserApiKeyCache()
     try:
         results = await _asyncio.gather(
             get_current_spend(counter_key=counter_key, fallback_spend=0.0),
             _prepare_spend_counter_increment(
                 counter_key=counter_key,
-                source_cache_key="ignored",
+                source_cache_key=AuthObject.virtual_key("ignored"),
                 increment=1.5,
             ),
             get_current_spend(counter_key=counter_key, fallback_spend=0.0),
@@ -11365,6 +11749,45 @@ class TestTransformRequestOffEventLoop:
         assert response.status_code == 200, response.text
         assert response.json()["raw_request_body"]["model"] == "gpt-5.6-sol"
         assert seen == {"on_event_loop": False}, "return_raw_request ran on the event loop thread"
+
+
+@pytest.mark.parametrize(
+    ("field", "direction", "expected_ids"),
+    [
+        ("created_at", "asc", ("deployment-b", "deployment-c", "deployment-a", "deployment-d")),
+        ("created_at", "desc", ("deployment-a", "deployment-c", "deployment-b", "deployment-d")),
+        ("id", "asc", ("deployment-a", "deployment-b", "deployment-c", "deployment-d")),
+        ("id", "desc", ("deployment-d", "deployment-c", "deployment-b", "deployment-a")),
+    ],
+)
+def test_model_info_sort_agrees_across_replicas(field: str, direction: str, expected_ids: tuple[str, ...]) -> None:
+    def model(deployment_id: str, created_at: str | None) -> dict[str, object]:
+        return {"model_info": {"id": deployment_id, "created_at": created_at}}
+
+    first_replica: Final = [
+        model("deployment-c", "2026-01-01T00:00:00Z"),
+        model("deployment-d", None),
+        model("deployment-b", "2025-12-31T19:00:00-05:00"),
+        model("deployment-a", "2026-01-02T00:00:00Z"),
+    ]
+    second_replica: Final = list(reversed(first_replica))
+
+    def ids(rows: Sequence[Mapping[str, object]]) -> tuple[object, ...]:
+        return tuple(info.get("id") for row in rows if isinstance(info := row["model_info"], Mapping))
+
+    first_sorted: Final = proxy_server_module._sort_models(first_replica, field, direction)
+    second_sorted: Final = proxy_server_module._sort_models(second_replica, field, direction)
+    assert ids(first_sorted) == ids(second_sorted) == expected_ids
+
+
+@pytest.mark.parametrize("field", [None, "model_name"])
+def test_model_info_sort_preserves_input_order_for_default_and_tied_names(field: str | None) -> None:
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "shared", "model_info": {"id": "deployment-b"}},
+        {"model_name": "shared", "model_info": {"id": "deployment-a"}},
+    ]
+
+    assert proxy_server_module._sort_models(models, field) == models
 
 
 class TestSortModelsByDisplayName:
@@ -13445,7 +13868,7 @@ def _patched_coordination_redis_module_state(
             "spend_counter_store",
             FakeSpendCounters(redis=None).store(),
         ),
-        patch.object(proxy_server_module, "user_api_key_cache", DualCache()),
+        patch.object(proxy_server_module, "user_api_key_cache", UserApiKeyCache()),
         patch.object(proxy_server_module, "cli_sso_session_cache", DualCache()),
         patch.object(proxy_server_module, "llm_router", None),
         patch.object(proxy_server_module, "litellm_config_cache", config_cache),
@@ -14062,7 +14485,7 @@ def test_startup_is_silent_when_mock_testing_params_disabled(caplog):
 
 @contextlib.contextmanager
 def _window_spend_enqueue_env(
-    cached_objects: Mapping[str, object], prisma_client: MagicMock | None = None
+    cached_objects: Mapping[AuthObject, object], prisma_client: MagicMock | None = None
 ) -> Iterator[WindowSpendUpdateQueue]:
     """Point increment_spend_counters at throwaway caches and a real
     WindowSpendUpdateQueue, and hand back the queue to inspect."""
@@ -14112,10 +14535,9 @@ async def test_key_window_spend_row_is_enqueued_with_the_actual_cost(duration: s
     from litellm.proxy.proxy_server import increment_spend_counters
 
     reset_at: Final = datetime(2029, 1, 1, tzinfo=timezone.utc)
-    key_obj = MagicMock()
-    key_obj.budget_limits = [{"budget_duration": duration, "max_budget": 100.0, "reset_at": reset_at.isoformat()}]
+    key_obj = {"budget_limits": [{"budget_duration": duration, "max_budget": 100.0, "reset_at": reset_at.isoformat()}]}
 
-    with _window_spend_enqueue_env({"hashed-token": key_obj}) as queue:
+    with _window_spend_enqueue_env({AuthObject.virtual_key("hashed-token"): key_obj}) as queue:
         await increment_spend_counters(token="hashed-token", team_id=None, user_id=None, response_cost=0.25)
         enqueued = await _drain(queue)
 
@@ -14137,10 +14559,9 @@ async def test_team_window_spend_row_is_enqueued():
     from litellm.proxy.proxy_server import increment_spend_counters
 
     reset_at = datetime.now(timezone.utc) + timedelta(days=3)
-    team_obj = MagicMock()
-    team_obj.budget_limits = [{"budget_duration": "7d", "max_budget": 50.0, "reset_at": reset_at.isoformat()}]
+    team_obj = {"budget_limits": [{"budget_duration": "7d", "max_budget": 50.0, "reset_at": reset_at.isoformat()}]}
 
-    with _window_spend_enqueue_env({"team_id:team-1": team_obj}) as queue:
+    with _window_spend_enqueue_env({AuthObject.team("team-1"): team_obj}) as queue:
         await increment_spend_counters(token=None, team_id="team-1", user_id=None, response_cost=1.5)
         enqueued = await _drain(queue)
 
@@ -14159,8 +14580,7 @@ async def test_window_spend_row_is_enqueued_even_when_the_counter_was_reserved()
     from litellm.proxy.proxy_server import increment_spend_counters
 
     reset_at = datetime.now(timezone.utc) + timedelta(days=10)
-    key_obj = MagicMock()
-    key_obj.budget_limits = [{"budget_duration": "30d", "max_budget": 100.0, "reset_at": reset_at.isoformat()}]
+    key_obj = {"budget_limits": [{"budget_duration": "30d", "max_budget": 100.0, "reset_at": reset_at.isoformat()}]}
     reservation = {
         "entries": [
             {"counter_key": "spend:key:hashed-token", "reserved": 1.0},
@@ -14171,7 +14591,7 @@ async def test_window_spend_row_is_enqueued_even_when_the_counter_was_reserved()
     original_reconcile = br.reconcile_budget_reservation
     br.reconcile_budget_reservation = AsyncMock(return_value=())
     try:
-        with _window_spend_enqueue_env({"hashed-token": key_obj}) as queue:
+        with _window_spend_enqueue_env({AuthObject.virtual_key("hashed-token"): key_obj}) as queue:
             await increment_spend_counters(
                 token="hashed-token",
                 team_id=None,
@@ -14194,10 +14614,9 @@ async def test_sliding_window_without_reset_at_is_not_enqueued():
     using its LiteLLM_SpendLogs fallback instead."""
     from litellm.proxy.proxy_server import increment_spend_counters
 
-    key_obj = MagicMock()
-    key_obj.budget_limits = [{"budget_duration": "30d", "max_budget": 100.0}]
+    key_obj = {"budget_limits": [{"budget_duration": "30d", "max_budget": 100.0}]}
 
-    with _window_spend_enqueue_env({"hashed-token": key_obj}) as queue:
+    with _window_spend_enqueue_env({AuthObject.virtual_key("hashed-token"): key_obj}) as queue:
         await increment_spend_counters(token="hashed-token", team_id=None, user_id=None, response_cost=0.25)
         enqueued = await _drain(queue)
 
@@ -14209,13 +14628,14 @@ async def test_each_configured_window_gets_its_own_row_enqueue():
     from litellm.proxy.proxy_server import increment_spend_counters
 
     now = datetime.now(timezone.utc)
-    key_obj = MagicMock()
-    key_obj.budget_limits = [
-        {"budget_duration": "1d", "max_budget": 5.0, "reset_at": (now + timedelta(hours=5)).isoformat()},
-        {"budget_duration": "30d", "max_budget": 100.0, "reset_at": (now + timedelta(days=10)).isoformat()},
-    ]
+    key_obj = {
+        "budget_limits": [
+            {"budget_duration": "1d", "max_budget": 5.0, "reset_at": (now + timedelta(hours=5)).isoformat()},
+            {"budget_duration": "30d", "max_budget": 100.0, "reset_at": (now + timedelta(days=10)).isoformat()},
+        ]
+    }
 
-    with _window_spend_enqueue_env({"hashed-token": key_obj}) as queue:
+    with _window_spend_enqueue_env({AuthObject.virtual_key("hashed-token"): key_obj}) as queue:
         await increment_spend_counters(token="hashed-token", team_id=None, user_id=None, response_cost=0.25)
         enqueued = await _drain(queue)
 
@@ -14227,10 +14647,9 @@ async def test_each_configured_window_gets_its_own_row_enqueue():
 async def test_no_window_spend_row_enqueued_without_budget_limits():
     from litellm.proxy.proxy_server import increment_spend_counters
 
-    key_obj = MagicMock()
-    key_obj.budget_limits = None
+    key_obj = {"budget_limits": None}
 
-    with _window_spend_enqueue_env({"hashed-token": key_obj}) as queue:
+    with _window_spend_enqueue_env({AuthObject.virtual_key("hashed-token"): key_obj}) as queue:
         await increment_spend_counters(token="hashed-token", team_id=None, user_id=None, response_cost=0.25)
         enqueued = await _drain(queue)
 
@@ -14244,10 +14663,9 @@ async def test_window_spend_row_carries_the_request_start_time():
     from litellm.proxy.proxy_server import increment_spend_counters
 
     reset_at = datetime.now(timezone.utc) + timedelta(days=10)
-    key_obj = MagicMock()
-    key_obj.budget_limits = [{"budget_duration": "30d", "max_budget": 100.0, "reset_at": reset_at.isoformat()}]
+    key_obj = {"budget_limits": [{"budget_duration": "30d", "max_budget": 100.0, "reset_at": reset_at.isoformat()}]}
 
-    with _window_spend_enqueue_env({"hashed-token": key_obj}) as queue:
+    with _window_spend_enqueue_env({AuthObject.virtual_key("hashed-token"): key_obj}) as queue:
         await increment_spend_counters(
             token="hashed-token",
             team_id=None,
@@ -14265,10 +14683,9 @@ async def test_team_window_spend_row_carries_the_request_start_time():
     from litellm.proxy.proxy_server import increment_spend_counters
 
     reset_at = datetime.now(timezone.utc) + timedelta(days=3)
-    team_obj = MagicMock()
-    team_obj.budget_limits = [{"budget_duration": "7d", "max_budget": 50.0, "reset_at": reset_at.isoformat()}]
+    team_obj = {"budget_limits": [{"budget_duration": "7d", "max_budget": 50.0, "reset_at": reset_at.isoformat()}]}
 
-    with _window_spend_enqueue_env({"team_id:team-1": team_obj}) as queue:
+    with _window_spend_enqueue_env({AuthObject.team("team-1"): team_obj}) as queue:
         await increment_spend_counters(
             token=None,
             team_id="team-1",
@@ -14320,7 +14737,7 @@ async def test_key_window_is_charged_when_the_cached_key_expired_before_the_requ
     with _window_spend_enqueue_env({}, prisma_client=prisma_client) as queue:
         await increment_spend_counters(token="hashed-token", team_id=None, user_id=None, response_cost=0.25)
         enqueued: Final = await _drain(queue)
-        assert await ps.user_api_key_cache.async_get_cache(key="hashed-token") is None
+        assert await ps.user_api_key_cache.async_get_cache(key=AuthObject.virtual_key("hashed-token")) is None
 
     assert [item["entity_type"] for item in enqueued] == ["key"]
     assert _charged_windows(enqueued) == [("hashed-token", "30d", pytest.approx(0.25))]
@@ -14336,7 +14753,7 @@ async def test_team_window_is_charged_when_the_cached_team_expired_before_the_re
     with _window_spend_enqueue_env({}, prisma_client=prisma_client) as queue:
         await increment_spend_counters(token=None, team_id="team-1", user_id=None, response_cost=1.5)
         enqueued: Final = await _drain(queue)
-        assert await ps.user_api_key_cache.async_get_cache(key="team_id:team-1") is None
+        assert await ps.user_api_key_cache.async_get_cache(key=AuthObject.team("team-1")) is None
 
     assert [item["entity_type"] for item in enqueued] == ["team"]
     assert _charged_windows(enqueued) == [("team-1", "7d", pytest.approx(1.5))]
@@ -14554,10 +14971,9 @@ async def test_a_late_request_that_misses_the_updated_team_charges_windows_the_t
 async def test_late_costs_for_many_tokens_without_windows_leave_the_cached_team_in_place():
     from litellm.proxy.proxy_server import increment_spend_counters
 
-    team_obj: Final = MagicMock()
-    team_obj.budget_limits = [_window("7d", 50.0)]
+    team_obj: Final = {"budget_limits": [_window("7d", 50.0)]}
 
-    with _window_spend_enqueue_env({"team_id:team-1": team_obj}, prisma_client=_prisma_with_rows()) as queue:
+    with _window_spend_enqueue_env({AuthObject.team("team-1"): team_obj}, prisma_client=_prisma_with_rows()) as queue:
         for token_number in range(250):
             await increment_spend_counters(
                 token=f"token-{token_number}", team_id=None, user_id=None, response_cost=0.01
@@ -14568,7 +14984,7 @@ async def test_late_costs_for_many_tokens_without_windows_leave_the_cached_team_
     assert _charged_windows(enqueued) == [("team-1", "7d", pytest.approx(1.5))]
 
 
-def _mock_startup_prisma_client(health_check_error=None, connect_error=None):
+def _mock_startup_prisma_client(connect_error=None):
     client = MagicMock()
     client.connect = AsyncMock(side_effect=connect_error)
     client.disconnect = AsyncMock()
@@ -14578,7 +14994,6 @@ def _mock_startup_prisma_client(health_check_error=None, connect_error=None):
     client._set_spend_logs_row_count_in_proxy_state = AsyncMock()
     client.start_view_setup_task = MagicMock()
     client.start_db_health_watchdog_task = AsyncMock()
-    client.health_check = AsyncMock(side_effect=health_check_error)
 
     async def close_client() -> None:
         try:
@@ -14604,59 +15019,6 @@ async def _run_setup_prisma_client(mock_client):
 
 
 @pytest.mark.asyncio
-async def test_setup_prisma_client_retains_connected_client_when_startup_health_check_fails(
-    monkeypatch,
-):
-    """A transient failure of the startup ``SELECT 1`` must not discard a client
-    whose ``connect()`` already succeeded.
-
-    Discarding it assigns ``None`` to the module-level ``prisma_client`` for the
-    life of the process, so a database that came back a second later is never
-    used again until the proxy is restarted."""
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
-    monkeypatch.setattr(
-        proxy_server_module,
-        "general_settings",
-        {"allow_requests_on_db_unavailable": True},
-    )
-
-    mock_client = _mock_startup_prisma_client(health_check_error=httpx.ReadTimeout("startup health check timed out"))
-    result = await _run_setup_prisma_client(mock_client)
-
-    assert mock_client.connect.await_count == 1
-    assert mock_client.health_check.await_count == 1
-    assert result is mock_client
-
-
-@pytest.mark.asyncio
-async def test_setup_prisma_client_arms_health_watchdog_before_startup_health_check(
-    monkeypatch,
-):
-    """The health watchdog is the only thing that reconnects a dropped DB, so it
-    has to be armed before the startup health check can fail.
-
-    Armed after, the single failure it exists to recover from is exactly the one
-    that skips it, and recovery never happens."""
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
-    monkeypatch.setattr(
-        proxy_server_module,
-        "general_settings",
-        {"allow_requests_on_db_unavailable": True},
-    )
-
-    mock_client = _mock_startup_prisma_client(health_check_error=httpx.ReadTimeout("startup health check timed out"))
-    call_order = MagicMock()
-    call_order.attach_mock(mock_client.start_view_setup_task, "view_setup")
-    call_order.attach_mock(mock_client.start_db_health_watchdog_task, "watchdog")
-    call_order.attach_mock(mock_client.health_check, "health_check")
-
-    await _run_setup_prisma_client(mock_client)
-
-    assert mock_client.start_db_health_watchdog_task.await_count == 1
-    assert [call[0] for call in call_order.mock_calls] == ["view_setup", "watchdog", "health_check"]
-
-
-@pytest.mark.asyncio
 async def test_setup_prisma_client_hands_view_creation_to_the_held_task(monkeypatch):
     monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "True")
 
@@ -14678,26 +15040,6 @@ async def test_setup_prisma_client_hands_view_creation_to_the_held_task(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_setup_prisma_client_raises_when_db_unavailable_is_not_allowed(monkeypatch):
-    """Without ``allow_requests_on_db_unavailable`` a failed startup health check
-    must still hard-fail startup. Retaining the client is a fallback for
-    operators who opted into serving traffic without a database, never a way to
-    boot a proxy whose DB never answered."""
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
-    monkeypatch.setattr(
-        proxy_server_module,
-        "general_settings",
-        {"allow_requests_on_db_unavailable": False},
-    )
-
-    mock_client = _mock_startup_prisma_client(health_check_error=httpx.ReadTimeout("startup health check timed out"))
-    with pytest.raises(httpx.ReadTimeout):
-        await _run_setup_prisma_client(mock_client)
-    mock_client.stop_background_tasks.assert_awaited_once()
-    mock_client.disconnect.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_setup_prisma_client_returns_none_when_connect_itself_fails(monkeypatch):
     """Retaining only ever applies to a client that connected. If ``connect()``
     failed there is no usable client and no watchdog to recover it, so the caller
@@ -14714,22 +15056,20 @@ async def test_setup_prisma_client_returns_none_when_connect_itself_fails(monkey
 
     assert result is None
     assert mock_client.start_db_health_watchdog_task.await_count == 0
-    assert mock_client.health_check.await_count == 0
     mock_client.stop_background_tasks.assert_awaited_once()
     mock_client.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_cancelling_prisma_setup_closes_the_client_before_publishing_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
     checking: Final = asyncio.Event()
     client: Final = _mock_startup_prisma_client()
 
-    async def health_check() -> None:
+    async def arm_watchdog() -> None:
         checking.set()
         await asyncio.Event().wait()
 
-    client.health_check = health_check
+    client.start_db_health_watchdog_task = arm_watchdog
     setup: Final = asyncio.create_task(_run_setup_prisma_client(client))
     try:
         await asyncio.wait_for(checking.wait(), timeout=2)
@@ -15718,7 +16058,7 @@ async def test_load_config_user_api_key_cache_max_size_keeps_more_than_200_entri
     await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
 
     _fill_user_api_key_cache(cache, 999)
-    assert cache.get_cache(key="key-0", local_only=True) == {"token": "key-0"}
+    assert cache.get_cache(key=AuthObject.virtual_key("key-0"), local_only=True) == {"token": "key-0"}
 
 
 @pytest.mark.asyncio
@@ -15741,84 +16081,87 @@ async def test_load_config_rejects_a_non_positive_user_api_key_cache_max_size(tm
         await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
 
     _fill_user_api_key_cache(cache, 150)
-    assert cache.get_cache(key="key-0", local_only=True) == {"token": "key-0"}
+    assert cache.get_cache(key=AuthObject.virtual_key("key-0"), local_only=True) == {"token": "key-0"}
 
 
-def test_docs_redoc_openapi_are_reachable_by_default():
+def test_scalar_swagger_and_openapi_are_reachable_by_default():
     """
     LIT-6745: the interactive/machine-readable docs surfaces are on by
     default (the customer-facing production toggle is opt-in, not opt-out).
     """
     client = TestClient(app)
 
-    assert client.get("/redoc").status_code == 200
+    scalar = client.get("/")
+    assert scalar.status_code == 200
+    assert 'src="/scalar/scalar-1.81.0.js"' in scalar.text
+    assert 'data-openapi-url="/openapi.json"' in scalar.text
+    swagger = client.get("/swagger")
+    assert swagger.status_code == 200
+    assert 'src="/swagger/swagger-ui-bundle.js"' in swagger.text
+    assert "url: '/openapi.json'" in swagger.text
+    assert client.get("/docs/oauth2-redirect").status_code == 200
+    assert client.get("/redoc").status_code == 404
     openapi_response = client.get("/openapi.json")
     assert openapi_response.status_code == 200
     assert "paths" in openapi_response.json()
 
 
 def test_production_app_docs_urls_are_wired_to_the_real_env_helpers():
-    """
-    LIT-6745: pins the actual `FastAPI(docs_url=..., redoc_url=..., openapi_url=...)`
-    construction in proxy_server.py to _get_docs_url/_get_redoc_url/_get_openapi_url,
-    so a hardcoded or drifted value at that call site fails this test even though
-    the helpers themselves are covered separately.
-    """
     from litellm.proxy import utils as proxy_utils
 
-    assert app.docs_url == proxy_utils._get_docs_url()
-    assert app.redoc_url == proxy_utils._get_redoc_url()
+    routes = {route.name: route.path for route in app.routes}
+    assert routes.get("scalar_reference") == proxy_utils._get_docs_url()
+    assert routes.get("swagger_ui_html") == proxy_utils.get_swagger_url()
     assert app.openapi_url == proxy_utils._get_openapi_url()
 
 
-def _build_app_with_docs_env(monkeypatch, *, disabled: bool) -> FastAPI:
+def _build_app_with_docs_env(monkeypatch, *, disabled: bool, overrides=None) -> FastAPI:
     from litellm.proxy import utils as proxy_utils
     from litellm.proxy.health_endpoints._health_endpoints import router as health_router
+    from litellm.proxy.scalar_reference import mount_api_references
 
-    for flag in ("DOCS_URL", "REDOC_URL", "OPENAPI_URL"):
+    for flag in ("DOCS_URL", "SWAGGER_URL", "OPENAPI_URL"):
         monkeypatch.delenv(flag, raising=False)
-    for flag in ("NO_DOCS", "NO_REDOC", "NO_OPENAPI"):
+    for flag in ("NO_DOCS", "NO_SWAGGER", "NO_OPENAPI"):
         if disabled:
             monkeypatch.setenv(flag, "True")
         else:
             monkeypatch.delenv(flag, raising=False)
 
-    # Mirrors the exact FastAPI() construction in proxy_server.py, so this
-    # exercises the real gating mechanism rather than a reimplementation of it.
+    for key, value in (overrides or {}).items():
+        monkeypatch.setenv(key, value)
     app_under_test = FastAPI(
-        docs_url=proxy_utils._get_docs_url(),
-        redoc_url=proxy_utils._get_redoc_url(),
+        docs_url=None,
+        redoc_url=None,
         openapi_url=proxy_utils._get_openapi_url(),
     )
+    mount_api_references(app_under_test, proxy_utils._get_docs_url(), proxy_utils.get_swagger_url(), lazy_features=True)
     app_under_test.include_router(health_router)
     return app_under_test
 
 
 def test_docs_endpoints_enabled_when_env_unset(monkeypatch):
     app_under_test = _build_app_with_docs_env(monkeypatch, disabled=False)
-    assert app_under_test.docs_url == "/"
-    assert app_under_test.redoc_url == "/redoc"
     assert app_under_test.openapi_url == "/openapi.json"
 
     client = TestClient(app_under_test)
-    assert client.get(app_under_test.docs_url).status_code == 200
-    assert client.get(app_under_test.redoc_url).status_code == 200
+    assert client.get("/").status_code == 200
+    assert client.get("/swagger").status_code == 200
     assert client.get(app_under_test.openapi_url).status_code == 200
 
 
-def test_no_docs_no_redoc_no_openapi_disable_every_documentation_surface(monkeypatch):
+def test_doc_flags_disable_every_documentation_surface(monkeypatch):
     """
-    LIT-6745: NO_DOCS, NO_REDOC and NO_OPENAPI must each 404 their surface
+    LIT-6745: NO_DOCS, NO_SWAGGER and NO_OPENAPI must each 404 their surface
     with no schema in the body, so a production/air-gapped deployment can
     restrict every doc route consistently.
     """
     app_under_test = _build_app_with_docs_env(monkeypatch, disabled=True)
     assert app_under_test.docs_url is None
-    assert app_under_test.redoc_url is None
     assert app_under_test.openapi_url is None
 
     client = TestClient(app_under_test)
-    for route in ("/", "/redoc", "/openapi.json"):
+    for route in ("/", "/swagger", "/redoc", "/openapi.json"):
         response = client.get(route)
         assert response.status_code == 404
         assert "openapi" not in response.text.lower()
@@ -15828,14 +16171,69 @@ def test_no_docs_no_redoc_no_openapi_disable_every_documentation_surface(monkeyp
 def test_disabling_docs_does_not_disable_other_routes(monkeypatch):
     """
     LIT-6745: disabling the doc surfaces must not affect inference/management
-    routes, since NO_DOCS/NO_REDOC/NO_OPENAPI only remove the routes FastAPI
-    itself auto-registers for docs_url/redoc_url/openapi_url.
+    routes, since the documentation flags only remove documentation routes.
     """
     app_under_test = _build_app_with_docs_env(monkeypatch, disabled=True)
     client = TestClient(app_under_test)
 
-    assert client.get("/redoc").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
     assert client.get("/health/liveliness").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("docs_url", "swagger_url"),
+    (
+        ("/reference", "/interactive"),
+        ("/scalar/docs", "/scalar/interactive"),
+        ("/reference", "/scalar/interactive"),
+        ("/swagger/docs", "/swagger/interactive"),
+    ),
+)
+def test_documentation_uses_custom_urls_under_proxy_prefix(
+    monkeypatch: pytest.MonkeyPatch, docs_url: str, swagger_url: str
+) -> None:
+    docs_app = _build_app_with_docs_env(
+        monkeypatch,
+        disabled=False,
+        overrides={
+            "DOCS_URL": docs_url,
+            "SWAGGER_URL": swagger_url,
+            "OPENAPI_URL": "/schema.json",
+        },
+    )
+    client = TestClient(docs_app, root_path="/gateway")
+
+    scalar = client.get(f"/gateway{docs_url}")
+    assert scalar.status_code == 200
+    assert 'src="/gateway/scalar/scalar-1.81.0.js"' in scalar.text
+    assert 'data-openapi-url="/gateway/schema.json"' in scalar.text
+    assert 'data-server-url="/gateway"' in scalar.text
+    swagger = client.get(f"/gateway{swagger_url}")
+    assert swagger.status_code == 200
+    assert 'src="/gateway/swagger/swagger-ui-bundle.js"' in swagger.text
+    assert "url: '/gateway/schema.json'" in swagger.text
+    assert '"/gateway/lazy/warm/"' in swagger.text
+    assert "/gateway/docs/oauth2-redirect" in swagger.text
+    assert client.get("/gateway/schema.json").status_code == 200
+    assert client.get("/gateway/scalar/scalar-1.81.0.js").status_code == 200
+    assert client.get("/gateway/swagger/swagger-ui-bundle.js").status_code == 200
+    assert client.get("/gateway/swagger", follow_redirects=False).status_code == 307
+
+
+@pytest.mark.parametrize(
+    ("flags", "available"),
+    (
+        ({"NO_DOCS": "True"}, {"/openapi.json"}),
+        ({"NO_SWAGGER": "True"}, {"/", "/openapi.json"}),
+        ({"NO_OPENAPI": "True"}, set()),
+        ({"NO_SWAGGER": "True", "SWAGGER_URL": "/interactive"}, {"/", "/interactive", "/openapi.json"}),
+        ({"DOCS_URL": "/swagger"}, {"/swagger", "/swagger/ui", "/openapi.json"}),
+    ),
+)
+def test_documentation_respects_enable_flags_and_path_overrides(monkeypatch, flags, available):
+    client = TestClient(_build_app_with_docs_env(monkeypatch, disabled=False, overrides=flags))
+    paths = ("/", "/swagger", "/swagger/ui", "/interactive", "/redoc", "/openapi.json")
+    assert {path for path in paths if client.get(path, follow_redirects=False).status_code == 200} == available
 
 
 @pytest.mark.asyncio
@@ -15965,7 +16363,7 @@ async def test_token_counter_loads_a_custom_tokenizer_off_the_event_loop(monkeyp
 
 async def test_token_counter_loads_a_custom_tokenizer_once_per_identifier_revision_and_token(monkeypatch):
     from litellm import Router
-    from litellm.rust_bridge._native import Tokenizer
+    from litellm.rust_bridge._rust import Tokenizer
     from litellm.types.router import DeploymentTypedDict
 
     claude_tokenizer: Final[Tokenizer] = litellm.utils.select_tokenizer("claude-fable-5")["tokenizer"]
@@ -16019,75 +16417,117 @@ async def test_token_counter_loads_a_custom_tokenizer_once_per_identifier_revisi
         litellm.utils._select_custom_tokenizer_helper.cache_clear()
 
 
-@pytest.mark.asyncio
-async def test_auth_cache_invalidation_subscriber_evicts_byok_credentials_cached_by_this_worker():
-    """A peer worker's BYOK revocation broadcast must reach this worker's BYOK credential cache."""
-    from redis.asyncio import Redis
+def test_cache_invalidation_starts_nothing_without_redis() -> None:
+    proxy_config: Final = proxy_server_module.ProxyConfig()
 
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    proxy_config.start_cache_invalidation_subscriber(redis_cache=None, user_api_key_cache=UserApiKeyCache())
+
+    assert proxy_config.cache_invalidation is None
+
+
+def test_cache_invalidation_runs_over_redis_until_shutdown() -> None:
+    proxy_config: Final = proxy_server_module.ProxyConfig()
+
+    proxy_config.start_cache_invalidation_subscriber(
+        redis_cache=RedisCache(host="127.0.0.1", port=1), user_api_key_cache=UserApiKeyCache()
+    )
+    started: Final = proxy_config.cache_invalidation
+    proxy_config.stop_cache_invalidation_subscriber()
+
+    assert started is not None and started.publish("team_id:t-1")
+    assert proxy_config.cache_invalidation is None
+
+
+def _redis_cache_from_cache_params(namespace: str | None) -> RedisCache:
+    cache: Final = litellm.Cache(type="redis", host="127.0.0.1", port=1, namespace=namespace).cache
+    assert isinstance(cache, RedisCache)
+    return cache
+
+
+@pytest.mark.parametrize(
+    ("redis_cache", "channel"),
+    [
+        pytest.param(
+            lambda: _redis_cache_from_cache_params("rslcns"),
+            "rslcns:litellm_proxy.auth_cache_invalidation",
+            id="cache_params-namespace",
+        ),
+        pytest.param(
+            lambda: RedisCache(host="127.0.0.1", port=1, namespace="rslcns"),
+            "rslcns:litellm_proxy.auth_cache_invalidation",
+            id="redis-cache-built-with-a-namespace",
+        ),
+        pytest.param(
+            lambda: _redis_cache_from_cache_params(""),
+            ":litellm_proxy.auth_cache_invalidation",
+            id="empty-namespace-is-still-a-prefix-on-main",
+        ),
+        pytest.param(
+            lambda: _redis_cache_from_cache_params(None),
+            "litellm_proxy.auth_cache_invalidation",
+            id="no-namespace",
+        ),
+    ],
+)
+def test_cache_invalidation_channel_is_prefixed_with_the_redis_cache_namespace_like_main(
+    redis_cache: Callable[[], RedisCache], channel: str
+) -> None:
+    proxy_config: Final = proxy_server_module.ProxyConfig()
+
+    proxy_config.start_cache_invalidation_subscriber(redis_cache=redis_cache(), user_api_key_cache=UserApiKeyCache())
+    started: Final = proxy_config.cache_invalidation
+    proxy_config.stop_cache_invalidation_subscriber()
+
+    assert started is not None and started.channel == channel
+
+
+def test_cache_invalidation_evicts_byok_credentials_cached_by_this_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A peer worker's BYOK revocation broadcast must reach this worker's BYOK credential cache."""
     from litellm.proxy.mcp_server.byok_credential_cache import (
+        CachedByokCredential,
         byok_credential_cache,
         byok_credential_cache_key,
         cache_byok_credential,
         get_cached_byok_credential,
     )
+    from litellm.redis.stores.auth_cache import AuthCacheStore
+    from litellm.redis.stores.cache_invalidation import CacheInvalidation, PythonCaches
+    from litellm.redis.stores.connection import RedisStores
+    from tests.unit.redis.stores.cache_invalidation_double import FakeChannel, Worker
 
-    class _QueuePubSub:
-        def __init__(self, messages: list[object]) -> None:
-            self.queue: asyncio.Queue[object] = asyncio.Queue()
-            for message in messages:
-                self.queue.put_nowait(message)
+    fake: Final = FakeChannel()
 
-        async def subscribe(self, *channels: str) -> None:
-            return None
+    def connect_fake(
+        redis: RedisStores,
+        namespace: str | None,
+        auth_cache: AuthCacheStore,
+        spend_counters: SpendCounterStore,
+        python_caches: PythonCaches,
+    ) -> CacheInvalidation:
+        fake.workers.append(Worker(UserApiKeyCache(), python_caches))
+        return CacheInvalidation(fake)
 
-        async def get_message(self, *, ignore_subscribe_messages: bool, timeout: float) -> object | None:
-            try:
-                return await asyncio.wait_for(self.queue.get(), timeout)
-            except asyncio.TimeoutError:
-                return None
-
-        async def aclose(self) -> None:
-            return None
-
-    class _PubSubRedisClient(Redis):
-        def __init__(self, pubsub: _QueuePubSub) -> None:
-            self._scripted_pubsub = pubsub
-
-        def pubsub(self) -> _QueuePubSub:
-            return self._scripted_pubsub
-
-    class _FakeRedisCache:
-        namespace = None
-
-        def __init__(self, client: object) -> None:
-            self._client = client
-
-        def init_pubsub_client(self) -> object:
-            return self._client
-
+    monkeypatch.setattr(proxy_server_module, "connect_invalidation", connect_fake)
     byok_credential_cache.flush_cache()
     cache_byok_credential("mallory", "srv-byok", "sk-revoked-elsewhere")
-    message: Final = {
-        "type": "message",
-        "data": json.dumps({"cache_key": byok_credential_cache_key("mallory", "srv-byok")}).encode(),
-    }
+    cache_byok_credential("alice", "srv-byok", "sk-kept")
     proxy_config: Final = proxy_server_module.ProxyConfig()
-    proxy_config.start_auth_cache_invalidation_subscriber(
-        redis_cache=_FakeRedisCache(_PubSubRedisClient(_QueuePubSub([message]))),  # pyright: ignore[reportArgumentType]  # fake pub/sub capable redis; no live redis in this unit test
-        user_api_key_cache=UserApiKeyCache(),
+    proxy_config.start_cache_invalidation_subscriber(
+        redis_cache=RedisCache(host="127.0.0.1", port=1), user_api_key_cache=UserApiKeyCache()
     )
     try:
-        for _ in range(200):
-            if get_cached_byok_credential("mallory", "srv-byok") is None:
-                break
-            await asyncio.sleep(0.01)
-        evicted: Final = get_cached_byok_credential("mallory", "srv-byok") is None
+        _ = fake.publish(byok_credential_cache_key("mallory", "srv-byok"))
+        revoked: Final = get_cached_byok_credential("mallory", "srv-byok")
+        kept: Final = get_cached_byok_credential("alice", "srv-byok")
     finally:
-        await proxy_config.stop_auth_cache_invalidation_subscriber()
+        proxy_config.stop_cache_invalidation_subscriber()
         byok_credential_cache.flush_cache()
 
-    assert evicted, "the subscriber does not evict the BYOK credential cache on a peer worker's broadcast"
+    assert revoked is None, "the subscription does not evict the BYOK credential cache on a peer worker's broadcast"
+    assert kept == CachedByokCredential(credential="sk-kept")
+    assert not fake.started
 
 
 @pytest.mark.asyncio
@@ -16347,6 +16787,27 @@ async def test_initialize_jwt_auth_leaves_the_declared_jwtauth_mapping_unresolve
     assert proxy_server_module.litellm_jwtauth.team_id_jwt_field == "resolved-team-field"
 
 
+@pytest.mark.parametrize("field", ["audience", "public_key_url"])
+def test_initialize_jwt_auth_refuses_a_global_audience_or_jwks_url_naming_an_unset_variable(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    from pydantic import ValidationError
+
+    from litellm.proxy.proxy_server import ProxyConfig, ProxyStartupEvent
+
+    for name in ("JWT_AUDIENCE", "JWT_PUBLIC_KEY_URL", "UNSET_GATEWAY_JWT_SETTING"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(proxy_server_module, "litellm_jwtauth", proxy_server_module.litellm_jwtauth)
+    general_settings: Final = ProxyConfig()._check_for_os_environ_vars(
+        config={"enable_jwt_auth": True, "litellm_jwtauth": {field: "os.environ/UNSET_GATEWAY_JWT_SETTING"}}
+    )
+
+    with pytest.raises(ValidationError, match=field):
+        ProxyStartupEvent.initialize_jwt_auth(
+            general_settings=general_settings, prisma_client=None, user_api_key_cache=DualCache()
+        )
+
+
 def test_spend_capture_rate_check_job_validates_the_boot_settings_and_reads_them_again_on_every_run(monkeypatch):
     from pydantic import ValidationError
 
@@ -16464,6 +16925,9 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
     assert prometheus.set_spend_capture_rate.call_args_list == [
         call(api_provider="openai", capture_rate=0.97),
         call(api_provider="openai", capture_rate=None),
+        call(api_provider="bedrock", capture_rate=None),
+        call(api_provider="azure", capture_rate=None),
+        call(api_provider="vertex_ai", capture_rate=None),
     ]
 
 
@@ -16526,7 +16990,7 @@ async def test_initialize_prints_the_banner_as_one_json_record_in_json_mode(
 
 
 @contextlib.contextmanager
-def _accounting_window_env(cached: Mapping[str, object], client: MagicMock) -> Iterator[None]:
+def _accounting_window_env(cached: Mapping[AuthObject, object], client: MagicMock) -> Iterator[None]:
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     cache: Final = UserApiKeyCache()
@@ -16548,10 +17012,11 @@ async def test_accounting_window_keys_cover_the_stored_key_and_the_cached_team()
     key_row: Final = _StoredRow(
         budget_limits=[{"budget_duration": "30d", "max_budget": 100.0, "reset_at": key_reset.isoformat()}]
     )
-    team_obj: Final = MagicMock()
-    team_obj.budget_limits = [{"budget_duration": "7d", "max_budget": 50.0, "reset_at": team_reset.isoformat()}]
+    team_obj: Final = {
+        "budget_limits": [{"budget_duration": "7d", "max_budget": 50.0, "reset_at": team_reset.isoformat()}]
+    }
 
-    with _accounting_window_env({"team_id:team-1": team_obj}, _prisma_with_rows(keys={"hashed-key": key_row})):
+    with _accounting_window_env({AuthObject.team("team-1"): team_obj}, _prisma_with_rows(keys={"hashed-key": key_row})):
         windows = await proxy_server_module.accounting_window_keys("hashed-key", "team-1")
 
     assert windows == (

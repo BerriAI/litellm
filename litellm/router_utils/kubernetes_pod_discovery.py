@@ -40,7 +40,7 @@ _SyncLookup: TypeAlias = Future[list[_AddressInfo]]
 _AsyncLookup: TypeAlias = asyncio.Future[list[_AddressInfo]]
 _CacheKey: TypeAlias = tuple[str, int | None]
 _PodSelection: TypeAlias = tuple[str, int, Literal["round_robin", "session_affinity", "session_affinity_retry"]]
-_DeploymentT: Final = TypeVar("_DeploymentT")
+_DeploymentT = TypeVar("_DeploymentT")
 
 
 @dataclass(frozen=True, slots=True)
@@ -435,7 +435,9 @@ class KubernetesPodDiscovery:
         retry_count: int,
     ) -> _PodSelection | None:
         session_hash_prefix: Final = (
-            hashlib.blake2b(f"{session_id}\x00".encode(), digest_size=8) if session_id is not None else None
+            hashlib.blake2b(f"{session_id}\x00".encode(), digest_size=8, usedforsecurity=False)
+            if session_id is not None
+            else None
         )
 
         def session_rank(address: str) -> int:
@@ -563,9 +565,9 @@ class _HasPodDiscovery(Protocol):
     kubernetes_pod_discovery: KubernetesPodDiscovery
 
 
-_P: Final = ParamSpec("_P")
-_R: Final = TypeVar("_R")
-_S: Final = TypeVar("_S", bound=_HasPodDiscovery)
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+_S = TypeVar("_S", bound=_HasPodDiscovery)
 
 
 def _request_kwargs_from_call(
