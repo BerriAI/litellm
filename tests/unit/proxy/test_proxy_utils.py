@@ -2854,6 +2854,37 @@ async def test_handle_logging_proxy_only_error_logs_a_refused_key_whose_team_var
 
 
 @pytest.mark.asyncio
+async def test_handle_logging_proxy_only_error_logs_a_refused_key_redacted_when_its_logging_settings_fail_to_load() -> (
+    None
+):
+    from litellm.proxy._types import ProxyErrorTypes
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import ProxyLogging
+
+    proxy_config: Final = ProxyConfig()
+    proxy_config.config = {"litellm_settings": {"default_team_settings": [{"success_callback": ["langfuse"]}]}}
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "messages": [{"role": "user", "content": "hi"}]}
+    with (
+        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
+        patch.object(Logging, "async_failure_handler", new=AsyncMock(return_value=None)),
+        patch.object(Logging, "failure_handler", return_value=None),
+        patch("litellm.proxy.utils.threading.Thread"),
+    ):
+        await ProxyLogging(user_api_key_cache=UserApiKeyCache())._handle_logging_proxy_only_error(
+            request_data=request_data,
+            user_api_key_dict=UserAPIKeyAuth(api_key="test_key", team_id="team-config"),
+            route="/chat/completions",
+            original_exception=HTTPException(status_code=401, detail="Key is blocked"),
+            error_type=ProxyErrorTypes.auth_error,
+        )
+
+    logging_obj: Final = request_data["litellm_logging_obj"]
+    assert isinstance(logging_obj, Logging)
+    assert str(logging_obj.standard_callback_dynamic_params.get("turn_off_message_logging")).lower() == "true"
+
+
+@pytest.mark.asyncio
 async def test_during_call_hook_parallel_execution():
     """
     Test that multiple guardrails in during_call_hook are executed in parallel.
