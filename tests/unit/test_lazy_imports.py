@@ -181,11 +181,18 @@ def test_vendor_integration_submodule_is_reachable_as_an_attribute_after_a_bare_
         "print(litellm.integrations.datadog.datadog.DataDogLogger.__name__)\n"
         "print(litellm.types.integrations.langfuse.__name__)\n"
         "print(litellm.integrations.otel.model.db_endpoint.__name__)\n"
-        "print(litellm.lago is litellm.integrations.lago, hasattr(litellm, 'no_such_integration'))\n",
+        "print(litellm.lago is litellm.integrations.lago, hasattr(litellm, 'no_such_integration'))\n"
+        "print(hasattr(litellm, 'a.b'), hasattr(litellm, '.'), 'lago' in dir(litellm))\n"
+        "print(hasattr(litellm, 'prometheus'), litellm.integrations.prometheus.__name__)\n"
+        "import pathlib, tempfile\n"
+        "directory = tempfile.mkdtemp()\n"
+        "_ = pathlib.Path(directory, 'needs_missing_package.py').write_text('import no_such_package')\n"
+        "litellm.integrations.__path__.append(directory)\n"
+        "print(hasattr(litellm.integrations, 'needs_missing_package'))\n",
         timeout=180,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-8:] == [
+    assert result.stdout.splitlines()[-11:] == [
         "OpenMeterLogger",
         "False",
         "LangFuseLogger",
@@ -194,6 +201,9 @@ def test_vendor_integration_submodule_is_reachable_as_an_attribute_after_a_bare_
         "litellm.types.integrations.langfuse",
         "litellm.integrations.otel.model.db_endpoint",
         "True False",
+        "False False True",
+        "False litellm.integrations.prometheus",
+        "False",
     ]
 
 

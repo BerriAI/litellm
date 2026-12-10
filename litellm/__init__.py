@@ -2596,6 +2596,56 @@ def _register_async_client_cleanup_once() -> None:
         _async_client_cleanup_registered = True
 
 
+_INTEGRATIONS_LOADED_ON_FIRST_ACCESS: Final = frozenset(
+    {
+        "additional_logging_utils",
+        "agentops",
+        "argilla",
+        "arize",
+        "athina",
+        "azure_sentinel",
+        "azure_storage",
+        "batch_line_item_objects",
+        "batch_utils",
+        "clickhouse",
+        "datadog",
+        "deepeval",
+        "dotprompt",
+        "dynamodb",
+        "galileo",
+        "gcs_pubsub",
+        "greenscale",
+        "helicone",
+        "helicone_mock_client",
+        "humanloop",
+        "lago",
+        "langfuse",
+        "langsmith",
+        "langsmith_mock_client",
+        "langtrace",
+        "litellm_agent",
+        "literal_ai",
+        "logfire_logger",
+        "lunary",
+        "mlflow",
+        "newrelic",
+        "openmeter",
+        "opentelemetry",
+        "opentelemetry_utils",
+        "opik",
+        "pointfive",
+        "posthog",
+        "posthog_mock_client",
+        "prompt_layer",
+        "s3",
+        "sqs",
+        "supabase",
+        "traceloop",
+        "zerobus",
+    }
+)
+
+
 def __getattr__(name: str) -> Any:
     _register_async_client_cleanup_once()
 
@@ -2604,9 +2654,13 @@ def __getattr__(name: str) -> Any:
     try:
         return resolve_lazy_attribute(__name__, name)
     except AttributeError:
-        if name.startswith("_") or not hasattr(_sys.modules["litellm.integrations"], name):
+        if name not in _INTEGRATIONS_LOADED_ON_FIRST_ACCESS:
             raise
         return getattr(_sys.modules["litellm.integrations"], name)
+
+
+def __dir__() -> tuple[str, ...]:
+    return tuple(sorted({*globals(), *_INTEGRATIONS_LOADED_ON_FIRST_ACCESS}))
 
 
 # LITELLM_DISABLE_LAZY_LOADING resolves every lazy attribute of `litellm` and `litellm.utils` at `import litellm`, so

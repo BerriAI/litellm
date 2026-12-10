@@ -8,12 +8,12 @@ from typing_extensions import override
 
 class _PackageWithSubmodulesLoadedOnAccess(ModuleType):
     def __getattr__(self, name: str) -> ModuleType:
+        if not name.isidentifier():
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
         try:
             return importlib.import_module(f"{self.__name__}.{name}")
-        except ModuleNotFoundError as error:
-            if error.name != f"{self.__name__}.{name}":
-                raise
-            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}") from None
+        except ImportError as error:
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}") from error
 
     @override
     def __setattr__(self, name: str, value: object) -> None:
