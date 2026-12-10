@@ -545,10 +545,14 @@ class SpendLogCleanup:
         return parsed
 
     def _retention_seconds_for(self, setting_name: str) -> int | None:
+        return self._parsed_retention_seconds(setting_name, self.general_settings.get(setting_name))
+
+    @staticmethod
+    def _parsed_retention_seconds(setting_name: str, configured: str | int | None) -> int | None:
         """
         Parse one retention setting into seconds, or None when unset or invalid.
         """
-        retention_setting = self.general_settings.get(setting_name)
+        retention_setting = configured
         verbose_proxy_logger.info("Checking %s: %s", setting_name, retention_setting)
 
         if retention_setting is None:
@@ -568,6 +572,26 @@ class SpendLogCleanup:
             return None
         verbose_proxy_logger.info("%s set to %s seconds", setting_name, retention_seconds)
         return retention_seconds
+
+    @staticmethod
+    def _cutoff_day(retention_seconds: int, now: datetime) -> str:
+        """
+        Daily rollup rows whose ISO day sorts before this UTC day are pruned; the day itself is kept.
+        """
+        return (now - timedelta(seconds=float(retention_seconds))).date().isoformat()
+
+    @staticmethod
+    def daily_spend_cutoff_day(settings: Mapping[str, object], now: datetime) -> str | None:
+        """
+        The day the entity daily spend rollups are kept from under these settings, or None when none is pruned.
+        """
+        configured: Final = settings.get("maximum_daily_spend_retention_period")
+        if not isinstance(configured, (str, int)):
+            return None
+        retention_seconds: Final = SpendLogCleanup._parsed_retention_seconds(
+            "maximum_daily_spend_retention_period", configured
+        )
+        return None if retention_seconds is None else SpendLogCleanup._cutoff_day(retention_seconds, now)
 
     def _should_delete_spend_logs(self) -> bool:
         """
@@ -1430,8 +1454,7 @@ class SpendLogCleanup:
         """
         Prune per-day entity spend rows whose ISO day sorts before the horizon day; the horizon day itself is kept.
         """
-        horizon: Final = datetime.now(timezone.utc) - timedelta(seconds=float(retention_seconds))
-        cutoff_day: Final = horizon.date().isoformat()
+        cutoff_day: Final = self._cutoff_day(retention_seconds, datetime.now(timezone.utc))
         return tuple(
             [
                 await self._delete_old_rows_batched(
@@ -1697,6 +1720,10 @@ def _live_settings() -> Mapping[str, object]:
     from litellm.proxy.proxy_server import general_settings
 
     return general_settings  # pyright: ignore[reportUnknownVariableType]  # general_settings is an untyped module dict
+
+
+def live_daily_spend_cutoff_day() -> str | None:
+    return SpendLogCleanup.daily_spend_cutoff_day(_live_settings(), datetime.now(timezone.utc))
 
 
 def _cleanup_lease() -> timedelta:

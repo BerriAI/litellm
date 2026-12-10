@@ -860,6 +860,16 @@ async def test_daily_spend_retention_alone_prunes_the_seven_entity_rollups_by_ca
     assert {call[0][1] for call in calls} <= {cutoff_day_before_the_run, cutoff_day_after_the_run}
 
 
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [("30d", "2026-01-30"), (30, "2026-01-30"), ("0d", "2026-03-01"), (None, None), ("soon", None), (1.5, None)],
+)
+def test_the_daily_spend_cutoff_day_is_the_utc_day_one_period_before_now(configured, expected):
+    now = datetime(2026, 3, 1, 0, 30, tzinfo=timezone.utc)
+
+    assert SpendLogCleanup.daily_spend_cutoff_day({"maximum_daily_spend_retention_period": configured}, now) == expected
+
+
 @pytest.mark.asyncio
 async def test_spend_logs_retention_alone_keeps_the_daily_spend_rollups_forever():
     client = _mock_prisma_for_retention([0, 0, 0])

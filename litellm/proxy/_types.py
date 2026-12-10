@@ -3213,12 +3213,13 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description=(
             "Maximum retention period for the per-day spend aggregate rows of users, teams, organizations, customers "
-            "(end users), agents, customer members and the proxy-wide global total (e.g., '90d'). Rows whose day is "
+            "(end users), agents, customer members, and the proxy-wide global total (e.g., '90d'). Rows whose day is "
             "older than this are deleted by the spend log cleanup job, on that job's schedule. Unset means rows are "
-            "never deleted. Only historical usage analytics are affected; budgets read the stored spend counters. "
-            "Two lookups read old rows, so keep this longer than the longest budget duration in use: the budget "
-            "reset job finds customers riding a key's default budget tier from their LiteLLM_DailyEndUserSpend rows, "
-            "and key owner recovery reads LiteLLM_DailyUserSpend."
+            "never deleted. Usage history older than the period is gone from the usage pages and APIs, and a manual "
+            "cost export backfill (CloudZero and Vantage/Focus) of a period older than the retention returns fewer "
+            "rows. Budgets read the stored spend counters. Two lookups read old rows, so keep this longer than the "
+            "longest budget duration in use. The budget reset job finds customers riding a key's default budget "
+            "tier from their LiteLLM_DailyEndUserSpend rows, and key owner recovery reads LiteLLM_DailyUserSpend."
         ),
     )
     maximum_spend_logs_size: str | None = Field(
