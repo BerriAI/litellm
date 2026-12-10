@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain
@@ -3681,19 +3681,22 @@ async def test_get_user_daily_activity_rejects_service_account_caller(monkeypatc
     mock_get_daily.assert_not_called()
 
 
-def _serve_locked_user_delete(prisma_client: MagicMock, *users: object) -> None:
+def _serve_locked_user_delete(
+    prisma_client: MagicMock, *users: object, on_commit: Callable[[], None] = lambda: None
+) -> None:
     @asynccontextmanager
     async def tx(*, timeout: object = None) -> AsyncIterator[MagicMock]:
         yield prisma_client.db
+        on_commit()
 
-    async def query_raw(sql: str, *args: Sequence[str]) -> list[dict[str, str]]:
+    async def query_raw(sql: str, *args: Sequence[str], model: object = None) -> list[object]:
         if not sql.startswith('DELETE FROM "LiteLLM_VerificationToken"'):
             return []
-        tokens, user_ids = args
-        await prisma_client.db.litellm_verificationtoken.delete_many(
-            where={"token": {"in": list(tokens)}, "user_id": {"in": list(user_ids)}}
-        )
-        return [{"token": token} for token in tokens]
+        (user_ids,) = args
+        where: Final = {"user_id": {"in": list(user_ids)}}
+        keys: Final = await prisma_client.db.litellm_verificationtoken.find_many(where=where)
+        await prisma_client.db.litellm_verificationtoken.delete_many(where=where)
+        return list(keys)
 
     prisma_client.tx = tx
     prisma_client.writer_db.execute_raw = AsyncMock()
@@ -3795,8 +3798,8 @@ async def test_delete_user_evicts_jwt_key_mapping_cache_of_its_keys(mocker, rust
     identity is either still served through the stale key cache or 401s on every JWT call, and it is
     never re-registered (LIT-5387).
 
-    The FK cascade drops the mapping rows with the key rows, so the cache keys have to be read
-    before the delete: reading them afterwards finds nothing to evict.
+    The FK cascade drops the mapping rows with the key rows once the delete commits, so the cache
+    keys have to be read before that commit: reading them afterwards finds nothing to evict.
     """
     from litellm.proxy._types import DeleteUserRequest, UserAPIKeyAuth
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -3839,16 +3842,14 @@ async def test_delete_user_evicts_jwt_key_mapping_cache_of_its_keys(mocker, rust
         ]
     )
 
-    async def cascading_delete_many(where):
-        jwt_table.cascade(("hashed-jwt-key", "hashed-issuer-key"))
-        return 2
-
-    mock_prisma_client.db.litellm_verificationtoken.delete_many = mocker.AsyncMock(side_effect=cascading_delete_many)
+    mock_prisma_client.db.litellm_verificationtoken.delete_many = mocker.AsyncMock(return_value=2)
     mock_prisma_client.db.litellm_invitationlink.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_organizationmembership.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_teammembership.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_usertable.delete_many = mocker.AsyncMock(return_value=1)
-    _serve_locked_user_delete(mock_prisma_client, user_row)
+    _serve_locked_user_delete(
+        mock_prisma_client, user_row, on_commit=lambda: jwt_table.cascade(("hashed-jwt-key", "hashed-issuer-key"))
+    )
 
     mocker.patch(
         "litellm.proxy.proxy_server.prisma_client", mock_prisma_client

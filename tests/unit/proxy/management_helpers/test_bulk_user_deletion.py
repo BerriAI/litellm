@@ -166,21 +166,20 @@ class _Tx:
         self.roster_reads: list[str] = []
         self.user_locks: list[dict[str, list[str]]] = []
 
-    async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
+    async def query_raw(self, sql: str, *args: object, model: type[BaseModel] | None = None) -> list[object]:
         if sql.startswith('DELETE FROM "LiteLLM_VerificationToken"'):
+            assert sql.endswith("RETURNING *") and model is not None
             self._before_key_delete(self._db)
-            tokens, *team, user_ids = args
-            assert ("team_id = $2" in sql) == bool(team)
+            *team, user_ids = args
+            assert ("team_id = $1" in sql) == bool(team)
             keys = self.litellm_verificationtoken
             doomed = [
                 k
                 for k in keys.rows
-                if k["token"] in cast(Sequence[str], tokens)
-                and k["user_id"] in cast(Sequence[str], user_ids)
-                and (not team or k.get("team_id") == team[0])
+                if k["user_id"] in cast(Sequence[str], user_ids) and (not team or k.get("team_id") == team[0])
             ]
             keys.rows = [k for k in keys.rows if k not in doomed]
-            return [{"token": k["token"]} for k in doomed]
+            return [_Record.model_validate(k) for k in doomed]
         if 'ORDER BY user_id COLLATE "C" FOR UPDATE' in sql:
             self._on_user_lock(self._db)
             user_ids = [str(user_id) for user_id in cast(Sequence[object], args[0])]
@@ -1362,8 +1361,8 @@ async def test_user_delete_keeps_the_chats_of_a_key_reassigned_to_another_user_a
 ) -> None:
     prisma: Final = _FakePrisma(
         users=[_user("target", *([team_id] if team_id else []))],
-        teams=[_team("t1", "target")],
-        memberships=[("t1", "target")],
+        teams=[_team(team_id, "target")] if team_id else [],
+        memberships=[(team_id, "target")] if team_id else [],
         tokens=[
             {"token": "k1", "user_id": "target", "team_id": team_id},
             {"token": "k2", "user_id": "target", "team_id": team_id},
@@ -1375,12 +1374,13 @@ async def test_user_delete_keeps_the_chats_of_a_key_reassigned_to_another_user_a
             {"key": "k3", "user": "new-owner"},
         ],
     )
+    cache: Final = _cache_with("k1", "k2")
 
     deleted: Final = await delete_users_from_current_teams(
         prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
         user_ids=("target",),
         user_api_key_dict=ADMIN,
-        user_api_key_cache=UserApiKeyCache(),
+        user_api_key_cache=cache,
         proxy_logging_obj=None,
         litellm_changed_by=None,
         user_keys="delete",
@@ -1390,6 +1390,8 @@ async def test_user_delete_keeps_the_chats_of_a_key_reassigned_to_another_user_a
     assert prisma.db.litellm_verificationtoken.rows == [{"token": "k2", "user_id": "new-owner", "team_id": team_id}]
     assert [k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows] == ["k1"]
     assert prisma.writer_db.chats == [{"key": "k2", "user": "new-owner"}, {"key": "k3", "user": "new-owner"}]
+    assert cache.get_cache(key=AuthObject.virtual_key("k1")) is None
+    assert cache.get_cache(key=AuthObject.virtual_key("k2")) is not None
 
 
 @pytest.mark.asyncio
@@ -1402,9 +1404,72 @@ async def test_team_member_removal_keeps_a_key_moved_away_after_it_was_read(move
         tokens=[{"token": "k1", "user_id": "u1", "team_id": "t1"}, {"token": "k2", "user_id": "u1", "team_id": "t1"}],
         before_key_delete=_moved_before_the_key_delete("k2", **moved_to),
     )
+    cache: Final = _cache_with("k1", "k2")
 
-    results: Final = await _remove(prisma, "t1", [{"user_id": "u1"}])
+    results: Final = await _remove(prisma, "t1", [{"user_id": "u1"}], cache=cache)
 
     assert [(r.user_id, r.success) for r in results] == [("u1", True)]
     assert prisma.db.litellm_verificationtoken.rows == [{"token": "k2", "user_id": "u1", "team_id": "t1", **moved_to}]
     assert [k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows] == ["k1"]
+    assert cache.get_cache(key=AuthObject.virtual_key("k1")) is None
+    assert cache.get_cache(key=AuthObject.virtual_key("k2")) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team_id", [None, "t1"], ids=["personal-keys", "team-keys"])
+async def test_user_delete_deletes_evicts_and_clears_the_chats_of_a_key_moved_to_the_user_after_it_was_read(
+    team_id: str | None,
+) -> None:
+    prisma: Final = _FakePrisma(
+        users=[_user("target", *([team_id] if team_id else []))],
+        teams=[_team(team_id, "target")] if team_id else [],
+        memberships=[(team_id, "target")] if team_id else [],
+        tokens=[
+            {"token": "k1", "user_id": "target", "team_id": team_id},
+            {"token": "k2", "user_id": "old-owner", "team_id": team_id},
+        ],
+        before_key_delete=_moved_before_the_key_delete("k2", user_id="target"),
+        chats=[{"key": "k2", "user": "old-owner"}, {"key": "k3", "user": "old-owner"}],
+    )
+    cache: Final = _cache_with("k1", "k2")
+
+    deleted: Final = await delete_users_from_current_teams(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_ids=("target",),
+        user_api_key_dict=ADMIN,
+        user_api_key_cache=cache,
+        proxy_logging_obj=None,
+        litellm_changed_by=None,
+        user_keys="delete",
+    )
+
+    assert deleted == 1
+    assert prisma.db.litellm_verificationtoken.rows == []
+    assert sorted(k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows) == ["k1", "k2"]
+    assert [cache.get_cache(key=AuthObject.virtual_key(t)) for t in ("k1", "k2")] == [None, None]
+    assert prisma.writer_db.chats == [{"key": "k3", "user": "old-owner"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moved_from", [{"user_id": "old-owner"}, {"team_id": "t2"}], ids=["other-user", "other-team"])
+async def test_team_member_removal_deletes_and_evicts_a_key_moved_in_after_it_was_read(
+    moved_from: dict[str, str],
+) -> None:
+    prisma: Final = _FakePrisma(
+        users=[_user("u1", "t1")],
+        teams=[_team("t1", "u1")],
+        memberships=[("t1", "u1")],
+        tokens=[
+            {"token": "k1", "user_id": "u1", "team_id": "t1"},
+            {"token": "k2", "user_id": "u1", "team_id": "t1", **moved_from},
+        ],
+        before_key_delete=_moved_before_the_key_delete("k2", user_id="u1", team_id="t1"),
+    )
+    cache: Final = _cache_with("k1", "k2")
+
+    results: Final = await _remove(prisma, "t1", [{"user_id": "u1"}], cache=cache)
+
+    assert [(r.user_id, r.success) for r in results] == [("u1", True)]
+    assert prisma.db.litellm_verificationtoken.rows == []
+    assert sorted(k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows) == ["k1", "k2"]
+    assert [cache.get_cache(key=AuthObject.virtual_key(t)) for t in ("k1", "k2")] == [None, None]

@@ -185,33 +185,28 @@ def _membership_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_TeamM
     return tx.litellm_teammembership  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
 
-# Each delete re-checks the owner it read, so a key moved to another user or team after that read is neither
-# deleted nor returned, and only the returned tokens count as deleted.
-_DELETE_USER_KEYS_SQL: Final = (
-    'DELETE FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[]) AND user_id = ANY($2::text[]) '
-    "RETURNING token"
-)
+# Keys are selected by their owner when the delete runs, so the deleted set is exactly the returned rows: a key moved
+# away after any earlier read survives, and a key moved in is deleted with the rest.
+_DELETE_USER_KEYS_SQL: Final = 'DELETE FROM "LiteLLM_VerificationToken" WHERE user_id = ANY($1::text[]) RETURNING *'
 _DELETE_TEAM_USER_KEYS_SQL: Final = (
-    'DELETE FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[]) AND team_id = $2 '
-    "AND user_id = ANY($3::text[]) RETURNING token"
+    'DELETE FROM "LiteLLM_VerificationToken" WHERE team_id = $1 AND user_id = ANY($2::text[]) RETURNING *'
 )
 
 
-async def _delete_read_keys(
-    tx: "Prisma",
-    keys: Sequence["prisma_models.LiteLLM_VerificationToken"],
-    sql: LiteralString,
-    *owner: str | Sequence[str],
-) -> tuple["prisma_models.LiteLLM_VerificationToken", ...]:
-    if not keys:
-        return ()
-    removed: Final = await tx.query_raw(sql, [k.token for k in keys], *owner)
-    removed_tokens: Final = frozenset(str(row["token"]) for row in removed)
-    return tuple(k for k in keys if k.token in removed_tokens)
+async def _delete_owned_keys(
+    prisma_client: PrismaClient, tx: "Prisma", sql: LiteralString, *owner: str | Sequence[str]
+) -> _DeletedKeys:
+    from prisma.models import (  # noqa: PLC0415  # local import: prisma may be ungenerated at module load in some tools
+        LiteLLM_VerificationToken as PrismaVerificationToken,
+    )
 
-
-def _token_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
-    return tx.litellm_verificationtoken  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
+    keys: Final = tuple(await tx.query_raw(sql, *owner, model=PrismaVerificationToken))
+    # Read outside the transaction, which still sees the JWT mappings this delete cascades.
+    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
+        hashed_tokens=tuple(k.token for k in keys),
+        prisma_client=prisma_client,
+    )
+    return _DeletedKeys(keys=keys, jwt_mapping_cache_keys=jwt_mapping_cache_keys)
 
 
 def _invitation_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_InvitationLink]":
@@ -301,11 +296,6 @@ async def _remove_members_from_team(
         for i, r in enumerate(requests)
         if any(_addresses_member(m, r) for m in removed_members) or any(_addresses_user(u, r) for u in stale_rows)
     )
-    keys: Final = await _token_tx_db(tx).find_many(where=_team_users_filter(team_id, cleanup_ids))
-    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
-        hashed_tokens=tuple(k.token for k in keys),
-        prisma_client=prisma_client,
-    )
 
     if removed_members:
         roster_data: Final[_RosterData] = {
@@ -318,10 +308,12 @@ async def _remove_members_from_team(
     if stale_ids:
         _ = await tx.execute_raw(DETACH_TEAM_FROM_USERS_SQL, team_id, sorted(stale_ids))
     await _membership_tx_db(tx).delete_many(where=_team_users_filter(team_id, cleanup_ids))
-    deleted_keys: Final = await _delete_read_keys(tx, keys, _DELETE_TEAM_USER_KEYS_SQL, team_id, sorted(cleanup_ids))
-    if deleted_keys:
+    deleted: Final = await _delete_owned_keys(
+        prisma_client, tx, _DELETE_TEAM_USER_KEYS_SQL, team_id, sorted(cleanup_ids)
+    )
+    if deleted.keys:
         await persist_deleted_verification_tokens(
-            keys=list(deleted_keys),  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
+            keys=list(deleted.keys),  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
             prisma_client=prisma_client,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=None,
@@ -336,8 +328,8 @@ async def _remove_members_from_team(
         ),
         removed=cleanup_ids,
         matched=matched,
-        deleted_keys=deleted_keys,
-        jwt_mapping_cache_keys=jwt_mapping_cache_keys,
+        deleted_keys=deleted.keys,
+        jwt_mapping_cache_keys=deleted.jwt_mapping_cache_keys,
     )
 
 
@@ -458,21 +450,16 @@ async def _delete_user_keys(
     user_api_key_dict: UserAPIKeyAuth,
     litellm_changed_by: str | None,
 ) -> _DeletedKeys:
-    keys: Final = await _token_tx_db(tx).find_many(where=_in_filter("user_id", user_ids))
-    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
-        hashed_tokens=tuple(k.token for k in keys),
-        prisma_client=prisma_client,
-    )
-    deleted: Final = await _delete_read_keys(tx, keys, _DELETE_USER_KEYS_SQL, sorted(user_ids))
-    if deleted:
+    deleted: Final = await _delete_owned_keys(prisma_client, tx, _DELETE_USER_KEYS_SQL, sorted(user_ids))
+    if deleted.keys:
         await persist_deleted_verification_tokens(
-            keys=list(deleted),  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
+            keys=list(deleted.keys),  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
             prisma_client=prisma_client,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,
             tx=tx,
         )
-    return _DeletedKeys(keys=deleted, jwt_mapping_cache_keys=jwt_mapping_cache_keys)
+    return deleted
 
 
 async def _delete_user_rows(
