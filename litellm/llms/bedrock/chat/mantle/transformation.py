@@ -153,6 +153,7 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
         sync_stream: bool,
         json_mode: bool | None,
         optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object] | None = None,
     ) -> object:
         from litellm.llms.anthropic.chat.handler import ModelResponseIterator
 

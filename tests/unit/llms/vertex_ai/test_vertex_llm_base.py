@@ -1,11 +1,14 @@
 import asyncio
 import base64
+import copy
 import json
 import logging
 import os
 import pathlib
+import pickle
 import re
 import traceback
+from collections.abc import Callable
 from typing import Final
 from unittest.mock import MagicMock, call, patch
 
@@ -17,7 +20,7 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 
 import litellm
 from litellm.llms.vertex_ai.vertex_ai_aws_wif import VertexAIAwsWifAuth
-from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.llms.vertex_ai.vertex_llm_base import GoogleProjectNotResolvedError, VertexBase
 from litellm.types.llms.vertex_ai import VertexPartnerProvider
 
 
@@ -2573,3 +2576,16 @@ def test_get_access_token_reraises_malformed_service_account_credentials_without
     assert [record.getMessage().split(". Error: ")[0] for record in caplog.records] == [
         "Failed to load vertex credentials. Check to see if credentials containing partial/invalid information"
     ]
+
+
+@pytest.mark.parametrize(
+    "roundtrip",
+    (copy.copy, copy.deepcopy, lambda error: pickle.loads(pickle.dumps(error))),
+    ids=("copy", "deepcopy", "pickle"),
+)
+def test_google_project_not_resolved_error_survives_copy_and_pickle(
+    roundtrip: Callable[[GoogleProjectNotResolvedError], object],
+) -> None:
+    restored: Final = roundtrip(GoogleProjectNotResolvedError())
+    assert isinstance(restored, GoogleProjectNotResolvedError)
+    assert str(restored) == "Could not resolve project_id"

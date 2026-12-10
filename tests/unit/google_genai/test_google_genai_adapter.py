@@ -4,10 +4,14 @@ Test to verify the Google GenAI generate_content adapter functionality
 """
 import json
 import unittest
+from typing import Final
 
 import pytest
 
+from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
 from litellm.google_genai.main import agenerate_content
+from litellm.types.router import GenericLiteLLMParams
+from tests.unit.llms.anthropic_google_cloud.gateway import GOOGLE_TOKEN, MESSAGES_URL, PROJECT, WORKSPACE, Gateway
 
 
 
@@ -941,6 +945,25 @@ def test_api_base_and_api_key_passthrough(function_name, is_async, is_stream):
             assert (
                 call_kwargs.get("stream") is not True
             ), f"Expected stream not True for {function_name}"
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_request_reaches_the_workspace_its_claude_on_google_cloud_deployment_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID", raising=False)
+    monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_BASE_URL", raising=False)
+    gateway: Final = Gateway()
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="anthropic_google_cloud/claude-opus-5-5",
+        contents=[{"role": "user", "parts": [{"text": "hi"}]}],
+        litellm_params=GenericLiteLLMParams(api_key=GOOGLE_TOKEN, vertex_project=PROJECT, workspace_id=WORKSPACE),
+    )
+
+    await litellm.acompletion(**completion_request, client=gateway.async_client())
+
+    (sent,) = gateway.sent
+    assert sent.url == MESSAGES_URL
 
 
 def test_shared_schema_normalization_utilities():

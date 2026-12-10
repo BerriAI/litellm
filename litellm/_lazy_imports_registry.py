@@ -140,6 +140,7 @@ LLM_CONFIG_NAMES: Final = (
     "DataRobotConfig",
     "AnthropicConfig",
     "BedrockClaudePlatformConfig",
+    "AnthropicGoogleCloudConfig",
     "AnthropicTextConfig",
     "GroqSTTConfig",
     "TritonConfig",
@@ -197,6 +198,7 @@ LLM_CONFIG_NAMES: Final = (
     "CohereChatConfig",
     "AnthropicMessagesConfig",
     "BedrockClaudePlatformMessagesConfig",
+    "AnthropicGoogleCloudMessagesConfig",
     "AmazonAnthropicClaudeMessagesConfig",
     "AmazonMantleMessagesConfig",
     "BedrockMantleAnthropicMessagesConfig",
@@ -680,6 +682,10 @@ _LLM_CONFIGS_IMPORT_MAP: Final = {
         ".llms.bedrock.claude_platform.transformation",
         "BedrockClaudePlatformConfig",
     ),
+    "AnthropicGoogleCloudConfig": (
+        ".llms.anthropic_google_cloud.chat.transformation",
+        "AnthropicGoogleCloudConfig",
+    ),
     "AnthropicTextConfig": (
         ".llms.anthropic.completion.transformation",
         "AnthropicTextConfig",
@@ -814,6 +820,10 @@ _LLM_CONFIGS_IMPORT_MAP: Final = {
     "BedrockClaudePlatformMessagesConfig": (
         ".llms.bedrock.claude_platform.messages_transformation",
         "BedrockClaudePlatformMessagesConfig",
+    ),
+    "AnthropicGoogleCloudMessagesConfig": (
+        ".llms.anthropic_google_cloud.messages.transformation",
+        "AnthropicGoogleCloudMessagesConfig",
     ),
     "AmazonAnthropicClaudeMessagesConfig": (
         ".llms.bedrock.messages.invoke_transformations.anthropic_claude3_transformation",

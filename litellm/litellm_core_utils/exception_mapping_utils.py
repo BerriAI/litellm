@@ -2681,7 +2681,7 @@ def exception_type(
                     exception_provider=exception_provider,
                     extra_information=extra_information,
                 )
-            elif custom_llm_provider == "anthropic" or custom_llm_provider == "anthropic_text":  # one of the anthropics
+            elif custom_llm_provider in ("anthropic", "anthropic_text", "anthropic_google_cloud"):
                 _map_anthropic_exception(
                     model=model,
                     original_exception=mappable_exception,
