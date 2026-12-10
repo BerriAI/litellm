@@ -4288,6 +4288,24 @@ class TestEnableNewChatUISetting:
         assert response.json()["values"]["enable_new_chat_ui"] is True
 
 
+class TestEnableWorkspacesUISetting:
+    def test_workspaces_is_off_when_nothing_is_stored(self, mock_auth, monkeypatch):
+        TestPtuCostAttributionUISetting._mock_prisma(monkeypatch)
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200
+        assert response.json()["values"]["enable_workspaces_ui"] is False
+
+    def test_admin_can_opt_into_workspaces(self, mock_auth, monkeypatch):
+        TestPtuCostAttributionUISetting._mock_prisma(monkeypatch, stored={"enable_workspaces_ui": True})
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200
+        assert response.json()["values"]["enable_workspaces_ui"] is True
+
+
 class TestEnableMoyaiUISetting:
     def test_moyai_ui_is_on_when_nothing_is_stored(self, mock_auth, monkeypatch):
         TestPtuCostAttributionUISetting._mock_prisma(monkeypatch)

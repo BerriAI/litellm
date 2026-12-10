@@ -5950,6 +5950,11 @@
           "label": "Use the new Chat",
           "description": "Chat in the workspace switcher opens the new standalone Chat, with conversations saved on the gateway. When off, it opens the existing Chat page."
         },
+        "enableWorkspaces": {
+          "ariaLabel": "Enable Workspaces",
+          "label": "[BETA] Enable Workspaces",
+          "description": "Shows Workspaces in the workspace switcher dropdown. When off, Workspaces stays hidden."
+        },
         "enableMoyai": {
           "ariaLabel": "Enable Moyai",
           "label": "[BETA] Enable Moyai",
@@ -9021,8 +9026,7 @@
       "routerSettings": "Configure routing and load balancing settings",
       "telemetry": "Choose which anonymous usage telemetry this proxy collects and see the last report",
       "loggingAndAlerts": "Set up logging and alert configurations",
-      "adminPanel": "Access admin panel and settings",
-      "workspaces": "Open your hosted coding agent workspace"
+      "adminPanel": "Access admin panel and settings"
     },
     "sidebarAccountMenu": {
       "toggles": {
@@ -9086,6 +9090,7 @@
       "chatDescription": "Chat UI for using LLMs, MCPs, Agents",
       "chatDisabled": "Admins can enable in Settings",
       "lensDescription": "Agent traces and findings",
+      "workspacesDescription": "Hosted coding agent workspace",
       "trigger": "Switch workspace, current: {{workspace}}"
     },
     "navDisplayName": {
@@ -22525,9 +22530,6 @@
       }
     },
     "panel": {
-      "show": "Show workspace details",
-      "showBudgetReached": "Show workspace details. Budget reached",
-      "hide": "Hide workspace details",
       "team": "Team",
       "workspaceSpend": "Workspace spend",
       "teamSpend": "Team spend",

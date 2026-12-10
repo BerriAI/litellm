@@ -5916,6 +5916,11 @@
           "label": "使用新版聊天",
           "description": "工作区切换器中的聊天将打开新版独立聊天页面，对话保存在网关上。关闭时打开现有聊天页面。"
         },
+        "enableWorkspaces": {
+          "ariaLabel": "启用 Workspaces",
+          "label": "[BETA] 启用 Workspaces",
+          "description": "在工作区切换器下拉菜单中显示 Workspaces。关闭时保持隐藏。"
+        },
         "enableMoyai": {
           "ariaLabel": "启用 Moyai",
           "label": "[BETA] 启用 Moyai",
@@ -8987,8 +8992,7 @@
       "routerSettings": "配置路由和负载均衡",
       "telemetry": "选择此代理收集哪些匿名用量遥测数据，并查看最近一次报告",
       "loggingAndAlerts": "配置日志和告警",
-      "adminPanel": "访问管理面板与设置",
-      "workspaces": "打开你的托管编码智能体工作区"
+      "adminPanel": "访问管理面板与设置"
     },
     "sidebarAccountMenu": {
       "toggles": {
@@ -9052,6 +9056,7 @@
       "chatDescription": "用于 LLM、MCP 和智能体的聊天 UI",
       "chatDisabled": "管理员可在设置中启用",
       "lensDescription": "智能体追踪与发现结果",
+      "workspacesDescription": "托管编码智能体工作区",
       "trigger": "切换工作区，当前为 {{workspace}}"
     },
     "navDisplayName": {
@@ -22388,9 +22393,6 @@
       }
     },
     "panel": {
-      "show": "显示工作区详情",
-      "showBudgetReached": "显示工作区详情。预算已用尽",
-      "hide": "隐藏工作区详情",
       "team": "团队",
       "workspaceSpend": "工作区支出",
       "teamSpend": "团队支出",

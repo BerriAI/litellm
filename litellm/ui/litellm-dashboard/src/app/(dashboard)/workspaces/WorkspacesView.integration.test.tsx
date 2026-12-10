@@ -2,6 +2,7 @@ import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
+import { WorkspaceSidebar, WorkspaceSidebarProvider } from "@/components/workspaces/WorkspaceSidebar";
 import type { WorkspaceMe } from "@/lib/http/workspacesService";
 import WorkspacesView from "./WorkspacesView";
 
@@ -35,7 +36,13 @@ const serviceCalls = (path: string) =>
     .map(([input, init]) => (input instanceof Request ? input : new Request(String(input), init)))
     .filter((request) => request.url === `${SERVICE}${path}`);
 
-const view = () => renderWithProviders(<WorkspacesView />);
+const view = () =>
+  renderWithProviders(
+    <WorkspaceSidebarProvider>
+      <WorkspaceSidebar collapsed={false} />
+      <WorkspacesView />
+    </WorkspaceSidebarProvider>,
+  );
 
 beforeEach(() => {
   vi.stubGlobal("fetch", network);
@@ -95,7 +102,7 @@ const running = (usage: typeof WITHIN_BUDGET) =>
     usage,
   });
 
-it("gives the running workspace the whole page and signs in with a fresh ticket", async () => {
+it("gives the running workspace the whole page, signs in with a fresh ticket, and shows details in the sidebar", async () => {
   const state = running(WITHIN_BUDGET);
   serve({ "GET proxy:/workspaces/ticket": ticket, "GET /_ws/api/me": () => json(state) });
 
@@ -103,34 +110,18 @@ it("gives the running workspace the whole page and signs in with a fresh ticket"
 
   const frame = await screen.findByTitle("OpenCode workspace");
   expect(frame).toHaveAttribute("src", `${SERVICE}/_ws/enter?ticket=ticket-1`);
-  expect(screen.getByRole("button", { name: "Show workspace details" })).toBeInTheDocument();
-  expect(screen.queryByText("$1.50 of $6.00")).not.toBeInTheDocument();
-});
-
-it("shows spend and budget once the developer opens the edge panel, and hides them again", async () => {
-  const state = running(WITHIN_BUDGET);
-  serve({ "GET proxy:/workspaces/ticket": ticket, "GET /_ws/api/me": () => json(state) });
-
-  view();
-  await userEvent.click(await screen.findByRole("button", { name: "Show workspace details" }));
-
   expect(screen.getByText("$1.50 of $6.00")).toBeInTheDocument();
   expect(screen.getByRole("meter", { name: "Workspace spend" })).toHaveAttribute("aria-valuenow", "25");
   expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
-
-  await userEvent.click(screen.getByRole("button", { name: "Hide workspace details" }));
-
-  expect(screen.queryByText("$1.50 of $6.00")).not.toBeInTheDocument();
 });
 
-it("flags an exhausted budget on the collapsed tab and explains it in the panel", async () => {
+it("explains an exhausted budget in the workspace sidebar", async () => {
   const state = running(TEAM_BUDGET_SPENT);
   serve({ "GET proxy:/workspaces/ticket": ticket, "GET /_ws/api/me": () => json(state) });
 
   view();
-  await userEvent.click(await screen.findByRole("button", { name: "Show workspace details. Budget reached" }));
 
-  expect(screen.getByRole("alert")).toHaveTextContent("Budget reached");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Budget reached");
 });
 
 it("tells a removed user their files are kept instead of offering a restart", async () => {
@@ -161,7 +152,7 @@ it("lets an admin release a removed user's retained workspace", async () => {
   expect(serviceCalls("/_ws/api/workspaces/cd34/release")).toHaveLength(1);
 });
 
-it("deletes a machine's disk from the edge panel only after a second, explicit click", async () => {
+it("deletes a machine's disk from the sidebar only after a second, explicit click", async () => {
   const running = me({
     workspace: { id: "ab12", user_id: "dev-1", state: "running", created_at: 0 },
     ready: true,
@@ -174,8 +165,7 @@ it("deletes a machine's disk from the edge panel only after a second, explicit c
   });
 
   view();
-  await userEvent.click(await screen.findByRole("button", { name: "Show workspace details" }));
-  await userEvent.click(screen.getByRole("button", { name: "Delete machine build" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Delete machine build" }));
   expect(serviceCalls("/_ws/api/machines/build")).toHaveLength(0);
   await userEvent.click(screen.getByRole("button", { name: "Delete disk" }));
 

@@ -1,19 +1,19 @@
 "use client";
 
 import { parseAsStringLiteral, useQueryState } from "nuqs";
-import { useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useSetWorkspaceSidebar } from "@/components/workspaces/WorkspaceSidebar";
 import { ApiError } from "@/lib/http/client";
-import { isWorkspacesUnconfigured, type WorkspacesService } from "@/lib/http/workspacesService";
+import { isWorkspacesUnconfigured, type WorkspaceMe, type WorkspacesService } from "@/lib/http/workspacesService";
 import { productNames } from "@/i18n/untranslated/productNames";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 import { AllWorkspacesTable } from "./components/AllWorkspacesTable";
 import { RepositoryAccessDialog } from "./components/RepositoryAccessDialog";
 import { WorkspaceFrame } from "./components/WorkspaceFrame";
 import { WorkspaceLauncher } from "./components/WorkspaceLauncher";
-import { WorkspacePanel } from "./components/WorkspacePanel";
 import { useAllWorkspaces, useMyWorkspace, useWorkspaceActions, useWorkspacesService } from "./hooks/useWorkspaces";
 import { workspacePhase } from "./utils";
 
@@ -99,6 +99,57 @@ function PhaseNotice({ phase }: { phase: ReturnType<typeof workspacePhase> }) {
   return null;
 }
 
+interface SyncWorkspaceSidebarParams {
+  framed: boolean;
+  data: WorkspaceMe | undefined;
+  actions: ReturnType<typeof useWorkspaceActions>;
+  isAdmin: boolean;
+  onRepositoryAccess: () => void;
+  onShowAll: () => void;
+}
+
+function useSyncWorkspaceSidebar({
+  framed,
+  data,
+  actions,
+  isAdmin,
+  onRepositoryAccess,
+  onShowAll,
+}: SyncWorkspaceSidebarParams) {
+  const setWorkspaceSidebar = useSetWorkspaceSidebar();
+  const handleDeleteMachine = useEffectEvent((name: string) => actions.deleteMachine.mutate(name));
+  const handleStop = useEffectEvent(() => actions.stop.mutate());
+  const handleRepositoryAccess = useEffectEvent(onRepositoryAccess);
+  const handleShowAll = useEffectEvent(onShowAll);
+
+  const workspace = data?.workspace;
+  const usage = data?.usage;
+  const machines = data?.machines;
+  const deletingMachine = actions.deleteMachine.isPending;
+  const stopping = actions.stop.isPending;
+
+  useEffect(() => {
+    if (!framed || !workspace) {
+      setWorkspaceSidebar(null);
+      return;
+    }
+    const sidebarModel = {
+      workspace,
+      usage,
+      machines,
+      deletingMachine,
+      onDeleteMachine: handleDeleteMachine,
+      stopping,
+      onStop: handleStop,
+      onRepositoryAccess: handleRepositoryAccess,
+      onShowAll: isAdmin ? handleShowAll : undefined,
+    };
+    setWorkspaceSidebar(sidebarModel);
+  }, [framed, workspace, usage, machines, deletingMachine, stopping, isAdmin, setWorkspaceSidebar]);
+
+  useEffect(() => () => setWorkspaceSidebar(null), [setWorkspaceSidebar]);
+}
+
 export default function WorkspacesView() {
   const { t } = useTranslation();
   const service = useWorkspacesService();
@@ -108,6 +159,19 @@ export default function WorkspacesView() {
   const [repositoriesOpen, setRepositoriesOpen] = useState(false);
   const isAdmin = me.data?.user.admin === true;
   const showAll = isAdmin && tab === "all";
+  const framed = me.data !== undefined && workspacePhase(me.data) === "running" && !showAll;
+
+  const sidebarSync = {
+    framed,
+    data: me.data,
+    actions,
+    isAdmin,
+    onRepositoryAccess: () => setRepositoriesOpen(true),
+    onShowAll: () => {
+      void setTab("all");
+    },
+  };
+  useSyncWorkspaceSidebar(sidebarSync);
 
   if (me.isPending)
     return (
@@ -118,14 +182,13 @@ export default function WorkspacesView() {
 
   if (me.isError) return <LoadFailure error={me.error} onRetry={() => void me.refetch()} />;
 
-  const { workspace, teams, usage, git } = me.data;
-  const phase = workspacePhase(me.data);
+  const { teams, git, workspace } = me.data;
+  const currentPhase = workspacePhase(me.data);
   const startReason = actions.start.error instanceof ApiError ? actions.start.error.message : null;
   const startError = actions.start.isError
     ? t(START_ERRORS[startReason as keyof typeof START_ERRORS] ?? "workspaces.launcher.errors.other")
     : null;
   const openRepositories = () => setRepositoriesOpen(true);
-  const framed = phase === "running" && workspace !== undefined && !showAll;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -145,24 +208,13 @@ export default function WorkspacesView() {
         />
       ) : (
         <>
-          {phase === "running" && workspace && (
+          {currentPhase === "running" && workspace && (
             <div className="relative flex min-h-0 flex-1 flex-col">
               <WorkspaceFrame key={workspace.started_at ?? workspace.id} service={service} />
-              <WorkspacePanel
-                workspace={workspace}
-                usage={usage}
-                machines={me.data.machines}
-                deletingMachine={actions.deleteMachine.isPending}
-                onDeleteMachine={(name) => actions.deleteMachine.mutate(name)}
-                stopping={actions.stop.isPending}
-                onStop={() => actions.stop.mutate()}
-                onRepositoryAccess={openRepositories}
-                onShowAll={isAdmin ? () => void setTab("all") : undefined}
-              />
             </div>
           )}
-          <PhaseNotice phase={phase} />
-          {(phase === "none" || phase === "stopped") && (
+          <PhaseNotice phase={currentPhase} />
+          {(currentPhase === "none" || currentPhase === "stopped") && (
             <WorkspaceLauncher
               teams={teams}
               workspace={workspace}

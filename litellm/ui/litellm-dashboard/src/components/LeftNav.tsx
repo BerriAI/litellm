@@ -1,5 +1,6 @@
 import { SidebarBrand } from "@/components/shared/SidebarBrand";
 import { GatewayLensNavigation } from "@/components/lens/GatewayLensNavigation";
+import { WorkspaceSidebar } from "@/components/workspaces/WorkspaceSidebar";
 import { canViewProjectsPage, projectReaderRoles } from "@/app/(dashboard)/hooks/projects/projectAccess";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -33,7 +34,6 @@ import {
 import {
   Activity,
   Aperture,
-  SquareTerminal,
   BarChart3,
   Bell,
   Blocks,
@@ -363,18 +363,6 @@ const menuGroups: MenuGroup[] = [
       },
       { key: "logs", page: "logs", label: "shell.nav.items.logs", icon: <Activity {...ICON} /> },
       {
-        key: "workspaces",
-        page: "workspaces",
-        label: (
-          <span className="flex items-center gap-2">
-            {productNames.workspaces} <BetaBadge />
-          </span>
-        ),
-        untranslatedLabel: productNames.workspaces,
-        icon: <SquareTerminal {...ICON} />,
-        roles: rolesWithWriteAccess,
-      },
-      {
         key: "lens",
         page: "lens",
         label: (
@@ -558,6 +546,7 @@ const menuGroups: MenuGroup[] = [
 
 const HOME_ROUTE = "home";
 const LENS_ROUTE = "lens";
+const WORKSPACES_ROUTE = "workspaces";
 
 export const routeOf = (item: MenuItem): string => item.route ?? item.page;
 
@@ -615,6 +604,7 @@ export const labelText = (item: MenuItem): string =>
 export const getBreadcrumb = (pathname: string): { section: string | null; title: string } => {
   const route = routeForPathname(pathname);
   if (route === "aria") return { section: null, title: "Aria Agent" };
+  if (route === WORKSPACES_ROUTE) return { section: null, title: productNames.workspaces };
   for (const group of [...menuGroups, ...customerPortalGroups]) {
     for (const item of group.items) {
       const section = sectionText(group.groupLabel);
@@ -656,6 +646,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
   const currentRoute = routeForPathname(usePathname());
   const selectedKeys = currentRoute === "aria" ? [] : findMenuItemKeys(currentRoute);
   const inLensWorkspace = currentRoute === LENS_ROUTE;
+  const inWorkspaces = currentRoute === WORKSPACES_ROUTE;
 
   const [openGroups, setOpenGroups] = useState<Set<string>>(() => groupsOpenFor(currentRoute));
 
@@ -799,13 +790,13 @@ const Sidebar_: React.FC<SidebarProps> = ({
             collapsed={collapsed}
             className="h-9 w-full max-w-none justify-start shadow-none group-data-[collapsible=icon]:size-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0 [&_[data-slot=workspace-label]]:flex-1 [&_[data-slot=workspace-label]]:text-left group-data-[collapsible=icon]:[&_[data-slot=workspace-label]]:hidden"
           />
-          {!inLensWorkspace && <AriaSidebarLink active={currentRoute === "aria"} />}
+          {!inLensWorkspace && !inWorkspaces && <AriaSidebarLink active={currentRoute === "aria"} />}
         </SidebarGroup>
         <SidebarContent>
           <ScrollArea className="min-h-0 flex-1">
-            {inLensWorkspace ? (
-              <GatewayLensNavigation collapsed={collapsed} />
-            ) : (
+            {inLensWorkspace && <GatewayLensNavigation collapsed={collapsed} />}
+            {!inLensWorkspace && inWorkspaces && <WorkspaceSidebar collapsed={collapsed} />}
+            {!inLensWorkspace && !inWorkspaces && (
               <nav className="flex flex-col gap-0.5 px-3 pb-3">
                 {visibleGroups.map((group, gi) => (
                   <SidebarGroup key={group.groupLabel} className="gap-0.5 px-0 py-1">
