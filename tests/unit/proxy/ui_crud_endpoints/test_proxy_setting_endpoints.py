@@ -5106,9 +5106,10 @@ _THEME_ICO: Final = b"\x00\x00\x01\x00" + b"favicon-pixels"
 
 
 class _ThemeAssetBucket:
-    def __init__(self, accepts_writes: bool = True) -> None:
+    def __init__(self, accepts_writes: bool = True, allows_reads: bool = True) -> None:
         self.objects: Final[dict[str, object]] = {}
         self.accepts_writes: Final = accepts_writes
+        self.allows_reads: Final = allows_reads
 
     async def put(self, key: str, body: str) -> bool:
         if self.accepts_writes:
@@ -5116,7 +5117,7 @@ class _ThemeAssetBucket:
         return self.accepts_writes
 
     async def get(self, key: str) -> object:
-        return self.objects.get(key)
+        return self.objects.get(key) if self.allows_reads else None
 
 
 class _UiSettingsTable:
@@ -5152,8 +5153,9 @@ def theme_asset_upload(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[...
         stored_setting: bool | None = True,
         s3_logging: bool = True,
         bucket_accepts_writes: bool = True,
+        bucket_allows_reads: bool = True,
     ) -> _ThemeAssetBucket | None:
-        bucket: Final = _ThemeAssetBucket(bucket_accepts_writes) if s3_logging else None
+        bucket: Final = _ThemeAssetBucket(bucket_accepts_writes, bucket_allows_reads) if s3_logging else None
         store: Final = None if bucket is None else ThemeAssetStore(bucket=bucket, cache=InMemoryCache())
         monkeypatch.setattr(
             proxy_server,
@@ -5229,6 +5231,7 @@ def test_an_admin_uploads_theme_images_and_saves_them_as_the_logo_and_favicon(
         ({}, b"<svg xmlns='http://www.w3.org/2000/svg'></svg>", 400, "not a supported image"),
         ({}, _THEME_PNG + b"\x00" * (1024 * 1024), 400, "too large"),
         ({"bucket_accepts_writes": False}, _THEME_PNG, 502, "Could not store the image"),
+        ({"bucket_allows_reads": False}, _THEME_PNG, 502, "could not be read back"),
     ],
     ids=[
         "internal user",
@@ -5239,9 +5242,10 @@ def test_an_admin_uploads_theme_images_and_saves_them_as_the_logo_and_favicon(
         "not an image",
         "over the size limit",
         "bucket write fails",
+        "bucket cannot be read back",
     ],
 )
-def test_a_theme_image_upload_is_refused_with_the_reason_and_nothing_is_stored(
+def test_a_theme_image_upload_is_refused_with_the_reason_and_nothing_is_applied(
     theme_asset_upload,
     arrangement: dict[str, object],
     content: bytes,
@@ -5254,7 +5258,9 @@ def test_a_theme_image_upload_is_refused_with_the_reason_and_nothing_is_stored(
 
     assert response.status_code == expected_status
     assert expected_error in response.text
-    assert bucket is None or bucket.objects == {}
+    assert "reference" not in response.json()
+    wrote_an_object: Final = bucket is not None and bucket.objects != {}
+    assert wrote_an_object is (arrangement == {"bucket_allows_reads": False})
 
 
 @pytest.mark.parametrize(("config_value", "expected_status"), [(True, 200), (False, 403)])

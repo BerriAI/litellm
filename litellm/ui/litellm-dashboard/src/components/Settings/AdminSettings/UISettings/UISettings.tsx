@@ -87,6 +87,7 @@ export default function UISettings() {
   const scopeUserSearchProperty = schema?.properties?.scope_user_search_to_org;
   const disableCustomApiKeysProperty = schema?.properties?.disable_custom_api_keys;
   const uiThemeImageUploadsProperty = schema?.properties?.enable_ui_theme_image_uploads;
+  const uiThemeImageUploadsConfigOwned = data?.source?.enable_ui_theme_image_uploads === "config";
   const values = data?.values ?? {};
   const usageRange = getUsageTimeRangeOption(values.usage_default_time_range).settingValue;
   const usageRangeConfigOwned = data?.source?.usage_default_time_range === "config";
@@ -664,7 +665,7 @@ export default function UISettings() {
             <Separator />
             <SettingRow
               checked={Boolean(values.enable_ui_theme_image_uploads)}
-              disabled={isUpdating}
+              disabled={isUpdating || uiThemeImageUploadsConfigOwned}
               onCheckedChange={handleToggleUiThemeImageUploads}
               ariaLabel={t("adminPanel.uiSettings.settings.uiThemeImageUploads.label")}
               label={t("adminPanel.uiSettings.settings.uiThemeImageUploads.label")}
@@ -673,6 +674,11 @@ export default function UISettings() {
                 t("adminPanel.uiSettings.settings.uiThemeImageUploads.description")
               }
             />
+            {uiThemeImageUploadsConfigOwned && (
+              <p className="ml-8 text-sm text-muted-foreground">
+                {t("adminPanel.uiSettings.settings.uiThemeImageUploads.managedByConfig")}
+              </p>
+            )}
             {Boolean(values.enable_ui_theme_image_uploads) && data?.ui_theme_image_uploads_available === false && (
               <p className="ml-8 text-sm text-muted-foreground">
                 {t("adminPanel.uiSettings.settings.uiThemeImageUploads.unavailable")}

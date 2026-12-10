@@ -389,4 +389,25 @@ describe("UISettings", () => {
       expect(warning !== null).toBe(warns);
     },
   );
+
+  it("should lock the UI Theme image uploads switch when the config file owns the setting", () => {
+    const settings = buildSettingsResponse();
+    mockUseUISettings.mockReturnValue({
+      ...settings,
+      data: {
+        ...settings.data,
+        values: { ...settings.data.values, enable_ui_theme_image_uploads: true },
+        source: { enable_ui_theme_image_uploads: "config" },
+        ui_theme_image_uploads_available: true,
+      },
+    });
+
+    render(<UISettings />);
+
+    expect(screen.getByRole("switch", { name: "Allow UI Theme image uploads" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByText("Managed by the deployment configuration.")).toBeInTheDocument();
+  });
 });

@@ -5895,7 +5895,8 @@
         "uiThemeImageUploads": {
           "label": "允许上传 UI 主题图片",
           "description": "允许代理管理员上传 UI 主题的徽标、深色模式徽标和网站图标，而不必指向托管的 URL。上传的图片存储在为日志配置的 S3 存储桶中。",
-          "unavailable": "尚未配置 S3 日志，因此暂时无法上传。"
+          "unavailable": "尚未配置 S3 日志，因此暂时无法上传。",
+          "managedByConfig": "由部署配置管理。"
         }
       },
       "moyai": {

@@ -40,6 +40,7 @@ def _object(content: bytes) -> dict[str, str]:
 class FakeBucket:
     objects: dict[str, object] = field(default_factory=dict)
     accepts_writes: bool = True
+    allows_reads: bool = True
     reads: list[str] = field(default_factory=list)
 
     async def put(self, key: str, body: str) -> bool:
@@ -49,7 +50,7 @@ class FakeBucket:
 
     async def get(self, key: str) -> object:
         self.reads.append(key)
-        return self.objects.get(key)
+        return self.objects.get(key) if self.allows_reads else None
 
 
 @dataclass
@@ -103,6 +104,15 @@ async def test_a_failed_bucket_write_is_reported_and_the_image_is_not_served_aft
     store: Final = _store(bucket)
 
     assert await store.save(PNG) is ThemeAssetRejection.STORAGE_FAILED
+    assert await store.load(_reference(PNG)) is None
+
+
+@pytest.mark.asyncio
+async def test_an_upload_the_bucket_accepts_but_will_not_hand_back_is_refused_and_never_served() -> None:
+    bucket: Final = FakeBucket(allows_reads=False)
+    store: Final = _store(bucket)
+
+    assert await store.save(PNG) is ThemeAssetRejection.NOT_READABLE
     assert await store.load(_reference(PNG)) is None
 
 
@@ -219,7 +229,8 @@ class FakeS3Logger(CustomLogger):
 
     async def get_proxy_server_request_from_cold_storage_with_object_key(self, object_key: str) -> object:
         self.downloads.append(object_key)
-        return {"read": object_key}
+        stored: Final = {key: body for key, body, _name in self.sink.uploads}
+        return json.loads(stored[object_key]) if object_key in stored else None
 
 
 @pytest.mark.asyncio
@@ -237,7 +248,7 @@ async def test_objects_live_under_the_logging_prefix(s3_path: str | None, expect
     bucket: Final = S3LoggingBucket(logger)
 
     assert await bucket.put("ui_theme_assets/abc.json", '{"content_base64": ""}') is True
-    assert await bucket.get("ui_theme_assets/abc.json") == {"read": expected_key}
+    assert await bucket.get("ui_theme_assets/abc.json") == {"content_base64": ""}
 
     assert logger.sink.uploads == [(expected_key, '{"content_base64": ""}', "abc.json")]
     assert logger.downloads == [expected_key]

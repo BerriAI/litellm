@@ -30,6 +30,9 @@ const UIThemeSettings: React.FC<UIThemeSettingsProps> = ({ userID, userRole, acc
   const { field: logoUrlDark } = useController({ control, name: "logoUrlDark" });
   const { field: faviconUrl } = useController({ control, name: "faviconUrl" });
   const [loading, setLoading] = useState(false);
+  const [uploadsInFlight, setUploadsInFlight] = useState(0);
+  const trackUpload = (uploading: boolean) => setUploadsInFlight((count) => count + (uploading ? 1 : -1));
+  const busy = loading || uploadsInFlight > 0;
   const { data: uiSettings } = useUISettings();
   const uploadsAvailable = uiSettings?.ui_theme_image_uploads_available === true;
 
@@ -156,6 +159,8 @@ const UIThemeSettings: React.FC<UIThemeSettingsProps> = ({ userID, userRole, acc
             value={logoUrl.value}
             accessToken={accessToken}
             uploadsAvailable={uploadsAvailable}
+            disabled={loading}
+            onUploadingChange={trackUpload}
             onValueChange={(value, previewUrl) => {
               logoUrl.onChange(value);
               setLogoUrl(previewUrl);
@@ -169,6 +174,8 @@ const UIThemeSettings: React.FC<UIThemeSettingsProps> = ({ userID, userRole, acc
             value={logoUrlDark.value}
             accessToken={accessToken}
             uploadsAvailable={uploadsAvailable}
+            disabled={loading}
+            onUploadingChange={trackUpload}
             onValueChange={(value, previewUrl) => {
               logoUrlDark.onChange(value);
               setLogoUrlDark(previewUrl);
@@ -182,17 +189,19 @@ const UIThemeSettings: React.FC<UIThemeSettingsProps> = ({ userID, userRole, acc
             value={faviconUrl.value}
             accessToken={accessToken}
             uploadsAvailable={uploadsAvailable}
+            disabled={loading}
+            onUploadingChange={trackUpload}
             onValueChange={(value, previewUrl) => {
               faviconUrl.onChange(value);
               setFaviconUrl(previewUrl);
             }}
           />
           <div className="flex gap-3 pt-4">
-            <Button onClick={handleSave} disabled={loading}>
+            <Button onClick={handleSave} disabled={busy}>
               {loading && <UiLoadingSpinner className="size-4" />}
               {t("uiTheme.settings.saveButton")}
             </Button>
-            <Button variant="outline" onClick={handleReset} disabled={loading}>
+            <Button variant="outline" onClick={handleReset} disabled={busy}>
               {loading && <UiLoadingSpinner className="size-4" />}
               {t("uiTheme.settings.resetButton")}
             </Button>

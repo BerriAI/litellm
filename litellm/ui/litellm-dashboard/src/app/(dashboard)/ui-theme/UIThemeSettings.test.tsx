@@ -60,12 +60,10 @@ describe("UIThemeSettings", () => {
     uploads.available = false;
     fetchMock.mockImplementation(() => okResponse());
     vi.stubGlobal("fetch", fetchMock);
-    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: () => "blob:preview" });
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    Reflect.deleteProperty(URL, "createObjectURL");
   });
 
   it("should render nothing without an access token", () => {
@@ -231,7 +229,7 @@ describe("UIThemeSettings", () => {
     expect(uploadInit?.method).toBe("POST");
     expect(uploadInit?.headers).toEqual({ Accept: "application/json", Authorization: "Bearer sk-test" });
     expect((uploadInit?.body as FormData).get("file")).toBe(file);
-    expect(setLogoUrl).toHaveBeenLastCalledWith("blob:preview");
+    expect(setLogoUrl).toHaveBeenLastCalledWith(`data:image/png;base64,${btoa("logo")}`);
     expect(toast.success).toHaveBeenCalledWith("Image uploaded. Save changes to apply it.");
     expect(patchCalls()).toHaveLength(0);
 
@@ -284,5 +282,29 @@ describe("UIThemeSettings", () => {
     await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.objectContaining({ message: refusal })));
     expect(screen.getByPlaceholderText(FAVICON_PLACEHOLDER)).toHaveValue("");
     expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("should hold Save and Reset until an upload in flight has finished", async () => {
+    uploads.available = true;
+    let finishUpload: (response: Response) => void = () => undefined;
+    fetchMock.mockImplementation((url) =>
+      String(url).endsWith("/upload/ui_theme_asset")
+        ? new Promise<Response>((resolve) => {
+            finishUpload = resolve;
+          })
+        : okResponse(),
+    );
+    render(<UIThemeSettings userID="user-1" userRole="Admin" accessToken="sk-test" />);
+
+    chooseFile("Custom Logo URL", new File(["logo"], "logo.png", { type: "image/png" }));
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save Changes" })).toBeDisabled());
+    expect(screen.getByRole("button", { name: "Reset to Default" })).toBeDisabled();
+
+    finishUpload(Response.json({ reference: REFERENCE, media_type: "image/png", size_bytes: 4 }));
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save Changes" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Reset to Default" })).toBeEnabled();
+    expect(await screen.findByDisplayValue("Uploaded image")).toBeInTheDocument();
   });
 });

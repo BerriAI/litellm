@@ -2417,6 +2417,17 @@ def _ui_theme_asset_upload_response(outcome: StoredThemeAsset | ThemeAssetReject
                 status_code=502,
                 detail={"error": "Could not store the image in the S3 logging bucket. Check the proxy logs."},
             )
+        case ThemeAssetRejection.NOT_READABLE:
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "error": (
+                        "The image was stored but could not be read back from the S3 logging bucket, so it was "
+                        "not applied. Reads need 's3_region_name' set in 's3_callback_params' and credentials "
+                        "that allow s3:GetObject."
+                    )
+                },
+            )
         case _:
             assert_never(outcome)
 

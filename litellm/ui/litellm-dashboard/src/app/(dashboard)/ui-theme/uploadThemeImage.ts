@@ -16,3 +16,11 @@ export const uploadThemeImage = async (accessToken: string, file: File): Promise
   });
   return uploaded.reference;
 };
+
+export const readImagePreview = (file: File): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error ?? new Error("Could not read the selected file"));
+    reader.readAsDataURL(file);
+  });

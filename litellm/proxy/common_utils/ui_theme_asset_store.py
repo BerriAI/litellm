@@ -103,6 +103,7 @@ class ThemeAssetRejection(Enum):
     TOO_LARGE = "too_large"
     NOT_AN_IMAGE = "not_an_image"
     STORAGE_FAILED = "storage_failed"
+    NOT_READABLE = "not_readable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,10 +144,11 @@ class ThemeAssetStore:
         body: Final = _StoredThemeAsset(content_base64=base64.b64encode(content).decode("ascii")).model_dump_json()
         if not await self.bucket.put(_bucket_key(digest), body):
             return ThemeAssetRejection.STORAGE_FAILED
+        readable: Final = _decoded_theme_asset(await self.bucket.get(_bucket_key(digest)), digest)
+        if readable is None:
+            return ThemeAssetRejection.NOT_READABLE
         reference: Final = f"{UI_THEME_ASSET_REFERENCE_SCHEME}://{digest}"
-        await self.cache.async_set_cache(
-            reference, ThemeAsset(content=content, media_type=media_type), ttl=UI_THEME_ASSET_CACHE_TTL_SECONDS
-        )
+        await self.cache.async_set_cache(reference, readable, ttl=UI_THEME_ASSET_CACHE_TTL_SECONDS)
         return StoredThemeAsset(reference=reference, media_type=media_type, size_bytes=len(content))
 
     async def load(self, reference: str) -> ThemeAsset | None:

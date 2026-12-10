@@ -6,7 +6,7 @@ import { Label } from "@/components/ui/label";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { isUploadedThemeImage } from "@/contexts/ThemeContext";
 import { toast } from "@/lib/toast";
-import { uploadThemeImage } from "./uploadThemeImage";
+import { readImagePreview, uploadThemeImage } from "./uploadThemeImage";
 
 const UPLOAD_ACCEPT = "image/png,image/jpeg,image/gif,image/webp,image/x-icon,.ico";
 
@@ -18,7 +18,9 @@ interface ThemeImageFieldProps {
   value: string;
   accessToken: string;
   uploadsAvailable: boolean;
+  disabled: boolean;
   onValueChange: (value: string, previewUrl: string | null) => void;
+  onUploadingChange: (uploading: boolean) => void;
 }
 
 const ThemeImageField: React.FC<ThemeImageFieldProps> = ({
@@ -29,7 +31,9 @@ const ThemeImageField: React.FC<ThemeImageFieldProps> = ({
   value,
   accessToken,
   uploadsAvailable,
+  disabled,
   onValueChange,
+  onUploadingChange,
 }) => {
   const { t } = useTranslation();
   const fileInput = useRef<HTMLInputElement>(null);
@@ -41,14 +45,16 @@ const ThemeImageField: React.FC<ThemeImageFieldProps> = ({
     event.target.value = "";
     if (!file) return;
     setUploading(true);
+    onUploadingChange(true);
     try {
-      const reference = await uploadThemeImage(accessToken, file);
-      onValueChange(reference, URL.createObjectURL(file));
+      const [reference, previewUrl] = await Promise.all([uploadThemeImage(accessToken, file), readImagePreview(file)]);
+      onValueChange(reference, previewUrl);
       toast.success(t("uiTheme.settings.toasts.uploaded"));
     } catch (error) {
       toast.fromError(error);
     } finally {
       setUploading(false);
+      onUploadingChange(false);
     }
   };
 
@@ -61,7 +67,12 @@ const ThemeImageField: React.FC<ThemeImageFieldProps> = ({
         {uploaded ? (
           <>
             <Input id={id} readOnly value={t("uiTheme.settings.upload.uploaded")} />
-            <Button type="button" variant="outline" onClick={() => onValueChange("", null)}>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={disabled || uploading}
+              onClick={() => onValueChange("", null)}
+            >
               {t("uiTheme.settings.upload.remove")}
             </Button>
           </>
@@ -70,6 +81,7 @@ const ThemeImageField: React.FC<ThemeImageFieldProps> = ({
             id={id}
             placeholder={placeholder}
             value={value}
+            disabled={uploading}
             onChange={(event) => onValueChange(event.target.value, event.target.value || null)}
           />
         )}
@@ -81,9 +93,15 @@ const ThemeImageField: React.FC<ThemeImageFieldProps> = ({
               accept={UPLOAD_ACCEPT}
               className="hidden"
               aria-label={t("uiTheme.settings.upload.fileInputLabel", { field: label })}
+              disabled={disabled || uploading}
               onChange={handleFile}
             />
-            <Button type="button" variant="outline" disabled={uploading} onClick={() => fileInput.current?.click()}>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={disabled || uploading}
+              onClick={() => fileInput.current?.click()}
+            >
               {uploading && <UiLoadingSpinner className="size-4" />}
               {t("uiTheme.settings.upload.button")}
             </Button>
