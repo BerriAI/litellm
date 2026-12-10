@@ -442,7 +442,7 @@ class _PendingToolCalls:
         self._first_call_by_explicit_id: Final = dict[tuple[str, str], str]()
         self._call_by_explicit_id: Final = dict[tuple[str, str], str]()
         self._default_id_by_call: Final = dict[str, str]()
-        self._portable_id_by_call: Final = dict[str, str]()
+        self._waiting_by_portable_id: Final = defaultdict[tuple[str, str], deque[str]](deque)
         self._first_call_by_function: Final = dict[str, str]()
         self._functions_called_this_turn: Final = set[str]()
         self._taken_ids: Final = set[str]()
@@ -451,6 +451,7 @@ class _PendingToolCalls:
     def clear(self) -> None:
         self._unmatched.clear()
         self._queues.clear()
+        self._waiting_by_portable_id.clear()
         self._first_call_by_explicit_id.clear()
         self._functions_called_this_turn.clear()
         self._taken_ids.clear()
@@ -460,7 +461,7 @@ class _PendingToolCalls:
         self._default_id_by_call[_unsigned_tool_call_id(call_id)] = default_id
         self.take(call_id)
         self._queues[default_id, None].append(call_id)
-        self._portable_id_by_call[call_id] = portable_tool_call_id(explicit_id or default_id)
+        self._waiting_by_portable_id[default_id, portable_tool_call_id(explicit_id or default_id)].append(call_id)
         if default_id not in self._functions_called_this_turn:
             self._functions_called_this_turn.add(default_id)
             self._first_call_by_function[default_id] = call_id
@@ -499,16 +500,11 @@ class _PendingToolCalls:
         return None
 
     def _claim_waiting(self, default_id: str, portable_id: str) -> str | None:
-        waiting: Final = next(
-            (
-                call_id
-                for call_id in self._unmatched
-                if self._portable_id_by_call.get(call_id) == portable_id
-                and self._called_function(call_id) == default_id
-            ),
-            None,
-        )
-        return None if waiting is None else self._claim(waiting, default_id)
+        queue: Final = self._waiting_by_portable_id.get((default_id, portable_id))
+        while queue:
+            if (claimed := self._claim(queue.popleft(), default_id)) is not None:
+                return claimed
+        return None
 
     def match_exact_id(self, response: _GenAIFunctionResponse) -> str | None:
         client_id: Final = _client_id(response.get("id"))
@@ -533,13 +529,18 @@ class _PendingToolCalls:
     def reserve_requested_ids(self, responses: Iterable[_GenAIFunctionResponse]) -> None:
         self._taken_ids.update(chain.from_iterable(map(self._requested_ids, responses)))
 
+    def _claim_by_id(self, client_id: str, default_id: str) -> str | None:
+        if (default_id, client_id) in self._queues:
+            return self._claim(client_id, default_id)
+        portable_id: Final = portable_tool_call_id(client_id)
+        return self._claim_waiting(default_id, portable_id) or self._claim(portable_id, default_id)
+
     def match_id(self, response: _GenAIFunctionResponse) -> str | None:
         client_id: Final = _client_id(response.get("id"))
         if client_id is None:
             return None
         default_id: Final = _default_tool_call_id(response.get("name"))
-        portable_id: Final = portable_tool_call_id(client_id)
-        claimed: Final = self._claim(portable_id, default_id) or self._claim_waiting(default_id, portable_id)
+        claimed: Final = self._claim_by_id(client_id, default_id)
         if claimed is None:
             return self._first_call_by_explicit_id.get((default_id, client_id))
         self._first_call_by_explicit_id.setdefault((default_id, client_id), claimed)

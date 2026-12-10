@@ -3064,6 +3064,33 @@ def test_replies_with_one_id_that_match_no_call_take_linear_work_to_number() -> 
     assert _traced_events_to_number_stray_replies(400) < 5 * _traced_events_to_number_stray_replies(100)
 
 
+def _traced_events_to_pair_replies_with_made_up_ids(call_count: int) -> int:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {}}} for _ in range(call_count)]},
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": f"made-up-{n}", "name": "lookup", "response": {"n": n}}}
+                for n in range(call_count)
+            ],
+        },
+    ]
+    counter: Final = _TraceEventCounter()
+    previous_trace: Final = sys.gettrace()
+    sys.settrace(counter)
+    try:
+        messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    finally:
+        sys.settrace(previous_trace)
+    assert len(set(_tool_response_ids(messages))) == call_count
+    return counter.events
+
+
+def test_replies_whose_ids_match_no_call_take_linear_work_to_pair() -> None:
+    assert _traced_events_to_pair_replies_with_made_up_ids(400) < 5 * _traced_events_to_pair_replies_with_made_up_ids(100)
+
+
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     "call_ids",
@@ -3324,10 +3351,11 @@ def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
             ],
             [
                 ("a-b_2", '{"temp_c": 21}'),
-                ("a-b", '{"temp_c": 18}'),
+                ("a-b_2", '{"temp_c": 18}'),
                 ("a-b_2", '{"temp_c": 21}'),
+                ("a-b", missing_tool_result_message("a-b", "get_weather")["content"]),
             ],
-            id="repeat_after_an_exact_and_a_cleaned_match_keeps_the_exact_call_id",
+            id="repeats_of_the_second_calls_exact_id_stay_on_it_while_the_first_waits",
         ),
         pytest.param(
             [
@@ -3371,22 +3399,40 @@ def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
                 {
                     "role": "model",
                     "parts": [
-                        _weather_call("w.1", "get_time", "Tokyo"),
                         _weather_call("w.1", "get_weather", "Paris"),
                         _weather_call("w:1", "get_weather", "Rome"),
                     ],
                 },
                 {
                     "role": "user",
-                    "parts": [
-                        {"functionResponse": {"name": "get_time", "response": {"temp_c": 9}}},
-                        _weather_result("w.1", "get_weather", 18),
-                        _weather_result("w.1", "get_weather", 24),
-                    ],
+                    "parts": [_weather_result("w.1", "get_weather", 18), _weather_result("w.1", "get_weather", 18)],
                 },
             ],
-            [("w-1", '{"temp_c": 9}'), ("w-1_2", '{"temp_c": 18}'), ("w-1_3", '{"temp_c": 24}')],
-            id="cleaned_id_skips_a_waiting_call_of_another_function",
+            [
+                ("w-1", '{"temp_c": 18}'),
+                ("w-1", '{"temp_c": 18}'),
+                ("w-1_2", missing_tool_result_message("w-1_2", "get_weather")["content"]),
+            ],
+            id="repeat_of_the_first_calls_exact_id_stays_on_it_while_the_second_waits",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        _weather_call("w.1", "get_weather", "Paris"),
+                        _weather_call("w:1", "get_weather", "Rome"),
+                        _weather_call("w.1_2", "get_weather", "Oslo"),
+                    ],
+                },
+                {"role": "user", "parts": [_weather_result("w:1_2", "get_weather", 4)]},
+            ],
+            [
+                ("w-1_2_2", '{"temp_c": 4}'),
+                ("w-1", missing_tool_result_message("w-1", "get_weather")["content"]),
+                ("w-1_2", missing_tool_result_message("w-1_2", "get_weather")["content"]),
+            ],
+            id="cleaned_id_answers_the_call_with_that_cleaned_id_before_a_numbered_call_id",
         ),
         pytest.param(
             [
