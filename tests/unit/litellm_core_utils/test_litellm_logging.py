@@ -70,7 +70,7 @@ from litellm.integrations.custom_logger_v2.selection import RequestSelection, Se
 from litellm.integrations.opentelemetry import OpenTelemetry
 from litellm.integrations.otel.logger import OpenTelemetryV2
 from litellm.integrations.prompt_cache_alerts.detector import PromptCacheAlertLogger
-from litellm.litellm_core_utils import litellm_logging, streaming_handler
+from litellm.litellm_core_utils import litellm_logging, streaming_handler, thread_pool_executor
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsSpend,
     Logging,
@@ -7069,6 +7069,43 @@ def test_a_sync_stream_whose_response_builder_fails_calls_a_success_callback_fun
         pass
 
     assert calls == ["ModelResponseStream"]
+
+
+@pytest.mark.parametrize(
+    ("callback", "integration_global"),
+    [
+        ("promptlayer", "promptLayerLogger"),
+        ("athina", "athinaLogger"),
+        ("wandb", "weightsBiasesLogger"),
+        ("traceloop", "traceloopLogger"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_async_stream_whose_response_builder_fails_sends_a_string_callback_integration_one_success(
+    monkeypatch: pytest.MonkeyPatch, callback: str, integration_global: str
+):
+    integration: Final = _SyncStringCallbackIntegrationRecorder()
+
+    def fail_to_build(**_: object) -> None:
+        raise ValueError("assembly failed")
+
+    monkeypatch.setattr(litellm_logging, integration_global, integration, raising=False)
+    monkeypatch.setattr(thread_pool_executor, "executor", _InlineExecutor())
+    monkeypatch.setattr(litellm, "stream_chunk_builder", fail_to_build)
+    monkeypatch.setattr(litellm, "success_callback", [callback])
+
+    stream: Final = await litellm.acompletion(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="Hello there, how are you today?",
+        stream=True,
+    )
+    assert isinstance(stream, litellm.CustomStreamWrapper)
+    async for _ in stream:
+        pass
+    await stream.logging_obj.stream_success_logged()
+
+    assert integration.logged_responses == ["ModelResponseStream"]
 
 
 @pytest.mark.asyncio

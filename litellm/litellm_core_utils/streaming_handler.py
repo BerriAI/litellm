@@ -2934,13 +2934,17 @@ class CustomStreamWrapper:
                     )
                     if logs_stream_end:
                         executor.submit(
-                            _with_agent_context(self.logging_obj.stream_end_success_handler),
+                            _with_agent_context(self.logging_obj.success_handler),
                             _log_copy,
-                            cache_hit,
+                            cache_hit=cache_hit,
+                            ends_stream=True,
                         )
                 elif logs_stream_end:
                     executor.submit(
-                        _with_agent_context(self.logging_obj.stream_end_success_handler), response, cache_hit
+                        _with_agent_context(self.logging_obj.success_handler),
+                        response,
+                        cache_hit=cache_hit,
+                        ends_stream=True,
                     )
                 # Update hidden_params with final usage from
                 # stream_chunk_builder.  Some providers (e.g. OpenRouter)
