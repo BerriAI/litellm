@@ -17222,6 +17222,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/skill-hub/skills/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Scan Draft Skill
+         * @description Scan one ZIP or public import before publishing. Returns a private report without creating a submission.
+         */
+        post: operations["scan_draft_skill_skill_hub_skills_scan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/skill-hub/skills/upload": {
         parameters: {
             query?: never;
@@ -31184,6 +31204,19 @@ export interface components {
             client_id: string;
             /** Token */
             token: string;
+        };
+        /** Body_scan_draft_skill_skill_hub_skills_scan_post */
+        Body_scan_draft_skill_skill_hub_skills_scan_post: {
+            /**
+             * File
+             * @description Unpublished Agent Skill ZIP
+             */
+            file?: string | null;
+            /**
+             * Source
+             * @description Public skill import selection as JSON
+             */
+            source?: string | null;
         };
         /** Body_test_model_connection_health_test_connection_post */
         Body_test_model_connection_health_test_connection_post: {
@@ -83376,6 +83409,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillHubSkill"] | components["schemas"]["SkillHubPendingSkill"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    scan_draft_skill_skill_hub_skills_scan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_scan_draft_skill_skill_hub_skills_scan_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillScanReport"];
                 };
             };
             /** @description Validation Error */

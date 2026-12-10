@@ -21,7 +21,6 @@ from litellm.proxy.auth.auth_checks import (
     get_team_object,
     get_user_object,
 )
-from litellm.proxy.common_utils.strict_cache_refill import strict_cache_refill
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, cache_audit
 from litellm.proxy.mcp_server import catalog, operations
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, UnloadableEntitlementError
@@ -37,6 +36,7 @@ from litellm.proxy.mcp_server.policy_freshness import (
 )
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.mcp_policy_repository import MCPPolicyRepository
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests.unit.proxy.rust_auth_stores import (
