@@ -13,7 +13,7 @@ below temporarily clear the database environment and restore the lifespan.
 
 import os
 import sys
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from functools import partial
 from typing import Final, Literal, NoReturn
@@ -24,7 +24,7 @@ from fastapi.routing import APIRoute
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.routing import Mount, Route
+from starlette.routing import BaseRoute, Mount, Route
 from starlette.testclient import TestClient
 from starlette.types import Lifespan
 
@@ -193,13 +193,13 @@ def test_backend_serves_the_signed_in_artifact_list(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
     monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma())
-    application = FastAPI()
+    application: Final = FastAPI()
     application.include_router(router)
     application.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="owner")
     application.router.lifespan_context = partial(_backend_lifespan, lifespan=application.router.lifespan_context)
 
     with TestClient(application) as client:
-        response = client.get("/artifact/list")
+        response: Final = client.get("/artifact/list")
 
     assert response.status_code == 200, response.text
     assert response.json()["artifacts"] == []
@@ -424,23 +424,26 @@ def test_gateway_serves_the_eu_jev_decision_route_and_no_other_eu_jev_path(path:
     assert _is_gateway_route(Route(path, endpoint, methods=["POST"])) is served
 
 
+def _http_operations(routes: Sequence[BaseRoute]) -> frozenset[tuple[str, str]]:
+    return frozenset(
+        (method, route.path) for route in routes if isinstance(route, APIRoute) for method in route.methods
+    )
+
+
 @pytest.mark.asyncio
 async def test_registered_http_routes_survive_split_startup() -> None:
-    on_demand = {id(route) for group in _lazy_routes(app).values() for route in group}
-    routes = [route for route in app.routes if isinstance(route, APIRoute) and id(route) not in on_demand]
-    operations = {(method, route.path) for route in routes for method in route.methods}
-    for lifespan in (_backend_lifespan, _gateway_lifespan):
-        component = FastAPI()
-        component.router.routes[:] = routes
-        async with lifespan(component, lifespan=component.router.lifespan_context):
-            operations.difference_update(
-                (method, route.path)
-                for route in component.routes
-                if isinstance(route, APIRoute)
-                for method in route.methods
-            )
+    on_demand: Final = frozenset(id(route) for group in _lazy_routes(app).values() for route in group)
+    routes: Final = tuple(route for route in app.routes if isinstance(route, APIRoute) and id(route) not in on_demand)
+    registered: Final = _http_operations(routes)
+    backend: Final = FastAPI(routes=list(routes))
+    gateway: Final = FastAPI(routes=list(routes))
+    async with (
+        _backend_lifespan(backend, lifespan=backend.router.lifespan_context),
+        _gateway_lifespan(gateway, lifespan=gateway.router.lifespan_context),
+    ):
+        unassigned: Final = registered - _http_operations(backend.routes) - _http_operations(gateway.routes)
 
-    known_unassigned_chat_operations = {
+    known_chat_gaps: Final = frozenset((
         ("GET", "/v1/litellm-chat/a2a-agents"),
         ("GET", "/v1/litellm-chat/mcp-servers"),
         ("GET", "/v1/litellm-chat/conversations"),
@@ -449,10 +452,10 @@ async def test_registered_http_routes_survive_split_startup() -> None:
         ("PATCH", "/v1/litellm-chat/conversations/{chat_id}"),
         ("DELETE", "/v1/litellm-chat/conversations/{chat_id}"),
         ("POST", "/v1/litellm-chat/vercel-ai/chat"),
-    }
-    missing = sorted(operations - known_unassigned_chat_operations)
-    assert not missing, "HTTP routes lost during split startup:\n" + "\n".join(
-        f"  {method} {path}" for method, path in missing
+    ))
+    assert unassigned == registered & known_chat_gaps, (
+        f"HTTP routes lost during split startup: {sorted(unassigned - known_chat_gaps)}. "
+        f"Remove restored Chat routes from the exceptions: {sorted((registered & known_chat_gaps) - unassigned)}."
     )
 
 
