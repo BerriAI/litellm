@@ -27,7 +27,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.responses.file_search.emulated_handler import should_use_emulated_file_search
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
-from litellm.utils import ProviderConfigManager
+from litellm.utils import ProviderConfigManager, get_optional_params
 
 MODEL = "global.openai.gpt-5.6-sol"
 API_BASES_BEHIND_A_RUNTIME_ENDPOINT: Final = (
@@ -797,10 +797,10 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
     )
     request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
     assert name in [tool["name"] for tool in request["tools"]]
-    if drop == "tool_choice":
-        assert "tool_choice" not in request
-    else:
+    if drop is None:
         assert request["tool_choice"] == {"type": "function", "name": name}
+    else:
+        assert "tool_choice" not in request
 
 
 @pytest.mark.parametrize(
@@ -825,6 +825,31 @@ def test_responses_prefixed_model_keeps_openai_params_for_tool_requests(
     assert request["tool_choice"] == "required"
     assert request["parallel_tool_calls"] is False
     assert request["text"]["format"]["type"] == "json_schema"
+
+
+def test_legacy_functions_on_a_responses_deployment_fail_instead_of_vanishing(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="functions"):
+        litellm.completion(
+            model=f"bedrock/responses/{MODEL}",
+            aws_region_name="us-east-1",
+            api_key="synthetic-bedrock-token",
+            messages=[{"role": "user", "content": "Look up blue."}],
+            functions=[{"name": "lookup_color", "parameters": {"type": "object"}}],
+        )
+    assert not bedrock_responses_route.called
+
+
+def test_responses_bridge_marker_does_not_reach_optional_params() -> None:
+    optional_params: Final = get_optional_params(
+        model=MODEL,
+        custom_llm_provider="bedrock",
+        tools=[{"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object"}}}],
+        _litellm_bridges_to_responses_api=True,
+    )
+    assert not [key for key in optional_params if "bridges_to_responses" in key]
+    assert "tools" in optional_params
 
 
 def test_converse_fallback_without_the_responses_bridge_maps_params_for_converse(respx_mock: respx.MockRouter) -> None:
