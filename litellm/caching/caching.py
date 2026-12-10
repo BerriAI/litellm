@@ -176,7 +176,9 @@ _RECURSIVE_REPR_PLACEHOLDERS: Final[Mapping[type, str]] = MappingProxyType(
 )
 _WALKED_TYPES: Final = frozenset(_RECURSIVE_REPR_PLACEHOLDERS)
 _NO_IDS: Final[frozenset[int]] = frozenset()
-_CONVERSATION_PARAMS: Final = frozenset({"messages", "input", "system"})
+_STRUCTURED_CACHE_PARAMS: Final = frozenset(
+    {"messages", "input", "system", "tools", "functions", "tool_choice", "function_call", "response_format", "text"}
+)
 _OPAQUE_CONVERSATION_FIELDS: Final = frozenset({"arguments", "input", "output", "schema", "input_schema", "parameters"})
 
 
@@ -752,7 +754,7 @@ class Cache:
         scope_excluded_params: Final[frozenset[str]] = (
             self._SEMANTIC_CACHE_SCOPE_EXCLUDED_PARAMS if is_semantic_cache else frozenset()
         )
-        for param in kwargs if is_semantic_cache else sorted(kwargs):
+        for param in sorted(kwargs):
             if param in scope_excluded_params:
                 continue
             if param in combined_kwargs or param in _ALWAYS_KEYED_PROVIDER_PARAMS:
@@ -773,9 +775,7 @@ class Cache:
         is_semantic_cache: Final = self._is_semantic_cache()
         for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
             yield f"{param}: "
-            yield from _format_fragments(
-                param_value, order_objects=not is_semantic_cache and param in _CONVERSATION_PARAMS
-            )
+            yield from _format_fragments(param_value, order_objects=param in _STRUCTURED_CACHE_PARAMS)
         if is_semantic_cache:
             yield self._get_semantic_cache_tenant_scope(kwargs)
         yield _keyed_provider_params_in_extra_body(kwargs)

@@ -1330,7 +1330,7 @@ def test_get_cache_key():
         pytest.fail(f"Error occurred:", e)
 
 
-@pytest.mark.parametrize("field", ("messages", "input"))
+@pytest.mark.parametrize("field", ("messages", "input", "system"))
 def test_response_cache_reuses_reordered_request_objects(field: str) -> None:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     first: Final = {"role": "user", "content": [{"type": "text", "text": "first"}]}
@@ -1344,6 +1344,141 @@ def test_response_cache_reuses_reordered_request_objects(field: str) -> None:
     assert cache.get_cache(**{field: [reordered, second], "temperature": 0, "model": "model"}) == response
     assert cache.get_cache(**{**request, field: [second, first]}) is None
     assert cache.get_cache(**{**request, field: [{**first, "content": "different"}, second]}) is None
+
+
+@pytest.mark.parametrize(
+    "cache_type",
+    (
+        LiteLLMCacheType.LOCAL,
+        LiteLLMCacheType.REDIS_SEMANTIC,
+        LiteLLMCacheType.QDRANT_SEMANTIC,
+        LiteLLMCacheType.VALKEY_SEMANTIC,
+    ),
+)
+@pytest.mark.parametrize(
+    ("param", "original", "reordered"),
+    (
+        (
+            "tools",
+            [{"type": "function", "function": {"name": "lookup", "parameters": {}}}],
+            [{"function": {"parameters": {}, "name": "lookup"}, "type": "function"}],
+        ),
+        ("tools", [{"type": "function", "name": "lookup"}], [{"name": "lookup", "type": "function"}]),
+        ("tools", [{"name": "lookup", "input_schema": {}}], [{"input_schema": {}, "name": "lookup"}]),
+        ("functions", [{"name": "lookup", "parameters": {}}], [{"parameters": {}, "name": "lookup"}]),
+        (
+            "response_format",
+            {"type": "json_schema", "json_schema": {"name": "lookup", "schema": {}}},
+            {"json_schema": {"schema": {}, "name": "lookup"}, "type": "json_schema"},
+        ),
+        (
+            "text",
+            {"format": {"type": "json_schema", "name": "lookup", "schema": {}}},
+            {"format": {"schema": {}, "name": "lookup", "type": "json_schema"}},
+        ),
+        (
+            "tool_choice",
+            {"type": "function", "function": {"name": "lookup"}},
+            {"function": {"name": "lookup"}, "type": "function"},
+        ),
+        ("function_call", {"name": "lookup", "arguments": "{}"}, {"arguments": "{}", "name": "lookup"}),
+    ),
+)
+def test_cache_reuses_reordered_structured_parameters(
+    cache_type: LiteLLMCacheType, param: str, original: object, reordered: object
+) -> None:
+    cache: Final = Cache(type=cache_type, _backend=InMemoryCache())
+    request: Final = {"model": "model", "messages": [{"role": "user", "content": "hello"}], param: original}
+    serialized: Final = json.dumps(request)
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**{param: reordered, "messages": request["messages"], "model": "model"}) == response
+    assert cache.get_cache(**{**request, "model": "another-model"}) is None
+    assert cache.get_cache(**{**request, param: None}) is None
+    assert json.dumps(request) == serialized
+
+
+@pytest.mark.parametrize(
+    "cache_type", (LiteLLMCacheType.REDIS_SEMANTIC, LiteLLMCacheType.QDRANT_SEMANTIC, LiteLLMCacheType.VALKEY_SEMANTIC)
+)
+def test_semantic_cache_scope_ignores_parameter_order_but_preserves_tenant_and_generation_settings(
+    cache_type: LiteLLMCacheType,
+) -> None:
+    cache: Final = Cache(type=cache_type, _backend=InMemoryCache())
+    request: Final = {
+        "model": "model",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {"user_api_key": "tenant-a"},
+    }
+    key: Final = cache.get_cache_key(**request)
+
+    assert cache.get_cache_key(**dict(reversed(tuple(request.items())))) == key
+    assert cache.get_cache_key(**{**request, "messages": [{"role": "user", "content": "hi"}]}) == key
+    assert cache.get_cache_key(**{**request, "temperature": 1}) != key
+    assert cache.get_cache_key(**{**request, "metadata": {"user_api_key": "tenant-b"}}) != key
+
+
+@pytest.mark.parametrize(
+    "schema_request",
+    (
+        pytest.param(
+            lambda schema: {"tools": [{"type": "function", "function": {"name": "lookup", "parameters": schema}}]},
+            id="chat-tools",
+        ),
+        pytest.param(
+            lambda schema: {"tools": [{"type": "function", "name": "lookup", "parameters": schema}]},
+            id="responses-tools",
+        ),
+        pytest.param(lambda schema: {"tools": [{"name": "lookup", "input_schema": schema}]}, id="messages-tools"),
+        pytest.param(lambda schema: {"functions": [{"name": "lookup", "parameters": schema}]}, id="legacy-functions"),
+        pytest.param(
+            lambda schema: {
+                "response_format": {"type": "json_schema", "json_schema": {"name": "lookup", "schema": schema}}
+            },
+            id="chat-format",
+        ),
+        pytest.param(
+            lambda schema: {"text": {"format": {"type": "json_schema", "name": "lookup", "schema": schema}}},
+            id="responses-format",
+        ),
+    ),
+)
+def test_response_cache_keeps_schema_property_order(
+    schema_request: Callable[[dict[str, object]], dict[str, object]],
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    properties: Final = {"first": {"type": "string"}, "second": {"type": "integer"}}
+    schema: Final[dict[str, object]] = {"type": "object", "properties": properties}
+    request: Final = {"model": "model", **schema_request(schema)}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**request) == response
+    assert (
+        cache.get_cache(
+            model="model", **schema_request({**schema, "properties": dict(reversed(tuple(properties.items())))})
+        )
+        is None
+    )
+
+
+def test_response_cache_preserves_tool_order_and_definition_changes() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    first: Final = {"type": "function", "function": {"name": "first", "parameters": {}}}
+    second: Final = {"type": "function", "function": {"name": "second", "parameters": {}}}
+    request: Final = {"model": "model", "tools": [first, second]}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**request) == response
+    assert cache.get_cache(**{**request, "tools": [second, first]}) is None
+    assert cache.get_cache(**{**request, "tools": [first]}) is None
+    assert cache.get_cache(**{**request, "tools": [{**first, "function": {"name": "different"}}, second]}) is None
 
 
 def test_response_cache_distinguishes_ordered_schema_and_tool_data() -> None:
@@ -2661,9 +2796,10 @@ _KEY_PREIMAGE_CASES: Final = MappingProxyType(
 
 @pytest.mark.parametrize("case", _KEY_PREIMAGE_CASES.values(), ids=_KEY_PREIMAGE_CASES.keys())
 def test_cache_key_preserves_the_representation_of_opaque_parameters(case: object) -> None:
-    expected: Final = hashlib.sha256(f"model: mstream: Truetools: {case}".encode()).hexdigest()
+    opaque_messages: Final = [{"input": case}]
+    expected: Final = hashlib.sha256(f"messages: {opaque_messages}model: mstream: True".encode()).hexdigest()
 
-    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", tools=case, stream=True) == expected
+    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages=opaque_messages, stream=True) == expected
 
 
 @pytest.mark.parametrize("provider_specific_params_keyed", [False, True])
