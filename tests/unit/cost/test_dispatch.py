@@ -2398,7 +2398,7 @@ def test_image_deployment_per_token_prices_bill_usage_whatever_the_model_is_name
         total_tokens=197,
     )
 
-    cost = completion_cost(
+    cost: Final = completion_cost(
         completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
         model=f"{provider}/vendor-image-model",
         custom_llm_provider=provider,
