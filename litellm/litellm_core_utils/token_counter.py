@@ -1890,7 +1890,7 @@ def _pdf_page_draws_raster_image(page: _PdfPage) -> bool:
 @dataclass(frozen=True, slots=True)
 class _PdfPageText:
     page: _PdfPage
-    text: str
+    text: Callable[[], str]
     draws_raster_image: Callable[[], bool]
 
 
@@ -1904,10 +1904,11 @@ def _openai_pdf_page_tokens(
     page: _PdfPageText, count_function: TokenCounterFunction, media_models: Sequence[str] = ()
 ) -> int:
     if page.draws_raster_image():
-        return count_function(page.text) + _openai_rendered_page_image_tokens(
+        return count_function(page.text()) + _openai_rendered_page_image_tokens(
             float(page.page.mediabox.width), float(page.page.mediabox.height), media_models
         )
-    return count_function(page.text) + OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS if page.text.strip() else 0
+    text: Final = page.text()
+    return count_function(text) + OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS if text.strip() else 0
 
 
 def _openai_rendered_page_image_tokens(width: float, height: float, media_models: Sequence[str]) -> int:
@@ -1928,7 +1929,7 @@ def _anthropic_pdf_page_image_tokens(page: _PdfPage) -> int:
 
 
 def _claude_pdf_page_tokens(page: _PdfPageText, count_function: TokenCounterFunction) -> int:
-    return count_function(page.text) + _anthropic_pdf_page_image_tokens(page.page)
+    return count_function(page.text()) + _anthropic_pdf_page_image_tokens(page.page)
 
 
 def _pdf_page_tokens(
@@ -2424,25 +2425,27 @@ def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
     )
 
 
-def _pdf_page_text(page: _PdfPage) -> _PdfPageText:
-    return _PdfPageText(page, _page_text(page), cache(partial(_pdf_page_draws_raster_image, page)))
+def _pdf_page_text(page: _PdfPage, keeps_text: bool) -> _PdfPageText:
+    text: Final = partial(_page_text, page)
+    return _PdfPageText(page, cache(text) if keeps_text else text, cache(partial(_pdf_page_draws_raster_image, page)))
 
 
-def _inline_pdf_pages(data_url: str) -> tuple[_PdfPageText, ...] | None:
-    """Every page of an inline PDF with its text, or None where the document is priced like one image."""
+def _inline_pdf_pages(data_url: str, keeps_text: bool) -> tuple[_PdfPageText, ...] | None:
+    """Every page of an inline PDF, its text read when first asked for and kept only when `keeps_text`, or None where
+    the document is priced like one image."""
     reader: Final = _inline_pdf_reader(data_url)
     if reader is None:
         return None
-    return _pdf_or_none(lambda: tuple(map(_pdf_page_text, _pdf_pages_charged(reader))))
+    return _pdf_or_none(lambda: tuple(_pdf_page_text(page, keeps_text) for page in _pdf_pages_charged(reader)))
 
 
 def _read_inline_pdf(data_url: str, work_left: int | None) -> _PdfRead:
     """`_inline_pdf_pages` read with `work_left`, and the work it took, or more than `work_left` past it."""
     if work_left is None:
-        return _PdfRead(_inline_pdf_pages(data_url), 0)
+        return _PdfRead(_inline_pdf_pages(data_url, keeps_text=True), 0)
     with pdf_count_budget(work_left):
         try:
-            pages: Final = _inline_pdf_pages(data_url)
+            pages: Final = _inline_pdf_pages(data_url, keeps_text=True)
         except PdfCountBudgetExceeded:
             return _PdfRead(None, work_left + 1)
         return _PdfRead(pages, work_left - _pdf_work_left())
@@ -2452,7 +2455,7 @@ def _pdf_pages_read(data_url: str) -> tuple[_PdfPageText, ...] | None:
     """`_inline_pdf_pages`, read once in a `shared_pdf_reads` scope and charged to every count that reads it."""
     reads: Final = _pdf_reads.get()
     if reads is None:
-        return _inline_pdf_pages(data_url)
+        return _inline_pdf_pages(data_url, keeps_text=False)
     reading: Final = _pdf_reading.get()
     read: Final = reads(data_url, None if reading is None else reading.work_left)
     _charge_pdf_work((read.work,))
@@ -2481,7 +2484,8 @@ class _ReadPdfPage:
 
 
 def _read_pdf_page(page: _PdfPageText, count_function: TokenCounterFunction) -> _ReadPdfPage:
-    return _ReadPdfPage(page, bool(page.text.strip()), count_function(page.text))
+    text: Final = page.text()
+    return _ReadPdfPage(page, bool(text.strip()), count_function(text))
 
 
 def _read_pdf_pages(data_url: str, count_function: TokenCounterFunction) -> tuple[_ReadPdfPage, ...] | None:
