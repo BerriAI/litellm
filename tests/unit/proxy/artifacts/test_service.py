@@ -123,6 +123,7 @@ async def test_publish_stores_the_page_and_takes_owner_and_team_from_the_caller(
         title="Q4 report",
         visibility="private",
         owner_user_id="owner",
+        owner_user_email="owner@example.com",
         team_id="team-a",
         shared_with=(),
         updated_at=revision.isoformat(),
@@ -487,13 +488,16 @@ async def test_a_key_whose_user_has_no_row_cannot_publish():
     [
         (
             UserAPIKeyAuth(user_id="owner", team_id="team-b"),
-            Viewer("owner", False, frozenset({"team-a", "team-b"}), "team-b"),
+            Viewer("owner", False, frozenset({"team-a", "team-b"}), "team-b", user_email="owner@example.com"),
         ),
         (
             UserAPIKeyAuth(user_id="owner", team_id="litellm-dashboard"),
-            Viewer("owner", False, frozenset({"team-a", "team-b"})),
+            Viewer("owner", False, frozenset({"team-a", "team-b"}), user_email="owner@example.com"),
         ),
-        (UserAPIKeyAuth(user_id="out", user_role=LitellmUserRoles.PROXY_ADMIN), Viewer("out", True)),
+        (
+            UserAPIKeyAuth(user_id="out", user_role=LitellmUserRoles.PROXY_ADMIN),
+            Viewer("out", True, user_email="out@example.com"),
+        ),
         (UserAPIKeyAuth(team_id="team-a"), None),
     ],
 )

@@ -458,6 +458,7 @@ async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma)
         "title": "Report",
         "visibility": "private",
         "owner_user_id": "owner",
+        "owner_user_email": "owner@example.com",
         "team_id": "team-a",
         "shared_with": [{"user_id": "guest", "user_email": "Guest@Example.com"}],
         "updated_at": published["updated_at"],
