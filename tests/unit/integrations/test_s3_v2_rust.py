@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import shlex
 import threading
 import time
 from collections.abc import Iterator, Mapping
@@ -31,11 +32,11 @@ import litellm
 from litellm.integrations import s3_v2
 from litellm.integrations.s3_v2 import S3Logger
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
 from litellm.types.integrations.s3_v2 import S3LoggerSettings
 from litellm.types.integrations.custom_logger_v2 import Outcome
 
-pytestmark = pytest.mark.skipif(not hasattr(_native, "NativeS3Log"), reason="the built _native has no NativeS3Log")
+pytestmark = pytest.mark.skipif(not hasattr(_rust, "S3Log"), reason="the built _rust has no S3Log")
 
 START: Final = datetime(2025, 9, 14, 9, 5, 7, 42)
 _ACCESS_KEY = "AKIAIOSFODNN7EXAMPLE"
@@ -1637,14 +1638,17 @@ async def test_unlisted_statuses_are_not_retried_in_call(
     monkeypatch: pytest.MonkeyPatch, bucket: ScriptedBucket, status: int, code: str | None
 ) -> None:
     logger: Final = _logger(monkeypatch, bucket)
-    bucket.reply("/test-bucket/", (status, _coded_body(code)))
+    bucket.reply("/test-bucket/", (status, _coded_body(code)), (200, ""))
 
-    started: Final = time.monotonic()
     await _upload(logger, _payload("req"))
 
-    assert len(bucket.puts()) == 1
-    assert time.monotonic() - started < 0.5
-    assert len(logger.sink.queued_keys()) == 1
+    assert _names(bucket.puts()) == ["req.json"]
+    assert logger.sink.queued_keys() == [_key("req")]
+
+    await logger.flush_queue()
+
+    assert _names(bucket.puts()) == ["req.json", "req.json"]
+    assert logger.sink.queued_keys() == []
 
 
 @pytest.mark.asyncio
@@ -2581,7 +2585,9 @@ def rotating_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
         )
     )
     profile: Final = f"rotating-{uuid.uuid4().hex}"
-    (tmp_path / "config").write_text(f"[profile {profile}]\ncredential_process = {sys.executable} {script}\n")
+    (tmp_path / "config").write_text(
+        f"[profile {profile}]\ncredential_process = {shlex.quote(sys.executable)} {shlex.quote(str(script))}\n"
+    )
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     return profile
 

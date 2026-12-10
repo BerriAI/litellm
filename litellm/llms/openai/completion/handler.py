@@ -2,6 +2,8 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Final
 
+from openai import AsyncOpenAI, OpenAI
+
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -13,6 +15,7 @@ from litellm.utils import ProviderConfigManager
 from ..common_utils import BaseOpenAILLM, OpenAIError, upstream_error_body, upstream_error_response
 from ..workload_identity import build_async_openai_client, build_openai_client
 from .transformation import OpenAITextCompletionConfig
+from .utils import as_create_arguments
 
 
 class OpenAITextCompletion(BaseLLM):
@@ -38,7 +41,7 @@ class OpenAITextCompletion(BaseLLM):
         timeout: float,
         custom_llm_provider: str,
         logging_obj: LiteLLMLoggingObj,
-        optional_params: dict,
+        optional_params: dict[str, object],
         print_verbose: Callable[..., object] | None = None,
         api_base: str | None = None,
         acompletion: bool = False,
@@ -63,13 +66,14 @@ class OpenAITextCompletion(BaseLLM):
                 provider=LlmProviders(custom_llm_provider),
             )
 
-            data: Final = provider_config.transform_text_completion_request(
+            request: Final = provider_config.transform_text_completion_request(
                 model=model,
                 messages=messages,
                 optional_params=optional_params,
                 headers=headers,
             )
-            max_retries: Final = data.pop("max_retries", 2)
+            max_retries: Final = request.pop("max_retries", 2)
+            data: Final = as_create_arguments(request)
             ## LOGGING
             logging_obj.pre_call(
                 input=messages,
@@ -184,7 +188,7 @@ class OpenAITextCompletion(BaseLLM):
         timeout: float,
         max_retries: int,
         organization: str | None = None,
-        client=None,
+        client: AsyncOpenAI | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ):
         try:
@@ -245,7 +249,7 @@ class OpenAITextCompletion(BaseLLM):
         timeout: float,
         api_base: str | None = None,
         max_retries: int | None = None,
-        client=None,
+        client: OpenAI | None = None,
         organization: str | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ):
@@ -313,7 +317,7 @@ class OpenAITextCompletion(BaseLLM):
         timeout: float,
         max_retries: int,
         api_base: str | None = None,
-        client=None,
+        client: AsyncOpenAI | None = None,
         organization: str | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ):

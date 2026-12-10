@@ -1,6 +1,7 @@
 import enum
 import json
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType as MappingProxyType  # noqa: PLC0414  # public re-export
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Ty
 import httpx
 from pydantic import (
     AfterValidator,
+    AliasChoices,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -43,6 +45,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_langfuse_span_scope_value,
     validate_no_callback_env_reference,
 )
+from litellm.litellm_core_utils.routing_common_utils import carries_fallback_failure
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_DISABLED_MESSAGE, is_mcp_stdio_enabled
@@ -77,8 +80,13 @@ from litellm.types.mcp import (
     MCPUpstreamProtocol,
     validate_mcp_protocol_transport,
 )
-from litellm.types.mcp_server.mcp_server_manager import MCPInfo
-from litellm.types.proxy.agent_identity import ManagedAgentContext
+from litellm.types.mcp_server.mcp_server_manager import (
+    MCPEventCallbackBase,
+    MCPInfo,
+    MCPOAuthIdentityBinding,
+    MCPServerEventsConfig,
+)
+from litellm.types.proxy.agent_identity import OKTA_ISSUER_PATTERN, ManagedAgentContext
 from litellm.types.proxy.auth.special_headers import (
     SpecialHeaders as SpecialHeaders,  # noqa: PLC0414  # public re-export
 )
@@ -95,6 +103,7 @@ from litellm.types.proxy.carried_budget_state import (
     UserBudgetSnapshot as UserBudgetSnapshot,  # noqa: PLC0414  # public re-export
 )
 from litellm.types.proxy.control_plane_endpoints import WorkerRegistryEntry
+from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 from litellm.types.proxy.request_tag_mappings import RequestTagMapping
 from litellm.types.proxy.skill_scanning import SkillScannerConfig
 from litellm.types.proxy.spend_capture_rate import SpendCaptureRateCheckSettings
@@ -232,6 +241,7 @@ from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export aft
     KeyManagementRoutes as KeyManagementRoutes,  # noqa: PLC0414  # public re-export
 )
 
+CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 MODEL_LIST_ROUTES: Final = ("/models", "/v1/models", "/claude_code_gateway/v1/models")
 
 
@@ -252,6 +262,11 @@ class LiteLLMRoutes(enum.Enum):
         "/openai/deployments/{model}/chat/completions",
         "/chat/completions",
         "/v1/chat/completions",
+        "/v1/litellm-chat/conversations",
+        "/v1/litellm-chat/conversations/{chat_id}",
+        "/v1/litellm-chat/vercel-ai/chat",
+        "/v1/litellm-chat/a2a-agents",
+        "/v1/litellm-chat/mcp-servers",
         "/cursor/chat/completions",
         "/cursor/models",
         "/cursor/v1/models",
@@ -435,7 +450,6 @@ class LiteLLMRoutes(enum.Enum):
         "/tinyfish",
         "/vllm",
         "/mistral",
-        "/typesafe",
         "/laya",
         "/bespoke",
         "/openrouter",
@@ -469,6 +483,7 @@ class LiteLLMRoutes(enum.Enum):
         "/skill-hub/skills",
         "/skill-hub/skills/upload",
         "/skill-hub/skills/import",
+        "/skill-hub/skills/scan",
         "/skill-hub/skills/{name}",
         "/skill-hub/skills/{name}/archive",
         "/skill-hub/skills/{name}/content",
@@ -564,6 +579,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/make_public",
         "/v1/agents/{agent_id}/make_public",
         "/v1/agents/{agent_id}/kill_switch",
+        "/v1/agents/identity/providers/okta",
     )
 
     # Backwards-compat union — virtual keys may be configured with
@@ -571,6 +587,8 @@ class LiteLLMRoutes(enum.Enum):
     agent_routes = agent_inference_routes + agent_management_routes
 
     google_routes = [
+        "/antigravity/code-assist/v1internal:{method}",
+        "/antigravity/code-assist/v1internal/operations/{operation}",
         "/v1beta/models/{model_name:path}:countTokens",
         "/v1beta/models/{model_name:path}:generateContent",
         "/v1beta/models/{model_name:path}:streamGenerateContent",
@@ -662,12 +680,13 @@ class LiteLLMRoutes(enum.Enum):
         KeyManagementRoutes.KEY_UNBLOCK.value,
         KeyManagementRoutes.KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_KEY_BULK_UPDATE.value,
+        KeyManagementRoutes.TEAM_KEY_BULK_GENERATE.value,
         KeyManagementRoutes.TEAM_DAILY_ACTIVITY.value,
         KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED.value,
-        "/team/daily/activity/aggregated/keys",
-        "/team/daily/activity/aggregated/search",
-        "/team/daily/activity/aggregated/model_top_keys",
-        "/team/daily/activity/export",
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_KEYS.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_SEARCH.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_AGGREGATED_MODEL_TOP_KEYS.value,
+        KeyManagementRoutes.TEAM_DAILY_ACTIVITY_EXPORT.value,
         KeyManagementRoutes.SPEND_LOGS.value,
         KeyManagementRoutes.SPEND_LOGS_V2.value,
         KeyManagementRoutes.KEY_RESET_SPEND.value,
@@ -822,6 +841,7 @@ class LiteLLMRoutes(enum.Enum):
             "/public/agent_hub",
             "/public/mcp_hub",
             "/public/skill_hub",
+            "/public/artifact",
             "/public/litellm_model_cost_map",
             "/moyai/connect/exchange",
         )
@@ -925,6 +945,10 @@ class LiteLLMRoutes(enum.Enum):
         "/management/v1/customer_teams/daily/activity",
         "/management/v1/customer_members/daily/activity",
         *own_spend_log_routes,
+        # Every handler scopes artifacts to the caller: listing and opening return only what they may view, and
+        # sharing or deleting needs the owner or a proxy admin.
+        "/artifact/list",
+        "/artifact/{artifact_id}",
         "/lens",
         "/lens/{path:path}",
         "/telemetry/ui_events",
@@ -1506,6 +1530,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
+    forward_client_meta: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None
@@ -1513,6 +1538,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     timeout: float | None = None
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
+    events: MCPServerEventsConfig | None = None
     # BYOM submission fields — set by the endpoint, not by the caller.
     # Any caller-provided values are silently overridden before persistence.
     approval_status: str | None = Field(
@@ -1572,6 +1598,10 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
         return values
 
 
+class AdminNewMCPServerRequest(NewMCPServerRequest):  # frozen-ok: the create handler normalizes the payload in place
+    oauth_identity_binding: MCPOAuthIdentityBinding | None = None
+
+
 class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     server_id: str
     preserve_explicit_oauth_settings: bool = Field(
@@ -1622,6 +1652,8 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     oauth_passthrough: bool = False
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
+    oauth_identity_binding: MCPOAuthIdentityBinding | None = None
+    forward_client_meta: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default_factory=list)
     byok_api_key_help_url: str | None = None
@@ -1629,6 +1661,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     timeout: float | None = None
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
+    events: MCPServerEventsConfig | None = None
 
     @model_validator(mode="after")
     def validate_protocol_transport(self) -> "UpdateMCPServerRequest":
@@ -2066,6 +2099,7 @@ class NewTeamRequest(TeamBase):
     )
 
     model_tpm_limit: dict[str, int] | None = None
+    model_tpm_limit_counts_cached_tokens: Mapping[str, bool] | None = None
     default_estimated_output_tokens: PositiveInt | None = None
     default_estimated_output_tokens_per_model: Mapping[str, PositiveInt] | None = None
     mcp_rpm_limit: dict[str, int] | None = None
@@ -2146,6 +2180,7 @@ class UpdateTeamRequest(LiteLLMPydanticObjectBase):
     prompts: list[str] | None = None
     model_rpm_limit: dict[str, int] | None = None
     model_tpm_limit: dict[str, int] | None = None
+    model_tpm_limit_counts_cached_tokens: Mapping[str, bool] | None = None
     default_estimated_output_tokens: PositiveInt | None = None
     default_estimated_output_tokens_per_model: Mapping[str, PositiveInt] | None = None
     mcp_rpm_limit: dict[str, int] | None = None
@@ -2408,6 +2443,11 @@ class PassThroughGenericEndpoint(LiteLLMPydanticObjectBase):
         default=None,
         description="Upstream request timeout in seconds for this pass-through endpoint. If unset, uses general_settings.pass_through_request_timeout (default 600).",
     )
+    preserve_trace_context: bool = Field(
+        default=False,
+        description="Forward caller traceparent and tracestate even when forward_headers is disabled, "
+        "without injecting LiteLLM trace context on this HTTP endpoint.",
+    )
     auth: bool = Field(
         default=True,
         description="Whether authentication is required for the pass-through endpoint. Defaults to True so a pass-through silently created without an explicit value still requires a valid LiteLLM API key — set to False only if the endpoint is meant to be a public forwarder (e.g. an unauthenticated webhook target).",
@@ -2631,6 +2671,19 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     Documents all the fields supported by `general_settings` in config.yaml
     """
 
+    return_raw_model_name: bool = Field(
+        False,
+        description=(
+            "Preserve the upstream response model instead of replacing it with the requested model alias. "
+            "Applies to streaming and non-streaming responses. The per-request raw-model opt-out remains supported."
+        ),
+    )
+
+    ldap_sync: LDAPSyncSettings | None = Field(
+        None,
+        description="Periodically synchronize LDAP groups to teams and existing users' memberships. Requires Redis.",
+    )
+
     access_group_rules: tuple[AccessGroupRule, ...] | None = None
 
     @field_validator("access_group_rules", mode="before")
@@ -2641,6 +2694,14 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     use_spend_logs_ledger: bool = Field(
         True,
         description="Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.",
+    )
+    disable_spend_logs: bool = Field(
+        False,
+        description="Do not persist request details to SpendLogs. Spend accounting remains enabled.",
+    )
+    disable_error_logs: bool = Field(
+        False,
+        description="Do not persist request details for failed requests. Spend accounting remains enabled.",
     )
 
     meter_webrtc_calls: bool = Field(
@@ -2866,7 +2927,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     cancel_on_disconnect: bool | None = Field(
         None,
-        description="cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure",
+        description="cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure. A streamed chat completion whose client disconnects while the proxy is still waiting for the upstream call is cancelled whatever this setting says",
     )
     infer_model_from_keys: bool | None = Field(
         None,
@@ -2885,6 +2946,14 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         description=(
             "When true, deployments with model_info.disable_background_health_check "
             "are skipped for on-demand GET /health as well as the background health loop."
+        ),
+    )
+    health_check_skip_blocked_background_models: bool = Field(
+        False,
+        description=(
+            "When true, deployments with model_info.blocked set to true are skipped by background health checks. "
+            "With background checks enabled, GET /health reads cached results and can return 503 for a skipped "
+            "deployment because there is no healthy result. On-demand checks and Test Connection are unaffected."
         ),
     )
     background_health_check_model_groups: tuple[str, ...] | None = Field(
@@ -3204,9 +3273,35 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="MCP client applications admitted by the gateway, each an {alias, value} pair where alias is the name shown in the dashboard and logs and value is the identity that must match exactly. When set, every MCP request must carry a client identity equal to one of the values: a JWT caller is identified by the claim named in litellm_jwtauth.mcp_client_id_jwt_field, any other caller by the header named in mcp_client_id_header. A request with no resolvable identity, or an unlisted one, is rejected with 403. Unset means every client is admitted.",
     )
+    mcp_events_enabled: bool = Field(
+        default=False,
+        description="Serve the MCP Events extension (io.modelcontextprotocol/events) on /mcp for 2026-07-28 clients. "
+        "Each upstream server also needs events.enabled. Off by default.",
+    )
+    mcp_events_public_base_url: MCPEventCallbackBase | None = Field(
+        None,
+        description="Public https base URL of this proxy that upstream MCP servers can reach, used to build the "
+        "callback URL for webhook event subscriptions. Webhook delivery is unavailable while unset.",
+    )
+    mcp_event_max_subscriptions_per_key: int | None = Field(
+        None, ge=1, description="Webhook event subscriptions one caller may hold. Defaults to 50."
+    )
+    mcp_event_max_streams_per_caller: int | None = Field(
+        None, ge=1, description="Concurrent events/stream requests one caller may hold on a replica. Defaults to 50."
+    )
+    mcp_event_max_streams: int | None = Field(
+        None, ge=1, description="Concurrent events/stream requests one replica serves. Defaults to 512."
+    )
+    mcp_event_max_events_per_minute: int | None = Field(
+        None, ge=1, description="Events delivered to one caller per minute before events are dropped. Defaults to 600."
+    )
     mcp_require_explicit_server_scope: bool = Field(
         default=False,
         description="Require aggregate MCP requests to include x-mcp-servers unless a toolset or gateway OAuth session already scopes the server. Off by default.",
+    )
+    require_key_mcp_access_defined: bool | None = Field(
+        None,
+        description="When true, a virtual key that grants no MCP servers of its own inherits none from its team, so the team acts as a ceiling rather than a default and the key reaches no MCP servers until it grants some explicitly or through an access group. Keyless subjects admitted through a gateway or the dashboard are unaffected, since team membership is their only access path. Default false: such a key inherits every MCP server its team holds.",
     )
     mcp_client_id_header: str | None = Field(
         None,
@@ -3232,6 +3327,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     store_model_in_db: bool | None = Field(
         None,
         description="If True, models and config are stored in and loaded from the database. Default is False.",
+    )
+    customer_budget_response_headers: bool | None = Field(
+        None,
+        description="If True, responses carry x-litellm-app-customer-org-* and x-litellm-app-customer-member-* headers with the spend, max budget, remaining budget and reset time the calling app holds for the request's customer organization and member, one set per budget window. A key not pinned to one customer organization reads the budget of whichever organization it names.",
     )
     forward_client_headers_to_llm_api: bool | None = Field(
         None,
@@ -3762,6 +3861,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
 
     tools: list[dict] | None = None
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
+    drop_params: bool | None = None
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
@@ -3769,6 +3869,12 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     parallel_tool_calls: JsonValue = None
     response_format: JsonValue = None
     web_search_options: JsonValue = None
+    instructions: JsonValue = None
+    system_instruction: JsonValue = Field(
+        default=None,
+        validation_alias=AliasChoices("systemInstruction", "system_instruction"),
+        description="Google systemInstruction, counted with contents",
+    )
 
 
 from litellm.types.integrations.slack_alerting import CallInfo as CallInfo  # noqa: E402, PLC0414  # public re-export
@@ -3849,6 +3955,7 @@ class AllCallbacks(LiteLLMPydanticObjectBase):
             "OTEL_ENDPOINT",
             "OTEL_TRACES_ENDPOINT",
             "OTEL_HEADERS",
+            "LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS",
         ],
     )
 
@@ -3969,6 +4076,12 @@ class AllCallbacks(LiteLLMPydanticObjectBase):
         ],
     )
 
+    mixpanel: CallbackOnUI = CallbackOnUI(
+        litellm_callback_name="mixpanel",
+        ui_callback_name="Mixpanel",
+        litellm_callback_params=("MIXPANEL_PROJECT_TOKEN", "MIXPANEL_REGION", "MIXPANEL_ENDPOINT"),
+    )
+
     signoz: CallbackOnUI = CallbackOnUI(
         litellm_callback_name="signoz",
         ui_callback_name="SigNoz",
@@ -4023,6 +4136,7 @@ class SpendLogsMetadata(TypedDict):
     billing_agent_id: ReadOnly[NotRequired[str | None]]
     agent_execution_mode: ReadOnly[NotRequired[str | None]]
     verified_human_user_id: ReadOnly[NotRequired[str | None]]
+    agent_actor_chain: ReadOnly[NotRequired[str | None]]
     autorouter_baseline_observation: ReadOnly[str | None]
     """
     Specific metadata k,v pairs logged to spendlogs for easier cost tracking
@@ -4132,6 +4246,8 @@ class ManagementEndpointLoggingPayload(LiteLLMPydanticObjectBase):
 
 
 def proxy_exception_status_code(message: str, code: str) -> str:
+    if carries_fallback_failure(message):
+        return code
     # Litellm router.py returns "No healthy deployment available" when there are no deployments available
     # Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
     if "No healthy deployment available" in message or "No deployments available" in message:
@@ -4152,7 +4268,7 @@ class ProxyException(Exception):
         code: int | str | None = None,  # maps to status code
         headers: dict[str, str] | None = None,
         openai_code: str | None = None,  # maps to 'code'  in openai
-        provider_specific_fields: dict | None = None,
+        provider_specific_fields: dict[str, object] | None = None,
     ):
         self.message = str(message)
         super().__init__(self.message)
@@ -4333,6 +4449,11 @@ class ProxyErrorTypes(str, enum.Enum):
     Organization does not have access to the vector store
     """
 
+    project_vector_store_access_denied = "project_vector_store_access_denied"
+    """
+    Project does not have access to the vector store
+    """
+
     user_vector_store_access_denied = "user_vector_store_access_denied"
     """
     User does not have access to the vector store
@@ -4387,7 +4508,7 @@ class ProxyErrorTypes(str, enum.Enum):
 
     @classmethod
     def get_vector_store_access_error_type_for_object(
-        cls, object_type: Literal["key", "team", "org", "user"]
+        cls, object_type: Literal["key", "team", "org", "project", "user"]
     ) -> "ProxyErrorTypes":
         """
         Get the vector store access error type for object_type
@@ -4398,6 +4519,8 @@ class ProxyErrorTypes(str, enum.Enum):
             return cls.team_vector_store_access_denied
         elif object_type == "org":
             return cls.org_vector_store_access_denied
+        elif object_type == "project":
+            return cls.project_vector_store_access_denied
         elif object_type == "user":
             return cls.user_vector_store_access_denied
 
@@ -4459,7 +4582,7 @@ class MemberAddRequest(LiteLLMPydanticObjectBase):
         description="Member object or list of member objects to add. Each member must include either user_id or user_email, and a role"
     )
 
-    def __init__(self, **data):
+    def __init__(self, **data: object):
         member_data: Final = data.get("member")
         if isinstance(member_data, list):
             # If member is a list of dictionaries, convert each dictionary to a Member object
@@ -4478,7 +4601,7 @@ class MemberAddRequest(LiteLLMPydanticObjectBase):
 class OrgMemberAddRequest(LiteLLMPydanticObjectBase):
     member: list[OrgMember] | OrgMember
 
-    def __init__(self, **data):
+    def __init__(self, **data: object):
         member_data: Final = data.get("member")
         if isinstance(member_data, list):
             # If member is a list of dictionaries, convert each dictionary to a Member object
@@ -4815,6 +4938,8 @@ class LitellmDataForBackendLLMCall(TypedDict, total=False):
     # deliberately tiny value isn't treated as a deployment health signal (see
     # router_rust.surface.health.RustHealthCallbacks.blocked_failure_exempt).
     client_side_timeout: bool
+    # True when the request body supplied the separate first-output deadline.
+    client_side_stream_ttft_timeout: bool  # writable-ok: proxy setup assembles this trusted marker in place
     keepalive_seconds: float | None
 
 
@@ -4896,6 +5021,7 @@ class PassThroughEndpointLoggingTypedDict(TypedDict):
 LiteLLM_ManagementEndpoint_MetadataFields: Final = [
     "model_rpm_limit",
     "model_tpm_limit",
+    "model_tpm_limit_counts_cached_tokens",
     "model_itpm_limit",
     "model_otpm_limit",
     "default_estimated_output_tokens",
@@ -5141,8 +5267,34 @@ class JWTIssuerConfig(LiteLLMBaseModel):
         default=None,
         description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy.",
     )
+    agent_identity_provider: Literal["okta"] | None = Field(
+        default=None,
+        description="Set to okta to let this issuer's tokens authenticate Okta-bound agents.",
+    )
+    okta_org: str | None = Field(
+        default=None,
+        description="The Okta org this issuer belongs to. Required with agent_identity_provider: okta.",
+    )
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def validate_okta_agent_issuer(self) -> "JWTIssuerConfig":
+        if self.agent_identity_provider != "okta":
+            if self.okta_org is not None:
+                raise ValueError("okta_org needs agent_identity_provider: okta")
+            return self
+        if not re.fullmatch(OKTA_ISSUER_PATTERN, self.issuer):
+            raise ValueError(
+                f"agent_identity_provider: okta needs an Okta issuer (https://{{domain}} or "
+                f"https://{{domain}}/oauth2/{{id}}), got {self.issuer}"
+            )
+        audiences: Final = [self.audience] if isinstance(self.audience, str) else list(self.audience or ())
+        if self.disable_audience_validation or not any(a.strip() for a in audiences):
+            raise ValueError("agent_identity_provider: okta needs audience validation")
+        if not self.okta_org or not re.fullmatch(r"[^\s/?#]+", self.okta_org):
+            raise ValueError("agent_identity_provider: okta needs okta_org without whitespace or URL separators")
+        return self
 
     @model_validator(mode="after")
     def validate_audience_configured(self) -> "JWTIssuerConfig":

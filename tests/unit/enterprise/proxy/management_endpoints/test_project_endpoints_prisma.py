@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final
@@ -16,6 +16,7 @@ load_dotenv()
 
 
 import pytest
+import time_machine
 
 import litellm
 from litellm_enterprise.proxy.management_endpoints.project_endpoints import (
@@ -863,6 +864,60 @@ async def test_new_project_flag_on_missing_rpm_tpm_returns_400(monkeypatch):
     assert "rpm/tpm quota" in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    ("request_fields", "expects_reset_at"),
+    [
+        ({"max_budget": 5, "budget_duration": "30d"}, True),
+        ({"max_budget": 5}, False),
+        ({"max_budget": 5, "budget_duration": "2mo"}, False),
+        ({"max_budget": 5, "budget_duration": "abc"}, False),
+        ({"max_budget": 5, "budget_duration": "0d"}, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_create_budget_for_project_sets_reset_time_on_new_budget_with_duration(
+    request_fields: Mapping[str, object], expects_reset_at: bool
+) -> None:
+    from litellm_enterprise.proxy.management_endpoints.project_endpoints import _create_budget_for_project
+
+    from litellm.proxy.utils import jsonify_object
+
+    budget_create: Final = mock.AsyncMock(return_value=mock.MagicMock(budget_id="new-budget"))
+    prisma_client: Final = mock.MagicMock()
+    prisma_client.jsonify_object = jsonify_object
+    prisma_client.db.litellm_budgettable.create = budget_create
+    prisma_client.writer_db.litellm_budgettable.create = budget_create
+    created_after: Final = datetime.now(timezone.utc)
+
+    budget_id: Final = await _create_budget_for_project(
+        data=NewProjectRequest.model_validate({"team_id": "test-team", **request_fields}),
+        user_id="admin",
+        litellm_proxy_admin_name="admin",
+        prisma_client=prisma_client,
+    )
+
+    assert budget_id == "new-budget"
+    create_args: Final = budget_create.await_args
+    assert create_args is not None
+    budget_data: Final = create_args.kwargs["data"]
+    if not expects_reset_at:
+        assert "budget_reset_at" not in budget_data
+        return
+    assert isinstance(budget_data["budget_reset_at"], datetime)
+    assert budget_data["budget_reset_at"] > created_after
+
+
+def _answer_budget_queries(
+    mock_prisma: mock.MagicMock, project_row: mock.MagicMock, *, named_outside_relations: bool
+) -> None:
+    async def query_raw(query: str, *_: str) -> list[dict[str, object]]:
+        if "FOR UPDATE" in query:
+            return [{"budget_id": project_row.budget_id}]
+        return [{"referenced": named_outside_relations}]
+
+    mock_prisma.db.query_raw = query_raw
+
+
 def _project_update_mocks(monkeypatch, stored_metadata: dict, team_id: str | None = None) -> mock.MagicMock:
     existing_row = mock.MagicMock(
         team_id=team_id, budget_id=None, object_permission_id=None, metadata=stored_metadata
@@ -871,6 +926,10 @@ def _project_update_mocks(monkeypatch, stored_metadata: dict, team_id: str | Non
     mock_prisma.jsonify_object = lambda data: data
     mock_prisma.db.litellm_projecttable.find_unique = mock.AsyncMock(return_value=existing_row)
     mock_prisma.db.litellm_projecttable.update = mock.AsyncMock(return_value=mock.MagicMock())
+    mock_prisma.db.litellm_budgettable.count = mock.AsyncMock(return_value=1)
+    _answer_budget_queries(mock_prisma, existing_row, named_outside_relations=False)
+    mock_prisma.tx.return_value.__aenter__ = mock.AsyncMock(return_value=mock_prisma.db)
+    mock_prisma.tx.return_value.__aexit__ = mock.AsyncMock(return_value=None)
     mock_prisma.writer_db = mock.MagicMock()
     mock_prisma.writer_db.litellm_projecttable.find_unique = mock.AsyncMock(
         return_value={"project_id": "project-update-test", "team_id": team_id}
@@ -897,6 +956,45 @@ async def _run_project_update(project_id: str, **fields) -> None:
 
 def _written_project_data(mock_prisma: mock.MagicMock) -> dict:
     return mock_prisma.db.litellm_projecttable.update.await_args.kwargs["data"]
+
+
+_UNUSABLE_BUDGET_DURATIONS: Final = ("2mo", "1y", "abc", "0d", "9999999d")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_duration", _UNUSABLE_BUDGET_DURATIONS)
+async def test_new_project_rejects_an_unusable_budget_duration_before_writing(
+    monkeypatch: pytest.MonkeyPatch, budget_duration: str
+) -> None:
+    _enforced_new_project_mocks(monkeypatch, team_models=[], llm_router=None, quota_setting=False)
+
+    with pytest.raises(ProxyException) as error:
+        await _run_new_project(NewProjectRequest(team_id="test-team", max_budget=5, budget_duration=budget_duration))
+
+    assert error.value.code == "400"
+    assert budget_duration in error.value.message
+    assert litellm.proxy.proxy_server.prisma_client.db.litellm_budgettable.create.mock_calls == []
+    assert litellm.proxy.proxy_server.prisma_client.db.litellm_projecttable.create.mock_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_duration", _UNUSABLE_BUDGET_DURATIONS)
+async def test_update_project_rejects_an_unusable_budget_duration_before_writing(
+    monkeypatch: pytest.MonkeyPatch, budget_duration: str
+) -> None:
+    mock_prisma: Final = _project_update_mocks(monkeypatch, {})
+    mock_prisma.db.litellm_projecttable.find_unique.return_value.budget_id = "budget-project"
+    budget_table: Final = mock.MagicMock()
+    budget_table.update = mock.AsyncMock()
+    mock_prisma.db.litellm_budgettable = budget_table
+
+    with pytest.raises(ProxyException) as error:
+        await _run_project_update("project-bad-duration", budget_duration=budget_duration)
+
+    assert error.value.code == "400"
+    assert budget_duration in error.value.message
+    assert budget_table.mock_calls == []
+    mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1149,6 +1247,169 @@ async def test_update_project_clears_only_the_explicit_budget_cap(monkeypatch):
         data={"max_budget": None, "updated_by": "1234"},
     )
     assert "max_budget" not in _written_project_data(mock_prisma)
+
+
+def _shared_budget_mocks(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    other_holders: bool,
+    named_outside_relations: bool,
+    budget_limits: Sequence[Mapping[str, object]] | None = None,
+) -> mock.MagicMock:
+    mock_prisma = _project_update_mocks(monkeypatch, {})
+    mock_prisma.db.litellm_projecttable.find_unique.return_value.budget_id = "budget-tier"
+    mock_prisma.db.litellm_budgettable.count = mock.AsyncMock(return_value=0 if other_holders else 1)
+    _answer_budget_queries(
+        mock_prisma,
+        mock_prisma.db.litellm_projecttable.find_unique.return_value,
+        named_outside_relations=named_outside_relations,
+    )
+    mock_prisma.db.litellm_budgettable.find_unique = mock.AsyncMock(
+        return_value={
+            "budget_id": "budget-tier",
+            "name": "tier",
+            "max_budget": 50.0,
+            "soft_budget": None,
+            "rpm_limit": 40,
+            "budget_duration": "30d",
+            "model_max_budget": {"gpt-5.5": {"max_budget": 5.0, "budget_duration": "1d"}},
+            "budget_reset_count": 3,
+            "budget_limits": budget_limits,
+            "created_by": "tier-author",
+            "updated_by": "tier-author",
+            "projects": None,
+        }
+    )
+    mock_prisma.db.litellm_budgettable.update = mock.AsyncMock()
+    mock_prisma.db.litellm_budgettable.create = mock.AsyncMock(return_value=mock.MagicMock(budget_id="budget-own"))
+    return mock_prisma
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other_holders", "named_outside_relations"),
+    [(True, False), (False, True)],
+    ids=["held by another row", "named by a default, catalog, or template"],
+)
+async def test_update_project_copies_a_budget_row_that_something_else_uses(
+    monkeypatch: pytest.MonkeyPatch, other_holders: bool, named_outside_relations: bool
+) -> None:
+    mock_prisma = _shared_budget_mocks(monkeypatch, other_holders=other_holders, named_outside_relations=named_outside_relations)
+
+    await _run_project_update("project-shared-budget", max_budget=9)
+
+    mock_prisma.db.litellm_budgettable.update.assert_not_awaited()
+    mock_prisma.db.litellm_budgettable.create.assert_awaited_once_with(
+        data={
+            "max_budget": 9.0,
+            "rpm_limit": 40,
+            "budget_duration": "30d",
+            "model_max_budget": {"gpt-5.5": {"max_budget": 5.0, "budget_duration": "1d"}},
+            "created_by": "1234",
+            "updated_by": "1234",
+        }
+    )
+    assert _written_project_data(mock_prisma)["budget_id"] == "budget-own"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_limits",
+    [[], [{"budget_duration": "1d", "max_budget": 5.0, "reset_at": "2026-01-02T00:00:00+00:00"}]],
+    ids=["no windows", "one window"],
+)
+async def test_update_project_copies_a_shared_budget_row_whose_budget_limits_is_a_list(
+    monkeypatch: pytest.MonkeyPatch, stored_limits: Sequence[Mapping[str, object]]
+) -> None:
+    from prisma import Json
+
+    mock_prisma: Final = _shared_budget_mocks(
+        monkeypatch, other_holders=True, named_outside_relations=False, budget_limits=stored_limits
+    )
+
+    await _run_project_update("project-shared-budget", max_budget=9)
+
+    written: Final = mock_prisma.db.litellm_budgettable.create.await_args.kwargs["data"]["budget_limits"]
+    assert isinstance(written, Json)
+    assert written.data == stored_limits
+    assert _written_project_data(mock_prisma)["budget_id"] == "budget-own"
+
+
+@pytest.mark.asyncio
+async def test_update_project_keeps_the_shared_budget_row_when_the_edit_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma = _shared_budget_mocks(monkeypatch, other_holders=True, named_outside_relations=False)
+
+    await _run_project_update("project-shared-budget", max_budget=50, rpm_limit=40)
+
+    mock_prisma.db.litellm_budgettable.update.assert_not_awaited()
+    mock_prisma.db.litellm_budgettable.create.assert_not_awaited()
+    assert "budget_id" not in _written_project_data(mock_prisma)
+
+
+_STORED_RESET_AT: Final = datetime(2020, 1, 1, tzinfo=timezone.utc)
+_UPDATED_AT: Final = datetime(2026, 1, 15, 12, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_duration", "stored_reset_at", "requested_duration", "starts_new_window"),
+    [
+        (None, None, "30d", True),
+        ("30d", None, "30d", True),
+        ("7d", _STORED_RESET_AT, "30d", True),
+        ("30d", _STORED_RESET_AT, "30d", False),
+    ],
+    ids=[
+        "duration added",
+        "same duration, no reset date yet",
+        "duration changed",
+        "same duration keeps its reset date",
+    ],
+)
+async def test_update_project_sets_reset_time_when_the_budget_duration_starts_a_new_window(
+    monkeypatch: pytest.MonkeyPatch,
+    stored_duration: str | None,
+    stored_reset_at: datetime | None,
+    requested_duration: str,
+    starts_new_window: bool,
+) -> None:
+    mock_prisma: Final = _project_update_mocks(monkeypatch, {})
+    mock_prisma.db.litellm_projecttable.find_unique.return_value.budget_id = "budget-own"
+    mock_prisma.db.litellm_budgettable.find_unique = mock.AsyncMock(
+        return_value={
+            "budget_id": "budget-own",
+            "max_budget": 5.0,
+            "budget_duration": stored_duration,
+            "budget_reset_at": stored_reset_at,
+        }
+    )
+    mock_prisma.db.litellm_budgettable.update = mock.AsyncMock()
+
+    with time_machine.travel(_UPDATED_AT, tick=False):
+        await _run_project_update("project-duration-test", budget_duration=requested_duration)
+
+    written: Final = mock_prisma.db.litellm_budgettable.update.await_args.kwargs["data"]
+    assert written["budget_duration"] == requested_duration
+    if not starts_new_window:
+        assert "budget_reset_at" not in written
+        return
+    assert written["budget_reset_at"] == datetime(2026, 2, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_update_project_sets_reset_time_on_its_copy_of_a_shared_budget_when_the_duration_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma: Final = _shared_budget_mocks(monkeypatch, other_holders=True, named_outside_relations=False)
+
+    with time_machine.travel(_UPDATED_AT, tick=False):
+        await _run_project_update("project-shared-budget", budget_duration="7d")
+
+    copied: Final = mock_prisma.db.litellm_budgettable.create.await_args.kwargs["data"]
+    assert copied["budget_duration"] == "7d"
+    assert copied["budget_reset_at"] == datetime(2026, 1, 19, tzinfo=timezone.utc)
 
 
 @pytest.mark.parametrize("entry", ["all-proxy-models", "*", "azure/*"])
@@ -2173,6 +2434,74 @@ async def test_project_update_rejects_a_model_batch_enqueued_token_limit_it_cann
     mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
 
 
+def _pooled_project_update_mocks(
+    monkeypatch: pytest.MonkeyPatch, stored_allocation: Mapping[str, int] | None
+) -> mock.MagicMock:
+    import json
+
+    mock_prisma: Final = _project_update_mocks(
+        monkeypatch,
+        {"owner": "platform"}
+        if stored_allocation is None
+        else {"owner": "platform", "model_batch_enqueued_token_limit": dict(stored_allocation)},
+    )
+    mock_prisma.writer_db.query_raw = mock.AsyncMock(
+        return_value=[{"allocations": json.dumps({"gpt-5.5": 1000})}, {"allocations": json.dumps({"gpt-5.5": 500})}]
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gpt-5.5",
+                    "litellm_params": {"model": "openai/gpt-5.5", "api_key": "sk-fake"},
+                    "model_info": {"id": "pooled-gpt-5.5", "batch_enqueued_token_limit": 2000},
+                }
+            ]
+        ),
+    )
+    return mock_prisma
+
+
+@pytest.mark.asyncio
+async def test_project_update_refuses_an_allocation_that_would_overcommit_the_models_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma: Final = _pooled_project_update_mocks(monkeypatch, None)
+
+    with pytest.raises(ProxyException) as exc:
+        await _run_project_update("project-pooled", metadata={"model_batch_enqueued_token_limit": {"gpt-5.5": 1000}})
+
+    assert exc.value.code == "400"
+    assert exc.value.message.startswith(
+        "Project allocations in model_batch_enqueued_token_limit for model gpt-5.5 would add up to 2500 enqueued tokens"
+    )
+    assert "pool of 2000" in exc.value.message
+    assert mock_prisma.writer_db.query_raw.await_args.args[1:] == ("model_batch_enqueued_token_limit", "project-pooled")
+    mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_allocation", "requested_allocation"),
+    [(None, {"gpt-5.5": 500}), ({"gpt-5.5": 1000}, {"gpt-5.5": 800})],
+    ids=["fills the pool exactly", "lowers an already overcommitted allocation"],
+)
+async def test_project_update_saves_an_allocation_the_models_pool_allows(
+    monkeypatch: pytest.MonkeyPatch,
+    stored_allocation: Mapping[str, int] | None,
+    requested_allocation: Mapping[str, int],
+) -> None:
+    mock_prisma: Final = _pooled_project_update_mocks(monkeypatch, stored_allocation)
+
+    await _run_project_update(
+        "project-pooled", metadata={"model_batch_enqueued_token_limit": dict(requested_allocation)}
+    )
+
+    assert _written_project_data(mock_prisma)["metadata"]["model_batch_enqueued_token_limit"] == requested_allocation
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "top_level_fields",
@@ -2193,3 +2522,50 @@ async def test_project_update_with_only_top_level_fields_keeps_the_stored_metada
     )
 
     assert _written_project_data(mock_prisma)["metadata"] == {**_stored_project_metadata(), **top_level_fields}
+
+
+def _project_budget_reassignment_mocks(monkeypatch: pytest.MonkeyPatch, budget_exists: bool) -> mock.MagicMock:
+    mock_prisma: Final = _project_update_mocks(monkeypatch, {})
+    mock_prisma.db.litellm_projecttable.find_unique.return_value.budget_id = "budget-old"
+    mock_prisma.db.litellm_budgettable.update = mock.AsyncMock()
+    mock_prisma.writer_db.litellm_budgettable.find_unique = mock.AsyncMock(
+        return_value=mock.MagicMock(model_dump=lambda: {"budget_id": "budget-new"}) if budget_exists else None
+    )
+    return mock_prisma
+
+
+@pytest.mark.asyncio
+async def test_update_project_points_the_project_at_a_different_existing_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma: Final = _project_budget_reassignment_mocks(monkeypatch, budget_exists=True)
+
+    await _run_project_update("project-budget-reassign", budget_id="budget-new")
+
+    assert _written_project_data(mock_prisma)["budget_id"] == "budget-new"
+    mock_prisma.db.litellm_budgettable.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_project_writes_limits_sent_with_a_new_budget_id_to_that_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma: Final = _project_budget_reassignment_mocks(monkeypatch, budget_exists=True)
+
+    await _run_project_update("project-budget-reassign", budget_id="budget-new", max_budget=25)
+
+    budget_write: Final = mock_prisma.db.litellm_budgettable.update.await_args.kwargs
+    assert budget_write["where"] == {"budget_id": "budget-new"}
+    assert "budget_id" not in budget_write["data"]
+    assert budget_write["data"]["max_budget"] == 25
+
+
+@pytest.mark.asyncio
+async def test_update_project_rejects_a_budget_id_that_does_not_exist(monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_prisma: Final = _project_budget_reassignment_mocks(monkeypatch, budget_exists=False)
+
+    with pytest.raises(ProxyException) as error:
+        await _run_project_update("project-budget-reassign", budget_id="budget-new")
+
+    assert error.value.code == "400"
+    mock_prisma.db.litellm_projecttable.update.assert_not_awaited()

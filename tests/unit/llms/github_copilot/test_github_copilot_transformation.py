@@ -1,6 +1,8 @@
 import json
+import math
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -15,6 +17,104 @@ from litellm.llms.github_copilot.chat.transformation import GithubCopilotConfig
 from litellm.llms.github_copilot.common_utils import (
     GetAccessTokenError,
 )
+from litellm.types.llms.openai import AllMessageValues
+
+
+def test_copilot_chat_drops_uncompilable_patterns_from_values_and_property_keys() -> None:
+    unicode_pattern: Final = r"^\p{Cc}+$"
+    preserved_properties: Final = {
+        "slug": {"type": "string", "pattern": r"^(?!__)[a-z]+$"},
+        "ascii": {"type": "string", "pattern": r"^[a-z]+$"},
+        "literal": {"type": "string", "pattern": r"^\\p{Cc}$"},
+        "common_escapes": {"type": "string", "pattern": r"^\w+\s\d+$"},
+    }
+    rejected_properties: Final = {
+        "code_point": {"type": "string", "pattern": r"\u{1F600}"},
+        "uppercase_property": {"type": "string", "pattern": r"^\P{Cc}+$"},
+        "short_property": {"type": "string", "pattern": r"^\pL+$"},
+    }
+    preserved_keys: Final = {r"^[a-z]+$": {"type": "integer"}}
+    parameters: Final = {
+        "type": "object",
+        "additionalProperties": False,
+        "patternProperties": {**preserved_keys, unicode_pattern: {"type": "string"}},
+        "required": ["names"],
+    }
+    names: Final = {"type": "array", "default": [{"pattern": unicode_pattern}]}
+    function: Final = {"name": "Artifact", "description": "Create an artifact"}
+    tool: Final = {
+        "type": "function",
+        "function": {
+            **function,
+            "parameters": {
+                **parameters,
+                "properties": {
+                    **preserved_properties,
+                    **rejected_properties,
+                    "names": {**names, "items": {"type": "string", "pattern": unicode_pattern}},
+                },
+            },
+        },
+    }
+    caller_tool: Final = json.dumps(tool)
+    result: Final = GithubCopilotConfig().transform_request(
+        model="gpt-4.1",
+        messages=[{"role": "user", "content": "Say hello"}],
+        optional_params={"tools": [tool]},
+        litellm_params={"custom_llm_provider": "github_copilot"},
+        headers={},
+    )
+    assert result["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                **function,
+                "parameters": {
+                    **parameters,
+                    "additionalProperties": {"type": "string"},
+                    "patternProperties": preserved_keys,
+                    "properties": {
+                        **preserved_properties,
+                        **{name: {"type": "string"} for name in rejected_properties},
+                        "names": {**names, "items": {"type": "string"}},
+                    },
+                },
+            },
+        }
+    ]
+    assert json.dumps(tool) == caller_tool
+
+
+_LETTER_PATTERN: Final = r"^\p{L}+$"
+_LETTER_STRING: Final = {"type": "string", "pattern": _LETTER_PATTERN}
+
+
+@pytest.mark.parametrize(
+    "protected",
+    (
+        {"oneOf": [_LETTER_STRING, {"type": "string"}]},
+        {"not": _LETTER_STRING},
+        {"if": _LETTER_STRING, "then": False, "else": True},
+        {"if": True, "then": _LETTER_STRING, "else": _LETTER_STRING},
+        {"patternProperties": {_LETTER_PATTERN: {"type": "string"}}, "additionalProperties": {"type": "integer"}},
+        {"$defs": {"letters": _LETTER_STRING}, "anyOf": [{"$ref": "#/properties/protected/$defs/letters"}]},
+    ),
+    ids=("one-of", "not", "condition", "conditional-branches", "typed-fallback", "reference"),
+)
+def test_copilot_chat_preserves_the_whole_protected_tool(protected: Mapping[str, object]) -> None:
+    function: Final = {"name": "Artifact", "description": "Create an artifact"}
+    parameters: Final = {"type": "object", "properties": {"protected": protected, "name": _LETTER_STRING}}
+    tool: Final = {"type": "function", "function": {**function, "parameters": parameters}}
+    original: Final = json.dumps(tool)
+    result: Final = GithubCopilotConfig().transform_request(
+        model="gpt-4.1",
+        messages=[{"role": "user", "content": "Say hello"}],
+        optional_params={"tools": [tool]},
+        litellm_params={"custom_llm_provider": "github_copilot"},
+        headers={},
+    )
+    assert result["tools"] == [json.loads(original)]
+    assert parameters["properties"]["name"] == {"type": "string", "pattern": _LETTER_PATTERN}
 
 
 def test_github_copilot_config_get_openai_compatible_provider_info():
@@ -163,6 +263,49 @@ def test_transform_messages_disable_copilot_system_to_assistant(monkeypatch):
     finally:
         # Restore original value
         litellm.disable_copilot_system_to_assistant = original_flag
+
+
+@pytest.mark.parametrize(("keep_system", "role"), [(True, "system"), (False, "assistant")])
+def test_system_text_blocks_flatten_without_losing_cache_control(
+    monkeypatch: pytest.MonkeyPatch, keep_system: bool, role: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_copilot_system_to_assistant", keep_system)
+    block_marker: Final = {"type": "ephemeral"}
+    message_marker: Final = {"type": "ephemeral", "ttl": "1h"}
+    text: Final = [
+        {"type": "text", "text": "Keep the instruction.", "cache_control": block_marker},
+        {"type": "text", "text": "Keep the order."},
+    ]
+    mixed: Final = [*text, {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}]
+    user: Final = {"role": "user", "content": text}
+    messages: Final = [
+        {"role": "system", "content": text, "name": "policy"},
+        {"role": "system", "content": text, "cache_control": message_marker},
+        {"role": "system", "content": mixed},
+        {"role": "system", "content": []},
+        {"role": "system", "content": [{"type": "text", "text": ""}]},
+        user,
+    ]
+    original: Final = json.loads(json.dumps(messages))
+
+    transformed: Final = GithubCopilotConfig().transform_messages(
+        cast(list[AllMessageValues], messages), model="github_copilot/claude-sonnet-5.5"
+    )
+
+    assert transformed == [
+        {
+            "role": role,
+            "content": "Keep the instruction.\nKeep the order.",
+            "cache_control": block_marker,
+            "name": "policy",
+        },
+        {"role": role, "content": "Keep the instruction.\nKeep the order.", "cache_control": message_marker},
+        {"role": role, "content": mixed},
+        {"role": role, "content": []},
+        {"role": role, "content": ""},
+        user,
+    ]
+    assert messages == original
 
 
 def test_x_initiator_header_user_request():
@@ -941,6 +1084,85 @@ def test_transform_response_carries_upstream_usage():
     assert result.usage.prompt_tokens == 11
     assert result.usage.completion_tokens == 7
     assert result.usage.total_tokens == 18
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected_read", "expected_audio"),
+    (
+        ({"prompt_tokens": 110, "completion_tokens": 5, "total_tokens": 115}, 80, None),
+        (
+            {
+                "prompt_tokens": 110,
+                "completion_tokens": 5,
+                "total_tokens": 115,
+                "prompt_tokens_details": {"cached_tokens": 70, "audio_tokens": 3},
+            },
+            70,
+            3,
+        ),
+    ),
+    ids=("missing-standard-cache-usage", "keep-standard-cache-usage"),
+)
+def test_chat_carries_copilot_cache_counts_without_adding_to_prompt_tokens(
+    usage: Mapping[str, object], expected_read: int, expected_audio: int | None
+) -> None:
+    config = GithubCopilotConfig()
+    raw_response = httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-cache",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "claude-sonnet-5.5",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": usage,
+            "copilot_usage": {
+                "token_details": [
+                    {"token_type": "input", "token_count": 10},
+                    {"token_type": "cache_read", "token_count": 80},
+                    {"token_type": "cache_write", "token_count": 20},
+                ]
+            },
+        },
+    )
+    model: Final = "github_copilot/claude-sonnet-5.5"
+    result = config.transform_response(
+        model=model,
+        raw_response=raw_response,
+        model_response=ModelResponse(),
+        logging_obj=MagicMock(model_call_details={}),
+        request_data={},
+        messages=[],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+    actual: Final[object] = getattr(result, "usage", None)
+    assert isinstance(actual, litellm.Usage)
+    assert actual.prompt_tokens == 110
+    assert (getattr(actual, "cache_read_input_tokens", None), getattr(actual, "cache_creation_input_tokens", None)) == (
+        expected_read,
+        20,
+    )
+    assert actual.prompt_tokens_details is not None
+    assert actual.prompt_tokens_details.cached_tokens == expected_read
+    assert actual.prompt_tokens_details.audio_tokens == expected_audio
+    input_cost, output_cost = litellm.cost_per_token(
+        model=model,
+        prompt_tokens=actual.prompt_tokens,
+        completion_tokens=actual.completion_tokens,
+        usage_object=actual,
+        custom_cost_per_token={
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "cache_read_input_token_cost": 0.0001,
+            "cache_creation_input_token_cost": 0.003,
+        },
+    )
+    assert math.isclose(
+        input_cost + output_cost,
+        (110 - expected_read - 20) * 0.001 + expected_read * 0.0001 + 20 * 0.003 + 5 * 0.002,
+    )
 
 
 def _config_signed_in_through(

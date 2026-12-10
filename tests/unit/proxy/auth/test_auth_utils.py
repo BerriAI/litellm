@@ -3,6 +3,7 @@ Unit tests for auth_utils functions related to rate limiting and customer ID ext
 """
 
 import base64
+import traceback
 import logging
 import time
 from collections.abc import Callable, Mapping
@@ -23,12 +24,15 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.auth.auth_utils import (
+    is_authentication_failure,
+    refusals_fail_authentication,
     _allow_model_level_clientside_configurable_parameters,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
     check_complete_credentials,
     check_if_request_size_is_safe,
     custom_auth_common_checks_warning,
+    enforce_key_ip_allowlist,
     get_customer_user_header_from_mapping,
     log_once_if_budget_reservation_disabled,
     warn_once_if_custom_auth_skips_common_checks,
@@ -52,6 +56,48 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.types.utils import oauth_token_exchange_litellm_params, server_owned_wif_litellm_params
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
+
+
+@pytest.mark.parametrize(
+    "allowlist,peer,forwarded,use_xff,permitted",
+    [
+        (None, None, None, False, True),
+        ([], None, None, True, True),
+        (["192.0.2.7"], "192.0.2.7", None, False, True),
+        (["192.0.2.0/24"], "192.0.2.255", None, False, True),
+        (["192.0.2.0/24"], "192.0.3.0", None, False, False),
+        (["192.0.2.7"], "::ffff:192.0.2.7", None, False, True),
+        (["192.0.2.0/24"], "::ffff:192.0.2.255", None, False, True),
+        (["192.0.2.0/24"], "::ffff:192.0.3.0", None, False, False),
+        (["::ffff:192.0.2.0/120"], "192.0.2.7", None, False, True),
+        (["::ffff:192.0.2.7"], "192.0.2.7", None, False, True),
+        (["::/0"], "::ffff:192.0.2.7", None, False, False),
+        (["2001:db8::7"], "2001:0db8:0:0:0:0:0:7", None, False, True),
+        (["2001:db8::/32"], "192.0.2.7", "2001:db8::7", True, True),
+        (["2001:db8::/32"], "192.0.2.7", "2001:db8::7", False, False),
+        (["192.0.2.0/24"], "192.0.2.7", None, True, True),
+        (["192.0.2.0/24"], "192.0.2.7", "192.0.2.7, 192.0.2.8", True, False),
+        (["192.0.2.0/24"], "192.0.2.7", "", True, False),
+        (["192.0.2.0/24"], None, None, False, False),
+    ],
+)
+def test_key_ip_allowlist_enforces_the_resolved_address(
+    allowlist: list[str] | None, peer: str | None, forwarded: str | None, use_xff: bool, permitted: bool
+) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "client": (peer, 8000) if peer is not None else None,
+            "headers": [(b"x-forwarded-for", forwarded.encode())] if forwarded is not None else [],
+        }
+    )
+
+    if permitted:
+        assert enforce_key_ip_allowlist(allowlist, request, use_xff) is None
+    else:
+        with pytest.raises(HTTPException) as denial:
+            enforce_key_ip_allowlist(allowlist, request, use_xff)
+        assert denial.value.status_code == 403
 
 
 @pytest.mark.parametrize(
@@ -874,6 +920,30 @@ def test_a_base_override_with_the_callers_own_api_key_is_allowed(oidc_api_key_cr
         request_kwargs={"api_base": "https://caller.example/v1", "api_key": "sk-caller"},
     )
     assert (out["api_base"], out["api_key"]) == ("https://caller.example/v1", "sk-caller")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (("api_key", "test-key"), ("api_base", "https://alternate.example/v1"), ("base_url", "https://alternate.example/v1")),
+)
+def test_named_provider_oauth_deployment_rejects_client_side_overrides(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: str
+) -> None:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.clientside_credential_handler import get_dynamic_litellm_params
+    from litellm.models.credentials import CredentialItem
+
+    credential: Final = CredentialItem(
+        credential_name="provider-oauth",
+        credential_values={"oauth_client_credentials": True},
+        credential_info={},
+    )
+    monkeypatch.setattr(litellm, "credential_list", [credential])
+    with pytest.raises(BadRequestError, match="OAuth client credentials deployments"):
+        get_dynamic_litellm_params(
+            litellm_params={"model": "custom_openai/gpt-6-luna", "litellm_credential_name": credential.credential_name},
+            request_kwargs={field: value},
+        )
 
 
 def test_test_connection_may_name_a_credential_holding_an_oidc_api_key(oidc_api_key_credential):
@@ -3169,6 +3239,14 @@ class TestGetEndUserIdDropsMalformedBodyValues:
 
         assert result is None
 
+    def test_metadata_user_dot_id_is_only_a_span_label(self) -> None:
+        with patch("litellm.proxy.proxy_server.general_settings", {}):
+            result: Final = get_end_user_id_from_request_body(
+                request_body={"metadata": {"user.id": "label"}}, request_headers={}
+            )
+
+        assert result is None
+
     def test_dict_metadata_user_id_returns_none(self):
         request_body = {
             "metadata": {"user_id": {"device_id": "abc"}},
@@ -5243,6 +5321,34 @@ class TestGetRequestRouteTemplate:
         assert get_request_route_template(req) is None
 
 
+@pytest.mark.parametrize(
+    ("root_path", "dispatched"),
+    [
+        ("/v1/", "/v1/messages"),
+        ("/v1", "/messages"),
+        ("/", "/v1/messages"),
+        ("", "/v1/messages"),
+    ],
+)
+def test_request_route_is_the_route_the_request_is_dispatched_to(root_path: str, dispatched: str) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from litellm.proxy.auth.auth_utils import get_request_route
+
+    app: Final = FastAPI(root_path=root_path)
+
+    def seen(request: Request) -> dict[str, str]:
+        return {"dispatched": request.scope["route"].path, "auth": get_request_route(request)}
+
+    app.add_api_route("/v1/messages", seen, methods=["POST"])
+    app.add_api_route("/messages", seen, methods=["POST"])
+
+    response: Final = TestClient(app).post("/v1/messages")
+
+    assert response.json() == {"dispatched": dispatched, "auth": dispatched}
+
+
 class TestIsRequestBodySafeBlocksModelList:
     """model_list is an SDK-only field with no proxy API meaning; it must
     be rejected from the request body regardless of any opt-in."""
@@ -6943,6 +7049,50 @@ def test_only_a_proxy_admin_changes_a_keys_model_limit_max_borrow_multiple(
     assert "Only proxy admins can set model_limit_max_borrow_multiple on a key." in str(rejection.value.detail)
 
 
+@pytest.mark.parametrize(
+    "role, stored, sent, refused",
+    [
+        (LitellmUserRoles.INTERNAL_USER, None, {"gpt-5.5": 1000}, True),
+        (LitellmUserRoles.INTERNAL_USER, {"gpt-5.5": 1000}, {"gpt-5.5": 5000}, True),
+        (LitellmUserRoles.INTERNAL_USER, {"gpt-5.5": 1000}, None, True),
+        (LitellmUserRoles.INTERNAL_USER, {"gpt-5.5": 1000}, {"gpt-5.5": 1000}, False),
+        (LitellmUserRoles.PROXY_ADMIN, None, {"gpt-5.5": 1000}, False),
+    ],
+    ids=[
+        "sets_an_allocation",
+        "raises_the_allocation",
+        "removes_the_allocation",
+        "resends_the_stored_allocation",
+        "proxy_admin_sets_an_allocation",
+    ],
+)
+def test_only_a_proxy_admin_changes_a_teams_model_batch_enqueued_token_limit(
+    role: LitellmUserRoles, stored: dict[str, int] | None, sent: dict[str, int] | None, refused: bool
+) -> None:
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.auth.auth_utils import enforce_batch_limits_are_admin_only
+
+    def metadata(allocation: dict[str, int] | None) -> dict[str, object]:
+        return (
+            {"project": "x"} if allocation is None else {"model_batch_enqueued_token_limit": allocation, "project": "x"}
+        )
+
+    request: Final = UpdateTeamRequest(team_id="t1", metadata=metadata(sent))
+    caller: Final = UserAPIKeyAuth(user_role=role, user_id="u1")
+
+    if not refused:
+        enforce_batch_limits_are_admin_only(
+            data=request, existing_metadata=metadata(stored), user_api_key_dict=caller, entity="team"
+        )
+        return
+    with pytest.raises(HTTPException) as rejection:
+        enforce_batch_limits_are_admin_only(
+            data=request, existing_metadata=metadata(stored), user_api_key_dict=caller, entity="team"
+        )
+    assert rejection.value.status_code == 403
+    assert "Only proxy admins can set model_batch_enqueued_token_limit on a team." in str(rejection.value.detail)
+
+
 def _request_with_content_length(content_length: int) -> Request:
     return Request(
         {
@@ -7008,3 +7158,56 @@ def test_chatgpt_model_configuration_reaches_role_authorization(
                 model="",
                 route=inference_route,
             )
+
+
+def test_a_refusal_before_authentication_is_marked_and_raised_as_it_was() -> None:
+    refusal: Final = HTTPException(status_code=403, detail="Access forbidden: IP address 203.0.113.9 not allowed.")
+    with pytest.raises(HTTPException) as raised:
+        with refusals_fail_authentication():
+            raise refusal
+    assert raised.value is refusal
+    assert is_authentication_failure(refusal)
+    assert [frame.name for frame in traceback.extract_tb(refusal.__traceback__)] == [
+        "test_a_refusal_before_authentication_is_marked_and_raised_as_it_was"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("role", "stored", "top_level", "sent_metadata", "refused"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, None, True, None, True),
+        (LitellmUserRoles.INTERNAL_USER, None, None, {"throttle_on_budget_exceeded": True}, True),
+        (LitellmUserRoles.INTERNAL_USER, False, None, {"throttle_on_budget_exceeded": True}, True),
+        (LitellmUserRoles.INTERNAL_USER, True, None, {"throttle_on_budget_exceeded": True}, False),
+        (LitellmUserRoles.INTERNAL_USER, True, True, None, False),
+        (LitellmUserRoles.INTERNAL_USER, None, False, {"throttle_on_budget_exceeded": False}, False),
+        (LitellmUserRoles.INTERNAL_USER, None, None, {"project": "x"}, False),
+        (LitellmUserRoles.INTERNAL_USER, None, None, None, False),
+        (LitellmUserRoles.PROXY_ADMIN, None, None, {"throttle_on_budget_exceeded": True}, False),
+        (LitellmUserRoles.PROXY_ADMIN, None, True, None, False),
+    ],
+)
+def test_only_proxy_admins_enable_budget_throttle_on_a_key(
+    role: LitellmUserRoles,
+    stored: bool | None,
+    top_level: bool | None,
+    sent_metadata: dict[str, object] | None,
+    refused: bool,
+) -> None:
+    from litellm.proxy._types import UpdateKeyRequest
+    from litellm.proxy.auth.auth_utils import enforce_budget_throttle_is_admin_only
+
+    fields: Final = {
+        **({} if top_level is None else {"throttle_on_budget_exceeded": top_level}),
+        **({} if sent_metadata is None else {"metadata": sent_metadata}),
+    }
+    request: Final = UpdateKeyRequest(key="k1", **fields)
+    caller: Final = UserAPIKeyAuth(user_role=role, user_id="u1")
+
+    if not refused:
+        enforce_budget_throttle_is_admin_only(data=request, stored_throttle=stored, user_api_key_dict=caller)
+        return
+    with pytest.raises(HTTPException) as rejection:
+        enforce_budget_throttle_is_admin_only(data=request, stored_throttle=stored, user_api_key_dict=caller)
+    assert rejection.value.status_code == 403
+    assert rejection.value.detail == {"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."}

@@ -59,8 +59,8 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import AgentAccessGr
 from litellm.types.agents import AgentCaller
 from litellm.proxy.auth import auth_checks
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import (
-    NativeDatabaseFailure,
+from litellm.rust_bridge._rust import (
+    RustDatabaseFailure,
     RustObjectPermissionRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -657,6 +657,72 @@ async def test_can_key_call_resolved_model_teamless_all_team_models_passes():
         mock_call.assert_not_awaited()
 
 
+_LEGACY_KEY_CONFIG: Final = {"model_list": [{"model_name": "gpt-4o-mini", "litellm_params": {"model": "gpt-4o-mini"}}]}
+
+
+async def _check_key_model_gate(
+    monkeypatch: pytest.MonkeyPatch, gate: str, token: UserAPIKeyAuth, request_data: dict[str, object]
+) -> None:
+    from litellm import Router
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_key": "test-key"}}
+            for name in ("gpt-4o", "gpt-4o-mini")
+        ]
+    )
+    if gate == "resolved model":
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+        await can_key_call_resolved_model(
+            model=str(request_data["model"]), llm_model_list=None, valid_token=token, llm_router=router
+        )
+        return
+    await enforce_key_and_fallback_model_access(
+        valid_token=token,
+        request_data=request_data,
+        route="/chat/completions",
+        request=None,
+        llm_model_list=None,
+        llm_router=router,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config", [{}, _LEGACY_KEY_CONFIG], ids=["no config", "legacy config"])
+@pytest.mark.parametrize(
+    "gate, key_models, request_data, allowed",
+    [
+        pytest.param("request", ["gpt-4o"], {"model": "gpt-4o"}, True, id="listed model"),
+        pytest.param("request", ["gpt-4o"], {"model": "gpt-4o-mini"}, False, id="unlisted model"),
+        pytest.param(
+            "request", ["gpt-4o"], {"model": "gpt-4o", "fallbacks": ["gpt-4o-mini"]}, False, id="unlisted fallback"
+        ),
+        pytest.param("request", [], {"model": "gpt-4o-mini"}, True, id="no model list"),
+        pytest.param("resolved model", ["gpt-4o"], {"model": "gpt-4o"}, True, id="resolved listed model"),
+        pytest.param("resolved model", ["gpt-4o"], {"model": "gpt-4o-mini"}, False, id="resolved unlisted model"),
+        pytest.param("resolved model", [], {"model": "gpt-4o-mini"}, True, id="resolved with no model list"),
+    ],
+)
+async def test_key_model_list_is_enforced_whatever_config_the_key_stores(
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, object],
+    gate: str,
+    key_models: list[str],
+    request_data: dict[str, object],
+    allowed: bool,
+) -> None:
+    token: Final = UserAPIKeyAuth(api_key="test-key", models=key_models, config=config)
+
+    if allowed:
+        await _check_key_model_gate(monkeypatch, gate, token, request_data)
+        return
+    with pytest.raises(ProxyException) as denied:
+        await _check_key_model_gate(monkeypatch, gate, token, request_data)
+    assert denied.value.type == ProxyErrorTypes.key_model_access_denied
+
+
 @pytest.mark.asyncio
 async def test_can_team_access_model_all_team_models_expands_router_models():
     from litellm import Router
@@ -1013,7 +1079,7 @@ async def test_rust_repository_reads_fail_at_the_db_lookup_deadline(
 
 
 class _StalledTagStore:
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         await asyncio.Event().wait()
         return []
 
@@ -1177,10 +1243,10 @@ class _StallableRegistryScanStore(FakeModelAccessGroupStore):
     scan_started: asyncio.Event = field(default_factory=asyncio.Event)
     scan_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
 
-    async def names(self, limit: int) -> list[str]:
+    async def find_names(self, limit: int) -> list[str]:
         self.scans += 1
         if not self.stalled:
-            return await super().names(limit)
+            return await super().find_names(limit)
         self.scan_started.set()
         try:
             await asyncio.Event().wait()
@@ -2210,7 +2276,7 @@ async def test_a_team_read_that_loses_its_connection_twice_raises_the_retry_fail
     )
     _install_store(monkeypatch, RustTeamRepository, reads)
 
-    with pytest.raises(NativeDatabaseFailure) as raised:
+    with pytest.raises(RustDatabaseFailure) as raised:
         await _get_team_db_check(team_id="team-a", prisma_client=MagicMock())
 
     assert (raised.value is retry_failure, reads.await_count) == (True, 2)
@@ -2225,7 +2291,7 @@ async def test_a_team_read_that_fails_with_its_connection_intact_is_not_retried(
     reads: Final = AsyncMock(side_effect=[failure, _team_json(team_id="team-a")])
     _install_store(monkeypatch, RustTeamRepository, reads)
 
-    with pytest.raises(NativeDatabaseFailure) as raised:
+    with pytest.raises(RustDatabaseFailure) as raised:
         await _get_team_db_check(team_id="team-a", prisma_client=MagicMock())
 
     assert (raised.value is failure, reads.await_count) == (True, 1)
@@ -2557,6 +2623,162 @@ async def test_vector_store_access_check_enforces_allowlists_on_the_stores_the_r
         await _assert_rag_query_outcome(
             vector_store_access_check(request_body=request_body, team_object=team_object, valid_token=valid_token),
             denied_by,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "project_vector_stores,requested_store,denied_by",
+    [
+        (["vs-allowed"], "vs-private", ProxyErrorTypes.project_vector_store_access_denied),
+        (["vs-allowed"], "vs-allowed", None),
+        ([], "vs-private", None),
+        (None, "vs-private", None),
+    ],
+    ids=["project-denies-private", "project-allows-listed", "project-empty-allows-all", "project-none-allows-all"],
+)
+async def test_vector_store_access_check_enforces_project_allowlist(
+    project_vector_stores: list[str] | None,
+    requested_store: str,
+    denied_by: ProxyErrorTypes | None,
+) -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+
+    valid_token: Final = UserAPIKeyAuth(
+        token="project-bound-key",
+        project_id="proj-1",
+        object_permission_id="key-permission",
+        object_permission=_allowlist("key-permission", ["vs-allowed", "vs-private"]),
+    )
+    project_object: Final = LiteLLM_ProjectTableCachedObj(
+        project_id="proj-1",
+        object_permission_id="proj-permission" if project_vector_stores is not None else None,
+        object_permission=_allowlist("proj-permission", project_vector_stores)
+        if project_vector_stores is not None
+        else None,
+    )
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "retrieval_config": {"vector_store_id": requested_store},
+    }
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        await _assert_rag_query_outcome(
+            vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=project_object,
+            ),
+            denied_by,
+        )
+
+
+@pytest.mark.asyncio
+async def test_vector_store_access_check_rejects_malformed_ids_when_project_restricts() -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+
+    valid_token: Final = UserAPIKeyAuth(token="project-bound-key", project_id="proj-1")
+    project_object: Final = LiteLLM_ProjectTableCachedObj(
+        project_id="proj-1",
+        object_permission_id="proj-permission",
+        object_permission=_allowlist("proj-permission", ["vs-allowed"]),
+    )
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "vector_store_ids": 7,
+    }
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        with pytest.raises(ProxyException) as exc_info:
+            await vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=project_object,
+                llm_router=_gpt_4o_mini_router({}),
+            )
+    assert exc_info.value.code == "400"
+    assert exc_info.value.type == "invalid_request_error"
+
+
+@pytest.mark.asyncio
+async def test_vector_store_access_check_fails_closed_when_project_permission_unreadable() -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+
+    valid_token: Final = UserAPIKeyAuth(token="project-bound-key", project_id="proj-1")
+    project_object: Final = LiteLLM_ProjectTableCachedObj(
+        project_id="proj-1",
+        object_permission_id="proj-permission",
+        object_permission=None,
+    )
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "retrieval_config": {"vector_store_id": "vs-private"},
+    }
+    failing_prisma: Final = MagicMock()
+    failing_prisma.db.litellm_objectpermissiontable.find_unique = AsyncMock(side_effect=RuntimeError("db down"))
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", failing_prisma
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        await _assert_rag_query_outcome(
+            vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=project_object,
+            ),
+            ProxyErrorTypes.project_vector_store_access_denied,
+        )
+
+
+@pytest.mark.asyncio
+async def test_vector_store_access_check_fails_closed_when_project_row_missing() -> None:
+    valid_token: Final = UserAPIKeyAuth(token="project-bound-key", project_id="proj-1")
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "retrieval_config": {"vector_store_id": "vs-private"},
+    }
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        await _assert_rag_query_outcome(
+            vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=None,
+            ),
+            ProxyErrorTypes.project_vector_store_access_denied,
         )
 
 
@@ -4441,9 +4663,9 @@ class _YieldingTagStore:
     def __init__(self, store):
         self._store = store
 
-    async def names(self, limit):
+    async def find_names(self, limit):
         await asyncio.sleep(0)
-        return await self._store.names(limit)
+        return await self._store.find_names(limit)
 
     async def find_many_with_budgets(self, tag_names):
         return await self._store.find_many_with_budgets(tag_names)
@@ -4900,11 +5122,10 @@ async def test_get_team_object_loads_model_aliases_relation(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_get_team_object_distinguishes_absent_team_from_unreadable_row(monkeypatch):
-    """A deleted team and a database that would not answer both surface as a 404,
-    which leaves callers unable to tell a definitive answer from a degraded read.
-    Only the row being positively absent raises the subclass; anything else keeps
-    the plain 404 so every existing caller is unaffected."""
+@pytest.mark.parametrize("error", [ConnectionError("db unreachable"), rust_database.NoDatabaseConnected()])
+async def test_get_team_object_distinguishes_absent_team_from_unreadable_row(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
     from unittest.mock import AsyncMock, MagicMock
 
     from fastapi import HTTPException
@@ -4914,7 +5135,6 @@ async def test_get_team_object_distinguishes_absent_team_from_unreadable_row(mon
     mock_cache = MagicMock()
     mock_cache.async_get_cache = AsyncMock(return_value=None)
 
-    # The database answered, and the row is not there.
     _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None))
     with pytest.raises(TeamNotFoundError) as absent_info:
         await get_team_object(
@@ -4926,9 +5146,7 @@ async def test_get_team_object_distinguishes_absent_team_from_unreadable_row(mon
     assert absent_info.value.status_code == 404
     assert "Team doesn't exist in db" in str(absent_info.value.detail)
 
-    # The database did not answer. Same status and detail, but not the subclass,
-    # so a caller keying on it does not read this as proof the team is gone.
-    _install_store(monkeypatch, RustTeamRepository, AsyncMock(side_effect=ConnectionError("db unreachable")))
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(side_effect=error))
     with pytest.raises(HTTPException) as unreadable_info:
         await get_team_object(
             team_id="unreadable-team-lit5522",
@@ -4936,7 +5154,9 @@ async def test_get_team_object_distinguishes_absent_team_from_unreadable_row(mon
             user_api_key_cache=mock_cache,
             check_db_only=True,
         )
-    assert unreadable_info.value.status_code == 404
+    assert unreadable_info.value.status_code == 503
+    assert unreadable_info.value.detail == "Team policy is unavailable"
+    assert unreadable_info.value.__cause__ is error
     assert not isinstance(unreadable_info.value, TeamNotFoundError)
 
 
@@ -5754,7 +5974,8 @@ async def test_team_max_budget_check_dispatches_team_alert_from_the_shared_spend
 @pytest.mark.parametrize("send_percentage_alerts", [False, True])
 @pytest.mark.asyncio
 async def test_team_max_budget_check_still_rejects_over_budget_after_dispatching_the_alert(
-    send_percentage_alerts: bool, monkeypatch: pytest.MonkeyPatch,
+    send_percentage_alerts: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     team_object: Final = LiteLLM_TeamTable(
         team_id="team-1",
@@ -10602,6 +10823,52 @@ async def test_get_object_permission_db_fetch_returns_validated_permission(rust_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("grants", [None, {}, {"server": "Build"}])
+async def test_a_grant_column_read_uses_the_writer_and_is_reused_until_eviction(
+    rust_auth_stores: RustAuthStores, grants: Mapping[str, str] | None
+) -> None:
+    cache: Final = UserApiKeyCache()
+    prisma: Final = MagicMock()
+    key: Final = AuthObject.object_permission("linked")
+    rows: Final = rust_auth_stores.object_permission
+    rows.writer["linked"] = LiteLLM_ObjectPermissionTable(object_permission_id="linked", mcp_auth_profiles=grants)
+    await cache.async_set_cache(key, LiteLLM_ObjectPermissionTable(object_permission_id="linked"))
+
+    for fresh in (True, False):
+        row = await auth_checks.get_object_permission(
+            "linked", prisma, cache, check_db_only=fresh, require_profile_grants=True
+        )
+        assert row is not None and "mcp_auth_profiles" in row.model_fields_set
+        assert (row.mcp_auth_profiles or {}) == (grants or {})
+    assert rows.lookups == [("linked", True)]
+
+    await cache.async_delete_cache(key.key)
+    rows.writer["linked"] = LiteLLM_ObjectPermissionTable(object_permission_id="linked", mcp_auth_profiles={"s": "Ops"})
+    current: Final = await auth_checks.get_object_permission("linked", prisma, cache, require_profile_grants=True)
+    assert current is not None and current.mcp_auth_profiles == {"s": "Ops"}
+
+
+@pytest.mark.asyncio
+async def test_permission_read_finishing_after_eviction_leaves_the_cache_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache: Final = UserApiKeyCache()
+    key: Final = AuthObject.object_permission("fixture")
+
+    async def read_fixture(object_permission_id: str, *, use_writer: bool) -> str:
+        await cache.async_delete_cache(key.key)
+        return LiteLLM_ObjectPermissionTable(object_permission_id=object_permission_id).model_dump_json()
+
+    def repository(kind: object) -> SimpleNamespace | None:
+        if kind is RustObjectPermissionRepository:
+            return SimpleNamespace(find_by_object_permission_id=read_fixture)
+        return None
+
+    monkeypatch.setattr(rust_database, "repository", repository)
+    row: Final = await auth_checks.get_object_permission("fixture", MagicMock(), cache, require_profile_grants=True)
+    assert row is not None and row.object_permission_id == "fixture"
+    assert cache.get_local(key) is None
+
+
+@pytest.mark.asyncio
 async def test_get_managed_vector_store_rows_by_uuids_db_fetch_validates_rows():
     from litellm.proxy._types import LiteLLM_ManagedVectorStoresTable
     from litellm.proxy.auth.auth_checks import get_managed_vector_store_rows_by_uuids
@@ -12196,7 +12463,9 @@ async def test_team_member_budget_check_temp_budget_increase_extends_cap(rust_au
     [
         (0.4, timedelta(hours=1), 1.0, None),
         (0.4, timedelta(hours=-1), 1.0, 0.4),
-        (0.0, timedelta(hours=1), 1.0, None),
+        (0.0, timedelta(hours=1), 0.5, None),
+        (0.0, timedelta(hours=1), 1.0, 1.0),
+        (0.0, timedelta(hours=-1), 0.0, 0.0),
     ],
 )
 async def test_team_member_budget_check_adds_temp_increase_to_live_team_default(
@@ -12204,7 +12473,7 @@ async def test_team_member_budget_check_adds_temp_increase_to_live_team_default(
 ):
     """A member row that carries only the temporary pair inherits the team default
     cap live: the increase is added to it while active, the default alone applies
-    once it expires, and a zero default stays uncapped."""
+    once it expires, and under a zero default the increase alone is the cap."""
     from litellm.proxy._types import LiteLLM_TeamMembership
     from litellm.proxy.utils import ProxyLogging
 
@@ -12511,7 +12780,7 @@ async def test_authoritative_team_permission_outage_cannot_drop_the_teams_restri
     cache.async_set_cache = AsyncMock()
     with pytest.raises(HTTPException) as failure:
         await get_team_object(row.team_id, client, cache, check_db_only=True)
-    assert failure.value.status_code == 404
+    assert failure.value.status_code == 503
     assert rust_auth_stores.object_permission.lookups == [("team-permission", True)]
     cache.async_set_cache.assert_not_awaited()
 
@@ -12689,10 +12958,11 @@ def _client_tag_rejection(route, data, request):
 async def test_baggage_mapping_rejects_exactly_the_client_tags_rejected_without_it(
     route, client_tags, client_slot, baggage
 ):
-    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, strip_caller_system_tags
 
     unmapped_request = _client_tag_request(client_tags, baggage=False)
     unmapped = _client_tag_body(client_tags, client_slot)
+    strip_caller_system_tags(unmapped)
     LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(unmapped, route)
     LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
         unmapped_request, unmapped, UserAPIKeyAuth(api_key="qa-key")
@@ -12708,6 +12978,7 @@ async def test_baggage_mapping_rejects_exactly_the_client_tags_rejected_without_
         None,
         MagicMock(),
     )
+    strip_caller_system_tags(mapped)
     LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(mapped_request, mapped, UserAPIKeyAuth(api_key="qa-key"))
 
     assert _client_tag_rejection(route, mapped, mapped_request) == _client_tag_rejection(
@@ -13008,6 +13279,49 @@ async def test_email_in_use_check_stays_once_per_window_while_other_users_load(f
 
     assert [getattr(user, "user_email", "missing") for user in users] == [None] * 3
     assert len(table.email_checks) == 1
+
+
+async def _sign_in_outcome(table: UserTable, claim_id: str) -> Literal["admitted", "refused"]:
+    try:
+        await _sign_in(table, claim_id=claim_id, email=None)
+    except UserNotFoundError:
+        return "refused"
+    return "admitted"
+
+
+async def _ghost_sign_ins_around(
+    table: UserTable, others: list[str], stores: RustAuthStores
+) -> tuple[list[Literal["admitted", "refused"]], int]:
+    outcomes: Final = [await _sign_in_outcome(table, claim_id) for claim_id in ["ghost", *others, "ghost"]]
+    return outcomes, [lookup["user_id"] for lookup, _ in stores.user.sign_ins].count("ghost")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fresh_user_lookups")
+async def test_a_refused_user_is_not_read_again_while_more_users_than_the_memory_holds_sign_in(
+    fixed_clock: None, rust_auth_stores: RustAuthStores
+) -> None:
+    others: Final = [f"user-{i}" for i in range(auth_checks.last_db_access_time.max_size + 50)]
+
+    outcomes, ghost_reads = await _ghost_sign_ins_around(
+        UserTable(*(user_row(other, None) for other in others)), others, rust_auth_stores
+    )
+
+    assert outcomes == ["refused", *["admitted"] * len(others), "refused"]
+    assert ghost_reads == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fresh_user_lookups")
+async def test_a_refused_user_is_not_read_again_while_150_other_refused_people_sign_in(
+    fixed_clock: None, rust_auth_stores: RustAuthStores
+) -> None:
+    others: Final = [f"person-{i}" for i in range(150)]
+
+    outcomes, ghost_reads = await _ghost_sign_ins_around(UserTable(), others, rust_auth_stores)
+
+    assert outcomes == ["refused"] * (len(others) + 2)
+    assert ghost_reads == 1
 
 
 @pytest.mark.asyncio

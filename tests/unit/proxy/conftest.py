@@ -10,6 +10,7 @@ import sys
 import tempfile
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from types import ModuleType
 from typing import Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -103,9 +104,7 @@ def setup_and_teardown():
 
 def pytest_collection_modifyitems(config, items):
     # Separate tests in 'test_amazing_proxy_custom_logger.py' and other tests
-    custom_logger_tests = [
-        item for item in items if "custom_logger" in item.parent.name
-    ]
+    custom_logger_tests = [item for item in items if "custom_logger" in item.parent.name]
     other_tests = [item for item in items if "custom_logger" not in item.parent.name]
 
     # Sort tests based on their names
@@ -130,9 +129,7 @@ def pytest_runtest_setup(item):
     from litellm.proxy import proxy_server
 
     item.stash[_proxy_module_globals_snapshot] = {
-        name: vars(proxy_server)[name]
-        for name in _PROXY_MODULE_GLOBALS_TO_ISOLATE
-        if name in vars(proxy_server)
+        name: vars(proxy_server)[name] for name in _PROXY_MODULE_GLOBALS_TO_ISOLATE if name in vars(proxy_server)
     }
     yield
 
@@ -246,9 +243,7 @@ def build_cache_config(enable_cache: bool = True) -> Optional[Dict]:
     return {"cache": True, "cache_params": cache_params}
 
 
-def build_minimal_proxy_config(
-    database_url: Optional[str] = None, **init_options
-) -> Dict:
+def build_minimal_proxy_config(database_url: Optional[str] = None, **init_options) -> Dict:
     """
     Build a minimal proxy configuration YAML.
 
@@ -277,9 +272,7 @@ def build_minimal_proxy_config(
         config["litellm_settings"].update(cache_config)
 
     if init_options.get("success_callback") is not None:
-        config["litellm_settings"]["success_callback"] = init_options[
-            "success_callback"
-        ]
+        config["litellm_settings"]["success_callback"] = init_options["success_callback"]
 
     excluded_keys = {
         "master_key",
@@ -295,9 +288,7 @@ def build_minimal_proxy_config(
     return config
 
 
-def set_proxy_environment_variables(
-    monkeypatch, database_url: Optional[str] = None
-) -> None:
+def set_proxy_environment_variables(monkeypatch, database_url: Optional[str] = None) -> None:
     """
     Set environment variables for database and Redis.
 
@@ -318,9 +309,7 @@ def set_proxy_environment_variables(
             monkeypatch.setenv("REDIS_PASSWORD", redis_password)
 
 
-def create_proxy_test_client(
-    monkeypatch, database_url: Optional[str] = None, **init_options
-) -> TestClient:
+def create_proxy_test_client(monkeypatch, database_url: Optional[str] = None, **init_options) -> TestClient:
     """
     Create a proxy TestClient with optional database and Redis cache configuration.
 
@@ -346,18 +335,14 @@ def create_proxy_test_client(
     monkeypatch.setattr(app.router, "lifespan_context", _PROXY_APP_LIFESPAN)
 
     filepath = os.path.dirname(os.path.abspath(__file__))
-    default_config_fp = os.path.join(
-        filepath, "test_configs", "test_config_hosted_vllm_embedding.yaml"
-    )
+    default_config_fp = os.path.join(filepath, "test_configs", "test_config_hosted_vllm_embedding.yaml")
 
     enable_cache = init_options.get("enable_cache", True)
     needs_redis = enable_cache and os.getenv("REDIS_HOST") is not None
     needs_db = (database_url or os.getenv("DATABASE_URL")) is not None
 
     if not os.path.exists(default_config_fp) or needs_redis or needs_db:
-        minimal_config = build_minimal_proxy_config(
-            database_url=database_url, **init_options
-        )
+        minimal_config = build_minimal_proxy_config(database_url=database_url, **init_options)
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
             yaml.dump(minimal_config, f)
@@ -381,6 +366,79 @@ def fresh_agent_read_through(monkeypatch):
     )
     monkeypatch.setattr(registry_read_through, "agent_registry_read_through", read_through)
     return read_through
+
+
+@pytest.fixture
+def fresh_vector_store_read_throughs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.common_utils import registry_read_through
+
+    index_table_reload: Final = registry_read_through.ThrottledTableReload(
+        reload=registry_read_through._reload_vector_store_indexes
+    )
+    store_read_through: Final = registry_read_through.RegistryReadThrough(
+        resync=registry_read_through._resync_vector_stores,
+        is_loaded=registry_read_through._vector_store_is_loaded,
+    )
+    monkeypatch.setattr(registry_read_through, "vector_store_index_table_reload", index_table_reload)
+    monkeypatch.setattr(registry_read_through, "vector_store_registry_read_through", store_read_through)
+    monkeypatch.setattr(litellm, "vector_store_index_registry", None)
+    monkeypatch.setattr(litellm, "vector_store_registry", None)
+
+
+class FakeVectorStoreIndexRow:
+    def __init__(self, index_name: str, vector_store_name: str = "config-vector-store") -> None:
+        self.index_name: Final = index_name
+        self.vector_store_name: Final = vector_store_name
+
+    def model_dump(self) -> dict[str, object]:
+        return dict(self)
+
+    def __iter__(self) -> Iterator[tuple[str, object]]:
+        return iter(
+            {
+                "id": f"{self.index_name}-id",
+                "index_name": self.index_name,
+                "litellm_params": {"vector_store_index": "physical-index", "vector_store_name": self.vector_store_name},
+                "index_info": None,
+                "created_at": None,
+                "created_by": None,
+                "updated_at": None,
+                "updated_by": None,
+            }.items()
+        )
+
+
+class FakeVectorStoreRow:
+    def __init__(
+        self,
+        vector_store_name: str,
+        custom_llm_provider: str,
+        litellm_params: dict[str, str],
+        vector_store_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> None:
+        self.vector_store_name: Final = vector_store_name
+        self.custom_llm_provider: Final = custom_llm_provider
+        self.litellm_params: Final = litellm_params
+        self.vector_store_id: Final = vector_store_id or f"{vector_store_name}-id"
+        self.created_at: Final = created_at
+
+    def __iter__(self) -> Iterator[tuple[str, object]]:
+        return iter(
+            {
+                "vector_store_id": self.vector_store_id,
+                "custom_llm_provider": self.custom_llm_provider,
+                "vector_store_name": self.vector_store_name,
+                "vector_store_description": None,
+                "vector_store_metadata": None,
+                "created_at": self.created_at,
+                "updated_at": None,
+                "litellm_credential_name": None,
+                "litellm_params": dict(self.litellm_params),
+                "team_id": None,
+                "user_id": None,
+            }.items()
+        )
 
 
 TOKEN_COUNT_LOG_FIELDS: Final = (
@@ -436,7 +494,9 @@ def postgres_span_names() -> Iterator[Callable[[], Awaitable[tuple[str, ...]]]]:
 @pytest.fixture
 def fips_openssl(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_hashlib, "get_fips_mode", lambda: 1)
-    monkeypatch.setattr(_hashlib, "scrypt", MagicMock(side_effect=ValueError("[digital envelope routines] unsupported")))
+    monkeypatch.setattr(
+        _hashlib, "scrypt", MagicMock(side_effect=ValueError("[digital envelope routines] unsupported"))
+    )
     monkeypatch.setattr("litellm.proxy.common_utils.encrypt_decrypt_utils._FIPS_PROPERTIES", None)
 
 

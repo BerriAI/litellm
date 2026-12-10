@@ -1,15 +1,30 @@
+from __future__ import annotations
+
 import inspect
+import json
 import time
 import types
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Literal, Optional, cast
+from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 import httpx
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
+    from openai.types.beta.assistant_deleted import AssistantDeleted
 
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
+    from litellm.types.llms.openai import (
+        Assistant,
+        AssistantEventHandler,
+        AssistantStreamManager,
+        AssistantToolParam,
+        AsyncAssistantEventHandler,
+        AsyncAssistantStreamManager,
+        OpenAICreateThreadParamsMessage,
+        OpenAIMessage,
+        Run,
+    )
 
 import openai
 from openai import AsyncOpenAI, AsyncStream, Omit, OpenAI, Stream
@@ -20,7 +35,6 @@ from openai._models import construct_type
 from openai._types import RequestOptions
 from openai.pagination import SyncCursorPage
 from openai.types import CreateEmbeddingResponse
-from openai.types.beta.assistant_deleted import AssistantDeleted
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.file_deleted import FileDeleted
 from pydantic import BaseModel, InstanceOf, TypeAdapter, ValidationError
@@ -32,12 +46,20 @@ from litellm._logging import WarningLogger, verbose_logger
 from litellm.constants import DEFAULT_MAX_RETRIES
 from litellm.exceptions import UnsupportedParamsError
 from litellm.files.types import FileContentStreamingResult
+from litellm.images.streaming import (
+    ImageStream,
+    image_generation_stream_requested,
+    openai_image_generation_async_stream,
+    openai_image_generation_stream,
+)
+from litellm.litellm_core_utils.audio_utils.transcription_streaming import litellm_exception_mapper
 from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
     run_chat_completion_agentic_hooks,
 )
 from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.litellm_core_utils.logging_utils import (
     speech_create_params,
     speech_request_body,
@@ -60,9 +82,10 @@ from litellm.utils import (
     get_base_model_from_metadata,
 )
 
+from ...types.llms import openai as openai_types
 from ...types.llms.openai import *
 from ..base import BaseLLM
-from .chat.gpt_reasoning_transformation import OpenAIGPT5Config
+from .chat.gpt_reasoning_transformation import OpenAIGPT5Config, is_chat_latest_name
 from .chat.gpt_transformation import (
     OpenAIGPTConfig,
     OpenAIUnknownModelConfig,
@@ -72,11 +95,13 @@ from .chat.o_series_transformation import OpenAIOSeriesConfig
 from .common_utils import (
     BaseOpenAILLM,
     OpenAIError,
+    asend_create_without_duplicates,
     build_output_token_limit_response,
     drop_params_from_unprocessable_entity_error,
     is_openai_backed_api_base,
     is_output_token_limit_error,
     model_dump_provider_response,
+    send_create_without_duplicates,
     upstream_error_response,
 )
 from .speech_usage_stream import speech_response_with_usage, with_usage_stream
@@ -128,7 +153,7 @@ class MistralEmbeddingConfig:
             "encoding_format",
         ]
 
-    def map_openai_params(self, non_default_params: dict, optional_params: dict):
+    def map_openai_params(self, non_default_params: Mapping[str, object], optional_params: dict[str, object]):
         for param, value in non_default_params.items():
             if param == "encoding_format":
                 optional_params["encoding_format"] = value
@@ -180,17 +205,17 @@ class OpenAIConfig(BaseConfig):
     def __init__(
         self,
         frequency_penalty: int | None = None,
-        function_call: str | dict | None = None,
-        functions: list | None = None,
-        logit_bias: dict | None = None,
+        function_call: str | Mapping[str, object] | None = None,
+        functions: Sequence[object] | None = None,
+        logit_bias: Mapping[str, object] | None = None,
         max_completion_tokens: int | None = None,
         max_tokens: int | None = None,
         n: int | None = None,
         presence_penalty: int | None = None,
-        stop: str | list | None = None,
+        stop: str | Sequence[object] | None = None,
         temperature: int | None = None,
         top_p: int | None = None,
-        response_format: dict | None = None,
+        response_format: Mapping[str, object] | None = None,
     ) -> None:
         locals_: Final[Mapping[str, object]] = types.MappingProxyType(locals().copy())
         for key, value in locals_.items():
@@ -201,7 +226,7 @@ class OpenAIConfig(BaseConfig):
     def get_config(cls):
         return super().get_config()
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         This function returns the list
         of supported openai parameters for a given OpenAI Model
@@ -218,7 +243,7 @@ class OpenAIConfig(BaseConfig):
         """
         if openaiOSeriesConfig.is_model_o_series_model(model=model):
             return openaiOSeriesConfig.get_supported_openai_params(model=model)
-        elif openAIGPT5Config.is_model_gpt_5_model(model=model):
+        elif self._routes_to_gpt_5_config(model):
             return openAIGPT5Config.get_supported_openai_params(model=model)
         elif litellm.openAIGPTAudioConfig.is_model_gpt_audio_model(model=model):
             return litellm.openAIGPTAudioConfig.get_supported_openai_params(model=model)
@@ -238,12 +263,24 @@ class OpenAIConfig(BaseConfig):
             messages, model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, model_info=model_info
         )
 
+    def config_for_openai_compatible_provider(self, model: str) -> OpenAIConfig | OpenAIGPTConfig:
+        if is_chat_latest_name(model):
+            return self._gpt_config_for_model(model)
+        return self
+
+    def _routes_to_gpt_5_config(self, model: str) -> bool:
+        if type(self) is OpenAIConfig:
+            return openAIGPT5Config.is_openai_gpt_5_model(model)
+        return not is_chat_latest_name(model) and openAIGPT5Config.is_model_gpt_5_model(model=model)
+
     def _gpt_config_for_model(self, model: str) -> OpenAIGPTConfig:
         if type(self) is OpenAIConfig and not OpenAIGPTConfig.is_openai_catalog_model(model):
             return OpenAIUnknownModelConfig()
         return litellm.openAIGPTConfig
 
-    def _map_openai_params(self, non_default_params: dict, optional_params: dict, model: str) -> dict:
+    def _map_openai_params(
+        self, non_default_params: Mapping[str, object], optional_params: dict[str, object], model: str
+    ) -> dict[str, object]:
         supported_openai_params: Final = self.get_supported_openai_params(model)
         for param, value in non_default_params.items():
             if param in supported_openai_params:
@@ -262,12 +299,14 @@ class OpenAIConfig(BaseConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
         *,
         reasoning_drop_logger: WarningLogger = verbose_logger,
+        declared_reasoning_efforts: Collection[str] | None = None,
+        allowed_openai_params: Collection[str] = (),
     ) -> dict:
         """ """
         if openaiOSeriesConfig.is_model_o_series_model(model=model):
@@ -276,8 +315,11 @@ class OpenAIConfig(BaseConfig):
                 optional_params=optional_params,
                 model=model,
                 drop_params=drop_params,
+                declared_reasoning_efforts=declared_reasoning_efforts,
+                allowed_openai_params=allowed_openai_params,
+                reasoning_drop_logger=reasoning_drop_logger,
             )
-        elif openAIGPT5Config.is_model_gpt_5_model(model=model):
+        elif self._routes_to_gpt_5_config(model):
             return openAIGPT5Config.map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
@@ -307,16 +349,22 @@ class OpenAIConfig(BaseConfig):
             headers=headers,
         )
 
+    def _transform_chat_request_params(
+        self, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return optional_params
+
     def transform_request(
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
+    ) -> dict[str, object]:
         messages = self._transform_messages(messages=messages, model=model)
-        return {"model": model, "messages": messages, **optional_params}
+        request_params: Final = self._transform_chat_request_params(optional_params, litellm_params)
+        return {"model": model, "messages": messages, **request_params}
 
     def transform_response(
         self,
@@ -324,11 +372,11 @@ class OpenAIConfig(BaseConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: dict[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        encoding: "Tokenizer | None",
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        encoding: Tokenizer | None,
         api_key: str | None = None,
         json_mode: bool | None = None,
     ) -> ModelResponse:
@@ -337,7 +385,7 @@ class OpenAIConfig(BaseConfig):
         final_response_obj: Final = cast(
             ModelResponse,
             convert_to_model_response_object(
-                response_object=raw_response.json(),
+                response_object=decoded_json(raw_response),
                 model_response_object=model_response,
                 hidden_params={"headers": raw_response.headers},
                 _response_headers=dict(raw_response.headers),
@@ -351,8 +399,8 @@ class OpenAIConfig(BaseConfig):
         headers: dict,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict:
@@ -366,7 +414,7 @@ class OpenAIConfig(BaseConfig):
         streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
         sync_stream: bool,
         json_mode: bool | None = False,
-    ) -> "OpenAIChatCompletionResponseIterator":
+    ) -> OpenAIChatCompletionResponseIterator:
         return OpenAIChatCompletionResponseIterator(
             streaming_response=streaming_response,
             sync_stream=sync_stream,
@@ -385,8 +433,10 @@ class OpenAIChatCompletionResponseIterator(BaseModelResponseIterator):
             raise e
 
 
-_EXTRA_HEADERS_ADAPTER: Final = TypeAdapter(dict[str, str | InstanceOf[Omit]] | None)
-_EXTRA_QUERY_ADAPTER: Final = TypeAdapter(dict[str, object] | None)
+_EXTRA_HEADERS_ADAPTER: Final = TypeAdapter[dict[str, str | InstanceOf[Omit]] | None](
+    dict[str, str | InstanceOf[Omit]] | None
+)
+_EXTRA_QUERY_ADAPTER: Final = TypeAdapter[dict[str, object] | None](dict[str, object] | None)
 _NO_EXTRA_HEADERS: Final[Mapping[str, str | Omit]] = types.MappingProxyType({})
 _SDK_OPTION_KEYS: Final = frozenset(("extra_headers", "extra_query", "extra_body"))
 _CLIENT_API_KEY_ONLY_AUTH: Final[Mapping[str, Mapping[str, bool]]] = (
@@ -478,13 +528,13 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         max_retries: int | None = DEFAULT_MAX_RETRIES,
         organization: str | None = None,
         client: OpenAI | AsyncOpenAI | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> OpenAI | AsyncOpenAI | None:
         workload_identity_config: Final = resolve_openai_workload_identity_config(
             api_key=api_key, api_base=api_base, litellm_params=litellm_params
         )
-        client_initialization_params: Final[dict] = locals()
+        client_initialization_params: Final[dict[str, object]] = locals()
         if client is None:
             if not isinstance(max_retries, int):
                 raise OpenAIError(
@@ -571,7 +621,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         max_retries: int | None = DEFAULT_MAX_RETRIES,
         organization: str | None = None,
         client: OpenAI | AsyncOpenAI | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> OpenAI | AsyncOpenAI | None:
         return self._get_openai_client(
@@ -591,7 +641,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
     async def make_openai_chat_completion_request(
         self,
         openai_aclient: AsyncOpenAI,
-        data: dict,
+        data: Mapping[str, object],
         timeout: float | httpx.Timeout,
         logging_obj: LiteLLMLoggingObj,
     ) -> tuple[dict, BaseModel]:
@@ -647,7 +697,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
     def make_sync_openai_chat_completion_request(
         self,
         openai_client: OpenAI,
-        data: dict,
+        data: Mapping[str, object],
         timeout: float | httpx.Timeout,
         logging_obj: LiteLLMLoggingObj,
     ) -> tuple[dict, BaseModel]:
@@ -704,8 +754,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         self,
         response: object,
         model: str,
-        messages: list[dict],
-        optional_params: dict,
+        messages: list[dict[str, object]],
+        optional_params: dict[str, object],
         logging_obj: LiteLLMLoggingObj,
         stream: bool,
         litellm_params: dict,
@@ -741,7 +791,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
         model: str,
-        stream_options: dict | None = None,
+        stream_options: Mapping[str, object] | None = None,
     ) -> CustomStreamWrapper:
         completion_stream: Final = MockResponseIterator(model_response=response)
         streaming_response: Final = CustomStreamWrapper(
@@ -759,25 +809,25 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         model_response: ModelResponse,
         timeout: float | httpx.Timeout,
         optional_params: dict,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
         logging_obj: LiteLLMLoggingObj,
         model: str | None = None,
-        messages: list | None = None,
-        print_verbose: Callable | None = None,
+        messages: list[AllMessageValues] | None = None,
+        print_verbose: Callable[[str], object] | None = None,
         api_key: str | None = None,
         api_base: str | None = None,
         api_version: str | None = None,
         dynamic_params: bool | None = None,
         azure_ad_token: str | None = None,
         acompletion: bool = False,
-        logger_fn=None,
+        logger_fn: object = None,
         headers: dict | None = None,
         custom_prompt_dict: dict = {},
         client=None,
         organization: str | None = None,
         custom_llm_provider: str | None = None,
         drop_params: bool | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
     ):
         super().completion(shared_session=shared_session)
         try:
@@ -1008,8 +1058,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
     async def acompletion(
         self,
         messages: list,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         provider_config: BaseConfig,
         model: str,
         model_response: ModelResponse,
@@ -1019,13 +1069,13 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         api_base: str | None = None,
         api_version: str | None = None,
         organization: str | None = None,
-        client=None,
+        client: OpenAI | AsyncOpenAI | None = None,
         max_retries=None,
-        headers=None,
+        headers: dict[str, object] | None = None,
         drop_params: bool | None = None,
-        stream_options: dict | None = None,
+        stream_options: Mapping[str, object] | None = None,
         fake_stream: bool = False,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
     ):
         response = None
         data = await provider_config.async_transform_request(
@@ -1132,7 +1182,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
 
     def streaming(
         self,
-        logging_obj,
+        logging_obj: LiteLLMLoggingObj,
         timeout: float | httpx.Timeout,
         data: dict,
         model: str,
@@ -1140,10 +1190,10 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         api_base: str | None = None,
         api_version: str | None = None,
         organization: str | None = None,
-        client=None,
+        client: OpenAI | AsyncOpenAI | None = None,
         max_retries=None,
-        headers=None,
-        stream_options: dict | None = None,
+        headers: dict[str, object] | None = None,
+        stream_options: Mapping[str, object] | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ):
         data["stream"] = True
@@ -1192,9 +1242,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
     async def async_streaming(
         self,
         timeout: float | httpx.Timeout,
-        messages: list,
-        optional_params: dict,
-        litellm_params: dict,
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         provider_config: BaseConfig,
         model: str,
         logging_obj: LiteLLMLoggingObj,
@@ -1202,12 +1252,12 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         api_base: str | None = None,
         api_version: str | None = None,
         organization: str | None = None,
-        client=None,
+        client: OpenAI | AsyncOpenAI | None = None,
         max_retries=None,
-        headers=None,
+        headers: dict[str, object] | None = None,
         drop_params: bool | None = None,
-        stream_options: dict | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        stream_options: Mapping[str, object] | None = None,
+        shared_session: ClientSession | None = None,
     ):
         response = None
         data = await provider_config.async_transform_request(
@@ -1310,7 +1360,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                             body=exception_body,
                         )
 
-    def get_stream_options(self, stream_options: dict | None, api_base: str | None) -> dict:
+    def get_stream_options(
+        self, stream_options: Mapping[str, object] | None, api_base: str | None
+    ) -> dict[str, object]:
         """
         Pass `stream_options` to the data dict for OpenAI requests
         """
@@ -1357,7 +1409,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
 
     async def aembedding(
         self,
-        input: list,
+        input: Sequence[object],
         data: dict,
         model_response: EmbeddingResponse,
         timeout: float,
@@ -1365,8 +1417,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         api_key: str | None = None,
         api_base: str | None = None,
         client: AsyncOpenAI | None = None,
-        max_retries=None,
-        shared_session: Optional["ClientSession"] = None,
+        max_retries: int | None = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ):
         try:
@@ -1438,15 +1490,15 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         model: str,
         input: list,
         timeout: float,
-        logging_obj,
+        logging_obj: LiteLLMLoggingObj,
         model_response: EmbeddingResponse,
-        optional_params: dict,
+        optional_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
         client=None,
-        aembedding=None,
+        aembedding: bool | None = None,
         max_retries: int | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> EmbeddingResponse:
         super().embedding()
@@ -1531,16 +1583,16 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
     async def aimage_generation(
         self,
         prompt: str,
-        data: dict,
+        data: Mapping[str, Any],
         model_response: ModelResponse,
         timeout: float,
         logging_obj: LiteLLMLoggingObj,
         api_key: str | None = None,
         api_base: str | None = None,
-        client=None,
-        max_retries=None,
+        client: OpenAI | AsyncOpenAI | None = None,
+        max_retries: int | None = None,
         organization: str | None = None,
-        headers: dict | None = None,
+        headers: Mapping[str, object] | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ):
         try:
@@ -1567,10 +1619,19 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             )
 
             request_data: Final = {**data, "extra_headers": headers} if headers else data
+            streams: Final = image_generation_stream_requested(data.get("stream"), data.get("extra_body"))
             raw_response: Final = await openai_aclient.images.with_raw_response.generate(
-                **request_data, timeout=timeout
+                **({**request_data, "stream": True} if streams else request_data), timeout=timeout
             )
-            stringified_response: Final = raw_response.parse().model_dump()
+            if streams:
+                async_stream: Final = openai_image_generation_async_stream(
+                    raw_response, logging_obj, litellm_exception_mapper(logging_obj.model_call_details)
+                )
+                if async_stream is not None:
+                    return async_stream
+            stringified_response: Final = (
+                json.loads(await raw_response.http_response.aread()) if streams else raw_response.parse().model_dump()
+            )
             ## LOGGING
             logging_obj.post_call(
                 input=prompt,
@@ -1599,17 +1660,17 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         model: str | None,
         prompt: str,
         timeout: float,
-        optional_params: dict,
+        optional_params: Mapping[str, object],
         logging_obj: LiteLLMLoggingObj,
         api_key: str | None = None,
         api_base: str | None = None,
         model_response: ImageResponse | None = None,
-        client=None,
-        aimg_generation=None,
+        client: OpenAI | AsyncOpenAI | None = None,
+        aimg_generation: bool | None = None,
         organization: str | None = None,
-        headers: dict | None = None,
+        headers: Mapping[str, object] | None = None,
         litellm_params: Mapping[str, object] | None = None,
-    ) -> ImageResponse:
+    ) -> ImageResponse | ImageStream:
         data = {}
         try:
             data = {"model": model, "prompt": prompt, **optional_params}
@@ -1658,9 +1719,19 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
 
             ## COMPLETION CALL
             request_data: Final = {**data, "extra_headers": headers} if headers else data
-            raw_response: Final = openai_client.images.with_raw_response.generate(**request_data, timeout=timeout)
-
-            response: Final = raw_response.parse().model_dump()
+            streams: Final = image_generation_stream_requested(data.get("stream"), data.get("extra_body"))
+            raw_response: Final = openai_client.images.with_raw_response.generate(
+                **({**request_data, "stream": True} if streams else request_data), timeout=timeout
+            )
+            if streams:
+                sync_stream: Final = openai_image_generation_stream(
+                    raw_response, logging_obj, litellm_exception_mapper(logging_obj.model_call_details)
+                )
+                if sync_stream is not None:
+                    return sync_stream
+            response: Final = (
+                json.loads(raw_response.http_response.read()) if streams else raw_response.parse().model_dump()
+            )
             ## LOGGING
             logging_obj.post_call(
                 input=prompt,
@@ -1715,8 +1786,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         timeout: float | httpx.Timeout,
         logging_obj: LiteLLMLoggingObj,
         aspeech: bool | None = None,
-        client=None,
-        shared_session: Optional["ClientSession"] = None,
+        client: OpenAI | AsyncOpenAI | None = None,
+        shared_session: ClientSession | None = None,
         stream: bool = False,
         litellm_params: Mapping[str, object] | None = None,
     ) -> HttpxBinaryResponseContent:
@@ -1783,8 +1854,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         max_retries: int,
         timeout: float | httpx.Timeout,
         logging_obj: LiteLLMLoggingObj,
-        client=None,
-        shared_session: Optional["ClientSession"] = None,
+        client: OpenAI | AsyncOpenAI | None = None,
+        shared_session: ClientSession | None = None,
         stream: bool = False,
         litellm_params: Mapping[str, object] | None = None,
     ) -> HttpxBinaryResponseContent:
@@ -1872,7 +1943,9 @@ class OpenAIFilesAPI(BaseLLM):
         create_file_data: CreateFileRequest,
         openai_client: AsyncOpenAI,
     ) -> OpenAIFileObject:
-        response: Final = await openai_client.files.create(**create_file_data)
+        response: Final = await asend_create_without_duplicates(
+            openai_client, create_file_data, lambda client, request: client.files.create(**request)
+        )
         return OpenAIFileObject.model_validate(response.model_dump())
 
     def create_file(
@@ -1908,7 +1981,9 @@ class OpenAIFilesAPI(BaseLLM):
                     "OpenAI client is not an instance of AsyncOpenAI. Make sure you passed an AsyncOpenAI client."
                 )
             return self.acreate_file(create_file_data=create_file_data, openai_client=openai_client)
-        response: Final = cast(OpenAI, openai_client).files.create(**create_file_data)
+        response: Final = send_create_without_duplicates(
+            cast(OpenAI, openai_client), create_file_data, lambda client, request: client.files.create(**request)
+        )
         return OpenAIFileObject.model_validate(response.model_dump())
 
     async def afile_content(
@@ -2255,7 +2330,9 @@ class OpenAIBatchesAPI(BaseLLM):
         create_batch_data: CreateBatchRequest,
         openai_client: AsyncOpenAI,
     ) -> LiteLLMBatch:
-        response: Final = await openai_client.batches.create(**create_batch_data)
+        response: Final = await asend_create_without_duplicates(
+            openai_client, create_batch_data, lambda client, request: client.batches.create(**request)
+        )
         return LiteLLMBatch.model_validate(response.model_dump())
 
     def create_batch(
@@ -2291,7 +2368,9 @@ class OpenAIBatchesAPI(BaseLLM):
                     "OpenAI client is not an instance of AsyncOpenAI. Make sure you passed an AsyncOpenAI client."
                 )
             return self.acreate_batch(create_batch_data=create_batch_data, openai_client=openai_client)
-        response: Final = cast(OpenAI, openai_client).batches.create(**create_batch_data)
+        response: Final = send_create_without_duplicates(
+            cast(OpenAI, openai_client), create_batch_data, lambda client, request: client.batches.create(**request)
+        )
 
         return LiteLLMBatch.model_validate(response.model_dump())
 
@@ -2568,7 +2647,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         max_retries: int | None,
         organization: str | None,
         client=None,
-        aget_assistants=None,
+        aget_assistants: bool | None = None,
         order: str | None = "desc",
         limit: int | None = 20,
         before: str | None = None,
@@ -2646,7 +2725,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         organization: str | None,
         create_assistant_data: dict,
         client=None,
-        async_create_assistants=None,
+        async_create_assistants: bool | None = None,
         *,
         litellm_params: Mapping[str, object] | None = None,
     ):
@@ -2710,7 +2789,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         organization: str | None,
         assistant_id: str,
         client=None,
-        async_delete_assistants=None,
+        async_delete_assistants: bool | None = None,
         *,
         litellm_params: Mapping[str, object] | None = None,
     ):
@@ -2771,9 +2850,9 @@ class OpenAIAssistantsAPI(BaseLLM):
         response_obj: OpenAIMessage | None = None
         if getattr(thread_message, "status", None) is None:
             thread_message.status = "completed"
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         else:
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         return response_obj
 
     # fmt: off
@@ -2782,7 +2861,7 @@ class OpenAIAssistantsAPI(BaseLLM):
     def add_message(
         self, 
         thread_id: str,
-        message_data: dict,
+        message_data: dict[str, object],
         api_key: str | None,
         api_base: str | None,
         timeout: float | httpx.Timeout,
@@ -2799,7 +2878,7 @@ class OpenAIAssistantsAPI(BaseLLM):
     def add_message(
         self, 
         thread_id: str,
-        message_data: dict,
+        message_data: dict[str, object],
         api_key: str | None,
         api_base: str | None,
         timeout: float | httpx.Timeout,
@@ -2858,9 +2937,9 @@ class OpenAIAssistantsAPI(BaseLLM):
         response_obj: OpenAIMessage | None = None
         if getattr(thread_message, "status", None) is None:
             thread_message.status = "completed"
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         else:
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         return response_obj
 
     async def async_get_messages(
@@ -2934,7 +3013,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         max_retries: int | None,
         organization: str | None,
         client=None,
-        aget_messages=None,
+        aget_messages: bool | None = None,
         *,
         litellm_params: Mapping[str, object] | None = None,
     ):
@@ -2967,7 +3046,7 @@ class OpenAIAssistantsAPI(BaseLLM):
 
     async def async_create_thread(
         self,
-        metadata: dict | None,
+        metadata: Mapping[str, object] | None,
         api_key: str | None,
         api_base: str | None,
         timeout: float | httpx.Timeout,
@@ -3008,7 +3087,7 @@ class OpenAIAssistantsAPI(BaseLLM):
     @overload
     def create_thread(
         self, 
-        metadata: dict | None,
+        metadata: Mapping[str, object] | None,
         api_key: str | None,
         api_base: str | None,
         timeout: float | httpx.Timeout,
@@ -3025,7 +3104,7 @@ class OpenAIAssistantsAPI(BaseLLM):
     @overload
     def create_thread(
         self, 
-        metadata: dict | None,
+        metadata: Mapping[str, object] | None,
         api_key: str | None,
         api_base: str | None,
         timeout: float | httpx.Timeout,
@@ -3043,7 +3122,7 @@ class OpenAIAssistantsAPI(BaseLLM):
 
     def create_thread(
         self,
-        metadata: dict | None,
+        metadata: Mapping[str, object] | None,
         api_key: str | None,
         api_base: str | None,
         timeout: float | httpx.Timeout,
@@ -3051,7 +3130,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         organization: str | None,
         messages: Iterable[OpenAICreateThreadParamsMessage] | None,
         client=None,
-        acreate_thread=None,
+        acreate_thread: bool | None = None,
         *,
         litellm_params: Mapping[str, object] | None = None,
     ):
@@ -3178,7 +3257,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         max_retries: int | None,
         organization: str | None,
         client=None,
-        aget_thread=None,
+        aget_thread: bool | None = None,
         *,
         litellm_params: Mapping[str, object] | None = None,
     ):
@@ -3265,7 +3344,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         assistant_id: str,
         additional_instructions: str | None,
         instructions: str | None,
-        metadata: dict | None,
+        metadata: dict[str, str] | None,
         model: str | None,
         tools: Iterable[AssistantToolParam] | None,
         event_handler: AssistantEventHandler | None,
@@ -3335,7 +3414,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         assistant_id: str,
         additional_instructions: str | None,
         instructions: str | None,
-        metadata: dict | None,
+        metadata: dict[str, str] | None,
         model: str | None,
         stream: bool | None,
         tools: Iterable[AssistantToolParam] | None,
@@ -3344,7 +3423,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         organization: str | None,
-        client,
+        client: object,
         arun_thread: Literal[True], 
         event_handler: AssistantEventHandler | None,
         *,
@@ -3359,7 +3438,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         assistant_id: str,
         additional_instructions: str | None,
         instructions: str | None,
-        metadata: dict | None,
+        metadata: dict[str, str] | None,
         model: str | None,
         stream: bool | None,
         tools: Iterable[AssistantToolParam] | None,
@@ -3368,7 +3447,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         organization: str | None,
-        client,
+        client: object,
         arun_thread: Literal[False] | None, 
         event_handler: AssistantEventHandler | None,
         *,
@@ -3394,7 +3473,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         max_retries: int | None,
         organization: str | None,
         client=None,
-        arun_thread=None,
+        arun_thread: bool | None = None,
         event_handler: AssistantEventHandler | None = None,
         *,
         litellm_params: Mapping[str, object] | None = None,
@@ -3472,3 +3551,9 @@ class OpenAIAssistantsAPI(BaseLLM):
         )
 
         return response
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

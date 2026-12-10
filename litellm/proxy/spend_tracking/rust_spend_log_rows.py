@@ -20,6 +20,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     DEFAULT_MAX_RECURSE_DEPTH,
     SESSION_ID_GENERATED_METADATA_KEY,
+    SESSION_ID_INHERITED_METADATA_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import (
     claude_subscription_usage,
@@ -37,7 +38,7 @@ from litellm.litellm_core_utils.secret_redaction import (
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsPayload
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
 from litellm.types.proxy.spend_log_rows import LedgerColumns, NativeSpendLogRow
 from litellm.types.utils import LiteLLMBatch, batch_chat_usage
 
@@ -70,6 +71,7 @@ _REQUEST_METADATA_KEYS: Final = frozenset(
         "session_id",
         "trace_id",
         SESSION_ID_GENERATED_METADATA_KEY,
+        SESSION_ID_INHERITED_METADATA_KEY,
     }
 )
 _MESSAGE_REDACTION_HEADERS: Final = frozenset({"litellm-disable-message-redaction", *MESSAGE_REDACTION_ENABLE_HEADERS})
@@ -113,6 +115,7 @@ _PAYLOAD_METADATA_KEYS: Final = frozenset(
 _HIDDEN_PARAMS_KEYS: Final = frozenset(
     {
         "litellm_overhead_time_ms",
+        "model_id",
         "upstream_provider",
         "batch_models",
         "batch_successful_requests",
@@ -517,8 +520,8 @@ def uses_spend_logs_ledger() -> bool:
 
 
 @lru_cache(maxsize=8)
-def _row_builder(config: SpendLogRowConfig) -> _native.RustSpendLogRowBuilder:
-    return _native.RustSpendLogRowBuilder(token_redactor=_token_redactor(), **config._asdict())
+def _row_builder(config: SpendLogRowConfig) -> _rust.RustSpendLogRowBuilder:
+    return _rust.RustSpendLogRowBuilder(token_redactor=_token_redactor(), config=config._asdict())
 
 
 def spendlogs_payload_rust(
@@ -537,7 +540,7 @@ def ledger_columns(payload: SpendLogsPayload, ledger: LedgerRowInput) -> LedgerC
         _savings_or_zero,  # pyright: ignore[reportPrivateUsage]  # savings pricing stays in Python and feeds the Rust row
     )
 
-    return _native.RustSpendLogRowBuilder.ledger_columns(
+    return _rust.RustSpendLogRowBuilder.ledger_columns(
         {key: _iso_text(value) for key, value in payload.items()},
         billable_cost=ledger.billable_cost,
         org_id=None,
