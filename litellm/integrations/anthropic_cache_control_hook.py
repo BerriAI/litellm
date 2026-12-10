@@ -917,9 +917,12 @@ def _own_mark_reaches_provider(message: AllMessageValues, content: object, conve
     return isinstance(content, list) or _text_mark_reaches_provider(message, content, False, converse)
 
 
-MarkRoute = Literal["messages", "chat", "chat_stripped", "responses", "responses_stripped", "converse"]
+MarkRoute = Literal[
+    "messages", "messages_stripped", "chat", "chat_stripped", "responses", "responses_stripped", "converse"
+]
 _RESPONSES_ROUTES: Final = frozenset({"responses", "responses_stripped"})
-_BILLING_STRIPPED_ROUTES: Final = frozenset({"chat_stripped", "responses_stripped"})
+_BILLING_STRIPPED_ROUTES: Final = frozenset({"messages_stripped", "chat_stripped", "responses_stripped"})
+_MESSAGES_ROUTES: Final = frozenset({"messages", "messages_stripped"})
 _TEXT_BLOCK_TYPES: Final = frozenset({"text", "input_text", "output_text"})
 _CONVERSE_MARKED_BLOCK_TYPES: Final = frozenset(
     {"image", "image_url", "file", "guarded_text", "grounding_source", "query"}
@@ -975,7 +978,7 @@ def _chat_blocks(block: object, role: str | None, responses: bool, leading: bool
 def _non_text_blocks(block: object, role: str | None, route: MarkRoute, leading: bool) -> tuple[object, ...]:
     if route == "converse":
         return _converse_blocks(block, role in ("system", "developer"))
-    return (block,) if route == "messages" else _chat_blocks(block, role, route in _RESPONSES_ROUTES, leading)
+    return (block,) if route in _MESSAGES_ROUTES else _chat_blocks(block, role, route in _RESPONSES_ROUTES, leading)
 
 
 def _leading_system_count(messages: Sequence[AllMessageValues]) -> int:
@@ -1207,6 +1210,28 @@ def _system_blocks_sent_on_messages_route(
     if not isinstance(config, AnthropicMessagesConfig) or not config.should_strip_billing_metadata():
         return blocks
     return tuple(block for block in blocks if not _is_billing_metadata_text(_attribute_or_key(block, "text")))
+
+
+def _messages_mark_route(model: str | None, provider: str | None) -> MarkRoute:
+    """Which marks of a ``/v1/messages`` body's ``messages`` the provider request keeps.
+
+    A provider that rejects the billing header hoists the leading system entries into
+    ``system`` and strips the header there.
+    """
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    if model is None:
+        return "messages"
+    if _uses_bedrock_converse(model, provider):
+        return "converse"
+    served: Final = provider or _served_provider_for_model(model)
+    if served not in LlmProviders._value2member_map_:
+        return "messages"
+    config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model, LlmProviders(served))
+    strips: Final = isinstance(config, AnthropicMessagesConfig) and config.should_strip_billing_metadata()
+    return "messages_stripped" if strips else "messages"
 
 
 def _uses_bedrock_converse(model: str, provider: str | None) -> bool:
@@ -1576,6 +1601,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         leading_short_mark: bool = False,
         converse_marks: bool = False,
         responses_items: bool = False,
+        messages_route: MarkRoute | None = None,
     ) -> list[AllMessageValues]:
         """Apply message-level cache control injection points in order.
 
@@ -1594,7 +1620,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         used_blocks = AnthropicCacheControlHook.count_request_cache_breakpoints(
             messages, answered_tool_ids=client_answers
         )
-        route: Final = _mark_route(model, provider, converse_marks, responses_items)
+        route: Final = messages_route or _mark_route(model, provider, converse_marks, responses_items)
         # A client's shorter mark is never rewritten, so a one-hour point landing after it
         # is placed at the default TTL instead of drawing the provider's ordering error.
         injects_one_hour: Final = not openai_dialect and any(
@@ -1979,7 +2005,8 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             if isinstance(content, str):
                 processed_messages[i] = {**msg, "content": [{"type": "text", "text": content}]}
 
-        converse: Final = model is not None and _uses_bedrock_converse(model, provider)
+        messages_route: Final = _messages_mark_route(model, provider)
+        converse: Final = messages_route == "converse"
         injected_messages: Final = AnthropicCacheControlHook._apply_message_injections(
             points=message_points,
             messages=cast(list[AllMessageValues], processed_messages),
@@ -1988,13 +2015,13 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             trailing_one_hour=trailing_one_hour,
             leading_short_mark=client_system_is_short,
             converse_marks=converse,
+            messages_route=messages_route,
         )
         later_one_hour: Final = not openai_dialect and (
             trailing_one_hour
             or (
                 bool(system_points or remaining_points)
-                and _last_one_hour_cache_control_index(injected_messages, route="converse" if converse else "messages")
-                >= 0
+                and _last_one_hour_cache_control_index(injected_messages, route=messages_route) >= 0
             )
         )
         if inject_system:

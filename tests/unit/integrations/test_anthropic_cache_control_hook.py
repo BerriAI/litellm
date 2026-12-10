@@ -6609,3 +6609,54 @@ def test_messages_route_one_hour_point_ignores_a_short_mark_on_a_billing_header_
     )
 
     assert messages[0]["content"] == [{"type": "text", "text": "one", "cache_control": placed}]
+
+
+@pytest.mark.parametrize(
+    ("model", "placed"),
+    [
+        ("anthropic/claude-sonnet-4-6", _ONE_HOUR),
+        (_CONVERSE_SONNET, _ONE_HOUR),
+        *((model, _DEFAULT_TTL) for model in _BILLING_STRIPPING_MODELS),
+    ],
+)
+def test_messages_route_system_point_ignores_a_marked_billing_header_hoisted_from_messages_and_dropped(
+    model: str, placed: ChatCompletionCachedContent
+) -> None:
+    _, system, _ = AnthropicCacheControlHook.apply_to_anthropic_messages_request(
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": _BILLING_HEADER_TEXT, "cache_control": _ONE_HOUR}]},
+            {"role": "user", "content": "two"},
+        ],
+        system=[{"type": "text", "text": "one"}],
+        injection_points=[{"location": "message", "role": "system"}],
+        model=model,
+    )
+
+    assert system == [{"type": "text", "text": "one", "cache_control": placed}]
+
+
+@pytest.mark.parametrize(
+    ("model", "placed"),
+    [
+        ("anthropic/claude-sonnet-4-6", _DEFAULT_TTL),
+        (_CONVERSE_SONNET, _DEFAULT_TTL),
+        *((model, _ONE_HOUR) for model in _BILLING_STRIPPING_MODELS),
+    ],
+)
+def test_messages_route_one_hour_point_ignores_a_short_mark_on_a_billing_header_hoisted_from_messages(
+    model: str, placed: ChatCompletionCachedContent
+) -> None:
+    messages, _, _ = AnthropicCacheControlHook.apply_to_anthropic_messages_request(
+        messages=[
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": _BILLING_HEADER_TEXT, "cache_control": _DEFAULT_TTL}],
+            },
+            {"role": "user", "content": "two"},
+        ],
+        system=[{"type": "text", "text": "one"}],
+        injection_points=[{"location": "message", "index": -1, "control": _ONE_HOUR}],
+        model=model,
+    )
+
+    assert messages[-1]["content"] == [{"type": "text", "text": "two", "cache_control": placed}]
