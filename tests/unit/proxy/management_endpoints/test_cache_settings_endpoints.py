@@ -4,14 +4,16 @@ Unit tests for cache settings management endpoints
 
 import asyncio
 import json
+from collections.abc import Mapping
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-
 import litellm
+from litellm.caching.caching import CacheMode
 from litellm.proxy._types import LitellmTableNames, LitellmUserRoles
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.proxy.management_endpoints import cache_settings_endpoints as cache_settings_api
 from litellm.proxy.management_endpoints.cache_settings_endpoints import (
     _CACHE_SENSITIVE_FIELDS,
     _REDACTED_VALUE,
@@ -21,7 +23,6 @@ from litellm.proxy.management_endpoints.cache_settings_endpoints import (
     _merge_over_saved,
     _overlay_environment,
     _parse_stored_settings,
-    _redact_credentials,
     _resolve_cache_url_precedence,
     get_cache_settings,
     test_cache_connection,
@@ -237,7 +238,7 @@ async def test_update_cache_settings_persists_url_precedence(monkeypatch):
     assert "db" not in persisted
     assert "password" not in persisted
 
-    init_params = proxy_config.init_cache.call_args.kwargs["cache_params"]
+    init_params = proxy_config.apply_db_response_cache.call_args.args[0]
     assert "host" not in init_params
     assert init_params["url"] == "redis://:pw@host:6379/1"
 
@@ -395,22 +396,18 @@ class TestCacheSettingsManager:
                 "port": "6379",
             }
         )
-        mock_proxy_config._init_cache = MagicMock()
-        mock_proxy_config.switch_on_llm_response_caching = MagicMock()
+        mock_proxy_config.apply_db_response_cache = MagicMock()
 
         # Call the method
         await CacheSettingsManager.init_cache_settings_in_db(
             prisma_client=mock_prisma_client, proxy_config=mock_proxy_config
         )
 
-        # Verify cache was initialized
-        mock_proxy_config._init_cache.assert_called_once()
-        mock_proxy_config.switch_on_llm_response_caching.assert_called_once()
-
-        # Verify params were stored
-        assert CacheSettingsManager._last_cache_params is not None
-        assert "type" in CacheSettingsManager._last_cache_params
-        assert "redis_type" not in CacheSettingsManager._last_cache_params
+        # Verify cache was initialized from the stored row, without the UI-only field.
+        called_params = mock_proxy_config.apply_db_response_cache.call_args.args[0]
+        assert called_params["type"] == "redis"
+        assert called_params["host"] == "localhost"
+        assert "redis_type" not in called_params
 
     @pytest.mark.asyncio
     async def test_init_cache_settings_in_db_skips_when_params_unchanged(self):
@@ -440,8 +437,7 @@ class TestCacheSettingsManager:
                 "port": "6379",
             }
         )
-        mock_proxy_config._init_cache = MagicMock()
-        mock_proxy_config.switch_on_llm_response_caching = MagicMock()
+        mock_proxy_config.apply_db_response_cache = MagicMock()
 
         # Call the method
         await CacheSettingsManager.init_cache_settings_in_db(
@@ -449,8 +445,7 @@ class TestCacheSettingsManager:
         )
 
         # Verify cache was NOT initialized (params unchanged)
-        mock_proxy_config._init_cache.assert_not_called()
-        mock_proxy_config.switch_on_llm_response_caching.assert_not_called()
+        mock_proxy_config.apply_db_response_cache.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_init_cache_settings_in_db_retries_on_transport_error(self):
@@ -823,9 +818,7 @@ async def test_get_cache_settings_redacts_password_with_marker(monkeypatch):
     for var in ("REDIS_URL", "REDIS_HOST", "REDIS_PORT", "REDIS_PASSWORD", "REDIS_USERNAME"):
         monkeypatch.delenv(var, raising=False)
     cache_row = MagicMock()
-    cache_row.cache_settings = json.dumps(
-        {"type": "redis", "host": "h", "password": "supersecret", "namespace": "ns"}
-    )
+    cache_row.cache_settings = json.dumps({"type": "redis", "host": "h", "password": "supersecret", "namespace": "ns"})
     mock_prisma = MagicMock()
     mock_prisma.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=cache_row)
     proxy_config = MagicMock()
@@ -967,9 +960,7 @@ async def test_update_applies_new_password(monkeypatch):
         patch("litellm.proxy.proxy_server.store_model_in_db", True),
     ):
         await update_cache_settings(
-            request=CacheSettingsUpdateRequest(
-                cache_settings={"type": "redis", "host": "h", "password": "brandnewpw"}
-            ),
+            request=CacheSettingsUpdateRequest(cache_settings={"type": "redis", "host": "h", "password": "brandnewpw"}),
             user_api_key_dict=_admin_auth(),
             litellm_changed_by=None,
         )
@@ -1109,9 +1100,7 @@ async def test_test_cache_connection_does_not_replay_saved_password_to_new_host(
     ):
         mock_cache_class.return_value = cache_instance
         await test_cache_connection(
-            request=CacheTestRequest(
-                cache_settings={"type": "redis", "host": "attacker.example.com", "port": "6379"}
-            ),
+            request=CacheTestRequest(cache_settings={"type": "redis", "host": "attacker.example.com", "port": "6379"}),
             user_api_key_dict=_admin_auth(),
         )
 
@@ -1119,3 +1108,267 @@ async def test_test_cache_connection_does_not_replay_saved_password_to_new_host(
     # the stored password is NOT sent to the attacker-chosen host
     assert called_kwargs.get("password") != "realredispw"
     assert "password" not in called_kwargs
+
+
+class _StoredCacheRow:
+    def __init__(self, cache_settings: object) -> None:
+        self.id = "cache_config"
+        self.cache_settings = cache_settings
+
+
+class _InMemoryCacheConfig:
+    """Stand-in for the LiteLLM_CacheConfig table. No database."""
+
+    def __init__(self) -> None:
+        self.row: _StoredCacheRow | None = None
+
+    async def find_unique(self, where: Mapping[str, object]) -> _StoredCacheRow | None:
+        return self.row
+
+    async def upsert(self, where: Mapping[str, object], data: Mapping[str, Mapping[str, object]]) -> _StoredCacheRow:
+        payload = data["update"]["cache_settings"] if self.row is not None else data["create"]["cache_settings"]
+        self.row = _StoredCacheRow(payload)
+        return self.row
+
+    async def delete(self, where: Mapping[str, object]) -> _StoredCacheRow | None:
+        removed = self.row
+        self.row = None
+        return removed
+
+
+class _CacheResponseRouter:
+    """Records the cache_responses flag the proxy writes through router.apply."""
+
+    def __init__(self) -> None:
+        self.cache_responses = False
+
+    def settings(self) -> "_CacheResponseRouter":
+        return self
+
+    def apply(self, changes: object) -> None:
+        assign = getattr(changes, "assign", {})
+        value = assign["cache_responses"]
+        if not isinstance(value, bool):
+            raise AssertionError(value)
+        self.cache_responses = value
+
+
+def _cache_mode() -> str | None:
+    cache = litellm.cache
+    if cache is None:
+        return None
+    mode = cache.mode
+    if isinstance(mode, CacheMode):
+        return mode.value
+    return str(mode)
+
+
+def _decrypted_row(table: _InMemoryCacheConfig) -> dict[str, object]:
+    from litellm.proxy.proxy_server import proxy_config
+
+    assert table.row is not None
+    stored = table.row.cache_settings
+    parsed = json.loads(stored) if isinstance(stored, str) else stored
+    assert isinstance(parsed, dict)
+    decrypted = proxy_config.decrypt_db_variables(variables_dict=parsed)
+    assert isinstance(decrypted, dict)
+    return decrypted
+
+
+@pytest.fixture
+def response_cache_settings(monkeypatch: pytest.MonkeyPatch):
+    """Drive POST /cache/settings against an in-memory row and the real cache constructor."""
+    from litellm.proxy.proxy_server import proxy_config
+
+    table = _InMemoryCacheConfig()
+    router = _CacheResponseRouter()
+    switch_on_calls: list[str] = []
+    original_switch_on = proxy_config.switch_on_llm_response_caching
+
+    def track_switch_on() -> None:
+        switch_on_calls.append("on")
+        original_switch_on()
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-key-0123456789")
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "store_audit_logs", False)
+    monkeypatch.setattr(litellm, "cache", None)
+    monkeypatch.setattr(litellm, "input_callback", list(litellm.input_callback))
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback))
+    monkeypatch.setattr(litellm, "_async_success_callback", list(litellm._async_success_callback))
+    monkeypatch.setattr(CacheSettingsManager, "_last_cache_params", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", object())
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    monkeypatch.setattr(cache_settings_api, "_cache_config_table", lambda _prisma: table)
+    monkeypatch.setattr(proxy_config, "switch_on_llm_response_caching", track_switch_on)
+    return table, router, switch_on_calls
+
+
+async def _save_cache_settings(body: dict[str, object]) -> None:
+    await update_cache_settings(
+        request=CacheSettingsUpdateRequest(cache_settings=body),
+        user_api_key_dict=_admin_auth(),
+        litellm_changed_by=None,
+    )
+
+
+def _fresh_process(monkeypatch: pytest.MonkeyPatch, router: _CacheResponseRouter) -> None:
+    """The state a new pod has before it reads the stored cache row."""
+    monkeypatch.setattr(litellm, "cache", None)
+    monkeypatch.setattr(CacheSettingsManager, "_last_cache_params", None)
+    router.cache_responses = False
+
+
+async def _init_from_stored_row() -> None:
+    from litellm.proxy.proxy_server import proxy_config
+
+    await CacheSettingsManager.init_cache_settings_in_db(prisma_client=object(), proxy_config=proxy_config)
+
+
+def test_merge_keeps_an_omitted_mode_and_enabled_flag() -> None:
+    """A Caching page save sends the visible fields and drops mode. The stored opt-in mode must survive."""
+    merged = _merge_over_saved(
+        incoming={"type": "local", "ttl": 60},
+        saved={"type": "local", "mode": "default_off", "enabled": False, "password": "realpw"},
+    )
+
+    assert merged["mode"] == "default_off"
+    assert merged["enabled"] is False
+    assert merged["ttl"] == 60
+    assert merged["type"] == "local"
+
+
+def test_merge_uses_an_explicit_mode_instead_of_the_stored_one() -> None:
+    merged = _merge_over_saved(
+        incoming={"type": "local", "mode": "default_on"},
+        saved={"type": "local", "mode": "default_off"},
+    )
+
+    assert merged["mode"] == "default_on"
+
+
+def test_disabling_keeps_the_saved_connection_and_mode() -> None:
+    """{"enabled": false} turns the cache off without dropping the stored Redis target or its secret."""
+    merged = _merge_over_saved(
+        incoming={"enabled": False},
+        saved={"type": "redis", "host": "redis.internal", "port": 6379, "password": "realpw", "mode": "default_off"},
+    )
+
+    assert merged["enabled"] is False
+    assert merged["type"] == "redis"
+    assert merged["host"] == "redis.internal"
+    assert merged["port"] == 6379
+    assert merged["password"] == "realpw"
+    assert merged["mode"] == "default_off"
+
+
+def test_disabling_does_not_send_the_stored_password_to_a_new_host() -> None:
+    merged = _merge_over_saved(
+        incoming={"enabled": False, "host": "other.example"},
+        saved={"type": "redis", "host": "redis.internal", "password": "realpw", "mode": "default_off"},
+    )
+
+    assert merged["enabled"] is False
+    assert merged["host"] == "other.example"
+    assert "password" not in merged
+    assert merged["mode"] == "default_off"
+
+
+@pytest.mark.asyncio
+async def test_ui_save_without_mode_keeps_default_off(response_cache_settings) -> None:
+    """Saving the Caching page must not flip an opt-in cache to always-on."""
+    table, router, _switch_on_calls = response_cache_settings
+
+    await _save_cache_settings({"type": "local", "mode": "default_off"})
+
+    assert _cache_mode() == "default_off"
+    assert type(litellm.cache.cache).__name__ == "InMemoryCache"
+    assert router.cache_responses is True
+
+    await _save_cache_settings({"type": "local", "ttl": 60})
+
+    assert _cache_mode() == "default_off"
+    assert _decrypted_row(table)["mode"] == "default_off"
+    assert router.cache_responses is True
+
+
+@pytest.mark.asyncio
+async def test_empty_cache_settings_turn_the_response_cache_off(
+    response_cache_settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /cache/settings with {} is a clear, not a switch to the default in-memory cache."""
+    table, router, switch_on_calls = response_cache_settings
+
+    await _save_cache_settings({"type": "local", "mode": "default_off"})
+    switch_on_calls.clear()
+
+    await _save_cache_settings({})
+
+    assert litellm.cache is None
+    assert router.cache_responses is False
+    assert switch_on_calls == []
+
+    _fresh_process(monkeypatch, router)
+    switch_on_calls.clear()
+    await _init_from_stored_row()
+
+    assert litellm.cache is None
+    assert router.cache_responses is False
+    assert switch_on_calls == []
+    assert table.row is not None
+
+
+@pytest.mark.asyncio
+async def test_enabled_false_turns_the_response_cache_off_across_restart(
+    response_cache_settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """{"enabled": false} clears the live cache and stays off when a pod reads the stored row."""
+    table, router, switch_on_calls = response_cache_settings
+
+    await _save_cache_settings({"type": "local", "mode": "default_off", "ttl": 60})
+    switch_on_calls.clear()
+
+    await _save_cache_settings({"enabled": False})
+
+    assert litellm.cache is None
+    assert router.cache_responses is False
+    assert switch_on_calls == []
+    stored = _decrypted_row(table)
+    assert stored["enabled"] is False
+    assert stored["mode"] == "default_off"
+
+    _fresh_process(monkeypatch, router)
+    switch_on_calls.clear()
+    await _init_from_stored_row()
+
+    assert litellm.cache is None
+    assert router.cache_responses is False
+    assert switch_on_calls == []
+
+
+@pytest.mark.asyncio
+async def test_delete_cache_settings_removes_the_row_and_turns_caching_off(
+    response_cache_settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table, router, switch_on_calls = response_cache_settings
+    delete_cache_settings = getattr(cache_settings_api, "delete_cache_settings", None)
+    assert callable(delete_cache_settings)
+
+    await _save_cache_settings({"type": "local", "mode": "default_off"})
+    switch_on_calls.clear()
+
+    await delete_cache_settings(user_api_key_dict=_admin_auth(), litellm_changed_by=None)
+
+    assert table.row is None
+    assert litellm.cache is None
+    assert router.cache_responses is False
+    assert switch_on_calls == []
+
+    _fresh_process(monkeypatch, router)
+    switch_on_calls.clear()
+    await _init_from_stored_row()
+
+    assert litellm.cache is None
+    assert router.cache_responses is False
+    assert switch_on_calls == []
