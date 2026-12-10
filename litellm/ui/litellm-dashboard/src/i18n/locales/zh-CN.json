@@ -3904,7 +3904,6 @@
       "tabs": {
         "budgets": "预算",
         "approvals": "审批请求",
-        "newBadge": "新",
         "examples": "示例"
       },
       "approvals": {
@@ -6522,6 +6521,9 @@
       }
     }
   },
+  "newBadge": {
+    "label": "新"
+  },
   "betaBadge": {
     "label": "测试版"
   },
@@ -8967,7 +8969,6 @@
         "organizations": "组织",
         "accessGroups": "访问组",
         "budgets": "预算",
-        "budgetsNewHint": "新功能：审批请求",
         "aiHub": "AI 中心",
         "responseCache": "响应缓存",
         "experimental": "实验功能",

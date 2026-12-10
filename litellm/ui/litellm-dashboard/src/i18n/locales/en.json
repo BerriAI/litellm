@@ -3936,7 +3936,6 @@
       "tabs": {
         "budgets": "Budgets",
         "approvals": "Approval Requests",
-        "newBadge": "New",
         "examples": "Examples"
       },
       "approvals": {
@@ -6554,6 +6553,9 @@
       }
     }
   },
+  "newBadge": {
+    "label": "New"
+  },
   "betaBadge": {
     "label": "Beta"
   },
@@ -8999,7 +9001,6 @@
         "organizations": "Organizations",
         "accessGroups": "Access Groups",
         "budgets": "Budgets",
-        "budgetsNewHint": "New: Approval Requests",
         "aiHub": "AI Hub",
         "responseCache": "Response Cache",
         "experimental": "Experimental",

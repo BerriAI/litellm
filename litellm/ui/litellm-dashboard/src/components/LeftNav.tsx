@@ -95,7 +95,7 @@ import {
 } from "../utils/roles";
 import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApps";
 import BetaBadge from "./BetaBadge";
-import NewFeatureDot from "./NewFeatureDot";
+import NewBadge from "./NewBadge";
 import SidebarAccountMenu from "./SidebarAccountMenu/SidebarAccountMenu";
 import SidebarUsageCard from "./SidebarUsageCard";
 import { routeSegmentForPathname, uiHref } from "@/utils/uiHref";
@@ -444,7 +444,7 @@ const menuGroups: MenuGroup[] = [
         key: "budgets",
         page: "budgets",
         label: "shell.nav.items.budgets",
-        badge: <NewFeatureDot hint="shell.nav.items.budgetsNewHint" />,
+        badge: <NewBadge />,
         icon: <Wallet {...ICON} />,
         roles: all_admin_roles,
       },

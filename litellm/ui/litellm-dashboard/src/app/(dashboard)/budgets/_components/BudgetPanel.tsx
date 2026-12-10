@@ -12,8 +12,7 @@ import { prism } from "react-syntax-highlighter/dist/esm/styles/prism";
 
 import { useSyntaxTheme } from "@/hooks/useSyntaxTheme";
 import { PageHeader, PageHeaderControls, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
-import { Badge } from "@/components/ui/badge";
-import { useDisableShowNewBadge } from "@/app/(dashboard)/hooks/useDisableShowNewBadge";
+import NewBadge from "@/components/NewBadge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
@@ -38,7 +37,6 @@ interface BudgetSettingsPageProps {
 
 const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
   const { t } = useTranslation();
-  const disableShowNewBadge = useDisableShowNewBadge();
   const syntaxTheme = useSyntaxTheme(prism);
   const [isCreateModelVisible, setIsCreateModelVisible] = useState(false);
   const [isEditModalVisible, setIsEditModalVisible] = useState(false);
@@ -112,7 +110,7 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
             <PageTabsTrigger value="approvals">
               <span className="inline-flex items-center gap-1.5">
                 {t("budgets.panel.tabs.approvals")}
-                {!disableShowNewBadge && <Badge variant="secondary">{t("budgets.panel.tabs.newBadge")}</Badge>}
+                <NewBadge />
               </span>
             </PageTabsTrigger>
             <PageTabsTrigger value="examples">{t("budgets.panel.tabs.examples")}</PageTabsTrigger>

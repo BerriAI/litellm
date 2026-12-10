@@ -878,12 +878,12 @@ describe("Sidebar (leftnav)", () => {
     expect(costOptimization!).not.toHaveTextContent("Beta");
   });
 
-  it("flags Budgets as having new approval requests instead of marking it Beta", () => {
+  it("marks Budgets as New instead of Beta", () => {
     const { container } = renderWithProviders(<Sidebar {...defaultProps} />);
 
     const budgets = container.querySelector('a[href*="budgets"]');
     expect(budgets).not.toBeNull();
-    expect(budgets!).toHaveTextContent("New: Approval Requests");
+    expect(budgets!).toHaveTextContent("BudgetsNew");
     expect(budgets!).not.toHaveTextContent("Beta");
   });
 
