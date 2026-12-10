@@ -1532,27 +1532,30 @@ def test_gate_passthrough_forwards_cache_control_ttl_only_when_deployment_opts_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model_info_flags", "thinking", "expected_thinking"),
+    ("declared_flags", "called_group", "thinking", "expected_thinking"),
     [
-        ({"thinking_always_on": True}, {"type": "disabled"}, None),
-        ({"thinking_always_on": False}, {"type": "disabled"}, {"type": "disabled"}),
-        ({}, {"type": "disabled"}, {"type": "disabled"}),
+        ({"thinking_always_on": True}, "declared", {"type": "disabled"}, None),
         (
             {"thinking_always_on": True, "supports_between_tools_thinking": True},
+            "declared",
             {"type": "disabled"},
             {"type": "between_tools"},
         ),
+        ({"thinking_always_on": False}, "declared", {"type": "disabled"}, {"type": "disabled"}),
+        ({"thinking_always_on": True}, "undeclared-twin", {"type": "disabled"}, {"type": "disabled"}),
         (
             {"thinking_always_on": True},
+            "declared",
             {"type": "enabled", "budget_tokens": 1024},
             {"type": "enabled", "budget_tokens": 1024},
         ),
     ],
-    ids=["always-on", "explicitly-optional", "undeclared", "between-tools", "enabled-untouched"],
+    ids=["always-on", "between-tools", "explicitly-optional", "undeclared-twin", "enabled-untouched"],
 )
-async def test_messages_passthrough_reads_always_on_thinking_from_a_provider_prefixed_deployment(
+async def test_messages_passthrough_reads_always_on_thinking_from_the_called_provider_prefixed_deployment(
     monkeypatch: pytest.MonkeyPatch,
-    model_info_flags: dict[str, bool],
+    declared_flags: dict[str, bool],
+    called_group: str,
     thinking: dict[str, object],
     expected_thinking: dict[str, object] | None,
 ) -> None:
@@ -1561,18 +1564,19 @@ async def test_messages_passthrough_reads_always_on_thinking_from_a_provider_pre
     router: Final = Router(
         model_list=[
             {
-                "model_name": "thinking-group",
+                "model_name": group,
                 "litellm_params": {
                     "model": f"openai/{wire_model}",
-                    "api_base": "https://messages.example.invalid/v1",
+                    "api_base": f"https://{group}.example.invalid/v1",
                     "api_key": "test-api-key",
                 },
-                "model_info": {"supported_endpoints": ["/v1/messages"], **model_info_flags},
-            },
+                "model_info": {"supported_endpoints": ["/v1/messages"], **flags},
+            }
+            for group, flags in (("declared", declared_flags), ("undeclared-twin", {}))
         ],
     )
     with respx.mock(assert_all_called=True) as upstream:
-        endpoint: Final = upstream.post("https://messages.example.invalid/v1/messages").respond(
+        endpoint: Final = upstream.post(f"https://{called_group}.example.invalid/v1/messages").respond(
             200,
             json={
                 "id": "msg_prefixed_thinking",
@@ -1586,7 +1590,7 @@ async def test_messages_passthrough_reads_always_on_thinking_from_a_provider_pre
             },
         )
         await router.aanthropic_messages(
-            model="thinking-group",
+            model=called_group,
             max_tokens=2048,
             messages=[{"role": "user", "content": "hello"}],
             thinking=thinking,
