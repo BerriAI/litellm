@@ -391,3 +391,35 @@ async def test_a_limit_set_over_the_api_decides_what_the_owner_may_choose_and_wh
         400,
         {"detail": "An admin allows this page to be shared with invited people only. The limit is set for this page."},
     )
+
+
+@pytest.mark.asyncio
+async def test_the_list_route_hands_back_the_offset_of_the_next_page(gateway, monkeypatch):
+    monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 1)
+    await _publish(gateway.prisma, title="first")
+    await _publish(gateway.prisma, title="second")
+
+    first = gateway.get("/artifact/list").json()
+    second = gateway.get("/artifact/list", params={"offset": first["next_offset"]}).json()
+
+    assert [
+        ([a["title"] for a in page["artifacts"]], page["has_more"], page["next_offset"]) for page in (first, second)
+    ] == [
+        (["first"], True, 1),
+        (["second"], False, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("put", "/artifact/sharing_limit/team/team%00a"),
+        ("delete", "/artifact/sharing_limit/user/" + "u" * 257),
+        ("get", "/artifact/sharing_limit/effective?user_id=own%00er"),
+        ("get", "/artifact/sharing_limit/effective?user_id=owner&team_id=" + "t" * 257),
+    ],
+)
+def test_an_id_the_database_could_not_hold_is_refused_before_it_is_looked_up(gateway, method, path):
+    gateway.sign_in("root")
+
+    assert _call(gateway, method, path).status_code == 422

@@ -4,7 +4,7 @@ never loads an artifact's HTML from the gateway as a document."""
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Final, Literal, NoReturn, TypeAlias
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, ConfigDict
 
 from litellm._logging import verbose_proxy_logger
@@ -178,6 +178,9 @@ class SharingLimitList(BaseModel):
 
 
 _ONLY_ADMINS: Final = "Only a proxy admin can read or change artifact sharing limits"
+_STORABLE_ID: Final = r"^[^\x00]+$"
+_TargetId: TypeAlias = Annotated[str, Path(max_length=256, pattern=_STORABLE_ID)]
+_OptionalId: TypeAlias = Annotated[str | None, Query(max_length=256, pattern=_STORABLE_ID)]
 _Caller: TypeAlias = Annotated[
     UserAPIKeyAuth,
     Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
@@ -216,9 +219,9 @@ async def list_sharing_limits(user_api_key_dict: _Caller, offset: Annotated[int,
 @router.get("/artifact/sharing_limit/effective", tags=["artifacts"], dependencies=_UNCACHED)
 async def effective_sharing_limit(
     user_api_key_dict: _Caller,
-    artifact_id: str | None = None,
-    user_id: str | None = None,
-    team_id: str | None = None,
+    artifact_id: _OptionalId = None,
+    user_id: _OptionalId = None,
+    team_id: _OptionalId = None,
 ) -> EffectiveLimit:
     """The limit that applies to one artifact, or to a page ``user_id`` would publish with a key of ``team_id``,
     and the level it comes from. Proxy admins only."""
@@ -245,7 +248,7 @@ async def clear_gateway_sharing_limit(user_api_key_dict: _Caller) -> Mapping[str
 @router.put("/artifact/sharing_limit/{level}/{target_id:path}", tags=["artifacts"])
 async def set_sharing_limit(
     level: Literal["organization", "team", "user", "artifact"],
-    target_id: str,
+    target_id: _TargetId,
     data: SharingLimitUpdate,
     user_api_key_dict: _Caller,
 ) -> StoredLimit:
@@ -256,7 +259,7 @@ async def set_sharing_limit(
 
 @router.delete("/artifact/sharing_limit/{level}/{target_id:path}", tags=["artifacts"])
 async def clear_sharing_limit(
-    level: Literal["organization", "team", "user", "artifact"], target_id: str, user_api_key_dict: _Caller
+    level: Literal["organization", "team", "user", "artifact"], target_id: _TargetId, user_api_key_dict: _Caller
 ) -> Mapping[str, str]:
     """Remove an exception, so the organization, team, user, or artifact inherits its limit again. Proxy admins
     only."""

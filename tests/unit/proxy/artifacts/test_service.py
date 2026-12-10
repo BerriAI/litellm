@@ -1133,3 +1133,50 @@ async def test_a_key_is_in_the_organizations_its_user_is_a_member_of():
     nobody = await service.viewer_for(prisma, UserAPIKeyAuth(user_id="no-such-user"))
 
     assert (viewer.organization_ids, nobody.organization_ids) == (frozenset({"org-1", "org-2"}), frozenset())
+
+
+@pytest.mark.asyncio
+async def test_the_owners_limit_decides_when_a_proxy_admin_changes_someone_elses_page():
+    prisma = fake_prisma()
+    await limits.set_limit(prisma, "user", "owner", "none", "root")
+    page = await _publish(prisma)
+
+    reshared = await _reshare(prisma, page.artifact_id, ADMIN, visibility="everyone")
+    republished = await _try_publish(prisma, ADMIN, artifact_id=page.artifact_id, visibility="everyone")
+    await limits.clear_limit(prisma, "user", "owner")
+    await limits.set_limit(prisma, "user", "root", "none", "root")
+    under_the_admins_own_limit = await _reshare(prisma, page.artifact_id, ADMIN, visibility="everyone")
+
+    assert [_refusal(reshared), _refusal(republished)] == [f"{SHARING_OFF} The limit is set for its owner."] * 2
+    assert (under_the_admins_own_limit.visibility, under_the_admins_own_limit.max_audience) == ("everyone", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limit", "accepted"),
+    [
+        ("none", []),
+        ("users", []),
+        ("team", ["team"]),
+        ("org", ["team", "org"]),
+        ("everyone", ["team", "org", "everyone"]),
+        ("public", ["team", "org", "everyone", "public"]),
+    ],
+)
+async def test_a_page_can_be_shared_with_each_audience_up_to_its_limit_and_no_wider(limit, accepted):
+    prisma = fake_prisma(team_organizations=ONE_ORGANIZATION)
+    public_links = db_settings(allow_public_links=True)
+    await limits.set_limit(prisma, "gateway", None, limit, "root")
+    page = await _publish(prisma)
+
+    outcomes = {
+        visibility: await service.update_sharing(
+            prisma, public_links, OWNER, page.artifact_id, ArtifactSharingUpdate(visibility=visibility)
+        )
+        for visibility in ("team", "org", "everyone", "public")
+    }
+
+    assert [visibility for visibility, outcome in outcomes.items() if not isinstance(outcome, Refused)] == accepted
+    assert {_refusal(outcome) for outcome in outcomes.values() if isinstance(outcome, Refused)} <= {
+        service._over_limit(Limit(limit, "gateway")).reason
+    }

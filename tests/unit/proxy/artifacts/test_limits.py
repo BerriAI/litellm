@@ -188,9 +188,12 @@ async def test_listing_limits_pages_through_more_than_one_page_holds(monkeypatch
 
     first, more = await limits.list_limits(prisma)
     second, last = await limits.list_limits(prisma, offset=2)
+    await limits.clear_limit(prisma, "team", "team-b")
+    exactly_one_page, another = await limits.list_limits(prisma)
 
     assert ([limit.target_id for limit in first], more) == ([None, "team-a"], True)
     assert ([limit.target_id for limit in second], last) == (["team-b"], False)
+    assert ([limit.target_id for limit in exactly_one_page], another) == ([None, "team-a"], False)
 
 
 @pytest.mark.asyncio
