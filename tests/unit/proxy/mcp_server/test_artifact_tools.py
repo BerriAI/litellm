@@ -531,7 +531,7 @@ def _invited(prisma: SimpleNamespace, artifact_id: str) -> list[str]:
 async def test_share_adds_a_person_by_email_and_keeps_the_page_its_link_and_the_people_already_invited(prisma):
     published = await _publish(share_with=["guest"])
 
-    result = await _share(OWNER_KEY, published["artifact_id"], add_users=["MATE@example.com"])
+    result = await _share(OWNER_KEY, published["artifact_id"], add_users=["  MATE@example.com "])
 
     assert result.is_error is False, _text(result)
     shared = json.loads(_text(result))
@@ -635,6 +635,19 @@ async def test_a_post_mcp_call_guardrail_that_blocks_a_share_leaves_the_sharing_
 
     row = prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
     assert (row.visibility, _invited(prisma, published["artifact_id"])) == ("private", ["guest"])
+
+
+@pytest.mark.asyncio
+async def test_a_share_that_is_refused_when_it_is_saved_is_reported_as_an_error(prisma):
+    published = await _publish()
+
+    async def the_page_is_deleted_first() -> None:
+        del prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
+
+    prisma.db.litellm_artifacttable.before_write = the_page_is_deleted_first
+    result = await _share(OWNER_KEY, published["artifact_id"], add_users=["mate"])
+
+    assert (result.is_error, _text(result)) == (True, "Artifact not found")
 
 
 @pytest.mark.asyncio

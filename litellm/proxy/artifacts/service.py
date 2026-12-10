@@ -910,10 +910,7 @@ async def prepare_sharing(
     if isinstance(joining, Refused) or isinstance(leaving, Refused):
         unclear: Final = " ".join(side.reason for side in (joining, leaving) if isinstance(side, Refused))
         return Refused(f"Nothing was changed. {unclear}")
-    invited: Final = await _invited(prisma_client, [person.user_id for person in joining], viewer, sharing)
-    if isinstance(invited, Refused):
-        return invited
-    invites: Final = _InviteChange(add=invited or (), remove=frozenset(person.user_id for person in leaving))
+    invites: Final = _InviteChange(add=joining, remove=frozenset(person.user_id for person in leaving))
     if any(person.user_id in invites.remove for person in invites.add):
         return Refused("Nothing was changed. The same person is being added and removed.")
     after: Final = invites.applied_to(before.shared_with)

@@ -979,7 +979,7 @@ async def test_removing_a_name_that_is_not_exactly_one_invited_person_changes_no
 
 
 @pytest.mark.asyncio
-async def test_a_person_cannot_be_added_and_removed_in_one_change_and_is_invited_once_however_often_named():
+async def test_removing_someone_who_was_not_invited_changes_nothing_and_a_person_named_twice_is_invited_once():
     prisma = fake_prisma()
     published = await _publish(prisma, share_with=["guest"])
 
@@ -999,11 +999,40 @@ async def test_swapping_one_invited_person_for_another_in_one_change():
     prisma = fake_prisma()
     published = await _publish(prisma, share_with=["guest"])
 
+    both_ways = await _share(prisma, published.artifact_id, add=["guest", "mate"], remove=["Guest@Example.com"])
+    untouched = _invited_ids(prisma, published.artifact_id)
     swapped = await _share(prisma, published.artifact_id, add=["mate"], remove=["guest"])
-    back_in_one_call = await _share(prisma, published.artifact_id, add=["guest"], remove=["guest"])
 
+    assert (_refusal(both_ways), untouched) == (
+        "Nothing was changed. The same person is being added and removed.",
+        ["guest"],
+    )
     assert [person.user_id for person in swapped.shared_with] == ["mate"]
-    assert _refusal(back_in_one_call) == "Nothing was changed. 'guest' is not someone this page is shared with."
+
+
+@pytest.mark.asyncio
+async def test_removing_a_name_that_equals_one_invited_person_and_is_part_of_another_removes_the_one_it_equals():
+    prisma = fake_prisma(PEOPLE)
+    published = await _publish(prisma, share_with=["alex", "alexa"])
+
+    shared = await _share(prisma, published.artifact_id, remove=["alex"])
+
+    assert [person.user_id for person in shared.shared_with] == ["alexa"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("people", "tail"), [(5, "(user ID u5)."), (6, "(user ID u5), and others.")])
+async def test_at_most_five_of_the_people_a_name_could_be_are_listed(people, tail):
+    users = {**USERS, **{f"u{n}": {"user_email": f"u{n}@five.example"} for n in range(1, people + 1)}}
+    prisma = fake_prisma(users)
+    published = await _publish(prisma)
+
+    refused = _refusal(await _share(prisma, published.artifact_id, add=["@five.example"]))
+
+    assert refused.startswith(
+        "Nothing was changed. '@five.example' matches several people: u1@five.example (user ID u1), "
+    )
+    assert refused.endswith(f"u5@five.example {tail} Use one person's email address or user ID.")
 
 
 @pytest.mark.asyncio
