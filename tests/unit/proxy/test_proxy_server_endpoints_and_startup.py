@@ -14124,6 +14124,32 @@ def test_config_load_keeps_only_a_refreshed_redis_password_as_its_reference(
     assert config["general_settings"]["master_key"] == "resolved-key"
 
 
+@pytest.mark.parametrize(
+    ("block_setting", "expected"),
+    [
+        pytest.param({}, "os.environ/CACHE_REDIS_PASSWORD", id="the config switch turns the refresh on"),
+        pytest.param({"password_refresh": False}, "read-at-startup", id="the block setting still wins"),
+    ],
+)
+def test_config_load_honors_a_refresh_switch_set_in_the_config_environment_variables(block_setting, expected):
+    """`environment_variables` reaches the process environment only after config load has resolved the Redis
+    passwords, so the switch has to be read from the config itself at that point."""
+    block = {"password": "os.environ/CACHE_REDIS_PASSWORD", **block_setting}
+    raw = {**_redis_blocks_config(block, block), "environment_variables": {"REDIS_PASSWORD_REFRESH": "true"}}
+    resolved_block = {**block, "password": "read-at-startup"}
+    resolved = {
+        **_redis_blocks_config(resolved_block, resolved_block),
+        "environment_variables": raw["environment_variables"],
+    }
+
+    config = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert (
+        config["litellm_settings"]["cache_params"]["password"],
+        config["general_settings"]["coordination_redis"]["password"],
+    ) == (expected, expected)
+
+
 def test_config_load_leaves_a_config_with_non_string_keys_as_it_resolved():
     """YAML reads a bare `on` or `1` key as a bool or an int. Such a config has no Redis block to refresh by
     name, and it must load the way it did before the refresh existed."""
@@ -14139,7 +14165,7 @@ def test_config_load_leaves_a_config_with_non_string_keys_as_it_resolved():
     assert proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw={}) == resolved
     assert (
         proxy_server_module._section_keeping_refreshed_password(
-            "litellm_settings", resolved["litellm_settings"], raw["litellm_settings"]
+            "litellm_settings", resolved["litellm_settings"], raw["litellm_settings"], None
         )
         is resolved["litellm_settings"]
     )

@@ -5269,16 +5269,18 @@ def _str_keyed(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _refreshed_password_reference(raw_block: Mapping[str, object], refreshes: bool) -> str | None:
+def _refreshed_password_reference(raw_block: Mapping[str, object], refreshes: bool, switch: object) -> str | None:
     """The `os.environ/` reference a Redis block's password refresh re-reads, or None when the block asks for no
-    refresh or `refreshes` says its cache type takes the password as a value."""
+    refresh or `refreshes` says its cache type takes the password as a value. `switch` is the config's own
+    `REDIS_PASSWORD_REFRESH`, which decides for a block that does not set `password_refresh`."""
     password: Final = raw_block.get("password")
     if not refreshes or not (isinstance(password, str) and password.startswith("os.environ/")):
         return None
-    return password if litellm._redis.password_refresh_enabled(raw_block.get("password_refresh")) else None
+    setting: Final = raw_block.get("password_refresh")
+    return password if litellm._redis.password_refresh_enabled(switch if setting is None else setting) else None
 
 
-def _section_keeping_refreshed_password(section: str, settings: object, raw_settings: object) -> object:
+def _section_keeping_refreshed_password(section: str, settings: object, raw_settings: object, switch: object) -> object:
     block_name: Final = _REDIS_BLOCK_OF_SECTION.get(section)
     resolved_settings: Final = _str_keyed(settings)
     raw: Final = _str_keyed(raw_settings)
@@ -5289,7 +5291,9 @@ def _section_keeping_refreshed_password(section: str, settings: object, raw_sett
     if resolved_block is None or raw_block is None:
         return settings
     reference: Final = _refreshed_password_reference(
-        raw_block, refreshes=section != "litellm_settings" or resolved_block.get("type", "redis") == "redis"
+        raw_block,
+        refreshes=section != "litellm_settings" or resolved_block.get("type", "redis") == "redis",
+        switch=switch,
     )
     if reference is None:
         return settings
@@ -5300,9 +5304,13 @@ def keeping_refreshed_redis_passwords(
     resolved: Mapping[str, object], raw: Mapping[str, object]
 ) -> Mapping[str, object]:
     """`resolved` with the password of each Redis block that has password refresh on put back as the `os.environ/`
-    reference `raw` wrote, because the refresh re-reads the password by that name on every new connection."""
+    reference `raw` wrote, because the refresh re-reads the password by that name on every new connection. A
+    `REDIS_PASSWORD_REFRESH` in the config's `environment_variables` counts here, since that block is applied to
+    the process environment only after this runs."""
+    config_environment: Final = _str_keyed(raw.get("environment_variables")) or {}
+    switch: Final = config_environment.get("REDIS_PASSWORD_REFRESH")
     return {
-        section: _section_keeping_refreshed_password(section, settings, raw.get(section))
+        section: _section_keeping_refreshed_password(section, settings, raw.get(section), switch)
         for section, settings in resolved.items()
     }
 

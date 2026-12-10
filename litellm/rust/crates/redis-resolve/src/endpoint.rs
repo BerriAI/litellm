@@ -93,11 +93,13 @@ fn sentinel(options: &Options, auth: &Auth, sentinels: &Entry) -> Result<Sentine
 }
 
 // _sentinel_auth_kwargs gives the monitors the data node's connection kwargs with sentinel_password as the
-// password, so a static username reaches them too
+// password, so a static username reaches them too. A password refresh provider replaces only the password,
+// so the configured username still reaches the monitors
 fn monitor_auth(options: &Options, auth: &Auth) -> Option<StaticAuth> {
     let password = secret(options.sentinel.password.as_ref())?;
     let username = match auth {
         Auth::Static(StaticAuth { username, .. }) => username.clone(),
+        Auth::Provider(_) => secret(options.username.as_ref()),
         _ => None,
     };
     Some(StaticAuth {

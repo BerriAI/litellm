@@ -3455,6 +3455,7 @@ def test_password_refresh_is_off_unless_asked_for(clean_redis_environment, monke
         (None, "true", True),
         (None, "false", False),
         (None, None, False),
+        ("os.environ/A_REFRESH_FLAG_NOBODY_SET", "true", False),
     ],
 )
 def test_password_refresh_setting_wins_over_the_environment(
@@ -3654,6 +3655,27 @@ def test_password_refresh_reaches_every_client_the_cache_builds(
 
     assert isinstance(provider, RefreshingPasswordCredentialProvider)
     assert provider.get_credentials() == ("after-rotation",)
+
+
+def test_password_refresh_is_armed_for_a_named_secret_that_has_no_value_yet(
+    clean_redis_environment, password_read_every_connection
+):
+    """A secret that is empty at startup must still be re-read later, or the client stays without a password for
+    the life of the process."""
+    provider = _get_redis_client_logic(
+        host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD_NOT_CREATED_YET", password_refresh=True
+    )["credential_provider"]
+
+    with pytest.raises(RuntimeError, match="CACHE_PASSWORD_NOT_CREATED_YET"):
+        provider.get_credentials()
+    with patch.dict(os.environ, {"CACHE_PASSWORD_NOT_CREATED_YET": "created-later"}):
+        assert provider.get_credentials() == ("created-later",)
+
+
+def test_password_refresh_leaves_a_redis_without_any_password_unauthenticated(clean_redis_environment):
+    redis_kwargs = _get_redis_client_logic(host="redis-host", port=6379, password_refresh=True)
+
+    assert "credential_provider" not in redis_kwargs
 
 
 class _RotatingSecretManager(CustomSecretManager):

@@ -535,11 +535,10 @@ def _or_secrets(value: object, read: Callable[[str], object], *names: str) -> ob
 def password_refresh_enabled(setting: object) -> bool:
     """Whether a Redis config's `password_refresh` value, or else the `REDIS_PASSWORD_REFRESH` environment
     variable, turns the refresh on."""
-    configured: Final = (
-        get_secret(setting) if isinstance(setting, str) and setting.startswith(_SECRET_REFERENCE_PREFIX) else setting
-    )
-    if configured is not None:
-        return _coerces_to_true(configured)
+    if isinstance(setting, str) and setting.startswith(_SECRET_REFERENCE_PREFIX):
+        return _coerces_to_true(get_secret(setting))
+    if setting is not None:
+        return _coerces_to_true(setting)
     return _coerces_to_true(os.environ.get("REDIS_PASSWORD_REFRESH"))
 
 
@@ -643,11 +642,17 @@ def _with_refreshing_password(merged: Mapping[str, object], configured_password:
             "Redis password_refresh is on, but the password is inside the Redis url, so it cannot be re-read and "
             "stays fixed. Set the password as its own os.environ/ reference to refresh it."
         )
-    secret_name: Final = None if password is None else _refreshed_secret_name(configured_password)
-    if password is None or secret_name is None:
+    names_a_secret: Final = isinstance(configured_password, str) and configured_password.startswith(
+        _SECRET_REFERENCE_PREFIX
+    )
+    if password is None and not names_a_secret:
+        return merged
+    secret_name: Final = _refreshed_secret_name(configured_password)
+    if secret_name is None:
         return merged
     provider: Final = _refreshing_password_provider(secret_name, _setting_text(merged, "username") or url_username)
-    provider.seed(password)
+    if password is not None:
+        provider.seed(password)
     return {**{k: v for k, v in merged.items() if k != "password"}, "credential_provider": provider}
 
 
