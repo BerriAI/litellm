@@ -5739,3 +5739,60 @@ async def test_proxy_config_validates_advertised_mcp_versions_at_load(tmp_path, 
         return
     with pytest.raises(ValidationError):
         await ProxyConfig().load_config(router=None, config_file_path=str(config))
+
+
+SIGV4_RECORDING_SECRET_MANAGER_MODULE = """
+import os
+
+from botocore.auth import SigV4Auth
+
+from litellm.integrations.custom_secret_manager import CustomSecretManager
+
+
+class SigV4RecordingSecretManager(CustomSecretManager):
+    def sync_read_secret(self, secret_name, optional_params=None, timeout=None, **kwargs):
+        with open(os.environ["SIGV4_SIGN_LOG"], "a") as f:
+            f.write(f"{secret_name} {SigV4Auth._sign.__module__}\\n")
+        return "provider-from-vault"
+
+    async def async_read_secret(self, secret_name, optional_params=None, timeout=None, **kwargs):
+        return self.sync_read_secret(secret_name)
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fips_mode, env, sign_module",
+    [
+        ("true", None, "litellm.proxy.common_utils.fips_sigv4"),
+        ("false", None, "botocore.auth"),
+        ("false", "true", "litellm.proxy.common_utils.fips_sigv4"),
+        ("os.environ/LITELLM_FIPS_MODE", "true", "litellm.proxy.common_utils.fips_sigv4"),
+        ("false", "false", "botocore.auth"),
+    ],
+    ids=["fips-mode", "standard-mode", "env-var-on", "config-references-the-env-var", "env-var-off"],
+)
+async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac_in_fips_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fips_mode: str, env: str | None, sign_module: str
+) -> None:
+    if env is not None:
+        monkeypatch.setenv("LITELLM_FIPS_MODE", env)
+    config_file_path: Final = _write_vault_backed_config(
+        tmp_path,
+        monkeypatch,
+        TLS_RECORDING_CONFIG.format(fips_mode=fips_mode).replace(
+            "tls_recording_secret_manager.TlsRecordingSecretManager",
+            "sigv4_recording_secret_manager.SigV4RecordingSecretManager",
+        ),
+    )
+    (tmp_path / "sigv4_recording_secret_manager.py").write_text(SIGV4_RECORDING_SECRET_MANAGER_MODULE)
+    sign_log: Final = tmp_path / "sigv4_sign.log"
+    monkeypatch.setenv("SIGV4_SIGN_LOG", str(sign_log))
+
+    try:
+        await ProxyConfig().get_config(config_file_path=config_file_path)
+    finally:
+        monkeypatch.delenv("LITELLM_FIPS_MODE", raising=False)
+        enforce_fips_mode({})
+
+    assert set(sign_log.read_text().splitlines()) == {f"MY_PROVIDER_KEY {sign_module}"}

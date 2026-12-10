@@ -10,6 +10,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.common_utils.config_includes import resolve_includes
+from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider_from_environment
 
 if TYPE_CHECKING:
     from litellm.integrations.gcs_bucket.gcs_bucket_base import GCSBucketBase
@@ -42,6 +43,7 @@ def s3_object_reader(bucket_name: str) -> SyncBucketObjectReader:
     """
     Build one reader for a whole config, so an `include` tree costs one S3 client rather than one per object.
     """
+    compute_sigv4_hmac_in_fips_provider_from_environment()
     try:
         # v0 rely on boto3 for authentication - allowing boto3 to handle IAM credentials etc
         import boto3
