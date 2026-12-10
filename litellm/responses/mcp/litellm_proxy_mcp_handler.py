@@ -959,26 +959,12 @@ class LiteLLM_Proxy_MCP_Handler:
         request_trace_id: str | None = None,
     ) -> list[MCPToolResult]:
         """Execute tool calls and return results."""
-        from fastapi import HTTPException
-
-        from litellm._uuid import uuid
-        from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
         from litellm.proxy._types import UserAPIKeyAuth
-        from litellm.proxy.hooks.parallel_request_limiter_v3 import mark_parallel_slot_reused_by_tool_calls
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            global_mcp_server_manager,
-        )
-        from litellm.proxy.proxy_server import proxy_logging_obj
         from litellm.proxy.spend_tracking.budget_reservation import (
             release_additional_budget,
             reserve_additional_budget,
         )
 
-        mark_parallel_slot_reused_by_tool_calls()
-        tool_results: Final[list[MCPToolResult]] = []
-        tool_call_id: str | None = None
-        rules_obj: Final = Rules()
-        logging_safe_headers: Final = logging_safe_mcp_headers(raw_headers)
         typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = (
             user_api_key_auth if isinstance(user_api_key_auth, UserAPIKeyAuth) else None
         )
@@ -1007,322 +993,28 @@ class LiteLLM_Proxy_MCP_Handler:
             if budget_reservation is not None and reserved_batch_cost > 0
             else None
         )
-        executed_any_tool = False  # rebind-ok: tracks whether any tool call started before finally
+        executed_tool_calls: Final[list[object]] = []  # mutable-ok: tracks whether any tool call started
         succeeded_tool_calls: Final[list[object]] = []  # mutable-ok: tracks completed tools for local accounting
         try:
-            for tool_call in tool_calls:
-                logging_request_data: dict[str, object] = {}
-                tool_name: str | None = None
-                try:
-                    (
-                        tool_name,
-                        tool_arguments,
-                        tool_call_id,
-                    ) = LiteLLM_Proxy_MCP_Handler.extract_tool_call_details(tool_call)
-
-                    if not tool_name:
-                        verbose_logger.warning("Tool call missing name: %s", tool_call)
-                        continue
-
-                    parsed_arguments = LiteLLM_Proxy_MCP_Handler._parse_tool_arguments(tool_arguments)
-
-                    # Import here to avoid circular import
-                    from litellm.proxy.proxy_server import proxy_logging_obj
-
-                    server_name = tool_server_map[tool_name]
-
-                    mcp_server, sanitized_tool_name = _served_tool(tool_name, server_name)
-
-                    start_time = datetime.now()
-                    logging_input: Sequence[Mapping[str, object]] = [
-                        {
-                            "role": "tool",
-                            "content": {
-                                "tool_name": sanitized_tool_name,
-                                "arguments": parsed_arguments,
-                            },
-                        }
-                    ]
-                    tool_logging_call_id = (
-                        f"{litellm_call_id}_{tool_call_id or uuid.uuid4()}" if litellm_call_id else str(uuid.uuid4())
-                    )
-                    logging_metadata: dict[str, object] = {
-                        "tool_call_id": tool_call_id,
-                        "tool_name": sanitized_tool_name,
-                        "server_name": server_name,
-                        "headers": logging_safe_headers,
-                    }
-                    logging_request_data = {
-                        "model": f"MCP: {tool_name}",
-                        "metadata": logging_metadata,
-                        "input": logging_input,
-                        "call_type": CallTypes.call_mcp_tool.value,
-                        "litellm_call_id": tool_logging_call_id,
-                        # Add proxy_server_request with arguments for callback logging
-                        "proxy_server_request": {
-                            "url": "/mcp/tools/call",
-                            "method": "POST",
-                            "headers": logging_safe_headers,
-                            "body": {
-                                "name": sanitized_tool_name,
-                                "arguments": parsed_arguments,
-                            },
-                        },
-                    }
-                    if litellm_trace_id:
-                        logging_request_data["litellm_trace_id"] = litellm_trace_id
-                    if request_trace_id:
-                        logging_metadata["existing_trace_id"] = request_trace_id
-                    if request_tags:
-                        logging_metadata["tags"] = request_tags
-                    if tool_logging_auth is not None:
-                        from litellm.proxy.litellm_pre_call_utils import (
-                            LiteLLMProxyRequestSetup,
-                        )
-
-                        LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
-                            data=logging_request_data,
-                            user_api_key_dict=tool_logging_auth,
-                            _metadata_variable_name="metadata",
-                        )
-                        user_identifier = getattr(tool_logging_auth, "end_user_id", None) or getattr(
-                            tool_logging_auth, "user_id", None
-                        )
-                        if user_identifier:
-                            logging_request_data["user"] = user_identifier
-
-                    logging_metadata["guardrails"] = TypeAdapter(list[object]).validate_python(
-                        TypeAdapter(Mapping[str, object])
-                        .validate_python((guardrail_context or {}).get("metadata") or {})
-                        .get("guardrails")
-                        or ()
-                    )
-
-                    litellm_logging_obj: LiteLLMLoggingObj | None = None
-                    try:
-                        litellm_logging_obj, _ = function_setup(
-                            original_function="call_mcp_tool",
-                            rules_obj=rules_obj,
-                            start_time=start_time,
-                            **logging_request_data,
-                        )
-                    except Exception as logging_error:
-                        verbose_logger.debug(
-                            "Failed to initialize logging for MCP tool call %s: %s",
-                            tool_name,
-                            logging_error,
-                        )
-                        litellm_logging_obj = None
-
-                    logging_request_data["litellm_logging_obj"] = litellm_logging_obj
-                    logging_request_data["arguments"] = parsed_arguments
-
-                    if litellm_logging_obj:
-                        try:
-                            litellm_logging_obj.pre_call(
-                                input=logging_input,
-                                api_key="",
-                            )
-                        except Exception:
-                            verbose_logger.exception("Failed to run pre_call for MCP tool logging")
-
-                    standard_logging_mcp_tool_call: StandardLoggingMCPToolCall = {
-                        "name": sanitized_tool_name,
-                        "arguments": parsed_arguments,
-                        "namespaced_tool_name": tool_name,
-                    }
-                    if mcp_server:
-                        mcp_info = mcp_server.mcp_info or {}
-                        standard_logging_mcp_tool_call["mcp_server_name"] = (
-                            mcp_info.get("server_name") or getattr(mcp_server, "server_name", None) or server_name
-                        )
-                        logo_url = mcp_info.get("logo_url")
-                        if logo_url:
-                            standard_logging_mcp_tool_call["mcp_server_logo_url"] = logo_url
-                        cost_info = mcp_info.get("mcp_server_cost_info")
-                        if cost_info:
-                            standard_logging_mcp_tool_call["mcp_server_cost_info"] = cost_info
-
-                    if litellm_logging_obj:
-                        litellm_logging_obj.model_call_details["mcp_tool_call_metadata"] = (
-                            standard_logging_mcp_tool_call
-                        )
-                        litellm_logging_obj.model = f"MCP: {tool_name}"
-                        litellm_logging_obj.call_type = CallTypes.call_mcp_tool.value
-
-                    server_guardrails = list(
-                        global_mcp_server_manager.guardrails_for_tool_call(server_name, sanitized_tool_name)
-                    )
-                    executed_any_tool = True
-                    result = await url_elicitation_as_error_result(
-                        global_mcp_server_manager.call_tool(
-                            server_name=server_name,
-                            name=sanitized_tool_name,
-                            arguments=parsed_arguments,
-                            user_api_key_auth=tool_logging_auth,
-                            mcp_auth_header=mcp_auth_header,
-                            mcp_server_auth_headers=mcp_server_auth_headers,
-                            oauth2_headers=oauth2_headers,
-                            raw_headers=raw_headers,
-                            proxy_logging_obj=proxy_logging_obj,
-                            litellm_logging_obj=litellm_logging_obj,
-                            guardrail_context=guardrail_context,
-                            listed_tool=(
-                                next((tool for tool in served_tools if tool.name == tool_name), None)
-                                if served_tools is not None
-                                else ...
-                            ),
-                        )
-                    )
-
-                    if litellm_logging_obj:
-                        litellm_logging_obj.model_call_details[MCP_SERVER_GUARDRAILS_KEY] = server_guardrails
-
-                    if proxy_logging_obj:
-                        result = await proxy_logging_obj.post_mcp_call_hook(
-                            response=result,
-                            request_data={
-                                **(
-                                    litellm_logging_obj.model_call_details
-                                    if litellm_logging_obj
-                                    else {"mcp_tool_name": tool_name, MCP_SERVER_GUARDRAILS_KEY: server_guardrails}
-                                ),
-                                "metadata": logging_metadata,
-                            },
-                            user_api_key_dict=tool_logging_auth,
-                        )
-
-                    if litellm_logging_obj:
-                        try:
-                            litellm_logging_obj.post_call(original_response=result)
-                            result = await litellm_logging_obj.async_post_mcp_tool_call_hook(
-                                kwargs=litellm_logging_obj.model_call_details,
-                                response_obj=result,
-                                start_time=start_time,
-                                end_time=datetime.now(),
-                            )
-                        except Exception:
-                            verbose_logger.exception("Failed to run post-call logging for MCP tool call %s", tool_name)
-                        cancelled: asyncio.CancelledError | None = None
-                        billing_task = asyncio.ensure_future(
-                            litellm_logging_obj.async_success_handler(
-                                result=result,
-                                start_time=start_time,
-                                end_time=datetime.now(),
-                            )
-                        )
-                        try:
-                            try:
-                                await asyncio.shield(billing_task)
-                            except asyncio.CancelledError as exc:
-                                cancelled = exc
-                                with anyio.CancelScope(shield=True):
-                                    while not billing_task.done():
-                                        try:
-                                            await asyncio.shield(billing_task)
-                                        except asyncio.CancelledError:
-                                            pass
-                        except Exception:
-                            verbose_logger.exception(
-                                "Failed to log MCP tool call success for %s",
-                                tool_name,
-                            )
-                        finally:
-                            if not logging_metadata.get("_litellm_cost_tracked_in_process"):
-                                succeeded_tool_calls.append(tool_call)
-                        if cancelled is not None:
-                            if not billing_task.cancelled():
-                                billing_exc = billing_task.exception()
-                                if billing_exc is not None:
-                                    verbose_logger.exception(
-                                        "Failed to log MCP tool call success for %s",
-                                        tool_name,
-                                        exc_info=billing_exc,
-                                    )
-                            raise cancelled
-
-                    # Format result for inclusion in response
-                    result_text = LiteLLM_Proxy_MCP_Handler._parse_mcp_result(result)
-                    tool_results.append(
-                        {
-                            "tool_call_id": tool_call_id,
-                            "result": result_text,
-                            "name": tool_name,
-                        }
-                    )
-
-                except BlockedPiiEntityError as e:
-                    await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
-                        proxy_logging_obj=proxy_logging_obj,
-                        user_api_key_auth=tool_logging_auth,
-                        request_data=logging_request_data,
-                        error=e,
-                    )
-                    verbose_logger.error("BlockedPiiEntityError in MCP tool call: %s", e)
-                    if LiteLLM_Proxy_MCP_Handler.should_raise_mcp_guardrail_block(e):
-                        raise
-                    error_message = f"Tool call blocked: PII entity '{getattr(e, 'entity_type', 'unknown')}' detected by guardrail '{getattr(e, 'guardrail_name', 'unknown')}'. {e}"
-                    tool_results.append(
-                        {
-                            "tool_call_id": tool_call_id,
-                            "result": error_message,
-                            "name": tool_name,
-                        }
-                    )
-                except GuardrailRaisedException as e:
-                    await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
-                        proxy_logging_obj=proxy_logging_obj,
-                        user_api_key_auth=tool_logging_auth,
-                        request_data=logging_request_data,
-                        error=e,
-                    )
-                    verbose_logger.error("GuardrailRaisedException in MCP tool call: %s", e)
-                    if LiteLLM_Proxy_MCP_Handler.should_raise_mcp_guardrail_block(e):
-                        raise
-                    error_message = (
-                        f"Tool call blocked: Guardrail '{getattr(e, 'guardrail_name', 'unknown')}' violation. {e}"
-                    )
-                    tool_results.append(
-                        {
-                            "tool_call_id": tool_call_id,
-                            "result": error_message,
-                            "name": tool_name,
-                        }
-                    )
-                except HTTPException as e:
-                    await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
-                        proxy_logging_obj=proxy_logging_obj,
-                        user_api_key_auth=tool_logging_auth,
-                        request_data=logging_request_data,
-                        error=e,
-                    )
-                    verbose_logger.error("HTTPException in MCP tool call: %s", e)
-                    if LiteLLM_Proxy_MCP_Handler.should_raise_mcp_guardrail_block(e):
-                        raise
-                    error_message = f"Tool call failed: {str(e.detail) if hasattr(e, 'detail') else str(e)}"
-                    tool_results.append(
-                        {
-                            "tool_call_id": tool_call_id,
-                            "result": error_message,
-                            "name": tool_name,
-                        }
-                    )
-                except Exception as e:
-                    await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
-                        proxy_logging_obj=proxy_logging_obj,
-                        user_api_key_auth=tool_logging_auth,
-                        request_data=logging_request_data,
-                        error=e,
-                    )
-                    verbose_logger.exception("Error executing MCP tool call: %s", e)
-                    tool_results.append(
-                        {
-                            "tool_call_id": tool_call_id,
-                            "result": f"Error executing tool: {e}",
-                            "name": tool_name,
-                        }
-                    )
-
+            return list(
+                await LiteLLM_Proxy_MCP_Handler._execute_tool_calls_loop(
+                    tool_server_map=tool_server_map,
+                    tool_calls=tool_calls,
+                    tool_logging_auth=tool_logging_auth,
+                    on_tool_start=executed_tool_calls.append,
+                    on_tool_unbilled=succeeded_tool_calls.append,
+                    mcp_auth_header=mcp_auth_header,
+                    mcp_server_auth_headers=mcp_server_auth_headers,
+                    oauth2_headers=oauth2_headers,
+                    raw_headers=raw_headers,
+                    litellm_call_id=litellm_call_id,
+                    litellm_trace_id=litellm_trace_id,
+                    request_tags=request_tags,
+                    guardrail_context=guardrail_context,
+                    served_tools=served_tools,
+                    request_trace_id=request_trace_id,
+                )
+            )
         finally:
             if batch_reserved_at is not None:
                 from litellm.proxy import proxy_server as _proxy_server
@@ -1333,7 +1025,7 @@ class LiteLLM_Proxy_MCP_Handler:
                 # Without Redis, keep the local counter increment so later batches cannot reuse
                 # the budget before collector writes land, while dropping the hold from the
                 # parent reservation so parent settlement does not double-refund it.
-                if not executed_any_tool or _proxy_server.spend_event_producer is None:
+                if not executed_tool_calls or _proxy_server.spend_event_producer is None:
                     await release_additional_budget(
                         budget_reservation=budget_reservation,
                         additional_cost=reserved_batch_cost,
@@ -1362,6 +1054,350 @@ class LiteLLM_Proxy_MCP_Handler:
                             additional_cost=unbilled_batch_cost,
                             reserved_at=batch_reserved_at,
                         )
+
+    @staticmethod
+    async def _execute_tool_calls_loop(
+        tool_server_map: Mapping[str, str],
+        tool_calls: Sequence[object],
+        tool_logging_auth: "UserAPIKeyAuth | None",
+        on_tool_start: Callable[[object], None],
+        on_tool_unbilled: Callable[[object], None],
+        mcp_auth_header: str | None = None,
+        mcp_server_auth_headers: Mapping[str, Mapping[str, str]] | None = None,
+        oauth2_headers: Mapping[str, str] | None = None,
+        raw_headers: Mapping[str, str] | None = None,
+        litellm_call_id: str | None = None,
+        litellm_trace_id: str | None = None,
+        request_tags: Sequence[str] | None = None,
+        guardrail_context: Mapping[str, object] | None = None,
+        served_tools: Sequence[MCPTool] | None = None,
+        request_trace_id: str | None = None,
+    ) -> Sequence[MCPToolResult]:
+        from fastapi import HTTPException
+
+        from litellm._uuid import uuid
+        from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import mark_parallel_slot_reused_by_tool_calls
+        from litellm.proxy.mcp_server.mcp_server_manager import (
+            global_mcp_server_manager,
+        )
+        from litellm.proxy.proxy_server import proxy_logging_obj
+
+        mark_parallel_slot_reused_by_tool_calls()
+        tool_results: Final[list[MCPToolResult]] = []
+        tool_call_id: str | None = None
+        rules_obj: Final = Rules()
+        logging_safe_headers: Final = logging_safe_mcp_headers(raw_headers)
+        for tool_call in tool_calls:
+            logging_request_data: dict[str, object] = {}
+            tool_name: str | None = None
+            try:
+                (
+                    tool_name,
+                    tool_arguments,
+                    tool_call_id,
+                ) = LiteLLM_Proxy_MCP_Handler.extract_tool_call_details(tool_call)
+
+                if not tool_name:
+                    verbose_logger.warning("Tool call missing name: %s", tool_call)
+                    continue
+
+                parsed_arguments = LiteLLM_Proxy_MCP_Handler._parse_tool_arguments(tool_arguments)
+
+                # Import here to avoid circular import
+                from litellm.proxy.proxy_server import proxy_logging_obj
+
+                server_name = tool_server_map[tool_name]
+
+                mcp_server, sanitized_tool_name = _served_tool(tool_name, server_name)
+
+                start_time = datetime.now()
+                logging_input: Sequence[Mapping[str, object]] = [
+                    {
+                        "role": "tool",
+                        "content": {
+                            "tool_name": sanitized_tool_name,
+                            "arguments": parsed_arguments,
+                        },
+                    }
+                ]
+                tool_logging_call_id = (
+                    f"{litellm_call_id}_{tool_call_id or uuid.uuid4()}" if litellm_call_id else str(uuid.uuid4())
+                )
+                logging_metadata: dict[str, object] = {
+                    "tool_call_id": tool_call_id,
+                    "tool_name": sanitized_tool_name,
+                    "server_name": server_name,
+                    "headers": logging_safe_headers,
+                }
+                logging_request_data = {
+                    "model": f"MCP: {tool_name}",
+                    "metadata": logging_metadata,
+                    "input": logging_input,
+                    "call_type": CallTypes.call_mcp_tool.value,
+                    "litellm_call_id": tool_logging_call_id,
+                    # Add proxy_server_request with arguments for callback logging
+                    "proxy_server_request": {
+                        "url": "/mcp/tools/call",
+                        "method": "POST",
+                        "headers": logging_safe_headers,
+                        "body": {
+                            "name": sanitized_tool_name,
+                            "arguments": parsed_arguments,
+                        },
+                    },
+                }
+                if litellm_trace_id:
+                    logging_request_data["litellm_trace_id"] = litellm_trace_id
+                if request_trace_id:
+                    logging_metadata["existing_trace_id"] = request_trace_id
+                if request_tags:
+                    logging_metadata["tags"] = request_tags
+                if tool_logging_auth is not None:
+                    from litellm.proxy.litellm_pre_call_utils import (
+                        LiteLLMProxyRequestSetup,
+                    )
+
+                    LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+                        data=logging_request_data,
+                        user_api_key_dict=tool_logging_auth,
+                        _metadata_variable_name="metadata",
+                    )
+                    user_identifier = getattr(tool_logging_auth, "end_user_id", None) or getattr(
+                        tool_logging_auth, "user_id", None
+                    )
+                    if user_identifier:
+                        logging_request_data["user"] = user_identifier
+
+                logging_metadata["guardrails"] = TypeAdapter(list[object]).validate_python(
+                    TypeAdapter(Mapping[str, object])
+                    .validate_python((guardrail_context or {}).get("metadata") or {})
+                    .get("guardrails")
+                    or ()
+                )
+
+                litellm_logging_obj: LiteLLMLoggingObj | None = None
+                try:
+                    litellm_logging_obj, _ = function_setup(
+                        original_function="call_mcp_tool",
+                        rules_obj=rules_obj,
+                        start_time=start_time,
+                        **logging_request_data,
+                    )
+                except Exception as logging_error:
+                    verbose_logger.debug(
+                        "Failed to initialize logging for MCP tool call %s: %s",
+                        tool_name,
+                        logging_error,
+                    )
+                    litellm_logging_obj = None
+
+                logging_request_data["litellm_logging_obj"] = litellm_logging_obj
+                logging_request_data["arguments"] = parsed_arguments
+
+                if litellm_logging_obj:
+                    try:
+                        litellm_logging_obj.pre_call(
+                            input=logging_input,
+                            api_key="",
+                        )
+                    except Exception:
+                        verbose_logger.exception("Failed to run pre_call for MCP tool logging")
+
+                standard_logging_mcp_tool_call: StandardLoggingMCPToolCall = {
+                    "name": sanitized_tool_name,
+                    "arguments": parsed_arguments,
+                    "namespaced_tool_name": tool_name,
+                }
+                if mcp_server:
+                    mcp_info = mcp_server.mcp_info or {}
+                    standard_logging_mcp_tool_call["mcp_server_name"] = (
+                        mcp_info.get("server_name") or getattr(mcp_server, "server_name", None) or server_name
+                    )
+                    logo_url = mcp_info.get("logo_url")
+                    if logo_url:
+                        standard_logging_mcp_tool_call["mcp_server_logo_url"] = logo_url
+                    cost_info = mcp_info.get("mcp_server_cost_info")
+                    if cost_info:
+                        standard_logging_mcp_tool_call["mcp_server_cost_info"] = cost_info
+
+                if litellm_logging_obj:
+                    litellm_logging_obj.model_call_details["mcp_tool_call_metadata"] = standard_logging_mcp_tool_call
+                    litellm_logging_obj.model = f"MCP: {tool_name}"
+                    litellm_logging_obj.call_type = CallTypes.call_mcp_tool.value
+
+                server_guardrails = list(
+                    global_mcp_server_manager.guardrails_for_tool_call(server_name, sanitized_tool_name)
+                )
+                on_tool_start(tool_call)
+                result = await url_elicitation_as_error_result(
+                    global_mcp_server_manager.call_tool(
+                        server_name=server_name,
+                        name=sanitized_tool_name,
+                        arguments=parsed_arguments,
+                        user_api_key_auth=tool_logging_auth,
+                        mcp_auth_header=mcp_auth_header,
+                        mcp_server_auth_headers=mcp_server_auth_headers,
+                        oauth2_headers=oauth2_headers,
+                        raw_headers=raw_headers,
+                        proxy_logging_obj=proxy_logging_obj,
+                        litellm_logging_obj=litellm_logging_obj,
+                        guardrail_context=guardrail_context,
+                        listed_tool=(
+                            next((tool for tool in served_tools if tool.name == tool_name), None)
+                            if served_tools is not None
+                            else ...
+                        ),
+                    )
+                )
+
+                if litellm_logging_obj:
+                    litellm_logging_obj.model_call_details[MCP_SERVER_GUARDRAILS_KEY] = server_guardrails
+
+                if proxy_logging_obj:
+                    result = await proxy_logging_obj.post_mcp_call_hook(
+                        response=result,
+                        request_data={
+                            **(
+                                litellm_logging_obj.model_call_details
+                                if litellm_logging_obj
+                                else {"mcp_tool_name": tool_name, MCP_SERVER_GUARDRAILS_KEY: server_guardrails}
+                            ),
+                            "metadata": logging_metadata,
+                        },
+                        user_api_key_dict=tool_logging_auth,
+                    )
+
+                if litellm_logging_obj:
+                    try:
+                        litellm_logging_obj.post_call(original_response=result)
+                        result = await litellm_logging_obj.async_post_mcp_tool_call_hook(
+                            kwargs=litellm_logging_obj.model_call_details,
+                            response_obj=result,
+                            start_time=start_time,
+                            end_time=datetime.now(),
+                        )
+                    except Exception:
+                        verbose_logger.exception("Failed to run post-call logging for MCP tool call %s", tool_name)
+                    cancelled: asyncio.CancelledError | None = None
+                    billing_task = asyncio.ensure_future(
+                        litellm_logging_obj.async_success_handler(
+                            result=result,
+                            start_time=start_time,
+                            end_time=datetime.now(),
+                        )
+                    )
+                    try:
+                        try:
+                            await asyncio.shield(billing_task)
+                        except asyncio.CancelledError as exc:
+                            cancelled = exc
+                            with anyio.CancelScope(shield=True):
+                                while not billing_task.done():
+                                    try:
+                                        await asyncio.shield(billing_task)
+                                    except asyncio.CancelledError:
+                                        pass
+                    except Exception:
+                        verbose_logger.exception(
+                            "Failed to log MCP tool call success for %s",
+                            tool_name,
+                        )
+                    finally:
+                        if not logging_metadata.get("_litellm_cost_tracked_in_process"):
+                            on_tool_unbilled(tool_call)
+                    if cancelled is not None:
+                        if not billing_task.cancelled():
+                            billing_exc = billing_task.exception()
+                            if billing_exc is not None:
+                                verbose_logger.exception(
+                                    "Failed to log MCP tool call success for %s",
+                                    tool_name,
+                                    exc_info=billing_exc,
+                                )
+                        raise cancelled
+
+                # Format result for inclusion in response
+                result_text = LiteLLM_Proxy_MCP_Handler._parse_mcp_result(result)
+                tool_results.append(
+                    {
+                        "tool_call_id": tool_call_id,
+                        "result": result_text,
+                        "name": tool_name,
+                    }
+                )
+
+            except BlockedPiiEntityError as e:
+                await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
+                    proxy_logging_obj=proxy_logging_obj,
+                    user_api_key_auth=tool_logging_auth,
+                    request_data=logging_request_data,
+                    error=e,
+                )
+                verbose_logger.error("BlockedPiiEntityError in MCP tool call: %s", e)
+                if LiteLLM_Proxy_MCP_Handler.should_raise_mcp_guardrail_block(e):
+                    raise
+                error_message = f"Tool call blocked: PII entity '{getattr(e, 'entity_type', 'unknown')}' detected by guardrail '{getattr(e, 'guardrail_name', 'unknown')}'. {e}"
+                tool_results.append(
+                    {
+                        "tool_call_id": tool_call_id,
+                        "result": error_message,
+                        "name": tool_name,
+                    }
+                )
+            except GuardrailRaisedException as e:
+                await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
+                    proxy_logging_obj=proxy_logging_obj,
+                    user_api_key_auth=tool_logging_auth,
+                    request_data=logging_request_data,
+                    error=e,
+                )
+                verbose_logger.error("GuardrailRaisedException in MCP tool call: %s", e)
+                if LiteLLM_Proxy_MCP_Handler.should_raise_mcp_guardrail_block(e):
+                    raise
+                error_message = (
+                    f"Tool call blocked: Guardrail '{getattr(e, 'guardrail_name', 'unknown')}' violation. {e}"
+                )
+                tool_results.append(
+                    {
+                        "tool_call_id": tool_call_id,
+                        "result": error_message,
+                        "name": tool_name,
+                    }
+                )
+            except HTTPException as e:
+                await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
+                    proxy_logging_obj=proxy_logging_obj,
+                    user_api_key_auth=tool_logging_auth,
+                    request_data=logging_request_data,
+                    error=e,
+                )
+                verbose_logger.error("HTTPException in MCP tool call: %s", e)
+                if LiteLLM_Proxy_MCP_Handler.should_raise_mcp_guardrail_block(e):
+                    raise
+                error_message = f"Tool call failed: {str(e.detail) if hasattr(e, 'detail') else str(e)}"
+                tool_results.append(
+                    {
+                        "tool_call_id": tool_call_id,
+                        "result": error_message,
+                        "name": tool_name,
+                    }
+                )
+            except Exception as e:
+                await LiteLLM_Proxy_MCP_Handler._log_mcp_tool_failure(
+                    proxy_logging_obj=proxy_logging_obj,
+                    user_api_key_auth=tool_logging_auth,
+                    request_data=logging_request_data,
+                    error=e,
+                )
+                verbose_logger.exception("Error executing MCP tool call: %s", e)
+                tool_results.append(
+                    {
+                        "tool_call_id": tool_call_id,
+                        "result": f"Error executing tool: {e}",
+                        "name": tool_name,
+                    }
+                )
 
         return tool_results
 
