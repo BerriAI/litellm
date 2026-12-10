@@ -25,6 +25,7 @@ from litellm.types.llms.openai import ChatCompletionToolCallChunk
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
+    ChoiceLogprobs,
     Choices,
     Delta,
     Function,
@@ -34,6 +35,39 @@ from litellm.types.utils import (
     ModelResponseStream,
     StreamingChoices,
 )
+
+
+def _token_logprobs(token: str, alternatives: tuple[str, ...] = ()) -> ChoiceLogprobs:
+    return ChoiceLogprobs.model_validate(
+        {
+            "content": [
+                {
+                    "token": token,
+                    "logprob": -0.1,
+                    "top_logprobs": [{"token": alternative, "logprob": -2.0} for alternative in alternatives],
+                }
+            ]
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_output_guardrail_drops_logprobs_of_a_rewritten_choice_and_unscanned_alternatives_of_the_rest():
+    response = ModelResponse(
+        choices=[
+            Choices(index=0, message=Message(content="secret"), logprobs=_token_logprobs("secret", ("hidden",))),
+            Choices(index=1, message=Message(content="KEPT"), logprobs=_token_logprobs("KEPT", ("hidden",))),
+            Choices(index=2, message=Message(content="RAW"), logprobs={"tokens": ["RAW"], "alternatives": ["hidden"]}),
+        ]
+    )
+
+    await OpenAIChatCompletionsHandler().process_output_response(response, MockGuardrail(guardrail_name="test"))
+
+    assert [(choice.message.content, choice.logprobs) for choice in response.choices] == [
+        ("SECRET", None),
+        ("KEPT", _token_logprobs("KEPT")),
+        ("RAW", None),
+    ]
 
 
 class MockGuardrail(CustomGuardrail):
@@ -1338,6 +1372,42 @@ class TestOpenAIChatCompletionsHandlerStreamingOutput:
         assert chunks[0].choices[0].delta.content == "HELLO WORLD"
         assert chunks[1].choices[0].delta.content in (None, "")
         assert chunks[1].choices[0].finish_reason == "stop"
+
+    @pytest.mark.asyncio
+    async def test_deliver_ended_stream_rewrites_drops_logprobs_of_the_rewritten_choice(self):
+        handler = OpenAIChatCompletionsHandler()
+        chunks = [
+            ModelResponseStream(
+                id="chatcmpl-123",
+                created=1234567890,
+                model="gpt-4",
+                choices=[
+                    StreamingChoices(index=index, delta=Delta(content=text), logprobs=_token_logprobs(text)),
+                ],
+            )
+            for index, text in ((0, "Hello"), (1, "KEPT"), (0, " world"))
+        ] + [
+            ModelResponseStream(
+                id="chatcmpl-123",
+                created=1234567890,
+                model="gpt-4",
+                choices=[StreamingChoices(index=index, delta=Delta(), finish_reason="stop")],
+            )
+            for index in (0, 1)
+        ]
+
+        await handler.process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=MockGuardrail(guardrail_name="test"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert [(c.choices[0].index, c.choices[0].delta.content, c.choices[0].logprobs) for c in chunks[:3]] == [
+            (0, "HELLO WORLD", None),
+            (1, "KEPT", _token_logprobs("KEPT")),
+            (0, "", None),
+        ]
 
     @staticmethod
     def _ended_tool_call_stream_chunks() -> list:

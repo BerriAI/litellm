@@ -15132,3 +15132,45 @@ async def test_a_router_gemini_stream_rejection_carries_the_masked_provider_body
         await _drain_router_stream(router, sync=sync)
 
     assert json.loads(excinfo.value.response.content)["error"]["message"] == "Quota exceeded for key=[REDACTED_API_KEY]"
+
+
+GEMINI_RATE_LIMIT_INSIDE_503: Final = (
+    '{"error": {"code": 429, "message": "The service is currently unavailable.", "status": "UNAVAILABLE"}}'
+)
+
+
+def _gemini_503_transport(body: str = GEMINI_RATE_LIMIT_INSIDE_503) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda request: httpx.Response(503, request=request, text=body))
+
+
+def _gemini_call(stream: bool) -> dict[str, object]:
+    return {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_key": "unused",
+        "stream": stream,
+        "num_retries": 0,
+    }
+
+
+def test_sync_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unstreamed():
+    client: Final = HTTPHandler(client=httpx.Client(transport=_gemini_503_transport()))
+    with pytest.raises(litellm.RateLimitError) as unstreamed:
+        litellm.completion(client=client, **_gemini_call(stream=False))
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as streamed:
+        list(litellm.completion(client=client, **_gemini_call(stream=True)))
+    assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
+    assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
+    assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
+
+
+@pytest.mark.asyncio
+async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unstreamed():
+    client: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_gemini_503_transport()))
+    with pytest.raises(litellm.RateLimitError) as unstreamed:
+        await litellm.acompletion(client=client, **_gemini_call(stream=False))
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as streamed:
+        _ = [chunk async for chunk in await litellm.acompletion(client=client, **_gemini_call(stream=True))]
+    assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
+    assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
+    assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)

@@ -5,7 +5,6 @@ from ipaddress import ip_network
 from types import MappingProxyType
 from typing import Any, Final, Literal  # noqa: TID251  # allowed_routes and metadata stay Any for existing callers
 
-from fastapi import HTTPException
 from pydantic import Field, PositiveInt, StrictBool, TypeAdapter, ValidationError, field_validator, model_validator
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the raw payload a before-validator receives
 
@@ -54,7 +53,12 @@ class KeyRequestBase(GenerateRequestBase):
             for entry in entries or ():
                 ip_network(entry, strict=False)
         except (ValidationError, ValueError) as exc:
-            raise HTTPException(400, "allowed_ips must be a list of valid IP addresses or CIDR ranges") from exc
+            message: Final = "allowed_ips must be a list of valid IP addresses or CIDR ranges"
+            try:
+                from fastapi import HTTPException
+            except ImportError:
+                raise ValueError(message) from exc
+            raise HTTPException(400, message) from exc
         return entries
 
     allowed_passthrough_routes: list[object] | None = None

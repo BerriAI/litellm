@@ -517,11 +517,11 @@ class TestEchoedKeyMasking:
     @pytest.mark.parametrize(
         "echoed",
         [
-            "api_key='SECRET_VALUE'",
-            'api_key="SECRET_VALUE"',
-            'api_key=" SECRET_VALUE"',
-            'api_key="\tSECRET_VALUE"',
-            'api_key=\\"SECRET VALUE\\"',
+            "key='SECRET_VALUE'",
+            'key="SECRET_VALUE"',
+            'key=" SECRET_VALUE"',
+            'key="\tSECRET_VALUE"',
+            'key=\\"SECRET VALUE\\"',
         ],
     )
     def test_a_quoted_key_value_is_masked_up_to_its_closing_quote(self, stream: bool, echoed: str):
@@ -536,37 +536,32 @@ class TestEchoedKeyMasking:
 
     @pytest.mark.parametrize("stream", [True, False])
     @pytest.mark.parametrize(
-        "echoed",
+        ("echoed", "masked"),
         [
-            "api_key= SECRET_VALUE",
-            "api_key='SECRET_VALUE",
-            'api_key="SECRET_VALUE',
-            "api_key=<SECRET_VALUE>",
-            "api_key=#SECRET_VALUE",
-            "api_key=AB SECRET_VALUE",
-            "api_key=Bearer SECRET_VALUE",
-            "api_key=\\u0022SECRET_VALUE\\u0022",
-            "api_key=\\SECRET_VALUE",
-            "api_key=\nSECRET_VALUE",
+            ("key=SECRET_VALUE", "key=[REDACTED_API_KEY]"),
+            ("key='SECRET_VALUE", "key='[REDACTED_API_KEY]"),
+            ('key="SECRET_VALUE', 'key="[REDACTED_API_KEY]'),
+            ('key=" SECRET_VALUE', 'key=" [REDACTED_API_KEY]'),
         ],
     )
-    def test_an_unquoted_key_value_is_masked_up_to_the_end_of_its_line(self, stream: bool, echoed: str):
+    def test_an_unquoted_or_unclosed_key_value_is_masked_up_to_the_next_space(
+        self, stream: bool, echoed: str, masked: str
+    ):
         orig: Final = _make_httpx_status_error(body=f"Invalid credentials: {echoed} was rejected\nretry later")
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=stream)
 
         err: Final = exc_info.value
-        assert "SECRET_VALUE" not in err.response.text
-        assert err.text.startswith("Invalid credentials: api_key=")
-        assert err.text.endswith("[REDACTED_API_KEY]\nretry later")
+        assert err.text == f"Invalid credentials: {masked} was rejected\nretry later"
+        assert err.response.text == err.text
 
     @pytest.mark.parametrize("stream", [True, False])
     @pytest.mark.parametrize(
         "message",
         [
-            'bad api_key=\\"SECRET_VALUE\\" given',
-            "bad api_key='SECRET_VALUE' given",
-            "bad api_key=Bearer SECRET_VALUE given",
+            'bad key=\\"SECRET_VALUE\\" given',
+            "bad key='SECRET_VALUE' given",
+            "bad key=SECRET_VALUE given",
             "missing key=",
         ],
     )

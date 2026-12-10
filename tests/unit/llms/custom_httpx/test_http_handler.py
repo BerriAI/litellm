@@ -2855,3 +2855,149 @@ def test_explicit_content_wins_without_mutating_form_fields():
     assert prepared[0] is fields
     assert prepared[1] == "\ufffd"
     assert _prepare_request_data_and_content(data="ignored\ud800", content=b"chosen") == (None, b"chosen")
+
+
+STREAMED_ERROR_BODY: Final = '{"error": {"code": 429, "message": "quota exceeded for é"}}'
+
+
+def _streamed_error_transport(body: str = STREAMED_ERROR_BODY) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda request: httpx.Response(503, request=request, text=body))
+
+
+@pytest.mark.asyncio
+async def test_async_streamed_error_body_is_text_like_the_unstreamed_one():
+    handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as streamed:
+        await handler.post("https://upstream.test", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        await handler.post("https://upstream.test")
+    assert (streamed.value.message, streamed.value.text) == (STREAMED_ERROR_BODY, STREAMED_ERROR_BODY)
+    assert streamed.value.text == unstreamed.value.text
+
+
+def test_sync_streamed_error_body_is_text_like_the_unstreamed_one():
+    handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as streamed:
+        handler.post("https://upstream.test", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        handler.post("https://upstream.test")
+    assert (streamed.value.message, streamed.value.text) == (STREAMED_ERROR_BODY, STREAMED_ERROR_BODY)
+    assert streamed.value.text == unstreamed.value.text
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_key_parameter_like_the_unstreamed_one_and_keeps_the_rest():
+    other_key: Final = "other" + "-tenant-key"
+    body: Final = json.dumps(
+        {"error": {"code": 429, "message": f"relay failed calling https://up.test/v1?key={other_key}&alt=sse, limit: 10"}}
+    )
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport(body)))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport(body)))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        sync_handler.post("https://upstream.test/v1")
+    assert sync_streamed.value.text == async_streamed.value.text == unstreamed.value.text
+    assert json.loads(sync_streamed.value.text)["error"] == {
+        "code": 429,
+        "message": "relay failed calling https://up.test/v1?key=[REDACTED_API_KEY]&alt=sse, limit: 10",
+    }
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_short_key_parameter_at_the_end_of_a_message_and_keeps_the_error_code():
+    url: Final = httpx.URL("https://upstream.test/v1", params={"key": "1"})
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_echoing_url_error_transport()))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_echoing_url_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post(str(url), stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post(str(url), stream=True)
+    assert sync_streamed.value.text == async_streamed.value.text
+    assert json.loads(sync_streamed.value.text)["error"] == {
+        "code": 429,
+        "message": "limit: 10, retry in 31s, called https://upstream.test/v1?key=[REDACTED_API_KEY]",
+    }
+
+
+async def _streamed_error_messages(body: str) -> tuple[str, str]:
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport(body)))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport(body)))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post("https://upstream.test/v1", stream=True)
+    return (
+        json.loads(sync_streamed.value.text)["error"]["message"],
+        json.loads(async_streamed.value.text)["error"]["message"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_quoted_key_parameter_and_keeps_the_rest():
+    other_key: Final = "other" + "-tenant key, second half"
+    message: Final = f"denied key=\"{other_key}\" and key='{other_key}' and key=first,{other_key[:12]} for model x, limit: 10"
+    masked: Final = (
+        "denied key=\"[REDACTED_API_KEY]\" and key='[REDACTED_API_KEY]' and key=[REDACTED_API_KEY] for model x, limit: 10"
+    )
+    assert await _streamed_error_messages(json.dumps({"error": {"code": 429, "message": message}})) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_long_multiline_quoted_key_parameter_whole():
+    long_key: Final = "\n".join(["other tenant key line"] * 60)
+    masked: Final = 'denied key="[REDACTED_API_KEY]" for model x'
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"code": 429, "message": f'denied key="{long_key}" for model x'}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_quoted_key_parameter_that_starts_with_a_space():
+    masked: Final = 'denied key="[REDACTED_API_KEY]" for model x'
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"code": 429, "message": 'denied key=" other tenant key" for model x'}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_with_an_unclosed_quoted_key_parameter_keeps_the_later_fields():
+    masked: Final = 'denied key=" [REDACTED_API_KEY] tenant'
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"message": 'denied key=" other tenant', "code": 429, "status": 'a "quoted" word'}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_single_quoted_key_parameter_that_holds_a_double_quote():
+    masked: Final = "denied key='[REDACTED_API_KEY]' for model x"
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"code": 429, "message": "denied key='other \"tenant\" key' for model x"}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_with_an_empty_key_parameter_stays_valid_json():
+    message: Final = "Relay failed calling https://relay.example/v1/models?alt=sse&key="
+    assert await _streamed_error_messages(json.dumps({"error": {"message": message, "code": 429}})) == (message, message)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_keeps_a_parameter_whose_name_only_ends_in_key():
+    message: Final = "bad request, sort_key=created_at&cache-key=abc&monkey=banana&api_key=abc are not supported"
+    assert await _streamed_error_messages(json.dumps({"error": {"code": 400, "message": message}})) == (
+        message,
+        message,
+    )
+
+
+def _echoing_url_error_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(
+            503,
+            request=request,
+            json={"error": {"code": 429, "message": f"limit: 10, retry in 31s, called {request.url}"}},
+        )
+    )

@@ -71,6 +71,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.get_llm_provider_logic import is_registered_custom_provider
 from litellm.litellm_core_utils.service_tier_utils import (
     get_service_tier_from_standard_logging_payload,
+    normalize_requested_service_tier,
 )
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
@@ -3528,6 +3529,10 @@ class PrometheusLogger(CustomLogger):
             api_provider: Final = self._extract_api_provider_from_request_data(
                 request_data
             ) or self._extract_api_provider_from_exception(original_exception)
+            _model_parameters: Final = _logged_fields(standard_logging_payload.get("model_parameters"))
+            service_tier: Final = normalize_requested_service_tier(
+                request_data.get("service_tier")
+            ) or normalize_requested_service_tier(_model_parameters.get("service_tier"))
             logged_metadata: Final = (
                 {}
                 if _opted_out_of_logging(request_data)
@@ -3561,6 +3566,7 @@ class PrometheusLogger(CustomLogger):
                 user_agent=_request_metadata.get("user_agent"),
                 model_id=model_id,
                 api_provider=api_provider,
+                service_tier=service_tier,
                 stream=(str(request_data.get("stream")) if litellm.prometheus_emit_stream_label else None),
                 custom_metadata_labels=get_custom_labels_from_metadata(
                     metadata=without(logged_metadata, "user_api_key_hash") if status_code == 401 else logged_metadata

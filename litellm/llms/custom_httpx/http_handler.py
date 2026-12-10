@@ -657,30 +657,30 @@ def realtime_ssl_for_url(url: str) -> bool | str | ssl.SSLContext | None:
     return unverified
 
 
-_KEY_PARAM_VALUE: Final = re.compile(
-    r"""
-    (key=\s*)
-    (?!(?:["']|\\")\s*[,:}\]])
-    (?:
-        '[^'"\\\n]+'
-      | \\"[^"\\\n]+\\"
-      | "[^"\\\n]+"
-      | (?:["']|\\")?(?:[^&"'\\\n]|\\[^"\n])+
-    )
-    """,
-    re.VERBOSE,
+_REDACTED_API_KEY: Final = "[REDACTED_API_KEY]"
+_KEY_PARAMETER_VALUE: Final = re.compile(
+    rf"""(?<![\w-])key=(?!{re.escape(_REDACTED_API_KEY)})"""
+    + r"""(?:(?P<quote>\\?["'])(?!\s*(?:[,:}\]]|$))(?:(?!(?P=quote))(?:\\[\s\S]|[^"\\])){1,4096}(?P=quote)"""
+    + r"""|(?P<open>\\?["'](?!\s*(?:[,:}\]]|$))[ \t]*)?[^&\s"'\\<>]+)"""
 )
 _URL_KEY_PARAM_VALUE: Final = re.compile(r"(key=)[^&#]*")
+
+
+def _masked_key_parameter(found: re.Match[str]) -> str:
+    quote: Final = found.group("quote")
+    if quote:
+        return f"key={quote}{_REDACTED_API_KEY}{quote}"
+    return f"key={found.group('open') or ''}{_REDACTED_API_KEY}"
 
 
 def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
     if not isinstance(error_message, str):
         return error_message
-    return _KEY_PARAM_VALUE.sub(r"\1[REDACTED_API_KEY]", error_message)
+    return _KEY_PARAMETER_VALUE.sub(_masked_key_parameter, error_message)
 
 
 def _mask_url(url: str) -> str:
-    return _URL_KEY_PARAM_VALUE.sub(r"\1[REDACTED_API_KEY]", url)
+    return _URL_KEY_PARAM_VALUE.sub(rf"\1{_REDACTED_API_KEY}", url)
 
 
 def _decode_as_declared(body: bytes, response: httpx.Response) -> str | None:
@@ -871,13 +871,12 @@ def mask_echoed_credentials(text: str, credentials: Iterable[str]) -> str:
         key=len,
         reverse=True,
     )
-    return functools.reduce(lambda masked, secret: masked.replace(secret, "[REDACTED_API_KEY]"), secrets, text)
+    return functools.reduce(lambda masked, secret: masked.replace(secret, _REDACTED_API_KEY), secrets, text)
 
 
 def _without_credential_values(headers: httpx.Headers) -> tuple[tuple[str, str], ...]:
     return tuple(
-        (name, "[REDACTED_API_KEY]" if name.lower() in _CREDENTIAL_HEADERS else value)
-        for name, value in headers.items()
+        (name, _REDACTED_API_KEY if name.lower() in _CREDENTIAL_HEADERS else value) for name, value in headers.items()
     )
 
 
@@ -2338,7 +2337,7 @@ class HTTPHandler:
 
 def get_async_httpx_client(
     llm_provider: LlmProviders | httpxSpecialProvider | str,
-    params: dict | None = None,
+    params: Mapping[str, Any] | None = None,
     shared_session: Optional["ClientSession"] = None,
 ) -> AsyncHTTPHandler:
     """
