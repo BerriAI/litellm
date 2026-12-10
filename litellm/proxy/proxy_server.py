@@ -5258,14 +5258,21 @@ _REDIS_BLOCK_OF_SECTION: Final = MappingProxyType(
 )
 
 
+def _str_keyed(value: object) -> Mapping[str, object] | None:
+    if not isinstance(value, Mapping):
+        return None
+    try:
+        return _CACHE_PARAMS.validate_python(value)
+    except ValidationError:
+        return None
+
+
 def _refreshed_password_reference(section: str, raw_block: object) -> str | None:
     """The `os.environ/` reference a Redis block's password refresh re-reads, or None when the block asks for no
     refresh. In `cache_params` only the Redis cache refreshes, since the other cache types are handed the value."""
-    if not isinstance(raw_block, Mapping):
-        return None
-    block: Final = _CACHE_PARAMS.validate_python(raw_block)
-    password: Final = block.get("password")
-    if not (isinstance(password, str) and password.startswith("os.environ/")):
+    block: Final = _str_keyed(raw_block)
+    password: Final = None if block is None else block.get("password")
+    if block is None or not (isinstance(password, str) and password.startswith("os.environ/")):
         return None
     if section == "litellm_settings" and block.get("type", "redis") != "redis":
         return None
@@ -5274,16 +5281,15 @@ def _refreshed_password_reference(section: str, raw_block: object) -> str | None
 
 def _section_keeping_refreshed_password(section: str, settings: object, raw_settings: object) -> object:
     block_name: Final = _REDIS_BLOCK_OF_SECTION.get(section)
-    if block_name is None or not isinstance(settings, Mapping) or not isinstance(raw_settings, Mapping):
+    resolved_settings: Final = _str_keyed(settings)
+    raw: Final = _str_keyed(raw_settings)
+    if block_name is None or resolved_settings is None or raw is None:
         return settings
-    resolved_settings: Final = _CACHE_PARAMS.validate_python(settings)
-    resolved_block: Final = resolved_settings.get(block_name)
-    reference: Final = _refreshed_password_reference(
-        section, _CACHE_PARAMS.validate_python(raw_settings).get(block_name)
-    )
-    if reference is None or not isinstance(resolved_block, Mapping):
+    resolved_block: Final = _str_keyed(resolved_settings.get(block_name))
+    reference: Final = _refreshed_password_reference(section, raw.get(block_name))
+    if reference is None or resolved_block is None:
         return settings
-    return {**resolved_settings, block_name: {**_CACHE_PARAMS.validate_python(resolved_block), "password": reference}}
+    return {**resolved_settings, block_name: {**resolved_block, "password": reference}}
 
 
 def keeping_refreshed_redis_passwords(
@@ -6739,7 +6745,7 @@ class ProxyConfig:
 
         config = dict(
             keeping_refreshed_redis_passwords(
-                resolved=self._check_for_os_environ_vars(config=config), raw=_CACHE_PARAMS.validate_python(config)
+                resolved=self._check_for_os_environ_vars(config=config), raw=_str_keyed(config) or {}
             )
         )
         self._apply_resolved_runtime_settings(config)

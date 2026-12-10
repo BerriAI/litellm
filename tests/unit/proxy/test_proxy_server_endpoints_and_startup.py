@@ -14135,6 +14135,27 @@ def test_config_load_keeps_only_a_refreshed_redis_password_as_its_reference(
     assert config["general_settings"]["master_key"] == "resolved-key"
 
 
+def test_config_load_leaves_a_config_with_non_string_keys_as_it_resolved():
+    """YAML reads a bare `on` or `1` key as a bool or an int. Such a config has no Redis block to refresh by
+    name, and it must load the way it did before the refresh existed."""
+    resolved = {"litellm_settings": {True: "kept", "cache_params": {"password": "read-at-startup"}}, 1: "kept"}
+    raw = {
+        "litellm_settings": {
+            True: "kept",
+            "cache_params": {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
+        },
+        1: "kept",
+    }
+
+    assert proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw={}) == resolved
+    assert (
+        proxy_server_module._section_keeping_refreshed_password(
+            "litellm_settings", resolved["litellm_settings"], raw["litellm_settings"]
+        )
+        is resolved["litellm_settings"]
+    )
+
+
 def test_init_coordination_redis_startup_nodes_builds_cluster_client():
     """A coordination_redis block with startup_nodes must construct a cluster
     client, so cluster-aware consumers (v3 rate limiter) take the cluster path."""
