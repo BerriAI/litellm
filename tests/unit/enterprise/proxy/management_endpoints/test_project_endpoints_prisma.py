@@ -16,6 +16,7 @@ load_dotenv()
 
 
 import pytest
+import time_machine
 
 import litellm
 from litellm_enterprise.proxy.management_endpoints.project_endpoints import (
@@ -1309,6 +1310,7 @@ async def test_update_project_keeps_the_shared_budget_row_when_the_edit_changes_
 
 
 _STORED_RESET_AT: Final = datetime(2020, 1, 1, tzinfo=timezone.utc)
+_UPDATED_AT: Final = datetime(2026, 1, 15, 12, tzinfo=timezone.utc)
 
 
 @pytest.mark.asyncio
@@ -1351,17 +1353,16 @@ async def test_update_project_sets_reset_time_when_the_budget_duration_starts_a_
         }
     )
     mock_prisma.db.litellm_budgettable.update = mock.AsyncMock()
-    updated_after: Final = datetime.now(timezone.utc)
 
-    await _run_project_update("project-duration-test", budget_duration=requested_duration)
+    with time_machine.travel(_UPDATED_AT, tick=False):
+        await _run_project_update("project-duration-test", budget_duration=requested_duration)
 
     written: Final = mock_prisma.db.litellm_budgettable.update.await_args.kwargs["data"]
     assert written["budget_duration"] == requested_duration
     if not starts_new_window:
         assert "budget_reset_at" not in written
         return
-    assert isinstance(written["budget_reset_at"], datetime)
-    assert written["budget_reset_at"] > updated_after
+    assert written["budget_reset_at"] == datetime(2026, 2, 1, tzinfo=timezone.utc)
 
 
 @pytest.mark.asyncio
@@ -1369,14 +1370,13 @@ async def test_update_project_sets_reset_time_on_its_copy_of_a_shared_budget_whe
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mock_prisma: Final = _shared_budget_mocks(monkeypatch, other_holders=True, named_outside_relations=False)
-    updated_after: Final = datetime.now(timezone.utc)
 
-    await _run_project_update("project-shared-budget", budget_duration="7d")
+    with time_machine.travel(_UPDATED_AT, tick=False):
+        await _run_project_update("project-shared-budget", budget_duration="7d")
 
     copied: Final = mock_prisma.db.litellm_budgettable.create.await_args.kwargs["data"]
     assert copied["budget_duration"] == "7d"
-    assert isinstance(copied["budget_reset_at"], datetime)
-    assert copied["budget_reset_at"] > updated_after
+    assert copied["budget_reset_at"] == datetime(2026, 1, 19, tzinfo=timezone.utc)
 
 
 @pytest.mark.parametrize("entry", ["all-proxy-models", "*", "azure/*"])
