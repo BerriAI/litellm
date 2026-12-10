@@ -78,6 +78,7 @@ export default function UISettings() {
   const forwardClientHeadersProperty = schema?.properties?.forward_client_headers_to_llm_api;
   const forwardLLMProviderAuthHeadersProperty = schema?.properties?.forward_llm_provider_auth_headers;
   const enableChatUIProperty = schema?.properties?.enable_chat_ui;
+  const enableNewChatUIProperty = schema?.properties?.enable_new_chat_ui;
   const enableMoyaiUIProperty = schema?.properties?.enable_moyai_ui;
   const enabledPagesProperty = schema?.properties?.enabled_ui_pages_internal_users;
   const disableAgentsProperty = schema?.properties?.disable_agents_for_internal_users;
@@ -174,6 +175,20 @@ export default function UISettings() {
         onSuccess: () => {
           toast.success(t("adminPanel.uiSettings.toasts.updatedRefreshing"));
           setTimeout(() => window.location.reload(), 1000);
+        },
+        onError: (error) => {
+          toast.fromError(error);
+        },
+      },
+    );
+  };
+
+  const handleToggleEnableNewChatUI = (checked: boolean) => {
+    updateSettings(
+      { enable_new_chat_ui: checked },
+      {
+        onSuccess: () => {
+          toast.success(t("adminPanel.uiSettings.toasts.updated"));
         },
         onError: (error) => {
           toast.fromError(error);
@@ -527,6 +542,16 @@ export default function UISettings() {
               label={t("adminPanel.uiSettings.settings.enableChat.label")}
               description={
                 enableChatUIProperty?.description ?? t("adminPanel.uiSettings.settings.enableChat.description")
+              }
+            />
+            <SettingRow
+              checked={Boolean(values.enable_new_chat_ui)}
+              disabled={isUpdating || !values.enable_chat_ui}
+              onCheckedChange={handleToggleEnableNewChatUI}
+              ariaLabel={t("adminPanel.uiSettings.settings.enableNewChat.ariaLabel")}
+              label={t("adminPanel.uiSettings.settings.enableNewChat.label")}
+              description={
+                enableNewChatUIProperty?.description ?? t("adminPanel.uiSettings.settings.enableNewChat.description")
               }
             />
             <div className="space-y-1">

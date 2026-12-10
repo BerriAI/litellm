@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
@@ -8,6 +8,35 @@ use litellm_http::{
 };
 use litellm_llms::base_llm::auth::Authenticated;
 use serde_json::Value;
+
+/// Told how long each HTTP exchange with a provider took, the window Python's timed
+/// `AsyncHTTPHandler.post` reports: until the response's head for a stream, until its body is read
+/// otherwise, however the exchange ended.
+pub trait ExchangeObserver: Send + Sync {
+    fn exchanged(&self, took: Duration);
+}
+
+/// One exchange with a provider being timed, reported to its observer when dropped, so an exchange
+/// that fails or is cancelled is reported too, as Python reports it from a `finally`.
+pub struct TimedExchange<'a> {
+    observer: &'a dyn ExchangeObserver,
+    started: Instant,
+}
+
+impl<'a> TimedExchange<'a> {
+    pub fn start(observer: &'a dyn ExchangeObserver) -> Self {
+        Self {
+            observer,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for TimedExchange<'_> {
+    fn drop(&mut self) {
+        self.observer.exchanged(self.started.elapsed());
+    }
+}
 
 #[tracing::instrument(
     name = "litellm.provider.send",

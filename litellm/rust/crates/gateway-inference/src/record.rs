@@ -83,6 +83,10 @@ pub fn read<R>(look: impl FnOnce(&CallState) -> R) -> Option<R> {
         .ok()
 }
 
+pub fn try_read<R>(look: impl FnOnce(&CallState) -> R) -> Option<R> {
+    litellm_call_scope::with(|record: &CallRecord| look(&record.0.lock())).ok()
+}
+
 /// Adds a header to the response of the call this code runs in. Refused once the response's head
 /// was written, which for a stream is before its first byte.
 pub fn add_header(name: impl Into<String>, value: impl Into<Value>) -> Result<(), HeadSent> {

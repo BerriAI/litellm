@@ -28,6 +28,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.constants import MAX_FILE_LIST_LIMIT
 from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
+from litellm.litellm_core_utils import file_id_codec
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
@@ -247,32 +248,12 @@ async def managed_file_ids_for_provider_file_ids(
     )
 
 
-def is_base64_encoded_unified_file_id(b64_uid: object) -> str | Literal[False]:
-    # Ensure b64_uid is a string and not a mock object
-    if not isinstance(b64_uid, str):
-        return False
-    # Add padding back if needed
-    padded: Final = b64_uid + "=" * (-len(b64_uid) % 4)
-    # Decode from base64
-    try:
-        decoded: Final = base64.urlsafe_b64decode(padded).decode()
-        if decoded.startswith(SpecialEnums.LITELM_MANAGED_FILE_ID_PREFIX.value):
-            return decoded
-        else:
-            return False
-    except Exception:
-        return False
-
-
+convert_b64_uid_to_unified_uid: Final = file_id_codec.convert_b64_uid_to_unified_uid
+decode_model_from_file_id: Final = file_id_codec.decode_model_from_file_id
+get_original_file_id: Final = file_id_codec.get_original_file_id
+is_base64_encoded_unified_file_id: Final = file_id_codec.is_base64_encoded_unified_file_id
+is_model_embedded_id: Final = file_id_codec.is_model_embedded_id
 _is_base64_encoded_unified_file_id: Final = is_base64_encoded_unified_file_id
-
-
-def convert_b64_uid_to_unified_uid(b64_uid: str) -> str:
-    is_base64_unified_file_id: Final = is_base64_encoded_unified_file_id(b64_uid)
-    if is_base64_unified_file_id:
-        return is_base64_unified_file_id
-    else:
-        return b64_uid
 
 
 def resolve_managed_output_file_model_name(
@@ -407,65 +388,6 @@ def encode_batch_response_ids(response, model: str) -> None:
             )
 
 
-def decode_model_from_file_id(encoded_id: str) -> str | None:
-    """
-    Extract model name from an encoded file/batch ID.
-    Handles IDs that start with "file-" or "batch_" prefix.
-    """
-    try:
-        if not isinstance(encoded_id, str):
-            return None
-
-        # Remove prefix if present (file-, batch_, etc.)
-        if encoded_id.startswith("file-"):
-            b64_part = encoded_id[5:]  # Remove "file-"
-        elif encoded_id.startswith("batch_"):
-            b64_part = encoded_id[6:]  # Remove "batch_"
-        else:
-            b64_part = encoded_id
-
-        padded: Final = b64_part + "=" * (-len(b64_part) % 4)
-        decoded: Final = base64.urlsafe_b64decode(padded).decode()
-        if decoded.startswith("litellm:") and ";model," in decoded:
-            match: Final = re.search(r";model,([^;]+)", decoded)
-            if match:
-                return match.group(1).strip()
-
-        return None
-    except Exception:
-        return None
-
-
-def get_original_file_id(encoded_id: str) -> str:
-    """
-    Extract the original provider file/batch ID from an encoded ID.
-    Handles IDs that start with "file-" or "batch_" prefix.
-    """
-    try:
-        if not isinstance(encoded_id, str):
-            return encoded_id
-
-        # Remove prefix if present (file-, batch_, etc.)
-        if encoded_id.startswith("file-"):
-            b64_part = encoded_id[5:]  # Remove "file-"
-        elif encoded_id.startswith("batch_"):
-            b64_part = encoded_id[6:]  # Remove "batch_"
-        else:
-            b64_part = encoded_id
-
-        padded: Final = b64_part + "=" * (-len(b64_part) % 4)
-        decoded: Final = base64.urlsafe_b64decode(padded).decode()
-
-        if decoded.startswith("litellm:") and ";model," in decoded:
-            match: Final = re.search(r"litellm:([^;]+);model,", decoded)
-            if match:
-                return match.group(1)
-
-        return encoded_id
-    except Exception:
-        return encoded_id
-
-
 def provider_upload_model_id(custom_llm_provider: str) -> str:
     return f"_provider_upload_{custom_llm_provider}"
 
@@ -515,13 +437,6 @@ def provider_file_id_spellings(file_id: str) -> tuple[str, ...]:
     )
     bare_ids: Final = tuple(dict.fromkeys(bare for bare in reductions if bare))
     return tuple(dict.fromkeys((file_id, *_iter_stored_forms(bare_ids))))
-
-
-def is_model_embedded_id(file_id: str) -> bool:
-    """
-    Check if a file/batch ID has model routing information embedded.
-    """
-    return decode_model_from_file_id(file_id) is not None
 
 
 # ============================================================================

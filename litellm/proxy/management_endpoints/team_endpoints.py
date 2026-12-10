@@ -44,8 +44,9 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.caching.redis_batch import active_request_redis_batches
 from litellm.constants import TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS
+from litellm.integrations.lens.policy import keeping_lens_switch
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, subscript
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, subscript
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.budget import active_rollover_credit
 from litellm.models.team import BudgetLimitEntry
@@ -260,7 +261,6 @@ from litellm.redis.stores.spend_counters import team_counter, team_window_counte
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, rebase_budget_limits_update
 from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.budget_scope_repository import delete_team_scopes
 from litellm.repositories.chunked_in import delete_many_in, find_many_in, update_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
 from litellm.repositories.organization_repository import OrganizationRepository
@@ -424,6 +424,12 @@ class _CacheableTeamRow(_TeamIdRow, _ModelDumpRow, Protocol): ...
 class _ObjectPermissionRow(Protocol):
     @property
     def object_permission_id(self) -> str | None: ...
+
+
+class _MetadataOf(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    metadata: object = None
 
 
 class _TeamAliasBudgetRow(Protocol):
@@ -2810,7 +2816,16 @@ async def update_team(
             reads_member_defaults: Final = bool(permitted) and bool(data.model_fields_set & TEAM_MEMBER_DEFAULT_FIELDS)
             data = team_admin_request_or_raise(  # rebind-ok: resent values must not reach the derived writes below
                 team_admin_edit_verdict(
-                    data=data,
+                    data=data.model_copy(
+                        update={
+                            "metadata": keeping_lens_switch(
+                                as_str_mapping(_MetadataOf.model_validate(data).metadata),
+                                as_str_mapping(_MetadataOf.model_validate(existing_team).metadata),
+                            )
+                        }
+                    )
+                    if "metadata" in data.model_fields_set
+                    else data,
                     existing=existing_team,
                     permitted=permitted,
                     member_defaults=(
@@ -3039,6 +3054,9 @@ async def update_team(
                 if isinstance(existing_team_row.metadata, dict)
                 else None
             )
+            if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+                kept_metadata: Final = keeping_lens_switch(as_str_mapping(updated_kv.get("metadata")), stored_metadata)
+                updated_kv.update(metadata=None if kept_metadata is None else dict(kept_metadata))
             await validate_team_metadata_if_configured(
                 operation="update",
                 metadata=updated_kv.get("metadata"),
@@ -5170,15 +5188,11 @@ async def delete_validated_teams(
         llm_router=llm_router,
     )
 
-    async def delete_scopes(tx: "Prisma", _members: tuple[str, ...]) -> None:
-        await delete_team_scopes(tx, tuple(team_ids))
-
     return await delete_validated_team_rows(
         teams=teams,
         prisma_client=prisma_client,
         user_api_key_dict=user_api_key_dict,
         litellm_changed_by=litellm_changed_by,
-        before_commit=delete_scopes,
     )
 
 
