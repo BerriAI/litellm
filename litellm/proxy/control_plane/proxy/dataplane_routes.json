@@ -77,7 +77,7 @@
 {"path": "/auto_router/benchmarks", "methods": ["GET"], "access": "management"},
 {"path": "/auto_router/classifier/default_prompt", "methods": ["GET"], "access": "management"},
 {"path": "/auto_router/classifier/default_prompt", "methods": ["POST"], "access": "management"},
-{"path": "/auto_router/session", "methods": ["GET"], "access": "management"},
+{"path": "/auto_router/session", "methods": ["GET"], "access": "caller_key"},
 {"path": "/auto_router/shadow_eval", "methods": ["GET"], "access": "management"},
 {"path": "/auto_router/shadow_eval/rubric/start", "methods": ["POST"], "access": "management"},
 {"path": "/auto_router/shadow_eval/start", "methods": ["POST"], "access": "management"},

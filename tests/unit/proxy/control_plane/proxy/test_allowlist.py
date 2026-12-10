@@ -139,6 +139,7 @@ def test_a_literal_route_shadows_a_path_parameter_of_another_access() -> None:
     [
         ("GET", "/credentials/by_name/oauth-provider"),
         ("GET", "/v1/access_group"),
+        ("POST", "/policy/test"),
         ("GET", "/v1/access_group/group-1"),
         ("GET", "/v1/unified_access_group/group-1"),
         ("GET", "/v1/model/deprecations"),
@@ -203,6 +204,7 @@ def test_management_routes_the_dataplane_serves_are_allowed(method: str, path: s
         ("POST", "/v1/mcp/server/server-id/oauth-user-credential", "OAuth"),
         ("GET", "/v1/mcp/server/server-id/oauth-user-credential/status", "OAuth"),
         ("GET", "/v1/mcp/user-credentials", "per-user credentials"),
+        ("GET", "/auto_router/session", "caller's own virtual key"),
         ("GET", "/config/yaml", "config"),
         ("GET", "/health/drain", "lifecycle"),
         ("GET", "/health/drain/", "lifecycle"),
@@ -220,6 +222,7 @@ def test_management_routes_the_dataplane_serves_are_allowed(method: str, path: s
         ("POST", "/policy/templates/suggest", "run models, guardrails or code"),
         ("POST", "/auto_router/test_routing", "run models, guardrails or code"),
         ("POST", "/guardrails/test_custom_code", "run models, guardrails or code"),
+        ("POST", "/cost/predict-cache", "run models, guardrails or code"),
         ("POST", "/guardrails/apply_guardrail", "run models, guardrails or code"),
         ("GET", "/scim/v2/Users", "SCIM"),
         ("GET", "/lens/login", "Lens"),

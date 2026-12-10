@@ -1044,6 +1044,7 @@ async def get_auto_router_benchmarks(
 
 @router.get(
     "/auto_router/session",
+    openapi_extra=control_plane(ControlPlaneAccess.CALLER_KEY),
     tags=("auto router",),
     dependencies=(Depends(user_api_key_auth),),
     response_model=AutoRouterSessionResponse,

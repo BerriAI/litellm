@@ -22,6 +22,7 @@ class ControlPlaneAccess(str, Enum):
     INFERENCE = "inference"
     AUTH = "auth"
     USER_CREDENTIALS = "user_credentials"
+    CALLER_KEY = "caller_key"
     DATAPLANE_LOCAL = "dataplane_local"
     RUNS_CALLER_INPUT = "runs_caller_input"
     CONNECTION_TEST = "connection_test"
@@ -37,6 +38,9 @@ DENIAL_REASONS: Final[Mapping[ControlPlaneAccess, str]] = MappingProxyType(
         ControlPlaneAccess.INFERENCE: "only management routes are proxied, inference goes straight to the dataplane",
         ControlPlaneAccess.AUTH: "auth bootstrap and OAuth routes never go through the control plane",
         ControlPlaneAccess.USER_CREDENTIALS: "per-user credentials stay on the dataplane the user calls",
+        ControlPlaneAccess.CALLER_KEY: (
+            "routes scoped to the caller's own virtual key need that key, which the control plane never forwards"
+        ),
         ControlPlaneAccess.DATAPLANE_LOCAL: (
             "dataplane config, debug and lifecycle routes act on one process and never go through the control plane"
         ),
