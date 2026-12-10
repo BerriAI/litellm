@@ -34226,6 +34226,11 @@ export interface components {
              */
             maximum_autorouter_session_retention_period?: string | null;
             /**
+             * Maximum Daily Spend Retention Period
+             * @description Maximum retention period for the per-day spend aggregate rows of users, teams, organizations, customers (end users), agents, customer members and the proxy-wide global total (e.g., '90d'). Rows whose day is older than this are deleted by the spend log cleanup job, on that job's schedule. Unset means rows are never deleted. Only historical usage analytics are affected; budgets read the stored spend counters. Two lookups read old rows, so keep this longer than the longest budget duration in use: the budget reset job finds customers riding a key's default budget tier from their LiteLLM_DailyEndUserSpend rows, and key owner recovery reads LiteLLM_DailyUserSpend.
+             */
+            maximum_daily_spend_retention_period?: string | null;
+            /**
              * Maximum Daily Tag Spend Retention Period
              * @description Maximum retention period for per-day tag spend aggregate rows (e.g., '90d'). Rows whose day is older than this are deleted by the spend log cleanup job, on that job's schedule. Unset means rows are never deleted. Only historical tag usage analytics are affected; tag budgets read the lifetime counter.
              */
