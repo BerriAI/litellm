@@ -1,6 +1,7 @@
 //! `billable_input_since_newest_compaction` from
 //! `litellm/responses/litellm_completion_transformation/compaction_items.py`: the Responses input a
-//! request is charged for once a compaction item stands in for the turns before it.
+//! request is charged for once a compaction item stands in for the turns before it, without the
+//! Gemini web search calls a client resends, which never reach the provider.
 
 use serde_json::{Map, Value};
 
@@ -11,6 +12,7 @@ use super::{
 
 const WRAPPED_PREFIX: &str = "litellm_enc:";
 const INSTRUCTION_ROLES: [&str; 2] = ["system", "developer"];
+const GEMINI_WEB_SEARCH_CALL_ID_PREFIX: &str = "ws_gsearch_";
 
 /// `_json_object`: the item when it is a mapping.
 fn object(value: &Value) -> Out<Option<&Map<String, Value>>> {
@@ -267,8 +269,21 @@ fn since_newest_compaction(input: &[Value]) -> Out<Vec<&Value>> {
     Ok(kept)
 }
 
-/// `billable_input_since_newest_compaction`: a list input from its newest compaction on, each
-/// compaction item replaced by its summary text; any other input unchanged.
+/// `is_gemini_web_search_call` from `litellm/llms/vertex_ai/gemini/web_search_calls.py`.
+fn is_gemini_web_search_call(item: &Value) -> Out<bool> {
+    let Some(fields) = object(item)? else {
+        return Ok(false);
+    };
+    Ok(
+        member_text(fields, "type", None)? == Some("web_search_call")
+            && member_text(fields, "id", None)?
+                .is_some_and(|id| id.starts_with(GEMINI_WEB_SEARCH_CALL_ID_PREFIX)),
+    )
+}
+
+/// `billable_input_since_newest_compaction`: a list input from its newest compaction on, without
+/// Gemini web search calls, each compaction item replaced by its summary text; any other input
+/// unchanged.
 pub fn billable_input(input: &Value) -> Out<Value> {
     let Py::List(items) = py(input)? else {
         return Ok(input.clone());
@@ -276,6 +291,9 @@ pub fn billable_input(input: &Value) -> Out<Value> {
     let kept = since_newest_compaction(items)?;
     let mut billable = Vec::with_capacity(kept.len());
     for item in kept {
+        if is_gemini_web_search_call(item)? {
+            continue;
+        }
         billable.push(match summary(item)? {
             Some(summary) => Value::String(summary),
             None => item.clone(),
@@ -356,6 +374,21 @@ mod tests {
                 {"type": "function_call_output", "call_id": "c1", "output": "ok"},
             ]))
         );
+    }
+
+    #[rstest]
+    #[case::gemini_search("ws_gsearch_resp_1_0123abcd", false)]
+    #[case::openai_search("ws_67f0a1b2", true)]
+    #[case::gemini_tool_id_without_the_call_prefix("gsearch_resp_1_0123abcd", true)]
+    fn only_gemini_web_search_calls_are_left_out(#[case] id: &str, #[case] billed: bool) {
+        let search = json!({"type": "web_search_call", "id": id, "status": "completed"});
+        let question = json!({"role": "user", "content": "q"});
+        let expected = if billed {
+            json!([search.clone(), question.clone()])
+        } else {
+            json!([question.clone()])
+        };
+        assert_eq!(billable_input(&json!([search, question])), Ok(expected));
     }
 
     #[rstest]

@@ -2607,6 +2607,11 @@ _ESTIMATE_INPUTS: Final[tuple[object, ...]] = (
     [[1, 2], [3]],
     [{"type": "message", "role": "user", "content": "hi"}, {"type": "function_call_output", "output": "ok"}],
     [{"type": "compaction", "encrypted_content": "x"}, {"role": "user", "content": "after"}],
+    [
+        {"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "status": "completed"},
+        {"type": "web_search_call", "id": "ws_67f0a1b2", "status": "completed"},
+        {"role": "user", "content": "q"},
+    ],
     [{"type": "input_image", "image_url": "https://x/y.png"}],
     ["data:image/png;base64,AAAA"],
     {"a": 1},
