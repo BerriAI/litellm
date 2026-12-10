@@ -246,8 +246,7 @@ def _cost_request(
         model or get_response_model(completion_response),
         invoked_model_id,
         get_provider_for_cost_calc(model, custom_llm_provider),
-        custom_pricing is True,
-        priced_base_model,
+        explicit_pricing,
     )
     request_pricing_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
     deployment_model_info: Final = (

@@ -2544,38 +2544,36 @@ def test_bedrock_base_model_naming_a_profile_arn_priced_by_its_bare_row_bills_an
 
 
 @pytest.mark.parametrize(
-    ("profile_prices", "expected_bill"),
-    (
-        ({"input_cost_per_token": 0.01, "output_cost_per_token": 0.02}, 50 * 0.01 + 50 * 0.001 + 3 * 0.02),
-        ({"cache_read_input_token_cost": 0.005}, 50 * 0.03 + 50 * 0.005 + 3 * 0.04),
-    ),
+    "profile_prices",
+    ({"input_cost_per_token": 0.01, "output_cost_per_token": 0.02}, {"cache_read_input_token_cost": 0.005}),
     ids=("input and output prices", "cache read price only"),
 )
 @pytest.mark.parametrize("base_model_route", ("bedrock/", "", "bedrock/converse/"))
 @pytest.mark.parametrize("with_model_id", (True, False))
-def test_bedrock_base_model_naming_a_partly_priced_profile_fills_missing_prices_from_the_served_model(
+def test_bedrock_base_model_naming_a_partly_priced_profile_bills_like_any_other_base_model(
     monkeypatch: pytest.MonkeyPatch,
     profile_prices: dict[str, float],
-    expected_bill: float,
     base_model_route: str,
     with_model_id: bool,
 ) -> None:
     model: Final = "anthropic.partial-profile-row-test"
     profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/partial-row-test"
+    plain_base_model: Final = "partial-profile-row-plain-name"
     monkeypatch.setattr(
         litellm,
         "model_cost",
         {
             **_bedrock_served_model_cost(model),
             profile: {"litellm_provider": "bedrock", "mode": "chat", **profile_prices},
+            plain_base_model: {"litellm_provider": "bedrock", "mode": "chat", **profile_prices},
         },
     )
     router: Final = Router(
         model_list=[
             {
-                "model_name": "by-model-id",
-                "litellm_params": {"model": f"bedrock/converse/{model}", "model_id": profile},
-                "model_info": {"id": "partial-row-model-id"},
+                "model_name": "by-plain-base-model",
+                "litellm_params": {"model": f"bedrock/converse/{model}"},
+                "model_info": {"id": "partial-row-plain-base-model", "base_model": plain_base_model},
             },
             {
                 "model_name": "by-base-model",
@@ -2588,8 +2586,9 @@ def test_bedrock_base_model_naming_a_partly_priced_profile_fills_missing_prices_
         ]
     )
 
-    assert _mock_completion(router, "by-model-id", model, cached_tokens=50) == pytest.approx(expected_bill)
-    assert _mock_completion(router, "by-base-model", model, cached_tokens=50) == pytest.approx(expected_bill)
+    plain_bill: Final = _mock_completion(router, "by-plain-base-model", model, cached_tokens=50)
+    assert plain_bill > 0
+    assert _mock_completion(router, "by-base-model", model, cached_tokens=50) == pytest.approx(plain_bill)
 
 
 def _bedrock_served_model_cost(model: str) -> dict[str, object]:

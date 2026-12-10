@@ -7,8 +7,8 @@ from litellm.cost.chat.providers.anthropic import advisor_iterations
 from litellm.cost.shared.constants import NO_HIDDEN_PARAMS as _NO_HIDDEN_PARAMS
 from litellm.cost.shared.constants import RUST_PRICED_CALL_TYPES as _RUST_PRICED_CALL_TYPES
 from litellm.cost.shared.constants import RUST_PRICED_PROVIDERS as _RUST_PRICED_PROVIDERS
-from litellm.cost.shared.model_resolution import bedrock_profile_base_model, is_azure_model_router
 from litellm.cost.shared.model_resolution import get_hidden_str_for_cost_calc as _get_hidden_str_for_cost_calc
+from litellm.cost.shared.model_resolution import is_azure_model_router
 from litellm.cost.shared.pricing_bridge import (
     AdjustFacts,
     CallFacts,
@@ -67,7 +67,6 @@ def rust_priced_request_cost(request: CostRequest) -> float | None:
         request.custom_cost_per_token,
         request.custom_cost_per_second,
         request.model_info_override,
-        bedrock_profile_base_model(request.priced_base_model),
     )
     if any(setting is not None for setting in python_priced):
         return None
