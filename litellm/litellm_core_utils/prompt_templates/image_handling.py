@@ -799,18 +799,18 @@ async def async_inline_remote_images(
     per_image_max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
     max_total_bytes: Final = int(MAX_INLINE_REMOTE_IMAGES_TOTAL_SIZE_MB * 1024 * 1024)
     in_flight: Final = asyncio.Semaphore(_MAX_CONCURRENT_INLINE_IMAGE_FETCHES)
-    expanded_bytes = 0
+    expanded_bytes: int = 0  # rebind-ok: tracks cumulative expanded bytes across concurrent fetches
 
     async def _fetch_one(url: str, occurrences: int) -> tuple[str, str]:
         nonlocal expanded_bytes
         async with in_flight:
-            remaining_bytes = max_total_bytes - expanded_bytes
+            remaining_bytes: Final = max_total_bytes - expanded_bytes
             if remaining_bytes <= 0 or remaining_bytes // occurrences <= 0:
                 raise litellm.ImageFetchError(
                     f"Aggregate inlined remote image size exceeds the maximum allowed ({max_total_bytes} bytes)."
                 )
-            fetch_cap = 0 if per_image_max_bytes <= 0 else min(per_image_max_bytes, remaining_bytes // occurrences)
-            data_url = await async_convert_url_to_base64(url, max_bytes=fetch_cap)
+            fetch_cap: Final = 0 if per_image_max_bytes <= 0 else min(per_image_max_bytes, remaining_bytes // occurrences)
+            data_url: Final = await async_convert_url_to_base64(url, max_bytes=fetch_cap)
             expanded_bytes += _data_url_decoded_bytes(data_url) * occurrences
             if expanded_bytes > max_total_bytes:
                 raise litellm.ImageFetchError(
