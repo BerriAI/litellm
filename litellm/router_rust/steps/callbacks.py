@@ -293,7 +293,15 @@ class OptionalChecks:
 
     def ensure_deployment_affinity_callback(self) -> None:
         """``_ensure_deployment_affinity_callback``: the affinity check with every global flag off."""
-        if any(isinstance(cb, DeploymentAffinityCheck) for cb in self.optional_callbacks or ()):
+        existing: Final = next(
+            (cb for cb in self.optional_callbacks or () if isinstance(cb, DeploymentAffinityCheck)),
+            None,
+        )
+        if existing is not None:
+            existing.ttl_seconds = self.deployment_affinity_ttl_seconds  # pyright: ignore[reportAttributeAccessIssue]  # the argument as passed
+            existing.session_affinity_repin_on_failover = self.session_affinity_repin_on_failover  # pyright: ignore[reportAttributeAccessIssue]  # same
+            if self.model_group_affinity_config:
+                existing.model_group_affinity_config = self.model_group_affinity_config
             return
         self._own(self._affinity_check(False, False, False))
 

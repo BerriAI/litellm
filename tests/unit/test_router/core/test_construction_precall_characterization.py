@@ -862,6 +862,39 @@ def test_model_group_affinity_config_adds_an_affinity_callback_with_every_global
     assert callback.model_group_affinity_config == {"g": ["deployment_affinity"]}
 
 
+def test_model_group_affinity_config_propagates_to_adopted_affinity_callback(make_core: MakeCore) -> None:
+    from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
+
+    core: Final = _one(
+        make_core,
+        model_group_affinity_config={"g": ["responses_api_deployment_check"]},
+        deployment_affinity_ttl_seconds=1800,
+        session_affinity_repin_on_failover=True,
+    )
+    checks = core._checks  # pyright: ignore[reportPrivateUsage]
+    adopted = DeploymentAffinityCheck(
+        pins=checks._pins,  # pyright: ignore[reportPrivateUsage]
+        ttl_seconds=3600,
+        enable_user_key_affinity=False,
+        enable_responses_api_affinity=False,
+        enable_session_id_affinity=False,
+        model_group_affinity_config=None,
+        session_affinity_repin_on_failover=False,
+    )
+    checks.optional_callbacks = None
+    checks.adopt(adopted)
+    checks.ensure_deployment_affinity_callback()
+    assert checks.optional_callbacks == [adopted]
+    assert adopted.model_group_affinity_config == {"g": ["responses_api_deployment_check"]}
+    assert adopted.ttl_seconds == 1800
+    assert adopted.session_affinity_repin_on_failover is True
+    assert (
+        adopted.enable_user_key_affinity,
+        adopted.enable_responses_api_affinity,
+        adopted.enable_session_id_affinity,
+    ) == (False, False, False)
+
+
 def test_model_group_encrypted_content_affinity_adds_both_affinity_callbacks(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
