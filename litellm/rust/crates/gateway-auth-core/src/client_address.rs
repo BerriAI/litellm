@@ -87,13 +87,10 @@ impl ForwardedFor {
         )
     }
 
-    /// Whether `use_x_forwarded_for` is on with no proxy named to read the header from, so every
+    /// Whether `use_x_forwarded_for` is on with no valid proxy range configured, so every
     /// request is judged by its peer. Python warns about this at startup.
     pub fn names_no_proxy(general: &GeneralSettings) -> bool {
-        general.use_x_forwarded_for
-            && !general.x_forwarded_for_from_any_peer
-            && general.trusted_proxy_ranges.is_none()
-            && general.mcp_trusted_proxy_ranges.is_none()
+        matches!(Self::new(general), Self::FromTrustedProxies(proxies) if proxies.is_empty())
     }
 }
 

@@ -52,8 +52,12 @@ def _get_direct_client_ip(request: Request) -> str | None:
     return None
 
 
-def _forwarded_for_proxy_ranges_declared(settings: Mapping[str, object]) -> bool:
-    return any(settings.get(key) is not None for key in _FORWARDED_FOR_PROXY_RANGE_KEYS)
+def _forwarded_for_proxy_ranges(settings: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(
+        chain.from_iterable(
+            normalize_cidr_ranges(settings.get(key), setting_name=key) for key in _FORWARDED_FOR_PROXY_RANGE_KEYS
+        )
+    )
 
 
 def forwarded_client_ip(request: Request, general_settings: Mapping[str, object] | None = None) -> str:
@@ -67,11 +71,7 @@ def forwarded_client_ip(request: Request, general_settings: Mapping[str, object]
     settings: Final = _get_proxy_general_settings() if general_settings is None else general_settings
     if settings.get(X_FORWARDED_FOR_FROM_ANY_PEER_KEY) is True:
         return request.headers["x-forwarded-for"]
-    proxy_ranges: Final = tuple(
-        chain.from_iterable(
-            normalize_cidr_ranges(settings.get(key), setting_name=key) for key in _FORWARDED_FOR_PROXY_RANGE_KEYS
-        )
-    )
+    proxy_ranges: Final = _forwarded_for_proxy_ranges(settings)
     client_ip, _ = resolve_client_ip(
         request, TrustedProxyConfig(use_forwarded_for=True, trusted_proxy_cidrs=proxy_ranges)
     )
@@ -82,7 +82,7 @@ def warn_forwarded_for_without_trusted_proxies(settings: Mapping[str, object]) -
     if (
         settings.get("use_x_forwarded_for") is not True
         or settings.get(X_FORWARDED_FOR_FROM_ANY_PEER_KEY) is True
-        or _forwarded_for_proxy_ranges_declared(settings)
+        or parse_trusted_proxy_ranges(_forwarded_for_proxy_ranges(settings))
     ):
         return
     verbose_proxy_logger.warning(
