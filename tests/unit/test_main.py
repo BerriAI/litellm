@@ -9132,6 +9132,12 @@ PROMPT_TEMPLATES: Final[Mapping[str, tuple[AllMessageValues, Mapping[str, object
             ONE_SENTENCE_INSTRUCTION,
             MappingProxyType({"metadata": {"prompt_template": "one-sentence"}}),
         ),
+        "one-sentence-from-the-gateways-wiki": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType(
+                {"temperature": 0.25, "tools": [{"type": "mcp", "server_label": "wiki", "server_url": "litellm_proxy"}]}
+            ),
+        ),
         "one-sentence-with-low-reasoning": (
             ONE_SENTENCE_INSTRUCTION,
             MappingProxyType({"reasoning": {"effort": "low", "summary": "concise"}}),
@@ -9901,6 +9907,47 @@ async def test_a_chat_call_sends_its_templates_metadata_only_to_the_responses_ap
         isinstance(metadata, Mapping) and metadata.get("caller") == "sky-app" and "prompt_template" not in metadata
         for metadata in logged_metadata
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+async def test_acompletion_sends_the_gateway_tools_its_template_names_as_the_gateways_functions(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, prompt_manager: type[CustomPromptManagement]
+) -> None:
+    from mcp.types import Tool as MCPTool
+
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+
+    async def wiki_server_tools(**_: object) -> tuple[list[MCPTool], dict[str, str]]:
+        return [MCPTool(name="read_wiki", description="Reads a wiki page", inputSchema={"type": "object"})], {
+            "read_wiki": "wiki"
+        }
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        LiteLLM_Proxy_MCP_Handler, "process_mcp_tools_without_openai_transform", staticmethod(wiki_server_tools)
+    )
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = await litellm.acompletion(
+        model="openai/backup",
+        messages=[SKY_QUESTION],
+        prompt_id="one-sentence-from-the-gateways-wiki",
+        callbacks=[prompt_manager()],
+        api_key="<API_KEY>",
+        api_base="https://api.openai.com/v1",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert (
+        [tool["function"]["name"] for tool in sent["tools"]],
+        sent["messages"],
+        sent["temperature"],
+    ) == (["read_wiki"], [ONE_SENTENCE_INSTRUCTION, SKY_QUESTION], 0.25)
 
 
 @pytest.mark.parametrize(

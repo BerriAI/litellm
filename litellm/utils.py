@@ -263,7 +263,7 @@ def _get_cached_audio_utils():
 
 
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper as _TextCompletionStreamWrapper
-from litellm.types.litellm_params import params_the_prompt_hook_changed
+from litellm.types.litellm_params import params_the_prompt_hook_changed, prompt_management_applied_with
 from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -10820,6 +10820,18 @@ class PromptTemplateSettings:
             }
         )
 
+    @property
+    def applied_request_kwargs(self) -> Mapping[str, object]:
+        named_like_litellm_params: Final = self.responses_only_named_like_litellm_params
+        return MappingProxyType(
+            {
+                **self.chat,
+                **self.call,
+                **{key: value for key, value in self.responses_only.items() if key not in named_like_litellm_params},
+                **prompt_management_applied_with(named_like_litellm_params),
+            }
+        )
+
 
 def _prompt_template_settings_among(names: frozenset[str], changed: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in changed.items() if key in names and value is not None})
@@ -12781,10 +12793,6 @@ class ProviderConfigManager:
         """
         Get text-to-speech configuration for a given provider.
         """
-        from litellm.llms.base_llm.text_to_speech.transformation import (
-            BaseTextToSpeechConfig,
-        )
-
         if litellm.LlmProviders.AZURE == provider:
             # Only return Azure AVA config for Azure Speech Service models (speech/)
             # Azure OpenAI TTS models (azure/azure-tts) should not use this config

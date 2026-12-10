@@ -277,6 +277,7 @@ INTERNAL_STATE_NAMES: Final = (
     "parent_otel_span",
     "_context_compaction_state",
     "_litellm_prompt_management_applied",
+    "_litellm_prompt_template_responses_settings",
     *AGENTIC_LOOP_STATE_NAMES,
     "_skip_mcp_handler",
     "skip_mcp_handler",

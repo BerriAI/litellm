@@ -6381,6 +6381,17 @@ def completion(
     extra_headers = template_settings.call_setting(  # rebind-ok: the template's settings replace the caller's
         "extra_headers", extra_headers
     )
+    if prompt_hook_result is not None and not skip_mcp_handler and may_name_litellm_mcp_gateway(tools):
+        from litellm.responses.mcp.chat_completions_handler import acompletion_with_mcp
+
+        return acompletion_with_mcp(  # pyright: ignore[reportReturnType]  # a coroutine, like the check above
+            model=model,
+            messages=messages,
+            tools=tools,
+            **without(
+                {**args, **kwargs, **template_settings.applied_request_kwargs}, "kwargs", "model", "messages", "tools"
+            ),
+        )
     headers = {**(kwargs.get("headers", None) or extra_headers or {}), **(extra_headers or {})}
     # Inject proxy auth headers if configured
     if litellm.proxy_auth is not None:
