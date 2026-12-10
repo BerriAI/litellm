@@ -32,6 +32,7 @@ import respx
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
+from fastapi import FastAPI
 from prisma.errors import DataError
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
@@ -2385,6 +2386,7 @@ async def test_ProxyConfig_lists_each_search_tool_as_its_own_json_record(
         "    news-search (exa_ai)",
     ], messages
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("already_on", "config_value"),
@@ -2429,7 +2431,6 @@ async def test_ProxyConfig_load_config_keeps_startup_output_off_once_either_sett
     assert litellm.suppress_startup_output is True
     assert "Setting Cache on Proxy" not in out, out
     assert "Proxy initialized with Search Tools:" not in out, out
-
 
 
 def test_ProxyConfig_merge_config_and_db_search_tools_returns_superset():
@@ -5211,7 +5212,9 @@ async def test_ProxyConfig__update_general_settings_does_not_warn_about_a_stored
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         await pc._update_general_settings({"budget_rollover": True, "enforce_user_param": True})
 
-    warned: Final = [record.getMessage().split(" ")[0] for record in caplog.records if "is ignored" in record.getMessage()]
+    warned: Final = [
+        record.getMessage().split(" ")[0] for record in caplog.records if "is ignored" in record.getMessage()
+    ]
     assert warned == ["general_settings.enforce_user_param"]
 
 
@@ -5231,10 +5234,14 @@ async def test_ProxyConfig__update_general_settings_warns_once_each_time_the_sto
         await pc._update_general_settings('{"store_prompts_in_spend_logs": true}')
 
     warnings: Final = [record.getMessage() for record in caplog.records if "JSON object" in record.getMessage()]
-    assert warnings == [
-        "general_settings is stored in the database as something other than a JSON object, so the proxy ignores "
-        "every stored general setting."
-    ] * 2
+    assert (
+        warnings
+        == [
+            "general_settings is stored in the database as something other than a JSON object, so the proxy ignores "
+            "every stored general setting."
+        ]
+        * 2
+    )
 
 
 def _paused_scheduler(monkeypatch):
@@ -5780,7 +5787,9 @@ async def test_ProxyConfig_add_deployment_rebuilds_pass_through_routes_only_from
     rebuild_routes: Final = AsyncMock()
     monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setattr(proxy_server, "prefetch_config_params", AsyncMock())
-    monkeypatch.setattr(proxy_server, "get_config_param", AsyncMock(return_value=SimpleNamespace(param_value=stored_row)))
+    monkeypatch.setattr(
+        proxy_server, "get_config_param", AsyncMock(return_value=SimpleNamespace(param_value=stored_row))
+    )
     monkeypatch.setattr(pass_through_endpoints, "initialize_pass_through_endpoints_in_db", rebuild_routes)
     monkeypatch.setattr(pc, "_should_load_db_object", lambda *, object_type: object_type == "pass_through_endpoints")
     monkeypatch.setattr(pc, "get_credentials", AsyncMock())
@@ -5788,7 +5797,6 @@ async def test_ProxyConfig_add_deployment_rebuilds_pass_through_routes_only_from
     await pc.add_deployment(prisma_client=MagicMock(), proxy_logging_obj=MagicMock(), ui_settings_already_synced=True)
 
     assert rebuild_routes.await_count == (1 if rebuilds_routes else 0)
-
 
 
 # ---------------------------------------------------------------------------
@@ -6458,9 +6466,7 @@ async def test_ProxyStartupEvent_jwt_auth_resolves_agent_claims_against_live_reg
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_jwk: Final = jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key(), as_dict=True)
     monkeypatch.setenv("JWT_PUBLIC_KEY_URL", jwks_url)
-    proxy_server.jwks_cache.set_cache(
-        key=f"litellm_jwt_auth_keys_{jwks_url}", value=[{**public_jwk, "kid": "k1"}]
-    )
+    proxy_server.jwks_cache.set_cache(key=f"litellm_jwt_auth_keys_{jwks_url}", value=[{**public_jwk, "kid": "k1"}])
     monkeypatch.setattr(proxy_server, "premium_user", True)
     monkeypatch.setattr(proxy_server, "litellm_jwtauth", proxy_server.litellm_jwtauth)
     proxy_server.ProxyStartupEvent._initialize_jwt_auth(
@@ -6953,3 +6959,197 @@ async def test_proxy_config_validates_advertised_mcp_versions_at_load(tmp_path, 
         return
     with pytest.raises(ValidationError):
         await ProxyConfig().load_config(router=None, config_file_path=str(config))
+
+
+_ADAPTER_SOURCE: Final = "from litellm.integrations.custom_logger import CustomLogger\ninstance = CustomLogger()\n"
+
+
+def _write_adapter_config(tmp_path: Path, marker: Path) -> Path:
+    (tmp_path / "yaml_adapter.py").write_text(_ADAPTER_SOURCE)
+    (tmp_path / "stored_probe.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\nhandler = object()\n"
+    )
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        json.dumps(
+            {
+                "model_list": [],
+                "general_settings": {"pass_through_endpoints": [{"path": "/yaml", "target": "yaml_adapter.instance"}]},
+            }
+        )
+    )
+    return config_file
+
+
+def _use_pass_through_registry(
+    monkeypatch: pytest.MonkeyPatch,
+    stored: list[dict[str, str]] | None,
+    stored_litellm_settings: dict[str, object] | None = None,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        _registered_pass_through_routes,
+        set_config_pass_through_file_path,
+    )
+
+    monkeypatch.setattr(litellm, "adapters", [])
+    monkeypatch.setattr(litellm, "pass_through_stored_targets_load_adapters", False)
+    monkeypatch.setattr("litellm.proxy.proxy_server.app", FastAPI())
+    monkeypatch.setattr("litellm.proxy.proxy_server.config_passthrough_endpoints", None)
+    set_config_pass_through_file_path(None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None if stored is None else MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", stored is not None)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    _registered_pass_through_routes.clear()
+
+    async def get_config_param(_: object, param_name: str) -> SimpleNamespace | None:
+        if param_name == "general_settings" and stored is not None:
+            return SimpleNamespace(param_name=param_name, param_value={"pass_through_endpoints": stored})
+        if param_name == "litellm_settings" and stored_litellm_settings is not None:
+            return SimpleNamespace(param_name=param_name, param_value=stored_litellm_settings)
+        return None
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.get_config_param", get_config_param)
+
+
+@pytest.mark.asyncio
+async def test_load_config_registers_stored_pass_through_targets_without_loading_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _registered_pass_through_routes
+
+    marker: Final = tmp_path / "ran.marker"
+    config_file: Final = _write_adapter_config(tmp_path, marker)
+    _use_pass_through_registry(
+        monkeypatch,
+        [
+            {"path": "/stored-code", "target": "stored_probe.handler"},
+            {"path": "/stored-url", "target": "https://up.test"},
+        ],
+    )
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert not marker.exists()
+    assert [type(entry["adapter"]).__name__ for entry in litellm.adapters] == ["CustomLogger"]
+    assert {
+        route["path"]: route["passthrough_params"]["target"] for route in _registered_pass_through_routes.values()
+    } == {
+        "/stored-code": "stored_probe.handler",
+        "/stored-url": "https://up.test",
+        "/yaml": "yaml_adapter.instance",
+    }
+
+
+@pytest.mark.asyncio
+async def test_load_config_without_stored_rows_still_loads_the_config_file_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = _write_adapter_config(tmp_path, tmp_path / "ran.marker")
+    _use_pass_through_registry(monkeypatch, None)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert [type(entry["adapter"]).__name__ for entry in litellm.adapters] == ["CustomLogger"]
+
+
+@pytest.mark.asyncio
+async def test_load_config_does_not_load_code_for_stored_pass_through_with_expanded_env_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _registered_pass_through_routes
+
+    marker: Final = tmp_path / "ran.marker"
+    config_file: Final = _write_adapter_config(tmp_path, marker)
+    monkeypatch.setenv("STORED_PASSTHROUGH_PATH", "/expanded-stored-code")
+    _use_pass_through_registry(
+        monkeypatch,
+        [
+            {"path": "os.environ/STORED_PASSTHROUGH_PATH", "target": "stored_probe.handler"},
+        ],
+    )
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert not marker.exists()
+    assert [type(entry["adapter"]).__name__ for entry in litellm.adapters] == ["CustomLogger"]
+    assert {
+        route["path"]: route["passthrough_params"]["target"] for route in _registered_pass_through_routes.values()
+    } == {
+        "/expanded-stored-code": "stored_probe.handler",
+        "/yaml": "yaml_adapter.instance",
+    }
+
+
+@pytest.mark.asyncio
+async def test_load_config_ignores_db_stored_pass_through_adapter_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker: Final = tmp_path / "ran.marker"
+    config_file: Final = _write_adapter_config(tmp_path, marker)
+    _use_pass_through_registry(
+        monkeypatch,
+        [{"path": "/stored-code", "target": "stored_probe.handler"}],
+        stored_litellm_settings={"pass_through_stored_targets_load_adapters": True},
+    )
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert litellm.pass_through_stored_targets_load_adapters is False
+    assert not marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_yaml_pass_through_adapter_survives_db_refresh_while_db_non_url_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        _registered_pass_through_routes,
+        get_config_pass_through_file_path,
+    )
+
+    marker: Final = tmp_path / "ran.marker"
+    config_file: Final = _write_adapter_config(tmp_path, marker)
+    _use_pass_through_registry(
+        monkeypatch,
+        [{"path": "/stored-url", "target": "https://up.test"}],
+    )
+
+    pc: Final = ProxyConfig()
+    await pc.load_config(router=None, config_file_path=str(config_file))
+
+    assert [ep["path"] for ep in (proxy_server.config_passthrough_endpoints or [])] == ["/yaml"]
+    assert get_config_pass_through_file_path() == str(config_file)
+    initial_adapter_ids: Final = [entry["id"] for entry in litellm.adapters]
+    assert len(initial_adapter_ids) == 1
+    assert [type(entry["adapter"]).__name__ for entry in litellm.adapters] == ["CustomLogger"]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await pc.serve_pass_through_endpoints(
+            [
+                {"path": "/stored-code", "target": "stored_probe.handler"},
+                {"path": "/stored-url", "target": "https://up.test/v2"},
+            ]
+        )
+
+    assert not marker.exists()
+    assert [entry["id"] for entry in litellm.adapters] == initial_adapter_ids
+    assert any(
+        "non-HTTP(S) target" in record.getMessage() and "/stored-code" in record.getMessage()
+        for record in caplog.records
+    )
+    assert {
+        route["path"]: route["passthrough_params"]["target"] for route in _registered_pass_through_routes.values()
+    } == {
+        "/stored-code": "stored_probe.handler",
+        "/stored-url": "https://up.test/v2",
+        "/yaml": "yaml_adapter.instance",
+    }
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.app", FastAPI())
+    monkeypatch.setattr(litellm, "adapters", [])
+    await pc.serve_pass_through_endpoints([{"path": "/stored-code", "target": "stored_probe.handler"}])
+
+    assert not marker.exists()
+    assert [type(entry["adapter"]).__name__ for entry in litellm.adapters] == ["CustomLogger"]

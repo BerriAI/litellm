@@ -9,11 +9,12 @@ import sys
 import threading
 import uuid
 import zlib
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from io import BytesIO
+from pathlib import Path
 from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Final, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -34,7 +35,11 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
-from litellm.constants import ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH, ANTHROPIC_MAX_USER_ID_LENGTH, DEFAULT_REQUEST_TIMEOUT_SECONDS
+from litellm.constants import (
+    ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
+    ANTHROPIC_MAX_USER_ID_LENGTH,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+)
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM
@@ -2004,9 +2009,7 @@ async def test_pass_through_request_copies_a_long_history_for_logging_off_the_ev
 
     assert scan_threads
     assert threading.get_ident() not in scan_threads
-    assert all(
-        "turn 299 " in logging_obj.model_call_details[field][0]["content"] for field in ("messages", "input")
-    )
+    assert all("turn 299 " in logging_obj.model_call_details[field][0]["content"] for field in ("messages", "input"))
 
 
 async def _send_pass_through_with_upstream_down(body: dict[str, object]) -> tuple[LiteLLMLoggingObj, bytes]:
@@ -6680,7 +6683,9 @@ async def _relay_with_trace_headers(
     try:
         with ExitStack() as stack:
             _enter_relay_logging_mocks(stack, {})
-            span = tracer.start_span("litellm_request", context=TraceContextTextMapPropagator().extract(inbound_headers))
+            span = tracer.start_span(
+                "litellm_request", context=TraceContextTextMapPropagator().extract(inbound_headers)
+            )
             stack.callback(span.end)
             request = _relay_client_request(method="POST")
             request.headers = inbound_headers if isinstance(inbound_headers, Headers) else Headers(inbound_headers)
@@ -7148,7 +7153,9 @@ async def test_pass_through_forwards_only_an_acceptable_user_id_to_anthropic_mes
     relayed: Final = await _relay_through_pass_through(client_body, target, guardrails_config=None)
 
     assert relayed == (
-        body_without_metadata if forwarded_metadata is None else {**body_without_metadata, "metadata": forwarded_metadata}
+        body_without_metadata
+        if forwarded_metadata is None
+        else {**body_without_metadata, "metadata": forwarded_metadata}
     )
 
 
@@ -7240,7 +7247,9 @@ async def test_pass_through_keeps_the_user_id_from_routes_a_guardrail_scans(
         guardrail_name="pii-guard", default_on=default_on, event_hook=event_hook, stream_scope=stream_scope
     )
     client_body: Final = MappingProxyType({**_MESSAGES_BODY, "metadata": {"user_id": "user-1"}, **client_fields})
-    body_without_client_fields: Final = {k: v for k, v in client_body.items() if k not in ("metadata", "litellm_metadata")}
+    body_without_client_fields: Final = {
+        k: v for k, v in client_body.items() if k not in ("metadata", "litellm_metadata")
+    }
 
     with patch.object(litellm, "callbacks", [guardrail]):
         relayed: Final = await _relay_through_pass_through(
@@ -7992,7 +8001,9 @@ async def test_websocket_passthrough_never_forwards_caller_credentials_upstream(
     from starlette.websockets import WebSocketState
 
     if configured_header is not None:
-        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"litellm_key_header_name": configured_header})
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.general_settings", {"litellm_key_header_name": configured_header}
+        )
     captured: dict[str, dict[str, str]] = {}
     upstream_ws = FakeUpstreamWebSocket("{}")
 
@@ -8995,9 +9006,7 @@ class ScriptedUpstreamWebSocket:
         return frame
 
 
-def _turn_taking_client(
-    frames: Sequence[str], answered_by: str, answers_due: Sequence[int] | None = None
-) -> MagicMock:
+def _turn_taking_client(frames: Sequence[str], answered_by: str, answers_due: Sequence[int] | None = None) -> MagicMock:
     """A client that sends each frame, and then leaves, once the answers due by then reached it (by default the
     answer to every earlier frame), and that Starlette refuses to send to once it is closed"""
     from starlette.websockets import WebSocketState
@@ -9066,14 +9075,11 @@ def _responses_turn_started(model: str) -> str:
 
 
 def _responses_turn_ended(model: str) -> str:
-    return (
-
-        json.dumps(
-            {
-                "type": "response.completed",
-                "response": {"model": model, "usage": {"input_tokens": 9, "output_tokens": 3, "total_tokens": 12}},
-            }
-        )
+    return json.dumps(
+        {
+            "type": "response.completed",
+            "response": {"model": model, "usage": {"input_tokens": 9, "output_tokens": 3, "total_tokens": 12}},
+        }
     )
 
 
@@ -9095,7 +9101,9 @@ async def test_websocket_passthrough_logs_each_turn_on_its_own_row_charged_to_th
         ],
         answered_by='"response.completed"',
     )
-    upstream_ws: Final = ScriptedUpstreamWebSocket(replies=[_responses_turn("gpt-5.4-mini"), _responses_turn("gpt-5.4")])
+    upstream_ws: Final = ScriptedUpstreamWebSocket(
+        replies=[_responses_turn("gpt-5.4-mini"), _responses_turn("gpt-5.4")]
+    )
 
     relayed: Final = await _relay_turns(client, upstream_ws, gate)
 
@@ -9362,7 +9370,9 @@ async def test_websocket_passthrough_gives_back_its_tpm_reservation_only_once_it
     client.receive = receive
 
     with (
-        _patched_websocket_passthrough_environment(ScriptedUpstreamWebSocket(replies=upstream_replies)) as proxy_logging,
+        _patched_websocket_passthrough_environment(
+            ScriptedUpstreamWebSocket(replies=upstream_replies)
+        ) as proxy_logging,
         patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as worker,
         patch(SUCCESS_HANDLER, new_callable=AsyncMock, side_effect=log_row),
     ):
@@ -9913,7 +9923,9 @@ async def test_websocket_passthrough_charges_realtime_turns_to_the_session_the_k
 async def test_websocket_passthrough_logs_no_spend_row_for_a_session_refused_before_any_answer():
     """A session refused at its first frame ran nothing, so its only record is the refusal, not an extra $0 row"""
     gate: Final = RecordingFrameModelGate(MappingProxyType({"gpt-5.4": KEY_MODEL_REFUSAL}))
-    client: Final = _turn_taking_client([json.dumps({"type": "response.create", "model": "gpt-5.4"})], answered_by='"error"')
+    client: Final = _turn_taking_client(
+        [json.dumps({"type": "response.create", "model": "gpt-5.4"})], answered_by='"error"'
+    )
 
     relayed: Final = await _relay_turns(client, ScriptedUpstreamWebSocket(), gate)
 
@@ -9940,7 +9952,10 @@ async def test_websocket_passthrough_logs_the_unfinished_turn_a_client_walked_ou
     relayed: Final = await _relay_turns(client, upstream_ws, RecordingFrameModelGate())
 
     assert [
-        [json.loads(frame)["type"] if isinstance(frame, str) else frame["type"] for frame in logged.kwargs["response_body"]]
+        [
+            json.loads(frame)["type"] if isinstance(frame, str) else frame["type"]
+            for frame in logged.kwargs["response_body"]
+        ]
         for logged in relayed.success_handler.call_args_list
     ] == [["response.created", "response.completed"], ["response.created"]]
 
@@ -10057,7 +10072,10 @@ async def test_websocket_passthrough_bills_the_turn_a_client_walked_out_of_once_
     relayed: Final = await _relay_turns(client, upstream_ws, RecordingFrameModelGate(), walkout_turn_drain_seconds=5)
 
     assert [
-        [json.loads(frame)["type"] if isinstance(frame, str) else frame["type"] for frame in logged.kwargs["response_body"]]
+        [
+            json.loads(frame)["type"] if isinstance(frame, str) else frame["type"]
+            for frame in logged.kwargs["response_body"]
+        ]
         for logged in relayed.success_handler.call_args_list
     ] == [["response.created", "response.output_text.delta", "response.completed"]]
     upstream_ws.close.assert_awaited()
@@ -10242,8 +10260,7 @@ async def test_websocket_passthrough_logs_no_extra_row_for_what_the_provider_sen
     relayed: Final = await _relay_turns(client, upstream_ws, RecordingFrameModelGate(), "/openai/v1/realtime")
 
     assert [
-        [frame["type"] for frame in logged.kwargs["response_body"]]
-        for logged in relayed.success_handler.call_args_list
+        [frame["type"] for frame in logged.kwargs["response_body"]] for logged in relayed.success_handler.call_args_list
     ] == [["session.created", "response.done"]]
 
 
@@ -10265,8 +10282,7 @@ async def test_websocket_passthrough_carries_the_session_the_provider_opened_int
     relayed: Final = await _relay_turns(client, upstream_ws, RecordingFrameModelGate(), "/openai/v1/realtime")
 
     assert [
-        [frame["type"] for frame in logged.kwargs["response_body"]]
-        for logged in relayed.success_handler.call_args_list
+        [frame["type"] for frame in logged.kwargs["response_body"]] for logged in relayed.success_handler.call_args_list
     ] == [["session.created", "response.done"], ["session.created", "response.done"]]
 
 
@@ -10287,8 +10303,7 @@ def _transcription_session_update(frame_type: str, model: str) -> str:
 
 def _logged_frame_types(relayed: SimpleNamespace) -> list[list[str]]:
     return [
-        [frame["type"] for frame in logged.kwargs["response_body"]]
-        for logged in relayed.success_handler.call_args_list
+        [frame["type"] for frame in logged.kwargs["response_body"]] for logged in relayed.success_handler.call_args_list
     ]
 
 
@@ -10451,8 +10466,7 @@ async def test_websocket_passthrough_still_bills_the_answer_in_flight_when_a_lat
         "error",
     ]
     assert [
-        [frame["type"] for frame in logged.kwargs["response_body"]]
-        for logged in relayed.success_handler.call_args_list
+        [frame["type"] for frame in logged.kwargs["response_body"]] for logged in relayed.success_handler.call_args_list
     ] == [["response.created", "response.completed"]]
     relayed.proxy_logging.post_call_failure_hook.assert_not_awaited()
 
@@ -10567,7 +10581,9 @@ class _LengthMeter:
         return len(client_text)
 
     def price(self, total: int) -> WebSocketSessionUsage:
-        return WebSocketSessionUsage(model="voice-1", custom_llm_provider="tts-provider", response_cost=total * self.rate)
+        return WebSocketSessionUsage(
+            model="voice-1", custom_llm_provider="tts-provider", response_cost=total * self.rate
+        )
 
 
 @pytest.mark.asyncio
@@ -11807,7 +11823,9 @@ async def _billed_metadata(gate: WebsocketFrameModelGate) -> Mapping[str, object
 async def test_websocket_session_is_charged_to_the_group_its_frames_were_authorized_through():
     """A websocket names its model in a frame, long after the relay built its logging metadata, so the
     groups the gate matched have to be picked up at the end or the group pays for nothing it allowed."""
-    metadata: Final = await _billed_metadata(RecordingFrameModelGate(groups=MappingProxyType({"gpt-5.4-mini": ("tier-a",)})))
+    metadata: Final = await _billed_metadata(
+        RecordingFrameModelGate(groups=MappingProxyType({"gpt-5.4-mini": ("tier-a",)}))
+    )
 
     assert metadata[MODEL_ACCESS_GROUP_METADATA_KEY] == ["tier-a"]
     assert metadata["user_api_key"] == "hashed-key"
@@ -12479,9 +12497,7 @@ def test_passthrough_moves_every_litellm_owned_key_from_the_forwarded_body_into_
         ' "generationConfig": {"temperature": 0}, "litellm_trace_id": "trace-a"}'
     )
 
-    assert frozenset(split.litellm_params) == frozenset(
-        ("ttl", "num_retries", "litellm_trace_id", *PROXY_SET_PARAMS)
-    )
+    assert frozenset(split.litellm_params) == frozenset(("ttl", "num_retries", "litellm_trace_id", *PROXY_SET_PARAMS))
     assert tuple(split.litellm_params[k] for k in ("ttl", "num_retries", "litellm_trace_id")) == (30, 2, "trace-a")
     assert split.forwarded_body == json.loads(GEMINI_BODY)
 
@@ -14853,19 +14869,31 @@ async def test_passthrough_header_and_callback_share_finalized_cost(
         if delivery == "json":
             return httpx.Response(200, json={"ok": True}, headers=upstream_headers, request=request)
         return httpx.Response(
-            200, stream=FileStream(), headers={**upstream_headers, "content-type": "application/octet-stream"},
+            200,
+            stream=FileStream(),
+            headers={**upstream_headers, "content-type": "application/octet-stream"},
             request=request,
         )
 
     client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(upstream), timeout=None)
     try:
-        request: Final = Request({
-            "type": "http", "method": "GET", "path": "/passthrough-relay/results",
-            "headers": [], "query_string": b"", "scheme": "http", "server": ("test", 80),
-        })
+        request: Final = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/passthrough-relay/results",
+                "headers": [],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("test", 80),
+            }
+        )
         result: Final = await pass_through_request(
-            request=request, target="http://cost-upstream.invalid/results", custom_headers={},
-            user_api_key_dict=UserAPIKeyAuth(api_key="hashed"), cost_per_request=flat_cost,
+            request=request,
+            target="http://cost-upstream.invalid/results",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed"),
+            cost_per_request=flat_cost,
         )
         if delivery != "json":
             assert isinstance(result, StreamingResponse)
@@ -15060,3 +15088,338 @@ async def test_parse_request_data_by_content_type_reads_json_sent_as_multipart(
     request: Final = _request_with_body("multipart/form-data; boundary=x", body)
 
     assert await _parse_request_data_by_content_type(request) == expected
+
+
+@dataclass(frozen=True)
+class _CodeProbe:
+    target: str
+    marker: Path
+    config_path: str
+
+    @property
+    def ran(self) -> bool:
+        return self.marker.exists()
+
+
+def _config_adapter_target(config_dir: Path, module_name: str) -> str:
+    (config_dir / f"{module_name}.py").write_text(
+        "from litellm.integrations.custom_logger import CustomLogger\ninstance = CustomLogger()\n"
+    )
+    return f"{module_name}.instance"
+
+
+@pytest.fixture
+def code_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _CodeProbe:
+    module_name: Final = f"probe_{tmp_path.name.replace('-', '_')}"
+    marker: Final = tmp_path / "ran.marker"
+    source: Final = f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\nhandler = object()\n"
+    site_dir: Final = tmp_path / "site"
+    config_dir: Final = tmp_path / "config"
+    site_dir.mkdir()
+    config_dir.mkdir()
+    (site_dir / f"{module_name}.py").write_text(source)
+    (config_dir / f"{module_name}.py").write_text(source)
+    monkeypatch.syspath_prepend(str(site_dir))
+    return _CodeProbe(
+        target=f"{module_name}.handler",
+        marker=marker,
+        config_path=str(config_dir / "config.yaml"),
+    )
+
+
+@pytest.fixture
+def isolated_adapters(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[object]]:
+    adapters_before: Final[list[object]] = []
+    monkeypatch.setattr(litellm, "adapters", adapters_before)
+    monkeypatch.setattr("litellm.proxy.proxy_server.app", FastAPI())
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    _registered_pass_through_routes.clear()
+    yield adapters_before
+    _registered_pass_through_routes.clear()
+
+
+def test_pass_through_route_without_config_path_does_not_load_a_dotted_target(
+    code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    create_pass_through_route(endpoint="/geo", target=code_probe.target)
+
+    assert not code_probe.ran
+    assert litellm.adapters is isolated_adapters
+    assert litellm.adapters == []
+
+
+@pytest.mark.parametrize("config_path_given", [False, True])
+def test_pass_through_route_keeps_a_url_target_off_the_adapter_list(
+    config_path_given: bool, code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    create_pass_through_route(
+        endpoint="/up",
+        target="https://upstream.example/v1",
+        config_file_path=code_probe.config_path if config_path_given else None,
+    )
+
+    assert litellm.adapters is isolated_adapters
+    assert litellm.adapters == []
+
+
+def test_pass_through_route_with_config_path_loads_an_adapter_beside_config(
+    code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    config_dir: Final = Path(code_probe.config_path).parent
+    adapter_target: Final = _config_adapter_target(config_dir, "beside_config_adapter")
+
+    create_pass_through_route(endpoint="/adapter", target=adapter_target, config_file_path=code_probe.config_path)
+
+    assert [type(entry["adapter"]) for entry in litellm.adapters] == [CustomLogger]
+
+
+def test_pass_through_route_keeps_a_custom_logger_target_as_the_adapter(isolated_adapters: list[object]) -> None:
+    adapter: Final = CustomLogger()
+
+    create_pass_through_route(endpoint="/adapter", target=adapter)
+
+    assert [entry["adapter"] for entry in litellm.adapters] == [adapter]
+
+
+def test_pass_through_route_db_provenance_blocks_adapter_even_with_config_path(
+    code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import PassThroughEndpointProvenance
+
+    create_pass_through_route(
+        endpoint="/geo",
+        target=code_probe.target,
+        config_file_path=code_probe.config_path,
+        provenance=PassThroughEndpointProvenance(source="db", config_file_path=code_probe.config_path),
+    )
+
+    assert not code_probe.ran
+    assert litellm.adapters == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_subpath", [False, True])
+@pytest.mark.parametrize("bad_target_kind", ["dotted", "s3", "file", "missing_host", "malformed_ipv6"])
+async def test_created_pass_through_endpoint_rejects_non_url_target_and_loads_no_code(
+    include_subpath: bool, bad_target_kind: str, code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    from litellm.proxy._types import (
+        ConfigFieldInfo,
+        PassThroughGenericEndpoint,
+    )
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_endpoints
+
+    targets: Final = {
+        "dotted": code_probe.target,
+        "s3": "s3://bucket/adapter.py",
+        "file": "file:///tmp/adapter.py",
+        "missing_host": "http://",
+        "malformed_ipv6": "http://[",
+    }
+    requested: Final = PassThroughGenericEndpoint(
+        path="/geo", target=targets[bad_target_kind], include_subpath=include_subpath
+    )
+    with (
+        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
+        patch("litellm.proxy.proxy_server.update_config_general_settings") as mock_update_config,
+    ):
+        mock_get_config.return_value = ConfigFieldInfo(field_name="pass_through_endpoints", field_value=[])
+        with pytest.raises(HTTPException) as exc_info:
+            await create_pass_through_endpoints(
+                data=requested,
+                request=MagicMock(spec=Request),
+                user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+            )
+
+    assert exc_info.value.status_code == 400
+    mock_update_config.assert_not_called()
+    assert not code_probe.ran
+    assert litellm.adapters == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_subpath", [False, True])
+async def test_updated_pass_through_endpoint_rejects_non_url_target_and_loads_no_code(
+    include_subpath: bool, code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    from litellm.proxy._types import (
+        ConfigFieldInfo,
+        PassThroughGenericEndpoint,
+    )
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import update_pass_through_endpoints
+
+    stored: Final = [{"id": "endpoint-1", "path": "/geo", "target": "https://upstream.example/v1"}]
+    requested: Final = PassThroughGenericEndpoint(
+        path="/geo", target=code_probe.target, include_subpath=include_subpath
+    )
+    with (
+        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
+        patch("litellm.proxy.proxy_server.update_config_general_settings") as mock_update_config,
+    ):
+        mock_get_config.return_value = ConfigFieldInfo(field_name="pass_through_endpoints", field_value=stored)
+        with pytest.raises(HTTPException) as exc_info:
+            await update_pass_through_endpoints(
+                endpoint_id="endpoint-1",
+                data=requested,
+                request=MagicMock(spec=Request),
+                user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+            )
+
+    assert exc_info.value.status_code == 400
+    mock_update_config.assert_not_called()
+    assert not code_probe.ran
+    assert litellm.adapters == []
+
+
+def test_validate_runtime_pass_through_endpoints_update_rejects_new_non_url_but_preserves_legacy_delete() -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        validate_runtime_pass_through_endpoints_update,
+    )
+
+    legacy_rows: Final = [
+        {"id": "legacy", "path": "/legacy", "target": "legacy_mod.handler"},
+        {"id": "good", "path": "/good", "target": "https://upstream.example/v1"},
+    ]
+    validate_runtime_pass_through_endpoints_update(
+        new_endpoints=[{"id": "legacy", "path": "/legacy", "target": "legacy_mod.handler"}],
+        existing_endpoints=legacy_rows,
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        validate_runtime_pass_through_endpoints_update(
+            new_endpoints=[*legacy_rows, {"id": "bad", "path": "/bad", "target": "new_mod.handler"}],
+            existing_endpoints=legacy_rows,
+        )
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_initialize_pass_through_endpoints_without_config_path_loads_no_code_and_warns(
+    code_probe: _CodeProbe, isolated_adapters: list[object], caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await initialize_pass_through_endpoints(
+            [
+                {"path": "/geo", "target": code_probe.target},
+                {"path": "/malformed", "target": "http://["},
+                {"path": "/up", "target": "https://upstream.example/v1"},
+            ]
+        )
+
+    assert not code_probe.ran
+    assert litellm.adapters == []
+    assert sorted(str(route["path"]) for route in _registered_pass_through_routes.values()) == [
+        "/geo",
+        "/malformed",
+        "/up",
+    ]
+    assert any(
+        "non-HTTP(S) target" in record.getMessage() and "/geo" in record.getMessage() for record in caplog.records
+    )
+    assert any(
+        "non-HTTP(S) target" in record.getMessage() and "/malformed" in record.getMessage() for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_initialize_pass_through_endpoints_with_config_path_loads_an_adapter_beside_config(
+    code_probe: _CodeProbe, isolated_adapters: list[object]
+) -> None:
+    config_dir: Final = Path(code_probe.config_path).parent
+    adapter_target: Final = _config_adapter_target(config_dir, "listed_config_adapter")
+
+    await initialize_pass_through_endpoints(
+        [{"path": "/adapter", "target": adapter_target}], config_file_path=code_probe.config_path
+    )
+
+    assert [type(entry["adapter"]) for entry in litellm.adapters] == [CustomLogger]
+
+
+@pytest.fixture
+def active_config_path(code_probe: _CodeProbe) -> Iterator[str]:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        get_config_pass_through_file_path,
+        set_config_pass_through_file_path,
+    )
+
+    previous: Final = get_config_pass_through_file_path()
+    set_config_pass_through_file_path(code_probe.config_path)
+    try:
+        yield code_probe.config_path
+    finally:
+        set_config_pass_through_file_path(previous)
+
+
+@pytest.mark.asyncio
+async def test_yaml_adapter_survives_db_refresh_while_db_non_url_is_ignored_and_warned(
+    code_probe: _CodeProbe,
+    isolated_adapters: list[object],
+    active_config_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config_dir: Final = Path(active_config_path).parent
+    adapter_target: Final = _config_adapter_target(config_dir, "refresh_config_adapter")
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.config_passthrough_endpoints",
+        [{"path": "/yaml-adapter", "target": adapter_target}],
+    )
+
+    await initialize_pass_through_endpoints(pass_through_endpoints=[], source="db")
+    initial_adapter_ids: Final = [entry["id"] for entry in litellm.adapters]
+    assert len(initial_adapter_ids) == 1
+    assert [type(entry["adapter"]) for entry in litellm.adapters] == [CustomLogger]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await initialize_pass_through_endpoints(
+            pass_through_endpoints=[
+                {"path": "/db-probe", "target": code_probe.target},
+                {"path": "/db-url", "target": "https://upstream.example/v1"},
+            ],
+            source="db",
+        )
+
+    assert not code_probe.ran
+    assert [entry["id"] for entry in litellm.adapters] == initial_adapter_ids
+    assert any(
+        "non-HTTP(S) target" in record.getMessage() and "/db-probe" in record.getMessage() for record in caplog.records
+    )
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.app", FastAPI())
+    monkeypatch.setattr(litellm, "adapters", [])
+    await initialize_pass_through_endpoints(
+        pass_through_endpoints=[{"path": "/db-probe", "target": code_probe.target}],
+        source="db",
+    )
+    assert not code_probe.ran
+    assert [type(entry["adapter"]) for entry in litellm.adapters] == [CustomLogger]
+
+
+async def _route_without_config_path(probe: _CodeProbe) -> None:
+    create_pass_through_route(endpoint="/geo", target=probe.target)
+
+
+async def _stored_row_at_load(probe: _CodeProbe) -> None:
+    await initialize_pass_through_endpoints(
+        [{"path": "/geo", "target": probe.target}], config_file_path=probe.config_path, source="db"
+    )
+
+
+STORED_TARGET_ENTRY_POINTS: Final = MappingProxyType(
+    {"route_without_config_path": _route_without_config_path, "stored_row_at_load": _stored_row_at_load}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("register", STORED_TARGET_ENTRY_POINTS.values(), ids=STORED_TARGET_ENTRY_POINTS.keys())
+async def test_pass_through_stored_targets_load_adapters_true_resolves_a_stored_target_as_before(
+    register: Callable[[_CodeProbe], Coroutine[object, object, None]],
+    code_probe: _CodeProbe,
+    isolated_adapters: list[object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "pass_through_stored_targets_load_adapters", True, raising=False)
+
+    await register(code_probe)
+
+    assert code_probe.ran
+    assert len(litellm.adapters) == 1

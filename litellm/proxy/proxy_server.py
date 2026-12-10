@@ -1055,6 +1055,8 @@ from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import (
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     initialize_pass_through_endpoints,
+    set_config_pass_through_file_path,
+    validate_runtime_pass_through_endpoints_update,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     router as pass_through_router,
@@ -5667,8 +5669,15 @@ class _EnvironmentVariablesConfigData(TypedDict):
 
 
 class _ConfigWithBaseline(dict[str, object]):
-    def __init__(self, config: Mapping[str, object], *, custom_guardrail_classes: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        config: Mapping[str, object],
+        *,
+        custom_guardrail_classes: tuple[str, ...] = (),
+        yaml_pass_through_endpoints: tuple[Mapping[str, object], ...] | None = None,
+    ) -> None:
         self.custom_guardrail_classes: Final = custom_guardrail_classes
+        self.yaml_pass_through_endpoints: Final = yaml_pass_through_endpoints
         super().__init__(config)
         self._baseline: Mapping[str, object] = MappingProxyType(
             {key: copy.deepcopy(value) for key, value in config.items()}
@@ -5684,6 +5693,23 @@ class _ConfigWithBaseline(dict[str, object]):
 
 def _local_guardrail_classes(config: object) -> tuple[str, ...]:
     return config.custom_guardrail_classes if isinstance(config, _ConfigWithBaseline) else ()
+
+
+def _resolve_config_pass_through_endpoints(
+    config: object,
+    raw_general_endpoints: object,
+    resolved_stored_endpoints: Sequence[Mapping[str, object]],
+) -> tuple[bool, list[dict[str, object]] | None]:  # mutable-ok: matches legacy config_passthrough_endpoints global type
+    if isinstance(config, _ConfigWithBaseline):
+        yaml_endpoints: Final = config.yaml_pass_through_endpoints
+        return (True, [dict(ep) for ep in yaml_endpoints] if yaml_endpoints is not None else None)
+    if raw_general_endpoints is None:
+        return (False, None)
+    fallback_endpoints: Final = _ENDPOINT_DICTS.validate_python(raw_general_endpoints)
+    if not resolved_stored_endpoints:
+        return (False, fallback_endpoints)
+    db_paths: Final = frozenset(ep.get("path") for ep in resolved_stored_endpoints)
+    return (False, [ep for ep in fallback_endpoints if ep.get("path") not in db_paths] or None)
 
 
 _EMPTY_SETTINGS_MAPPING: Final[Mapping[str, SettingsJsonValue]] = MappingProxyType({})
@@ -6649,6 +6675,12 @@ class ProxyConfig:
 
             config = await self._get_config_from_file(config_file_path=config_file_path)
 
+        raw_yaml_general_settings: Final = as_str_mapping(config.get("general_settings"))
+        raw_yaml_pass_through_endpoints: Final = (
+            copy.deepcopy(raw_yaml_general_settings.get("pass_through_endpoints"))
+            if raw_yaml_general_settings is not None
+            else None
+        )
         custom_guardrail_classes: Final = (
             _GUARDRAIL_CLASS_LIST.validate_python(config.get("custom_guardrail_classes", ()))
             if bucket_name is None
@@ -6681,11 +6713,27 @@ class ProxyConfig:
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
 
         config = self._check_for_os_environ_vars(config=config)
+        yaml_pass_through_endpoints: Final = self._resolve_pass_through_endpoint_list(raw_yaml_pass_through_endpoints)
         self._apply_resolved_runtime_settings(config)
 
         self.update_config_state(config=config)
 
-        return _ConfigWithBaseline(config, custom_guardrail_classes=custom_guardrail_classes)
+        return _ConfigWithBaseline(
+            config,
+            custom_guardrail_classes=custom_guardrail_classes,
+            yaml_pass_through_endpoints=yaml_pass_through_endpoints,
+        )
+
+    def _resolve_pass_through_endpoint_list(self, raw_endpoints: object) -> tuple[Mapping[str, object], ...] | None:
+        if not isinstance(raw_endpoints, list):
+            return None
+        resolved: Final[object] = self._resolved_config_value(
+            key="pass_through_endpoints",
+            value=cast(list[object], raw_endpoints),  # cast-ok: narrowed by isinstance(..., list)
+            depth=0,
+            max_depth=DEFAULT_MAX_RECURSE_DEPTH,
+        )
+        return tuple(_ENDPOINT_DICTS.validate_python(resolved))
 
     def update_config_state(self, config: Mapping[str, object]) -> None:
         self.config = MappingProxyType({key: copy.deepcopy(value) for key, value in config.items()})
@@ -7238,6 +7286,13 @@ class ProxyConfig:
                     verbose_proxy_logger.warning(
                         "litellm_settings.model_fallbacks has no effect on the proxy, set router_settings.fallbacks instead"
                     )
+                elif key == "pass_through_stored_targets_load_adapters":
+                    if self.litellm_settings.source(key) == "db":
+                        verbose_proxy_logger.warning(
+                            "Ignoring DB-stored litellm_settings.pass_through_stored_targets_load_adapters; set it in config.yaml to opt in."
+                        )
+                    else:
+                        litellm.pass_through_stored_targets_load_adapters = value is True
                 else:
                     verbose_proxy_logger.debug(
                         "%s setting litellm.%s=%s%s",
@@ -7473,12 +7528,25 @@ class ProxyConfig:
                 await enterprise_proxy_config.load_enterprise_config(general_settings)
 
             ## pass through endpoints
-            if general_settings.get("pass_through_endpoints", None) is not None:
-                config_passthrough_endpoints = general_settings["pass_through_endpoints"]
-                await initialize_pass_through_endpoints(
-                    pass_through_endpoints=general_settings["pass_through_endpoints"],
-                    config_file_path=config_file_path,
-                )
+            resolved_stored_tuple: Final = self._resolve_pass_through_endpoint_list(
+                self.settings.db_value("pass_through_endpoints")
+            )
+            resolved_stored_endpoints: Final[list[dict[str, object]]] = (
+                [dict(ep) for ep in resolved_stored_tuple] if resolved_stored_tuple is not None else []
+            )
+            has_config_baseline, next_config_endpoints = _resolve_config_pass_through_endpoints(
+                config=config,
+                raw_general_endpoints=general_settings.get("pass_through_endpoints", None),
+                resolved_stored_endpoints=resolved_stored_endpoints,
+            )
+            if next_config_endpoints is not None or resolved_stored_endpoints or has_config_baseline:
+                config_passthrough_endpoints = next_config_endpoints
+                set_config_pass_through_file_path(config_file_path if next_config_endpoints is not None else None)
+                if next_config_endpoints is not None or resolved_stored_endpoints:
+                    await initialize_pass_through_endpoints(
+                        pass_through_endpoints=resolved_stored_endpoints,
+                        source="db",
+                    )
 
             ## ADMIN UI ACCESS ##
             ui_access_mode = general_settings.get("ui_access_mode", "all")  # can be either ["admin_only" or "all"]
@@ -8591,7 +8659,10 @@ class ProxyConfig:
 
     async def serve_pass_through_endpoints(self, db_endpoints: Sequence[SettingsJsonValue]) -> None:
         self._publish_pass_through_endpoints(db_endpoints)
-        await initialize_pass_through_endpoints(pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints))
+        await initialize_pass_through_endpoints(
+            pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints),
+            source="db",
+        )
 
     _serve_pass_through_endpoints = serve_pass_through_endpoints
 
@@ -22053,6 +22124,11 @@ async def update_config_general_settings(
     )
 
     field_value = stored_value
+    if data.field_name == "pass_through_endpoints":
+        validate_runtime_pass_through_endpoints_update(
+            new_endpoints=field_value,
+            existing_endpoints=general_settings.get("pass_through_endpoints"),
+        )
     if data.field_name == "plugins":
         field_value = _preserve_redacted_plugin_keys(field_value, general_settings.get("plugins"))
 

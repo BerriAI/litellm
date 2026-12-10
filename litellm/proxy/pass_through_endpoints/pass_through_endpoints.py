@@ -23,7 +23,7 @@ from datetime import datetime
 from functools import reduce
 from itertools import chain, count, groupby, takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypedDict, TypeVar, cast
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
@@ -2807,6 +2807,129 @@ async def _parse_request_data_by_content_type(
     return query_params_data, custom_body_data, file_data, stream
 
 
+PassThroughEndpointSource: TypeAlias = Literal["config", "db", "runtime"]
+
+
+@dataclass(frozen=True)
+class PassThroughEndpointProvenance:
+    source: PassThroughEndpointSource
+    config_file_path: str | None = None
+
+    @property
+    def allows_adapter_loading(self) -> bool:
+        return self.source == "config" and self.config_file_path is not None
+
+
+class _ConfigPassThroughProvenanceStore:
+    config_file_path: str | None = None
+
+
+def set_config_pass_through_file_path(config_file_path: str | None) -> None:
+    _ConfigPassThroughProvenanceStore.config_file_path = config_file_path
+
+
+def get_config_pass_through_file_path() -> str | None:
+    return _ConfigPassThroughProvenanceStore.config_file_path
+
+
+@dataclass(frozen=True)
+class _PassThroughRegistrationEntry:
+    endpoint: Mapping[str, object] | PassThroughGenericEndpoint
+    provenance: PassThroughEndpointProvenance
+
+
+def _stored_targets_are_urls() -> bool:
+    return litellm.pass_through_stored_targets_load_adapters is not True
+
+
+def is_valid_http_url_target(target: object) -> bool:
+    if not isinstance(target, str):
+        return False
+    stripped: Final = target.strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return False
+    try:
+        parsed: Final = urlparse(stripped)
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
+def validate_runtime_pass_through_target(target: object) -> None:
+    if not _stored_targets_are_urls():
+        return
+    if not is_valid_http_url_target(target):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "Pass-through endpoint target must be a valid http:// or https:// URL."},
+        )
+
+
+def _extract_endpoint_path_and_target(entry: object) -> tuple[object, object] | None:
+    if isinstance(entry, PassThroughGenericEndpoint):
+        return (entry.path, entry.target)
+    if isinstance(entry, Mapping):
+        mapping_entry: Final = cast(Mapping[object, object], entry)  # cast-ok: narrowed by isinstance(..., Mapping)
+        return (mapping_entry.get("path"), mapping_entry.get("target"))
+    return None
+
+
+def validate_runtime_pass_through_endpoints_update(
+    new_endpoints: object,
+    existing_endpoints: object = None,
+) -> None:
+    if not _stored_targets_are_urls() or not isinstance(new_endpoints, list):
+        return
+    existing_items: Final = (
+        cast(Sequence[object], existing_endpoints)  # cast-ok: narrowed by isinstance(..., list)
+        if isinstance(existing_endpoints, list)
+        else ()
+    )
+    existing_non_url: Final[frozenset[tuple[object, object]]] = frozenset(
+        pair
+        for entry in existing_items
+        if (pair := _extract_endpoint_path_and_target(entry)) is not None
+        and pair[1] is not None
+        and not is_valid_http_url_target(pair[1])
+    )
+    new_items: Final = cast(Sequence[object], new_endpoints)  # cast-ok: narrowed by isinstance(..., list)
+    for entry in new_items:
+        pair = _extract_endpoint_path_and_target(entry)
+        if pair is None:
+            continue
+        entry_path, entry_target = pair
+        if (
+            entry_target is not None
+            and not is_valid_http_url_target(entry_target)
+            and (entry_path, entry_target) not in existing_non_url
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "Pass-through endpoint target must be a valid http:// or https:// URL."},
+            )
+
+
+def _config_adapter(
+    target: str,
+    config_file_path: str | None,
+    provenance: PassThroughEndpointProvenance | None = None,
+) -> object:
+    from litellm.proxy.types_utils.utils import get_instance_fn
+
+    effective_provenance: Final = (
+        provenance
+        if provenance is not None
+        else PassThroughEndpointProvenance(
+            source="config" if config_file_path is not None else "runtime",
+            config_file_path=config_file_path,
+        )
+    )
+    if not effective_provenance.allows_adapter_loading and _stored_targets_are_urls():
+        raise ValueError("A pass-through target names an adapter only when it comes from config.yaml")
+    instance: Final[object] = get_instance_fn(value=target, config_file_path=effective_provenance.config_file_path)
+    return instance
+
+
 def create_pass_through_route(
     endpoint: object,
     target: str,
@@ -2827,16 +2950,15 @@ def create_pass_through_route(
     upstream_request_filter: UpstreamRequestFilter = _unfiltered_request,
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
+    provenance: PassThroughEndpointProvenance | None = None,
 ):
     # check if target is an adapter.py or a url
     from litellm._uuid import uuid
-    from litellm.proxy.types_utils.utils import get_instance_fn
 
     try:
-        if isinstance(target, CustomLogger):
-            adapter = target
-        else:
-            adapter = get_instance_fn(value=target, config_file_path=config_file_path)
+        adapter: Final = (
+            target if isinstance(target, CustomLogger) else _config_adapter(target, config_file_path, provenance)
+        )
         adapter_id: Final = str(uuid.uuid4())
         litellm.adapters = [{"id": adapter_id, "adapter": adapter}]
 
@@ -4387,10 +4509,14 @@ class SafeRouteAdder:
         )
 
     @staticmethod
-    def _is_path_registered(app: FastAPI, path: str, methods: list[str]) -> bool:
+    def is_path_registered(app: FastAPI, path: str, methods: Sequence[str]) -> bool:
         """True when a route the app itself defines already serves the path with one of the methods."""
         lazy_owned: Final = lazy_owned_routes(app)
         return any(id(route) not in lazy_owned for route in SafeRouteAdder._colliding_routes(app, path, methods))
+
+    @staticmethod
+    def _is_path_registered(app: FastAPI, path: str, methods: list[str]) -> bool:
+        return SafeRouteAdder.is_path_registered(app=app, path=path, methods=methods)
 
     @staticmethod
     def remove_unregistered_routes(app: FastAPI) -> None:
@@ -4502,6 +4628,7 @@ class InitPassThroughEndpointHelpers:
         timeout: float | None = None,
         *,
         preserve_trace_context: bool = False,
+        provenance: PassThroughEndpointProvenance | None = None,
     ):
         """Add exact path route for pass-through endpoint"""
         # Default to all methods if none specified (backward compatibility)
@@ -4527,27 +4654,28 @@ class InitPassThroughEndpointHelpers:
             dependencies,
         )
 
-        # Use SafeRouteAdder to only add route if it doesn't exist on the app
-        SafeRouteAdder.add_api_route_if_not_exists(
-            app=app,
-            path=path,
-            endpoint=create_pass_through_route(
-                path,
-                target,
-                custom_headers,
-                forward_headers,
-                merge_query_params,
-                dependencies,
-                cost_per_request=cost_per_request,
-                default_query_params=default_query_params,
-                guardrails=guardrails,
-                config_file_path=config_file_path,
-                timeout=timeout,
-                operation=GenAIOperation.LITELLM_PASSTHROUGH,
-            ),
-            methods=methods,
-            dependencies=dependencies,
-        )
+        if not SafeRouteAdder.is_path_registered(app=app, path=path, methods=methods):
+            SafeRouteAdder.add_api_route_if_not_exists(
+                app=app,
+                path=path,
+                endpoint=create_pass_through_route(
+                    path,
+                    target,
+                    custom_headers,
+                    forward_headers,
+                    merge_query_params,
+                    dependencies,
+                    cost_per_request=cost_per_request,
+                    default_query_params=default_query_params,
+                    guardrails=guardrails,
+                    config_file_path=config_file_path,
+                    timeout=timeout,
+                    operation=GenAIOperation.LITELLM_PASSTHROUGH,
+                    provenance=provenance,
+                ),
+                methods=methods,
+                dependencies=dependencies,
+            )
 
         # Always register/update the route metadata (headers, target) even if FastAPI route exists
         _registered_pass_through_routes[route_key] = {
@@ -4589,6 +4717,7 @@ class InitPassThroughEndpointHelpers:
         timeout: float | None = None,
         *,
         preserve_trace_context: bool = False,
+        provenance: PassThroughEndpointProvenance | None = None,
     ):
         """Add wildcard route for sub-paths"""
         # Default to all methods if none specified (backward compatibility)
@@ -4614,28 +4743,29 @@ class InitPassThroughEndpointHelpers:
             dependencies,
         )
 
-        # Use SafeRouteAdder to only add route if it doesn't exist on the app
-        SafeRouteAdder.add_api_route_if_not_exists(
-            app=app,
-            path=wildcard_path,
-            endpoint=create_pass_through_route(
-                path,
-                target,
-                custom_headers,
-                forward_headers,
-                merge_query_params,
-                dependencies,
-                include_subpath=True,
-                cost_per_request=cost_per_request,
-                default_query_params=default_query_params,
-                guardrails=guardrails,
-                config_file_path=config_file_path,
-                timeout=timeout,
-                operation=GenAIOperation.LITELLM_PASSTHROUGH,
-            ),
-            methods=methods,
-            dependencies=dependencies,
-        )
+        if not SafeRouteAdder.is_path_registered(app=app, path=wildcard_path, methods=methods):
+            SafeRouteAdder.add_api_route_if_not_exists(
+                app=app,
+                path=wildcard_path,
+                endpoint=create_pass_through_route(
+                    path,
+                    target,
+                    custom_headers,
+                    forward_headers,
+                    merge_query_params,
+                    dependencies,
+                    include_subpath=True,
+                    cost_per_request=cost_per_request,
+                    default_query_params=default_query_params,
+                    guardrails=guardrails,
+                    config_file_path=config_file_path,
+                    timeout=timeout,
+                    operation=GenAIOperation.LITELLM_PASSTHROUGH,
+                    provenance=provenance,
+                ),
+                methods=methods,
+                dependencies=dependencies,
+            )
 
         # Register the route to prevent duplicates only if it was added
         _registered_pass_through_routes[route_key] = {
@@ -4852,26 +4982,48 @@ class YieldsToConfiguredPassThroughRoute(APIRoute):
         return (Match.NONE, {}) if configured else (match, child_scope)
 
 
-def _get_combined_pass_through_endpoints(
-    pass_through_endpoints: list[dict[str, object]] | list[PassThroughGenericEndpoint],
-    config_pass_through_endpoints: list[dict[str, object]],
-):
-    """Get combined pass-through endpoints from db + config"""
-    return pass_through_endpoints + config_pass_through_endpoints
+def _build_pass_through_entries(
+    pass_through_endpoints: Sequence[Mapping[str, object] | PassThroughGenericEndpoint],
+    pass_through_provenance: PassThroughEndpointProvenance,
+    config_pass_through_endpoints: Sequence[Mapping[str, object]] | None,
+    config_provenance: PassThroughEndpointProvenance | None,
+) -> tuple[_PassThroughRegistrationEntry, ...]:
+    primary_entries: Final = tuple(
+        _PassThroughRegistrationEntry(endpoint=endpoint, provenance=pass_through_provenance)
+        for endpoint in pass_through_endpoints
+    )
+    if config_pass_through_endpoints is None or config_provenance is None:
+        return primary_entries
+    overridden_paths: Final[frozenset[object]] = (
+        frozenset(
+            pair[0]
+            for endpoint in pass_through_endpoints
+            if (pair := _extract_endpoint_path_and_target(endpoint)) is not None and pair[0] is not None
+        )
+        if pass_through_provenance.source == "db"
+        else frozenset()
+    )
+    config_entries: Final = tuple(
+        _PassThroughRegistrationEntry(endpoint=endpoint, provenance=config_provenance)
+        for endpoint in config_pass_through_endpoints
+        if endpoint.get("path") not in overridden_paths
+    )
+    return primary_entries + config_entries
 
 
 async def _register_pass_through_endpoint(
-    endpoint: dict[str, object] | PassThroughGenericEndpoint,
+    endpoint: Mapping[str, object] | PassThroughGenericEndpoint,
     app: FastAPI,
     premium_user: bool,
     visited_endpoints: set[str],
     config_file_path: str | None = None,
+    provenance: PassThroughEndpointProvenance | None = None,
 ) -> None:
     endpoint_data: dict[str, Any]
     if isinstance(endpoint, PassThroughGenericEndpoint):
         endpoint_data = endpoint.model_dump()
     else:
-        endpoint_data = endpoint
+        endpoint_data = dict(endpoint)
 
     if endpoint_data.get("id") is None:
         endpoint_data["id"] = str(uuid.uuid4())
@@ -4881,6 +5033,18 @@ async def _register_pass_through_endpoint(
     path: Final[str | None] = endpoint_data.get("path")
     if path is None:
         raise ValueError("Path is required for pass-through endpoint")
+
+    effective_provenance: Final = (
+        provenance
+        if provenance is not None
+        else PassThroughEndpointProvenance(
+            source="config" if config_file_path is not None else "db",
+            config_file_path=config_file_path,
+        )
+    )
+    adapter_config_path: Final = (
+        effective_provenance.config_file_path if effective_provenance.allows_adapter_loading else None
+    )
 
     custom_headers: Final = await set_env_variables_in_header(custom_headers=endpoint_data.get("headers"))
     forward_headers: Final = endpoint_data.get("forward_headers")
@@ -4903,6 +5067,19 @@ async def _register_pass_through_endpoint(
     if target is None:
         return
 
+    if (
+        not effective_provenance.allows_adapter_loading
+        and _stored_targets_are_urls()
+        and not is_valid_http_url_target(target)
+    ):
+        verbose_proxy_logger.warning(
+            "Pass-through endpoint '%s' from %s has non-HTTP(S) target '%s'; "
+            "adapter module loading is restricted to config.yaml entries.",
+            path,
+            effective_provenance.source,
+            target,
+        )
+
     guardrails: Final = endpoint_data.get("guardrails")
     methods: Final = endpoint_data.get("methods")
     cost_per_request: Final = endpoint_data.get("cost_per_request")
@@ -4923,9 +5100,10 @@ async def _register_pass_through_endpoint(
         guardrails=guardrails,
         methods=methods,
         default_query_params=default_query_params,
-        config_file_path=config_file_path,
+        config_file_path=adapter_config_path,
         auth=auth_enforced,
         timeout=timeout,
+        provenance=effective_provenance,
     )
 
     methods_for_key: Final = methods if methods else ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -4951,9 +5129,10 @@ async def _register_pass_through_endpoint(
             guardrails=guardrails,
             methods=methods,
             default_query_params=default_query_params,
-            config_file_path=config_file_path,
+            config_file_path=adapter_config_path,
             auth=auth_enforced,
             timeout=timeout,
+            provenance=effective_provenance,
         )
         visited_endpoints.add(f"{endpoint_id}:subpath:{path}:{methods_str}")
 
@@ -4961,24 +5140,22 @@ async def _register_pass_through_endpoint(
 
 
 async def initialize_pass_through_endpoints(
-    pass_through_endpoints: list[dict] | list[PassThroughGenericEndpoint],
+    pass_through_endpoints: Sequence[Mapping[str, object] | PassThroughGenericEndpoint],
     config_file_path: str | None = None,
+    source: PassThroughEndpointSource | None = None,
 ):
     """
-    1. Create a global list of pass-through endpoints (db + config)
-    2. Clear all existing pass-through endpoints from the FastAPI app routes
-    3. Add new endpoints to the in-memory registry
-
-    Initialize a list of pass-through endpoints by adding them to the FastAPI app routes
+    1. Create a global list of pass-through endpoints (db + config) with per-entry provenance
+    2. Register endpoints into the FastAPI app routes and in-memory registry
+    3. Remove stale entries from the in-memory registry and FastAPI app
 
     Args:
-        pass_through_endpoints: List of pass-through endpoints to initialize
+        pass_through_endpoints: List of pass-through endpoints to initialize.
         config_file_path: Path to the operator's config.yaml when this call
-            originates from a YAML-load. Threaded through to
-            ``create_pass_through_route`` so an operator using
-            ``s3://``/``gcs://`` ``custom_handler`` in their config still
-            loads. Callers from the DB-overlay / runtime API path must leave
-            this ``None`` so the runtime gate in ``get_instance_fn`` fires.
+            passes config-declared endpoints directly.
+        source: Explicit provenance source for ``pass_through_endpoints``
+            (``"config"``, ``"db"``, or ``"runtime"``). Defaults to ``"config"``
+            when ``config_file_path`` is set, otherwise ``"db"``.
 
     Returns:
         None
@@ -4990,15 +5167,27 @@ async def initialize_pass_through_endpoints(
         premium_user,
     )
 
-    ## get combined pass-through endpoints from db + config
-    combined_pass_through_endpoints: list[dict[str, object] | PassThroughGenericEndpoint]
-
-    if config_passthrough_endpoints is not None:
-        combined_pass_through_endpoints = _get_combined_pass_through_endpoints(
-            pass_through_endpoints, config_passthrough_endpoints
+    primary_source: Final[PassThroughEndpointSource] = (
+        source if source is not None else ("config" if config_file_path is not None else "db")
+    )
+    primary_provenance: Final = PassThroughEndpointProvenance(
+        source=primary_source,
+        config_file_path=config_file_path if primary_source == "config" else None,
+    )
+    config_provenance: Final = (
+        PassThroughEndpointProvenance(
+            source="config",
+            config_file_path=get_config_pass_through_file_path(),
         )
-    else:
-        combined_pass_through_endpoints = pass_through_endpoints
+        if config_passthrough_endpoints is not None
+        else None
+    )
+    combined_entries: Final = _build_pass_through_entries(
+        pass_through_endpoints=pass_through_endpoints,
+        pass_through_provenance=primary_provenance,
+        config_pass_through_endpoints=config_passthrough_endpoints,
+        config_provenance=config_provenance,
+    )
 
     ## clear all existing pass-through endpoints from the FastAPI app routes
     # InitPassThroughEndpointHelpers.clear_all_pass_through_routes()
@@ -5010,13 +5199,14 @@ async def initialize_pass_through_endpoints(
 
     visited_endpoints: Final[set[str]] = set()
 
-    for endpoint in combined_pass_through_endpoints:
+    for entry in combined_entries:
         await _register_pass_through_endpoint(
-            endpoint=endpoint,
+            endpoint=entry.endpoint,
             app=app,
             premium_user=premium_user,
             visited_endpoints=visited_endpoints,
-            config_file_path=config_file_path,
+            config_file_path=entry.provenance.config_file_path,
+            provenance=entry.provenance,
         )
 
     # Drop stale registry entries by their exact route key. registered_pass_through_endpoints
@@ -5319,6 +5509,7 @@ async def update_pass_through_endpoints(
 
     # Create updated endpoint object
     updated_endpoint: Final = PassThroughGenericEndpoint.model_validate(endpoint_dict)
+    validate_runtime_pass_through_target(updated_endpoint.target)
 
     # Update the list
     set_item(pass_through_endpoint_data, endpoint_index, endpoint_dict)
@@ -5338,6 +5529,7 @@ async def update_pass_through_endpoints(
     _custom_headers = await set_env_variables_in_header(custom_headers=_custom_headers)
 
     route_app: Final = _request_app(request)
+    runtime_provenance: Final = PassThroughEndpointProvenance(source="runtime", config_file_path=None)
     if updated_endpoint.include_subpath:
         InitPassThroughEndpointHelpers.add_subpath_route(
             app=route_app,
@@ -5355,6 +5547,7 @@ async def update_pass_through_endpoints(
             auth=updated_endpoint.auth,
             timeout=updated_endpoint.timeout,
             preserve_trace_context=updated_endpoint.preserve_trace_context,
+            provenance=runtime_provenance,
         )
     else:
         InitPassThroughEndpointHelpers.add_exact_path_route(
@@ -5373,6 +5566,7 @@ async def update_pass_through_endpoints(
             auth=updated_endpoint.auth,
             timeout=updated_endpoint.timeout,
             preserve_trace_context=updated_endpoint.preserve_trace_context,
+            provenance=runtime_provenance,
         )
     InitPassThroughEndpointHelpers.drop_llm_api_routes(
         replaced_llm_api_routes - InitPassThroughEndpointHelpers.auth_enforced_llm_api_routes()
@@ -5398,6 +5592,8 @@ async def create_pass_through_endpoints(
         get_config_general_settings,
         update_config_general_settings,
     )
+
+    validate_runtime_pass_through_target(data.target)
 
     ## Get existing pass-through endpoint field value
 
@@ -5437,6 +5633,7 @@ async def create_pass_through_endpoints(
     _custom_headers = await set_env_variables_in_header(custom_headers=_custom_headers)
 
     route_app: Final = _request_app(request)
+    runtime_provenance: Final = PassThroughEndpointProvenance(source="runtime", config_file_path=None)
     if created_endpoint.include_subpath:
         InitPassThroughEndpointHelpers.add_subpath_route(
             app=route_app,
@@ -5454,6 +5651,7 @@ async def create_pass_through_endpoints(
             auth=created_endpoint.auth,
             timeout=created_endpoint.timeout,
             preserve_trace_context=created_endpoint.preserve_trace_context,
+            provenance=runtime_provenance,
         )
     else:
         InitPassThroughEndpointHelpers.add_exact_path_route(
@@ -5472,6 +5670,7 @@ async def create_pass_through_endpoints(
             auth=created_endpoint.auth,
             timeout=created_endpoint.timeout,
             preserve_trace_context=created_endpoint.preserve_trace_context,
+            provenance=runtime_provenance,
         )
 
     return PassThroughEndpointResponse(endpoints=[created_endpoint])
@@ -5589,4 +5788,4 @@ async def initialize_pass_through_endpoints_in_db():
     Gets all pass-through endpoints from db and initializes them in the proxy server.
     """
     pass_through_endpoints: Final = await _get_pass_through_endpoints_from_db()
-    await initialize_pass_through_endpoints(pass_through_endpoints=pass_through_endpoints)
+    await initialize_pass_through_endpoints(pass_through_endpoints=pass_through_endpoints, source="db")
