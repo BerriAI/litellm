@@ -33867,6 +33867,12 @@ export interface components {
              */
             allow_cli_sso_verification_uri_complete?: boolean | null;
             /**
+             * Allow Non Admin Guardrail Opt Outs
+             * @description Allow non-admin callers to add `opted_out_global_guardrails` entries on keys, teams, and auto-created user keys.
+             * @default false
+             */
+            allow_non_admin_guardrail_opt_outs: boolean;
+            /**
              * Allow Unmanaged Response Ids
              * @description If True, lets keys address Responses API ids that this proxy did not issue (raw provider ids, or ids issued before response-id encryption was configured). Such an id carries no owner, so no ownership check can run on it; ids this proxy did issue keep full ownership enforcement. Off by default, in which case an unrecognized response id is rejected with 403
              */

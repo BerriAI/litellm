@@ -4834,3 +4834,16 @@ def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> No
     assert config.agentcore_caller_token_runtime_arns == {arn}
     config._load_yaml_settings_stores({})
     assert not config.agentcore_caller_token_runtime_arns
+
+
+def test_allow_non_admin_guardrail_opt_outs_survives_db_general_settings_reload() -> None:
+    from litellm.proxy._types import ConfigGeneralSettings
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    assert ConfigGeneralSettings().allow_non_admin_guardrail_opt_outs is False
+    config: Final = ProxyConfig()
+    config.settings.apply_db_row("general_settings", {"allow_non_admin_guardrail_opt_outs": True})
+    assert config.settings.get("allow_non_admin_guardrail_opt_outs") is True
+    assert "allow_non_admin_guardrail_opt_outs" not in config.settings.unmanaged_db_keys()
+    config.settings.apply_db_row("general_settings", {"allow_non_admin_guardrail_opt_outs": False})
+    assert config.settings.get("allow_non_admin_guardrail_opt_outs") is False

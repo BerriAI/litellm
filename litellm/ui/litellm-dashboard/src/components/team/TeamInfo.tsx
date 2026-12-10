@@ -1190,10 +1190,28 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         }
       }
 
+      const initialKillSwitchOnAtSave = info.metadata?.disable_global_guardrails === true;
       const killSwitchOnAtSave = values.disable_global_guardrails === true;
+      const storedOptedOutGlobalGuardrails: string[] = Array.isArray(info.metadata?.opted_out_global_guardrails)
+        ? info.metadata.opted_out_global_guardrails
+        : [];
+      const storedOptedOutGlobalGuardrailsMetadata =
+        info.metadata && Object.prototype.hasOwnProperty.call(info.metadata, "opted_out_global_guardrails")
+          ? { opted_out_global_guardrails: info.metadata.opted_out_global_guardrails }
+          : {};
       const optedOutGlobalGuardrails = killSwitchOnAtSave
         ? Array.from(globalGuardrailNames)
         : Array.from(globalGuardrailNames).filter((n) => !(values.guardrails || []).includes(n));
+      const storedOptedOutSet = new Set(storedOptedOutGlobalGuardrails);
+      const initialOptedOutGlobalGuardrails = Array.from(globalGuardrailNames).filter((n) => storedOptedOutSet.has(n));
+      const optedOutListChanged =
+        optedOutGlobalGuardrails.length !== initialOptedOutGlobalGuardrails.length ||
+        optedOutGlobalGuardrails.some((n) => !storedOptedOutSet.has(n));
+      const optedOutChanged =
+        killSwitchOnAtSave !== initialKillSwitchOnAtSave || (!killSwitchOnAtSave && optedOutListChanged);
+      const optedOutGlobalGuardrailsMetadata = optedOutChanged
+        ? { opted_out_global_guardrails: optedOutGlobalGuardrails }
+        : storedOptedOutGlobalGuardrailsMetadata;
 
       // Non-proxy-admins can't set allowed_passthrough_routes; preserve the
       // stored value so an unrelated save can't wipe it.
@@ -1237,7 +1255,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           ...(storedTeamPolicies !== undefined ? { policies: storedTeamPolicies } : {}),
           ...passthroughRoutesMetadata,
           guardrails: (values.guardrails || []).filter((n: string) => !globalGuardrailNames.has(n)),
-          opted_out_global_guardrails: optedOutGlobalGuardrails,
+          ...optedOutGlobalGuardrailsMetadata,
           ...(values.logging_settings?.length > 0 ? { logging: values.logging_settings } : {}),
           disable_global_guardrails: killSwitchOnAtSave,
           ...requireTraceIdMetadata,
