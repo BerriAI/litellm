@@ -1297,11 +1297,19 @@ def _deployment_provider_and_name(params: Mapping[str, object]) -> tuple[str, st
     return (inferred_provider or ""), deployed_model
 
 
-def _deployment_serves_model(params: Mapping[str, object], model: str) -> bool:
-    resolved: Final = _deployment_provider_and_name(params)
-    if resolved is None:
+_MAX_ADVISOR_MODELS_PER_REQUEST: Final = 32
+
+
+def _deployment_serves_model(
+    params: Mapping[str, object],
+    model: str,
+    *,
+    resolved: tuple[str, str] | None = None,
+) -> bool:
+    provider_and_name: Final = resolved if resolved is not None else _deployment_provider_and_name(params)
+    if provider_and_name is None:
         return False
-    provider, deployed_name = resolved
+    provider, deployed_name = provider_and_name
     if "/" not in model:
         if not provider:
             return "*" not in deployed_name and deployed_name == model
@@ -1320,7 +1328,20 @@ def _deployment_serves_model(params: Mapping[str, object], model: str) -> bool:
     return fnmatchcase(model_name, deployed_name) if "*" in deployed_name else deployed_name == model_name
 
 
-def _router_groups_serving(model: str, llm_router: Router | None) -> tuple[str, ...]:
+def _router_groups_serving(
+    model: str,
+    llm_router: Router | None,
+    *,
+    parsed_deployments: tuple[tuple[str, tuple[str, str]], ...] | None = None,
+) -> tuple[str, ...]:
+    if parsed_deployments is not None:
+        return tuple(
+            dict.fromkeys(
+                model_name
+                for model_name, resolved in parsed_deployments
+                if _deployment_serves_model({}, model, resolved=resolved)
+            )
+        )
     if llm_router is None:
         return ()
     return tuple(
@@ -1369,9 +1390,28 @@ async def _check_advisor_models_access(
         if valid_token.aliases or valid_token.team_model_aliases
         else valid_token
     )
+    key_token: Final = token.model_copy(update={"end_user_id": None}) if token.end_user_id is not None else token
+    resolved_end_user: Final = (
+        end_user_object
+        if end_user_object is not None
+        else (
+            await get_end_user_object(
+                end_user_id=token.end_user_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+                token_end_user_max_budget=token.end_user_max_budget,
+                key_end_user_budget_id=get_key_end_user_budget_id(
+                    _KEY_METADATA_ADAPTER.validate_python(token.metadata)
+                ),
+            )
+            if token.end_user_id is not None and prisma_client is not None
+            else None
+        )
+    )
 
     async def key_allows(name: str) -> None:
-        await can_key_call_resolved_model(model=name, llm_model_list=None, valid_token=token, llm_router=llm_router)
+        await can_key_call_resolved_model(model=name, llm_model_list=None, valid_token=key_token, llm_router=llm_router)
 
     async def agent_allows(name: str) -> None:
         await can_agent_call_model(
@@ -1392,29 +1432,51 @@ async def _check_advisor_models_access(
         )
 
     async def customer_allows(name: str) -> None:
-        if end_user_object is not None:
+        if resolved_end_user is not None:
             can_customer_access_model(
-                model=name, end_user_object=end_user_object, llm_router=llm_router, valid_token=token
+                model=name, end_user_object=resolved_end_user, llm_router=llm_router, valid_token=token
             )
 
     advisor_models: Final = request_advisor_model_names(request_body)
     if not advisor_models:
         return
+    if len(advisor_models) > _MAX_ADVISOR_MODELS_PER_REQUEST:
+        raise ProxyException(
+            message=(
+                f"Request references {len(advisor_models)} distinct advisor models; "
+                f"maximum allowed is {_MAX_ADVISOR_MODELS_PER_REQUEST}."
+            ),
+            type=ProxyErrorTypes.bad_request_error,
+            param="tools",
+            code=status.HTTP_400_BAD_REQUEST,
+        )
     registry: Final = llm_router.registry() if llm_router is not None else None
     group_names: Final = registry.names(kind="group_set") if registry is not None else frozenset[str]()
+    parsed_deployments: Final = (
+        tuple(
+            (deployment["model_name"], resolved)
+            for deployment in (registry.deployments() or ())
+            if (resolved := _deployment_provider_and_name(deployment["litellm_params"])) is not None
+        )
+        if registry is not None and any(m not in group_names for m in advisor_models)
+        else ()
+    )
     check_user: Final = (
         team_object is None
         and user_object is not None
         and not (_is_dashboard_session(token) and personal_key_team_model_access_applies(token))
     )
-    check_customer: Final = end_user_object is not None and bool(end_user_object.models)
+    check_customer: Final = resolved_end_user is not None and bool(resolved_end_user.models)
     alias_guard: Final = _IGNORE_GLOBAL_AND_ROUTER_ALIASES.set(True)
     try:
         for advisor_model in advisor_models:
             candidates: Final = (
                 (advisor_model,)
                 if advisor_model in group_names
-                else (advisor_model, *_router_groups_serving(advisor_model, llm_router))
+                else (
+                    advisor_model,
+                    *_router_groups_serving(advisor_model, llm_router, parsed_deployments=parsed_deployments),
+                )
             )
             await _any_candidate_allowed(candidates, key_allows)
             await _any_candidate_allowed(candidates, agent_allows)

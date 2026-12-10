@@ -3283,18 +3283,20 @@ async def test_global_model_alias_map_does_not_bypass_advisor_tool_model_check(
 async def test_advisor_model_allowed_when_key_names_serving_group_and_customer_names_upstream_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
-    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
-    request_body: Final = {
-        "model": "cheap-executor",
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [_advisor_tool("anthropic/executor-large")],
-    }
     end_user: Final = LiteLLM_EndUserTable(
         user_id="customer-1",
         blocked=False,
         models=["cheap-executor", "anthropic/executor-large"],
     )
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.end_user("customer-1"), value=end_user)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock(spec=PrismaClient))
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    request_body: Final = {
+        "model": "cheap-executor",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [_advisor_tool("anthropic/executor-large")],
+    }
     assert (
         await common_checks(
             request_body=request_body,
@@ -3306,7 +3308,7 @@ async def test_advisor_model_allowed_when_key_names_serving_group_and_customer_n
             route="/v1/messages",
             llm_router=_advisor_router("default"),
             proxy_logging_obj=MagicMock(spec=ProxyLogging),
-            valid_token=_key("cheap-executor", "premium-advisor"),
+            valid_token=_key("cheap-executor", "premium-advisor").model_copy(update={"end_user_id": "customer-1"}),
             request=Request(
                 {"type": "http", "method": "POST", "path": "/v1/messages", "headers": [], "query_string": b""}
             ),
@@ -3314,3 +3316,35 @@ async def test_advisor_model_allowed_when_key_names_serving_group_and_customer_n
         )
         is True
     )
+
+
+@pytest.mark.asyncio
+async def test_advisor_model_excessive_distinct_models_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    request_body: Final = {
+        "model": "cheap-executor",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [_advisor_tool(f"anthropic/advisor-{index}") for index in range(33)],
+    }
+    with pytest.raises(ProxyException) as exc_info:
+        await common_checks(
+            request_body=request_body,
+            team_object=None,
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/messages",
+            llm_router=_advisor_router("default"),
+            proxy_logging_obj=MagicMock(spec=ProxyLogging),
+            valid_token=_key(),
+            request=Request(
+                {"type": "http", "method": "POST", "path": "/v1/messages", "headers": [], "query_string": b""}
+            ),
+            skip_budget_checks=True,
+        )
+    assert exc_info.value.code == str(status.HTTP_400_BAD_REQUEST)
+    assert exc_info.value.type == "bad_request_error"
