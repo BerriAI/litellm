@@ -301,6 +301,7 @@ class OptionalChecks:
             return
         existing.ttl_seconds = self.deployment_affinity_ttl_seconds  # pyright: ignore[reportAttributeAccessIssue]  # the argument as passed
         existing.session_affinity_repin_on_failover = self.session_affinity_repin_on_failover  # pyright: ignore[reportAttributeAccessIssue]  # same
+        existing.session_pin_admits = self._session_pin_admits
         if self.model_group_affinity_config:
             existing.model_group_affinity_config = self.model_group_affinity_config
 
