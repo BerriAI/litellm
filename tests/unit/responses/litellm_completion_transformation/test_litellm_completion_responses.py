@@ -5159,6 +5159,7 @@ class TestEnsureOutputItemContentPartAdded:
         iterator._next_output_index = 0
         iterator._message_output_index = None
         iterator._commentary_output_index = None
+        iterator._commentary_notes = None
         iterator._accumulated_provider_specific_fields = {}
         iterator._reasoning_output_index = None
         iterator._final_tool_events_queued = False

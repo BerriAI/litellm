@@ -1482,8 +1482,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return False
             redacted_arguments: Final = self._clear_chat_input_tool_arguments(request_data)
             messages: Final = request_data.get("messages")
-            redacted_notes: Final = tuple(self._redact_unmapped_commentary(message) for message in iter_items(messages))
-            redacted_content = any(redacted_notes)
+            for message in iter_items(messages):
+                self._redact_unmapped_commentary(message)
+            redacted_content = False
             if isinstance(messages, list) and messages:
                 for message in reversed(messages):
                     if (

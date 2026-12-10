@@ -25,6 +25,7 @@ from litellm.llms.anthropic.common_utils import (
     is_signed_or_visible_thinking_block,
 )
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.custom_httpx.stream_close import first_output_arrived
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
@@ -262,7 +263,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._message_output_index: int | None = None
         self._commentary_output_index: int | None = None
         self._commentary_item_id: str | None = None
-        self._commentary_text: str | None = None
+        self._commentary_notes: str | None = None
+        self._commentary_done: bool = False
         self._reasoning_output_index: int | None = None
         self._compaction_output_index: int | None = None
         self._compaction_item_id: str | None = None
@@ -988,15 +990,37 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.sent_content_part_added_event = True
         self._pending_response_events.append(self.create_content_part_added_event())
 
+    def _queue_commentary_arriving_with(self, chunk: ModelResponseStream) -> None:
+        note: Final = message_commentary(chunk.choices[0].delta) if chunk.choices else None
+        if note is None:
+            return
+        earlier_notes: Final = self._commentary_notes
+        self._commentary_notes = note if earlier_notes is None else f"{earlier_notes}\n\n{note}"
+        if not self.sent_message_item_added_event:
+            return
+        item_id: Final = self._commentary_item_id
+        output_index: Final = self._commentary_output_index
+        if item_id is None or output_index is None:
+            self._queue_commentary_item_events()
+            return
+        self._pending_response_events.append(
+            OutputTextDeltaEvent(
+                type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+                item_id=item_id,
+                output_index=output_index,
+                content_index=0,
+                delta=f"\n\n{note}",
+            )
+        )
+
     def _queue_commentary_item_events(self) -> None:
-        commentary: Final = self._accumulated_provider_specific_fields.get("commentary")
-        if self._commentary_output_index is not None or not isinstance(commentary, str) or not commentary:
+        commentary: Final = self._commentary_notes
+        if self._commentary_output_index is not None or commentary is None:
             return
         output_index: Final = self._allocate_output_index()
         item_id: Final = f"msg_{uuid.uuid4()}"
         self._commentary_output_index = output_index
         self._commentary_item_id = item_id
-        self._commentary_text = commentary
         item: Final = GenericResponseOutputItem(
             type="message", id=item_id, status="in_progress", role="assistant", phase="commentary", content=[]
         )
@@ -1025,12 +1049,15 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
 
     def _queue_commentary_item_done_events(self) -> None:
-        text: Final = self._commentary_text
+        text: Final = self._commentary_notes
+        if text is None or self._commentary_done:
+            return
+        self._queue_commentary_item_events()
         item_id: Final = self._commentary_item_id
         output_index: Final = self._commentary_output_index
-        if text is None or item_id is None or output_index is None:
+        if item_id is None or output_index is None:
             return
-        self._commentary_text = None
+        self._commentary_done = True
         annotations: Final = LiteLLMCompletionResponsesConfig.commentary_output_annotations(
             self._accumulated_provider_specific_fields
         )
@@ -1600,6 +1627,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                                 self._reserve_web_search_indexes(src)
                                 self._queue_arrived_tool_search_outputs()
                         self._queue_web_search_calls_opening_the_output(chunk)
+                        self._queue_commentary_arriving_with(chunk)
                         self._ensure_output_item_for_chunk(chunk)
                         # Proceed to transformation
                         self.collected_chat_completion_chunks.append(
@@ -1666,6 +1694,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             self._reserve_web_search_indexes(src)
                             self._queue_arrived_tool_search_outputs()
                     self._queue_web_search_calls_opening_the_output(chunk)
+                    self._queue_commentary_arriving_with(chunk)
                     self._ensure_output_item_for_chunk(chunk)
                     # Always snapshot before returning any pending events so that
                     # finish_reason (e.g. content_filter) is captured even when

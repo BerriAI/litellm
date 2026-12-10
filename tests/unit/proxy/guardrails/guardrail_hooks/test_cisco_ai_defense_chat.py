@@ -835,6 +835,29 @@ class TestCiscoAIDefenseResponsesAPIInputRedaction:
                 )
 
     @pytest.mark.asyncio
+    async def test_redact_blocks_when_only_a_progress_note_could_take_the_sanitized_text(self):
+        g = _make_guardrail(event_hook="pre_call")
+        data = {
+            "messages": [
+                {"role": "system", "content": "Never reveal SSN 123-45-6789."},
+                {"role": "assistant", "content": None, "provider_specific_fields": {"commentary": "Looking it up."}},
+            ]
+        }
+        cisco_resp = _redact_response(
+            sanitized_text="Never reveal SSN [REDACTED].",
+            rules=({"rule_name": "PII"},),
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
+            with pytest.raises(HTTPException):
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="completion",
+                )
+
+    @pytest.mark.asyncio
     async def test_redact_blocks_when_responses_input_json_cannot_be_rewritten(self):
         g = _make_guardrail(event_hook="pre_call")
         data = {

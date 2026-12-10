@@ -211,13 +211,16 @@ def test_messages_bridge_preserves_separated_progress_notes(commentary_gateway: 
                 _JSON_OBJECT.validate_json(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
             )
             starts: Final = tuple(event for event in events if event["type"] == "content_block_start")
-            texts: Final = tuple(event for event in events if event["type"] == "content_block_delta")
+            deltas: Final = tuple(event for event in events if event["type"] == "content_block_delta")
             assert len(starts) == 2, events
-            assert tuple(_JSON_OBJECT.validate_python(event["delta"])["text"] for event in texts) == (
-                "Checking the source.",
-                "Confirmed.",
-            )
-            assert texts[0]["index"] != texts[1]["index"]
+            assert tuple(
+                "".join(
+                    _JSON_OBJECT.validate_python(event["delta"])["text"]
+                    for event in deltas
+                    if event["index"] == start["index"]
+                )
+                for start in starts
+            ) == ("Checking the source.", "Confirmed.")
             assert sum(event["type"] == "message_stop" for event in events) == 1
         else:
             assert _JSON_OBJECT.validate_json(response.content)["content"] == [

@@ -3,6 +3,7 @@ Handler for transforming /chat/completions api requests to litellm.responses req
 """
 
 import hashlib
+import io
 import json
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import accumulate, chain, count
@@ -2573,7 +2574,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._message_phases: Mapping[int, Phase] = MappingProxyType({})
         self._reasoning_summary_streamed: bool = False
         self._summary_streamed_outputs: frozenset[int | None] = frozenset()
-        self._commentary_texts: tuple[tuple[int | None, str], ...] = ()
+        self._commentary_texts: tuple[tuple[int | None, io.StringIO], ...] = ()
         self._released_note_count: int = 0
         self._notes_released_as_commentary: bool = False
         self._notes_released_as_content: bool = False
@@ -3001,19 +3002,17 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         index: Final = _stream_output_index(chunk)
         item: Final = as_str_mapping(chunk.get("item"))
         if event == "response.output_item.added" and item and item.get("phase") == "commentary":
-            self._commentary_texts = (*self._commentary_texts, (index, ""))
+            self._commentary_texts = (*self._commentary_texts, (index, io.StringIO()))
         if event != "response.output_text.delta":
             return False
         text: Final = chunk.get("delta")
         if not isinstance(text, str):
             return False
-        if any(position == index for position, _ in self._commentary_texts):
-            self._commentary_texts = tuple(
-                (position, previous + text if position == index else previous)
-                for position, previous in self._commentary_texts
-            )
-            return True
-        return False
+        note: Final = next((buffer for position, buffer in reversed(self._commentary_texts) if position == index), None)
+        if note is None:
+            return False
+        note.write(text)
+        return True
 
     def _release_commentary(self, chunk: _StreamEvent, translated: "ModelResponseStream") -> "ModelResponseStream":
         """Notes are held until the answer starts, a tool call starts, or the response ends, since only
@@ -3027,7 +3026,8 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         return self._with_held_notes(translated, terminal_event=chunk if terminal else None)
 
     def _held_notes(self) -> str:
-        return "\n\n".join(text for _, text in self._commentary_texts[self._released_note_count :] if text)
+        texts: Final = (note.getvalue() for _, note in self._commentary_texts[self._released_note_count :])
+        return "\n\n".join(text for text in texts if text)
 
     def _with_held_notes(
         self, translated: "ModelResponseStream", terminal_event: _StreamEvent | None

@@ -2800,3 +2800,77 @@ async def test_progress_note_streams_as_its_own_commentary_message_ahead_of_the_
         (item.id, getattr(item, "phase", None)) for item in done_messages
     ]
     assert [item.id for item in completed.response.output] == [event.item.id for event in added]
+
+
+@pytest.mark.parametrize(
+    "chunks, notes",
+    [
+        (
+            (
+                _with_provider_fields(_chunk("It is "), {"commentary": "Let me check the weather."}),
+                _with_provider_fields(_chunk("sunny.", finish_reason="stop"), {"commentary": "Weather checked."}),
+            ),
+            "Let me check the weather.\n\nWeather checked.",
+        ),
+        (
+            (
+                _chunk("It is "),
+                _with_provider_fields(_chunk("sunny.", finish_reason="stop"), {"commentary": "Weather checked."}),
+            ),
+            "Weather checked.",
+        ),
+        (
+            (
+                _with_provider_fields(_chunk(""), {"commentary": "Let me check the weather."}),
+                _with_provider_fields(_chunk("It is "), {"commentary": "Looking at Paris."}),
+                _chunk("sunny.", finish_reason="stop"),
+            ),
+            "Let me check the weather.\n\nLooking at Paris.",
+        ),
+        (
+            (
+                _with_provider_fields(
+                    _tool_call_chunk(finish_reason="tool_calls"), {"commentary": "Let me check the weather."}
+                ),
+            ),
+            "Let me check the weather.",
+        ),
+    ],
+    ids=["second_note_after_the_answer", "first_note_after_the_answer", "two_notes_before_the_answer", "tool_only"],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_every_progress_note_streams_into_the_commentary_message_the_completed_response_reports(
+    chunks: tuple[ModelResponseStream, ...], notes: str, sync_mode: bool
+) -> None:
+    events: Final = await _collect_events(_build_iterator(list(chunks)), sync_mode)
+
+    note_ids: Final = [
+        event.item.id
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+        and getattr(event.item, "phase", None) == "commentary"
+    ]
+    done_notes: Final = [
+        [part["text"] for part in event.item.model_dump()["content"]]
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+        and getattr(event.item, "phase", None) == "commentary"
+    ]
+    completed: Final = next(
+        event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    )
+    completed_notes: Final = [
+        (item.id, [part["text"] for part in item.model_dump()["content"]])
+        for item in completed.response.output
+        if getattr(item, "phase", None) == "commentary"
+    ]
+    assert [
+        _event_text(
+            [event for event in events if getattr(event, "item_id", None) == note_id],
+            ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+        )
+        for note_id in note_ids
+    ] == [notes]
+    assert done_notes == [[notes]]
+    assert completed_notes == [(note_ids[0], [notes])]
