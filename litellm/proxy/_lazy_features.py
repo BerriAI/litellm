@@ -223,6 +223,11 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         path_prefixes=("/backend-api/codex/",),
     ),
     LazyFeature(
+        name="codex_thread_usage",
+        module_path="litellm.proxy.spend_tracking.codex_thread_usage_endpoints",
+        path_prefixes=("/wham/usage/", "/api/codex/usage/"),
+    ),
+    LazyFeature(
         name="antigravity_subscription",
         module_path="litellm.proxy.pass_through_endpoints.antigravity_subscription",
         path_prefixes=("/antigravity/code-assist/",),

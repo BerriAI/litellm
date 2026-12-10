@@ -929,7 +929,12 @@ class LiteLLMRoutes(enum.Enum):
         ]
     )
 
-    own_spend_log_routes = ("/spend/logs", "/spend/logs/v2")
+    own_spend_log_routes = (
+        "/spend/logs",
+        "/spend/logs/v2",
+        "/wham/usage/thread_usage/query",
+        "/api/codex/usage/thread_usage/query",
+    )
 
     self_managed_routes = [
         "/management/v1/customer_budget_increase_requests",

@@ -1164,6 +1164,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/codex/usage/thread_usage/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Query Codex thread usage (Codex API path)
+         * @description Return per-thread spend in micro-dollars for the authenticated virtual key in Codex CLI's API response format.
+         */
+        post: operations["api_codex_thread_usage_query_api_codex_usage_thread_usage_query_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/event_logging/batch": {
         parameters: {
             query?: never;
@@ -27320,6 +27340,26 @@ export interface paths {
         patch: operations["watsonx_proxy_route_watsonx__endpoint__patch"];
         trace?: never;
     };
+    "/wham/usage/thread_usage/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Query Codex thread usage (WHAM path)
+         * @description Return per-thread spend in micro-dollars for the authenticated virtual key in Codex CLI's WHAM response format.
+         */
+        post: operations["wham_codex_thread_usage_query_wham_usage_thread_usage_query_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/wrapped/summary": {
         parameters: {
             query?: never;
@@ -33388,6 +33428,42 @@ export interface components {
             type: "auto";
         } & {
             [key: string]: unknown;
+        };
+        /** CodexThreadUsageItem */
+        CodexThreadUsageItem: {
+            /**
+             * Estimated Usage Credits Micros
+             * @description Estimated spend in micro-dollars, mirrored into credits micros for Codex CLI compatibility.
+             */
+            estimated_usage_credits_micros: number;
+            /**
+             * Estimated Usage Usd Micros
+             * @description Estimated spend in micro-dollars (round(spend_usd * 1_000_000)).
+             */
+            estimated_usage_usd_micros: number;
+            /**
+             * Thread Id
+             * @description Requested Codex thread ID.
+             */
+            thread_id: string;
+        };
+        /** CodexThreadUsageQueryRequest */
+        CodexThreadUsageQueryRequest: {
+            /**
+             * Thread Ids
+             * @description Codex thread IDs to aggregate estimated spend for.
+             * @default []
+             */
+            thread_ids: string[];
+        };
+        /** CodexThreadUsageQueryResponse */
+        CodexThreadUsageQueryResponse: {
+            /**
+             * Items
+             * @description Per-thread spend entries for requested thread IDs belonging to the caller's virtual key.
+             * @default []
+             */
+            items: components["schemas"]["CodexThreadUsageItem"][];
         };
         /**
          * ComparisonFilter
@@ -60055,6 +60131,39 @@ export interface operations {
                         [key: string]: unknown;
                     };
                     "text/event-stream": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    api_codex_thread_usage_query_api_codex_usage_thread_usage_query_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CodexThreadUsageQueryRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodexThreadUsageQueryResponse"];
                 };
             };
             /** @description Validation Error */
@@ -99012,6 +99121,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    wham_codex_thread_usage_query_wham_usage_thread_usage_query_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CodexThreadUsageQueryRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodexThreadUsageQueryResponse"];
                 };
             };
             /** @description Validation Error */

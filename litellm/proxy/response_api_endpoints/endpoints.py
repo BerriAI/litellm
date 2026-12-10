@@ -2251,6 +2251,20 @@ class _ResponseCreateRoutingHints(LiteLLMBaseModel):
     response: Annotated["_ResponseCreateRoutingHints | None", _none_unless(Mapping)] = None
 
 
+def _first_ws_frame_client_metadata(first_message: str) -> Mapping[str, object] | None:
+    try:
+        decoded: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(first_message)))
+    except (json.JSONDecodeError, ValidationError):
+        return None
+    if decoded is None:
+        return None
+    top_level: Final = as_str_mapping(decoded.get("client_metadata"))
+    if top_level is not None:
+        return top_level
+    nested: Final = as_str_mapping(decoded.get("response"))
+    return as_str_mapping(nested.get("client_metadata")) if nested is not None else None
+
+
 def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, object]:
     try:
         frame: Final = _ResponseCreateRoutingHints.model_validate_json(first_message)
@@ -2864,10 +2878,12 @@ async def _responses_websocket_session(
         return
     resolved_model, first_message = result
 
+    first_frame_client_metadata: Final = _first_ws_frame_client_metadata(first_message)
     data: dict[str, object] = {
         "model": resolved_model,
         "websocket": websocket,
         "first_message": first_message,
+        **({"client_metadata": dict(first_frame_client_metadata)} if first_frame_client_metadata is not None else {}),
     }
 
     # Construct a synthetic Request for pre-call processing
@@ -2941,7 +2957,7 @@ async def _responses_websocket_session(
     unfinished_turn: Final = asyncio.Event()
     relay_crashed: Final = asyncio.Event()
     routed_data: Final = dict(
-        data,
+        {key: value for key, value in data.items() if key != "client_metadata"},
         **_socket_trace_id(data),
         user_api_key_dict=user_api_key_dict,
         responses_ws_frame_guard=_responses_ws_frame_guard(
