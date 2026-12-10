@@ -1,1 +1,3 @@
 When you add a migration under `litellm_proxy_extras/migrations/`, append one line with the next number to `litellm_proxy_extras/migration_numbers.txt`. See "Migration Numbers" in `migration_runbook.md`. When that file conflicts on a rebase or merge, keep the other branch's line and give your migration the next number
+
+A migration that drops or tightens something the previous release still uses must not go in `litellm_proxy_extras/migrations/`, because that folder runs at startup while old pods are live. Write it as a file under `litellm_proxy_extras/deferred_migrations/`. See "Deferred Migrations" in `migration_runbook.md`

@@ -1,28 +1,3 @@
-"""Contract steps: the destructive half of an expand and contract schema change.
-
-A step is not a Prisma migration, because those run while pods of the previous release
-still serve. Each one is applied by ``deferred_contracts`` once every live worker has
-reported this build's version for the whole quiet window. Statements must be idempotent, and
-``pending_sql`` returns a row for as long as the shape the step removes is still there.
-"""
-
-from dataclasses import dataclass
-from typing import Final
-
-from typing_extensions import LiteralString
-
-
-@dataclass(frozen=True, slots=True)
-class ContractStep:
-    name: str
-    pending_sql: LiteralString
-    statements: tuple[LiteralString, ...]
-
-
-RESTORE_DAILY_TEAM_SPEND_KEY: Final = "restore_daily_team_spend_key"
-WIDE_TEAM_SPEND_KEY_COLUMNS: Final = ("user_id", "ai_tool")
-
-_MERGE_SPLIT_TEAM_SPEND_ROWS: Final = """
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -104,24 +79,9 @@ BEGIN
 
     DROP INDEX IF EXISTS "LiteLLM_DailyTeamSpend_dimensions_key";
 END
-$$
-"""
+$$;
 
-CONTRACT_STEPS: Final = (
-    ContractStep(
-        name=RESTORE_DAILY_TEAM_SPEND_KEY,
-        pending_sql="""
-        SELECT 1 FROM pg_indexes
-        WHERE schemaname = current_schema() AND indexname = 'LiteLLM_DailyTeamSpend_dimensions_key'
-        """,
-        statements=(
-            _MERGE_SPLIT_TEAM_SPEND_ROWS,
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_DailyTeamSpend_team_id_date_api_key_model_custom_ll_key"
-            ON "LiteLLM_DailyTeamSpend"(
-                "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"
-            )
-            """,
-        ),
-    ),
-)
+CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_DailyTeamSpend_team_id_date_api_key_model_custom_ll_key"
+ON "LiteLLM_DailyTeamSpend"(
+    "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"
+);
