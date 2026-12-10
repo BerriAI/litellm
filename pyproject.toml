@@ -354,12 +354,14 @@ manifest-path = "litellm/rust/crates/python-bridge/Cargo.toml"
 module-name = "litellm.rust_bridge._rust"
 python-source = "."
 python-packages = ["litellm"]
+data = ".github/packaging/data"
 bindings = "pyo3"
 features = ["extension-module"]
 profile = "release"
 editable-profile = "dev"
 include = [
     { path = ".github/packaging/*.py", format = "sdist" },
+    { path = ".github/packaging/data/**/*", format = "sdist" },
     { path = "litellm/rust/rust-toolchain.toml", format = "sdist" },
     { path = "litellm/rust/.cargo/config.toml", format = "sdist" },
     "litellm/integrations/prometheus_helpers/grafana_dashboards/**",
