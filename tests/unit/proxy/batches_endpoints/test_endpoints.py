@@ -3649,12 +3649,18 @@ class _RowsTable:
     async def find_first(self, *, where: Mapping[str, object]) -> SimpleNamespace | None:
         return next(iter(self._matches(where)), None)
 
+    async def find_many(self, *, where: Mapping[str, object]) -> tuple[SimpleNamespace, ...]:
+        return self._matches(where)
+
     async def count(self, *, where: Mapping[str, object]) -> int:
         return len(self._matches(where))
 
 
 class _UnreadableTable:
     async def find_first(self, *, where: Mapping[str, object]) -> object:
+        raise RuntimeError("database unavailable")
+
+    async def find_many(self, *, where: Mapping[str, object]) -> object:
         raise RuntimeError("database unavailable")
 
     async def count(self, *, where: Mapping[str, object]) -> int:
@@ -3683,6 +3689,12 @@ def _batch_cost_row(
     return SimpleNamespace(
         request_id=f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}", call_type=call_type, status=status, spend=spend
     )
+
+
+def _batch_create_row(
+    batch_id: str, status: str = "success", call_type: str = CallTypes.acreate_batch.value
+) -> SimpleNamespace:
+    return SimpleNamespace(request_id=batch_id, call_type=call_type, status=status, spend=0.0)
 
 
 _BEDROCK_JOB_ARN: Final = "arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/k8o4a2zxq9tb"
@@ -3827,23 +3839,40 @@ async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_free_only_while
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("managed_batches", "creating_deployment"),
+    ("managed_batches", "spend_rows", "creating_deployment"),
     (
-        pytest.param((_managed_bedrock_job(),), "bedrock-batch", id="unified_id"),
+        pytest.param((_managed_bedrock_job(),), (), "bedrock-batch", id="unified_id"),
         pytest.param(
-            (_managed_bedrock_job(unified_object_id=_BEDROCK_JOB_MODEL_ENCODED_ID),),
+            (),
+            (_batch_create_row(_BEDROCK_JOB_MODEL_ENCODED_ID),),
             "bedrock-batch",
             id="model_encoded_id",
         ),
-        pytest.param((_managed_bedrock_job(unified_object_id=_BEDROCK_JOB_ARN),), None, id="created_outside_the_proxy"),
-        pytest.param((), None, id="no_managed_row"),
+        pytest.param(
+            (),
+            (_batch_create_row(_BEDROCK_JOB_MODEL_ENCODED_ID, status="failure"),),
+            None,
+            id="model_encoded_id_whose_create_failed",
+        ),
+        pytest.param(
+            (),
+            (_batch_create_row(_BEDROCK_JOB_MODEL_ENCODED_ID, call_type=CallTypes.acompletion.value),),
+            None,
+            id="model_encoded_id_naming_another_call",
+        ),
+        pytest.param(
+            (_managed_bedrock_job(unified_object_id=_BEDROCK_JOB_ARN),), (), None, id="created_outside_the_proxy"
+        ),
+        pytest.param((), (), None, id="no_managed_row"),
     ),
 )
 async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_priced_by_the_deployment_that_created_it(
     retrieve_harness: RetrieveHarness,
     managed_batches: tuple[SimpleNamespace, ...],
+    spend_rows: tuple[SimpleNamespace, ...],
     creating_deployment: str | None,
 ):
+    retrieve_harness.router.registry.return_value.all.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
     retrieve_harness.router.get_credential_deployment.side_effect = lambda model_id, form: (
         Deployment(
             model_name="bedrock-batch",
@@ -3856,7 +3885,11 @@ async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_priced_by_the_d
     with (
         patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
         patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
-        patch.object(proxy_server, "prisma_client", _batch_accounting_db(managed_batches=managed_batches)),
+        patch.object(
+            proxy_server,
+            "prisma_client",
+            _batch_accounting_db(managed_batches=managed_batches, spend_rows=spend_rows),
+        ),
     ):
         await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider="bedrock")
 

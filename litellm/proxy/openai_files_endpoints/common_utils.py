@@ -45,7 +45,7 @@ from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
-from litellm.repositories.chunked_in import count_in
+from litellm.repositories.chunked_in import count_in, find_many_in
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
@@ -2154,6 +2154,30 @@ async def batch_charged_under_any_id(
     return await batch_cost_already_charged(
         raw_batch_id, itertools.chain(managed_batch_ids, model_encoded_ids), prisma_client
     )
+
+
+async def model_encoded_id_batch_was_created_as(
+    raw_batch_id: str, model_names: Iterable[str], prisma_client: "PrismaClient | None"
+) -> str | None:
+    if prisma_client is None or len(raw_batch_id) > PROVIDER_BATCH_ID_MAX_LENGTH:
+        return None
+    model_encoded_ids: Final = tuple(
+        encode_file_id_with_model(raw_batch_id, model_name, id_type="batch") for model_name in model_names
+    )
+    try:
+        create_rows: Final = await find_many_in(
+            SpendLogsRepository(prisma_client).table,
+            "request_id",
+            model_encoded_ids,
+            where={
+                "call_type": {"in": [CallTypes.acreate_batch.value, CallTypes.create_batch.value]},
+                "status": "success",
+            },
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve at the published rate as before
+        verbose_proxy_logger.warning("Could not read the create row of batch %s: %s", raw_batch_id, e)
+        return None
+    return next((row.request_id for row in create_rows), None)
 
 
 class _CostRowBreakdown(BaseModel):

@@ -79,6 +79,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
     managed_batch_counterpart_id,
+    model_encoded_id_batch_was_created_as,
     model_names_served_for_provider,
     prepare_data_with_credentials,
     recorded_unmanaged_batch_cost,
@@ -230,11 +231,18 @@ async def _managed_counterpart_of_read(
     batch_id: str,
     unified_batch_id: str | Literal[False],
     model_from_id: str | None,
+    accounting_provider: str | None,
+    llm_router: Router | None,
     prisma_client: PrismaClient | None,
 ) -> str | None:
     if model_from_id is not None:
         return None
-    return await managed_batch_counterpart_id(batch_id, unified_batch_id, prisma_client)
+    managed_batch_id: Final = await managed_batch_counterpart_id(batch_id, unified_batch_id, prisma_client)
+    if managed_batch_id is not None or unified_batch_id:
+        return managed_batch_id
+    return await model_encoded_id_batch_was_created_as(
+        batch_id, model_names_served_for_provider(llm_router, accounting_provider), prisma_client
+    )
 
 
 def _deployment_of_managed_batch(managed_batch_id: str | None) -> str | None:
@@ -855,15 +863,16 @@ async def retrieve_batch(
             or get_custom_llm_provider_from_request_query(request=request)
         )
         requested_provider: Final = named_provider or ("bedrock" if bedrock_batch_job else None)
+        accounting_provider: Final = "bedrock" if bedrock_batch_job else requested_provider
         managed_counterpart_id: Final = await _managed_counterpart_of_read(
-            batch_id, unified_batch_id, model_from_id, prisma_client
+            batch_id, unified_batch_id, model_from_id, accounting_provider, llm_router, prisma_client
         )
         accounting_metadata, recorded_cost = await _batch_read_accounting(
             batch_id,
             unified_batch_id,
             model_from_id,
             managed_counterpart_id,
-            "bedrock" if bedrock_batch_job else requested_provider,
+            accounting_provider,
             user_api_key_dict.team_id,
             llm_router,
             prisma_client,
