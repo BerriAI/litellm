@@ -13142,7 +13142,11 @@ async def model_list(
                 model_access_groups=model_access_groups,
                 include_model_access_groups=include_model_access_groups or False,
                 only_model_access_groups=only_model_access_groups or False,
-            )
+            ),
+            user_id=user_api_key_dict.user_id,
+            llm_router=llm_router,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
         )
 
         expanded_undiscoverable_names: Final = undiscoverable_model_names(
@@ -15578,7 +15582,7 @@ from litellm.responses.litellm_completion_transformation.count_request import (
 )
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 
-_PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO: Final = frozenset({LlmProviders.OPENROUTER})
+_PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO: Final = frozenset({LlmProviders.OPENROUTER, LlmProviders.GITHUB_COPILOT})
 
 
 def _with_client_oauth_token(
@@ -19682,7 +19686,11 @@ async def model_info_v1(
             all_models,
             llm_router,
             allowed_model_names=allowed_model_names,
-        )
+        ),
+        user_id=user_api_key_dict.user_id,
+        llm_router=llm_router,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
     )
 
     all_models = _filter_v1_model_info_deployments(
@@ -20047,7 +20055,11 @@ async def model_group_info(
                 infer_model_from_keys=general_settings.get("infer_model_from_keys", False),
                 return_wildcard_routes=False,
                 llm_router=llm_router,
-            )
+            ),
+            user_id=user_api_key_dict.user_id,
+            llm_router=llm_router,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
         )
         if is_proxy_admin and requested_team_id is None
         else await get_available_models_for_user(
