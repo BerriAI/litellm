@@ -228,8 +228,6 @@ model LiteLLM_BudgetIncreaseRequest {
   entity_id String
   requested_max_budget Float
   justification String
-  current_max_budget Float?
-  current_spend Float?
   status String @default("pending_review")
   submitted_by String
   submitted_at DateTime @default(now())

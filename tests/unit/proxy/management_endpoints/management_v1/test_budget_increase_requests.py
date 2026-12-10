@@ -157,8 +157,6 @@ def _file(http: TestClient, entity_type: str, entity_id: str) -> httpx.Response:
             "entity_id": entity_id,
             "requested_max_budget": 25,
             "justification": "Quarter close",
-            "current_max_budget": 10,
-            "current_spend": 9,
         },
     )
 
@@ -196,6 +194,7 @@ def test_submission_and_approval_raise_only_the_target_cap(entity_type: str, id_
     result: Final = http.post(f"{path}/approve")
     assert result.status_code == 200, result.text
     assert result.json()["status"] == "approved"
+    assert result.json()["current_max_budget"] == 25
     assert result.json()["reviewed_by"] == "admin"
     assert http.post(f"{path}/approve").status_code == 409
 
@@ -228,29 +227,47 @@ def test_only_one_pending_request_per_entity() -> None:
     assert _file(http, "team", "shared-name").status_code == 201
 
 
-@pytest.mark.parametrize(("entity_type", "budget_id", "maximum"), (("user", None, 10), ("key", "linked", 15)))
-def test_submission_persists_server_budget_and_spend(entity_type: str, budget_id: str | None, maximum: int) -> None:
+@pytest.mark.parametrize("field", ("current_max_budget", "current_spend"))
+def test_submission_rejects_client_budget_figures(field: str) -> None:
     database: Final = BudgetRequestDatabase()
     http, _ = _endpoint_client(database)
-    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "linked", "max_budget": 15}))
-    _entity(database, entity_type, "target", budget_id=budget_id, spend=3)
+    _entity(database, "user", "target")
 
     submitted: Final = http.post(
         REQUESTS,
         json={
-            "entity_type": entity_type,
+            "entity_type": "user",
             "entity_id": "target",
             "requested_max_budget": 25,
             "justification": "Quarter close",
-            "current_max_budget": 2,
-            "current_spend": 1,
+            field: 2,
         },
     )
-    assert submitted.status_code == 201, submitted.text
-    listed: Final = http.get(REQUESTS, params={"entity_type": entity_type, "entity_id": "target"})
+    assert submitted.status_code == 422, submitted.text
+
+
+def test_request_list_reflects_current_direct_and_linked_caps_and_spend() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "linked", "max_budget": 15}))
+    _entity(database, "user", "target", spend=3)
+    _entity(database, "key", "target", budget_id="linked", spend=4)
+    _entity(database, "key", "second", budget_id="linked", spend=5)
+    _request_path(_file(http, "user", "target"))
+    _request_path(_file(http, "key", "target"))
+    _request_path(_file(http, "key", "second"))
+
+    asyncio.run(database.litellm_usertable.update(where={"user_id": "target"}, data={"max_budget": 20, "spend": 7}))
+    asyncio.run(database.litellm_verificationtoken.update(where={"token": "target"}, data={"spend": 8}))
+    asyncio.run(database.litellm_budgettable.update(where={"budget_id": "linked"}, data={"max_budget": 30}))
+    for table in (database.litellm_usertable, database.litellm_verificationtoken, database.litellm_budgettable):
+        table.read_limit = table.read_count + 1
+    listed: Final = http.get(REQUESTS)
     assert listed.status_code == 200, listed.text
-    assert listed.json()["data"] == [submitted.json()]
-    assert (submitted.json()["current_max_budget"], submitted.json()["current_spend"]) == (maximum, 3)
+    assert {
+        (row["entity_type"], row["entity_id"]): (row["current_max_budget"], row["current_spend"])
+        for row in listed.json()["data"]
+    } == {("user", "target"): (20, 7), ("key", "target"): (30, 8), ("key", "second"): (30, 5)}
 
 
 def test_filters_and_denials_leave_budgets_unchanged() -> None:
@@ -410,9 +427,11 @@ def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pyte
     created: Final = created_resp.json()
     assert created["entity_type"] == "team_member"
     assert created["entity_id"] == "team-1:member-1"
+    assert (created["current_max_budget"], created["current_spend"]) == (None, 90.0)
 
     approved: Final = http.post(f"{path}/approve", json={"new_max_budget": 175.0})
     assert approved.status_code == 200, approved.text
+    assert (approved.json()["current_max_budget"], approved.json()["current_spend"]) == (175.0, 90.0)
     membership_row: Final = database.litellm_teammembership.rows["member-1"].model_dump()
     linked_budget_id: Final = _STRING.validate_python(membership_row["budget_id"])
     assert database.litellm_budgettable.rows[linked_budget_id].model_dump()["max_budget"] == 175.0
@@ -508,4 +527,3 @@ def test_liteadmin_card_payload_includes_requester_key_justification_and_lens_su
     assert "Peak holiday checkout traffic on EKS pods" in rendered
     assert "Lens AI Utilization: 79/100" in rendered
     assert "Approve increase" in rendered
-

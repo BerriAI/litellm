@@ -6,8 +6,6 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_BudgetIncreaseRequest" (
     "entity_id" TEXT NOT NULL,
     "requested_max_budget" DOUBLE PRECISION NOT NULL,
     "justification" TEXT NOT NULL,
-    "current_max_budget" DOUBLE PRECISION,
-    "current_spend" DOUBLE PRECISION,
     "status" TEXT NOT NULL DEFAULT 'pending_review',
     "submitted_by" TEXT NOT NULL,
     "submitted_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,

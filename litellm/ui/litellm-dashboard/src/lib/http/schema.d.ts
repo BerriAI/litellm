@@ -31600,10 +31600,6 @@ export interface components {
         };
         /** BudgetIncreaseSubmission */
         BudgetIncreaseSubmission: {
-            /** Current Max Budget */
-            current_max_budget?: number | null;
-            /** Current Spend */
-            current_spend?: number | null;
             /** Entity Id */
             entity_id: string;
             /**

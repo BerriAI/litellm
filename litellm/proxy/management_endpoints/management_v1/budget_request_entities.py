@@ -1,5 +1,6 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from uuid import uuid4
@@ -20,6 +21,9 @@ if TYPE_CHECKING:
     from litellm.router import Router
 
 EntityType: TypeAlias = Literal["user", "team", "team_member", "organization", "key"]
+_SimpleEntityType: TypeAlias = Literal["user", "team", "organization", "key"]
+_SIMPLE_ENTITY_TYPES: Final[tuple[_SimpleEntityType, ...]] = ("user", "team", "organization", "key")
+_ENTITY_ID: Final = TypeAdapter(str)
 
 
 def parse_team_member_id(entity_id: str) -> tuple[str, str]:
@@ -99,26 +103,31 @@ class _TeamMembershipRepository(PrismaTableRepository[object]):
     table_name = "litellm_teammembership"
 
 
+def _entity_table(db: "PrismaTransaction", entity_type: _SimpleEntityType) -> tuple[TableActions[object], str]:
+    match entity_type:
+        case "user":
+            return db.litellm_usertable, "user_id"
+        case "team":
+            return db.litellm_teamtable, "team_id"
+        case "organization":
+            return db.litellm_organizationtable, "organization_id"
+        case "key":
+            return db.litellm_verificationtoken, "token"
+
+
 @dataclass(frozen=True, slots=True)
 class Entity:
     type: EntityType
     id: str
 
     def table(self, db: "PrismaTransaction") -> tuple[TableActions[object], Mapping[str, object]]:
-        match self.type:
-            case "user":
-                return db.litellm_usertable, {"user_id": self.id}
-            case "team":
-                return db.litellm_teamtable, {"team_id": self.id}
-            case "team_member":
-                team_id, user_id = parse_team_member_id(self.id)
-                return _TeamMembershipRepository(TransactionDatabase(db)).table, {
-                    "user_id_team_id": {"user_id": user_id, "team_id": team_id}
-                }
-            case "organization":
-                return db.litellm_organizationtable, {"organization_id": self.id}
-            case "key":
-                return db.litellm_verificationtoken, {"token": self.id}
+        if self.type == "team_member":
+            team_id, user_id = parse_team_member_id(self.id)
+            return _TeamMembershipRepository(TransactionDatabase(db)).table, {
+                "user_id_team_id": {"user_id": user_id, "team_id": team_id}
+            }
+        table, key = _entity_table(db, self.type)
+        return table, {key: self.id}
 
     async def load(self, db: "PrismaTransaction") -> EntityRow:
         table, where = self.table(db)
@@ -126,14 +135,6 @@ class Entity:
         if row is None:
             raise HTTPException(404, "Budget entity not found")
         return EntityRow.model_validate(row)
-
-    async def current_max_budget(self, db: "PrismaTransaction", row: EntityRow) -> float | None:
-        if row.budget_id is None:
-            return row.max_budget
-        budget: Final = await db.litellm_budgettable.find_unique(where={"budget_id": row.budget_id})
-        if budget is None:
-            raise HTTPException(404, "Linked budget not found")
-        return budget.max_budget
 
     def authorize_submission(self, caller: UserAPIKeyAuth) -> None:
         if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
@@ -247,6 +248,52 @@ def _validate_autorouter(router: "Router | None", model: str, team_id: str | Non
 
 def _is_available(model: _ModelTarget, team_id: str | None) -> bool:
     return model.model_info.team_id in (None, team_id) and not model.blocked
+
+
+async def _load_entity_rows(
+    db: "PrismaTransaction", entity_type: _SimpleEntityType, entity_ids: frozenset[str]
+) -> tuple[tuple[Entity, EntityRow], ...]:
+    table, key = _entity_table(db, entity_type)
+    rows: Final = await table.find_many(where={key: {"in": sorted(entity_ids)}})
+    return tuple(
+        (Entity(entity_type, _ENTITY_ID.validate_python(getattr(row, key, None))), EntityRow.model_validate(row))
+        for row in rows
+    )
+
+
+async def _load_membership_rows(
+    db: "PrismaTransaction", entities: tuple[Entity, ...]
+) -> tuple[tuple[Entity, EntityRow], ...]:
+    pairs: Final = {entity: parse_team_member_id(entity.id) for entity in entities if entity.type == "team_member"}
+    if not pairs:
+        return ()
+    table: Final = _TeamMembershipRepository(TransactionDatabase(db)).table
+    rows: Final = await table.find_many(
+        where={"OR": [{"team_id": team_id, "user_id": user_id} for team_id, user_id in frozenset(pairs.values())]}
+    )
+    members: Final = tuple(EntityRow.model_validate(row) for row in rows)
+    by_pair: Final = {(row.team_id, row.user_id): row for row in members}
+    return tuple((entity, by_pair[pair]) for entity, pair in pairs.items() if pair in by_pair)
+
+
+async def load_current_budget_figures(
+    db: "PrismaTransaction", entities: tuple[Entity, ...]
+) -> Mapping[Entity, tuple[float | None, float]]:
+    groups: Final[tuple[tuple[_SimpleEntityType, frozenset[str]], ...]] = tuple(
+        (entity_type, frozenset(entity.id for entity in entities if entity.type == entity_type))
+        for entity_type in _SIMPLE_ENTITY_TYPES
+    )
+    batches: Final = tuple([await _load_entity_rows(db, entity_type, ids) for entity_type, ids in groups if ids])
+    rows: Final = tuple(chain.from_iterable((*batches, await _load_membership_rows(db, entities))))
+    budget_ids: Final = sorted({row.budget_id for _, row in rows if row.budget_id is not None})
+    budgets: Final = (
+        await db.litellm_budgettable.find_many(where={"budget_id": {"in": budget_ids}}) if budget_ids else ()
+    )
+    caps: Final = {budget.budget_id: budget.max_budget for budget in budgets}
+    return {
+        entity: (row.max_budget if row.budget_id is None else caps.get(row.budget_id), row.spend)
+        for entity, row in rows
+    }
 
 
 async def _update_entity(table: TableActions[object], where: Mapping[str, object], data: Mapping[str, object]) -> None:
