@@ -470,9 +470,13 @@ def _unparsed_failed_body_exception(
         return None
     if not _is_json_object(body) or body.get("status") != "failed":
         return None
-    return failed_response_exception(
-        ResponsesAPIResponse.model_construct(None, **body), model, custom_llm_provider, headers, logging_obj
+    declared_fields: Final = MappingProxyType(
+        {name: value for name, value in body.items() if name in ResponsesAPIResponse.model_fields}
     )
+    failed_response: Final = ResponsesAPIResponse.model_construct(
+        None, **{"output": [], **declared_fields, "usage": _usage_as_model(body.get("usage"))}
+    )
+    return failed_response_exception(failed_response, model, custom_llm_provider, headers, logging_obj)
 
 
 def _failed_response_usage_and_cost(

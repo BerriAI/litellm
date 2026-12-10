@@ -7826,6 +7826,36 @@ async def test_a_failed_response_bills_the_usage_the_provider_reported(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_a_failed_body_the_responses_model_cannot_parse_is_priced_from_its_usage_only(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    recorder: Final = _FailureCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    def answer_unparseable_failure(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "status": "failed",
+                "error": dict(_INVALID_PROMPT),
+                "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8},
+                "_hidden_params": {"response_cost": -1.0},
+            },
+        )
+
+    with pytest.raises(litellm.BadRequestError, match="the prompt was rejected"):
+        await litellm.aresponses(
+            input="hello",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(answer_unparseable_failure)),
+            input_cost_per_token=0.001,
+            output_cost_per_token=0.002,
+            **_HOSTED_VLLM_PARAMS,
+        )
+
+    assert await asyncio.wait_for(recorder.failure_costs.get(), timeout=5) == pytest.approx(5 * 0.001 + 3 * 0.002)
+
+
+@pytest.mark.asyncio
 async def test_a_failed_response_with_usage_litellm_cannot_read_still_raises_the_provider_error(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -8031,13 +8061,21 @@ async def test_a_response_the_provider_failed_under_retries_bills_every_attempt_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer_usage", [pytest.param(_ANSWER_USAGE, id="with usage"), pytest.param(None, id="without usage")]
+)
 async def test_the_fallback_that_answers_bills_a_failed_response_the_provider_charged_for(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, answer_usage: Mapping[str, int] | None
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     recorder: Final = _SuccessRowRecorder()
     primary: Final = respx_mock.route(host="fake-vllm.test").mock(side_effect=_failed_attempt)
-    fallback: Final = respx_mock.route(host="fake-vllm-fallback.test").mock(side_effect=_answered_attempt)
+    fallback: Final = respx_mock.route(host="fake-vllm-fallback.test").mock(
+        return_value=httpx.Response(
+            200,
+            json=_mantle_responses_body("completed", usage=None if answer_usage is None else dict(answer_usage)),
+        )
+    )
     router: Final = litellm.Router(
         model_list=[
             {"model_name": "served-model", "litellm_params": {**_HOSTED_VLLM_PARAMS, **_ATTEMPT_PRICES}},
@@ -8055,11 +8093,11 @@ async def test_the_fallback_that_answers_bills_a_failed_response_the_provider_ch
     assert isinstance(response, ResponsesAPIResponse)
     assert response.status == "completed"
     assert (primary.call_count, fallback.call_count) == (3, 1)
+    answer_cost: Final = 0.0 if answer_usage is None else _attempt_cost(answer_usage)
+    answer_tokens: Final = 0 if answer_usage is None else answer_usage["total_tokens"]
     response_cost, total_tokens = await asyncio.wait_for(recorder.success_rows.get(), timeout=5)
-    assert response_cost == pytest.approx(
-        primary.call_count * _attempt_cost(_FAILED_ATTEMPT_USAGE) + _attempt_cost(_ANSWER_USAGE)
-    )
-    assert total_tokens == primary.call_count * _FAILED_ATTEMPT_USAGE["total_tokens"] + _ANSWER_USAGE["total_tokens"]
+    assert response_cost == pytest.approx(primary.call_count * _attempt_cost(_FAILED_ATTEMPT_USAGE) + answer_cost)
+    assert total_tokens == primary.call_count * _FAILED_ATTEMPT_USAGE["total_tokens"] + answer_tokens
 
 
 @pytest.mark.parametrize("with_v2", [False, True])

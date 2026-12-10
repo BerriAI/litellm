@@ -3710,8 +3710,6 @@ class Logging(LiteLLMLoggingBaseClass):
         return combined_usage
 
     def _add_failed_attempts_spend(self, own_usage: Usage | None) -> None:
-        if own_usage is None:
-            return
         failed_attempts: Final = self._failed_attempts_owed_on_success
         if not failed_attempts:
             return
@@ -3722,7 +3720,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.failed_attempts_billed_on_success = failed_attempts
         self.model_call_details["failed_attempts_billed_on_success"] = failed_attempts
         self.model_call_details["combined_usage_object"] = BaseTokenUsageProcessor.combine_usage_objects(
-            usage_objects=[own_usage, *(usage for usage, _ in failed_attempts)]
+            usage_objects=[*(() if own_usage is None else (own_usage,)), *(usage for usage, _ in failed_attempts)]
         )
         self.model_call_details["response_cost"] = own_cost + failed_attempts_cost
         continued_partial_logged: Final = self.model_call_details.get("failure_logged_cost_billed_on_success")
