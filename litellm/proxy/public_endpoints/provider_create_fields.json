@@ -3876,6 +3876,34 @@
     "default_model_placeholder": "lyceum/z-ai/glm-5.3-flash"
   },
   {
+    "provider": "NEUROROUTERS",
+    "provider_display_name": "NeuroRouters",
+    "litellm_provider": "neurorouters",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://neurorouters.com/api/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "neurorouters/google/gemini-2.5-flash-lite"
+  },
+  {
     "provider": "Sail",
     "provider_display_name": "Sail",
     "litellm_provider": "sail",
