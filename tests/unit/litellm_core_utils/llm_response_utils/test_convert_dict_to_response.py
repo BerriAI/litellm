@@ -1561,6 +1561,23 @@ def test_convert_to_model_response_object_with_null_error_message():
     assert exc_info.value.status_code == 502
 
 
+def test_convert_to_model_response_object_with_string_error():
+    with pytest.raises(Exception, match=r"^Upstream overloaded$") as exc_info:
+        convert_to_model_response_object(
+            model_response_object=ModelResponse(),
+            response_object={"error": "Upstream overloaded"},
+            stream=False,
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+            hidden_params=None,
+            _response_headers=None,
+            convert_tool_call_to_json_mode=False,
+        )
+
+    assert exc_info.value.message == "Upstream overloaded"
+    assert exc_info.value.status_code == 422
+
+
 def test_convert_to_model_response_object_with_empty_dict_error():
     """
     Test that convert_to_model_response_object handles completely empty error dict.

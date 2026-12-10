@@ -919,6 +919,8 @@ def convert_to_model_response_object(
                     else:
                         message_str = str(error_obj["message"])
                     error_args["message"] = message_str
+            elif isinstance(error_obj, str):
+                error_args["message"] = error_obj
             raised_exception: Final = Exception(error_args["message"])
             setattr(raised_exception, "status_code", error_args["status_code"])
             setattr(raised_exception, "message", error_args["message"])
