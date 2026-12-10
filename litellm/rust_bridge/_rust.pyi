@@ -2303,8 +2303,19 @@ class DatabaseEndpoint:
         client_identity: NativeClientIdentity | None = None,
     ) -> Future[DatabaseEndpoint]: ...
 
-def quaint_url(url: str, setting: str, resolve_root_cert: Callable[[str, str, int], str]) -> str: ...
+def quaint_url(
+    url: str,
+    setting: str,
+    resolve_root_cert: Callable[[str, str, int], str],
+    *,
+    over: Sequence[tuple[str, str]] = ...,
+    under: Sequence[tuple[str, str]] = ...,
+    statement_timeout: float | None = None,
+    lock_timeout: float | None = None,
+    idle_in_transaction_session_timeout: float | None = None,
+) -> str: ...
 def libpq_url(url: str) -> str: ...
+
 @final
 class PgBouncerConfig:
     @property

@@ -6,7 +6,6 @@ import json
 import logging.config
 import os
 import random
-import re
 import subprocess
 import sys
 import urllib.parse as urlparse
@@ -131,77 +130,11 @@ class DatabaseTimeoutSettings(LiteLLMBaseModel):
     database_idle_in_transaction_session_timeout: float | None = None
 
 
-def _pg_options_with_timeouts(
-    existing_options: str,
-    statement_timeout: float | None,
-    lock_timeout: float | None,
-    idle_in_transaction_session_timeout: float | None = None,
-) -> str:
-    """Return the Postgres ``options`` value carrying the configured timeouts.
-
-    Prisma has no URL parameter for `statement_timeout` / `lock_timeout`; they are
-    server settings delivered through the standard libpq ``options`` parameter as
-    ``-c <name>=<value>``. Values arrive in seconds (matching the sibling
-    ``database_*_timeout`` settings) and are emitted as integer milliseconds,
-    which is the unit Postgres assumes for a unit-less value.
-
-    Both settings are bounds on how long a single statement may hold its locks.
-    Without them a batch that outlives the Prisma client's HTTP read timeout keeps
-    running server side, holding row locks for as long as the database takes,
-    while the client has already given up; every later flush queues behind it.
-    The query engine's own transaction timeout cannot end that wait, because it
-    cannot interrupt a statement that is already executing.
-
-    Any ``options`` the operator already pinned on the URL is preserved, and a
-    setting they pinned there wins over the configured one. Postgres applies the
-    last occurrence of a setting, so a pinned one is honoured by not appending
-    ours at all; it is matched in every spelling the backend accepts
-    (``-c name=``, ``-cname=``, ``--name=``). The result is applied to
-    ``DATABASE_URL`` only, never ``DIRECT_URL``: that one serves migrations,
-    which legitimately run long and must not be cancelled mid-way.
-    """
-    configured: Final = tuple(
-        f"-c {name}={int(seconds * 1000)}"
-        for name, seconds in (
-            ("statement_timeout", statement_timeout),
-            ("lock_timeout", lock_timeout),
-            ("idle_in_transaction_session_timeout", idle_in_transaction_session_timeout),
-        )
-        if seconds is not None and not re.search(rf"(?:-c\s*|--){re.escape(name)}=", existing_options)
-    )
-    return " ".join(part for part in (existing_options, *configured) if part)
-
-
 def _url_query_value(url: str | None, key: str) -> str:
     """Return a single query-param value already present on ``url``, else ""."""
     if not isinstance(url, str) or url == "":
         return ""
     return next(iter(urlparse.parse_qs(urlparse.urlparse(url).query).get(key) or ()), "")
-
-
-def _with_query_value(url: str, key: str, value: str) -> str:
-    """Return ``url`` with a single query param replaced by ``value``."""
-    parsed: Final = urlparse.urlparse(url)
-    pairs: Final = tuple((k, v) for k, v in urlparse.parse_qsl(parsed.query) if k != key) + ((key, value),)
-    return urlparse.urlunparse(parsed._replace(query=urlparse.urlencode(pairs)))
-
-
-def append_query_params(url: str | None, params: dict) -> str:
-    from litellm._logging import verbose_proxy_logger
-
-    verbose_proxy_logger.debug("url: %s", url)
-    verbose_proxy_logger.debug("params: %s", params)
-    if not isinstance(url, str) or url == "":
-        # Preserve previous startup behavior when DATABASE_URL is absent.
-        # Returning an empty string avoids urlparse type errors in test/dev flows.
-        verbose_proxy_logger.warning("append_query_params received empty or non-string URL, returning empty string")
-        return ""
-    parsed_url: Final = urlparse.urlparse(url)
-    parsed_query: Final = urlparse.parse_qs(parsed_url.query)
-    parsed_query.update(params)
-    encoded_query: Final = urlparse.urlencode(parsed_query, doseq=True)
-    modified_url: Final = urlparse.urlunparse(parsed_url._replace(query=encoded_query))
-    return modified_url
 
 
 def resolve_v2_migration_resolver(*, use_legacy_flag: bool, env_value: str | None) -> bool:
@@ -1884,7 +1817,7 @@ def run_server(
             )
             from litellm.proxy.db.db_url_settings import (
                 DISABLE_PREPARED_STATEMENTS_ENV_VAR,
-                add_missing_query_params,
+                SessionTimeouts,
                 idle_lifetime_params,
                 postgres_connection_budget_message,
                 prisma_default_params,
@@ -1961,54 +1894,36 @@ def run_server(
             prisma_url_params: Final = writer_budget.prisma_params(connection_url_params)
             lifetime_params: Final = idle_lifetime_params(general_settings.get("database_max_idle_connection_lifetime"))
             prisma_defaults: Final = prisma_default_params(lifetime_params, writer_budget.rust)
+            session_timeouts: Final = SessionTimeouts(
+                statement_timeout=db_statement_timeout,
+                lock_timeout=db_lock_timeout,
+                idle_in_transaction_session_timeout=db_idle_in_transaction_timeout,
+            )
             if os.getenv("DATABASE_URL", None) is not None:
                 database_url = get_secret("DATABASE_URL", default_value=None)
-                resolved_url: Final[str | None] = str(database_url) if database_url else None
-                pg_options: Final[str] = _pg_options_with_timeouts(
-                    _url_query_value(resolved_url, "options"),
-                    db_statement_timeout,
-                    db_lock_timeout,
-                    db_idle_in_transaction_timeout,
+                os.environ["DATABASE_URL"] = (
+                    translate_libpq_ssl_params(
+                        str(database_url),
+                        "DATABASE_URL",
+                        over=prisma_url_params,
+                        under=prisma_defaults,
+                        session_timeouts=session_timeouts,
+                    )
+                    if database_url
+                    else ""
                 )
-                writer_url: Final = (
-                    _with_query_value(resolved_url, "options", pg_options)
-                    if resolved_url and pg_options
-                    else resolved_url
-                )
-                modified_url = append_query_params(
-                    writer_url,
-                    dict(prisma_url_params),
-                )
-                os.environ["DATABASE_URL"] = translate_libpq_ssl_params(
-                    add_missing_query_params(modified_url, prisma_defaults), "DATABASE_URL"
-                )
-            if os.getenv("DIRECT_URL", None) is not None:
-                database_url = os.getenv("DIRECT_URL")
-                modified_url = append_query_params(database_url, connection_url_params)
+            direct_url: Final = os.getenv("DIRECT_URL")
+            if direct_url is not None:
                 os.environ["DIRECT_URL"] = translate_libpq_ssl_params(
-                    add_missing_query_params(modified_url, lifetime_params), "DIRECT_URL"
+                    direct_url, "DIRECT_URL", over=connection_url_params, under=lifetime_params
                 )
             if read_replica_url and reader_budget is not None:
-                reader_options: Final[str] = _pg_options_with_timeouts(
-                    _url_query_value(read_replica_url, "options"),
-                    db_statement_timeout,
-                    db_lock_timeout,
-                    db_idle_in_transaction_timeout,
-                )
-                reader_url: Final = (
-                    _with_query_value(read_replica_url, "options", reader_options)
-                    if reader_options
-                    else read_replica_url
-                )
                 os.environ["DATABASE_URL_READ_REPLICA"] = translate_libpq_ssl_params(
-                    add_missing_query_params(
-                        add_missing_query_params(
-                            _with_query_value(reader_url, "connection_limit", str(reader_budget.python)),
-                            reader_shareable_params(prisma_url_params),
-                        ),
-                        prisma_defaults,
-                    ),
+                    read_replica_url,
                     "DATABASE_URL_READ_REPLICA",
+                    over=MappingProxyType({"connection_limit": reader_budget.python}),
+                    under=MappingProxyType({**reader_shareable_params(prisma_url_params), **prisma_defaults}),
+                    session_timeouts=session_timeouts,
                 )
             print_startup_message(
                 postgres_connection_budget_message(

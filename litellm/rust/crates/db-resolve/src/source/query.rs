@@ -154,6 +154,36 @@ impl Query {
             .map(|(_, value)| value.as_str())
     }
 
+    /// `value` in place of the first `name` pair, dropping any later ones, or appended when the url has none.
+    pub(crate) fn over(self, name: &str, value: &str) -> Self {
+        let Some(first) = self.0.iter().position(|(written, _)| written == name) else {
+            return self.under(name, value);
+        };
+        Self(
+            self.0
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, (written, kept))| match index == first {
+                    true => Some((written, value.to_owned())),
+                    false => (written != name).then_some((written, kept)),
+                })
+                .collect(),
+        )
+    }
+
+    /// `value` appended unless the url already names `name`, even with an empty value.
+    pub(crate) fn under(self, name: &str, value: &str) -> Self {
+        if self.0.iter().any(|(written, _)| written == name) {
+            return self;
+        }
+        Self(
+            self.0
+                .into_iter()
+                .chain(std::iter::once((name.to_owned(), value.to_owned())))
+                .collect(),
+        )
+    }
+
     pub(crate) fn ssl_mode(&self) -> SslModeText {
         let text = self.get(Key::LibpqSslmode).or(self.get(Key::Sslmode));
         text.map_or(SslModeText::Prefer, |text| {

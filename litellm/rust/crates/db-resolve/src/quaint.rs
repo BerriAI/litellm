@@ -6,10 +6,65 @@
 use std::fmt;
 
 use crate::{
+    endpoint::{Rule, fold, setting},
     render,
-    source::{Authority, DEFAULT_PORT, DatabaseUrl, Key, SslModeText},
+    source::{Authority, DEFAULT_PORT, DatabaseUrl, Key, Query, SslModeText},
     tls::{Requested, SslAccept, Tls},
 };
+
+/// What a host sets on the url Prisma connects with: pairs over or under what the url pins, and the server
+/// timeouts `options` carries unless the url already sets them, in milliseconds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Overlay {
+    pub pairs: Vec<(String, Rule<String>)>,
+    pub session_timeouts: Vec<(&'static str, i64)>,
+}
+
+impl Overlay {
+    fn apply(&self, url: &DatabaseUrl) -> DatabaseUrl {
+        let query = self
+            .pairs
+            .iter()
+            .fold(url.query.clone(), |query, (name, rule)| match rule {
+                Rule::OverUrl(value) => query.over(name, value),
+                Rule::UnderUrl(value) => query.under(name, value),
+            });
+        DatabaseUrl::from_fields(
+            url.setting,
+            url.authority.clone(),
+            with_session_timeouts(query, &self.session_timeouts),
+        )
+    }
+}
+
+/// Postgres applies the last `-c` for a setting, so one the url pins in any spelling the backend accepts is
+/// left alone rather than overridden.
+fn with_session_timeouts(query: Query, timeouts: &[(&'static str, i64)]) -> Query {
+    let pinned = query.get(Key::Options).unwrap_or_default().to_owned();
+    let named: Vec<String> = shlex::split(&pinned)
+        .map(|tokens| {
+            fold(&tokens)
+                .iter()
+                .filter_map(|token| setting(token))
+                .map(|(name, _)| name)
+                .collect()
+        })
+        .unwrap_or_default();
+    let added: Vec<String> = timeouts
+        .iter()
+        .filter(|(name, _)| !named.iter().any(|set| set == name))
+        .map(|(name, milliseconds)| format!("-c {name}={milliseconds}"))
+        .collect();
+    if added.is_empty() {
+        return query;
+    }
+    let options = std::iter::once(pinned)
+        .filter(|pinned| !pinned.is_empty())
+        .chain(added)
+        .collect::<Vec<_>>()
+        .join(" ");
+    query.over(Key::Options.into(), &options)
+}
 
 /// A CA file the url names, and the server a host narrows it down against.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,8 +145,10 @@ impl Unpinned {
 /// A url that asks for no libpq verification keeps its pairs as written. Otherwise every `verify-*` mode
 /// becomes `require`, every `sslrootcert` becomes an `sslcert` unless the url pins one, `sslaccept=strict` is
 /// added unless the url pins an `sslaccept`, and each `sslmode=verify-ca` is kept as
-/// `libpq_sslmode=verify-ca`. Every other pair is kept as it is.
-pub fn connect_options(url: &DatabaseUrl) -> Unpinned {
+/// `libpq_sslmode=verify-ca`. Every other pair is kept as it is. `overlay` applies first, so a TLS key it adds
+/// is rewritten like one the url wrote.
+pub fn connect_options(url: &DatabaseUrl, overlay: &Overlay) -> Unpinned {
+    let url = &overlay.apply(url);
     let query = &url.query;
     let names = |key: Key| query.pairs().any(|(name, _)| name.parse() == Ok(key));
     let pairs = query
@@ -180,11 +237,15 @@ mod tests {
     use rstest::rstest;
     use url::{Position, Url, form_urlencoded};
 
-    use super::{RootCert, Unpinned};
-    use crate::{DatabaseUrl, Setting, source::Query, tls::Requested};
+    use super::{Overlay, RootCert, Unpinned};
+    use crate::{DatabaseUrl, Rule, Setting, source::Query, tls::Requested};
 
     fn connect_options(url: &str) -> Unpinned {
-        super::connect_options(&DatabaseUrl::parse(Setting::DatabaseUrl, url).unwrap())
+        overlaid(url, &Overlay::default())
+    }
+
+    fn overlaid(url: &str, overlay: &Overlay) -> Unpinned {
+        super::connect_options(&DatabaseUrl::parse(Setting::DatabaseUrl, url).unwrap(), overlay)
     }
 
     fn rendered(url: &str) -> String {
@@ -387,6 +448,87 @@ mod tests {
                 .all(|(key, value)| key != "sslrootcert"
                     && !(key == "sslmode" && value.starts_with("verify-"))),
             "{rendered}"
+        );
+    }
+
+    fn pairs(rules: &[(&str, Rule<&str>)]) -> Overlay {
+        Overlay {
+            pairs: rules
+                .iter()
+                .map(|(name, rule)| {
+                    let rule = match rule {
+                        Rule::OverUrl(value) => Rule::OverUrl((*value).to_owned()),
+                        Rule::UnderUrl(value) => Rule::UnderUrl((*value).to_owned()),
+                    };
+                    ((*name).to_owned(), rule)
+                })
+                .collect(),
+            session_timeouts: Vec::new(),
+        }
+    }
+
+    fn render(url: &str, overlay: &Overlay) -> String {
+        let rewrite = overlaid(url, overlay);
+        let sslcerts = vec!["/pinned.pem".to_owned(); rewrite.root_certs.len()];
+        rewrite.pin(sslcerts).to_string()
+    }
+
+    #[rstest]
+    #[case::over_replaces_the_first_and_drops_the_rest(
+        "?connection_limit=3&schema=s&connection_limit=4",
+        &[("connection_limit", Rule::OverUrl("7"))],
+        "?connection_limit=7&schema=s"
+    )]
+    #[case::over_appends_a_missing_key("?schema=s", &[("pool_timeout", Rule::OverUrl("30"))], "?schema=s&pool_timeout=30")]
+    #[case::under_keeps_a_pinned_value(
+        "?max_idle_connection_lifetime=5",
+        &[("max_idle_connection_lifetime", Rule::UnderUrl("60"))],
+        "?max_idle_connection_lifetime=5"
+    )]
+    #[case::under_keeps_a_pinned_empty_value("?pgbouncer=", &[("pgbouncer", Rule::UnderUrl("true"))], "?pgbouncer=")]
+    #[case::under_appends_a_missing_key("", &[("pgbouncer", Rule::UnderUrl("true"))], "?pgbouncer=true")]
+    #[case::rules_apply_in_order(
+        "",
+        &[("connection_limit", Rule::OverUrl("7")), ("connection_limit", Rule::UnderUrl("9"))],
+        "?connection_limit=7"
+    )]
+    #[case::an_added_tls_key_is_rewritten_for_quaint(
+        "?sslrootcert=/ca.pem",
+        &[("sslmode", Rule::UnderUrl("verify-full"))],
+        "?sslmode=require&sslcert=%2Fpinned.pem&sslaccept=strict"
+    )]
+    fn pairs_meet_the_url_by_their_rule(
+        #[case] query: &str,
+        #[case] rules: &[(&str, Rule<&str>)],
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            render(&format!("{BASE}{query}"), &pairs(rules)),
+            format!("{BASE}{expected}")
+        );
+    }
+
+    #[rstest]
+    #[case::none_pinned("", "?options=-c%20statement_timeout%3D1500%20-c%20lock_timeout%3D200")]
+    #[case::kept_after_pinned_options(
+        "?options=-c%20search_path%3Dllm",
+        "?options=-c%20search_path%3Dllm%20-c%20statement_timeout%3D1500%20-c%20lock_timeout%3D200"
+    )]
+    #[case::a_spaced_pin_wins("?options=-c%20lock_timeout%3D9", "?options=-c%20lock_timeout%3D9%20-c%20statement_timeout%3D1500")]
+    #[case::a_joined_pin_wins("?options=-clock_timeout%3D9", "?options=-clock_timeout%3D9%20-c%20statement_timeout%3D1500")]
+    #[case::a_long_pin_wins("?options=--lock_timeout%3D9", "?options=--lock_timeout%3D9%20-c%20statement_timeout%3D1500")]
+    #[case::every_one_pinned(
+        "?options=-c%20statement_timeout%3D1%20-c%20lock_timeout%3D2",
+        "?options=-c%20statement_timeout%3D1%20-c%20lock_timeout%3D2"
+    )]
+    fn session_timeouts_ride_in_options_unless_pinned(#[case] query: &str, #[case] expected: &str) {
+        let overlay = Overlay {
+            pairs: Vec::new(),
+            session_timeouts: vec![("statement_timeout", 1500), ("lock_timeout", 200)],
+        };
+        assert_eq!(
+            render(&format!("{BASE}{query}"), &overlay),
+            format!("{BASE}{expected}")
         );
     }
 }

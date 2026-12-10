@@ -28,7 +28,7 @@ from tests._master_key import MASTER_KEY
 @pytest.fixture
 def prisma_client():
     from litellm.proxy import proxy_server
-    from litellm.proxy.proxy_cli import append_query_params
+    from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
     from litellm.proxy.utils import PrismaClient
 
     params = {"connection_limit": 100, "pool_timeout": 60}
@@ -36,7 +36,7 @@ def prisma_client():
     if database_url is None:
         pytest.skip("DATABASE_URL not set")
 
-    modified_url = append_query_params(database_url, params)
+    modified_url = translate_libpq_ssl_params(database_url or "", "DATABASE_URL", over=params)
     os.environ["DATABASE_URL"] = modified_url
 
     user_api_key_cache = DualCache()
