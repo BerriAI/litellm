@@ -2069,23 +2069,9 @@ class CustomStreamWrapper:
             print_verbose(f"completion obj content: {completion_obj['content']}")
             if response_obj["is_finished"]:
                 self.received_finish_reason = response_obj["finish_reason"]
-            if "usage" in response_obj is not None:
-                _codestral_usage: Final = require_attributes(
-                    _DECODED_JSON.validate_python(response_obj["usage"]),
-                    _TokenTotalsLike,
-                    "prompt_tokens",
-                    "completion_tokens",
-                    "total_tokens",
-                )
-                setattr(
-                    model_response,
-                    "usage",
-                    litellm.Usage(
-                        prompt_tokens=_codestral_usage.prompt_tokens,
-                        completion_tokens=_codestral_usage.completion_tokens,
-                        total_tokens=_codestral_usage.total_tokens,
-                    ),
-                )
+            codestral_usage: Final = response_obj.get("usage")
+            if isinstance(codestral_usage, litellm.Usage):
+                setattr(model_response, "usage", codestral_usage)
         elif self.custom_llm_provider == "azure_text":
             response_obj = self.handle_azure_text_completion_chunk(chunk)
             completion_obj["content"] = response_obj["text"]

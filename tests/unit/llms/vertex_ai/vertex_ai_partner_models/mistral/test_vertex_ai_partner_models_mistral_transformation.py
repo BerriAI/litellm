@@ -1,5 +1,6 @@
 import base64
 import copy
+import json
 import re
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
@@ -420,3 +421,40 @@ def test_mistral_chat_sends_a_list_with_a_non_text_part_the_way_the_mistral_api_
     assert vertex_config.transform_messages(
         messages=copy.deepcopy(messages), model="mistral-medium-3"
     ) == mistral_config.transform_messages(messages=copy.deepcopy(messages), model="mistral-medium-3")
+
+
+_STREAMED_USAGE: Final = MappingProxyType(
+    {"prompt_tokens": 1500, "completion_tokens": 7, "total_tokens": 1507, "prompt_tokens_details": {"cached_tokens": 1400}}
+)
+
+
+def _codestral_fim_stream_body() -> bytes:
+    chunks: Final = (
+        {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "codestral-2",
+         "choices": [{"index": 0, "delta": {"role": "assistant", "content": "a + b"}, "finish_reason": None}]},
+        {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "codestral-2",
+         "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}], "usage": dict(_STREAMED_USAGE)},
+    )
+    events: Final = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+    return f"{events}data: [DONE]\n\n".encode()
+
+
+def test_codestral_fim_stream_reports_the_usage_vertex_sends(monkeypatch: pytest.MonkeyPatch):
+    transport: Final = httpx.MockTransport(lambda request: httpx.Response(200, content=_codestral_fim_stream_body()))
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=transport)))
+    with patch.object(
+        litellm.main.vertex_partner_models_chat_completion, "_ensure_access_token", return_value=("token", "proj")
+    ):
+        stream: Final = litellm.text_completion(
+            model="vertex_ai/codestral-2",
+            prompt="def add(a, b):",
+            vertex_location="us-central1",
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        assert isinstance(stream, litellm.TextCompletionStreamWrapper)
+        usage: Final = list(stream)[-1].usage
+
+    assert isinstance(usage, litellm.Usage)
+    assert usage.prompt_tokens_details is not None
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.prompt_tokens_details.cached_tokens) == (1500, 7, 1400)

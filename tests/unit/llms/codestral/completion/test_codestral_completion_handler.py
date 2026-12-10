@@ -1,4 +1,7 @@
+import asyncio
 import json
+import queue
+from collections.abc import Mapping
 from typing import Final
 
 import httpx
@@ -6,6 +9,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 
 _LINE_SEPARATED_TEXT: Final = "before\u2028between\u2029after"
 
@@ -22,8 +26,8 @@ def _fim_stream_body(text: str) -> bytes:
 
 
 async def _fim_stream(sync_stream: bool, stream_options: dict[str, bool] | None) -> litellm.TextCompletionStreamWrapper:
-    if sync_stream:
-        response = litellm.text_completion(
+    response: Final = (
+        litellm.text_completion(
             model="text-completion-codestral/codestral-latest",
             prompt="def f(",
             stream=True,
@@ -31,8 +35,8 @@ async def _fim_stream(sync_stream: bool, stream_options: dict[str, bool] | None)
             api_key="codestral-key",
             max_retries=0,
         )
-    else:
-        response = await litellm.atext_completion(
+        if sync_stream
+        else await litellm.atext_completion(
             model="text-completion-codestral/codestral-latest",
             prompt="def f(",
             stream=True,
@@ -40,6 +44,7 @@ async def _fim_stream(sync_stream: bool, stream_options: dict[str, bool] | None)
             api_key="codestral-key",
             max_retries=0,
         )
+    )
     assert isinstance(response, litellm.TextCompletionStreamWrapper)
     return response
 
@@ -74,7 +79,7 @@ async def test_fim_stream_keeps_unicode_line_separators_inside_a_delta(
 _USAGE: Final = {"prompt_tokens": 1500, "completion_tokens": 7, "total_tokens": 1507}
 
 
-def _fim_stream_body_with_usage(usage_on_own_chunk: bool) -> bytes:
+def _fim_stream_body_with_usage(usage_on_own_chunk: bool, usage: Mapping[str, object] = _USAGE) -> bytes:
     final: Final[dict[str, object]] = {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "codestral-latest",
                                        "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}]}
     chunks: Final[tuple[dict[str, object], ...]] = (
@@ -82,9 +87,9 @@ def _fim_stream_body_with_usage(usage_on_own_chunk: bool) -> bytes:
          "choices": [{"index": 0, "delta": {"role": "assistant", "content": "return 1"}, "finish_reason": None}]},
         *(
             (final, {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "codestral-latest",
-                     "choices": [], "usage": _USAGE})
+                     "choices": [], "usage": usage})
             if usage_on_own_chunk
-            else ({**final, "usage": _USAGE},)
+            else ({**final, "usage": usage},)
         ),
     )
     events: Final = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
@@ -111,3 +116,64 @@ async def test_fim_stream_reports_the_usage_mistral_sends(
     )
 
     assert (await _streamed_usage(sync_stream))[-1] == (1500, 7)
+
+
+_CACHED_USAGE: Final = {**_USAGE, "prompt_tokens_details": {"cached_tokens": 1400}}
+
+
+class _LoggedCosts(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: Final = queue.Queue[object]()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.costs.put(kwargs["response_cost"])
+
+
+def _fim_reply_with_cached_usage(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream"):
+        return httpx.Response(200, content=_fim_stream_body_with_usage(usage_on_own_chunk=False, usage=_CACHED_USAGE))
+    return httpx.Response(
+        200,
+        json={"id": "c1", "object": "chat.completion", "created": 1, "model": "codestral-latest",
+              "choices": [{"index": 0, "message": {"role": "assistant", "content": "return 1"}, "finish_reason": "stop"}],
+              "usage": _CACHED_USAGE},
+    )
+
+
+async def _logged_cost(capture: _LoggedCosts, stream: bool) -> object:
+    response: Final = await litellm.atext_completion(
+        model="text-completion-codestral/codestral-latest",
+        prompt="def f(",
+        stream=stream,
+        api_key="codestral-key",
+        max_retries=0,
+    )
+    if isinstance(response, litellm.TextCompletionStreamWrapper):
+        _ = [chunk async for chunk in response]
+    return await asyncio.to_thread(capture.costs.get, timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_fim_stream_bills_cached_prompt_tokens_like_the_non_streamed_request(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://codestral.mistral.ai/v1/fim/completions").mock(side_effect=_fim_reply_with_cached_usage)
+
+    streamed_chunks: Final = await _fim_stream_chunks(sync_stream=False, stream_options={"include_usage": True})
+    streamed_usage: Final = streamed_chunks[-1].usage
+
+    assert isinstance(streamed_usage, litellm.Usage)
+    assert streamed_usage.prompt_tokens_details is not None
+    assert streamed_usage.prompt_tokens_details.cached_tokens == 1400
+
+    capture: Final = _LoggedCosts()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    streamed_cost: Final = await _logged_cost(capture, stream=True)
+    non_streamed_cost: Final = await _logged_cost(capture, stream=False)
+
+    assert isinstance(non_streamed_cost, float) and non_streamed_cost > 0
+    assert streamed_cost == pytest.approx(non_streamed_cost)
