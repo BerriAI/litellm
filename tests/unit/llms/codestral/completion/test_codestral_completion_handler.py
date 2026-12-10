@@ -121,9 +121,16 @@ async def test_fim_stream_reports_the_usage_mistral_sends(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "usage", [{}, {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}], ids=["empty", "null"]
+    "usage",
+    [
+        {},
+        {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None},
+        {"prompt_tokens": None, "completion_tokens": 7, "total_tokens": None},
+        {"service_tier": "standard"},
+    ],
+    ids=["empty", "null", "partly-null", "no-counts"],
 )
-async def test_fim_stream_keeps_the_token_estimate_when_the_server_sends_usage_without_counts(
+async def test_fim_stream_keeps_the_token_estimate_when_the_server_sends_usage_missing_a_count(
     usage: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)

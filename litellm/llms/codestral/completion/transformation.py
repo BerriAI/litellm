@@ -12,6 +12,7 @@ from litellm.llms.openai.completion.transformation import OpenAITextCompletionCo
 from litellm.types.llms.databricks import GenericStreamingChunk
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_REQUIRED_COUNTS: Final = ("prompt_tokens", "completion_tokens")
 
 
 class _StreamChunkFields(TypedDict, total=False, extra_items=object):
@@ -19,11 +20,9 @@ class _StreamChunkFields(TypedDict, total=False, extra_items=object):
 
 
 def _with_usage(chunk: GenericStreamingChunk, usage_fields: Mapping[str, object] | None) -> GenericStreamingChunk:
-    if usage_fields is None:
+    if usage_fields is None or any(usage_fields.get(count) is None for count in _REQUIRED_COUNTS):
         return chunk
     reported: Final = MappingProxyType({key: value for key, value in usage_fields.items() if value is not None})
-    if not reported:
-        return chunk
     with_usage: Final[GenericStreamingChunk] = {
         **chunk,
         "usage": litellm.Usage(**_StreamChunkFields(**keyword_arguments(reported, litellm.Usage))),
