@@ -66,9 +66,10 @@ _SHARE_DESCRIPTION: Final = (
     "Change who can open an artifact page you published, without sending the page again. The link stays the "
     "same. Use this when the user asks to share a page with their team, with everyone, or with particular "
     "people, or to stop sharing it. add_users and remove_users change the invited people one at a time and "
-    "leave everyone else as they are. Name each person by email address or user ID. Part of either works when "
-    "it matches exactly one person. When a name matches several people nothing is changed and the matches are "
-    "returned, so ask the user which one they meant."
+    "leave everyone else as they are. Name each person by their exact email address or user ID. When you only "
+    "have a name, pass it: nothing is changed, and you get back the people it could be. Ask the user which "
+    "person they mean before calling again with that person's email address or user ID, and never pick one "
+    "yourself."
 )
 
 
@@ -139,8 +140,10 @@ _ARTIFACT_TOOLS: Final = (
                 _TARGET: _TARGET_SCHEMA,
                 "artifact_id": {"type": "string", "description": "The page to change, from when it was published."},
                 "visibility": _VISIBILITY_SCHEMA,
-                "add_users": _people_schema("People to invite, each by email address or user ID."),
-                "remove_users": _people_schema("Invited people who should no longer open the page."),
+                "add_users": _people_schema("People to invite, each by exact email address or user ID."),
+                "remove_users": _people_schema(
+                    "Invited people who should no longer open the page, each by exact email address or user ID."
+                ),
             },
             "required": [_TARGET, "artifact_id"],
         },

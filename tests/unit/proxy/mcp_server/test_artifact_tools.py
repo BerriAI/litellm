@@ -583,8 +583,9 @@ async def test_share_with_a_name_that_could_be_several_people_changes_nothing_an
 
     assert (result.is_error, _text(result)) == (
         True,
-        "Nothing was changed. '@example.com' matches several people: Guest@Example.com (user ID guest), "
-        "mate@example.com (user ID mate), out@example.com (user ID out). Use one person's email address or user ID.",
+        "Nothing was changed. '@example.com' is not an exact email address or user ID. It could be "
+        "Guest@Example.com (user ID guest), mate@example.com (user ID mate), out@example.com (user ID out). "
+        "Ask the user which person they mean, then call again with that person's exact email address or user ID.",
     )
     row = prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
     assert (row.visibility, _invited(prisma, published["artifact_id"])) == ("private", ["guest"])
@@ -635,6 +636,22 @@ async def test_a_post_mcp_call_guardrail_that_blocks_a_share_leaves_the_sharing_
 
     row = prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
     assert (row.visibility, _invited(prisma, published["artifact_id"])) == ("private", ["guest"])
+
+
+@pytest.mark.asyncio
+async def test_share_with_a_first_name_alone_shares_with_nobody_even_when_it_could_only_be_one_person(prisma):
+    published = await _publish()
+
+    guessed = await _share(OWNER_KEY, published["artifact_id"], add_users=["gue"])
+    confirmed = await _share(OWNER_KEY, published["artifact_id"], add_users=["guest@example.com"])
+
+    assert (guessed.is_error, _text(guessed)) == (
+        True,
+        "Nothing was changed. 'gue' is not an exact email address or user ID. It could be Guest@Example.com "
+        "(user ID guest). Ask the user which person they mean, then call again with that person's exact email "
+        "address or user ID.",
+    )
+    assert (confirmed.is_error, _invited(prisma, published["artifact_id"])) == (False, ["guest"])
 
 
 @pytest.mark.asyncio
@@ -1030,12 +1047,17 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
 
     assert global_mcp_server_manager.guardrails_for_tool_call(ARTIFACTS_MCP_ID, LIST_ARTIFACTS_TOOL_NAME) == ()
     assert global_mcp_server_manager.guardrails_for_tool_call(ARTIFACTS_MCP_NAME, LIST_ARTIFACTS_TOOL_NAME) == ()
-    assert global_mcp_server_manager.server_exposes_tool(server, f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}") is True
+    assert (
+        global_mcp_server_manager.server_exposes_tool(server, f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}")
+        is True
+    )
 
     caller = UserAPIKeyAuth(user_id="owner", api_key="k-owner")
     page = await global_mcp_server_manager.get_tools_page(server, user_api_key_auth=caller)
     assert len(page.tools) == 4
-    resolved = global_mcp_server_manager.get_mcp_server_from_tool_name(f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}")
+    resolved = global_mcp_server_manager.get_mcp_server_from_tool_name(
+        f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}"
+    )
     assert resolved is not None
     assert resolved.server_id == ARTIFACTS_MCP_ID
 

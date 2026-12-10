@@ -212,8 +212,8 @@ class FakeUISettings:
 
 class FakeTransaction:
     """A transaction on the same tables. Of the raw queries the service sends, the two that lock a row let the
-    other request land first, one says which people a name could mean among those the inviter may invite, and
-    the last says which of these users the inviter may invite."""
+    other request land first, two say whose exact email address or user id a name is, or whose it is part of,
+    among those the inviter may invite, and the last says which of these users the inviter may invite."""
 
     def __init__(self, artifacts: FakeArtifacts, users: dict[str, dict[str, object]]) -> None:
         self.litellm_artifacttable = artifacts
@@ -225,20 +225,21 @@ class FakeTransaction:
     async def __aexit__(self, *_: object) -> bool:
         return False
 
-    def _matching(self, pattern: str, inviter: str | None, name: str, asker: str, limit: int) -> list[dict]:
+    def _named(self, exactly: bool, name: str, inviter: str | None, asker: str, limit: int) -> list[dict]:
+        def is_named(user_id: str, email: str | None) -> bool:
+            if exactly:
+                return name == user_id or name.lower() == (email or "").lower()
+            return ilike(user_id, name) or ilike(email, name)
+
         orgs = set(self.users.get(inviter or "", {}).get("orgs", ()))
-        matched = [
-            {
-                "user_id": user_id,
-                "user_email": user.get("user_email"),
-                "exact": name.casefold() in _handles(user_id, user),
-            }
+        named = [
+            {"user_id": user_id, "user_email": user.get("user_email")}
             for user_id, user in self.users.items()
             if user_id != asker
-            and (ilike(user_id, pattern) or ilike(user.get("user_email"), pattern))
+            and is_named(user_id, user.get("user_email"))
             and (inviter is None or orgs & set(user.get("orgs", ())))
         ]
-        return sorted(matched, key=lambda row: (not row["exact"], row["user_id"]))[:limit]
+        return sorted(named, key=lambda row: row["user_id"])[:limit]
 
     async def query_raw(self, query: str, *parameters: object) -> list[dict[str, object]]:
         if "FOR NO KEY UPDATE" in query:
@@ -248,8 +249,8 @@ class FakeTransaction:
             await self.litellm_artifacttable.land_the_other_request()
             row = self.litellm_artifacttable.rows.get(parameters[0])
             return [] if row is None else [{"storage_url": row.storage_url, "updated_at": row.updated_at}]
-        if "ILIKE" in query:
-            return self._matching(*parameters)
+        if "LIMIT" in query:
+            return self._named("ILIKE" not in query, *parameters)
         user_ids, inviter = parameters
         orgs = set(self.users.get(inviter or "", {}).get("orgs", ()))
         return [
@@ -257,10 +258,6 @@ class FakeTransaction:
             for user_id in user_ids
             if user_id in self.users and (inviter is None or orgs & set(self.users[user_id].get("orgs", ())))
         ]
-
-
-def _handles(user_id: str, user: Mapping[str, object]) -> tuple[str, str]:
-    return user_id.casefold(), str(user.get("user_email") or "").casefold()
 
 
 def fake_prisma(users: Mapping[str, Mapping[str, object]] | None = None) -> SimpleNamespace:

@@ -801,6 +801,7 @@ PEOPLE: Final = {
     "u-7": {"user_email": "Sam.Lee@Example.com"},
     "no-email": {},
 }
+ASK: Final = "Ask the user which person they mean, then call again with that person's exact email address or user ID."
 
 
 async def _share(
@@ -854,7 +855,7 @@ async def test_removing_a_person_closes_the_page_for_them_and_nobody_else():
     prisma = fake_prisma()
     published = await _publish(prisma, share_with=["guest", "mate"])
 
-    shared = await _share(prisma, published.artifact_id, remove=["GUEST@example"])
+    shared = await _share(prisma, published.artifact_id, remove=["GUEST@example.com"])
 
     assert [person.user_id for person in shared.shared_with] == ["mate"]
     assert [await _page(prisma, viewer, published.artifact_id) for viewer in (GUEST, TEAMMATE)] == [None, "<p>v1</p>"]
@@ -867,13 +868,12 @@ async def test_removing_a_person_closes_the_page_for_them_and_nobody_else():
         ("alex", "alex"),
         ("ALEXA@example.com", "alexa"),
         ("u-7", "u-7"),
-        ("sam.lee", "u-7"),
-        ("lee@ex", "u-7"),
+        ("sam.lee@EXAMPLE.com", "u-7"),
         ("no-email", "no-email"),
         ("  alexa  ", "alexa"),
     ],
 )
-async def test_a_name_means_whoever_it_equals_or_else_the_one_person_it_is_part_of(name, meant):
+async def test_a_user_id_as_stored_or_an_email_address_in_any_case_names_its_person(name, meant):
     prisma = fake_prisma(PEOPLE)
     published = await _publish(prisma)
 
@@ -888,8 +888,21 @@ async def test_a_name_means_whoever_it_equals_or_else_the_one_person_it_is_part_
     [
         (
             ["ale"],
-            "'ale' matches several people: alex@example.com (user ID alex), alexa@example.com (user ID alexa). "
-            "Use one person's email address or user ID.",
+            "'ale' is not an exact email address or user ID. It could be alex@example.com (user ID alex), "
+            f"alexa@example.com (user ID alexa). {ASK}",
+        ),
+        (
+            ["sam"],
+            f"'sam' is not an exact email address or user ID. It could be Sam.Lee@Example.com (user ID u-7). {ASK}",
+        ),
+        (
+            ["U-7"],
+            f"'U-7' is not an exact email address or user ID. It could be Sam.Lee@Example.com (user ID u-7). {ASK}",
+        ),
+        (
+            ["lee@example.com"],
+            "'lee@example.com' is not an exact email address or user ID. It could be Sam.Lee@Example.com "
+            f"(user ID u-7). {ASK}",
         ),
         (["zed"], "'zed' matches nobody you can share with."),
         (["owner"], "'owner' matches nobody you can share with."),
@@ -898,14 +911,14 @@ async def test_a_name_means_whoever_it_equals_or_else_the_one_person_it_is_part_
         (["mate", "zed"], "'zed' matches nobody you can share with."),
         (
             ["zed", "@example.com"],
-            "'zed' matches nobody you can share with. '@example.com' matches several people: "
-            "alex@example.com (user ID alex), alexa@example.com (user ID alexa), Guest@Example.com (user ID guest), "
-            "mate@example.com (user ID mate), out@example.com (user ID out), and others. "
-            "Use one person's email address or user ID.",
+            "'zed' matches nobody you can share with. '@example.com' is not an exact email address or user ID. "
+            "It could be alex@example.com (user ID alex), alexa@example.com (user ID alexa), "
+            "Guest@Example.com (user ID guest), mate@example.com (user ID mate), out@example.com (user ID out), "
+            f"and others. {ASK}",
         ),
     ],
 )
-async def test_a_name_that_is_not_exactly_one_person_changes_nothing_and_says_who_it_could_be(names, why):
+async def test_a_name_that_is_not_one_persons_exact_email_or_id_shares_with_nobody_and_says_who_it_could_be(names, why):
     prisma = fake_prisma(PEOPLE)
     published = await _publish(prisma, share_with=["guest"])
 
@@ -936,13 +949,18 @@ async def test_where_organizations_are_kept_apart_a_name_only_ever_means_someone
     by_exact_email = await _share(prisma, published.artifact_id, OWNER_WITHOUT_A_TEAM, add=["bob@example.com"])
     nobody_at_all = await _share(prisma, published.artifact_id, OWNER_WITHOUT_A_TEAM, add=["nobody"])
     part_of_two_names = await _share(prisma, published.artifact_id, OWNER_WITHOUT_A_TEAM, add=["an"])
+    own_colleague = await _share(prisma, published.artifact_id, OWNER_WITHOUT_A_TEAM, add=["ann"])
 
     assert [_refusal(in_another_organization), _refusal(by_exact_email), _refusal(nobody_at_all)] == [
         "Nothing was changed. 'bob' matches nobody you can share with.",
         "Nothing was changed. 'bob@example.com' matches nobody you can share with.",
         "Nothing was changed. 'nobody' matches nobody you can share with.",
     ]
-    assert [person.user_id for person in part_of_two_names.shared_with] == ["ann"]
+    assert _refusal(part_of_two_names) == (
+        "Nothing was changed. 'an' is not an exact email address or user ID. "
+        f"It could be ann@example.com (user ID ann). {ASK}"
+    )
+    assert [person.user_id for person in own_colleague.shared_with] == ["ann"]
 
 
 @pytest.mark.asyncio
@@ -962,9 +980,13 @@ async def test_where_organizations_mix_a_name_can_mean_anyone_on_the_gateway():
     [
         (["out"], "'out' is not someone this page is shared with."),
         (
+            ["GUEST"],
+            f"'GUEST' is not an exact email address or user ID. It could be Guest@Example.com (user ID guest). {ASK}",
+        ),
+        (
             ["@example.com"],
-            "'@example.com' matches several people: Guest@Example.com (user ID guest), mate@example.com (user ID mate). "
-            "Use one person's email address or user ID.",
+            "'@example.com' is not an exact email address or user ID. It could be Guest@Example.com (user ID guest), "
+            f"mate@example.com (user ID mate). {ASK}",
         ),
     ],
 )
@@ -1030,9 +1052,10 @@ async def test_at_most_five_of_the_people_a_name_could_be_are_listed(people, tai
     refused = _refusal(await _share(prisma, published.artifact_id, add=["@five.example"]))
 
     assert refused.startswith(
-        "Nothing was changed. '@five.example' matches several people: u1@five.example (user ID u1), "
+        "Nothing was changed. '@five.example' is not an exact email address or user ID. "
+        "It could be u1@five.example (user ID u1), "
     )
-    assert refused.endswith(f"u5@five.example {tail} Use one person's email address or user ID.")
+    assert refused.endswith(f"u5@five.example {tail} {ASK}")
 
 
 @pytest.mark.asyncio
@@ -1172,3 +1195,52 @@ async def test_a_proxy_admin_can_change_the_sharing_of_someone_elses_artifact_by
     shared = await _share(prisma, published.artifact_id, ADMIN, add=["guest@example.com"])
 
     assert ([person.user_id for person in shared.shared_with], shared.owner_user_id) == (["guest"], "owner")
+
+
+@pytest.mark.asyncio
+async def test_a_name_that_could_only_be_one_person_still_shares_with_nobody_until_it_is_exact():
+    """Asked to share with Alex, an agent must not share with the one Alex the gateway happens to have, who may
+    not be the Alex that was meant. It gets that person back and has to ask."""
+    prisma = fake_prisma({**USERS, "u-1": {"user_email": "alex.jones@example.com"}})
+    published = await _publish(prisma, share_with=["guest"])
+
+    guessed = await _share(prisma, published.artifact_id, add=["alex"])
+    still = _invited_ids(prisma, published.artifact_id)
+    confirmed = await _share(prisma, published.artifact_id, add=["alex.jones@example.com"])
+
+    assert (_refusal(guessed), still) == (
+        "Nothing was changed. 'alex' is not an exact email address or user ID. "
+        f"It could be alex.jones@example.com (user ID u-1). {ASK}",
+        ["guest"],
+    )
+    assert [person.user_id for person in confirmed.shared_with] == ["guest", "u-1"]
+
+
+@pytest.mark.asyncio
+async def test_removing_by_part_of_a_name_removes_nobody_and_names_the_invited_people_it_could_be():
+    prisma = fake_prisma()
+    published = await _publish(prisma, share_with=["guest", "mate"])
+
+    refused = await _share(prisma, published.artifact_id, remove=["gue"])
+
+    assert _refusal(refused) == (
+        "Nothing was changed. 'gue' is not an exact email address or user ID. "
+        f"It could be Guest@Example.com (user ID guest). {ASK}"
+    )
+    assert _invited_ids(prisma, published.artifact_id) == ["guest", "mate"]
+
+
+@pytest.mark.asyncio
+async def test_an_email_address_that_is_also_another_users_id_picks_neither():
+    users = {**USERS, "pat@example.com": {"user_email": "p@example.com"}, "u-9": {"user_email": "pat@example.com"}}
+    prisma = fake_prisma(users)
+    published = await _publish(prisma)
+
+    refused = await _share(prisma, published.artifact_id, add=["pat@example.com"])
+
+    assert _refusal(refused) == (
+        "Nothing was changed. 'pat@example.com' is the email address or user ID of several people: "
+        "p@example.com (user ID pat@example.com), pat@example.com (user ID u-9). "
+        "Pick one in the Share dialog on the dashboard's Artifacts tab."
+    )
+    assert _invited_ids(prisma, published.artifact_id) == []

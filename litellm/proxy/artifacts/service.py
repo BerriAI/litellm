@@ -22,6 +22,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
@@ -404,12 +405,11 @@ async def _invited(
     return tuple(by_id[user_id] for user_id in wanted)
 
 
-_MATCHING_SQL: Final = """
-SELECT invited.user_id, invited.user_email,
-       (lower(invited.user_id) = lower($3) OR lower(COALESCE(invited.user_email, '')) = lower($3)) AS exact
+_NAMED_SQL: Final = """
+SELECT invited.user_id, invited.user_email
 FROM "LiteLLM_UserTable" AS invited
-WHERE (invited.user_id ILIKE $1 OR invited.user_email ILIKE $1)
-  AND invited.user_id <> $4
+WHERE ({named})
+  AND invited.user_id <> $3
   AND (
     $2::text IS NULL
     OR EXISTS (
@@ -419,51 +419,60 @@ WHERE (invited.user_id ILIKE $1 OR invited.user_email ILIKE $1)
       WHERE theirs.user_id = invited.user_id AND mine.user_id = $2
     )
   )
-ORDER BY exact DESC, invited.user_id
-LIMIT $5::int
+ORDER BY invited.user_id
+LIMIT $4::int
 """
+_EXACTLY_NAMED_SQL: Final = _NAMED_SQL.format(named="invited.user_id = $1 OR lower(invited.user_email) = lower($1)")
+_PARTLY_NAMED_SQL: Final = _NAMED_SQL.format(named="invited.user_id ILIKE $1 OR invited.user_email ILIKE $1")
 
 
 class _Match(ArtifactRecipient):
     exact: bool
 
 
-_MATCHES: Final = TypeAdapter(tuple[_Match, ...])
+def _matches(people: Sequence[ArtifactRecipient], *, exact: bool) -> tuple[_Match, ...]:
+    return tuple(_Match(user_id=person.user_id, user_email=person.user_email, exact=exact) for person in people)
 
 
 async def _in_directory(
     prisma_client: "PrismaClient", names: Sequence[str], viewer: Viewer, sharing: Sharing
 ) -> tuple[tuple[_Match, ...], ...]:
-    """For each name, the people it could mean among those the viewer may invite, whoever it equals first. The
-    rule for who that is matches ``_invited``, so a name never reveals a user an invite by id would refuse."""
+    """For each name, the people whose exact email address or user id it is among those the viewer may invite,
+    or else the people it is part of. The exact lookup runs on indexes, and the user table is only searched for a
+    name that is nobody's. The rule for who may be invited matches ``_invited``, so a name never reveals a user an
+    invite by id would refuse."""
     within_own_orgs: Final = None if viewer.is_admin or sharing.everyone else viewer.user_id
+
     async with prisma_client.tx() as tx:
-        return tuple(
-            [
-                _MATCHES.validate_python(
-                    await tx.query_raw(
-                        _MATCHING_SQL,
-                        f"%{escape_like(name)}%",
-                        within_own_orgs,
-                        name,
-                        viewer.user_id,
-                        _MATCHES_SHOWN + 1,
-                    )
-                )
-                for name in names
-            ]
-        )
+
+        async def named(sql: LiteralString, name: str) -> tuple[ArtifactRecipient, ...]:
+            return _INVITABLE.validate_python(
+                await tx.query_raw(sql, name, within_own_orgs, viewer.user_id, _MATCHES_SHOWN + 1)
+            )
+
+        async def matching(name: str) -> tuple[_Match, ...]:
+            exactly: Final = await named(_EXACTLY_NAMED_SQL, name)
+            if exactly:
+                return _matches(exactly, exact=True)
+            return _matches(await named(_PARTLY_NAMED_SQL, f"%{escape_like(name)}%"), exact=False)
+
+        return tuple([await matching(name) for name in names])
 
 
 def _among(name: str, people: Sequence[ArtifactRecipient]) -> tuple[_Match, ...]:
     wanted: Final = name.casefold()
-    known: Final = tuple(
-        (person, (person.user_id.casefold(), (person.user_email or "").casefold())) for person in people
+    exactly: Final = tuple(
+        person for person in people if name == person.user_id or wanted == (person.user_email or "").casefold()
     )
-    return tuple(
-        _Match(user_id=person.user_id, user_email=person.user_email, exact=wanted in handles)
-        for person, handles in known
-        if any(wanted in handle for handle in handles)
+    if exactly:
+        return _matches(exactly, exact=True)
+    return _matches(
+        [
+            person
+            for person in people
+            if wanted in person.user_id.casefold() or wanted in (person.user_email or "").casefold()
+        ],
+        exact=False,
     )
 
 
@@ -475,15 +484,23 @@ def _described(people: Sequence[ArtifactRecipient]) -> str:
 
 
 def _meant(name: str, matches: Sequence[_Match], when_nobody: str) -> ArtifactRecipient | Refused:
-    """The one person a name stands for: whoever it equals, else whoever it is part of when that is one person."""
-    match tuple(match for match in matches if match.exact) or tuple(matches):
-        case ():
-            return Refused(f"'{name}' {when_nobody}.")
+    """The person whose email address or user id the name is exactly. A name that is only part of one picks
+    nobody, even when it could be just one person: the people it could be are named back, so a page is never
+    shared with, or closed to, someone on a guess."""
+    match tuple(match for match in matches if match.exact):
         case (only,):
             return ArtifactRecipient(user_id=only.user_id, user_email=only.user_email)
+        case ():
+            if not matches:
+                return Refused(f"'{name}' {when_nobody}.")
+            return Refused(
+                f"'{name}' is not an exact email address or user ID. It could be {_described(matches)}. Ask the "
+                "user which person they mean, then call again with that person's exact email address or user ID."
+            )
         case several:
             return Refused(
-                f"'{name}' matches several people: {_described(several)}. Use one person's email address or user ID."
+                f"'{name}' is the email address or user ID of several people: {_described(several)}. Pick one "
+                "in the Share dialog on the dashboard's Artifacts tab."
             )
 
 
@@ -886,8 +903,9 @@ async def prepare_sharing(
     remove: Sequence[str] = (),
 ) -> PreparedSharing | Refused:
     """A change to who can open an artifact, checked and ready to save. ``add`` and ``remove`` name people by
-    email address, user id, or part of either. They change the invites one person at a time, so two changes made
-    at the same moment both land. A name that is not exactly one person refuses the whole change."""
+    exact email address or user id. They change the invites one person at a time, so two changes made at the
+    same moment both land. A name that is not exactly one person's refuses the whole change and says who it
+    could be."""
     existing: Final = await _found(prisma_client, artifact_id)
     if existing is None or not can_edit(existing, viewer):
         return NOT_FOUND
