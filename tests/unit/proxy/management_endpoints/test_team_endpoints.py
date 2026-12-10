@@ -14446,7 +14446,7 @@ async def test_team_member_key_duration_only_update_preserves_stored_metadata(ki
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["post", "patch"])
-@pytest.mark.parametrize("cleared", [None, "", "  "], ids=["null", "empty", "blank"])
+@pytest.mark.parametrize("cleared", [None, "", "  ", "-1"], ids=["null", "empty", "blank", "never-expires"])
 async def test_clearing_team_member_key_duration_removes_the_stored_default(kind: str, cleared: str | None) -> None:
     written = await _written_metadata_with_budget(kind, {"team_member_key_duration": cleared})
 
@@ -14483,10 +14483,10 @@ def test_update_team_request_rejects_an_unparseable_key_duration(bad: str) -> No
         UpdateTeamRequest(team_id="t", team_member_key_duration=bad)
 
 
-def test_update_team_request_accepts_never_expires_as_a_key_duration() -> None:
-    from litellm.proxy._types import UpdateTeamRequest
+def test_new_team_request_reads_never_expires_as_no_key_duration() -> None:
+    from litellm.proxy._types import NewTeamRequest
 
-    assert UpdateTeamRequest(team_id="t", team_member_key_duration="-1").team_member_key_duration == "-1"
+    assert NewTeamRequest(team_alias="t", team_member_key_duration="-1").team_member_key_duration is None
 
 
 @pytest.mark.asyncio

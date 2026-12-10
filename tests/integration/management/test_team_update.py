@@ -471,9 +471,9 @@ async def test_team_update_org_relocation_allowed_for_dual_org_admin(
     ), "dual-org admin relocation not applied"
 
 
-@pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "whitespace"])
-async def test_team_update_blank_member_key_duration_still_lets_a_member_key_be_created(
-    blank: str, gateway_client: GatewayClient, db: ManagementDatabase, resources: ScratchResources
+@pytest.mark.parametrize("unset", ["", "   ", "-1"], ids=["empty", "whitespace", "never-expires"])
+async def test_team_update_unset_member_key_duration_still_lets_a_member_key_be_created(
+    unset: str, gateway_client: GatewayClient, db: ManagementDatabase, resources: ScratchResources
 ) -> None:
     member: Final = await create_scratch_actor(
         db, resources.prefix, user_role=LitellmUserRoles.INTERNAL_USER.value, suffix="member"
@@ -481,7 +481,7 @@ async def test_team_update_blank_member_key_duration_still_lets_a_member_key_be_
     team_id: Final = await create_scratch_team(db, resources.tag("team"), member_user_ids=[member.user_id])
 
     cleared: Final = await gateway_client.post(
-        "/team/update", json={"team_id": team_id, "team_member_key_duration": blank}
+        "/team/update", json={"team_id": team_id, "team_member_key_duration": unset}
     )
     assert cleared.status_code == 200, cleared.text
 

@@ -2039,14 +2039,14 @@ RouterSettingsDict = Annotated[
 ]
 
 
-def _blank_key_duration_as_unset(value: object) -> object:
-    if isinstance(value, str) and not value.strip():
+def _no_expiry_key_duration_as_unset(value: object) -> object:
+    if isinstance(value, str) and value.strip() in ("", "-1"):
         return None
     return value
 
 
 def _parseable_key_duration(value: str | None) -> str | None:
-    if value is not None and value != "-1":
+    if value is not None:
         try:
             duration_in_seconds(value)
         except OverflowError as exc:
@@ -2056,7 +2056,7 @@ def _parseable_key_duration(value: str | None) -> str | None:
 
 TeamMemberKeyDuration: TypeAlias = Annotated[
     str | None,
-    BeforeValidator(_blank_key_duration_as_unset),
+    BeforeValidator(_no_expiry_key_duration_as_unset),
     AfterValidator(_parseable_key_duration),
 ]
 
