@@ -145,12 +145,13 @@ it("tells a removed user their files are kept instead of offering a restart", as
 
 it("lets an admin release a removed user's retained workspace", async () => {
   const retained = { id: "cd34", user_id: "gone-1", email: "gone@example.com", state: "user_removed", created_at: 0 };
-  serve({
+  const routes = {
     "GET proxy:/workspaces/ticket": ticket,
     "GET /_ws/api/me": () => json(me({ user: { id: "admin-1", admin: true } })),
     "GET /_ws/api/workspaces": () => json({ workspaces: [retained] }),
     "POST /_ws/api/workspaces/cd34/release": () => json({ workspace: {} }),
-  });
+  };
+  serve(routes);
 
   view();
   await userEvent.click(await screen.findByRole("tab", { name: "All workspaces" }));
