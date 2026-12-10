@@ -3715,8 +3715,6 @@ class ProxyLogging:
         """
         Process a guardrail callback during pre-call hook.
 
-        Supports load balancing when multiple guardrail deployments exist.
-
         Args:
             callback: The CustomGuardrail callback to process
             data: The request data dictionary
