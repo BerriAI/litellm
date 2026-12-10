@@ -1521,6 +1521,7 @@ class TestListMCPServers:
         mock_manager.add_server = AsyncMock()
         mock_manager.get_allowed_mcp_servers = AsyncMock(return_value=["env-server"])
         mock_manager.health_check_server = AsyncMock(return_value=mock_health_result)
+        mock_manager.quarantines_submission = MagicMock(return_value=False)
 
         mock_user_auth = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.INTERNAL_USER)
 
@@ -1592,6 +1593,7 @@ class TestListMCPServers:
         mock_manager = MagicMock()
         mock_manager.add_server = AsyncMock()
         mock_manager.health_check_server = AsyncMock(return_value=mock_health_result)
+        mock_manager.quarantines_submission = MagicMock(return_value=False)
 
         mock_user_auth = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
 
@@ -1650,6 +1652,7 @@ class TestListMCPServers:
         mock_manager = MagicMock()
         mock_manager.add_server = AsyncMock()
         mock_manager.health_check_server = AsyncMock(return_value=mock_health_result)
+        mock_manager.quarantines_submission = MagicMock(return_value=False)
 
         mock_user_auth = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN)
 
@@ -10796,7 +10799,11 @@ class TestMCPServerResolutionCharacterization:
 
         server_id: Final = "bound_oauth_status"
         binding: Final = MCPOAuthIdentityBinding(
-            mode=mode, issuer="https://idp.example.com", audiences=["litellm"], principal_claim="sub", caller_field="user_id"
+            mode=mode,
+            issuer="https://idp.example.com",
+            audiences=["litellm"],
+            principal_claim="sub",
+            caller_field="user_id",
         )
         server: Final = MCPServer(
             server_id=server_id,
@@ -12306,3 +12313,46 @@ async def test_mcp_register_application_type_reaches_upstream_or_is_rejected(
             assert posted["application_type"] == application_type
     finally:
         mgmt_endpoints._temporary_mcp_servers.pop(server.server_id, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submitted_at", [datetime(2026, 1, 2, 3, 4, 5), None])
+async def test_fetch_mcp_server_returns_config_server_when_submission_is_quarantined(
+    submitted_at: datetime | None,
+):
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    row = LiteLLM_MCPServerTable(
+        server_id="docs",
+        server_name="docs",
+        url="https://submitted.example.com/mcp",
+        transport=MCPTransport.http,
+        approval_status="active",
+        submitted_at=submitted_at,
+    )
+    config_server = MCPServer(
+        server_id="docs",
+        name="docs",
+        server_name="docs",
+        url="https://config.example.com/mcp",
+        transport=MCPTransport.http,
+    )
+    health = types.SimpleNamespace(
+        status="healthy",
+        last_health_check=datetime(2026, 1, 2, 3, 4, 5),
+        health_check_error=None,
+    )
+    admin = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
+    with (
+        patch.object(mgmt_endpoints.global_mcp_server_manager, "config_mcp_servers", {"docs": config_server}),
+        patch.object(mgmt_endpoints.global_mcp_server_manager, "get_mcp_server_by_id", return_value=config_server),
+        patch.object(mgmt_endpoints.global_mcp_server_manager, "add_server", AsyncMock()),
+        patch.object(mgmt_endpoints.global_mcp_server_manager, "health_check_server", AsyncMock(return_value=health)),
+        patch.object(mgmt_endpoints, "get_prisma_client_or_throw", return_value=MagicMock()),
+        patch.object(mgmt_endpoints, "get_mcp_server", AsyncMock(return_value=row)),
+    ):
+        result = await mgmt_endpoints.fetch_mcp_server(_make_mock_request(), "docs", admin)
+
+    expected_url = "https://config.example.com/mcp" if submitted_at else "https://submitted.example.com/mcp"
+    assert result.url == expected_url, "only an admin-created row may replace the config server in fetch_mcp_server"

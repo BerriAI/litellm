@@ -410,6 +410,15 @@ if MCP_AVAILABLE:
                     },
                 )
 
+    async def _get_served_mcp_server(
+        prisma_client: "PrismaClient",
+        server_id: str,
+        *,
+        use_writer: bool = False,
+    ) -> LiteLLM_MCPServerTable | None:
+        row: Final = await get_mcp_server(prisma_client, server_id, use_writer=use_writer)
+        return None if row is None or global_mcp_server_manager.quarantines_submission(row) else row
+
     _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields)
 
     def _validate_mcp_required_fields(payload: NewMCPServerRequest) -> None:
@@ -2000,7 +2009,7 @@ if MCP_AVAILABLE:
         resolved: Final = await resolve_mcp_server(
             server_id,
             manager=global_mcp_server_manager,
-            db_lookup=lambda sid: get_mcp_server(prisma_client, sid),
+            db_lookup=lambda sid: _get_served_mcp_server(prisma_client, sid),
             id_client_ip=client_ip,
             name_client_ip=client_ip,
             match_name=True,
@@ -3028,12 +3037,10 @@ if MCP_AVAILABLE:
         reusing a config.yaml server's name resolves to that config server, the one
         the gateway actually serves under this id.
         """
-
-        async def served_row(sid: str) -> LiteLLM_MCPServerTable | None:
-            row: Final = await get_mcp_server(prisma_client, sid, use_writer=use_writer)
-            return None if row is None or global_mcp_server_manager.quarantines_submission(row) else row
-
-        catalog: Final[TargetCatalog] = MCPServerTargetCatalog(manager=global_mcp_server_manager, db_lookup=served_row)
+        catalog: Final[TargetCatalog] = MCPServerTargetCatalog(
+            manager=global_mcp_server_manager,
+            db_lookup=lambda sid: _get_served_mcp_server(prisma_client, sid, use_writer=use_writer),
+        )
         authorized: Final = await catalog.resolve(
             server_id,
             user_api_key_dict,
