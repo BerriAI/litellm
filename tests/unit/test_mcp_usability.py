@@ -50,6 +50,12 @@ def test_prefix_mapping_picks_the_server_named_in_the_gateway_prefix():
     assert match_upstream("list_databases", "pganalyze")[0] == "pganalyze"
 
 
+def test_deduplicated_product_prefix_maps_to_the_prefixed_server():
+    server, tool = match_upstream("planetscale_insights-list_databases", None)
+    assert (server, tool.name) == ("planetscale_insights", "planetscale_list_databases")
+    assert match_upstream("pganalyze-list_databases", None)[0] == "pganalyze"
+
+
 def test_wrapper_arguments_count_against_flat_schemas():
     statsig = [_client_tool("statsig", tool.name, "statsig") for tool in STATSIG.tools]
     planetscale = [_client_tool("ps", tool.name, "planetscale_insights") for tool in PLANETSCALE_INSIGHTS.tools]

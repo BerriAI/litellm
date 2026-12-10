@@ -47,12 +47,21 @@ def client_tool_name(connection: str, tool_name: str) -> str:
     return truncate_tool_name(full_client_tool_name(connection, tool_name))
 
 
+def _upstream_names(server: str, tool: ToolSpec) -> tuple[str, ...]:
+    product, _, rest = tool.name.partition("_")
+    return (tool.name, rest) if rest and product.lower() in server.lower().split("_") else (tool.name,)
+
+
+def _names_match(mcp_name: str, name: str) -> bool:
+    return mcp_name == name or mcp_name.endswith(name) and not mcp_name[: -len(name)][-1:].isalnum()
+
+
 def match_upstream(mcp_name: str, server_hint: str | None) -> tuple[str, ToolSpec] | None:
     candidates: Final = [
         (server.name, tool)
         for server in SERVERS_BY_NAME.values()
         for tool in server.tools
-        if mcp_name == tool.name or mcp_name.endswith(tool.name) and not mcp_name[: -len(tool.name)][-1:].isalnum()
+        if any(_names_match(mcp_name, name) for name in _upstream_names(server.name, tool))
     ]
     if server_hint is not None:
         hinted = [candidate for candidate in candidates if candidate[0] == server_hint]
