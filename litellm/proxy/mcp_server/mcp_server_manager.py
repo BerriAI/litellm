@@ -7716,11 +7716,6 @@ class MCPServerManager:
         server_name: str,
         raw_headers: Mapping[str, str] | None,
     ) -> tuple[str, ...] | None:
-        from litellm.proxy.mcp_server.mcp_context import mcp_gateway_server_name
-
-        path_scope: Final = mcp_gateway_server_name.get()
-        if path_scope:
-            return (path_scope,)
         if raw_headers:
             for key, value in raw_headers.items():
                 if key.lower() == "x-mcp-servers" and value:
