@@ -2877,8 +2877,6 @@ async def test_conflicting_account_status_retries_reject_before_any_write(
     ],
 )
 def test_bulk_update_request_refuses_all_users_with_a_users_list(body: dict[str, object]) -> None:
-    from pydantic import ValidationError
-
     from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
 
     with pytest.raises(ValidationError, match="Cannot specify both 'users' and 'all_users=True'"):
@@ -2896,7 +2894,17 @@ def test_bulk_update_request_refuses_all_users_with_a_users_list(body: dict[str,
 def test_bulk_update_request_accepts_one_approach(body: dict[str, object]) -> None:
     from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
 
-    assert BulkUpdateUserRequest.model_validate(body).model_dump(exclude_unset=True).keys() == body.keys()
+    request: Final = BulkUpdateUserRequest.model_validate(body)
+
+    assert bool(request.users) != bool(request.all_users and request.user_updates)
+
+
+@pytest.mark.parametrize("body", [{}, {"all_users": True}, {"all_users": False}, {"users": []}])
+def test_bulk_update_request_refuses_a_body_with_neither_approach(body: dict[str, object]) -> None:
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    with pytest.raises(ValidationError, match="Must specify either 'users'"):
+        _ = BulkUpdateUserRequest.model_validate(body)
 
 
 @pytest.mark.asyncio
