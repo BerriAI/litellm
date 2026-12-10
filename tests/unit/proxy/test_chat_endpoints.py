@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy import chat_endpoints, proxy_server
 from litellm.proxy._types import (
     UI_TEAM_ID,
+    LiteLLM_ObjectPermissionTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
     ProxyException,
@@ -160,9 +161,7 @@ async def test_chat_mcp_tool_call_runs_the_granted_tool_and_returns_its_text(mon
     async def find(query: str) -> str:
         return f"found {query}"
 
-    lookup: Final = MCPServer(
-        server_id="lookup", name="lookup", transport=MCPTransport.http, spec_path="/catalog.yaml", allow_all_keys=True
-    )
+    lookup: Final = MCPServer(server_id="lookup", name="lookup", transport=MCPTransport.http, spec_path="/catalog.yaml")
     monkeypatch.setitem(mcp.global_mcp_server_manager.registry, lookup.server_id, lookup)
     global_mcp_tool_registry.register_tool(
         name="lookup-find",
@@ -170,7 +169,11 @@ async def test_chat_mcp_tool_call_runs_the_granted_tool_and_returns_its_text(mon
         input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
         handler=find,
     )
-    auth: Final = UserAPIKeyAuth(api_key="dashboard", user_role=LitellmUserRoles.PROXY_ADMIN)
+    auth: Final = UserAPIKeyAuth(
+        api_key="sk-lookup",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="lookup", mcp_servers=["lookup"]),
+    )
     request: Final = Request({"type": "http", "method": "POST", "path": "/vercel-ai/chat", "headers": []})
     try:
         (toolset,) = await chat_endpoints._registered_toolsets(request, auth, ("lookup",))
