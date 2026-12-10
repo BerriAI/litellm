@@ -726,6 +726,15 @@ async def _bill_adapted_completion_stream_on_disconnect(request_data: Mapping[st
     return await _bill_collected_chunks_on_disconnect(request_data, logging_obj, stream)
 
 
+def _disconnect_billing_logs_under_another_call(request_data: Mapping[str, object], response: object) -> bool:
+    """The rate limiter releases a request's parallel slot only for a success event logged under that request's
+    call id, which an adapted completion stream with its own logging object does not carry."""
+    read_stream: Final = _stream_holding_read_chunks(response)
+    return read_stream is not response and getattr(read_stream, "logging_obj", None) is not request_data.get(
+        "litellm_logging_obj"
+    )
+
+
 async def _bill_collected_chunks_on_disconnect(
     request_data: Mapping[str, object], logging_obj: LiteLLMLoggingObj, read_stream: object
 ) -> bool:
@@ -6151,6 +6160,13 @@ class ProxyBaseLLMRequestProcessing:
                         request_data, response
                     )
                 stream_refused: Final = logging_obj is not None and logging_obj.stream_success_refused
+                if (
+                    success_event_owns_slot_release
+                    and proxy_logging_obj is not None
+                    and user_api_key_dict is not None
+                    and _disconnect_billing_logs_under_another_call(request_data, response)
+                ):
+                    await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
                 if (
                     not success_event_owns_slot_release
                     and proxy_logging_obj is not None
