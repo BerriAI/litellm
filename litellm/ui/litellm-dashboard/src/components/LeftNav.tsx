@@ -372,6 +372,7 @@ const menuGroups: MenuGroup[] = [
         ),
         untranslatedLabel: productNames.workspaces,
         icon: <SquareTerminal {...ICON} />,
+        roles: rolesWithWriteAccess,
       },
       {
         key: "lens",
