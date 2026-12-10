@@ -524,6 +524,10 @@ impl<H: RouterHost> Call<'_, H> {
         {
             healthy = checked;
         }
+        let restored_pin = request
+            .pinned_deployment_id
+            .as_deref()
+            .filter(|pin| !healthy.iter().any(|d| d.id == *pin));
         let mut healthy = keeping_pinned(request, &all, healthy);
         if resolution.kind.is_single()
             && let Some(deployment) = all.first()
@@ -691,7 +695,21 @@ impl<H: RouterHost> Call<'_, H> {
                 StrategyScope::Default,
             );
             ctx.pool = &all;
-            healthy = self.host.select(&SelectStage::Tags, &ctx, healthy).await?;
+            let restored_pin = restored_pin.filter(|pin| healthy.iter().any(|d| d.id == *pin));
+            let unpinned: Vec<Arc<Deployment>> = healthy
+                .iter()
+                .filter(|d| Some(d.id.as_str()) != restored_pin)
+                .cloned()
+                .collect();
+            let tagged = self.host.select(&SelectStage::Tags, &ctx, healthy).await;
+            // A pin the cooldown or health filter dropped and the tag policy refuses leaves the
+            // candidates exactly as if it had never been put back.
+            healthy = match (restored_pin, tagged) {
+                (Some(pin), Ok(kept)) if kept.iter().any(|d| d.id == pin) => kept,
+                (Some(_), _) if unpinned.is_empty() => unpinned,
+                (Some(_), _) => self.host.select(&SelectStage::Tags, &ctx, unpinned).await?,
+                (None, tagged) => tagged?,
+            };
         }
 
         if !resolution.kind.is_single() {
