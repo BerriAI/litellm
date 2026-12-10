@@ -384,8 +384,10 @@ lives in [`plumbing/`](./plumbing):
   operator lists a `requester_metadata.<key>` in `metric_metadata_keys`
   (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
   ceiling, after the filter, as `litellm.metadata.<key>`. A worker keeps the first 100
-  combinations of listed values; later combinations and values over 128 characters
-  become `_OTHER`. Header paths and identity names are refused there. The
+  label sets that carry listed values, each counted with the metric's other labels,
+  so the listed keys can't push a metric to the SDK's 2,000-series overflow; later ones
+  record the listed keys as `_OTHER`, and values over 128 characters are dropped.
+  Header paths and identity names are refused there. The
   `hidden_params` label carries only `model_id`, the deployment identity a
   per-deployment panel joins on. `api_base` is excluded despite naming the same
   deployment, because it is a documented per-call parameter and so is caller-chosen

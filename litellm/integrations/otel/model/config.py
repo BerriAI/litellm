@@ -331,8 +331,9 @@ class OpenTelemetryV2Config(BaseSettings):
             "Keys of the caller's request metadata, written ``requester_metadata.<key>``, "
             "added to every GenAI metric datapoint as ``litellm.metadata.<key>``. Empty by "
             "default. Each distinct value starts a new time series: a worker keeps the first "
-            "100 combinations of listed values, and records later combinations and values "
-            "over 128 characters as ``_OTHER``. Configure via the "
+            "100 label sets that carry listed values, each counted together with the "
+            "metric's other labels such as model, key and team, and records the listed keys "
+            "of later ones as ``_OTHER``. A value over 128 characters is dropped. Configure via the "
             "``LITELLM_OTEL_METRIC_METADATA_KEYS`` env var (comma-separated) or "
             "``callback_settings.otel.metric_metadata_keys`` in config.yaml."
         ),

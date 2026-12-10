@@ -111,14 +111,18 @@ def create_genai_metrics(meter: Meter) -> GenAIMetrics:
 # A metric datapoint's attributes. Values are the strings the recorder builds, except
 # the request model, which is whatever the caller passed and may be absent.
 MetricAttributes: TypeAlias = Mapping[str, "str | None"]
+_LabelSet: TypeAlias = tuple[tuple[str, "str | None"], ...]
 
 ERROR_TYPE_FALLBACK: Final = "_OTHER"
 
 # The callers choose the values of the keys an operator lists in ``metric_metadata_keys``.
-# A worker keeps at most METRIC_METADATA_COMBINATION_LIMIT distinct combinations of those
-# values and records a later new combination as METRIC_METADATA_OTHER_VALUE on every
-# listed key, sent or not, so the overflow is one series. A value longer than METRIC_METADATA_VALUE_MAX_LENGTH is
-# recorded as METRIC_METADATA_OTHER_VALUE too.
+# A worker keeps at most METRIC_METADATA_COMBINATION_LIMIT distinct label sets that carry
+# those values, each counted with every other label of the datapoint (model, key, team, ...),
+# since that whole set is what makes a series, and the OpenTelemetry SDK folds every label
+# set past 2,000 per metric into one unlabeled overflow series. A later new label set gets
+# METRIC_METADATA_OTHER_VALUE on every listed key, sent or not, so the overflow adds at most
+# one series per label set the metric had anyway. A value longer than
+# METRIC_METADATA_VALUE_MAX_LENGTH is dropped.
 METRIC_METADATA_COMBINATION_LIMIT: Final = 100
 METRIC_METADATA_VALUE_MAX_LENGTH: Final = 128
 METRIC_METADATA_OTHER_VALUE: Final = "_OTHER"
@@ -265,7 +269,7 @@ class GenAIMetricRecorder:
         self._metrics = metrics
         self._callback_name = callback_name
         self._metadata_keys = metadata_keys
-        self._metadata_combinations: Final[set[tuple[tuple[str, str], ...]]] = set()  # mutable-ok: grows per request
+        self._metadata_combinations: Final[set[_LabelSet]] = set()  # mutable-ok: grows per request
         self._metadata_lock: Final = threading.Lock()
         self._metadata_overflow: Final = promoted_metadata(
             dict.fromkeys(metadata_keys, METRIC_METADATA_OTHER_VALUE), metadata_keys
@@ -281,10 +285,8 @@ class GenAIMetricRecorder:
         start_time: datetime,
         end_time: datetime,
     ) -> None:
-        common_attrs: Final = {
-            **self._filter_attributes(self._bounded_attributes(kwargs)),
-            **self._listed_metadata(kwargs),
-        }
+        filtered: Final = self._filter_attributes(self._bounded_attributes(kwargs))
+        common_attrs: Final = {**filtered, **self._listed_metadata(kwargs, filtered)}
         duration_s: Final = (end_time - start_time).total_seconds()
         usage_is_replayed: Final = is_unbilled_non_inference_call_from_params(
             kwargs.get("call_type"), kwargs.get("litellm_params"), response_obj
@@ -330,11 +332,11 @@ class GenAIMetricRecorder:
         ``gen_ai.token.type``, so an operator's include/exclude list cannot strip
         the discriminator and silently merge failures back into the success series.
         """
-        attributes: Final = {
+        labels: Final = {
             **self._filter_attributes(self._bounded_attributes(kwargs)),
-            **self._listed_metadata(kwargs),
             Error.TYPE: resolve_error_type(kwargs),
         }
+        attributes: Final = {**labels, **self._listed_metadata(kwargs, labels)}
         self._metrics.operation_duration.record((end_time - start_time).total_seconds(), attributes=attributes)
 
     # ------------------------------------------------------------------ #
@@ -377,8 +379,8 @@ class GenAIMetricRecorder:
 
         return common_attrs
 
-    def _listed_metadata(self, kwargs: _MetricKwargs) -> Mapping[str, str]:
-        """The caller metadata values named in ``metric_metadata_keys``, as ``litellm.metadata.<key>``."""
+    def _listed_metadata(self, kwargs: _MetricKwargs, labels: MetricAttributes) -> Mapping[str, str]:
+        """The listed caller metadata, as ``litellm.metadata.<key>``, for a datapoint carrying ``labels``."""
         if not self._metadata_keys:
             return _NO_LABELS
         metadata: Final = as_str_mapping(_logged_metadata(kwargs))
@@ -386,19 +388,16 @@ class GenAIMetricRecorder:
         if requester is None:
             return _NO_LABELS
         flattened: Final = dict(flatten_metadata({REQUESTER_METADATA_KEY: requester}))
-        listed: Final = promoted_metadata(flattened, self._metadata_keys)
-        return self._kept_metadata(listed) if listed else _NO_LABELS
-
-    def _kept_metadata(self, listed: Mapping[str, str]) -> Mapping[str, str]:
-        """``listed``, or every listed key as ``_OTHER``, sent or not, once the worker keeps its limit of other combinations.
-
-        A value over :data:`METRIC_METADATA_VALUE_MAX_LENGTH` characters is ``_OTHER`` either way.
-        """
-        values: Final = {
-            name: value if len(value) <= METRIC_METADATA_VALUE_MAX_LENGTH else METRIC_METADATA_OTHER_VALUE
-            for name, value in listed.items()
+        listed: Final = {
+            name: value
+            for name, value in promoted_metadata(flattened, self._metadata_keys).items()
+            if len(value) <= METRIC_METADATA_VALUE_MAX_LENGTH
         }
-        combination: Final = tuple(sorted(values.items()))
+        return self._kept_metadata(listed, labels) if listed else _NO_LABELS
+
+    def _kept_metadata(self, values: Mapping[str, str], labels: MetricAttributes) -> Mapping[str, str]:
+        """``values``, or every listed key as ``_OTHER``, sent or not, once the worker holds its limit of label sets."""
+        combination: Final = tuple(sorted({**labels, **values}.items()))
         with self._metadata_lock:
             kept: Final = combination in self._metadata_combinations
             room: Final = len(self._metadata_combinations) < METRIC_METADATA_COMBINATION_LIMIT
@@ -407,8 +406,8 @@ class GenAIMetricRecorder:
             filled: Final = not kept and room and len(self._metadata_combinations) == METRIC_METADATA_COMBINATION_LIMIT
         if filled:
             verbose_logger.warning(
-                "OTel metrics: metric_metadata_keys reached %d distinct value combinations in this worker; "
-                "new combinations are recorded as %s",
+                "OTel metrics: metric_metadata_keys reached %d distinct label sets in this worker; "
+                "new ones record the listed keys as %s",
                 METRIC_METADATA_COMBINATION_LIMIT,
                 METRIC_METADATA_OTHER_VALUE,
             )

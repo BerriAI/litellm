@@ -1,6 +1,6 @@
 """OTel v2 metrics carry the request metadata keys an operator lists in ``callback_settings.otel.metric_metadata_keys``,
 as ``litellm.metadata.<key>``, on success and on failure, and nothing else the caller sent. A worker keeps a bounded
-number of value combinations and records the rest as ``_OTHER``."""
+number of label sets carrying those values and records the listed keys of the rest as ``_OTHER``."""
 
 from __future__ import annotations
 

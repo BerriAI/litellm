@@ -936,9 +936,12 @@ def test_include_list_does_not_strip_a_listed_metadata_key(monkeypatch: pytest.M
     ]
 
 
-def _record_requester_metadata(recorder: GenAIMetricRecorder, requester_metadata: object) -> None:
+def _record_requester_metadata(
+    recorder: GenAIMetricRecorder, requester_metadata: object, team_id: str = "team-1"
+) -> None:
     kwargs, response_obj, start, end = _build_call()
     kwargs["standard_logging_object"]["metadata"]["requester_metadata"] = requester_metadata
+    kwargs["standard_logging_object"]["metadata"]["user_api_key_team_id"] = team_id
     recorder.record(kwargs, response_obj, start, end)
 
 
@@ -991,9 +994,9 @@ def test_listed_key_keeps_a_bounded_number_of_values(caplog: pytest.LogCaptureFi
     assert counts["_OTHER"] == 5
     assert counts["c0"] == 2
     assert len(counts) == METRIC_METADATA_COMBINATION_LIMIT + 1
-    assert [record.message for record in caplog.records if "distinct value combinations" in record.message] == [
-        f"OTel metrics: metric_metadata_keys reached {METRIC_METADATA_COMBINATION_LIMIT} distinct value combinations "
-        "in this worker; new combinations are recorded as _OTHER"
+    assert [record.message for record in caplog.records if "distinct label sets" in record.message] == [
+        f"OTel metrics: metric_metadata_keys reached {METRIC_METADATA_COMBINATION_LIMIT} distinct label sets "
+        "in this worker; new ones record the listed keys as _OTHER"
     ]
 
 
@@ -1023,15 +1026,53 @@ def test_past_the_limit_a_request_sending_some_listed_keys_joins_the_one_overflo
     assert len(pairs) == METRIC_METADATA_COMBINATION_LIMIT + 1
 
 
-def test_listed_key_value_over_the_length_limit_is_other():
+def test_listed_key_value_over_the_length_limit_is_dropped():
     reader: Final = InMemoryMetricReader()
     recorder: Final = _listed_recorder(reader, ("requester_metadata.component",))
     _record_requester_metadata(recorder, {"component": "x" * METRIC_METADATA_VALUE_MAX_LENGTH})
     _record_requester_metadata(recorder, {"component": "x" * (METRIC_METADATA_VALUE_MAX_LENGTH + 1)})
 
     assert _listed_labels(reader, "litellm.metadata.component") == sorted(
-        ["x" * METRIC_METADATA_VALUE_MAX_LENGTH, "_OTHER"]
+        ["x" * METRIC_METADATA_VALUE_MAX_LENGTH, "<absent>"]
     )
+
+
+def test_the_limit_counts_each_value_with_the_other_labels_of_its_series():
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.component",))
+    teams: Final = ("team-a", "team-b", "team-c")
+    values_per_team: Final = 40
+    for team in teams:
+        for index in range(values_per_team):
+            _record_requester_metadata(recorder, {"component": f"c{index}"}, team_id=team)
+    _record_requester_metadata(recorder, {"component": "c0"}, team_id="team-new")
+
+    series: Final = {
+        (dp.attributes["metadata.user_api_key_team_id"], dp.attributes["litellm.metadata.component"]): dp.count
+        for dp in _metrics_by_name(reader)[OPERATION_DURATION]
+    }
+    overflow: Final = {team: count for (team, component), count in series.items() if component == "_OTHER"}
+    assert overflow == {"team-c": len(teams) * values_per_team - METRIC_METADATA_COMBINATION_LIMIT, "team-new": 1}
+    assert len(series) == METRIC_METADATA_COMBINATION_LIMIT + len(overflow)
+
+
+def test_the_limit_counts_each_failure_value_with_its_error_type():
+    reader: Final = InMemoryMetricReader()
+    recorder: Final = _listed_recorder(reader, ("requester_metadata.component",))
+    error_types: Final = ("RateLimitError", "BadRequestError")
+    values_per_error: Final = 60
+    for error_type in error_types:
+        for index in range(values_per_error):
+            kwargs, start, end = _build_failure(error_information={"error_class": error_type})
+            kwargs["standard_logging_object"]["metadata"]["requester_metadata"] = {"component": f"c{index}"}
+            recorder.record_failure(kwargs, start, end)
+
+    overflow: Final = {
+        dp.attributes[ERROR_TYPE]: dp.count
+        for dp in _metrics_by_name(reader)[OPERATION_DURATION]
+        if dp.attributes["litellm.metadata.component"] == "_OTHER"
+    }
+    assert overflow == {"BadRequestError": len(error_types) * values_per_error - METRIC_METADATA_COMBINATION_LIMIT}
 
 
 def test_include_list_naming_caller_metadata_points_to_metric_metadata_keys(
