@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import inspect
 import json
 import time
@@ -9,6 +11,19 @@ import httpx
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
+    from openai.types.beta.assistant_deleted import AssistantDeleted
+
+    from litellm.types.llms.openai import (
+        Assistant,
+        AssistantEventHandler,
+        AssistantStreamManager,
+        AssistantToolParam,
+        AsyncAssistantEventHandler,
+        AsyncAssistantStreamManager,
+        OpenAICreateThreadParamsMessage,
+        OpenAIMessage,
+        Run,
+    )
 
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
@@ -21,7 +36,6 @@ from openai._models import construct_type
 from openai._types import RequestOptions
 from openai.pagination import SyncCursorPage
 from openai.types import CreateEmbeddingResponse
-from openai.types.beta.assistant_deleted import AssistantDeleted
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.file_deleted import FileDeleted
 from pydantic import BaseModel, InstanceOf, TypeAdapter, ValidationError
@@ -69,6 +83,7 @@ from litellm.utils import (
     get_base_model_from_metadata,
 )
 
+from ...types.llms import openai as openai_types
 from ...types.llms.openai import *
 from ..base import BaseLLM
 from .chat.gpt_reasoning_transformation import OpenAIGPT5Config, is_chat_latest_name
@@ -2836,9 +2851,9 @@ class OpenAIAssistantsAPI(BaseLLM):
         response_obj: OpenAIMessage | None = None
         if getattr(thread_message, "status", None) is None:
             thread_message.status = "completed"
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         else:
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         return response_obj
 
     # fmt: off
@@ -2923,9 +2938,9 @@ class OpenAIAssistantsAPI(BaseLLM):
         response_obj: OpenAIMessage | None = None
         if getattr(thread_message, "status", None) is None:
             thread_message.status = "completed"
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         else:
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         return response_obj
 
     async def async_get_messages(

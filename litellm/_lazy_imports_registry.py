@@ -4,10 +4,27 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
+_OPENAI_ASSISTANTS_SDK_TYPES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
+    {
+        "AssistantEventHandler": ("openai.lib.streaming._assistants", "AssistantEventHandler"),
+        "AssistantStreamManager": ("openai.lib.streaming._assistants", "AssistantStreamManager"),
+        "AsyncAssistantEventHandler": ("openai.lib.streaming._assistants", "AsyncAssistantEventHandler"),
+        "AsyncAssistantStreamManager": ("openai.lib.streaming._assistants", "AsyncAssistantStreamManager"),
+        "Assistant": ("openai.types.beta.assistant", "Assistant"),
+        "AssistantToolParam": ("openai.types.beta.assistant_tool_param", "AssistantToolParam"),
+        "OpenAICreateThreadParamsMessage": ("openai.types.beta.thread_create_params", "Message"),
+        "OpenAIMessage": ("openai.types.beta.threads.message", "Message"),
+        "MessageContent": ("openai.types.beta.threads.message_content", "MessageContent"),
+        "Run": ("openai.types.beta.threads.run", "Run"),
+    }
+)
+
 LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingProxyType(
     {
         "litellm": MappingProxyType(
             {
+                **_OPENAI_ASSISTANTS_SDK_TYPES,
+                "AssistantDeleted": ("openai.types.beta.assistant_deleted", "AssistantDeleted"),
                 "completion_cost": (".cost.entry", "completion_cost"),
                 "Router": (".router", "Router"),
                 "anthropic_messages": (".messages.dispatch", "anthropic_messages"),
@@ -876,5 +893,6 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "LiteLLM_Params": ("litellm.types.router", "LiteLLM_Params"),
             }
         ),
+        "litellm.types.llms.openai": _OPENAI_ASSISTANTS_SDK_TYPES,
     }
 )
