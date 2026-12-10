@@ -188,7 +188,7 @@ test.describe("Logs page session-grouped pagination", () => {
 
     await openLogs(page);
     const drawer = await openFilterDrawer(page);
-    await drawer.getByPlaceholder("Enter session ID…").fill(sharedSession);
+    await drawer.getByPlaceholder("Enter the full session ID…").fill(sharedSession);
     await drawer.getByRole("button", { name: "Apply Filters" }).click();
     await expect(drawer).not.toBeVisible({ timeout: 10_000 });
 

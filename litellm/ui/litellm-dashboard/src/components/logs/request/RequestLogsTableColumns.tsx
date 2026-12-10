@@ -180,7 +180,7 @@ export const getRequestLogsTableColumns = (
     header: t("logs.request.columns.sessionId"),
     size: 120,
     enableSorting: false,
-    cell: ({ row }) => <IdCell value={row.original.session_id} onClick={() => onSessionClick(row.original)} />,
+    cell: ({ row }) => <IdCell value={row.original.session_id} onClick={() => onSessionClick(row.original)} copyable />,
   },
   {
     id: "request_id",

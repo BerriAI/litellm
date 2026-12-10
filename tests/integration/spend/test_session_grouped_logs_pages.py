@@ -224,6 +224,23 @@ def test_model_filter_ranks_each_session_by_its_matching_rows_only(gateway: Gate
 
 
 @pytest.mark.parametrize(
+    "session_filter, expected",
+    [
+        ("{prefix}b", (("b", "key-1"), ("b", "key-2"))),
+        ("{prefix}", ()),
+        ("", tuple(session for session in _NEWEST_FIRST if session != ("e1", "key-1"))),
+    ],
+    ids=["whole-id", "fragment", "blank"],
+)
+def test_session_id_filter_matches_whole_ids_and_blank_keeps_logs_that_have_one(
+    gateway: Gateway, seeded: _Seeded, session_filter: str, expected: tuple[tuple[str, str], ...]
+) -> None:
+    pages: Final = _cursor_walk(gateway, seeded, {"session_id": session_filter.format(prefix=seeded.prefix)})
+    assert _sessions(seeded, pages) == expected
+    assert pages[0].total == len(expected)
+
+
+@pytest.mark.parametrize(
     "sort_order, expected",
     [("desc", _COSTLIEST_FIRST), ("asc", tuple(reversed(_COSTLIEST_FIRST)))],
     ids=["costliest-first", "cheapest-first"],
