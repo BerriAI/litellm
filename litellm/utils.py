@@ -8017,6 +8017,7 @@ def _is_potential_model_name_in_model_cost(
 
 
 _ABOVE_THRESHOLD_COST_KEY: Final = ABOVE_THRESHOLD_COST_KEY_PATTERN
+_MODEL_INFO_KEYS: Final = ModelInfoBase.__required_keys__ | ModelInfoBase.__optional_keys__
 
 
 def _model_not_mapped_message(model: str, custom_llm_provider: str | None) -> str:
@@ -8539,7 +8540,9 @@ def _look_up_model_info(
             )
             cost_entries: Final[Mapping[str, object]] = MappingProxyType(_model_info)
             for cost_key, cost_value in cost_entries.items():
-                if cost_key not in returned_model_info and _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None:
+                if cost_key not in returned_model_info and (
+                    cost_key in _MODEL_INFO_KEYS or _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None
+                ):
                     returned_model_info[cost_key] = cost_value
             return returned_model_info
     except ModelNotMappedError:

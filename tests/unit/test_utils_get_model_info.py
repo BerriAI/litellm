@@ -635,3 +635,29 @@ def test_get_model_info_huggingface_models(monkeypatch):
         providers=["huggingface"],
         **info,
     )
+
+
+_DERIVED_CAPABILITY_KEYS: Final = frozenset({"supports_native_structured_output"})
+
+
+def test_get_model_info_returns_every_capability_key_the_cost_map_sets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    local_cost_map: Final = litellm.get_model_cost_map(url="")
+    monkeypatch.setattr(litellm, "model_cost", local_cost_map)
+    publish(local_cost_map)
+    first_row_per_capability: dict[str, tuple[str, object]] = {}
+    for model, entry in local_cost_map.items():
+        if model == "sample_spec":
+            continue
+        for field, value in entry.items():
+            if field.startswith(("supports_", "supported_")) and field not in _DERIVED_CAPABILITY_KEYS:
+                first_row_per_capability.setdefault(field, (model, value))
+
+    dropped: dict[str, tuple[str, object, object]] = {}
+    for field, (model, expected) in first_row_per_capability.items():
+        info = get_model_info(model, custom_llm_provider=local_cost_map[model]["litellm_provider"])
+        returned = info.get(field, "<missing>")
+        if returned != expected:
+            dropped[field] = (model, expected, returned)
+
+    assert dropped == {}, f"get_model_info drops or changes these cost-map keys (model, cost map, returned): {dropped}"
