@@ -262,18 +262,19 @@ const BudgetApprovalDetailDrawer: React.FC<BudgetApprovalDetailDrawerProps> = ({
   return (
     <aside
       aria-label={t("budgets.panel.approvals.detail.title")}
-      className="flex flex-col gap-4 rounded-lg border bg-card p-5 shadow-sm"
+      className="flex min-w-0 flex-col gap-4 overflow-hidden rounded-lg border bg-card p-5 shadow-sm"
     >
       <div className="flex items-start justify-between gap-2">
-        <div>
+        <div className="min-w-0 flex-1">
           <h3 className="text-base font-semibold text-foreground">{t("budgets.panel.approvals.detail.title")}</h3>
-          <p className="text-xs text-muted-foreground">
+          <p className="break-all text-xs text-muted-foreground" title={request.entity_id}>
             {`${t(`budgets.panel.approvals.entity.${request.entity_type}`)} · ${request.entity_id}`}
           </p>
         </div>
         <Button
           variant="ghost"
           size="icon"
+          className="shrink-0"
           aria-label={t("budgets.panel.approvals.detail.close")}
           onClick={onClose}
         >
