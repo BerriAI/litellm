@@ -33,6 +33,7 @@ from litellm.caching.caching import (
     S3Cache,
     SerializedResponse,
     has_per_input_extra_body,
+    is_cache_call_type_supported,
     kwargs_for_input,
     response_cache_phase,
     serialized_response,
@@ -1629,11 +1630,9 @@ class LLMCachingHandler:
         Returns:
             bool: True if the call type is supported by the cache, False otherwise.
         """
-        if litellm.cache is None or litellm.cache.supported_call_types is None:
+        if litellm.cache is None:
             return False
-        call_type: Final = str(original_function.__name__)
-        covering_call_types: Final = ("aresponses", "responses") if call_type == "aresponses" else (call_type,)
-        return any(name in litellm.cache.supported_call_types for name in covering_call_types)
+        return is_cache_call_type_supported(original_function.__name__, litellm.cache.supported_call_types)
 
     async def add_streaming_response_to_cache(self, processed_chunk: ModelResponse) -> None:
         """

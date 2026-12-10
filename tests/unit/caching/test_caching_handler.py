@@ -17,7 +17,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm import aembedding, completion, embedding, aresponses, responses, text_completion
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.caching.caching import Cache
+from litellm.caching.caching import Cache, CacheMode
 from litellm.exceptions import MidStreamFallbackError
 from litellm.responses.streaming_iterator import CachedResponsesAPIStreamingIterator, drain_logging_tasks
 
@@ -46,7 +46,7 @@ from litellm.types.utils import (
 from litellm.types.llms.openai import ResponsesAPIResponse
 from collections import Counter, OrderedDict, UserDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from datetime import timedelta, datetime
+from datetime import datetime, timedelta, timezone
 from typing import Final, cast
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -4534,3 +4534,100 @@ async def test_a_repeat_of_a_request_whose_max_tokens_was_clamped_is_served_from
     repeat: Final = await send({})
 
     assert repeat.id == first.id
+
+
+def _aembedding() -> None:
+    pass
+
+
+def _acompletion() -> None:
+    pass
+
+
+@pytest.mark.parametrize(
+    "call_metadata",
+    (
+        {"call_type": "aembedding", "route_type": "acompletion"},
+        {"route_type": "_aembedding"},
+        {"original_function": litellm.aembedding},
+        {"original_function": _aembedding},
+        {"call_type": CallTypes.aembedding},
+    ),
+)
+def test_excluded_call_types_neither_read_nor_write_cache(call_metadata: Mapping[str, object]) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["acompletion"])
+    response: Final = {"value": "cached"}
+    cache.add_cache(response, cache_key="existing")
+
+    cache.add_cache(response, cache_key="excluded", **call_metadata)
+
+    assert cache.get_cache(cache_key="existing", **call_metadata) is None
+    assert cache.get_cache(cache_key="excluded") is None
+    assert cache.get_cache(cache_key="existing", call_type="acompletion") == response
+
+
+def test_router_function_names_preserve_supported_cache_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["acompletion"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    handler: Final = LLMCachingHandler(
+        original_function=_aembedding, request_kwargs={}, start_time=datetime(2026, 1, 1, tzinfo=timezone.utc)
+    )
+
+    assert handler.should_store_result_in_cache(original_function=_aembedding, kwargs={}) is False
+    assert handler.should_store_result_in_cache(original_function=_acompletion, kwargs={}) is True
+    assert cache.should_use_cache(call_type="_acompletion") is True
+
+
+def test_call_type_filter_preserves_responses_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["responses"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    handler: Final = LLMCachingHandler(
+        original_function=litellm.aresponses, request_kwargs={}, start_time=datetime(2026, 1, 1, tzinfo=timezone.utc)
+    )
+
+    assert cache.should_use_cache(call_type=CallTypes.aresponses) is True
+    assert handler.should_store_result_in_cache(original_function=litellm.aresponses, kwargs={}) is True
+
+
+@pytest.mark.parametrize("use_none", [True, False])
+def test_none_and_empty_call_type_lists(monkeypatch: pytest.MonkeyPatch, use_none: bool) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=None if use_none else [])
+    monkeypatch.setattr(litellm, "cache", cache)
+    handler: Final = LLMCachingHandler(
+        original_function=_aembedding, request_kwargs={}, start_time=datetime(2026, 1, 1, tzinfo=timezone.utc)
+    )
+
+    assert cache.should_use_cache(call_type="_aembedding") is False
+    assert handler.should_store_result_in_cache(original_function=_aembedding, kwargs={}) is False
+
+
+def test_none_call_types_do_not_read_or_store_file_listings(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=None)
+    monkeypatch.setattr(litellm, "cache", cache)
+    handler: Final = LLMCachingHandler(
+        original_function=litellm.afile_list, request_kwargs={}, start_time=datetime(2026, 1, 1, tzinfo=timezone.utc)
+    )
+    response: Final = {"object": "list", "data": [{"id": "private-file", "object": "file"}]}
+
+    handler.sync_set_cache(result=response, kwargs={"cache_key": "file-list"})
+    assert cache.get_cache(cache_key="file-list") is None
+
+    cache.add_cache(response, cache_key="existing")
+    assert cache.get_cache(cache_key="existing", call_type="afile_list") is None
+
+    cache.add_cache(response, cache_key="direct-file-list", call_type="afile_list")
+    assert cache.get_cache(cache_key="direct-file-list") is None
+
+
+def test_call_type_filter_preserves_message_limit_and_opt_in() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, mode=CacheMode.default_off, max_messages=1)
+    assert cache.should_use_cache(call_type="acompletion") is False
+    assert cache.should_use_cache(call_type="acompletion", cache={"use-cache": True}) is True
+    assert (
+        cache.should_use_cache(
+            call_type="acompletion",
+            cache={"use-cache": True},
+            messages=[{"role": "user", "content": "one"}, {"role": "user", "content": "two"}],
+        )
+        is False
+    )

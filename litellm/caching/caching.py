@@ -454,6 +454,16 @@ def _is_positive_finite_ttl(value: object) -> bool:
     return math.isfinite(seconds) and seconds > 0
 
 
+def is_cache_call_type_supported(call_type: str, supported_call_types: Sequence[str] | None) -> bool:
+    if supported_call_types is None:
+        return False
+    normalised_call_type: Final = call_type.lstrip("_")
+    covering_call_types: Final = (
+        ("aresponses", "responses") if normalised_call_type == "aresponses" else (normalised_call_type,)
+    )
+    return any(name in supported_call_types for name in covering_call_types)
+
+
 class Cache:
     def __init__(
         self,
@@ -1413,6 +1423,16 @@ class Cache:
         If cache is default_off then this is only true when user has opted in to use cache
         Always False once the request carries more than `max_messages` messages
         """
+        raw_source: Final = (
+            kwargs.get("call_type")
+            if kwargs.get("call_type") is not None
+            else (kwargs.get("route_type") if kwargs.get("route_type") is not None else kwargs.get("original_function"))
+        )
+        if raw_source is not None:
+            raw_name: Final[object] = getattr(raw_source, "value", None) or getattr(raw_source, "__name__", None)
+            call_type_name: Final = raw_name if isinstance(raw_name, str) else str(raw_source)
+            if not is_cache_call_type_supported(call_type_name, self.supported_call_types):
+                return False
         if self.max_messages is not None and _request_message_count(kwargs) > self.max_messages:
             return False
         policy: Final = semantic_cache_policy(kwargs)
