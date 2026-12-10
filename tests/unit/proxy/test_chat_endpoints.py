@@ -152,41 +152,32 @@ async def test_chat_mcp_rejects_ungranted_server_selection(monkeypatch: pytest.M
 
 @pytest.mark.asyncio
 async def test_chat_mcp_tool_call_runs_the_granted_tool_and_returns_its_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    from mcp.types import CallToolResult, TextContent, Tool
-
     from litellm.proxy.mcp_server import rest_endpoints as mcp
+    from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+    from litellm.types.mcp import MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
-    server: Final = MCPServer(server_id="granted", name="Lookup", transport="http")
-    manager: Final = mcp.global_mcp_server_manager
-    monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=["granted"]))
-    monkeypatch.setattr(manager, "get_mcp_server_by_id", {"granted": server}.get)
-    listed_tool: Final = Tool(name="find", input_schema={"type": "object"})
-    monkeypatch.setattr(
-        mcp, "list_tool_rest_api", AsyncMock(return_value={"tools": [listed_tool.model_dump()], "error": None})
+    async def find(query: str) -> str:
+        return f"found {query}"
+
+    lookup: Final = MCPServer(
+        server_id="lookup", name="lookup", transport=MCPTransport.http, spec_path="/catalog.yaml", allow_all_keys=True
     )
-    executed: Final = AsyncMock(
-        return_value=CallToolResult(content=[TextContent(type="text", text="found it")], is_error=False)
+    monkeypatch.setitem(mcp.global_mcp_server_manager.registry, lookup.server_id, lookup)
+    global_mcp_tool_registry.register_tool(
+        name="lookup-find",
+        description="Find",
+        input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
+        handler=find,
     )
-    monkeypatch.setattr(mcp, "execute_mcp_tool", executed)
-
-    async def logged(logging_obj: object, result: CallToolResult, *timing: object, **context: object) -> CallToolResult:
-        return result
-
-    async def with_proxy_data(data: dict[str, object], **context: object) -> dict[str, object]:
-        return data
-
-    monkeypatch.setattr(mcp, "_fire_mcp_tool_call_logging", logged)
-    monkeypatch.setattr(proxy_server, "add_litellm_data_to_request", with_proxy_data)
     auth: Final = UserAPIKeyAuth(api_key="dashboard", user_role=LitellmUserRoles.PROXY_ADMIN)
     request: Final = Request({"type": "http", "method": "POST", "path": "/vercel-ai/chat", "headers": []})
-
-    (toolset,) = await chat_endpoints._registered_toolsets(request, auth, ("granted",))
-    (tool,) = await toolset.tools()
-
-    assert await tool.execute(json.dumps({"query": "q"})) == "found it"
-    assert executed.await_args is not None
-    assert (executed.await_args.kwargs["name"], executed.await_args.kwargs["arguments"]) == ("find", {"query": "q"})
+    try:
+        (toolset,) = await chat_endpoints._registered_toolsets(request, auth, ("lookup",))
+        (tool,) = await toolset.tools()
+        assert await tool.execute(json.dumps({"query": "renewals"})) == "found renewals"
+    finally:
+        global_mcp_tool_registry.unregister_tools_with_prefix("lookup-")
 
 
 def test_a2a_chat_rejects_even_empty_mcp_selection(monkeypatch: pytest.MonkeyPatch) -> None:
