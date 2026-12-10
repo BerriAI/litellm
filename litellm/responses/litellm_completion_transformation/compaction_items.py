@@ -11,6 +11,7 @@ from openai.types.responses.response_compaction_item import ResponseCompactionIt
 from openai.types.responses.response_create_params import ResponseInputParam
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.responses.utils import ResponsesAPIRequestUtils
 
 from .tool_search import chat_config_builds_anthropic_request, provider_chat_config
@@ -323,7 +324,9 @@ def billable_input_since_newest_compaction(input: object) -> object:
         items: Final = _OBJECT_LIST.validate_python(input)
     except ValidationError:
         return input
-    return [_summary_or_item(item) for item in _items_from_newest_compaction(items)]
+    return [
+        _summary_or_item(item) for item in _items_from_newest_compaction(items) if not is_gemini_web_search_call(item)
+    ]
 
 
 def _as_summary_message(item: _Item) -> _Item | EasyInputMessageParam:

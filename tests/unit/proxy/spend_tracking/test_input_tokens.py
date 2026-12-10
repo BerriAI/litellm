@@ -13,6 +13,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
     _count_text_tokens,
@@ -289,6 +290,22 @@ def test_a_compaction_item_counts_only_its_summary(model: str) -> None:
     assert count_input_tokens_for_model(request_body=padded_body, model=model) == count_input_tokens_for_model(
         request_body=plain_body, model=model
     )
+
+
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_resent_gemini_web_searches_are_not_counted(model: str) -> None:
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+    follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+    body_with_searches: Final = {"model": model, "input": [*searches, follow_up]}
+    expected: Final = count_input_tokens_for_model(request_body={"model": model, "input": [follow_up]}, model=model)
+
+    counts: Final = await count_input_tokens(
+        request_body=body_with_searches, raw_body=json.dumps(body_with_searches).encode(), models=(model,)
+    )
+
+    assert counts[model] == expected
+    assert count_input_tokens_for_model(request_body=body_with_searches, model=model) == expected
 
 
 GEMINI_MODEL: Final = "gemini-3.8-flash"

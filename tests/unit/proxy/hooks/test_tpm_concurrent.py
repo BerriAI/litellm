@@ -1033,13 +1033,16 @@ def test_reservation_skips_the_history_a_compaction_item_replaces(rate_limiter):
     )
 
 
-def test_precise_reservation_skips_resent_gemini_web_searches(rate_limiter):
+def test_reservation_skips_resent_gemini_web_searches(rate_limiter):
     handler, _cache = rate_limiter
     question: Final = {"role": "user", "content": "Find a fruit tree"}
     follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
     searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
     request: Final = {"model": "gpt-4o", "input": [question, *searches, follow_up], "max_output_tokens": 1}
 
+    assert estimate_input_and_output_tokens(data=request, call_type="aresponses") == estimate_input_and_output_tokens(
+        data={**request, "input": [question, follow_up]}, call_type="aresponses"
+    )
     assert estimate_precise_input_tokens(
         handler, request, model="gpt-4o", call_type="aresponses"
     ) == estimate_precise_input_tokens(
