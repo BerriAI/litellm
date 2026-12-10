@@ -1,7 +1,7 @@
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -22,7 +22,8 @@ def proxy_load_balanced_callbacks(
     *,
     eligible_only: bool = False,
 ) -> tuple[object, ...]:
-    if "litellm.proxy.proxy_server" not in sys.modules:
+    proxy_server: Final = sys.modules.get("litellm.proxy.proxy_server")
+    if proxy_server is None or not hasattr(proxy_server, "llm_router"):
         return tuple(callbacks)
     from litellm.proxy.utils import load_balanced_callbacks
 
