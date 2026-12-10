@@ -990,7 +990,7 @@ class HostRegistry(HostModelInfo):
         self._has_wildcard_catalog: bool = False
         # The PTU share teams and team ceilings, until the model list next changes.
         self._ptu_cache: _PTUMemo | None = None
-        group_info: Final = model_cost_table.VersionCached(self._core_get_model_group_info)
+        group_info: Final = model_cost_table.VersionCached(self._model_group_info_or_missing)
         deployment_info: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._core_get_deployment_model_info)
         tracks_usage: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._deployment_tracks_usage)
         self._cached_get_model_group_info: Callable[[str], ModelGroupInfo | None] = (  # pyright: ignore[reportIncompatibleMethodOverride]  # the per-router cache shadows the uncached method, as the core keeps it
@@ -1039,19 +1039,31 @@ class HostRegistry(HostModelInfo):
 
         deployments: Final = iter(tuple(self._core_model_list))
 
-        async def refresh_worker() -> None:
-            for raw_deployment in deployments:
-                try:
-                    await self._arefresh_deployment_model_info(raw_deployment, client=client)
-                except Exception:  # noqa: BLE001  # one invalid deployment must not prevent refreshing the others
-                    verbose_router_logger.debug("Could not refresh deployment model info")
+        async def refresh_worker() -> bool:
+            changed: Final = [
+                await self._arefresh_deployment_model_info_or_unchanged(raw_deployment, client=client)
+                for raw_deployment in deployments
+            ]
+            return any(changed)
 
-        _ = await asyncio.gather(*(refresh_worker() for _ in range(MODEL_INFO_REFRESH_CONCURRENCY)))
-        self._invalidate_model_group_info_cache()
+        workers_changed: Final = await asyncio.gather(
+            *(refresh_worker() for _ in range(MODEL_INFO_REFRESH_CONCURRENCY))
+        )
+        if any(workers_changed):
+            self._invalidate_model_group_info_cache()
+
+    async def _arefresh_deployment_model_info_or_unchanged(
+        self, raw_deployment: Mapping[str, object], *, client: "AsyncHTTPHandler | None"
+    ) -> bool:
+        try:
+            return await self._arefresh_deployment_model_info(raw_deployment, client=client)
+        except Exception:  # noqa: BLE001  # one invalid deployment must not prevent refreshing the others
+            verbose_router_logger.debug("Could not refresh deployment model info")
+            return False
 
     async def _arefresh_deployment_model_info(
         self, raw_deployment: Mapping[str, object], *, client: "AsyncHTTPHandler | None"
-    ) -> None:
+    ) -> bool:
         deployment: Final = Deployment.model_validate(raw_deployment)
         params: Final = LiteLLM_Params.model_validate(
             MappingProxyType(
@@ -1068,7 +1080,7 @@ class HostRegistry(HostModelInfo):
             model=params.model, litellm_params=params
         )
         if params.get("use_clientside_credentials"):  # pyright: ignore[reportUnknownMemberType]  # the params' untyped get
-            return
+            return False
         discovered: Final = await (
             self._adiscover_openrouter_model_info(
                 raw_deployment,
@@ -1090,13 +1102,22 @@ class HostRegistry(HostModelInfo):
         )
         model_id: Final = deployment.model_info.id
         if model_id is None or self._core_get_model_info(model_id) is not raw_deployment:
-            return
-        latest: Final = discovered if discovered is not None else self._last_discovered_model_info(model_id)
+            return False
+        previous: Final = self._last_discovered_model_info(model_id)
+        latest: Final = discovered if discovered is not None else previous
+        kept: Final = latest if latest is not None and (latest.limits or latest.limits_by_model) else None
         self._discovered_model_info_cache.max_size_in_memory = max(len(self._core_model_list), 1)
         self._discovered_model_info_cache.delete_cache(model_id)
-        if latest is not None and (latest.limits or latest.limits_by_model):
-            self._discovered_model_info_cache.set_cache(model_id, latest)
-            self._has_wildcard_catalog = self._has_wildcard_catalog or bool(latest.limits_by_model)
+        if kept is not None:
+            self._discovered_model_info_cache.set_cache(model_id, kept)
+            self._has_wildcard_catalog = self._has_wildcard_catalog or bool(kept.limits_by_model)
+        return kept != previous
+
+    def _model_group_info_or_missing(
+        self, model_group: str
+    ) -> ModelGroupInfo | model_cost_table.FailedLookup[ModelGroupInfo | None]:
+        info: Final = self._core_get_model_group_info(model_group)
+        return model_cost_table.FailedLookup(None) if info is None else info
 
     def _last_discovered_model_info(self, model_id: str) -> DiscoveredDeploymentModelInfo | None:
         cached: Final[object] = self._discovered_model_info_cache.get_cache(model_id)

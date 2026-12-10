@@ -1,10 +1,14 @@
 import logging
 from typing import Final
 
+import httpx
 import pytest
 
 import litellm
 from litellm import Router
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.router_api import ChangeSet
 from litellm.types.router import Deployment
 
 PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a5md7k8bk571"
@@ -306,5 +310,70 @@ def test_cached_group_limits_follow_catalog_registration() -> None:
         assert cached is not None
         assert (fresh.tpm, fresh.rpm) == (2000, 200)
         assert (cached.tpm, cached.rpm) == (2000, 200)
+    finally:
+        router.retire()
+
+
+def _local_deployment(model_name: str) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": "hosted_vllm/local-model",
+            "api_base": "https://capacity.test/v1",
+            "api_key": "<API_KEY>",
+        },
+        "model_info": {"id": f"{model_name}-id"},
+    }
+
+
+async def _refresh_discovering(router: Router, max_model_len: int) -> None:
+    handler: Final = AsyncHTTPHandler()
+    await handler.client.aclose()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={"data": [{"id": "local-model", "max_model_len": max_model_len}]})
+        )
+    ) as client:
+        handler.client = client
+        router.health().store.in_memory_cache.flush_cache()
+        _ = await router.aapply(ChangeSet(refresh_model_info=True, refresh_client=handler))
+
+
+@pytest.mark.parametrize(("second_max_model_len", "kept"), [(4096, True), (8192, False)])
+async def test_a_model_info_refresh_rebuilds_cached_group_info_only_when_discovered_limits_change(
+    second_max_model_len: int, kept: bool
+) -> None:
+    router: Final = Router(model_list=[_local_deployment("local-group")])
+    try:
+        registry: Final = router.registry()
+        await _refresh_discovering(router, 4096)
+        before: Final = registry.group("local-group", field="cached_info")
+
+        await _refresh_discovering(router, second_max_model_len)
+        after: Final = registry.group("local-group", field="cached_info")
+
+        assert before is not None
+        assert after is not None
+        assert (after is before) is kept
+        assert after.max_input_tokens == second_max_model_len
+    finally:
+        router.retire()
+
+
+def test_lookups_of_unknown_model_names_keep_known_groups_cached() -> None:
+    router: Final = Router(model_list=[_local_deployment("known-group")])
+    try:
+        registry: Final = router.registry()
+        known: Final = registry.group("known-group", field="cached_info")
+        missing: Final = tuple(
+            registry.group(f"missing-{index}", field="cached_info") for index in range(DEFAULT_MAX_LRU_CACHE_SIZE + 1)
+        )
+
+        assert known is not None
+        assert missing == (None,) * (DEFAULT_MAX_LRU_CACHE_SIZE + 1)
+        assert registry.group("known-group", field="cached_info") is known
+
+        router.add_deployment(Deployment(**_local_deployment("missing-0")))  # pyright: ignore[reportArgumentType]  # the dict carries Deployment's fields
+        assert registry.group("missing-0", field="cached_info") is not None
     finally:
         router.retire()
