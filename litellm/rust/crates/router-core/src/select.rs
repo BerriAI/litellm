@@ -308,7 +308,9 @@ fn keeping_pinned(
 ) -> Vec<Arc<Deployment>> {
     if let Some(pinned) = request.pinned_deployment_id.as_deref()
         && !kept.iter().any(|d| d.id == pinned)
-        && let Some(deployment) = pool.iter().find(|d| d.id == pinned)
+        && let Some(deployment) = pool
+            .iter()
+            .find(|d| d.id == pinned && !d.model_info.blocked)
     {
         kept.push(Arc::clone(deployment));
     }
@@ -507,15 +509,11 @@ impl<H: RouterHost> Call<'_, H> {
                 .health_check_filter(settings, unpaused, when_all_unhealthy)
                 .await
         };
-        let mut healthy: Vec<Arc<Deployment>> = keeping_pinned(
-            request,
-            &all,
-            checked
-                .iter()
-                .filter(|d| !cooling.iter().any(|(id, _)| *id == d.id))
-                .cloned()
-                .collect(),
-        );
+        let mut healthy: Vec<Arc<Deployment>> = checked
+            .iter()
+            .filter(|d| !cooling.iter().any(|(id, _)| *id == d.id))
+            .cloned()
+            .collect();
         // The safety net when health-check routing drives cooldowns (an allowed_fails_policy):
         // never on a listed pass-through pick or the healthy count.
         if healthy.is_empty()
@@ -526,6 +524,7 @@ impl<H: RouterHost> Call<'_, H> {
         {
             healthy = checked;
         }
+        let mut healthy = keeping_pinned(request, &all, healthy);
         if resolution.kind.is_single()
             && let Some(deployment) = all.first()
         {

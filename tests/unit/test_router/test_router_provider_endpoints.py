@@ -987,12 +987,18 @@ async def test_chat_404_still_cools_down_the_deployment(respx_mock: respx.MockRo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("match_any", [True, False], ids=["match_any", "match_all"])
-async def test_video_status_pin_yields_to_a_key_routing_tag(match_any: bool, respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize(
+    ("match_any", "expected_key"),
+    [(True, "Bearer key-us"), (False, "Bearer key-eu")],
+    ids=["match_any_lets_the_caller_add_the_pinned_tag", "match_all_requires_the_key_tag"],
+)
+async def test_video_status_pin_yields_to_a_key_routing_tag_only_under_match_all(
+    match_any: bool, expected_key: str, respx_mock: respx.MockRouter
+) -> None:
     router: Final = _tagged_sora_router(("eu", ["region:eu"]), ("us", ["region:us"]), match_any=match_any)
 
     keys: Final = await _poll_status_keys(
         router, "sora", "us", respx_mock, tags={"tags": ["region:eu"], "inherited_tags": ["region:eu"]}
     )
 
-    assert keys == {"Bearer key-eu"}
+    assert keys == {expected_key}

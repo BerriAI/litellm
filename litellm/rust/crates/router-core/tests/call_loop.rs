@@ -4292,6 +4292,35 @@ async fn a_call_pinned_to_a_deployment_of_a_mixed_azure_group_picks_it(#[case] p
     assert_eq!(healthy, vec![pinned]);
 }
 
+#[tokio::test]
+async fn a_call_pinned_to_a_paused_deployment_keeps_the_health_check_safety_net() {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p"}, "model_info": {"id": "p2", "blocked": true}},
+        ],
+        "enable_health_check_routing": true,
+        "allowed_fails_policy": {"RateLimitErrorAllowedFails": 1},
+    }))
+    .unwrap();
+    let router = router(config, json!({}), Arc::new(ScriptedHost::default()));
+    router
+        .health()
+        .add_cooldown("a1", &server_error(), Duration::from_secs(60))
+        .await
+        .unwrap();
+    let request = RouterRequest {
+        pinned_deployment_id: Some("p2".to_owned()),
+        ..request()
+    };
+    let candidates = router
+        .healthy(&Op::from("avideo_status"), &request)
+        .await
+        .unwrap();
+    let healthy: Vec<&str> = candidates.healthy.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(healthy, vec!["a1"]);
+}
+
 fn azure_chat_with_retries_beside_batch() -> RouterConfig {
     serde_json::from_value(json!({
         "model_list": [
