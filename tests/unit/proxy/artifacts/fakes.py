@@ -120,8 +120,10 @@ class FakeArtifacts:
         assert len(pages) <= 1, "an artifact has one page row at most"
         return pages
 
-    def _owner(self, row: SimpleNamespace) -> SimpleNamespace:
-        return SimpleNamespace(user_id=row.user_id, user_email=self.users[row.user_id].get("user_email"))
+    def _with_owner(self, row: SimpleNamespace) -> SimpleNamespace:
+        """The row as a filter on its ``owner`` relation sees it."""
+        owner = SimpleNamespace(user_id=row.user_id, user_email=self.users.get(row.user_id, {}).get("user_email"))
+        return SimpleNamespace(**vars(row), owner=owner)
 
     def _read(self, row: SimpleNamespace | None, include: Mapping[str, object] | None) -> SimpleNamespace | None:
         """A relation that was not included comes back as None, as from Prisma."""
@@ -133,8 +135,13 @@ class FakeArtifacts:
             landing, self.before_page_read = self.before_page_read, None
             landing()
             row = self.rows.get(row.artifact_id, row)
-        owner = self._owner(row) if "owner" in (include or {}) else None
-        return SimpleNamespace(**{**vars(row), "pages": row.pages if with_page else None, "owner": owner})
+        with_owner = "owner" in (include or {})
+        owner = (
+            SimpleNamespace(user_email=self.users[row.user_id].get("user_email"))
+            if with_owner and row.user_id in self.users
+            else None
+        )
+        return SimpleNamespace(**{**vars(row), "owner": owner, "pages": row.pages if with_page else None})
 
     def _checked(self, row: SimpleNamespace) -> SimpleNamespace:
         if self.fail_next_write:
@@ -164,11 +171,9 @@ class FakeArtifacts:
         take: int | None = None,
         skip: int | None = None,
     ) -> list[SimpleNamespace]:
-        found = [
-            self._read(row, include)
-            for row in self.rows.values()
-            if matches(SimpleNamespace(**vars(row), owner=self._owner(row)), where)
-        ][skip or 0 :]
+        found = [self._read(row, include) for row in self.rows.values() if matches(self._with_owner(row), where)][
+            skip or 0 :
+        ]
         return found if take is None else found[:take]
 
     async def count(self, where: Mapping[str, object] | None = None) -> int:

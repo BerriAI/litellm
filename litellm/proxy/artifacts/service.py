@@ -49,8 +49,7 @@ MAX_LISTED_ARTIFACTS: Final = 100
 MAX_SHARE_RECIPIENTS: Final = 100
 # Never text/html: a bucket that became reachable from a browser must not serve a page there.
 _STORED_CONTENT_TYPE: Final = "application/octet-stream"
-_WITH_SHARES: Final = {"shares": {"include": {"user": True}}}
-_WITH_OWNER: Final = {"owner": True}
+_WITH_SHARES: Final = {"owner": True, "shares": {"include": {"user": True}}}
 _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
@@ -138,6 +137,7 @@ class Artifact(BaseModel):
     title: str
     visibility: ArtifactVisibility
     owner_user_id: str
+    owner_user_email: str | None = None
     team_id: str | None
     shared_with: tuple[ArtifactRecipient, ...]
     updated_at: str | None
@@ -146,6 +146,8 @@ class Artifact(BaseModel):
 
 class OpenedArtifact(Artifact):
     html: str
+    allow_public_links: bool = False
+    allow_sharing_with_everyone: bool = False
 
 
 class ArtifactPage(BaseModel):
@@ -153,27 +155,6 @@ class ArtifactPage(BaseModel):
 
     artifacts: tuple[Artifact, ...]
     has_more: bool
-
-
-class SharedArtifact(BaseModel):
-    """A page someone else owns that the viewer can open."""
-
-    model_config = ConfigDict(frozen=True)
-
-    artifact_id: str
-    title: str
-    owner_user_id: str
-    owner_email: str | None
-    updated_at: str | None
-
-
-class SharedArtifactPage(BaseModel):
-    """``next_offset`` is where the next page starts, and None after the last one."""
-
-    model_config = ConfigDict(frozen=True)
-
-    artifacts: tuple[SharedArtifact, ...]
-    next_offset: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +166,7 @@ class Viewer:
     team_ids: frozenset[str] = frozenset()
     key_team_id: str | None = None
     has_user_row: bool = True
+    user_email: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,7 +179,7 @@ class Sharing:
 
 def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSettings | None:
     """None when artifacts are off. Settings that do not validate also leave artifacts off, never half-configured."""
-    if general_settings.get("artifacts_enabled") is not True:
+    if general_settings.get("artifacts_enabled", True) is not True:
         return None
     if ARTIFACT_SETTINGS_KEY not in general_settings:
         return ArtifactSettings()
@@ -216,6 +198,7 @@ async def viewer_for(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> View
     user: Final = await UserRepository(prisma_client, use_writer=True).find_by_id(key.user_id)
     return Viewer(
         user_id=key.user_id,
+        user_email=user.user_email if user is not None else None,
         is_admin=key.user_role == LitellmUserRoles.PROXY_ADMIN,
         team_ids=frozenset(user.teams) if user is not None else frozenset(),
         key_team_id=None if key.team_id in (None, UI_SESSION_TOKEN_TEAM_ID) else key.team_id,
@@ -289,6 +272,7 @@ def _as_artifact(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | No
         title=row.title,
         visibility=ArtifactVisibility(row.visibility),
         owner_user_id=row.user_id,
+        owner_user_email=row.owner.user_email if row.owner else None,
         team_id=row.team_id if editable else None,
         shared_with=tuple(
             ArtifactRecipient(user_id=share.user_id, user_email=share.user.user_email if share.user else None)
@@ -573,6 +557,7 @@ async def prepare_publish(
         title=request.title,
         visibility=request.visibility or (previous.visibility if previous is not None else ArtifactVisibility.PRIVATE),
         owner_user_id=previous.owner_user_id if previous is not None else viewer.user_id,
+        owner_user_email=previous.owner_user_email if previous is not None else viewer.user_email,
         team_id=team_id,
         shared_with=invited if invited is not None else (previous.shared_with if previous is not None else ()),
         updated_at=revision.isoformat(),
@@ -644,26 +629,16 @@ def _visibility_change(
     return None if existing is not None and existing.visibility == requested.value else requested
 
 
-async def _newest(
-    prisma_client: "PrismaClient",
-    where: Mapping[str, object] | None,
-    offset: int,
-    include: Mapping[str, object] = _WITH_SHARES,
-) -> "Sequence[prisma_models.LiteLLM_ArtifactTable]":
-    """One page of matching artifacts and one more, which says whether another page follows."""
-    return await _table(prisma_client).find_many(
+async def _page_of(
+    prisma_client: "PrismaClient", where: Mapping[str, object] | None, viewer: Viewer, offset: int
+) -> ArtifactPage:
+    rows: Final = await _table(prisma_client).find_many(
         where=where,
-        include=include,
+        include=_WITH_SHARES,
         order=[{"updated_at": "desc"}, {"artifact_id": "asc"}],
         skip=max(offset, 0),
         take=MAX_LISTED_ARTIFACTS + 1,
     )
-
-
-async def _page_of(
-    prisma_client: "PrismaClient", where: Mapping[str, object] | None, viewer: Viewer, offset: int
-) -> ArtifactPage:
-    rows: Final = await _newest(prisma_client, where, offset)
     return ArtifactPage(
         artifacts=tuple(_as_artifact(row, viewer) for row in rows[:MAX_LISTED_ARTIFACTS]),
         has_more=len(rows) > MAX_LISTED_ARTIFACTS,
@@ -697,7 +672,7 @@ async def list_shared(
     offset: int = 0,
     title: str = "",
     owner: str = "",
-) -> SharedArtifactPage:
+) -> ArtifactPage:
     """Pages other people own that the viewer can open, newest first. ``owner`` is part of an owner's email or
     user id. It only narrows the pages the viewer can already open, so it cannot be used to look up other users."""
     where: Final = {
@@ -710,20 +685,7 @@ async def list_shared(
             else {}
         ),
     }
-    rows: Final = await _newest(prisma_client, where, offset, _WITH_OWNER)
-    return SharedArtifactPage(
-        artifacts=tuple(
-            SharedArtifact(
-                artifact_id=row.artifact_id,
-                title=row.title,
-                owner_user_id=row.user_id,
-                owner_email=row.owner.user_email if row.owner else None,
-                updated_at=row.updated_at.isoformat() if row.updated_at else None,
-            )
-            for row in rows[:MAX_LISTED_ARTIFACTS]
-        ),
-        next_offset=max(offset, 0) + MAX_LISTED_ARTIFACTS if len(rows) > MAX_LISTED_ARTIFACTS else None,
-    )
+    return await _page_of(prisma_client, where, viewer, offset)
 
 
 async def _visible_page(
@@ -737,14 +699,22 @@ async def _visible_page(
 
 
 async def _open_revision(
-    row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings, viewer: Viewer | None
+    row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings, viewer: Viewer | None, sharing: Sharing
 ) -> OpenedArtifact:
     html: Final = (
         "".join(page.html for page in row.pages or ())
         if row.storage_url is None
         else (await _storage_holding(row.storage_url, settings).download_file(row.storage_url)).decode()
     )
-    return OpenedArtifact.model_validate({**_as_artifact(row, viewer).model_dump(), "html": html})
+    artifact: Final = _as_artifact(row, viewer)
+    return OpenedArtifact.model_validate(
+        {
+            **artifact.model_dump(),
+            "html": html,
+            "allow_public_links": sharing.public_links if artifact.can_edit else False,
+            "allow_sharing_with_everyone": sharing.everyone if artifact.can_edit else False,
+        }
+    )
 
 
 async def opened(
@@ -755,7 +725,7 @@ async def opened(
     if row is None:
         return None
     try:
-        return await _open_revision(row, settings, viewer)
+        return await _open_revision(row, settings, viewer, sharing)
     except Exception:
         if row.storage_url is None:
             raise
@@ -764,7 +734,7 @@ async def opened(
             return None
         if latest.storage_url == row.storage_url:
             raise
-        return await _open_revision(latest, settings, viewer)
+        return await _open_revision(latest, settings, viewer, sharing)
 
 
 async def update_sharing(

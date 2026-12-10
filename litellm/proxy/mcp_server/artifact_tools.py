@@ -1,5 +1,5 @@
-"""Gateway-native MCP tools that publish, list, find and delete artifact pages. Offered only when
-``artifacts_enabled`` is true, and always acting as the authenticated caller."""
+"""Gateway-native MCP tools that publish, list, find and delete artifact pages. Offered unless ``artifacts_enabled``
+is false (or no database is connected), and always acting as the authenticated caller."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -17,7 +17,6 @@ from litellm.proxy.artifacts.service import (
     ArtifactVisibility,
     PublishRequest,
     Refused,
-    SharedArtifact,
     Viewer,
 )
 
@@ -168,7 +167,16 @@ class _ListedArtifact(Artifact):
     url: str
 
 
-class _FoundArtifact(SharedArtifact):
+class _FoundArtifact(BaseModel):
+    """What a recipient needs to pick a page and open it, without the fields only its owner sees filled."""
+
+    model_config = ConfigDict(frozen=True)
+
+    artifact_id: str
+    title: str
+    owner_user_id: str
+    owner_user_email: str | None
+    updated_at: str | None
     url: str
 
 
@@ -190,6 +198,8 @@ class _ArtifactListing(BaseModel):
 def artifact_settings() -> ArtifactSettings | None:
     from litellm.proxy import proxy_server
 
+    if proxy_server.prisma_client is None:
+        return None
     return service.load_artifact_settings(proxy_server.general_settings_view())
 
 
@@ -303,13 +313,18 @@ async def _run(
                 _result(
                     _FoundArtifacts(
                         artifacts=tuple(
-                            _FoundArtifact.model_validate(
-                                {**artifact.model_dump(), "url": artifact_url(artifact.artifact_id)}
+                            _FoundArtifact(
+                                artifact_id=artifact.artifact_id,
+                                title=artifact.title,
+                                owner_user_id=artifact.owner_user_id,
+                                owner_user_email=artifact.owner_user_email,
+                                updated_at=artifact.updated_at,
+                                url=artifact_url(artifact.artifact_id),
                             )
                             for artifact in shared.artifacts
                         ),
-                        has_more=shared.next_offset is not None,
-                        next_offset=shared.next_offset,
+                        has_more=shared.has_more,
+                        next_offset=call.offset + len(shared.artifacts) if shared.has_more else None,
                     ).model_dump_json()
                 )
             )

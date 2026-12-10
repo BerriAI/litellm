@@ -124,6 +124,7 @@ async def test_publish_stores_the_page_and_takes_owner_and_team_from_the_caller(
         title="Q4 report",
         visibility="private",
         owner_user_id="owner",
+        owner_user_email="owner@example.com",
         team_id="team-a",
         shared_with=(),
         updated_at=revision.isoformat(),
@@ -389,25 +390,33 @@ async def test_the_shared_search_narrows_by_title_and_by_part_of_the_owners_emai
 
 
 @pytest.mark.asyncio
-async def test_a_shared_page_is_returned_with_its_owner_and_revision_and_an_owner_without_an_email_still_lists():
+async def test_a_shared_page_names_its_owner_and_never_its_team_or_who_else_it_was_shared_with():
     prisma = fake_prisma({**USERS, "no-email": {}})
-    published = await _publish(prisma, share_with=["guest"])
+    published = await _publish(prisma, visibility="team", share_with=["guest", "mate"])
     unnamed = await _publish(prisma, Viewer(user_id="no-email"), title="Unsigned", share_with=["guest"])
 
     assert (await service.list_shared(prisma, GUEST, OPEN)).artifacts == (
-        service.SharedArtifact(
+        Artifact(
             artifact_id=published.artifact_id,
             title="Report",
+            visibility="team",
             owner_user_id="owner",
-            owner_email="owner@example.com",
+            owner_user_email="owner@example.com",
+            team_id=None,
+            shared_with=(),
             updated_at=published.updated_at,
+            can_edit=False,
         ),
-        service.SharedArtifact(
+        Artifact(
             artifact_id=unnamed.artifact_id,
             title="Unsigned",
+            visibility="private",
             owner_user_id="no-email",
-            owner_email=None,
+            owner_user_email=None,
+            team_id=None,
+            shared_with=(),
             updated_at=unnamed.updated_at,
+            can_edit=False,
         ),
     )
 
@@ -441,20 +450,20 @@ async def test_a_deleted_owners_pages_leave_the_shared_search():
 
 
 @pytest.mark.asyncio
-async def test_the_shared_search_pages_by_the_offset_it_hands_back_and_own_pages_do_not_shift_it(monkeypatch):
+async def test_the_shared_search_pages_through_results_and_own_pages_do_not_shift_the_offset(monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
     prisma = fake_prisma()
     for title, viewer in (("a", TEAMMATE), ("mine", OWNER), ("b", TEAMMATE), ("c", TEAMMATE)):
         await _publish(prisma, viewer, title=title, visibility="everyone")
 
     first = await service.list_shared(prisma, OWNER, OPEN)
-    second = await service.list_shared(prisma, OWNER, OPEN, offset=first.next_offset)
+    second = await service.list_shared(prisma, OWNER, OPEN, offset=2)
     past_the_end = await service.list_shared(prisma, OWNER, OPEN, offset=10)
 
-    assert [([a.title for a in page.artifacts], page.next_offset) for page in (first, second, past_the_end)] == [
-        (["a", "b"], 2),
-        (["c"], None),
-        ([], None),
+    assert [([a.title for a in page.artifacts], page.has_more) for page in (first, second, past_the_end)] == [
+        (["a", "b"], True),
+        (["c"], False),
+        ([], False),
     ]
 
 
@@ -621,13 +630,16 @@ async def test_a_key_whose_user_has_no_row_cannot_publish():
     [
         (
             UserAPIKeyAuth(user_id="owner", team_id="team-b"),
-            Viewer("owner", False, frozenset({"team-a", "team-b"}), "team-b"),
+            Viewer("owner", False, frozenset({"team-a", "team-b"}), "team-b", user_email="owner@example.com"),
         ),
         (
             UserAPIKeyAuth(user_id="owner", team_id="litellm-dashboard"),
-            Viewer("owner", False, frozenset({"team-a", "team-b"})),
+            Viewer("owner", False, frozenset({"team-a", "team-b"}), user_email="owner@example.com"),
         ),
-        (UserAPIKeyAuth(user_id="out", user_role=LitellmUserRoles.PROXY_ADMIN), Viewer("out", True)),
+        (
+            UserAPIKeyAuth(user_id="out", user_role=LitellmUserRoles.PROXY_ADMIN),
+            Viewer("out", True, user_email="out@example.com"),
+        ),
         (UserAPIKeyAuth(team_id="team-a"), None),
     ],
 )
@@ -835,10 +847,12 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
 @pytest.mark.parametrize(
     ("general_settings", "loaded"),
     [
-        ({}, None),
-        ({"artifact_settings": {}}, None),
+        ({}, ArtifactSettings()),
+        ({"artifact_settings": {}}, ArtifactSettings()),
+        ({"artifact_settings": {"allow_public_links": True}}, ArtifactSettings(allow_public_links=True)),
         ({"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}}, None),
         ({"artifacts_enabled": "false", "artifact_settings": {}}, None),
+        ({"artifacts_enabled": None}, None),
         ({"artifacts_enabled": True}, ArtifactSettings()),
         ({"artifacts_enabled": True, "artifact_settings": {}}, ArtifactSettings()),
         ({"artifacts_enabled": True, "artifact_settings": None}, None),
@@ -851,7 +865,7 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
         ),
     ],
 )
-def test_artifacts_require_explicit_enablement_and_valid_overrides(
+def test_artifacts_are_enabled_by_default_and_require_valid_overrides(
     general_settings: Mapping[str, object], loaded: ArtifactSettings | None
 ) -> None:
     assert load_artifact_settings(general_settings) == loaded
