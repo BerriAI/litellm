@@ -729,6 +729,20 @@ async def _set_object_permission(
     return None
 
 
+async def _require_assignable_budget(
+    prisma_client: PrismaClient, user_api_key_dict: UserAPIKeyAuth, budget_id: str
+) -> None:
+    from litellm.proxy.management_helpers.utils import validate_scalar_budget_attachment
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Only proxy admins can assign a different budget_id to an organization"},
+        )
+    if await validate_scalar_budget_attachment(prisma_client, budget_id) is None:
+        raise HTTPException(status_code=400, detail={"error": f"Budget not found for budget_id={budget_id}"})
+
+
 @router.patch(
     "/organization/update",
     tags=["organization management"],
@@ -802,6 +816,10 @@ async def update_organization(
     if existing_organization_row is None:
         raise ValueError(f"Organization not found for organization_id={data.organization_id}")
 
+    reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_organization_row.budget_id else None
+    if reassigned_budget_id is not None:
+        await _require_assignable_budget(prisma_client, user_api_key_dict, reassigned_budget_id)
+
     updated_organization_row_json: Final = data.model_dump(exclude_none=True)
     # Merge metadata from existing organization with updated metadata
     if updated_organization_row_json.get("metadata") is not None:
@@ -833,17 +851,17 @@ async def update_organization(
         if k in _BUDGET_SETTABLE_FIELDS and k in data.model_fields_set
     }
 
-    if budget_fields and existing_organization_row.budget_id:
+    target_budget_id: Final = reassigned_budget_id or existing_organization_row.budget_id
+    if budget_fields and target_budget_id:
         await update_budget(
-            budget_obj=BudgetNewRequest.model_validate(
-                {"budget_id": existing_organization_row.budget_id, **budget_fields}
-            ),
+            budget_obj=BudgetNewRequest.model_validate({"budget_id": target_budget_id, **budget_fields}),
             user_api_key_dict=user_api_key_dict,
         )
 
-    # Remove budget fields from organization update data
     for field in LiteLLM_BudgetTable.model_fields:
         updated_organization_row.pop(field, None)
+    if reassigned_budget_id is not None:
+        updated_organization_row["budget_id"] = reassigned_budget_id
 
     response: Final = await _table(OrganizationRepository(prisma_client)).update(
         where={"organization_id": data.organization_id},
@@ -1682,14 +1700,19 @@ async def organization_member_delete(
             prisma_client=prisma_client,
         )
 
-        if data.user_email is not None and data.user_id is None:
-            existing_user_email_row: Final = await find_member_if_email(data.user_email, prisma_client)
-            data.user_id = existing_user_email_row.user_id
+        member_user_id: Final = await _member_delete_user_id(data, prisma_client)
+
+        await _remove_user_from_organization_teams(
+            user_id=member_user_id,
+            organization_id=data.organization_id,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+        )
 
         member_to_delete: Final = await _table(OrganizationMembershipRepository(prisma_client)).delete(
             where={
                 "user_id_organization_id": {
-                    "user_id": data.user_id,
+                    "user_id": member_user_id,
                     "organization_id": data.organization_id,
                 }
             }
@@ -1699,6 +1722,49 @@ async def organization_member_delete(
     except Exception as e:
         verbose_proxy_logger.exception("Error deleting member from organization: %s", e)
         raise e
+
+
+async def _member_delete_user_id(data: OrganizationMemberDeleteRequest, prisma_client: PrismaClient) -> str:
+    if data.user_id is not None:
+        return data.user_id
+    assert data.user_email is not None, "MemberDeleteRequest.check_user_info requires user_id or user_email"
+    return (await find_member_if_email(data.user_email, prisma_client)).user_id
+
+
+async def _remove_user_from_organization_teams(
+    user_id: str,
+    organization_id: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+) -> None:
+    """Membership in an organization's teams is granted through the organization, so leaving it takes the user off
+    every one of its teams."""
+    organization_teams: Final = await TeamRepository(prisma_client, use_writer=True).find_by_organization_id(
+        organization_id
+    )
+    user: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(where={"user_id": user_id})
+    user_team_ids: Final = frozenset(user.teams if user is not None else ())
+    member_team_ids: Final = tuple(
+        team.team_id
+        for team in organization_teams
+        if team.team_id in user_team_ids or any(member.user_id == user_id for member in team.members_with_roles)
+    )
+    for team_id in member_team_ids:
+        await _remove_user_from_team_unless_already_gone(team_id, user_id, user_api_key_dict)
+
+
+async def _remove_user_from_team_unless_already_gone(
+    team_id: str, user_id: str, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import UserNotInTeamError, team_member_delete
+
+    try:
+        await team_member_delete(
+            data=TeamMemberDeleteRequest(team_id=team_id, user_id=user_id),
+            user_api_key_dict=user_api_key_dict,
+        )
+    except UserNotInTeamError:
+        return
 
 
 async def add_member_to_organization(

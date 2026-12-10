@@ -61,10 +61,24 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost_calculator import base_model_for_pricing, bedrock_profile_pricing, cost_map_key_declared_prices
+from litellm.cost.shared.model_resolution import (
+    base_model_declares_rates,
+    base_model_for_pricing,
+    bedrock_profile_pricing,
+    cost_map_entry_prices_anything,
+    cost_map_key_declared_prices,
+)
+from litellm.cost.shared.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, set_item, subscript, without
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    prompt_management_callback_names,
+    set_item,
+    subscript,
+    without,
+)
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
@@ -72,7 +86,6 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     is_registered_custom_provider,
     resolve_model_and_provider_for_metadata,
 )
-from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
@@ -95,6 +108,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     without_model_capability_flags,
 )
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
+from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.redis.stores.connection import connect
@@ -126,6 +140,7 @@ from litellm.types.router import (
     validate_litellm_params_strictly,
 )
 from litellm.types.utils import (
+    ABOVE_THRESHOLD_COST_KEY_PATTERN,
     DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS,
     CustomPricingLiteLLMParams,
@@ -137,6 +152,7 @@ from litellm.utils import (
     ModelInfoLookupMiss,
     base_fields_replaced_by,
     catalog_with_runtime_registrations,
+    declares_foreign_provider,
     get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
@@ -150,7 +166,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.steps.prerouting import PreRoutingStrategies
     from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
     from litellm.types.utils import ModelInfo as ModelMapInfo
 
 # The PTU share teams and the team ceilings read so far.
@@ -383,6 +399,28 @@ def _inherited_off_peak_base_rates(
     }
 
 
+def _inherited_base_rates_for_service_tier_only(
+    host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
+) -> Mapping[str, object]:
+    """The whole backend entry copied by an entry whose only prices are service-tier rates."""
+    declared_prices: Final = tuple(
+        field
+        for field, value in model_info.items()
+        if value is not None
+        and (field in CustomPricingLiteLLMParams.model_fields or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field))
+    )
+    if not declared_prices or not all(field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) for field in declared_prices):
+        return {}
+    backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
+    if backend_entry is None:
+        return {}
+    return {
+        field: copy.deepcopy(value)
+        for field, value in backend_entry.items()
+        if model_info.get(field) is None and value is not None
+    }
+
+
 def _inherited_tiered_output_rate(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
@@ -448,6 +486,10 @@ def cost_map_backend_model(deployment: Deployment) -> str:
     params_base_model: Final = base_model_for_pricing(params.get("base_model"))
     if params_base_model:
         return params_base_model
+    return _invoked_cost_map_model(deployment, params)
+
+
+def _invoked_cost_map_model(deployment: Deployment, params: Mapping[str, object]) -> str:
     model: Final = deployment.litellm_params.model
     invoked_model: Final = params.get("model_id")
     if isinstance(invoked_model, str) and invoked_model and _bedrock_profile(params, model):
@@ -460,18 +502,62 @@ def cost_map_backend_model(deployment: Deployment) -> str:
     return model
 
 
+def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str | None:
+    model: Final = deployment.litellm_params.model
+    extra_params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_extra or {})
+    profile_arn: Final = next(
+        (
+            candidate
+            for candidate in (model, extra_params.get("model_id"))
+            if isinstance(candidate, str) and is_bedrock_application_inference_profile_arn(candidate)
+        ),
+        None,
+    )
+    if profile_arn is None:
+        return None
+    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
+    if not _bedrock_profile(params, model):
+        return None
+    params_base_model: Final = params.get("base_model")
+    base_model_field, billed_base_model = (
+        ("litellm_params.base_model", params_base_model)
+        if isinstance(params_base_model, str) and params_base_model
+        else ("model_info.base_model", deployment.model_info.base_model)
+    )
+    billed_model: Final = base_model_for_pricing(billed_base_model) or _invoked_cost_map_model(deployment, params)
+    if base_model_declares_rates(billed_model, "bedrock"):
+        return None
+    custom_pricing: Final = {
+        field: value
+        for field in CustomPricingLiteLLMParams.model_fields
+        if (value := params.get(field, deployment.model_info.get(field))) is not None
+    }
+    if cost_map_entry_prices_anything(custom_pricing):
+        return None
+    model_name: Final = deployment.model_info.team_public_model_name or deployment.model_name
+    warning: Final = (
+        f"Deployment '{model_name}' calls the Bedrock application inference profile '{profile_arn}' with no "
+        f"{base_model_field} that litellm can price. The profile ARN does not name a model, so litellm records $0 "
+        f"spend for these calls. Set {base_model_field} to the cost map id of the model the profile was copied "
+        "from, such as us.<model id> for a copy of a cross-region inference profile, to track their cost. "
+        "base_model also decides which request params litellm sends for that model."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
 def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) -> Mapping[str, object]:
     """The ``model_info`` a deployment contributes to ``litellm.model_cost``
     (``_deployment_model_cost_payload``): its model_info, its custom pricing, then the inherited rates."""
     declared: Final = dict(_MODEL_INFO_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True)))
+    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
     custom_pricing: Final = {
         field: value
-        for field in CustomPricingLiteLLMParams.model_fields
-        if (value := deployment.litellm_params.get(field)) is not None
+        for field, value in params.items()
+        if field in CustomPricingLiteLLMParams.model_fields or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field)
     }
     backend_model: Final = cost_map_backend_model(deployment)
     provider: Final = deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider
-    params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
     priced: Final = {**declared, **custom_pricing}
     profile_backend: Final = bool(
         params.get("model_id")
@@ -485,7 +571,11 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
         deployment.litellm_params.model if profile_backend and contains_bedrock_arn(backend_model) else backend_model
     )
     with_profile: Final = {**priced, **profile_pricing}
-    off_peak: Final = {**with_profile, **_inherited_off_peak_base_rates(host, with_profile, rates_model, provider)}
+    tier_only: Final = {
+        **with_profile,
+        **_inherited_base_rates_for_service_tier_only(host, with_profile, rates_model, provider),
+    }
+    off_peak: Final = {**tier_only, **_inherited_off_peak_base_rates(host, tier_only, rates_model, provider)}
     cached: Final = (
         {**off_peak, **_inherited_cache_pricing(host, off_peak, rates_model, provider)}
         if off_peak.get("input_cost_per_token") is not None
@@ -591,8 +681,13 @@ def register_deployment_in_model_cost(
             add_to_provider_model_sets=False,
         )
     backend_keys: Final = _backend_cost_map_keys(model=model, custom_llm_provider=custom_llm_provider)
+    catalog: Final = catalog_with_runtime_registrations()
+    if declares_foreign_provider(registered, model, custom_llm_provider) and any(
+        model_cost_registration_key(key) in catalog for key in backend_keys
+    ):
+        return
     shared_model_info: Final = _shared_backend_model_info_for_keys(
-        catalog=catalog_with_runtime_registrations(),
+        catalog=catalog,
         backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
         shared_model_info=shared_backend_model_info(registered),
     )
@@ -760,6 +855,16 @@ def _duplicate_of(step: Mapping[str, object], entry: _BuildEntry) -> bool:
     return entry.duplicate if entry.duplicate is not None else step.get("duplicate_id") is True
 
 
+def escaped_lone_surrogate_name(name: object) -> str | None:
+    if not isinstance(name, str) or name.isascii():
+        return None
+    try:
+        _ = name.encode()
+    except UnicodeEncodeError:
+        return name.encode(errors="backslashreplace").decode()
+    return None
+
+
 def _index_key(value: object) -> str | None:
     """``value`` as a key of the router's name and id indexes: a dict lookup hashes any key and only
     a string can match, so another hashable key finds nothing (``None``), and an unhashable one
@@ -885,15 +990,21 @@ class HostRegistry(HostModelInfo):
         self._has_wildcard_catalog: bool = False
         # The PTU share teams and team ceilings, until the model list next changes.
         self._ptu_cache: _PTUMemo | None = None
-        self._cached_get_model_group_info: Callable[[str], ModelGroupInfo | None] = lru_cache(  # pyright: ignore[reportIncompatibleMethodOverride]  # the per-router cache shadows the uncached method, as the core keeps it
-            maxsize=DEFAULT_MAX_LRU_CACHE_SIZE
-        )(self._core_get_model_group_info)
-        self._core_cached_deployment_model_info: Callable[[str, str], ModelMapInfo | None] = lru_cache(
-            maxsize=DEFAULT_MAX_LRU_CACHE_SIZE
-        )(self._core_get_deployment_model_info)
-        self.cached_deployment_tracks_usage: Callable[[str, str], bool] = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(
-            self._deployment_tracks_usage
+        group_info: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._core_get_model_group_info)
+        deployment_info: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._core_get_deployment_model_info)
+        tracks_usage: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._deployment_tracks_usage)
+        self._cached_get_model_group_info: Callable[[str], ModelGroupInfo | None] = (  # pyright: ignore[reportIncompatibleMethodOverride]  # the per-router cache shadows the uncached method, as the core keeps it
+            model_cost_table.ScheduleCheckedCache(group_info, group_info.cache_clear, group_info.cache_info)
         )
+        self._core_cached_deployment_model_info: Callable[[str, str], ModelMapInfo | None] = (
+            model_cost_table.ScheduleCheckedCache(
+                deployment_info, deployment_info.cache_clear, deployment_info.cache_info
+            )
+        )
+        self.cached_deployment_tracks_usage: Callable[[str, str], bool] = model_cost_table.ScheduleCheckedCache(
+            tracks_usage, tracks_usage.cache_clear, tracks_usage.cache_info
+        )
+        model_cost_table.when_scheduled_prices_move(self._invalidate_model_group_info_cache)
 
     def __getattr__(self, name: str) -> object:
         from litellm.router_rust.core import RustCoreUnsupported
@@ -1375,6 +1486,7 @@ class HostRegistry(HostModelInfo):
                 deployment.model_info["supported_environments"],
             )
             return None
+        warn_on_unpriced_bedrock_application_profile(deployment)
         for pattern in deployment.litellm_params.tag_regex or []:
             try:
                 re.compile(pattern)
@@ -1401,6 +1513,7 @@ class HostRegistry(HostModelInfo):
         warn_on_unenforced_endpoint_flag(
             model_name=deployment.model_name, model_info=deployment.model_info.model_dump()
         )
+        warn_on_unpriced_bedrock_application_profile(deployment)
         served: Final = with_admin_api_key_secret_reference(without_model_capability_flags(deployment))
         build.pending = served  # rebind-ok: the build's state, which each step advances
         build.stored = served.to_json(exclude_none=True)  # rebind-ok: the build's state, which each step advances
@@ -1421,7 +1534,9 @@ class HostRegistry(HostModelInfo):
                 deployment.litellm_params.drop_params,
             )
         dynamic: Final = self._host.dynamic()
-        if "/" in litellm_model and litellm_model.split("/")[0] in dynamic.known_custom_logger_compatible_callbacks:
+        if "/" in litellm_model and litellm_model.split("/", 1)[0] in prompt_management_callback_names(
+            dynamic.known_custom_logger_compatible_callbacks
+        ):
             return None
         if declared_authenticating_provider(litellm_model, deployment.litellm_params.custom_llm_provider) is not None:
             _, provider = self._model_group_llm_provider(deployment.litellm_params)
@@ -2100,6 +2215,8 @@ class HostRegistry(HostModelInfo):
     def _core_get_model_list(
         self, model_name: str | None = None, team_id: str | None = None
     ) -> list[UntypedEntry] | None:  # mutable-ok: a fresh list, as get_model_list returns
+        if escaped_lone_surrogate_name(model_name) is not None:
+            return []
         with self._deployment_index_lock:
             if model_name is not None and _index_key(model_name) is None:
                 # No index holds it, so `_get_wildcard_deployments` reads it: what the pattern routers raise.
@@ -2195,12 +2312,12 @@ class HostRegistry(HostModelInfo):
             if deployment is not None and deployment.model_name:
                 return deployment.model_name
             return model_id
-        listed, serving, raw = handle.lookup_name_serving(model_id, self._list_scope(None))
+        serving, raw = handle.lookup_name_serving(model_id, self._list_scope(None))
         self._raise_at(raw)
-        if not listed:
+        if not serving.listed:
             return None
-        if serving is not None:
-            return serving
+        if serving.name is not None:
+            return serving.name
         if self._core_is_recognized_model(model_id):
             return model_id
         if custom_llm_provider is None:

@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict
 from litellm.llms.bedrock.chat.invoke_transformations.amazon_twelvelabs_pegasus_transformation import (
     AmazonTwelveLabsPegasusConfig,
 )
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
 
@@ -158,3 +159,39 @@ def test_null_response_format_sends_no_response_format() -> None:
 def test_response_format_that_is_neither_a_schema_nor_a_model_raises_type_error() -> None:
     with pytest.raises(TypeError):
         _request_with_response_format("json")
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_transform_response_without_token_count_headers_leaves_out_the_audio_it_never_sends() -> None:
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            AmazonTwelveLabsPegasusConfig()
+            .transform_response(
+                model="twelvelabs.pegasus-1-2-v1:0",
+                raw_response=httpx.Response(200, json={"message": "A cat jumps.", "finishReason": "stop"}),
+                model_response=ModelResponse(),
+                logging_obj=Mock(),
+                request_data={},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)

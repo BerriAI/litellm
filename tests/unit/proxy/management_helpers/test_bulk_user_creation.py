@@ -1,6 +1,7 @@
 import json
 from contextlib import asynccontextmanager
 from typing import Final
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -19,6 +20,7 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
 from litellm.types.utils import CredentialItem
 
 ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+ORG_ADMIN: Final = UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN)
 INTERNAL: Final = UserAPIKeyAuth(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER)
 
 
@@ -111,6 +113,27 @@ class _MembershipTable:
         return len(data)
 
 
+class _BudgetRow(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+    budget_id: str
+    max_budget: float | None = None
+    budget_duration: str | None = None
+
+
+class _BudgetTable:
+    def __init__(self, budgets: list[_BudgetRow]) -> None:
+        self.rows = {budget.budget_id: budget for budget in budgets}
+
+    async def find_unique(self, where: dict[str, str]) -> _BudgetRow | None:
+        return self.rows.get(where["budget_id"])
+
+    async def create(self, data: dict[str, object]) -> _BudgetRow:
+        row: Final = _BudgetRow.model_validate({**data, "budget_id": f"member-budget-{len(self.rows)}"})
+        self.rows[row.budget_id] = row
+        return row
+
+
 class _PermissionRow(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
 
@@ -131,6 +154,7 @@ class _Tx:
     def __init__(self, db: "_Db") -> None:
         self.litellm_teamtable = db.litellm_teamtable
         self.litellm_teammembership = db.litellm_teammembership
+        self.litellm_budgettable = db.litellm_budgettable
         self.locks: list[str] = []
 
     async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
@@ -150,7 +174,9 @@ class _Db:
         fail_ids: frozenset[str] = frozenset(),
         commit_then_drop: bool = False,
         raced_ids: frozenset[str] = frozenset(),
+        budgets: list[_BudgetRow] | None = None,
     ) -> None:
+        self.litellm_budgettable = _BudgetTable(budgets or [])
         self.litellm_usertable = _UserTable(fail_ids, commit_then_drop, raced_ids)
         self.litellm_teamtable = _TeamTable(teams)
         self.litellm_teammembership = _MembershipTable()
@@ -164,8 +190,9 @@ class _FakePrisma:
         fail_ids: frozenset[str] = frozenset(),
         commit_then_drop: bool = False,
         raced_ids: frozenset[str] = frozenset(),
+        budgets: list[_BudgetRow] | None = None,
     ) -> None:
-        self.db = _Db(teams or [], fail_ids, commit_then_drop, raced_ids)
+        self.db = _Db(teams or [], fail_ids, commit_then_drop, raced_ids, budgets)
         self.tx_count = 0
         self.locks: list[str] = []
 
@@ -211,6 +238,33 @@ async def _run(prisma, users, caller=ADMIN, license=None, generate_key=_no_keys)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_ips", "expected"),
+    [(None, ["192.0.2.0/24"]), (["192.0.2.7"], ["192.0.2.7"]), ([], None), (["198.51.100.7"], None)],
+)
+async def test_bulk_new_user_keys_respect_org_admin_allowlist(
+    monkeypatch: pytest.MonkeyPatch, default_ips: list[str] | None, expected: list[str] | None
+) -> None:
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"allowed_ips": default_ips})
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.ORG_ADMIN, allowed_ips=["192.0.2.0/24"])
+    writes: Final = []
+
+    async def generate_key(**kwargs: object) -> dict[str, object]:
+        writes.append(kwargs["allowed_ips"])
+        return {"token": "issued"}
+
+    result: Final = await _run(
+        _FakePrisma(),
+        [{"user_id": "new-user", "user_role": "internal_user", "auto_create_key": True}],
+        caller=caller,
+        generate_key=generate_key,
+    )
+    assert result.data[0].success is (expected is not None)
+    assert writes == ([] if expected is None else [expected])
+    assert result.data[0].key == (None if expected is None else "issued")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("user_id", [None, "", "  employee-42  ", " \t"])
 async def test_bulk_keeps_existing_user_id_generation_and_whitespace_behavior(user_id: str | None) -> None:
     prisma: Final = _FakePrisma()
@@ -250,6 +304,47 @@ async def test_creates_users_and_team_membership_in_every_store():
         ("t1", "u2"),
         ("t2", "u1"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_default_team_cap_joins_the_team_member_budget_and_only_explicit_caps_get_their_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared: Final = _BudgetRow(budget_id="shared", max_budget=1500, budget_duration="30d")
+    budgeted: Final = LiteLLM_TeamTable(team_id="budgeted", metadata={"team_member_budget_id": shared.budget_id})
+    prisma: Final = _FakePrisma(teams=[budgeted, _team("unbudgeted")], budgets=[shared])
+    monkeypatch.setattr(
+        litellm,
+        "default_internal_user_params",
+        {
+            "teams": [
+                {"team_id": "budgeted", "max_budget_in_team": 1500, "user_role": "user"},
+                {"team_id": "unbudgeted", "max_budget_in_team": 40, "user_role": "user"},
+            ]
+        },
+    )
+
+    await _run(
+        prisma,
+        [
+            {"user_id": "defaulted"},
+            {"user_id": "explicit", "teams": [{"team_id": "budgeted", "max_budget_in_team": 700}]},
+        ],
+    )
+
+    budgets: Final = prisma.db.litellm_budgettable.rows
+    assert {
+        (m["user_id"], m["team_id"]): (
+            budgets[str(m["budget_id"])].max_budget,
+            budgets[str(m["budget_id"])].budget_duration,
+            m["budget_id"] == shared.budget_id,
+        )
+        for m in prisma.db.litellm_teammembership.rows
+    } == {
+        ("defaulted", "budgeted"): (1500, "30d", True),
+        ("defaulted", "unbudgeted"): (40, None, False),
+        ("explicit", "budgeted"): (700, None, False),
+    }
 
 
 @pytest.mark.asyncio
@@ -598,3 +693,35 @@ def test_request_rejects_unknown_fields_at_both_levels():
         BulkNewUserRequest(users=[{"user_email": "a@example.com", "user_emial": "typo"}])
     with pytest.raises(ValidationError, match="extra_forbidden"):
         BulkNewUserRequest(users=[{"user_email": "a@example.com"}], dry_run=True)
+
+@pytest.mark.asyncio
+async def test_only_proxy_admin_opts_a_created_key_out_of_default_guardrails() -> None:
+    metadata: Final = {"opted_out_global_guardrails": ["pii"]}
+    generate_key: Final = AsyncMock(return_value={"token": "test-u1-token"})
+    rows: Final = [
+        {"user_id": "u1", "auto_create_key": True, "metadata": metadata},
+        {"user_id": "u2", "auto_create_key": False, "metadata": metadata},
+    ]
+
+    prisma: Final = _FakePrisma()
+    response: Final = await _run(prisma, rows, caller=ORG_ADMIN, generate_key=generate_key)
+
+    assert [r.success for r in response.data] == [False, True]
+    assert "Only proxy admins can set" in (response.data[0].error or "")
+    assert generate_key.await_count == 0
+
+    admin_response: Final = await _run(_FakePrisma(), rows[:1], caller=ADMIN, generate_key=generate_key)
+
+    assert [r.key for r in admin_response.data] == ["test-u1-token"]
+
+
+@pytest.mark.asyncio
+async def test_bulk_create_keeps_accepting_the_disable_flag_from_an_org_admin() -> None:
+    generate_key: Final = AsyncMock(return_value={"token": "test-u1-token"})
+    row: Final = {"user_id": "u1", "auto_create_key": True, "metadata": {"disable_global_guardrails": True}}
+
+    response: Final = await _run(_FakePrisma(), [row], caller=ORG_ADMIN, generate_key=generate_key)
+
+    assert [r.key for r in response.data] == ["test-u1-token"]
+
+

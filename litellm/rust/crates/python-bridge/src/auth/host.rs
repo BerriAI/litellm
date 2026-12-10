@@ -3,17 +3,17 @@ use std::{fmt, sync::Arc, time::Duration};
 use litellm_config::LitellmRole;
 use litellm_coroutine::{Co, Reply};
 use litellm_gateway_auth_core::{
-    AgentIdentityFailure, AuthHost, BudgetExceeded, Error, KeyHash, OperatorHooks, Refreshed, Rows,
-    Token,
+    AgentIdentityFailure, AuthHost, BudgetExceeded, Error, JsonFetch, KeyHash, OperatorHooks,
+    Refreshed, Rows, Token,
     authn::{
-        jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedJwt, MappedKey},
+        jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
         key::Keyed,
     },
     body::Params,
     identity::{
         jwt::{
-            AliasRead, DelegatedTeam, FinishedJwt, IdentityRead, JwtIdentity, ManagedAgent,
-            ModelAccess, Org, RegisteredAgent, Team, TeamRead, UserLookup, UserRead,
+            AliasRead, DelegatedTeam, IdentityRead, ManagedAgent, ModelAccess, Org,
+            RegisteredAgent, Team, TeamRead, UserLookup, UserRead,
         },
         key::Owner,
     },
@@ -126,19 +126,13 @@ pub(crate) struct Delegation {
     pub(crate) allowed_team_ids: Option<Vec<String>>,
 }
 
-/// `FinishedJwt`, owned.
-pub(crate) enum Finished {
-    Identity(Box<JwtIdentity<PyRows>>),
-    AutoRegisteredKey(Box<MappedJwt<PyRow>>, PyRow),
-}
-
-fn owned(text: Option<&str>) -> Option<String> {
+fn to_owned_text(text: Option<&str>) -> Option<String> {
     text.map(str::to_owned)
 }
 
 /// One host question. The core never sees Python: each method of `AuthHost` becomes one of these,
 /// Python answers it, and the reply wakes the core.
-pub(crate) enum Ask {
+pub(crate) enum AuthHostCall {
     ValidatedEndUserId {
         end_user_id: String,
         reply: Reply<Option<String>>,
@@ -210,6 +204,12 @@ pub(crate) enum Ask {
         runs_inference_checks: bool,
         reply: Reply<Result<(), BudgetExceeded>>,
     },
+    JwtUserModelBudget {
+        user: PyRow,
+        user_id: String,
+        team_id: Option<String>,
+        reply: Reply<Result<(), BudgetExceeded>>,
+    },
     KeyTeam {
         team_id: String,
         reply: Reply<Option<PyRow>>,
@@ -229,7 +229,7 @@ pub(crate) enum Ask {
 
     FetchJson {
         url: String,
-        reply: Reply<Option<Value>>,
+        reply: Reply<JsonFetch>,
     },
     FetchUserinfo {
         endpoint: String,
@@ -328,10 +328,6 @@ pub(crate) enum Ask {
         end_user_id: String,
         reply: Reply<PyRow>,
     },
-    FinishJwt {
-        finished: Finished,
-        reply: Reply<Result<PyRow, BudgetExceeded>>,
-    },
 
     KeyMappingHash {
         claim_field: String,
@@ -376,29 +372,36 @@ pub(crate) enum Ask {
 }
 
 pub(crate) struct PythonAuthHost {
-    pub(crate) co: Co<Ask>,
+    pub(crate) co: Co<AuthHostCall>,
 }
 
 impl PythonAuthHost {
-    async fn ask<A>(&self, ask: impl FnOnce(Reply<A>) -> Ask) -> Result<A, Error> {
-        self.co.yield_(ask).await.map_err(|_| Error::HostFailed)
+    async fn call_host<A>(
+        &self,
+        host_call: impl FnOnce(Reply<A>) -> AuthHostCall,
+    ) -> Result<A, Error> {
+        self.co
+            .yield_(host_call)
+            .await
+            .map_err(|_| Error::HostFailed)
     }
 }
 
 impl OperatorHooks for PythonAuthHost {
     async fn custom_validate(&self, claims: &Value) -> Result<bool, Error> {
         let claims = claims.clone();
-        self.ask(|reply| Ask::CustomValidate { claims, reply })
+        self.call_host(|reply| AuthHostCall::CustomValidate { claims, reply })
             .await
     }
 }
 
 impl AuthHost for PythonAuthHost {
+    const READ_KEY_AFFILIATIONS: bool = false;
     type Rows = PyRows;
 
     async fn validated_end_user_id(&self, end_user_id: &str) -> Result<Option<String>, Error> {
         let end_user_id = end_user_id.to_owned();
-        self.ask(|reply| Ask::ValidatedEndUserId { end_user_id, reply })
+        self.call_host(|reply| AuthHostCall::ValidatedEndUserId { end_user_id, reply })
             .await
     }
     async fn prefetch_identity(
@@ -406,44 +409,49 @@ impl AuthHost for PythonAuthHost {
         unread: Option<&Token>,
         end_user_id: Option<&str>,
     ) -> Result<(), Error> {
-        let (token, end_user_id) = (unread.cloned(), owned(end_user_id));
-        self.ask(|reply| Ask::PrefetchIdentity {
+        let (token, end_user_id) = (unread.cloned(), to_owned_text(end_user_id));
+        self.call_host(|reply| AuthHostCall::PrefetchIdentity {
             token,
             end_user_id,
             reply,
         })
         .await
     }
-    async fn end_user(&self, end_user_id: Option<&str>) -> Result<PyRow, Error> {
-        let end_user_id = owned(end_user_id);
-        self.ask(|reply| Ask::EndUser { end_user_id, reply })
+    async fn find_end_user(&self, end_user_id: Option<&str>) -> Result<PyRow, Error> {
+        let end_user_id = to_owned_text(end_user_id);
+        self.call_host(|reply| AuthHostCall::EndUser { end_user_id, reply })
             .await?
             .map_err(Error::from)
     }
     async fn cached_key(&self, hash: &KeyHash) -> Result<Option<Keyed<PyRow>>, Error> {
         let hash = hash.clone();
-        self.ask(|reply| Ask::CachedKey { hash, reply }).await
+        self.call_host(|reply| AuthHostCall::CachedKey { hash, reply })
+            .await
     }
     async fn ui_key(&self, token: &Token) -> Result<Option<Keyed<PyRow>>, Error> {
         let token = token.clone();
-        self.ask(|reply| Ask::UiKey { token, reply }).await
+        self.call_host(|reply| AuthHostCall::UiKey { token, reply })
+            .await
     }
     async fn evict_key(&self, hash: &KeyHash) -> Result<(), Error> {
         let hash = hash.clone();
-        self.ask(|reply| Ask::EvictKey { hash, reply }).await
+        self.call_host(|reply| AuthHostCall::EvictKey { hash, reply })
+            .await
     }
     async fn cached_team(&self, team_id: &str) -> Result<Option<Refreshed<PyRow>>, Error> {
         let team_id = team_id.to_owned();
-        self.ask(|reply| Ask::CachedTeam { team_id, reply }).await
+        self.call_host(|reply| AuthHostCall::CachedTeam { team_id, reply })
+            .await
     }
     async fn with_team(&self, key: &PyRow, team: &PyRow) -> Result<PyRow, Error> {
         let (key, team) = (key.clone(), team.clone());
-        self.ask(|reply| Ask::WithTeam { key, team, reply }).await
+        self.call_host(|reply| AuthHostCall::WithTeam { key, team, reply })
+            .await
     }
     // TODO: declined until Python's request body check calls the Rust one, which asks Python's
     // CredentialAccessor through a `RustAuthStep` added in that change
-    async fn credential(&self, _: &str) -> Result<Option<Params>, Error> {
-        Err(Error::HostDeclined)
+    async fn find_credential(&self, _: &str) -> Result<Option<Params>, Error> {
+        Err(Error::NeedsPython)
     }
     async fn db_key(
         &self,
@@ -451,7 +459,7 @@ impl AuthHost for PythonAuthHost {
         end_user: &PyRow,
     ) -> Result<Option<Keyed<PyRow>>, Error> {
         let (hash, end_user) = (hash.clone(), end_user.clone());
-        self.ask(|reply| Ask::DbKey {
+        self.call_host(|reply| AuthHostCall::DbKey {
             hash,
             end_user,
             reply,
@@ -460,44 +468,51 @@ impl AuthHost for PythonAuthHost {
     }
     async fn with_temp_budget(&self, key: Keyed<PyRow>) -> Result<Keyed<PyRow>, Error> {
         let key = key.row;
-        self.ask(|reply| Ask::WithTempBudget { key, reply }).await
+        self.call_host(|reply| AuthHostCall::WithTempBudget { key, reply })
+            .await
     }
     async fn normalize_model(&self, key: &PyRow) -> Result<(), Error> {
         let key = key.clone();
-        self.ask(|reply| Ask::NormalizeModel { key, reply }).await
+        self.call_host(|reply| AuthHostCall::NormalizeModel { key, reply })
+            .await
     }
     async fn prefetch_auth_objects(&self, key: &PyRow, end_user: &PyRow) -> Result<(), Error> {
         let (key, end_user) = (key.clone(), end_user.clone());
-        self.ask(|reply| Ask::PrefetchAuthObjects {
+        self.call_host(|reply| AuthHostCall::PrefetchAuthObjects {
             key,
             end_user,
             reply,
         })
         .await
     }
-    async fn key_owner(&self, user_id: &str) -> Result<Option<Owner<PyRow>>, Error> {
+    async fn find_key_owner(&self, user_id: &str) -> Result<Option<Owner<PyRow>>, Error> {
         let user_id = user_id.to_owned();
-        self.ask(|reply| Ask::KeyOwner { user_id, reply }).await
+        self.call_host(|reply| AuthHostCall::KeyOwner { user_id, reply })
+            .await
     }
     async fn key_skips_budget_checks(&self, key: &PyRow) -> Result<bool, Error> {
         let key = key.clone();
-        self.ask(|reply| Ask::KeySkipsBudgetChecks { key, reply })
+        self.call_host(|reply| AuthHostCall::KeySkipsBudgetChecks { key, reply })
             .await
     }
-    async fn team_member_budget(&self, key: &PyRow, owner: Option<&PyRow>) -> Result<(), Error> {
+    async fn check_team_member_budget(
+        &self,
+        key: &PyRow,
+        owner: Option<&PyRow>,
+    ) -> Result<(), Error> {
         let (key, owner) = (key.clone(), owner.cloned());
-        self.ask(|reply| Ask::TeamMemberBudget { key, owner, reply })
+        self.call_host(|reply| AuthHostCall::TeamMemberBudget { key, owner, reply })
             .await?
             .map_err(Error::from)
     }
-    async fn key_budgets(
+    async fn check_key_budgets(
         &self,
         key: &PyRow,
         owner: Option<&PyRow>,
         runs_inference_checks: bool,
     ) -> Result<(), Error> {
         let (key, owner) = (key.clone(), owner.cloned());
-        self.ask(|reply| Ask::KeyBudgets {
+        self.call_host(|reply| AuthHostCall::KeyBudgets {
             key,
             owner,
             runs_inference_checks,
@@ -506,30 +521,61 @@ impl AuthHost for PythonAuthHost {
         .await?
         .map_err(Error::from)
     }
-    async fn key_team(&self, team_id: &str) -> Result<Option<PyRow>, Error> {
+    async fn check_jwt_user_model_budget(
+        &self,
+        user: &PyRow,
+        user_id: &str,
+        team_id: Option<&str>,
+    ) -> Result<(), Error> {
+        let (user, user_id, team_id) = (user.clone(), user_id.to_owned(), to_owned_text(team_id));
+        self.call_host(|reply| AuthHostCall::JwtUserModelBudget {
+            user,
+            user_id,
+            team_id,
+            reply,
+        })
+        .await?
+        .map_err(Error::from)
+    }
+    async fn find_key_team(
+        &self,
+        team_id: &str,
+    ) -> Result<Option<litellm_gateway_auth_core::identity::key::KeyTeam<PyRow>>, Error> {
         let team_id = team_id.to_owned();
-        self.ask(|reply| Ask::KeyTeam { team_id, reply }).await
+        let row = self
+            .call_host(|reply| AuthHostCall::KeyTeam { team_id, reply })
+            .await?;
+        Ok(
+            row.map(|row| litellm_gateway_auth_core::identity::key::KeyTeam {
+                row,
+                organization_id: None,
+            }),
+        )
     }
-    async fn object_permission(&self, id: &str) -> Result<Option<PyRow>, Error> {
+    async fn find_object_permission(&self, id: &str) -> Result<Option<PyRow>, Error> {
         let id = id.to_owned();
-        self.ask(|reply| Ask::ObjectPermission { id, reply }).await
+        self.call_host(|reply| AuthHostCall::ObjectPermission { id, reply })
+            .await
     }
-    async fn project(&self, project_id: &str) -> Result<Option<PyRow>, Error> {
+    async fn find_project(&self, project_id: &str) -> Result<Option<PyRow>, Error> {
         let project_id = project_id.to_owned();
-        self.ask(|reply| Ask::Project { project_id, reply }).await
+        self.call_host(|reply| AuthHostCall::Project { project_id, reply })
+            .await
     }
-    async fn proxy_budget_alert(&self, key: &PyRow) -> Result<(), Error> {
+    async fn send_proxy_budget_alert(&self, key: &PyRow) -> Result<(), Error> {
         let key = key.clone();
-        self.ask(|reply| Ask::ProxyBudgetAlert { key, reply }).await
+        self.call_host(|reply| AuthHostCall::ProxyBudgetAlert { key, reply })
+            .await
     }
 
-    async fn fetch_json(&self, url: &str) -> Result<Option<Value>, Error> {
+    async fn fetch_json(&self, url: &str) -> Result<JsonFetch, Error> {
         let url = url.to_owned();
-        self.ask(|reply| Ask::FetchJson { url, reply }).await
+        self.call_host(|reply| AuthHostCall::FetchJson { url, reply })
+            .await
     }
     async fn fetch_userinfo(&self, endpoint: &str, token: &Token) -> Result<Option<Value>, Error> {
         let (endpoint, token) = (endpoint.to_owned(), token.clone());
-        self.ask(|reply| Ask::FetchUserinfo {
+        self.call_host(|reply| AuthHostCall::FetchUserinfo {
             endpoint,
             token,
             reply,
@@ -538,11 +584,12 @@ impl AuthHost for PythonAuthHost {
     }
     async fn cached_document(&self, key: &str) -> Result<Option<Value>, Error> {
         let key = key.to_owned();
-        self.ask(|reply| Ask::CachedDocument { key, reply }).await
+        self.call_host(|reply| AuthHostCall::CachedDocument { key, reply })
+            .await
     }
     async fn cache_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
         let (key, value) = (key.to_owned(), Box::new(value.clone()));
-        self.ask(|reply| Ask::CacheDocument {
+        self.call_host(|reply| AuthHostCall::CacheDocument {
             key,
             value,
             ttl,
@@ -552,7 +599,7 @@ impl AuthHost for PythonAuthHost {
     }
     async fn cached_key_mapping(&self, claim: MappedClaim<'_>) -> Result<Option<Value>, Error> {
         let claim = OwnedClaim::from(claim);
-        self.ask(|reply| Ask::CachedKeyMapping { claim, reply })
+        self.call_host(|reply| AuthHostCall::CachedKeyMapping { claim, reply })
             .await
     }
     async fn cache_key_mapping(
@@ -562,7 +609,7 @@ impl AuthHost for PythonAuthHost {
         ttl: Duration,
     ) -> Result<(), Error> {
         let (claim, value) = (OwnedClaim::from(claim), Box::new(value.clone()));
-        self.ask(|reply| Ask::CacheKeyMapping {
+        self.call_host(|reply| AuthHostCall::CacheKeyMapping {
             claim,
             value,
             ttl,
@@ -572,26 +619,28 @@ impl AuthHost for PythonAuthHost {
     }
     async fn forget_key_mapping(&self, claim: MappedClaim<'_>) -> Result<(), Error> {
         let claim = OwnedClaim::from(claim);
-        self.ask(|reply| Ask::ForgetKeyMapping { claim, reply })
+        self.call_host(|reply| AuthHostCall::ForgetKeyMapping { claim, reply })
             .await
     }
 
     async fn team(&self, team_id: &str, upsert: bool) -> Result<TeamRead<PyRow>, Error> {
         let team_id = team_id.to_owned();
-        self.ask(|reply| Ask::Team {
+        self.call_host(|reply| AuthHostCall::Team {
             team_id,
             upsert,
             reply,
         })
         .await
     }
-    async fn team_by_alias(&self, alias: &str) -> Result<AliasRead<PyRow>, Error> {
+    async fn find_team_by_alias(&self, alias: &str) -> Result<AliasRead<PyRow>, Error> {
         let alias = alias.to_owned();
-        self.ask(|reply| Ask::TeamByAlias { alias, reply }).await
+        self.call_host(|reply| AuthHostCall::TeamByAlias { alias, reply })
+            .await
     }
-    async fn granting_team(&self, team_id: &str) -> Result<TeamRead<PyRow>, Error> {
+    async fn find_granting_team(&self, team_id: &str) -> Result<TeamRead<PyRow>, Error> {
         let team_id = team_id.to_owned();
-        self.ask(|reply| Ask::GrantingTeam { team_id, reply }).await
+        self.call_host(|reply| AuthHostCall::GrantingTeam { team_id, reply })
+            .await
     }
     async fn bind_team_member(
         &self,
@@ -602,7 +651,7 @@ impl AuthHost for PythonAuthHost {
             return Ok(team);
         };
         let read = self
-            .ask(|reply| Ask::BindTeamMember {
+            .call_host(|reply| AuthHostCall::BindTeamMember {
                 team: team.row,
                 roster,
                 user_id: user_id.to_owned(),
@@ -615,9 +664,10 @@ impl AuthHost for PythonAuthHost {
         &self,
         user_id: &str,
         team_id: &str,
+        _: litellm_gateway_auth_core::AffiliationRead,
     ) -> Result<Option<PyRow>, Error> {
         let (user_id, team_id) = (user_id.to_owned(), team_id.to_owned());
-        self.ask(|reply| Ask::LoadTeamMembership {
+        self.call_host(|reply| AuthHostCall::LoadTeamMembership {
             user_id,
             team_id,
             reply,
@@ -625,17 +675,18 @@ impl AuthHost for PythonAuthHost {
         .await
     }
 
-    async fn user(&self, lookup: &UserLookup<'_>) -> Result<UserRead<PyRow>, Error> {
+    async fn find_user(&self, lookup: &UserLookup<'_>) -> Result<UserRead<PyRow>, Error> {
         let lookup = Box::new(Lookup::from(lookup));
-        self.ask(|reply| Ask::User { lookup, reply }).await
+        self.call_host(|reply| AuthHostCall::User { lookup, reply })
+            .await
     }
     async fn resolve_user_identity(
         &self,
         lookup: &UserLookup<'_>,
         team_id: Option<&str>,
     ) -> Result<IdentityRead<PyRows>, Error> {
-        let (lookup, team_id) = (Box::new(Lookup::from(lookup)), owned(team_id));
-        self.ask(|reply| Ask::ResolveUserIdentity {
+        let (lookup, team_id) = (Box::new(Lookup::from(lookup)), to_owned_text(team_id));
+        self.call_host(|reply| AuthHostCall::ResolveUserIdentity {
             lookup,
             team_id,
             reply,
@@ -644,7 +695,7 @@ impl AuthHost for PythonAuthHost {
     }
     async fn set_user_role(&self, user: &PyRow, role: LitellmRole) -> Result<PyRow, Error> {
         let user = user.clone();
-        self.ask(|reply| Ask::SetUserRole { user, role, reply })
+        self.call_host(|reply| AuthHostCall::SetUserRole { user, role, reply })
             .await
     }
     async fn patch_team_membership(
@@ -654,7 +705,7 @@ impl AuthHost for PythonAuthHost {
         remove: &[String],
     ) -> Result<PyRow, Error> {
         let (user, add, remove) = (user.clone(), add.to_vec(), remove.to_vec());
-        self.ask(|reply| Ask::PatchTeamMembership {
+        self.call_host(|reply| AuthHostCall::PatchTeamMembership {
             user,
             add,
             remove,
@@ -664,36 +715,31 @@ impl AuthHost for PythonAuthHost {
     }
     async fn add_team_member(&self, user_id: &str, team_id: &str) -> Result<(), Error> {
         let (user_id, team_id) = (user_id.to_owned(), team_id.to_owned());
-        self.ask(|reply| Ask::AddTeamMember {
+        self.call_host(|reply| AuthHostCall::AddTeamMember {
             user_id,
             team_id,
             reply,
         })
         .await
     }
-    async fn org(&self, org_id: &str) -> Result<Option<Org<PyRow>>, Error> {
+    async fn find_org(
+        &self,
+        org_id: &str,
+        _: litellm_gateway_auth_core::AffiliationRead,
+    ) -> Result<Option<Org<PyRow>>, Error> {
         let org_id = org_id.to_owned();
-        self.ask(|reply| Ask::Org { org_id, reply }).await
-    }
-    async fn org_by_alias(&self, alias: &str) -> Result<Option<Org<PyRow>>, Error> {
-        let alias = alias.to_owned();
-        self.ask(|reply| Ask::OrgByAlias { alias, reply }).await
-    }
-    async fn jwt_end_user(&self, end_user_id: &str) -> Result<PyRow, Error> {
-        let end_user_id = end_user_id.to_owned();
-        self.ask(|reply| Ask::JwtEndUser { end_user_id, reply })
+        self.call_host(|reply| AuthHostCall::Org { org_id, reply })
             .await
     }
-    async fn finish_jwt(&self, finished: FinishedJwt<'_, PyRows>) -> Result<PyRow, Error> {
-        let finished = match finished {
-            FinishedJwt::Identity(identity) => Finished::Identity(Box::new(identity.clone())),
-            FinishedJwt::AutoRegisteredKey(jwt, key) => {
-                Finished::AutoRegisteredKey(Box::new(jwt.clone()), key.clone())
-            }
-        };
-        self.ask(|reply| Ask::FinishJwt { finished, reply })
-            .await?
-            .map_err(Error::from)
+    async fn find_org_by_alias(&self, alias: &str) -> Result<Option<Org<PyRow>>, Error> {
+        let alias = alias.to_owned();
+        self.call_host(|reply| AuthHostCall::OrgByAlias { alias, reply })
+            .await
+    }
+    async fn find_jwt_end_user(&self, end_user_id: &str) -> Result<PyRow, Error> {
+        let end_user_id = end_user_id.to_owned();
+        self.call_host(|reply| AuthHostCall::JwtEndUser { end_user_id, reply })
+            .await
     }
 
     async fn key_mapping_hash(
@@ -705,9 +751,9 @@ impl AuthHost for PythonAuthHost {
         let (claim_field, claim_value, issuer) = (
             claim_field.to_owned(),
             claim_value.to_owned(),
-            owned(issuer),
+            to_owned_text(issuer),
         );
-        self.ask(|reply| Ask::KeyMappingHash {
+        self.call_host(|reply| AuthHostCall::KeyMappingHash {
             claim_field,
             claim_value,
             issuer,
@@ -717,15 +763,16 @@ impl AuthHost for PythonAuthHost {
     }
     async fn key_by_hash(&self, hash: &KeyHash) -> Result<Option<MappedKey<PyRow>>, Error> {
         let hash = hash.clone();
-        self.ask(|reply| Ask::KeyByHash { hash, reply }).await
+        self.call_host(|reply| AuthHostCall::KeyByHash { hash, reply })
+            .await
     }
     async fn reusable_key_hash(
         &self,
         user_id: &str,
         team_id: Option<&str>,
     ) -> Result<Option<KeyHash>, Error> {
-        let (user_id, team_id) = (user_id.to_owned(), owned(team_id));
-        self.ask(|reply| Ask::ReusableKeyHash {
+        let (user_id, team_id) = (user_id.to_owned(), to_owned_text(team_id));
+        self.call_host(|reply| AuthHostCall::ReusableKeyHash {
             user_id,
             team_id,
             reply,
@@ -736,56 +783,65 @@ impl AuthHost for PythonAuthHost {
         let row = Box::new(MappingRow {
             claim_field: row.claim_field.to_owned(),
             claim_value: row.claim_value.to_owned(),
-            issuer: owned(row.issuer),
+            issuer: to_owned_text(row.issuer),
             behavior: row.behavior.into(),
             existing_hash: row.existing_hash.cloned(),
-            team_id: owned(row.team_id),
-            user_id: owned(row.user_id),
-            org_id: owned(row.org_id),
-            agent_id: owned(row.agent_id),
+            team_id: to_owned_text(row.team_id),
+            user_id: to_owned_text(row.user_id),
+            org_id: to_owned_text(row.org_id),
+            agent_id: to_owned_text(row.agent_id),
         });
-        self.ask(|reply| Ask::CreateKeyMapping { row, reply }).await
+        self.call_host(|reply| AuthHostCall::CreateKeyMapping { row, reply })
+            .await
     }
 
-    async fn managed_agent(&self, claims: &Value) -> Result<Option<ManagedAgent<PyRow>>, Error> {
+    async fn resolve_managed_agent(
+        &self,
+        claims: &Value,
+    ) -> Result<Option<ManagedAgent<PyRow>>, Error> {
         let claims = claims.clone();
-        self.ask(|reply| Ask::ManagedAgent { claims, reply }).await
+        self.call_host(|reply| AuthHostCall::ManagedAgent { claims, reply })
+            .await
     }
     async fn record_agent_authentication(
         &self,
         agent: &PyRow,
     ) -> Result<Option<AgentIdentityFailure>, Error> {
         let agent = agent.clone();
-        self.ask(|reply| Ask::RecordAgentAuthentication { agent, reply })
+        self.call_host(|reply| AuthHostCall::RecordAgentAuthentication { agent, reply })
             .await
     }
-    async fn registered_agent(&self, claim: &str) -> Result<Option<RegisteredAgent>, Error> {
+    async fn find_registered_agent(&self, claim: &str) -> Result<Option<RegisteredAgent>, Error> {
         let claim = claim.to_owned();
-        self.ask(|reply| Ask::RegisteredAgent { claim, reply })
+        self.call_host(|reply| AuthHostCall::RegisteredAgent { claim, reply })
             .await
     }
-    async fn delegated_agent_team(
+    async fn find_delegated_agent_team(
         &self,
         delegated: &DelegatedTeam<'_>,
     ) -> Result<Option<String>, Error> {
         let delegation = Box::new(Delegation {
-            user_id: owned(delegated.user_id),
+            user_id: to_owned_text(delegated.user_id),
             agent_id: delegated.agent_id.to_owned(),
-            team_id: owned(delegated.team_id),
+            team_id: to_owned_text(delegated.team_id),
             explicit_team: delegated.explicit_team,
             allowed_team_ids: delegated
                 .allowed_team_ids
                 .map(|ids| ids.iter().cloned().collect()),
         });
-        self.ask(|reply| Ask::DelegatedAgentTeam { delegation, reply })
+        self.call_host(|reply| AuthHostCall::DelegatedAgentTeam { delegation, reply })
             .await
     }
     fn operator_hooks(&self) -> Option<&impl OperatorHooks> {
         Some(self)
     }
-    async fn team_model_access(&self, team: &PyRow, model: &str) -> Result<ModelAccess, Error> {
+    async fn check_team_model_access(
+        &self,
+        team: &PyRow,
+        model: &str,
+    ) -> Result<ModelAccess, Error> {
         let (team, model) = (team.clone(), model.to_owned());
-        self.ask(|reply| Ask::TeamModelAccess { team, model, reply })
+        self.call_host(|reply| AuthHostCall::TeamModelAccess { team, model, reply })
             .await
     }
 }

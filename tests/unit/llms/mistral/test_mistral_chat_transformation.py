@@ -1849,7 +1849,7 @@ def test_prompt_cache_key_allowlisted_for_another_purpose_is_still_rejected_for_
         )
 
 
-def _chat_completion_reply() -> httpx.Response:
+def _chat_completion_reply(finish_reason: str = "stop") -> httpx.Response:
     return httpx.Response(
         200,
         json={
@@ -1857,7 +1857,9 @@ def _chat_completion_reply() -> httpx.Response:
             "object": "chat.completion",
             "created": 0,
             "model": "mistral-small-latest",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": finish_reason}
+            ],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         },
     )
@@ -2220,3 +2222,62 @@ def test_mistral_sends_unaccepted_message_fields_unchanged_without_drop_params(
     assert sent[2]["cot_id"] == "cot_7f3a1c2e9b"
     assert sent[2]["cot_summary"] == "The user wants the file contents."
     assert sent[0]["metadata"] == {"source": "client"}
+
+
+def _model_length_stream_reply() -> httpx.Response:
+    chunks: Final = (
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "mistral-small-latest",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "cut"}, "finish_reason": None}],
+        },
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "mistral-small-latest",
+            "choices": [{"index": 0, "delta": {"content": " off"}, "finish_reason": "model_length"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+        },
+    )
+    body: Final = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+    return httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+
+
+def test_mistral_model_length_stop_is_reported_as_length(respx_mock: respx.MockRouter) -> None:
+    import litellm
+
+    respx_mock.post("https://mock.invalid/v1/chat/completions").mock(
+        return_value=_chat_completion_reply(finish_reason="model_length")
+    )
+
+    response: Final = litellm.completion(
+        model="mistral/mistral-small-latest",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://mock.invalid/v1",
+        api_key="test-key",
+        max_retries=0,
+    )
+
+    assert response.choices[0].finish_reason == "length"
+
+
+def test_mistral_streamed_model_length_stop_is_reported_as_length(respx_mock: respx.MockRouter) -> None:
+    import litellm
+
+    respx_mock.post("https://mock.invalid/v1/chat/completions").mock(return_value=_model_length_stream_reply())
+
+    chunks: Final = list(
+        litellm.completion(
+            model="mistral/mistral-small-latest",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base="https://mock.invalid/v1",
+            api_key="test-key",
+            max_retries=0,
+            stream=True,
+        )
+    )
+
+    assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices[0].finish_reason] == ["length"]
