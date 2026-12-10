@@ -756,6 +756,16 @@ def _inline_tool_results(
     return {**message, "content": inlined_parts} if parts else message  # pyright: ignore[reportReturnType]  # the same message with its tool_result blocks inlined
 
 
+_MAX_INLINE_REMOTE_IMAGES_PER_REQUEST: Final = 20
+
+
+def _data_url_decoded_bytes(data_url: str) -> int:
+    comma: Final = data_url.find(",")
+    encoded: Final = data_url[comma + 1 :] if comma >= 0 else data_url
+    padding: Final = 2 if encoded.endswith("==") else 1 if encoded.endswith("=") else 0
+    return max(0, (len(encoded) * 3) // 4 - padding)
+
+
 async def async_inline_remote_images(
     messages: list[AllMessageValues],  # mutable-ok: the request body carries messages as a list
     part_type: str | frozenset[str],
@@ -769,10 +779,24 @@ async def async_inline_remote_images(
     remote_urls: Final = _remote_urls_to_inline((*messages, *_tool_results(messages)), should_inline)  # pyright: ignore[reportArgumentType]  # tool_result blocks parse like messages
     if not remote_urls:
         return messages
-    max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
-    data_urls: Final = MappingProxyType(
-        dict(zip(remote_urls, await async_convert_urls_to_base64(remote_urls, max_bytes=max_bytes), strict=True))
-    )
+    if len(remote_urls) > _MAX_INLINE_REMOTE_IMAGES_PER_REQUEST:
+        raise litellm.ImageFetchError(
+            f"Request references {len(remote_urls)} distinct remote images, which exceeds "
+            f"the maximum allowed per request ({_MAX_INLINE_REMOTE_IMAGES_PER_REQUEST})."
+        )
+    max_total_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
+    remaining_bytes = max_total_bytes
+    fetched: Final[dict[str, str]] = {}  # mutable-ok: builds mapping of remote url to inlined data url
+    for url in remote_urls:
+        if remaining_bytes <= 0:
+            raise litellm.ImageFetchError(
+                "Aggregate remote image download size exceeds the maximum allowed "
+                f"({max_total_bytes} bytes)."
+            )
+        data_url = await async_convert_url_to_base64(url, max_bytes=remaining_bytes)
+        remaining_bytes -= _data_url_decoded_bytes(data_url)
+        fetched[url] = data_url
+    data_urls: Final = MappingProxyType(fetched)
     return [
         _inline_tool_results(_inline_message(message, data_urls, should_inline), data_urls, should_inline)
         for message in messages

@@ -1106,3 +1106,39 @@ async def test_async_inline_remote_images_bounds_the_streaming_download_size(
         await async_client.aclose()
 
     assert len(chunks_read) < 10
+
+
+async def test_async_inline_remote_images_bounds_aggregate_download_size_and_url_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload: Final = b"\x89PNG\r\n\x1a\n" + b"a" * 1500
+    async_client: Final = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: Response(200, content=payload, headers={"content-type": "image/png"})
+        )
+    )
+    monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 2048 / (1024 * 1024))
+    monkeypatch.setattr(litellm.module_level_aclient, "client", async_client)
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    two_urls: Final = [
+        {"type": "image_url", "image_url": {"url": f"https://img.example/{uuid.uuid4()}.png"}},
+        {"type": "image_url", "image_url": {"url": f"https://img.example/{uuid.uuid4()}.png"}},
+    ]
+    too_many_urls: Final = [
+        {"type": "image_url", "image_url": {"url": f"https://img.example/{i}-{uuid.uuid4()}.png"}}
+        for i in range(image_handling._MAX_INLINE_REMOTE_IMAGES_PER_REQUEST + 1)
+    ]
+
+    try:
+        with pytest.raises(litellm.ImageFetchError, match="exceeds"):
+            await async_inline_remote_images(
+                [{"role": "user", "content": two_urls}],  # pyright: ignore[reportArgumentType]
+                "image_url",
+            )
+        with pytest.raises(litellm.ImageFetchError, match="distinct remote images"):
+            await async_inline_remote_images(
+                [{"role": "user", "content": too_many_urls}],  # pyright: ignore[reportArgumentType]
+                "image_url",
+            )
+    finally:
+        await async_client.aclose()
