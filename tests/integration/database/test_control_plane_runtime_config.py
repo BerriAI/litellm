@@ -1837,3 +1837,134 @@ async def test_concurrent_role_delete_and_inherit_cannot_commit_an_orphan(servic
         await first.runtime_config.close()
         await second.runtime_config.close()
         await store.close()
+
+
+@dataclass
+class _RegionalInventory:
+    budgets: dict[str, float | None] = field(default_factory=lambda: {"east-team": None})
+    offline: set[str] = field(default_factory=set)
+    refuse_writes: bool = False
+
+    @asynccontextmanager
+    async def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Sequence[tuple[str, str]] | None = None,
+        json: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float,
+    ) -> AsyncIterator[httpx.Response]:
+        request: Final = httpx.Request(method, url, params=params, headers=headers)
+        host: Final = request.url.host
+        if host in self.offline:
+            raise httpx.ConnectError("regional proxy stopped", request=request)
+        teams: Final = [
+            {"team_id": "east-team", "team_alias": "engineering"},
+            {"team_id": "east-shadow", "team_alias": "created-out-of-band"},
+        ]
+        alias: Final = request.url.params.get("team_alias")
+        match request.url.path:
+            case "/v2/team/list":
+                listed: Final = [team for team in teams if alias is None or team["team_alias"] == alias]
+                yield httpx.Response(200, json={"teams": listed, "total_pages": 1}, request=request)
+            case "/team/info":
+                budget: Final = {"max_budget": self.budgets["east-team"], "budget_duration": "7d"}
+                yield httpx.Response(200, json={"team_info": budget}, request=request)
+            case "/team/update":
+                assert json is not None
+                if self.refuse_writes:
+                    yield httpx.Response(500, request=request)
+                    return
+                self.budgets["east-team"] = json.get("max_budget")  # pyright: ignore[reportArgumentType]
+                yield httpx.Response(200, json={"team_id": "east-team"}, request=request)
+            case "/model/info":
+                rogue: Final = {"model_name": "shadow-gpt", "model_info": {"id": "east-rogue"}}
+                yield httpx.Response(200, json={"data": [rogue]}, request=request)
+            case "/key/fleet/list":
+                after: Final = request.url.params.get("after")
+                page: Final = (
+                    {"keys": [{"key_id": "east-key-1", "key_alias": "finance"}], "next_after": "east-key-1"}
+                    if after is None
+                    else {"keys": [{"key_id": "east-key-2", "key_alias": None}], "next_after": None}
+                )
+                yield httpx.Response(200, json=page, request=request)
+            case _:
+                raise AssertionError(f"unexpected regional call {method} {request.url.path}")
+
+
+@pytest.mark.asyncio
+async def test_fleet_drift_lists_drifted_fields_unmanaged_objects_and_unreachable_dataplanes(
+    services: Services,
+) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    edge: Final = _RegionalInventory(offline={"west.test"})
+    async with _fleet_replica(_fleet_settings(services), edge) as client:
+        adopted: Final = await client.post(
+            f"{_FLEET}/adopt", json={"team_alias": "engineering", "dataplanes": ["east"]}
+        )
+        assert adopted.status_code == 200, adopted.text
+        fleet_team_id: Final = adopted.json()["fleet_team_id"]
+        path: Final = f"{_FLEET}/{fleet_team_id}"
+        saved: Final = await _put(client, path, 10)
+        await _wait_status(client, path, saved.revision, ("applied",))
+        edge.refuse_writes = True
+        edge.budgets["east-team"] = 99
+
+        report: Final = await client.get("/api/v1/fleet/drift")
+        teams_only: Final = await client.get("/api/v1/fleet/drift", params={"kind": "team", "dataplane": "east"})
+
+    assert report.status_code == 200, report.text
+    assert report.json() == {
+        "items": [
+            {
+                "kind": "team",
+                "dataplane_id": "east",
+                "regional_id": "east-team",
+                "name": "engineering",
+                "fleet_id": fleet_team_id,
+                "state": "drifted",
+                "fields": ["max_budget"],
+                "error": None,
+            },
+            {
+                "kind": "team",
+                "dataplane_id": "east",
+                "regional_id": "east-shadow",
+                "name": "created-out-of-band",
+                "fleet_id": None,
+                "state": "unmanaged",
+                "fields": [],
+                "error": None,
+            },
+            {
+                "kind": "model",
+                "dataplane_id": "east",
+                "regional_id": "east-rogue",
+                "name": "shadow-gpt",
+                "fleet_id": None,
+                "state": "unmanaged",
+                "fields": [],
+                "error": None,
+            },
+            *(
+                {
+                    "kind": "key",
+                    "dataplane_id": "east",
+                    "regional_id": key_id,
+                    "name": alias,
+                    "fleet_id": None,
+                    "state": "unmanaged",
+                    "fields": [],
+                    "error": None,
+                }
+                for key_id, alias in (("east-key-1", "finance"), ("east-key-2", None))
+            ),
+        ],
+        "partial": True,
+        "unreachable": [{"id": "west", "reason": "Dataplane could not be reached."}],
+    }
+    assert teams_only.status_code == 200, teams_only.text
+    assert [item["regional_id"] for item in teams_only.json()["items"]] == ["east-team", "east-shadow"]
+    assert teams_only.json()["partial"] is False

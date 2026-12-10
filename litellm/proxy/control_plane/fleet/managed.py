@@ -16,7 +16,7 @@ from litellm.proxy.control_plane.common.exceptions import (
     not_found,
     service_unavailable,
 )
-from litellm.proxy.control_plane.common.fanout import Failure, Fanout
+from litellm.proxy.control_plane.common.fanout import Failure, Fanout, Gathered
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
 from litellm.proxy.control_plane.fleet.access import (
@@ -44,6 +44,7 @@ from litellm.proxy.control_plane.store.models import Change
 from litellm.proxy.control_plane.store.postgres import PostgresTransaction
 from litellm.proxy.control_plane.store.runtime import RuntimeConfig
 from litellm.proxy.control_plane.store.state import Snapshot
+from litellm.types.proxy.control_plane.fleet import FleetDriftItem
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +65,11 @@ class Revising(Generic[MappedT]):
 @dataclass(frozen=True, slots=True)
 class Observed(Generic[ObservedT]):
     value: ObservedT
-    drifted: bool
+    fields: tuple[str, ...] = ()
+
+    @property
+    def drifted(self) -> bool:
+        return bool(self.fields)
 
 
 Observation: TypeAlias = Observed[ObservedT] | Failure | None
@@ -308,7 +313,91 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
         if isinstance(observed, Failure):
             return observed
         change: Final = self.kind.compare(target, observed)
-        return change if isinstance(change, Failure) else Observed(observed, drifted=change is not None)
+        if isinstance(change, Failure):
+            return change
+        return Observed(observed, self.kind.fields(change) if change is not None else ())
+
+    async def drift(
+        self, principal: Principal, dataplanes: tuple[Dataplane, ...]
+    ) -> Gathered[tuple[FleetDriftItem, ...]]:
+        store, _ = runtime_storage(self.runtime)
+        try:
+            async with store.transaction() as transaction:
+                snapshot: Final = await committed_snapshot(self.runtime, transaction)
+                require_scope(snapshot, principal, Scope.FLEET_READ)
+                linked: Final = await self.kind.table.linked(transaction.connection)
+        except STORE_ERRORS as error:
+            raise ControlPlaneException(service_unavailable(f"Fleet {self.kind.label}s unavailable.")) from error
+        return await self.fanout.gather(
+            dataplanes,
+            lambda dataplane: self._drift_on(
+                snapshot, dataplane, tuple(target for target in linked if target.dataplane_id == dataplane.id)
+            ),
+        )
+
+    async def _drift_on(
+        self, snapshot: Snapshot, dataplane: Dataplane, linked: tuple[MappedT, ...]
+    ) -> tuple[FleetDriftItem, ...] | Failure:
+        service: Final = resolve_target(snapshot.registry, dataplane.id)
+        if isinstance(service, Failure):
+            return service
+        inventory: Final = await self.kind.inventory(self.client, service)
+        if isinstance(inventory, Failure):
+            return inventory
+        present: Final = {item.regional_id: item for item in inventory}
+        by_regional_id: Final = {target.regional_id: target for target in linked}
+        managed: Final = tuple(target for target in linked if not target.retired)
+        observed: Final = tuple(target for target in managed if target.regional_id in present)
+        observations: Final = await asyncio.gather(*(self.observe(snapshot, target) for target in observed))
+        return (
+            *(
+                self._drift_item(target, present[target.regional_id].name, observation)
+                for target, observation in zip(observed, observations, strict=True)
+            ),
+            *(self._missing_item(target) for target in managed if target.regional_id not in present),
+            *(
+                FleetDriftItem(
+                    kind=self.kind.label,
+                    dataplane_id=dataplane.id,
+                    regional_id=item.regional_id,
+                    name=item.name,
+                    fleet_id=None,
+                    state="unmanaged",
+                )
+                for item in inventory
+                if item.regional_id not in by_regional_id
+            ),
+        )
+
+    def _drift_item(self, target: MappedT, name: str | None, observation: Observation[ObservedT]) -> FleetDriftItem:
+        return FleetDriftItem(
+            kind=self.kind.label,
+            dataplane_id=target.dataplane_id,
+            regional_id=target.regional_id,
+            name=name,
+            fleet_id=target.fleet_id,
+            state=(
+                "pending"
+                if observation is None
+                else "error"
+                if isinstance(observation, Failure)
+                else "drifted"
+                if observation.drifted
+                else "in_sync"
+            ),
+            fields=observation.fields if isinstance(observation, Observed) else (),
+            error=observation.reason if isinstance(observation, Failure) else None,
+        )
+
+    def _missing_item(self, target: MappedT) -> FleetDriftItem:
+        return FleetDriftItem(
+            kind=self.kind.label,
+            dataplane_id=target.dataplane_id,
+            regional_id=target.regional_id,
+            name=target.name,
+            fleet_id=target.fleet_id,
+            state="missing",
+        )
 
     async def sweep(self, gate: asyncio.Semaphore) -> None:
         store, _ = runtime_storage(self.runtime)

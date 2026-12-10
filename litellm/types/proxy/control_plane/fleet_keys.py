@@ -75,3 +75,13 @@ class RegionalFleetKey(FleetKeyLimits):
 
 class RegionalFleetKeySelector(BaseModel, frozen=True):
     key_id: str = Field(min_length=1)
+
+
+class RegionalFleetKeyRef(BaseModel, frozen=True):
+    key_id: str
+    key_alias: str | None
+
+
+class RegionalFleetKeyPage(BaseModel, frozen=True):
+    keys: tuple[RegionalFleetKeyRef, ...]
+    next_after: str | None

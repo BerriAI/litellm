@@ -1,6 +1,6 @@
-from typing import Annotated, Final, TypeAlias, TypeVar
+from typing import Annotated, Final, TypeAlias, TypeVar, get_args
 
-from fastapi import APIRouter, Body, Depends, Security
+from fastapi import APIRouter, Body, Depends, Query, Security
 
 from litellm.proxy.control_plane.auth.dependencies import require_scopes
 from litellm.proxy.control_plane.auth.rbac import Principal, Scope
@@ -20,6 +20,8 @@ from litellm.proxy.control_plane.fleet.service import fetch_models, fetch_teams,
 from litellm.proxy.control_plane.store.dependencies import audited_fleet_write
 from litellm.types.proxy.control_plane.dataplanes import UnreachableDataplane
 from litellm.types.proxy.control_plane.fleet import (
+    FleetDriftKind,
+    FleetDriftReport,
     FleetModel,
     FleetModelsResponse,
     FleetRelease,
@@ -82,6 +84,21 @@ def _flatten(gathered: Gathered[tuple[T, ...]]) -> tuple[T, ...]:
 
 def _unreachable(gathered: Gathered[T]) -> tuple[UnreachableDataplane, ...]:
     return tuple(UnreachableDataplane(id=miss.dataplane.id, reason=miss.reason) for miss in gathered.missed)
+
+
+@router.get("/drift", response_model=FleetDriftReport)
+async def fleet_drift(
+    principal: FleetRead,
+    dataplanes: Selected,
+    fleet: Managed,
+    kind: Annotated[tuple[FleetDriftKind, ...], Query(description="Limit the report to these kinds.")] = (),
+) -> FleetDriftReport:
+    """Diff every dataplane's full team, model, and key inventory against desired state.
+
+    Managed objects report the drifted managed fields. Objects no fleet resource links are listed as
+    unmanaged adoption candidates. Dataplanes that do not answer are listed as unreachable.
+    """
+    return await fleet.drift(principal, dataplanes, frozenset(kind or get_args(FleetDriftKind)))
 
 
 @router.get("/models", response_model=FleetModelsResponse)
