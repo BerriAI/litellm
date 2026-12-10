@@ -165,6 +165,64 @@ async def test_a_mid_stream_error_before_output_falls_back_and_drops_the_primary
     assert host.calls[1].model_group == "b"
 
 
+async def test_a_mid_stream_fallback_does_not_repeat_a_silent_experiment(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), Event(IN_PROGRESS), error=cut()))
+    host.answer("openai/b", fallback_ok())
+    host.answer("openai/s", "shadow-result")
+    core: Final = make_core(
+        model_list=[
+            deployment("a", "a", silent_model="s"),
+            deployment("b", "b", silent_model="s"),
+            deployment("s", "s"),
+        ],
+        fallbacks=[{"a": ["b"]}],
+        num_retries=0,
+    )
+    stream: Final = await open_stream(core)
+    assert (await collect_event_types(stream))[-1] == COMPLETED
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert host.deployments_called().count("a") == 1
+    assert host.deployments_called().count("b") == 1
+    assert host.deployments_called().count("s") == 1
+    shadow: Final = next(call for call in host.calls if call.deployment_id == "s")
+    assert shadow.kwargs["stream"] is False
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"api_key": "test-marker"},
+        {"api_base": "https://primary.example.test"},
+        {"litellm_credential_name": "primary-credential"},
+        {"extra_body": {"azure_ad_token": "test-marker"}},
+        {"extra_body": {"provider_options": [{"API-Key": "test-marker"}]}},
+        {"extra_body": {"tools": [{"type": "mcp"}]}},
+    ],
+)
+async def test_responses_with_upstream_overrides_only_dispatches_to_primary(
+    make_core: MakeCore, host: ScriptedHost, override: Mapping[str, object]
+) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), Event(TEXT_DELTA), Event(COMPLETED)))
+    core: Final = make_core(
+        model_list=[deployment("a", "a", silent_model="s"), deployment("s", "s")],
+        num_retries=0,
+    )
+
+    assert await collect_event_types(await open_stream(core, **override)) == [CREATED, TEXT_DELTA, COMPLETED]
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert [call.model_group for call in host.calls] == ["a"]
+
+
 async def test_a_mid_stream_error_before_output_without_fallbacks_flushes_held_events_then_raises(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
@@ -744,6 +802,26 @@ async def test_a_primary_cut_whose_fallback_fails_to_open_carries_the_outcome(
     with pytest.raises(litellm.RateLimitError) as raised:
         await collect_event_types(await open_stream(core))
     assert raised.value.message == f"litellm.RateLimitError: stream cut{OUTCOME}{FALLBACK_BOOM}"
+
+
+async def test_a_precontent_error_and_failed_order_fallback_open_report_each_provider_error_once(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.set_dynamic(expose_router_debug_in_errors=True)
+    host.answer("openai/a1", responses_stream(Event(CREATED), error=cut(original=rate_limit(message="first failure"))))
+    host.answer("openai/a2", rate_limit(message="terminal failure"))
+    core = make_core(model_list=[deployment("a", "a1", order=1), deployment("a", "a2", order=2)], num_retries=0)
+
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await collect_event_types(await open_stream(core))
+
+    assert raised.value.status_code == 429
+    assert raised.value.message == (
+        "litellm.RateLimitError: first failure\n\n"
+        "LiteLLM: model group 'a' failed with the error above. Deployment at order 2 in model group 'a' also failed: "
+        "litellm.RateLimitError: terminal failure"
+    )
+    assert host.deployments_called() == ["a1", "a2"]
 
 
 async def test_a_primary_cut_whose_fallback_stream_fails_before_output_carries_both_errors(

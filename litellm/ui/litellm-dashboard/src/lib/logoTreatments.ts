@@ -38,6 +38,7 @@ const TREATMENT_BY_ASSET: Readonly<Record<string, LogoTreatment>> = {
   "akto.svg": "plate",
   "aws.svg": "plate",
   "collieai.svg": "plate",
+  "crowdstrike.png": "plate",
   "deepkeep.svg": "plate",
   "fireworks.svg": "plate",
   "llm_guard.png": "plate",
