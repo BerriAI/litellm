@@ -6,12 +6,17 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from uuid import uuid4
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
+from litellm.models.budget import LiteLLM_BudgetTable
+from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import resolve_effective_team_member_budget
+from litellm.proxy.db.db_span import db_span
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.prisma_protocols import TableActions, TransactionDatabase
 from litellm.repositories.table_repositories import PrismaTableRepository
+from litellm.utils import get_utc_datetime
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
@@ -30,36 +35,19 @@ def parse_team_member_id(entity_id: str) -> tuple[str, str]:
     return team_id.strip(), user_id.strip()
 
 
-class BudgetRow(BaseModel):
-    model_config = ConfigDict(frozen=True, from_attributes=True)
-
-    budget_id: str
-    max_budget: float | None = None
-    soft_budget: float | None = None
-    max_parallel_requests: int | None = None
-    tpm_limit: int | None = None
-    rpm_limit: int | None = None
-    tpd_limit: int | None = None
-    model_max_budget: JsonValue = None
-    model_tpm_limit: JsonValue = None
-    model_rpm_limit: JsonValue = None
-    budget_duration: str | None = None
-    budget_reset_at: datetime | None = None
-    budget_limits: JsonValue = None
-    cap_policy: str | None = None
-    allowed_models: tuple[str, ...] = ()
-
-
 class EntityRow(BaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 
-    spend: float
     max_budget: float | None = None
+    models: tuple[str, ...] = ()
+    spend: float
     budget_id: str | None = None
     user_id: str | None = None
     team_id: str | None = None
     team_alias: str | None = None
     organization_id: str | None = None
+    metadata: Mapping[str, object] | None = None
+    rollover_credit: float | None = None
 
 
 class _TeamMembershipRepository(PrismaTableRepository[object]):
@@ -91,6 +79,14 @@ class Entity:
             }
         table, key = _entity_table(db, self.type)
         return table, {key: self.id}
+
+    def _budget_update_where(self, where: Mapping[str, object], row: EntityRow) -> Mapping[str, object]:
+        if self.type == "team_member":
+            team_id, user_id = parse_team_member_id(self.id)
+            return {"team_id": team_id, "user_id": user_id, "budget_id": row.budget_id}
+        if self.type == "key":
+            return {**where, "budget_id": row.budget_id, "max_budget": row.max_budget}
+        return {**where, "budget_id": row.budget_id}
 
     async def load(self, db: "PrismaTransaction") -> EntityRow:
         table, where = self.table(db)
@@ -145,136 +141,54 @@ class Entity:
             case "user":
                 return (AuthObject.user(self.id).key,)
 
-    async def approve_budget(
-        self,
-        db: "PrismaTransaction",
-        row: EntityRow,
-        requested_budget_id: str,
-        actor: str,
-        *,
-        new_max_budget: float | None = None,
-    ) -> str:
-        requested: Final = await load_budget_row(db, requested_budget_id)
-        target_budget: Final = (
-            await _clone_budget_with_max(db, requested, new_max_budget, actor)
-            if new_max_budget is not None and new_max_budget != requested.max_budget
-            else requested
-        )
-
-        current_cap: Final = await _current_max_budget(db, self.type, row)
-        if target_budget.max_budget is not None:
-            _require_increase(current_cap, target_budget.max_budget)
-
+    async def approve_budget(self, db: "PrismaTransaction", row: EntityRow, maximum: float | None, actor: str) -> None:
         table, where = self.table(db)
-        match self.type:
-            case "team_member":
-                team_id, user_id = parse_team_member_id(self.id)
-                await _update_entity(
-                    table,
-                    {"user_id": user_id, "team_id": team_id, "budget_id": row.budget_id},
-                    {"budget_id": target_budget.budget_id},
+        linked_id: Final = _cap_budget_id(self.type, row)
+        if linked_id is not None:
+            async with db_span("get_data", "LiteLLM_BudgetTable"):
+                await db.query_first(
+                    'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id = $1 FOR UPDATE', linked_id
                 )
-            case "organization":
-                await _update_entity(
-                    table,
-                    {**where, "budget_id": row.budget_id},
-                    {"budget_id": target_budget.budget_id},
-                )
-            case "key":
-                await _update_entity(
-                    table,
-                    {**where, "budget_id": row.budget_id, "max_budget": row.max_budget},
-                    {"budget_id": target_budget.budget_id, "max_budget": None},
-                )
-            case "user" | "team":
-                updates: Final = _inline_budget_updates(target_budget)
-                await _update_entity(table, {**where, "max_budget": row.max_budget}, updates)
-        return target_budget.budget_id
+        figures: Final = await _current_budget_figures(db, ((self, row),))
+        require_budget_increase(figures[self][0], maximum)
+        if self.type == "organization" and linked_id is None:
+            raise HTTPException(409, "Organization does not have a linked budget")
+        if linked_id is not None:
+            budget_id: Final = await _copy_budget(db, linked_id, maximum, actor)
+            await _update_entity(table, self._budget_update_where(where, row), {"budget_id": budget_id})
+        elif self.type == "team_member":
+            created_id: Final = str(uuid4())
+            await db.litellm_budgettable.create(
+                data={"budget_id": created_id, "max_budget": maximum, "created_by": actor, "updated_by": actor}
+            )
+            await _update_entity(table, self._budget_update_where(where, row), {"budget_id": created_id})
+        elif self.type == "key" and maximum is None and row.budget_id is not None:
+            dedicated_id: Final = await _copy_budget(db, row.budget_id, None, actor)
+            await _update_entity(
+                table,
+                self._budget_update_where(where, row),
+                {"max_budget": None, "budget_id": dedicated_id},
+            )
+        else:
+            cap_where: Final = (
+                self._budget_update_where(where, row) if self.type == "key" else {**where, "max_budget": row.max_budget}
+            )
+            await _update_entity(table, cap_where, {"max_budget": maximum})
 
 
-async def load_budget_row(db: "PrismaTransaction", budget_id: str) -> BudgetRow:
-    raw: Final = await db.litellm_budgettable.find_unique(where={"budget_id": budget_id})
-    if raw is None:
-        raise HTTPException(404, "Requested budget not found")
-    return BudgetRow.model_validate(raw)
+def _cap_budget_id(entity_type: EntityType, row: EntityRow) -> str | None:
+    if entity_type in ("organization", "team_member") or (entity_type == "key" and row.max_budget is None):
+        return row.budget_id
+    return None
 
 
-async def create_requested_budget(
-    db: "PrismaTransaction",
-    max_budget: float,
-    actor: str,
-    *,
-    base_budget_id: str | None = None,
-) -> BudgetRow:
-    if base_budget_id is not None:
-        raw_base: Final = await db.litellm_budgettable.find_unique(where={"budget_id": base_budget_id})
-        if raw_base is not None:
-            return await _clone_budget_with_max(db, BudgetRow.model_validate(raw_base), max_budget, actor)
-    budget_id: Final = str(uuid4())
-    created: Final = await db.litellm_budgettable.create(
-        data={
-            "budget_id": budget_id,
-            "max_budget": max_budget,
-            "created_by": actor,
-            "updated_by": actor,
-        }
-    )
-    return BudgetRow.model_validate(created)
-
-
-async def _clone_budget_with_max(
-    db: "PrismaTransaction", source: BudgetRow, max_budget: float, actor: str
-) -> BudgetRow:
-    budget_id: Final = str(uuid4())
-    data: Final = {
-        "budget_id": budget_id,
-        "max_budget": max_budget,
-        "soft_budget": source.soft_budget,
-        "max_parallel_requests": source.max_parallel_requests,
-        "tpm_limit": source.tpm_limit,
-        "rpm_limit": source.rpm_limit,
-        "tpd_limit": source.tpd_limit,
-        "model_max_budget": source.model_max_budget,
-        "model_tpm_limit": source.model_tpm_limit,
-        "model_rpm_limit": source.model_rpm_limit,
-        "budget_duration": source.budget_duration,
-        "budget_reset_at": source.budget_reset_at,
-        "budget_limits": source.budget_limits,
-        "cap_policy": source.cap_policy,
-        "allowed_models": list(source.allowed_models),
-        "created_by": actor,
-        "updated_by": actor,
-    }
-    created: Final = await db.litellm_budgettable.create(data={k: v for k, v in data.items() if v is not None})
-    return BudgetRow.model_validate(created)
-
-
-async def _current_max_budget(db: "PrismaTransaction", entity_type: EntityType, row: EntityRow) -> float | None:
-    if row.budget_id is not None and (entity_type in ("team_member", "organization") or row.max_budget is None):
-        linked: Final = await db.litellm_budgettable.find_unique(where={"budget_id": row.budget_id})
-        if linked is not None:
-            return BudgetRow.model_validate(linked).max_budget
-    return row.max_budget
-
-
-def _inline_budget_updates(budget: BudgetRow) -> Mapping[str, object]:
-    optional: Final[Mapping[str, object]] = {
-        "rpm_limit": budget.rpm_limit,
-        "tpm_limit": budget.tpm_limit,
-        "budget_duration": budget.budget_duration,
-        "budget_reset_at": budget.budget_reset_at,
-        "model_max_budget": budget.model_max_budget,
-    }
-    return {"max_budget": budget.max_budget, **{k: v for k, v in optional.items() if v is not None}}
-
-
-async def load_budget_max_budgets(db: "PrismaTransaction", budget_ids: frozenset[str]) -> Mapping[str, float | None]:
+async def _load_budgets(db: "PrismaTransaction", budget_ids: frozenset[str]) -> Mapping[str, LiteLLM_BudgetTable]:
     if not budget_ids:
         return {}
     rows: Final = await db.litellm_budgettable.find_many(
         where={"budget_id": {"in": sorted(budget_ids)}}  # bounded-ok: callers bound requests to page_size <= 200
     )
-    return {budget.budget_id: budget.max_budget for budget in rows}
+    return {budget.budget_id: LiteLLM_BudgetTable.model_validate(budget, from_attributes=True) for budget in rows}
 
 
 async def _load_entity_rows(
@@ -305,28 +219,72 @@ async def _load_membership_rows(
     return tuple((entity, by_pair[pair]) for entity, pair in pairs.items() if pair in by_pair)
 
 
-def _resolve_current_cap(entity_type: EntityType, row: EntityRow, caps: Mapping[str, float | None]) -> float | None:
-    if row.budget_id is not None and (entity_type in ("team_member", "organization") or row.max_budget is None):
-        return caps.get(row.budget_id)
-    return row.max_budget
-
-
 async def load_current_budget_figures(
     db: "PrismaTransaction",
     entities: tuple[Entity, ...],
-    *,
-    extra_budget_ids: frozenset[str] = frozenset(),
-) -> tuple[Mapping[Entity, tuple[float | None, float]], Mapping[str, float | None]]:
+) -> Mapping[Entity, tuple[float | None, float]]:
     groups: Final[tuple[tuple[_SimpleEntityType, frozenset[str]], ...]] = tuple(
         (entity_type, frozenset(entity.id for entity in entities if entity.type == entity_type))
         for entity_type in _SIMPLE_ENTITY_TYPES
     )
     batches: Final = tuple([await _load_entity_rows(db, entity_type, ids) for entity_type, ids in groups if ids])
     rows: Final = tuple(chain.from_iterable((*batches, await _load_membership_rows(db, entities))))
-    budget_ids: Final = frozenset(row.budget_id for _, row in rows if row.budget_id is not None) | extra_budget_ids
-    caps: Final = await load_budget_max_budgets(db, budget_ids)
-    figures: Final = {entity: (_resolve_current_cap(entity.type, row, caps), row.spend) for entity, row in rows}
-    return figures, caps
+    return await _current_budget_figures(db, rows)
+
+
+async def _current_budget_figures(
+    db: "PrismaTransaction", rows: tuple[tuple[Entity, EntityRow], ...]
+) -> Mapping[Entity, tuple[float | None, float]]:
+    linked_ids: Final = frozenset(
+        budget_id for entity, row in rows if (budget_id := _cap_budget_id(entity.type, row)) is not None
+    )
+    linked: Final = await _load_budgets(db, linked_ids)
+    inherited_team_ids: Final = frozenset(
+        row.team_id
+        for entity, row in rows
+        if entity.type == "team_member"
+        and row.team_id is not None
+        and (row.budget_id is None or row.budget_id not in linked or linked[row.budget_id].max_budget is None)
+    )
+    teams: Final = await _load_entity_rows(db, "team", inherited_team_ids) if inherited_team_ids else ()
+    default_ids: Final = {
+        entity.id: default_id
+        for entity, team in teams
+        if isinstance(default_id := (team.metadata or {}).get("team_member_budget_id"), str)
+    }
+    budgets: Final = {**linked, **await _load_budgets(db, frozenset(default_ids.values()) - linked_ids)}
+    now: Final = get_utc_datetime()
+    return {
+        entity: (_effective_cap(entity.type, row, budgets, default_ids.get(row.team_id or ""), now), row.spend)
+        for entity, row in rows
+    }
+
+
+def _effective_cap(
+    entity_type: EntityType,
+    row: EntityRow,
+    budgets: Mapping[str, LiteLLM_BudgetTable],
+    default_id: str | None,
+    now: datetime,
+) -> float | None:
+    budget_id: Final = _cap_budget_id(entity_type, row)
+    budget: Final = budgets.get(budget_id) if budget_id is not None else None
+    if entity_type == "organization":
+        return budget.max_budget if budget is not None else None
+    if entity_type != "team_member":
+        return row.max_budget if budget_id is None else budget.max_budget if budget is not None else None
+    membership: Final = LiteLLM_TeamMembership(
+        user_id=row.user_id or "",
+        team_id=row.team_id or "",
+        rollover_credit=row.rollover_credit,
+        litellm_budget_table=budget,
+    )
+    return resolve_effective_team_member_budget(
+        member_budget=budget,
+        team_default_budget=budgets.get(default_id) if default_id is not None else None,
+        now=now,
+        membership=membership,
+    )
 
 
 async def _update_entity(table: TableActions[object], where: Mapping[str, object], data: Mapping[str, object]) -> None:
@@ -334,6 +292,31 @@ async def _update_entity(table: TableActions[object], where: Mapping[str, object
         raise HTTPException(409, "Budget entity changed during review")
 
 
-def _require_increase(current: float | None, requested: float) -> None:
-    if current is not None and requested <= current:
+def require_budget_increase(current: float | None, requested: float | None) -> None:
+    if requested is not None and current is None:
+        raise HTTPException(409, "Entity already has an unlimited budget")
+    if requested is not None and current is not None and requested <= current:
         raise HTTPException(409, "Entity budget is already at or above the requested cap")
+
+
+async def _copy_budget(db: "PrismaTransaction", budget_id: str, maximum: float | None, actor: str) -> str:
+    dedicated_id: Final = str(uuid4())
+    async with db_span("create", "LiteLLM_BudgetTable"):
+        copied: Final = await db.execute_raw(
+            """
+            INSERT INTO "LiteLLM_BudgetTable"
+            SELECT (jsonb_populate_record(b, jsonb_build_object(
+                'budget_id', $2::text, 'max_budget', $3::double precision,
+                'created_by', $4::text, 'updated_by', $4::text,
+                'created_at', CURRENT_TIMESTAMP, 'updated_at', CURRENT_TIMESTAMP
+            ))).*
+            FROM "LiteLLM_BudgetTable" b WHERE budget_id = $1
+            """,
+            budget_id,
+            dedicated_id,
+            maximum,
+            actor,
+        )
+    if copied != 1:
+        raise HTTPException(404, "Linked budget not found")
+    return dedicated_id

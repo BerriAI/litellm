@@ -10436,7 +10436,7 @@ export interface paths {
         put?: never;
         /**
          * Submit Budget Increase Request
-         * @description Submit a budget increase request pointing to a LiteLLM_BudgetTable entry.
+         * @description Submit a budget increase request for a user, team, team member, organization, or virtual key.
          */
         post: operations["submit_budget_increase_request_management_v1_budget_increase_requests_post"];
         delete?: never;
@@ -10476,7 +10476,7 @@ export interface paths {
         put?: never;
         /**
          * Approve Budget Increase Request
-         * @description Approve a pending request and point the entity at the requested budget.
+         * @description Approve a pending request. Omit the cap to approve the requested amount, or pass null for unlimited.
          */
         post: operations["approve_budget_increase_request_management_v1_budget_increase_requests__request_id__approve_post"];
         delete?: never;
@@ -31584,10 +31584,8 @@ export interface components {
             entity_type: "user" | "team" | "team_member" | "organization" | "key";
             /** Justification */
             justification: string;
-            /** Requested Budget Id */
-            requested_budget_id?: string | null;
             /** Requested Max Budget */
-            requested_max_budget?: number | null;
+            requested_max_budget: number;
         };
         /** BudgetLimit */
         BudgetLimit: {
@@ -52244,10 +52242,8 @@ export interface components {
             justification: string;
             /** Request Id */
             request_id: string;
-            /** Requested Budget Id */
-            requested_budget_id: string;
             /** Requested Max Budget */
-            requested_max_budget?: number | null;
+            requested_max_budget: number;
             /** Reviewed At */
             reviewed_at?: string | null;
             /** Reviewed By */

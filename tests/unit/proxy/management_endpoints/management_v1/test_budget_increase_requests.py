@@ -11,10 +11,12 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 
 from litellm.integrations.lens.proxy.adapter import Identity, delegated_identity
+from litellm.models.budget_scope import ScopePolicy
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.management_v1.budget_request_insights import lens_http_client
+from litellm.proxy.spend_tracking.budget_scopes import scope_counters
 from litellm.redis.stores.auth_cache import AuthObject
 from tests.unit.proxy.management_endpoints.management_v1.test_customers import client
 from tests.unit.proxy.management_helpers.test_customer_hierarchy import Database, Record, Table
@@ -37,23 +39,6 @@ class EntityTable(Table):
         equals: Final = TypeAdapter(tuple[str, ...]).validate_python(models["equals"])
         return row.model_dump()["models"] == equals and super().matches(
             row, {key: value for key, value in where.items() if key != "models"}
-        )
-
-
-class BudgetTable(Table):
-    async def include(self, row: Record, include: Mapping[str, object] | None) -> Record:
-        if not include:
-            return row
-        database: Final = self.database
-        return row.model_copy(
-            update={
-                name: await table.find_many(where={"budget_id": row.model_dump()["budget_id"]})
-                for name, table in (
-                    ("organization", database.litellm_organizationtable),
-                    ("keys", database.litellm_verificationtoken),
-                )
-                if name in include
-            }
         )
 
 
@@ -82,13 +67,13 @@ class TeamMembershipTable(Table):
 class BudgetRequestDatabase(Database):
     def __init__(self) -> None:
         super().__init__()
-        self.litellm_budgettable = BudgetTable("budget_id", self)
         self.litellm_organizationtable = EntityTable("organization_id", self)
         self.litellm_teamtable = EntityTable("team_id", self)
         self.litellm_teammembership = TeamMembershipTable(self)
         self.litellm_usertable = EntityTable("user_id", self)
         self.litellm_verificationtoken = EntityTable("token", self)
         self.litellm_budgetincreaserequest = Table("request_id", self)
+        self.litellm_budgetscope = Table("scope_id", self)
 
     @asynccontextmanager
     async def tx(self) -> AsyncIterator["BudgetRequestDatabase"]:
@@ -136,6 +121,10 @@ def _entity(
     budget_id: str | None = None,
     spend: float = 9,
 ) -> None:
+    if entity_type == "organization" and budget_id is None:
+        asyncio.run(database.litellm_budgettable.create(data={"budget_id": entity_id, "max_budget": 10}))
+        _entity(database, entity_type, entity_id, models=models, budget_id=entity_id, spend=spend)
+        return
     id_field: Final = dict(ENTITY_FIELDS)[entity_type]
     asyncio.run(
         database.entity_table(entity_type).create(
@@ -150,13 +139,13 @@ def _entity(
     )
 
 
-def _file(http: TestClient, entity_type: str, entity_id: str) -> httpx.Response:
+def _file(http: TestClient, entity_type: str, entity_id: str, maximum: float = 25) -> httpx.Response:
     return http.post(
         REQUESTS,
         json={
             "entity_type": entity_type,
             "entity_id": entity_id,
-            "requested_max_budget": 25,
+            "requested_max_budget": maximum,
             "justification": "Quarter close",
         },
     )
@@ -192,6 +181,10 @@ def test_submission_and_approval_raise_only_the_target_cap(entity_type: str, id_
     assert submitted.json()["entity_type"] == entity_type
     assert submitted.json()["entity_id"] == "target"
     assert submitted.json()["requested_max_budget"] == 25
+    assert (
+        database.litellm_budgetincreaserequest.rows[submitted.json()["request_id"]].model_dump()["requested_max_budget"]
+        == 25
+    )
     assert submitted.json()["current_spend"] == 9
     result: Final = http.post(f"{path}/approve")
     assert result.status_code == 200, result.text
@@ -229,8 +222,8 @@ def test_only_one_pending_request_per_entity() -> None:
     assert _file(http, "team", "shared-name").status_code == 201
 
 
-@pytest.mark.parametrize("field", ("current_max_budget", "current_spend"))
-def test_submission_rejects_client_budget_figures(field: str) -> None:
+@pytest.mark.parametrize("field", ("current_max_budget", "current_spend", "requested_budget_id"))
+def test_submission_rejects_unsupported_budget_fields(field: str) -> None:
     database: Final = BudgetRequestDatabase()
     http, _ = _endpoint_client(database)
     _entity(database, "user", "target")
@@ -246,6 +239,35 @@ def test_submission_rejects_client_budget_figures(field: str) -> None:
         },
     )
     assert submitted.status_code == 422, submitted.text
+
+
+@pytest.mark.parametrize("current_cap", (None, 25, 30))
+def test_submission_rejects_a_finite_cap_that_would_not_raise_the_current_budget(current_cap: float | None) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, "user", "target")
+    asyncio.run(database.litellm_usertable.update(where={"user_id": "target"}, data={"max_budget": current_cap}))
+
+    submitted: Final = _file(http, "user", "target")
+
+    assert submitted.status_code == 409, submitted.text
+    assert not database.litellm_budgetincreaserequest.rows
+
+
+@pytest.mark.parametrize("entity_type", ("organization", "key"))
+def test_approval_cannot_apply_a_finite_cap_after_a_linked_entity_becomes_unlimited(entity_type: str) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "linked", "max_budget": 10}))
+    _entity(database, entity_type, "target", budget_id="linked")
+    path: Final = _request_path(_file(http, entity_type, "target"))
+    asyncio.run(database.litellm_budgettable.update(where={"budget_id": "linked"}, data={"max_budget": None}))
+
+    approved: Final = http.post(f"{path}/approve")
+
+    assert approved.status_code == 409, approved.text
+    assert set(database.litellm_budgettable.rows) == {"linked"}
+    assert http.get(REQUESTS).json()["data"][0]["status"] == "pending_review"
 
 
 def test_request_list_reflects_current_direct_and_linked_caps_and_spend() -> None:
@@ -312,54 +334,155 @@ def test_non_admin_can_file_for_self_but_cannot_decide(action: str) -> None:
     assert http.get(f"{path}/insights").status_code == 403
 
 
-@pytest.mark.parametrize("entity_type", ("key", "organization", "team_member"))
-def test_requested_budget_id_points_entity_to_budget_table_entry(entity_type: str) -> None:
+@pytest.mark.parametrize("entity_type", ("user", "team"))
+def test_approving_unlimited_budget_clears_inline_cap(entity_type: str) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, entity_type, "target")
+    path: Final = _request_path(_file(http, entity_type, "target"))
+
+    approved: Final = http.post(f"{path}/approve", json={"new_max_budget": None})
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["current_max_budget"] is None
+    assert database.entity_table(entity_type).rows["target"].model_dump()["max_budget"] is None
+
+
+def test_approving_higher_cap_preserves_linked_budget_reset_date() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    reset_at: Final = datetime(2030, 2, 1, tzinfo=timezone.utc)
+    asyncio.run(
+        database.litellm_budgettable.create(
+            data={"budget_id": "linked", "max_budget": 15, "budget_duration": "30d", "budget_reset_at": reset_at}
+        )
+    )
+    _entity(database, "key", "target", budget_id="linked")
+    _entity(database, "key", "other", budget_id="linked")
+    path: Final = _request_path(_file(http, "key", "target"))
+    assert set(database.litellm_budgettable.rows) == {"linked"}
+    database.litellm_organizationtable.read_limit = 0
+
+    approved: Final = http.post(f"{path}/approve")
+    assert approved.status_code == 200, approved.text
+    budget_id: Final = _STRING.validate_python(
+        database.litellm_verificationtoken.rows["target"].model_dump()["budget_id"]
+    )
+    budget: Final = database.litellm_budgettable.rows[budget_id].model_dump()
+    assert (budget["max_budget"], budget["budget_duration"], budget["budget_reset_at"]) == (25, "30d", reset_at)
+
+
+class RelinkedKeyDatabase(BudgetRequestDatabase):
+    async def execute_raw(self, query: str, *args: object) -> int:
+        copied: Final = await super().execute_raw(query, *args)
+        await self.litellm_verificationtoken.update(where={"token": "target"}, data={"budget_id": "replacement"})
+        return copied
+
+
+def test_linked_key_approval_rolls_back_if_the_key_has_changed_budgets() -> None:
+    database: Final = RelinkedKeyDatabase()
+    http, _ = _endpoint_client(database)
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "linked", "max_budget": 10}))
+    _entity(database, "key", "target", budget_id="linked")
+    path: Final = _request_path(_file(http, "key", "target"))
+
+    approved: Final = http.post(f"{path}/approve")
+    assert approved.status_code == 409, approved.text
+    assert set(database.litellm_budgettable.rows) == {"linked"}
+    assert http.get(REQUESTS).json()["data"][0]["status"] == "pending_review"
+
+
+def test_organization_approval_keeps_the_scoped_budget_enforced() -> None:
     database: Final = BudgetRequestDatabase()
     http, _ = _endpoint_client(database)
     asyncio.run(
+        database.litellm_budgettable.create(data={"budget_id": "linked", "max_budget": 10, "budget_duration": "1d"})
+    )
+    _entity(database, "organization", "target", budget_id="linked")
+    asyncio.run(
+        database.litellm_budgetscope.create(
+            data={"scope_id": "team-cap", "budget_id": "linked", "match": {"team_id": ["team"]}, "group_by": []}
+        )
+    )
+    path: Final = _request_path(_file(http, "organization", "target"))
+
+    approved: Final = http.post(f"{path}/approve")
+
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["current_max_budget"] == 25
+    stored_scope: Final = database.litellm_budgetscope.rows["team-cap"].model_dump()
+    budget_id: Final = _STRING.validate_python(stored_scope["budget_id"])
+    budget: Final = database.litellm_budgettable.rows[budget_id].model_dump()
+    policy: Final = ScopePolicy.model_validate({**budget, **stored_scope})
+    counters: Final = scope_counters((policy,), "team", "target", None, None, datetime(2026, 1, 1, tzinfo=timezone.utc))
+    assert tuple((counter.entity_id, counter.max_budget) for counter in counters) == (("team-cap:", 10),)
+
+
+def test_cloned_budget_preserves_budget_reset_at() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    reset_at: Final = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
+    asyncio.run(
         database.litellm_budgettable.create(
             data={
-                "budget_id": "tier-pro-budget",
-                "max_budget": 250.0,
-                "rpm_limit": 500,
-                "tpm_limit": 200000,
-                "model_max_budget": {"gpt-4.1-mini": 150.0},
+                "budget_id": "timed-budget",
+                "max_budget": 100.0,
+                "budget_duration": "30d",
+                "budget_reset_at": reset_at,
             }
         )
     )
-    if entity_type == "team_member":
-        asyncio.run(
-            database.litellm_teammembership.create(
-                data={"user_id": "u-1", "team_id": "t-1", "spend": 10.0, "budget_id": None}
-            )
+    asyncio.run(
+        database.litellm_teammembership.create(
+            data={"user_id": "member-reset", "team_id": "team-reset", "spend": 91.0, "budget_id": "timed-budget"}
         )
-    else:
-        asyncio.run(database.litellm_budgettable.create(data={"budget_id": "starter", "max_budget": 50.0}))
-        _entity(database, entity_type, "ent-1", budget_id="starter")
-    entity_id: Final = "t-1:u-1" if entity_type == "team_member" else "ent-1"
-
-    submitted: Final = http.post(
-        REQUESTS,
-        json={
-            "entity_type": entity_type,
-            "entity_id": entity_id,
-            "requested_budget_id": "tier-pro-budget",
-            "justification": "Upgrade to pro tier limits",
-        },
     )
-    assert submitted.status_code == 201, submitted.text
-    body: Final = submitted.json()
-    assert body["requested_budget_id"] == "tier-pro-budget"
-    assert body["requested_max_budget"] == 250.0
-    assert "autorouter_model" not in body
-
-    approved: Final = http.post(f"{REQUESTS}/{body['request_id']}/approve")
+    path: Final = _request_path(_file(http, "team_member", "team-reset:member-reset", maximum=225))
+    approved: Final = http.post(f"{path}/approve", json={"new_max_budget": 250.0})
     assert approved.status_code == 200, approved.text
-    assert approved.json()["current_max_budget"] == 250.0
-    if entity_type == "team_member":
-        assert database.litellm_teammembership.rows["u-1"].model_dump()["budget_id"] == "tier-pro-budget"
-    else:
-        assert database.entity_table(entity_type).rows["ent-1"].model_dump()["budget_id"] == "tier-pro-budget"
+    member_budget_id: Final = _STRING.validate_python(
+        database.litellm_teammembership.rows["member-reset"].model_dump()["budget_id"]
+    )
+    cloned: Final = database.litellm_budgettable.rows[member_budget_id].model_dump()
+    assert cloned["budget_duration"] == "30d"
+    assert cloned["budget_reset_at"] == reset_at
+
+
+def test_key_approval_checks_and_updates_the_inline_cap_before_the_linked_cap() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "linked", "max_budget": 15}))
+    _entity(database, "key", "target", budget_id="linked")
+    asyncio.run(database.litellm_verificationtoken.update(where={"token": "target"}, data={"max_budget": 30}))
+    submitted: Final = _file(http, "key", "target", maximum=35)
+    path: Final = _request_path(submitted)
+    assert submitted.json()["current_max_budget"] == 30
+    assert http.get(REQUESTS).json()["data"][0]["current_max_budget"] == 30
+
+    rejected: Final = http.post(f"{path}/approve", json={"new_max_budget": 25})
+    assert rejected.status_code == 409, rejected.text
+    approved: Final = http.post(f"{path}/approve", json={"new_max_budget": 40})
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["current_max_budget"] == 40
+    assert database.litellm_verificationtoken.rows["target"].model_dump()["max_budget"] == 40
+    assert database.litellm_budgettable.rows["linked"].model_dump()["max_budget"] == 15
+
+
+@pytest.mark.parametrize("entity_type", ("user", "team"))
+def test_amount_only_approval_preserves_existing_inline_limits(entity_type: str) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, entity_type, "target")
+    table: Final = database.entity_table(entity_type)
+    existing: Final = {"tpm_limit": 700, "model_max_budget": {"original-model": 8}}
+    asyncio.run(table.update(where={dict(ENTITY_FIELDS)[entity_type]: "target"}, data=existing))
+    path: Final = _request_path(_file(http, entity_type, "target"))
+    assert not database.litellm_budgettable.rows
+
+    approved: Final = http.post(f"{path}/approve")
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["current_max_budget"] == 25
+    row: Final = table.rows["target"].model_dump()
+    assert {name: row[name] for name in existing} == existing
 
 
 def _lens_client(app: FastAPI, transport: httpx.MockTransport) -> None:
@@ -432,20 +555,49 @@ def test_insights_degrade_cleanly_when_lens_is_unavailable(failure: str, monkeyp
     assert result.json() == {"lens_connected": False, "insights": None}
 
 
+def test_approval_rechecks_the_inherited_team_member_cap() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, "team", "target")
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "default", "max_budget": 10}))
+    asyncio.run(
+        database.litellm_teamtable.update(
+            where={"team_id": "target"}, data={"metadata": {"team_member_budget_id": "default"}}
+        )
+    )
+    asyncio.run(database.litellm_teammembership.create(data={"user_id": "member", "team_id": "target", "spend": 9}))
+    path: Final = _request_path(_file(http, "team_member", "target:member"))
+    asyncio.run(database.litellm_budgettable.update(where={"budget_id": "default"}, data={"max_budget": None}))
+
+    approved: Final = http.post(f"{path}/approve")
+
+    assert approved.status_code == 409, approved.text
+    assert set(database.litellm_budgettable.rows) == {"default"}
+    assert http.get(REQUESTS).json()["data"][0]["status"] == "pending_review"
+
+
 def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pytest.MonkeyPatch) -> None:
     database: Final = BudgetRequestDatabase()
     http, app = _endpoint_client(database)
+    _entity(database, "team", "team-1")
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "default", "max_budget": 100}))
+    asyncio.run(
+        database.litellm_teamtable.update(
+            where={"team_id": "team-1"}, data={"metadata": {"team_member_budget_id": "default"}}
+        )
+    )
     asyncio.run(
         database.litellm_teammembership.create(
             data={"user_id": "member-1", "team_id": "team-1", "spend": 90.0, "budget_id": None}
         )
     )
-    created_resp: Final = _file(http, "team_member", "team-1:member-1")
+    assert _file(http, "team_member", "team-1:member-1", maximum=100).status_code == 409
+    created_resp: Final = _file(http, "team_member", "team-1:member-1", maximum=125)
     path: Final = _request_path(created_resp)
     created: Final = created_resp.json()
     assert created["entity_type"] == "team_member"
     assert created["entity_id"] == "team-1:member-1"
-    assert (created["current_max_budget"], created["current_spend"]) == (None, 90.0)
+    assert (created["current_max_budget"], created["current_spend"]) == (100.0, 90.0)
 
     approved: Final = http.post(f"{path}/approve", json={"new_max_budget": 175.0})
     assert approved.status_code == 200, approved.text
@@ -453,6 +605,7 @@ def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pyte
     membership_row: Final = database.litellm_teammembership.rows["member-1"].model_dump()
     linked_budget_id: Final = _STRING.validate_python(membership_row["budget_id"])
     assert database.litellm_budgettable.rows[linked_budget_id].model_dump()["max_budget"] == 175.0
+    assert database.litellm_budgettable.rows["default"].model_dump()["max_budget"] == 100.0
 
     monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example")
     seen_urls: list[str] = []  # mutable-ok: test capture
@@ -494,6 +647,12 @@ def test_oss_quota_enforces_ten_all_time_requests_and_enterprise_is_unlimited(
     assert blocked.status_code == 402, blocked.text
 
     monkeypatch.setenv("LITELLM_LICENSE", "test-enterprise-license")
+    blocked_with_license: Final = _file(http, "user", "u-11")
+    assert blocked_with_license.status_code == 402, blocked_with_license.text
+    assert http.get(f"{REQUESTS}/quota").json()["is_enterprise"] is False
+
+    monkeypatch.delenv("LITELLM_LICENSE", raising=False)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
     quota_ent: Final = http.get(f"{REQUESTS}/quota")
     assert quota_ent.status_code == 200, quota_ent.text
     assert quota_ent.json()["is_enterprise"] is True
@@ -561,7 +720,7 @@ def test_team_member_approval_copies_shared_budget_and_evicts_reservation_cache(
             data={"user_id": "member-2", "team_id": "team-1", "spend": 92.0, "budget_id": "team-default-budget"}
         )
     )
-    path: Final = _request_path(_file(http, "team_member", "team-1:member-2"))
+    path: Final = _request_path(_file(http, "team_member", "team-1:member-2", maximum=125))
     approved: Final = http.post(f"{path}/approve", json={"new_max_budget": 200.0})
     assert approved.status_code == 200, approved.text
     assert database.litellm_budgettable.rows["team-default-budget"].model_dump()["max_budget"] == 100.0
@@ -596,56 +755,6 @@ def test_oss_quota_acquires_global_advisory_lock_across_entities(monkeypatch: py
     assert ("budget_increase_request:oss_quota",) in seen_locks
 
 
-def test_cloned_budget_preserves_budget_reset_at() -> None:
-    database: Final = BudgetRequestDatabase()
-    http, _ = _endpoint_client(database)
-    reset_at: Final = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
-    asyncio.run(
-        database.litellm_budgettable.create(
-            data={
-                "budget_id": "timed-budget",
-                "max_budget": 100.0,
-                "budget_duration": "30d",
-                "budget_reset_at": reset_at,
-            }
-        )
-    )
-    asyncio.run(
-        database.litellm_teammembership.create(
-            data={"user_id": "member-reset", "team_id": "team-reset", "spend": 91.0, "budget_id": "timed-budget"}
-        )
-    )
-    path: Final = _request_path(_file(http, "team_member", "team-reset:member-reset"))
-    approved: Final = http.post(f"{path}/approve", json={"new_max_budget": 250.0})
-    assert approved.status_code == 200, approved.text
-    member_budget_id: Final = _STRING.validate_python(
-        database.litellm_teammembership.rows["member-reset"].model_dump()["budget_id"]
-    )
-    cloned: Final = database.litellm_budgettable.rows[member_budget_id].model_dump()
-    assert cloned["budget_duration"] == "30d"
-    assert cloned["budget_reset_at"] == reset_at
-
-
-def test_unlimited_budget_approval_clears_user_and_team_cap() -> None:
-    database: Final = BudgetRequestDatabase()
-    http, _ = _endpoint_client(database)
-    _entity(database, "user", "u-unlim")
-    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "unlimited-budget", "max_budget": None}))
-    submitted: Final = http.post(
-        REQUESTS,
-        json={
-            "entity_type": "user",
-            "entity_id": "u-unlim",
-            "requested_budget_id": "unlimited-budget",
-            "justification": "Remove spend cap for production service account",
-        },
-    )
-    assert submitted.status_code == 201, submitted.text
-    approved: Final = http.post(f"{_request_path(submitted)}/approve")
-    assert approved.status_code == 200, approved.text
-    assert database.litellm_usertable.rows["u-unlim"].model_dump()["max_budget"] is None
-
-
 def test_key_with_own_and_linked_budget_reports_own_max_budget() -> None:
     database: Final = BudgetRequestDatabase()
     http, _ = _endpoint_client(database)
@@ -655,7 +764,7 @@ def test_key_with_own_and_linked_budget_reports_own_max_budget() -> None:
             data={"token": "tok-override", "max_budget": 100.0, "budget_id": "linked-cap", "spend": 92.0}
         )
     )
-    created: Final = _file(http, "key", "tok-override")
+    created: Final = _file(http, "key", "tok-override", maximum=125)
     assert created.status_code == 201, created.text
     listed: Final = http.get(REQUESTS)
     assert listed.status_code == 200, listed.text
