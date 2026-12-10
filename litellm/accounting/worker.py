@@ -50,6 +50,11 @@ def _locked_teams(delivery: DeliveryProjection) -> tuple[str, ...]:
     return charged_team_ids(entity_transactions(project_deliveries((delivery,))))
 
 
+async def _recheck_team_spend_key(failures: tuple[Exception, ...], prisma_client: "PrismaClient") -> None:
+    if any(is_conflict_key_mismatch(apply_error) for apply_error in failures):
+        _ = await destructive_migration_runner.refresh(prisma_client)
+
+
 async def flush_accounting_deliveries(
     writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
 ) -> None:
@@ -83,8 +88,7 @@ async def flush_accounting_deliveries(
         finally:
             failures: Final = tuple(apply_errors)
             apply_errors.clear()
-            if any(is_conflict_key_mismatch(apply_error) for apply_error in failures):
-                _ = await destructive_migration_runner.refresh(prisma_client)
+            await _recheck_team_spend_key(failures, prisma_client)
         for applied in result.committed:
             await writer.invalidate_accounting_entities(applied.contributions, proxy_logging_obj)
             await CustomerBudgetAlerting.detect_committed_batch(
