@@ -3324,9 +3324,13 @@ async def add_litellm_data_to_request(
 
     """
 
+    from litellm.llms.vertex_ai.credentials_source import set_caller_supplied_vertex_credentials
+    from litellm.proxy.auth.auth_utils import iter_caller_vertex_credential_fields
     from litellm.proxy.auth.user_api_key_auth import is_iap_authenticated
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
+
+    set_caller_supplied_vertex_credentials(value for _, value in iter_caller_vertex_credential_fields(data))  # pyright: ignore[reportUnknownArgumentType]  # data is an untyped dict
 
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values

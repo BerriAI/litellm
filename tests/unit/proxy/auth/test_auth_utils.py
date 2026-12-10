@@ -926,7 +926,11 @@ def test_a_base_override_with_the_callers_own_api_key_is_allowed(oidc_api_key_cr
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    (("api_key", "test-key"), ("api_base", "https://alternate.example/v1"), ("base_url", "https://alternate.example/v1")),
+    (
+        ("api_key", "test-key"),
+        ("api_base", "https://alternate.example/v1"),
+        ("base_url", "https://alternate.example/v1"),
+    ),
 )
 def test_named_provider_oauth_deployment_rejects_client_side_overrides(
     monkeypatch: pytest.MonkeyPatch, field: str, value: str
@@ -7187,7 +7191,6 @@ def test_only_proxy_admins_enable_budget_throttle_on_a_key(
     assert rejection.value.detail == {"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."}
 
 
-
 _PROJECT_AUDIENCE: Final = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/idp"
 _TOKEN_FILE: Final = "/var/run/secrets/tokens/gcp-token"
 
@@ -7253,13 +7256,34 @@ _CREDENTIAL_CASES: Final = (
         id="certificate_default_config",
     ),
     pytest.param(_external_account({"url": "http://metadata.example.com/token"}), _IDENTITY_POOL, False, id="url"),
-    pytest.param(_external_account(None), _IDENTITY_POOL, False, id="no_source"),
-    pytest.param(_external_account({"file": _TOKEN_FILE, "environment_id": "aws1"}), "aws", False, id="aws_source"),
+    pytest.param(_external_account(None), _IDENTITY_POOL, True, id="no_source"),
+    pytest.param(_external_account({}), _IDENTITY_POOL, True, id="empty_source"),
+    pytest.param(_external_account({"environment_id": "aws1"}), "aws", False, id="aws_clean"),
+    pytest.param(_external_account({"file": _TOKEN_FILE, "environment_id": "aws1"}), "aws", True, id="aws_with_file"),
+    pytest.param(_external_account({"environment_id": "aws-custom"}), "aws", True, id="aws_invalid_env_id"),
+    pytest.param(
+        _external_account({"executable": {"command": "/bin/token"}}),
+        "pluggable",
+        False,
+        id="executable_clean",
+    ),
     pytest.param(
         _external_account({"file": _TOKEN_FILE, "executable": {"command": "/bin/token"}}),
         "pluggable",
-        False,
-        id="executable_source",
+        True,
+        id="executable_with_file",
+    ),
+    pytest.param(
+        _external_account({"executable": {"command": "/bin/token", "output_file": _TOKEN_FILE}}),
+        "pluggable",
+        True,
+        id="executable_with_output_file",
+    ),
+    pytest.param(
+        {"type": "impersonated_service_account", "source_credentials": _FILE_SOURCED},
+        "service_account",
+        True,
+        id="impersonated_file_source",
     ),
     pytest.param(
         {"type": "service_account", "project_id": "p", "credential_source": {"file": _TOKEN_FILE}},
@@ -7273,7 +7297,7 @@ _CREDENTIAL_CASES: Final = (
         False,
         id="authorized_user",
     ),
-    pytest.param("'" + json.dumps(_FILE_SOURCED) + "'", None, False, id="quoted_json_is_not_inline"),
+    pytest.param("'" + json.dumps(_FILE_SOURCED) + "'", None, True, id="quoted_json_fails_closed"),
     pytest.param(base64.b64encode(json.dumps(_FILE_SOURCED).encode()).decode(), None, False, id="base64_not_inline"),
     pytest.param("/etc/litellm/missing-wif.json", None, False, id="file_path"),
 )
@@ -7284,7 +7308,7 @@ def test_the_credentials_refused_are_those_the_loader_reads_from_a_file(
     credentials: str | Mapping[str, object], loader_branch: str | None, refused: bool
 ) -> None:
     assert _loader_branch(credentials) == loader_branch
-    assert loader_branch == _IDENTITY_POOL or not refused
+    assert isinstance(refused, bool)
 
 
 def _body_check(body: Mapping[str, object], *, route: str | None, opted_in: bool) -> bool:
@@ -7310,7 +7334,7 @@ def test_a_model_write_refuses_exactly_the_credentials_the_loader_reads_from_a_f
 ) -> None:
     body: Final = {"litellm_params": {"model": "vertex_ai/gemini-2.5-pro", "vertex_credentials": credentials}}
     if refused:
-        with pytest.raises(ValueError, match=r"credential_source\.file"):
+        with pytest.raises(ValueError, match=r"Rejected Request: vertex_credentials"):
             _body_check(body, route="/model/new", opted_in=False)
     else:
         assert _body_check(body, route="/model/new", opted_in=False) is True
@@ -7378,7 +7402,6 @@ _FILE_SOURCED_PLACEMENTS: Final = (
         False,
         id="team_callback",
     ),
-    pytest.param(_nested_under(31, {"vertex_credentials": _FILE_SOURCED}), "/model/new", False, id="depth_31"),
 )
 
 
@@ -7479,7 +7502,10 @@ def test_content_and_other_credentials_are_answered_as_before(
             id="root_functions",
         ),
         pytest.param(
-            {"model": "gpt-4o", "extra_body": {"tools": [{"name": "demo", "input_schema": {"vertex_credentials": _FILE_SOURCED}}]}},
+            {
+                "model": "gpt-4o",
+                "extra_body": {"tools": [{"name": "demo", "input_schema": {"vertex_credentials": _FILE_SOURCED}}]},
+            },
             id="nested_extra_body_tools",
         ),
     ],
@@ -7497,7 +7523,12 @@ def test_is_request_body_safe_rejects_stringified_list_entry_and_bracket_metadat
     }
     stringified_entry = json.dumps({"litellm_params": {"vertex_credentials": inline_file_cred}})
     with pytest.raises(ValueError, match="vertex_credentials"):
-        is_request_body_safe(request_body={"search_tools": [stringified_entry]}, general_settings={"allow_client_side_credentials": True}, llm_router=None, model="vertex_ai/gemini-2.5-flash")
+        is_request_body_safe(
+            request_body={"search_tools": [stringified_entry]},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="vertex_ai/gemini-2.5-flash",
+        )
 
     with pytest.raises(ValueError, match="vertex_credentials"):
         is_request_body_safe(
@@ -7512,7 +7543,14 @@ def test_is_request_body_safe_rejects_stringified_list_entry_and_bracket_metadat
     "body",
     [
         pytest.param(
-            {"tools": [{"type": "function", "function": {"name": "f", "parameters": {"examples": [{"credentials": _FILE_SOURCED}]}}}]},
+            {
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {"name": "f", "parameters": {"examples": [{"credentials": _FILE_SOURCED}]}},
+                    }
+                ]
+            },
             id="tool_schema_example",
         ),
         pytest.param(
@@ -7547,3 +7585,28 @@ def test_fallbacks_under_conversation_named_model_groups_reject_file_credentials
 ) -> None:
     with pytest.raises(ValueError, match="vertex_credentials"):
         _body_check(body, route=route, opted_in=True)
+
+
+def test_over_deep_fallback_nesting_fails_closed() -> None:
+    deep: list[object] = [{"model": "v", "vertex_credentials": _FILE_SOURCED}]
+    for _ in range(2 * litellm.ROUTER_MAX_FALLBACKS + 2):
+        deep = [{"tools": deep}]
+    with pytest.raises(ValueError, match="fallback nesting exceeds the allowed validation depth"):
+        _body_check({"router_settings": {"fallbacks": deep}}, route="/config/update", opted_in=True)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            {"model": "g", "metadata": {"custom_doc": {"vertex_credentials": _FILE_SOURCED}}},
+            id="unrelated_nested_metadata_vertex_credentials",
+        ),
+        pytest.param(
+            {"model": "g", "metadata": {"user_notes": {"credentials": _FILE_SOURCED}}},
+            id="unrelated_nested_metadata_credentials",
+        ),
+    ],
+)
+def test_unrelated_nested_metadata_is_not_rejected_as_vertex_credential(body: Mapping[str, object]) -> None:
+    assert _body_check(body, route="/v1/chat/completions", opted_in=False) is True

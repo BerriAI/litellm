@@ -196,23 +196,26 @@ class VertexBase:
             return vertex_region
         return vertex_region or "us-central1"
 
+    @staticmethod
+    def _normalize_credentials_source(credentials: VERTEX_CREDENTIALS_TYPES) -> VertexCredentialsJson:
+        if isinstance(credentials, str):
+            loaded: Final = load_vertex_credentials_source(credentials)
+            if not isinstance(loaded, VertexCredentialsJson):
+                raise_vertex_credentials_failure(loaded)
+            return loaded
+        if isinstance(credentials, Mapping):
+            return VertexCredentialsJson(credentials, None)
+        raise ValueError(f"Invalid credentials type: {type(credentials)}")
+
     def load_auth(
         self,
         credentials: VERTEX_CREDENTIALS_TYPES | None,
         project_id: str | None,
     ) -> tuple[_VertexCredentialsObject | None, str]:
         if credentials is not None:
-            if isinstance(credentials, str):
-                source: Final = load_vertex_credentials_source(credentials)
-                if not isinstance(source, VertexCredentialsJson):
-                    raise_vertex_credentials_failure(source)
-                json_obj: Mapping[str, object] = source.value
-                creds = build_vertex_credentials(source, self._credentials_from_json)
-            elif isinstance(credentials, dict):
-                json_obj = credentials
-                creds = self._credentials_from_json(credentials)
-            else:
-                raise ValueError(f"Invalid credentials type: {type(credentials)}")
+            source: Final = self._normalize_credentials_source(credentials)
+            json_obj: Final[Mapping[str, object]] = source.value
+            creds: Final = build_vertex_credentials(source, self._credentials_from_json)
 
             if project_id is None and json_obj.get("type") == "authorized_user":
                 project_id = (
@@ -243,7 +246,7 @@ class VertexBase:
             # If environment_id key contains "aws" value it corresponds to an AWS config file
             credential_source: Final = json_obj.get("credential_source", {})
             environment_id: Final = (
-                credential_source.get("environment_id", "") if isinstance(credential_source, dict) else ""
+                credential_source.get("environment_id", "") if isinstance(credential_source, Mapping) else ""
             )
             if isinstance(environment_id, str) and "aws" in environment_id:
                 # Check if explicit AWS params are in the JSON (bypasses metadata)
@@ -263,7 +266,7 @@ class VertexBase:
                         json_obj,
                         scopes=["https://www.googleapis.com/auth/cloud-platform"],
                     )
-            elif isinstance(credential_source, dict) and "executable" in credential_source:
+            elif isinstance(credential_source, Mapping) and credential_source.get("executable") is not None:
                 return self._credentials_from_pluggable(
                     json_obj,
                     scopes=["https://www.googleapis.com/auth/cloud-platform"],

@@ -1,10 +1,14 @@
 import base64
+import hashlib
+import json
 import os
-from collections.abc import Callable, Mapping
+import re
+from collections.abc import Callable, Iterable, Mapping
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import Final, Literal, NoReturn, TypeAlias, TypeVar
+from typing import Final, NoReturn, TypeAlias, TypeVar
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
@@ -65,13 +69,12 @@ _Credentials = TypeVar("_Credentials")
 
 
 _JSON_OBJECT_ADAPTER: Final = TypeAdapter(dict[str, object])
-
-
-class _ExternalAccountSource(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    type: Literal["external_account"]
-    credential_source: Mapping[str, object]
+_AWS_ENVIRONMENT_ID_PATTERN: Final = re.compile(r"^aws\d+$")
+_MAX_CREDENTIAL_SOURCE_DEPTH: Final = 8
+_UNTRUSTED_INLINE_VERTEX_CREDENTIALS: Final[ContextVar[frozenset[str]]] = ContextVar(
+    "litellm_untrusted_inline_vertex_credentials",
+    default=frozenset(),
+)
 
 
 _INLINE_JSON_LEADING_NOISE: Final = " \t\r\n﻿\"'"
@@ -89,6 +92,8 @@ _FILE_FAILURE_MESSAGE: Final = (
 def _parse_json_object(raw: str | bytes) -> _ParsedJson:
     try:
         return _JSON_OBJECT_ADAPTER.validate_json(raw)
+    except RecursionError:
+        return _InvalidJson("JSON nesting exceeds maximum depth")
     except ValidationError as e:
         errors: Final = e.errors()
         if any(error["type"] == "json_invalid" for error in errors):
@@ -176,35 +181,237 @@ def vertex_credentials_file_version(path: str) -> str | None:
     return f"{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}"
 
 
-def _inline_credentials(credentials: object) -> Mapping[str, object] | None:
-    if isinstance(credentials, str):
-        parsed: Final = _parse_json_object(credentials) if _is_inline_credentials_json(credentials) else None
-        return parsed if isinstance(parsed, Mapping) else None
+def _file_credential_rejection(field_name: str, detail: str) -> ValueError:
+    return ValueError(
+        f"Rejected Request: {field_name} {detail}. "
+        f"Set it in the proxy config.yaml, or set {field_name} to the path of a credentials file on the proxy host."
+    )
+
+
+def _mapping_object(value: object) -> Mapping[str, object] | None:
+    if not isinstance(value, Mapping):
+        return None
     try:
-        return _JSON_OBJECT_ADAPTER.validate_python(credentials, strict=True)
+        return _JSON_OBJECT_ADAPTER.validate_python(value)
     except ValidationError:
         return None
 
 
-def names_proxy_file_credential_source(credentials: object) -> bool:
-    inline: Final = _inline_credentials(credentials)
-    if inline is None:
-        return False
+def _canonical_credentials_digest(credentials: Mapping[str, object]) -> str:
     try:
-        account: Final = _ExternalAccountSource.model_validate(inline, strict=True)
-    except ValidationError:
+        serialized: Final = json.dumps(dict(credentials), sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    except (TypeError, ValueError):
+        fallback: Final = repr(sorted((str(k), repr(v)) for k, v in credentials.items()))
+        return hashlib.sha256(fallback.encode("utf-8")).hexdigest()
+
+
+def _inline_credentials_mapping(credentials: object) -> Mapping[str, object] | None:
+    if isinstance(credentials, str):
+        parsed: Final = _parse_json_object(credentials) if _is_inline_credentials_json(credentials) else None
+        return parsed if isinstance(parsed, Mapping) else None
+    return _mapping_object(credentials)
+
+
+def set_caller_supplied_vertex_credentials(values: Iterable[object]) -> Token[frozenset[str]]:
+    digests: Final = frozenset(
+        _canonical_credentials_digest(mapping)
+        for value in values
+        if (mapping := _inline_credentials_mapping(value)) is not None
+    )
+    return _UNTRUSTED_INLINE_VERTEX_CREDENTIALS.set(digests)
+
+
+def reset_caller_supplied_vertex_credentials(token: Token[frozenset[str]]) -> None:
+    _UNTRUSTED_INLINE_VERTEX_CREDENTIALS.reset(token)
+
+
+def is_caller_supplied_vertex_credentials(credentials: Mapping[str, object]) -> bool:
+    active: Final = _UNTRUSTED_INLINE_VERTEX_CREDENTIALS.get()
+    return bool(active) and _canonical_credentials_digest(credentials) in active
+
+
+def _validate_external_account_source(credential_source: object, *, field_name: str) -> None:
+    source: Final = _mapping_object(credential_source)
+    if source is None:
+        raise _file_credential_rejection(
+            field_name,
+            "has a missing or malformed external_account credential_source",
+        )
+    if "file" in source or "certificate" in source:
+        raise _file_credential_rejection(
+            field_name,
+            "names a credential_source.file or credential_source.certificate, "
+            "a file on the proxy host, and cannot be set in a request body or through the API",
+        )
+    if "executable" in source:
+        executable: Final = _mapping_object(source["executable"])
+        if executable is None or "environment_id" in source:
+            raise _file_credential_rejection(
+                field_name,
+                "has a malformed external_account credential_source.executable",
+            )
+        if executable.get("output_file") is not None:
+            raise _file_credential_rejection(
+                field_name,
+                "names a credential_source.executable.output_file, "
+                "a file on the proxy host, and cannot be set in a request body or through the API",
+            )
+        command: Final = executable.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise _file_credential_rejection(
+                field_name,
+                "has a malformed external_account credential_source.executable",
+            )
+        return
+    if "environment_id" in source:
+        environment_id: Final = source["environment_id"]
+        if isinstance(environment_id, str) and _AWS_ENVIRONMENT_ID_PATTERN.match(environment_id):
+            return
+        raise _file_credential_rejection(
+            field_name,
+            "has an unsupported external_account credential_source.environment_id",
+        )
+    if "url" in source:
+        url: Final = source["url"]
+        if isinstance(url, str) and url.strip():
+            return
+        raise _file_credential_rejection(
+            field_name,
+            "has a malformed external_account credential_source.url",
+        )
+    raise _file_credential_rejection(
+        field_name,
+        "has an unsupported or undecidable external_account credential_source",
+    )
+
+
+def _resolve_inline_credentials_root(credentials: object, *, field_name: str) -> Mapping[str, object] | None:
+    if isinstance(credentials, str):
+        if not _is_inline_credentials_json(credentials):
+            return None
+        parsed: Final = _parse_json_object(credentials)
+        if not isinstance(parsed, Mapping):
+            raise _file_credential_rejection(
+                field_name,
+                "contains malformed or undecidable inline Vertex credentials JSON",
+            )
+        return parsed
+    if isinstance(credentials, Mapping):
+        try:
+            return _JSON_OBJECT_ADAPTER.validate_python(credentials)
+        except ValidationError:
+            raise _file_credential_rejection(
+                field_name,
+                "contains malformed inline Vertex credentials mapping",
+            ) from None
+    return None
+
+
+def validate_inline_vertex_credentials(credentials: object, *, field_name: str = "vertex_credentials") -> None:
+    root: Final = _resolve_inline_credentials_root(credentials, field_name=field_name)
+    if root is None:
+        return
+
+    current: Mapping[str, object] = root  # rebind-ok: iteratively unwraps impersonation chain
+    for _ in range(_MAX_CREDENTIAL_SOURCE_DEPTH + 1):
+        cred_type = current.get("type")
+        if cred_type == "external_account":
+            _validate_external_account_source(current.get("credential_source"), field_name=field_name)
+            return
+        if cred_type == "impersonated_service_account":
+            nested_source = _mapping_object(current.get("source_credentials"))
+            if nested_source is None:
+                raise _file_credential_rejection(
+                    field_name,
+                    "has a missing or malformed impersonated_service_account source_credentials",
+                )
+            current = nested_source
+            continue
+        return
+
+    raise _file_credential_rejection(field_name, "exceeds the allowed credential nesting depth")
+
+
+def names_proxy_file_credential_source(credentials: object) -> bool:
+    try:
+        validate_inline_vertex_credentials(credentials)
+    except ValueError:
+        return True
+    return False
+
+
+def credentials_use_proxy_file(creds: object) -> bool:
+    try:
+        from google.auth import (
+            aws,
+            external_account,
+            external_account_authorized_user,
+            identity_pool,
+            impersonated_credentials,
+            pluggable,
+        )
+        from google.auth.credentials import Credentials as GoogleCredentials
+        from google.oauth2 import credentials as authorized_user_credentials
+        from google.oauth2 import gdch_credentials, service_account
+    except ImportError:
         return False
-    environment_id: Final = account.credential_source.get("environment_id", "")
-    is_aws: Final = isinstance(environment_id, str) and "aws" in environment_id
-    source: Final = account.credential_source
-    return not is_aws and "executable" not in source and ("file" in source or "certificate" in source)
+
+    current: object = creds  # rebind-ok: iteratively unwraps impersonation chain
+    for _ in range(_MAX_CREDENTIAL_SOURCE_DEPTH + 1):
+        if not isinstance(current, GoogleCredentials):
+            return False
+        if isinstance(current, impersonated_credentials.Credentials):
+            current = getattr(current, "_source_credentials", None)
+            continue
+        if isinstance(current, identity_pool.Credentials):
+            supplier = getattr(current, "_subject_token_supplier", None)
+            url_supplier_type = getattr(identity_pool, "_UrlSupplier", None)
+            return not (isinstance(url_supplier_type, type) and isinstance(supplier, url_supplier_type))
+        if isinstance(current, pluggable.Credentials):
+            return getattr(current, "_credential_source_executable_output_file", None) is not None
+        if isinstance(
+            current,
+            (
+                aws.Credentials,
+                service_account.Credentials,
+                authorized_user_credentials.Credentials,
+                external_account_authorized_user.Credentials,
+                gdch_credentials.ServiceAccountCredentials,
+            ),
+        ):
+            return False
+        return isinstance(current, external_account.Credentials)
+
+    return True
 
 
 def build_vertex_credentials(
-    source: VertexCredentialsJson, build: Callable[[Mapping[str, object]], _Credentials]
+    source: VertexCredentialsJson,
+    build: Callable[[Mapping[str, object]], _Credentials],
+    *,
+    allow_inline_file_source: bool | None = None,
 ) -> _Credentials:
+    import litellm
+
+    enforce_inline: Final = (
+        source.path is None
+        and litellm.vertex_file_credential_source_config_only is not False
+        and (
+            allow_inline_file_source is False
+            or (allow_inline_file_source is None and is_caller_supplied_vertex_credentials(source.value))
+        )
+    )
+    if enforce_inline:
+        validate_inline_vertex_credentials(source.value)
     if source.path is None:
-        return build(source.value)
+        creds: Final = build(source.value)
+        if enforce_inline and credentials_use_proxy_file(creds):
+            raise _file_credential_rejection(
+                "vertex_credentials",
+                "resolves to a credential_source.file or credential_source.certificate on the proxy host",
+            )
+        return creds
     try:
         return build(source.value)
     except ValueError as e:
