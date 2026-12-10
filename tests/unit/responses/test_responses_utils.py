@@ -392,10 +392,15 @@ class TestResponseAPILoggingUtils:
         assert result.total_tokens == 40  # 15 + 25
 
     @pytest.mark.parametrize(
-        ("usage", "billed"),
+        ("usage", "filled"),
         [
-            ({"input_tokens": 12, "output_tokens": None, "total_tokens": None, "cost": 0.0042}, (12, 0, 12, 0, 0.0042)),
-            ({"input_tokens": None, "output_tokens": 30, "total_tokens": 30, "cost": 0.0042}, (0, 30, 30, 0, 0.0042)),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": None, "cost": 0.0042}, (12, 7, 19, 0, 0.0042)),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30, "cost": 0.0042}, (12, 18, 30, 0, 0.0042)),
+            ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30, "cost": 0.0042}, (24, 6, 30, 0, 0.0042)),
+            ({"input_tokens": None, "output_tokens": 30, "total_tokens": None, "cost": 0.0042}, (5, 30, 35, 0, 0.0042)),
+            ({"input_tokens": 12, "output_tokens": 2.5, "total_tokens": 10, "cost": 0.0042}, (12, 7, 10, 0, 0.0042)),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": None}, (5, 7, 12, 0, None)),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30, "cost": "lots"}, (12, 18, 30, 0, None)),
             (
                 {
                     "input_tokens": 12,
@@ -415,18 +420,39 @@ class TestResponseAPILoggingUtils:
                     "total_tokens": None,
                     "cost": 0.0042,
                 },
-                (12, 0, 12, 4, 0.0042),
+                (12, 7, 19, 4, 0.0042),
             ),
         ],
-        ids=["null_output_and_total", "null_input", "null_cached_tokens", "null_output_with_realtime_details"],
+        ids=[
+            "null_output_and_total",
+            "null_output_with_total",
+            "unparseable_input_with_total",
+            "null_input_and_total",
+            "fractional_output_above_the_total",
+            "every_count_null",
+            "unparseable_cost",
+            "null_cached_tokens",
+            "null_output_with_realtime_details",
+        ],
     )
-    def test_null_token_counts_read_as_zero_and_keep_every_reported_count_and_cost(
-        self, usage: dict[str, object], billed: tuple[object, ...]
+    def test_usage_with_missing_counts_filled_keeps_every_reported_count_and_cost(
+        self, usage: dict[str, object], filled: tuple[object, ...]
     ) -> None:
-        result: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+        result: Final = ResponseAPILoggingUtils.usage_with_missing_counts_filled(
+            usage, lambda: ResponseAPIUsage(input_tokens=5, output_tokens=7, total_tokens=12)
+        )
 
-        cached: Final = 0 if result.prompt_tokens_details is None else result.prompt_tokens_details.cached_tokens
-        assert (result.prompt_tokens, result.completion_tokens, result.total_tokens, cached, result.cost) == billed
+        assert result is not None
+        cached: Final = 0 if result.input_tokens_details is None else result.input_tokens_details.cached_tokens
+        assert (result.input_tokens, result.output_tokens, result.total_tokens, cached, result.cost) == filled
+
+    def test_usage_with_missing_counts_filled_reads_no_chat_shaped_usage(self) -> None:
+        def no_estimate() -> ResponseAPIUsage:
+            raise AssertionError("chat-shaped usage has no Responses counts to fill")
+
+        chat_usage: Final = {"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42}
+
+        assert ResponseAPILoggingUtils.usage_with_missing_counts_filled(chat_usage, no_estimate) is None
 
     def test_video_output_tokens_keep_their_own_detail_instead_of_counting_as_text(self) -> None:
         """Gemini Live Avatar bills video output at its own rate, so the tokens must not fold into text."""

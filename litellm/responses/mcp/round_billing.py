@@ -93,9 +93,7 @@ def _usage_of_both_rounds(
     first: ResponsesAPIResponse | ModelResponse, final: ResponsesAPIResponse | ModelResponse
 ) -> ResponseAPIUsage | Usage | None:
     if isinstance(first, ResponsesAPIResponse) and isinstance(final, ResponsesAPIResponse):
-        return merged_round_usage(
-            ResponseAPILoggingUtils.billable_usage(first.usage), ResponseAPILoggingUtils.billable_usage(final.usage)
-        )
+        return merged_round_usage(first.usage, final.usage)
     first_usage: Final = _chat_usage(first)
     final_usage: Final = _chat_usage(final)
     if first_usage is None or final_usage is None:

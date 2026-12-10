@@ -81,6 +81,7 @@ from litellm.responses.sse_output_recovery import (
     record_output_text_chunk,
 )
 from litellm.responses.utils import (
+    FillsMissingUsageCounts,
     ResponsesAPIRequestUtils,
     normalize_responses_api_stream_options,
     opt_in_auto_reasoning_summary,
@@ -2491,6 +2492,9 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         streams_reasoning_signatures: bool = False,
     ):
         super().__init__(streaming_response, sync_stream, json_mode)
+        self._usage_counts_filler: Final = (
+            streaming_response if isinstance(streaming_response, FillsMissingUsageCounts) else None
+        )
         self._replays_openai_history: Final = replays_openai_history
         self._streams_reasoning_signatures: Final = streams_reasoning_signatures
         self._chat_completion_id: str | None = None
@@ -2852,7 +2856,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             ModelResponseStream: OpenAI-formatted streaming chunk
         """
         verbose_logger.debug("Chat provider: transform_streaming_response called with chunk: %s", chunk)
-        event: Final = require_attributes(chunk, _StreamEvent, "get")
+        event: Final = self._with_missing_usage_counts_filled(require_attributes(chunk, _StreamEvent, "get"))
         self._remember_served_service_tier(event)
         self._remember_message_phase(event)
         reasoning_chunk: Final = (
@@ -2891,6 +2895,16 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             self._reasoning_summary_streamed = True
             self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
         return self._with_served_service_tier(self._with_stream_scoped_id(translated))
+
+    def _with_missing_usage_counts_filled(self, event: _StreamEvent) -> _StreamEvent:
+        fields: Final = as_str_mapping(event)
+        response: Final = as_str_mapping(event.get("response"))
+        if fields is None or response is None or self._usage_counts_filler is None:
+            return event
+        filled: Final = self._usage_counts_filler.usage_with_missing_counts_filled(response.get("usage"))
+        if filled is None:
+            return event
+        return {**fields, "response": {**response, "usage": filled}}
 
     def _is_text_delta_after_structured_answer(self, chunk: _StreamEvent) -> bool:
         """Under a structured response_format the first message item is the whole answer, so

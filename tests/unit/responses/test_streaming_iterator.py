@@ -26,13 +26,14 @@ import litellm
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import UPSTREAM_USAGE_COST, billed_usage_cost
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.bigmodel.responses.transformation import BigModelResponsesAPIConfig
 from litellm.llms.volcengine.responses.transformation import VolcEngineResponsesAPIConfig
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.utils import ProxyLogging
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.responses.streaming_iterator import (
     CachedResponsesAPIStreamingIterator,
     MockResponsesAPIStreamingIterator,
@@ -1686,18 +1687,26 @@ def _billed(payload: object) -> tuple[object, ...]:
     return (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"], payload["response_cost"])
 
 
-async def _run_parked_dispatch(parked: BilledRoundsDispatch) -> None:
-    await parked.dispatch
+_GUARDED_PROMPT: Final = "What is the capital of France?"
+_GUARDED_REPLY: Final = "The capital of France is Paris."
 
 
-async def _guarded_stream_terminal_event(usage: dict[str, object], logging_obj: LiteLLMLoggingObj) -> object:
-    logging_obj._on_deferred_stream_complete = _run_parked_dispatch
+def _estimated_counts() -> tuple[int, int]:
+    return (
+        litellm.token_counter(model="gpt-4o-mini", messages=[{"role": "user", "content": _GUARDED_PROMPT}]),
+        litellm.token_counter(model="gpt-4o-mini", text=_GUARDED_REPLY, count_response_tokens=True),
+    )
+
+
+async def _stream_terminal_event(
+    usage: Mapping[str, object], logging_obj: LiteLLMLoggingObj, *, guarded: bool = False
+) -> object:
     message: Final = {
         "type": "message",
         "id": "msg_guarded",
         "role": "assistant",
         "status": "completed",
-        "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+        "content": [{"type": "output_text", "text": _GUARDED_REPLY, "annotations": []}],
     }
     completed: Final = {
         "id": "resp_guarded",
@@ -1713,7 +1722,7 @@ async def _guarded_stream_terminal_event(usage: dict[str, object], logging_obj: 
             _sse_event(
                 {
                     "type": "response.output_text.delta",
-                    "delta": "hello",
+                    "delta": _GUARDED_REPLY,
                     "item_id": "msg_guarded",
                     "output_index": 0,
                     "content_index": 0,
@@ -1723,7 +1732,12 @@ async def _guarded_stream_terminal_event(usage: dict[str, object], logging_obj: 
         ],
         logging_obj=logging_obj,
         config=OpenAIResponsesAPIConfig(),
+        request_data={"input": _GUARDED_PROMPT},
     )
+    if guarded:
+        ProxyBaseLLMRequestProcessing(data={"litellm_logging_obj": logging_obj})._arm_deferred_stream_dispatch(
+            iterator, "aresponses", UserAPIKeyAuth(), logging_obj
+        )
     events: Final = [event async for event in iterator]
     return events[-1]
 
@@ -1732,9 +1746,26 @@ async def _guarded_stream_terminal_event(usage: dict[str, object], logging_obj: 
 @pytest.mark.parametrize(
     ("usage", "billed"),
     [
-        ({"input_tokens": 12, "output_tokens": None, "total_tokens": None, "cost": 0.0042}, (12, 0, 12, 0.0042)),
-        ({"input_tokens": None, "output_tokens": 30, "total_tokens": None, "cost": 0.0042}, (0, 30, 30, 0.0042)),
-        ({"input_tokens": 12, "output_tokens": 30, "total_tokens": None, "cost": 0.0042}, (12, 30, 42, 0.0042)),
+        (
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": None, "cost": 0.0042},
+            lambda estimated_input, estimated_output: (12, estimated_output, 12 + estimated_output, 0.0042),
+        ),
+        (
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": 30, "cost": 0.0042},
+            lambda estimated_input, estimated_output: (12, 18, 30, 0.0042),
+        ),
+        (
+            {"input_tokens": None, "output_tokens": 30, "total_tokens": None, "cost": 0.0042},
+            lambda estimated_input, estimated_output: (estimated_input, 30, estimated_input + 30, 0.0042),
+        ),
+        (
+            {"input_tokens": 12, "output_tokens": "many", "total_tokens": None, "cost": 0.0042},
+            lambda estimated_input, estimated_output: (12, estimated_output, 12 + estimated_output, 0.0042),
+        ),
+        (
+            {"input_tokens": 12, "output_tokens": 30, "total_tokens": None, "cost": 0.0042},
+            lambda estimated_input, estimated_output: (12, 30, 42, 0.0042),
+        ),
         (
             {
                 "input_tokens": 12,
@@ -1743,26 +1774,47 @@ async def _guarded_stream_terminal_event(usage: dict[str, object], logging_obj: 
                 "total_tokens": 42,
                 "cost": 0.0042,
             },
-            (12, 30, 42, 0.0042),
+            lambda estimated_input, estimated_output: (12, 30, 42, 0.0042),
         ),
-        ({"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42, "cost": 0.0042}, (12, 30, 42, 0.0042)),
+        (
+            {"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42, "cost": 0.0042},
+            lambda estimated_input, estimated_output: (12, 30, 42, 0.0042),
+        ),
     ],
-    ids=["null_output_and_total", "null_input_and_total", "null_total_only", "null_cached_tokens", "chat_shaped"],
+    ids=[
+        "null_output_and_total",
+        "null_output_with_total",
+        "null_input_and_total",
+        "unparseable_output",
+        "null_total_only",
+        "null_cached_tokens",
+        "chat_shaped",
+    ],
 )
-async def test_guarded_stream_with_null_usage_counts_serves_them_as_sent_and_bills_them_as_zero(
-    usage: dict[str, object], billed: tuple[object, ...]
-):
+async def test_stream_with_missing_usage_counts_serves_them_as_sent_and_bills_them_filled(
+    usage: Mapping[str, object], billed: Callable[[int, int], tuple[object, ...]]
+) -> None:
+    expected: Final = billed(*_estimated_counts())
+    unguarded_recorder: Final = _SuccessRecordingLogger()
+    unguarded_terminal: Final = await _stream_terminal_event(
+        usage, _openai_logging_obj(callbacks=(unguarded_recorder,))
+    )
+
+    assert getattr(getattr(unguarded_terminal, "response", None), "usage", None) == usage
+    await _wait_until(lambda: len(unguarded_recorder.logged_payloads) == 1)
+    assert _billed(unguarded_recorder.logged_payloads[0]) == pytest.approx(expected)
+
     recorder: Final = _SuccessRecordingLogger()
     allowed: Final = _openai_logging_obj(callbacks=(recorder,))
-    allowed_terminal: Final = await _guarded_stream_terminal_event(usage, allowed)
+    allowed_terminal: Final = await _stream_terminal_event(usage, allowed, guarded=True)
 
     assert getattr(getattr(allowed_terminal, "response", None), "usage", None) == usage
     ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": allowed})
     await _wait_until(lambda: len(recorder.logged_payloads) == 1)
-    assert _billed(recorder.logged_payloads[0]) == pytest.approx(billed)
+    assert _billed(recorder.logged_payloads[0]) == pytest.approx(expected)
 
     blocked: Final = _openai_logging_obj()
-    blocked_terminal: Final = await _guarded_stream_terminal_event(usage, blocked)
+    blocked_terminal: Final = await _stream_terminal_event(usage, blocked, guarded=True)
 
     assert getattr(getattr(blocked_terminal, "response", None), "usage", None) == usage
     assert ProxyLogging._discard_deferred_stream_logging_for_failure(
@@ -1774,31 +1826,7 @@ async def test_guarded_stream_with_null_usage_counts_serves_them_as_sent_and_bil
         failure_usage.completion_tokens,
         failure_usage.total_tokens,
         blocked.model_call_details["response_cost"],
-    ) == pytest.approx(billed)
-
-
-@pytest.mark.asyncio
-async def test_guarded_stream_with_unparseable_usage_completes_and_bills_nothing_when_blocked():
-    usage: Final[dict[str, object]] = {
-        "input_tokens": 12,
-        "output_tokens": "many",
-        "total_tokens": None,
-        "cost": 0.0042,
-    }
-    blocked: Final = _openai_logging_obj()
-    terminal: Final = await _guarded_stream_terminal_event(usage, blocked)
-
-    assert getattr(terminal, "type", None) == "response.completed"
-    assert ProxyLogging._discard_deferred_stream_logging_for_failure(
-        {"litellm_logging_obj": blocked}, HTTPException(status_code=400, detail="blocked by guardrail")
-    )
-    failure_usage: Final = blocked.model_call_details["combined_usage_object"]
-    assert (
-        failure_usage.prompt_tokens,
-        failure_usage.completion_tokens,
-        failure_usage.total_tokens,
-        blocked.model_call_details["response_cost"],
-    ) == (0, 0, 0, 0.0)
+    ) == pytest.approx(expected)
 
 
 @pytest.mark.asyncio

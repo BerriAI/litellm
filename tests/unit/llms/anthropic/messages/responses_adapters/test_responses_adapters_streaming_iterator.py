@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../.
 import litellm
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
@@ -491,16 +492,83 @@ class TestResponseCompletedUsage:
             "cache_read_input_tokens": 4004,
         }
 
-    def test_response_completed_with_null_output_tokens_reports_the_input_tokens(self):
-        response = SimpleNamespace(
-            status="completed",
-            output=[],
-            usage={"input_tokens": 12, "output_tokens": None, "total_tokens": None},
-        )
-        chunks = _process_all([{"type": "response.completed", "response": response}])
-        message_delta = next(c for c in chunks if c["type"] == "message_delta")
-        assert (message_delta["usage"]["input_tokens"], message_delta["usage"]["output_tokens"]) == (12, 0)
-        assert chunks[-1]["type"] == "message_stop"
+
+_BRIDGED_PROMPT: Final = "What is the capital of France?"
+_BRIDGED_REPLY: Final = "The capital of France is Paris."
+
+
+def _bridged_responses_sse(usage: Mapping[str, object]) -> bytes:
+    response: Final = {
+        "id": "resp_bridged",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-4o-mini",
+        "output": [],
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": _BRIDGED_REPLY,
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 2,
+            "response": {**response, "status": "completed", "usage": usage},
+        },
+    )
+    return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
+
+
+@pytest.mark.parametrize(
+    ("usage", "served"),
+    [
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30}, lambda estimated_output: (12, 18)),
+        ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30}, lambda estimated_output: (24, 6)),
+        (
+            {"input_tokens": 12, "output_tokens": 2.5, "total_tokens": None},
+            lambda estimated_output: (12, estimated_output),
+        ),
+    ],
+    ids=["null_output_with_total", "unparseable_input_with_total", "fractional_output_without_total"],
+)
+async def test_messages_stream_bridged_to_the_responses_api_serves_missing_usage_counts_filled(
+    usage: Mapping[str, object], served: Callable[[int], tuple[int, int]]
+) -> None:
+    estimated_output: Final = litellm.token_counter(
+        model="gpt-4o-mini", text=_BRIDGED_REPLY, count_response_tokens=True
+    )
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="bridged-messages-usage",
+        function_id="bridged-messages-usage",
+    )
+    responses_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=_bridged_responses_sse(usage)),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+    )
+    bridge: Final = AnthropicResponsesStreamWrapper(responses_stream=responses_stream, model="gpt-4o-mini")
+
+    delta_usages: Final = [
+        as_str_mapping(chunk.get("usage")) or {} async for chunk in bridge if chunk.get("type") == "message_delta"
+    ]
+
+    assert estimated_output > 0
+    assert [(delta_usage.get("input_tokens"), delta_usage.get("output_tokens")) for delta_usage in delta_usages] == [
+        served(estimated_output)
+    ]
 
 
 class TestRefusalStreamEvents:

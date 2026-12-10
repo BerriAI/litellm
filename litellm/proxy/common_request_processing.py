@@ -150,6 +150,7 @@ from litellm.litellm_core_utils.streaming_handler import (
     CustomStreamWrapper,
     backfill_missing_cache_usage_fields,
 )
+from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
@@ -5608,7 +5609,8 @@ class ProxyBaseLLMRequestProcessing:
           _run_deferred_stream_guardrails. A chat stream bridged to the
           Responses API that a client leaves or a hook fails before the
           wrapper finishes holds only its inner Responses stream's dispatch,
-          which the closure enqueues as the native one does.
+          which the closure replaces with the chat response the wrapper's
+          chunks assemble, so the same hooks run before it is logged.
         - Every other anthropic_messages/aresponses/atext_completion stream
           gets a closure that dispatches on the stored args shape, because the
           arming site cannot tell the producers apart: native iterators store
@@ -5659,7 +5661,18 @@ class ProxyBaseLLMRequestProcessing:
                 )
 
             async def _on_deferred_stream_complete(*parked: object) -> None:
-                await _release_parked_dispatch(parked, _run_guardrails_then_log)
+                match parked:
+                    case (BilledRoundsDispatch(dispatch=inner_dispatch),) if (
+                        assembled := await offload_token_count(ProxyLogging.assemble_cut_off_chat_stream)(
+                            unwrapped, _captured_logging_obj
+                        )
+                    ) is not None:
+                        inner_dispatch.close()
+                        await _run_guardrails_then_log(
+                            ParkedSuccess(assembled, unwrapped.custom_llm_provider == "cached_response")
+                        )
+                    case _:
+                        await _release_parked_dispatch(parked, _run_guardrails_then_log)
 
             logging_obj._on_deferred_stream_complete = _on_deferred_stream_complete
             return

@@ -49,6 +49,7 @@ from litellm.exceptions import (
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
+    as_str_mapping,
     attribute_or_none,
     callable_of,
     error_status_code,
@@ -105,7 +106,7 @@ from litellm.types.responses.streaming_websocket import (
     ResponsesWsTurnHistory,
     ResponsesWsTurnTokenReserver,
 )
-from litellm.types.utils import CallTypes, ModelResponse, Usage
+from litellm.types.utils import CallTypes, ModelResponse
 from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
 
 if TYPE_CHECKING:
@@ -710,7 +711,11 @@ class BaseResponsesAPIStreamingIterator:
             if self._completed_response_cache_hit
             else self.logging_obj.uncached_price(response)
         )
-        spend: Final = BilledRoundsSpend(_billable_chat_usage(response.usage), price.cost or 0.0, price.cost_breakdown)
+        spend: Final = BilledRoundsSpend(
+            ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage),
+            price.cost or 0.0,
+            price.cost_breakdown,
+        )
         return BilledRoundsDispatch(logging_coroutine, spend)
 
     def _log_completed_response(self, *, is_async: bool) -> None:
@@ -721,7 +726,7 @@ class BaseResponsesAPIStreamingIterator:
         if self._persist_completed_response_before_logging:
             self._persist_completed_response_to_cache(is_async=is_async)
 
-        logging_response: Final[object] = _logging_copy(self.completed_response)
+        logging_response: Final[object] = self._with_missing_usage_counts_filled(_logging_copy(self.completed_response))
         self._restore_provider_response_headers(logging_response)
 
         end_time: Final = datetime.now()
@@ -761,6 +766,36 @@ class BaseResponsesAPIStreamingIterator:
             )
         self._success_handed_to_logging = True
         self._run_post_success_hooks(end_time=end_time)
+
+    def _with_missing_usage_counts_filled(self, event: object) -> object:
+        response: Final[object] = getattr(event, "response", None)
+        if not isinstance(event, BaseModel) or not isinstance(response, ResponsesAPIResponse):
+            return event
+        filled: Final = self.usage_with_missing_counts_filled(response.usage)
+        if filled is None:
+            return event
+        return event.model_copy(update={"response": response.model_copy(update={"usage": filled})})
+
+    def usage_with_missing_counts_filled(self, usage: object) -> ResponseAPIUsage | None:
+        fields: Final = as_str_mapping(usage)
+        if fields is None or _converts_to_chat_usage(fields):
+            return None
+        return self._filled_usage(fields, use_default_image_token_count=False)
+
+    def _filled_usage(self, usage: object, *, use_default_image_token_count: bool) -> ResponseAPIUsage | None:
+        return ResponseAPILoggingUtils.usage_with_missing_counts_filled(
+            usage,
+            lambda: (
+                _estimate_usage_safely(
+                    self.model or "",
+                    self.request_data.get("input"),
+                    self.request_data,
+                    self._generated_content + self._generated_tool_arguments,
+                    use_default_image_token_count=use_default_image_token_count,
+                )
+                or ResponseAPIUsage(input_tokens=0, output_tokens=0, total_tokens=0)
+            ),
+        )
 
     def _restore_provider_response_headers(self, logging_response: object) -> None:
         """Re-apply the provider's response headers to the copy handed to logging callbacks.
@@ -819,9 +854,9 @@ class BaseResponsesAPIStreamingIterator:
     def _record_failed_response_usage(self, response_obj: ResponsesAPIResponse | None) -> None:
         if response_obj is None or self.logging_obj is None:
             return
-        usage_obj: Final[ResponseAPIUsage | None] = ResponseAPILoggingUtils.billable_usage(
-            getattr(response_obj, "usage", None)
-        )
+        reported_usage: Final[object] = getattr(response_obj, "usage", None)
+        validated_usage: Final = _usage_as_model(reported_usage)
+        usage_obj: Final = validated_usage or self._filled_usage(reported_usage, use_default_image_token_count=True)
         if usage_obj is None:
             return
         try:
@@ -832,7 +867,10 @@ class BaseResponsesAPIStreamingIterator:
                 usage_error,
             )
             return
-        failed_cost: Final = self.logging_obj.response_cost_calculator(result=response_obj) or 0.0
+        priced: Final = (
+            response_obj if validated_usage is not None else response_obj.model_copy(update={"usage": usage_obj})
+        )
+        failed_cost: Final = self.logging_obj.response_cost_calculator(result=priced) or 0.0
         if self._earlier_rounds_spend is None:
             self.logging_obj.model_call_details["combined_usage_object"] = failed_usage
             self.logging_obj.model_call_details["response_cost"] = failed_cost
@@ -1272,7 +1310,10 @@ class BaseResponsesAPIStreamingIterator:
         if not self._failed_while_read_on():
             return None
         failed: Final[object] = getattr(self.completed_response, "response", None)
-        return ResponseAPILoggingUtils.billable_usage(getattr(failed, "usage", None))
+        reported_usage: Final[object] = getattr(failed, "usage", None)
+        return _usage_as_model(reported_usage) or self._filled_usage(
+            reported_usage, use_default_image_token_count=False
+        )
 
     def _note_yielded_event(self, event: ResponsesAPIStreamingResponse) -> None:
         self._yielded_first_chunk = True
@@ -2019,11 +2060,12 @@ def _detached_shallow_copy(event: BaseModel) -> BaseModel:
     return event.model_copy()
 
 
-def _billable_chat_usage(usage: Mapping[str, object] | ResponseAPIUsage | Usage | None) -> Usage:
+def _converts_to_chat_usage(usage: Mapping[str, object]) -> bool:
     try:
-        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
-    except ValidationError:
-        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(None)
+        _ = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+    except ValueError:
+        return False
+    return True
 
 
 def _usage_as_model(usage: object) -> ResponseAPIUsage | None:

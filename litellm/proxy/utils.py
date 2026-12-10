@@ -6386,14 +6386,14 @@ class ProxyLogging:
 
     @staticmethod
     async def _bill_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> None:
-        partial_response: Final = await offload_token_count(ProxyLogging._assemble_cut_off_chat_stream)(
+        partial_response: Final = await offload_token_count(ProxyLogging.assemble_cut_off_chat_stream)(
             provider_stream, logging_obj
         )
         if partial_response is not None:
             logging_obj.record_assembled_response_for_failure(partial_response)
 
     @staticmethod
-    def _assemble_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> ModelResponse | None:
+    def assemble_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> ModelResponse | None:
         from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 
         chunks: Final = list(object_items(getattr(provider_stream, "chunks", None)))
