@@ -14049,6 +14049,33 @@ def test_init_coordination_redis_keeps_a_refreshed_password_as_a_reference():
     }
 
 
+@pytest.mark.parametrize(
+    ("cache_type", "expected_password"),
+    [
+        ("redis", "os.environ/CACHE_REDIS_PASSWORD"),
+        (None, "os.environ/CACHE_REDIS_PASSWORD"),
+        ("redis-semantic", "read-at-startup"),
+    ],
+)
+def test_cache_params_keep_a_refreshed_password_as_a_reference_only_for_the_redis_cache(
+    monkeypatch, cache_type, expected_password
+):
+    """Only the Redis cache re-reads its password by name. The semantic cache is handed the value, so its
+    password must still be resolved at startup."""
+    monkeypatch.setenv("CACHE_REDIS_PASSWORD", "read-at-startup")
+    monkeypatch.setenv("CACHE_REDIS_HOST", "resolved-host")
+    cache_params = {
+        **({} if cache_type is None else {"type": cache_type}),
+        "host": "os.environ/CACHE_REDIS_HOST",
+        "password": "os.environ/CACHE_REDIS_PASSWORD",
+        "password_refresh": True,
+    }
+
+    resolved = proxy_server_module._resolved_cache_params(cache_params)
+
+    assert (resolved["host"], resolved["password"]) == ("resolved-host", expected_password)
+
+
 def test_init_coordination_redis_startup_nodes_builds_cluster_client():
     """A coordination_redis block with startup_nodes must construct a cluster
     client, so cluster-aware consumers (v3 rate limiter) take the cluster path."""

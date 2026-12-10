@@ -290,13 +290,17 @@ def test_refreshing_password_provider_picks_up_a_rotated_password_after_the_reus
     )
 
 
-@pytest.mark.parametrize("failure", [RuntimeError("secret manager is down"), None], ids=["read raises", "no value"])
-def test_refreshing_password_provider_keeps_the_last_password_until_a_read_works_again(failure):
+@pytest.mark.parametrize(
+    ("failure", "value"),
+    [(RuntimeError("secret manager is down"), None), (None, None), (None, "")],
+    ids=["read raises", "no secret", "empty secret"],
+)
+def test_refreshing_password_provider_keeps_the_last_password_until_a_read_works_again(failure, value):
     secret, clock = _Secret("last-good"), _Clock()
     provider = _refreshing_provider(secret, clock)
     provider.get_credentials()
 
-    secret.value, secret.error = None, failure
+    secret.value, secret.error = value, failure
     clock.now += 30.0
     during_outage = provider.get_credentials()
     still_inside_window = provider.get_credentials()

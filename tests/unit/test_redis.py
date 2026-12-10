@@ -3619,10 +3619,12 @@ class _RotatingSecretManager(CustomSecretManager):
         super().__init__(secret_manager_name="rotating-test-manager")
         self.value = value
         self.is_down = False
+        self.reads = 0
 
     def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
         if secret_name != "CACHE_PASSWORD":
             return None
+        self.reads += 1
         if self.is_down:
             raise RuntimeError("secret manager is down")
         return self.value
@@ -3652,6 +3654,22 @@ def test_password_refresh_reads_the_secret_manager_and_not_the_startup_environme
     rotating_secret_manager.value = "after-rotation"
 
     assert (before, provider.get_credentials()) == (("before-rotation",), ("after-rotation",))
+
+
+def test_password_refresh_does_not_read_the_secret_again_for_the_first_connection(
+    clean_redis_environment, rotating_secret_manager
+):
+    litellm._redis._refreshing_password_provider.cache_clear()
+    provider = _get_redis_client_logic(
+        host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD", password_refresh=True
+    )["credential_provider"]
+    reads_to_build_the_client = rotating_secret_manager.reads
+
+    credentials = provider.get_credentials()
+    litellm._redis._refreshing_password_provider.cache_clear()
+
+    assert credentials == ("before-rotation",)
+    assert rotating_secret_manager.reads == reads_to_build_the_client
 
 
 def test_password_refresh_keeps_the_rotated_password_while_the_secret_manager_is_down(
