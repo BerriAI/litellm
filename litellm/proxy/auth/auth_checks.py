@@ -126,7 +126,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
-from litellm.proxy.common_utils.strict_cache_refill import strict_cache_refill
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
@@ -175,6 +174,7 @@ from litellm.repositories.object_permission_repository import ObjectPermissionRe
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import DatabaseClient, RowT_co
 from litellm.repositories.project_repository import ProjectRepository
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import (
     ManagedVectorStoresRepository,
 )
@@ -485,7 +485,7 @@ def _typed_json_loads(fn: _JsonLoadsObj) -> _JsonLoadsObj:
 _safe_json_loads_obj: Final = _typed_json_loads(safe_json_loads)
 
 
-last_db_access_time: Final = LimitedSizeOrderedDict(max_size=100)
+last_db_access_time: Final = LimitedSizeOrderedDict(max_size=1000)
 db_cache_expiry: Final = DEFAULT_IN_MEMORY_TTL  # refresh every 5s
 email_in_use_checked_at: Final = LimitedSizeOrderedDict(max_size=1000)
 
@@ -1881,6 +1881,7 @@ async def common_checks(
             team_object=team_object,
             valid_token=valid_token,
             user_object=user_object,
+            project_object=project_object,
             deny_by_default=_vector_store_deny_by_default(_typed_request_body(general_settings)),
             llm_router=llm_router,
         )
@@ -3113,11 +3114,18 @@ def _user_db_access_key(user_id: str) -> str:
 
 
 def forget_missing_user(user_id: str) -> None:
-    last_db_access_time.pop(_user_db_access_key(user_id), None)
+    _forget_db_access(key=_user_db_access_key(user_id), last_db_access_time=last_db_access_time)
+
+
+def _forget_db_access(key: str, last_db_access_time: LimitedSizeOrderedDict) -> None:
+    last_db_access_time.pop(key, None)
 
 
 def _update_last_db_access_time(key: str, value: object | None, last_db_access_time: LimitedSizeOrderedDict):
-    last_db_access_time[key] = (value, time.time())
+    if value is not None:
+        _forget_db_access(key=key, last_db_access_time=last_db_access_time)
+        return
+    last_db_access_time[key] = (None, time.time())
 
 
 ROLE_BASED_PERMISSIONS_ADAPTER: Final[TypeAdapter[list[RoleBasedPermissions]]] = TypeAdapter(list[RoleBasedPermissions])
@@ -5829,7 +5837,7 @@ async def _can_key_call_resolved_model(
     check_customer_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
     if valid_token.customer_hierarchy is not None:
         check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router)
-    skip_key_model_check: Final = valid_token.config or (
+    skip_key_model_check: Final = (
         isinstance(valid_token.models, list) and SpecialModelNames.all_team_models.value in valid_token.models
     )
     if not skip_key_model_check:
@@ -8936,6 +8944,7 @@ async def vector_store_access_check(
     valid_token: UserAPIKeyAuth | None,
     *,
     user_object: LiteLLM_UserTable | None = None,
+    project_object: LiteLLM_ProjectTableCachedObj | None = None,
     deny_by_default: bool = False,
     llm_router: Router | None = None,
 ):
@@ -8987,8 +8996,30 @@ async def vector_store_access_check(
         )
     )
     if isinstance(requested_ids, _UnreadableVectorStoreIds):
-        if _restricts_vector_stores(
-            await _vector_store_grants(valid_token, team_object, None, prisma_client, user_api_key_cache)
+        project_grant_on_unreadable: Final = (
+            await _cached_object_permission(
+                project_object.object_permission_id,
+                project_object.object_permission,
+                prisma_client,
+                user_api_key_cache,
+            )
+            if project_object is not None
+            else None
+        )
+        project_restricts_on_unreadable: Final = (
+            project_object is None and valid_token is not None and valid_token.project_id is not None
+        ) or (
+            project_object is not None
+            and (
+                (project_grant_on_unreadable is not None and bool(project_grant_on_unreadable.vector_stores))
+                or (project_object.object_permission_id is not None and project_grant_on_unreadable is None)
+            )
+        )
+        if (
+            _restricts_vector_stores(
+                await _vector_store_grants(valid_token, team_object, None, prisma_client, user_api_key_cache)
+            )
+            or project_restricts_on_unreadable
         ):
             raise _malformed_vector_store_ids()
         return True
@@ -9019,6 +9050,36 @@ async def vector_store_access_check(
                 vector_store_ids_to_run=vector_store_ids_to_run,
                 object_permissions=grant,
             )
+    if project_object is not None:
+        project_grant: Final = await _cached_object_permission(
+            project_object.object_permission_id,
+            project_object.object_permission,
+            prisma_client,
+            user_api_key_cache,
+        )
+        if project_grant is not None:
+            _can_object_call_vector_stores(
+                object_type="project",
+                vector_store_ids_to_run=vector_store_ids_to_run,
+                object_permissions=project_grant,
+            )
+        elif project_object.object_permission_id is not None:
+            raise ProxyException(
+                message=(
+                    f"Project={project_object.project_id} permission "
+                    f"{project_object.object_permission_id} could not be loaded for vector store access check."
+                ),
+                type=ProxyErrorTypes.project_vector_store_access_denied,
+                param="vector_store",
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
+    elif valid_token is not None and valid_token.project_id is not None:
+        raise ProxyException(
+            message=(f"Project={valid_token.project_id} could not be loaded for vector store access check."),
+            type=ProxyErrorTypes.project_vector_store_access_denied,
+            param="vector_store",
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
     return True
 
 
@@ -9068,11 +9129,22 @@ async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], calle
         if prisma_client is not None and "user" in _strict_grant_layers(deny_by_default, caller, team)
         else None
     )
+    project: Final = (
+        await get_project_object(
+            project_id=caller.project_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        if prisma_client is not None and caller.project_id is not None
+        else None
+    )
     await vector_store_access_check(
         request_body={"vector_store_ids": list(store_ids)},
         team_object=team,
         valid_token=caller,
         user_object=user,
+        project_object=project,
         deny_by_default=deny_by_default,
         llm_router=llm_router,
     )
@@ -9085,12 +9157,12 @@ def _provider_vector_store_id(vector_store_id: str) -> str:
 
 
 def _can_object_call_vector_stores(
-    object_type: Literal["key", "team", "org", "user"],
+    object_type: Literal["key", "team", "org", "user", "project"],
     vector_store_ids_to_run: Sequence[str],
     object_permissions: _VectorStorePermissionsRow | None,
 ):
     """
-    Raises ProxyException if the object (key, team, org) cannot access the specific vector store.
+    Raises ProxyException if the object (key, team, org, project) cannot access the specific vector store.
     """
     if object_permissions is None:
         return True

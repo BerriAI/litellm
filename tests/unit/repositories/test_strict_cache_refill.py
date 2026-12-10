@@ -20,14 +20,14 @@ from litellm.proxy.auth.auth_checks import (
     get_team_object,
     get_user_object,
 )
-from litellm.proxy.common_utils.strict_cache_refill import (
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, UnloadableEntitlementError
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.strict_cache_refill import (
     release_strict_cache_refill,
     require_strict_cache_refill,
     strict_cache_refill,
 )
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, UnloadableEntitlementError
-from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from tests.unit.proxy.rust_auth_stores import (
     FakeKeyStore,

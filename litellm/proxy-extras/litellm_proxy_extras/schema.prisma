@@ -1424,6 +1424,15 @@ model LiteLLM_ProxyWorkerHeartbeat {
   hostname          String
   started_at        DateTime @default(now())
   last_heartbeat_at DateTime @default(now())
+  newest_migration              String?
+  newest_migration_stable_since DateTime?
+}
+
+// Destructive migrations that have run on this database. A destructive migration is a SQL file
+// the proxy applies after every live worker has shipped the same newest migration for an hour.
+model LiteLLM_DestructiveMigration {
+  migration_name String   @id
+  applied_at     DateTime @default(now())
 }
 
 // Track the status of cron jobs running. Only allow one pod to run the job at a time

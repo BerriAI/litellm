@@ -74,6 +74,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     ROLLOVER_BUDGET_FIELDS,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    check_opted_out_global_guardrails_caller_permission,
     require_caller_user_id_for_non_admin,
     semantic_cache_metadata_changed,
     user_api_key_has_admin_view,
@@ -88,6 +89,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     customer_key_actor,
     generate_key_helper_fn,
     prepare_metadata_fields,
+    raise_on_key_config_model_list_change,
     raise_on_lens_switch_change,
     raise_on_logging_credential_change,
     require_model_max_budget_license,
@@ -687,8 +689,13 @@ async def new_user(
 
         if data.auto_create_key and isinstance(user_api_key_dict, UserAPIKeyAuth):
             enforce_batch_limits_are_admin_only(data, None, user_api_key_dict, "key")
+            check_opted_out_global_guardrails_caller_permission(
+                data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
+                user_api_key_dict,
+            )
             enforce_budget_throttle_metadata_is_admin_only(data, None, user_api_key_dict)
             enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
+            raise_on_key_config_model_list_change(data.config, None, user_api_key_dict)
             raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
             raise_on_lens_switch_change(data.metadata, None, user_api_key_dict)
             await validate_guardrail_names(
@@ -1556,7 +1563,15 @@ def _update_internal_user_params(
     fields_set: Final = data.fields_set() if hasattr(data, "fields_set") else set()
 
     for k, v in data_json.items():
-        if k in ("max_budget", "budget_duration", "tpm_limit", "rpm_limit", "budget_limits", "rollover_max_budget"):
+        if k in (
+            "max_budget",
+            "budget_duration",
+            "tpm_limit",
+            "rpm_limit",
+            "max_parallel_requests",
+            "budget_limits",
+            "rollover_max_budget",
+        ):
             if k in fields_set:
                 non_default_values[k] = v
         elif k == "model_max_budget":

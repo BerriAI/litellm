@@ -2367,6 +2367,7 @@
       "saving": "Saving..."
     },
     "scanning": {
+      "referenceHint": "To scan this skill before publishing, upload a ZIP or import a copy from GitHub or skills.sh.",
       "title": "Security scan",
       "scan": "Scan for threats",
       "running": "Scanning…",
@@ -6077,7 +6078,7 @@
       "selectedCount_other": "{{count}} pages selected",
       "notSet": "Not set (all pages visible)",
       "defaultHint": "By default, all pages are visible to internal users. Select specific pages to restrict visibility.",
-      "adminOnlyNote": "Note: Only pages accessible to internal user roles are shown here. Admin-only pages are excluded as they cannot be made visible to internal users regardless of this setting.",
+      "adminOnlyNote": "Note: Only pages this setting can show or hide for non-admin users are listed here. Organizations and Internal Users only ever appear for organization admins. Other admin-only pages are excluded because this setting cannot make them visible.",
       "configure": "Configure Page Visibility",
       "save": "Save Page Visibility Settings",
       "reset": "Reset to Default (All Pages)"
