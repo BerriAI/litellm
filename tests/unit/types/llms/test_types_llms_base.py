@@ -109,9 +109,26 @@ class _UnpickledRoot(LiteLLMRootModel[int]):
     model_config = ConfigDict(defer_build=True)
 
 
+class _UnpickledRecordReadingItsFields(_UnpickledRecord):
+    def model_post_init(self, context: object, /) -> None:
+        super().model_post_init(context)
+        assert self.value >= 0
+
+
+class _UnpickledRootReadingItsValue(_UnpickledRoot):
+    def model_post_init(self, context: object, /) -> None:
+        super().model_post_init(context)
+        assert self.root >= 0
+
+
 @pytest.mark.parametrize(
     ("model", "fields", "dumped"),
-    [(_UnpickledRecord, {"value": 3}, '{"item":{"value":3}}'), (_UnpickledRoot, {"root": 3}, '{"item":3}')],
+    [
+        (_UnpickledRecord, {"value": 3}, '{"item":{"value":3}}'),
+        (_UnpickledRoot, {"root": 3}, '{"item":3}'),
+        (_UnpickledRecordReadingItsFields, {"value": 3}, '{"item":{"value":3}}'),
+        (_UnpickledRootReadingItsValue, {"root": 3}, '{"item":3}'),
+    ],
 )
 def test_deferred_instance_restored_from_pickle_state_before_any_build_still_serializes_as_any(
     model: type[BaseModel], fields: dict[str, int], dumped: str

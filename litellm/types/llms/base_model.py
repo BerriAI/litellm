@@ -45,7 +45,8 @@ class LiteLLMBaseModel(BaseModel):
             model.model_rebuild(raise_errors=False)
 
     def __setstate__(self, state: Mapping[str, object]) -> None:
-        self.model_post_init(None)
+        if not type(self).__pydantic_complete__:
+            type(self).model_rebuild(raise_errors=False)
         super().__setstate__({**state})
 
 
@@ -74,5 +75,6 @@ class LiteLLMRootModel(RootModel[_RootT], Generic[_RootT]):  # frozen-ok: Intera
             type(self).model_rebuild(raise_errors=False)
 
     def __setstate__(self, state: Mapping[str, object]) -> None:
-        self.model_post_init(None)
+        if not type(self).__pydantic_complete__:
+            type(self).model_rebuild(raise_errors=False)
         super().__setstate__({**state})
