@@ -6098,6 +6098,19 @@ _DEFAULT_TTL: Final[ChatCompletionCachedContent] = {"type": "ephemeral"}
 _IMAGE_URL_BLOCK: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
 _CHAT_MARKED_BLOCK_CASES: Final[tuple[tuple[str, dict[str, object], ChatCompletionCachedContent], ...]] = (
     ("user", _IMAGE_URL_BLOCK, _ONE_HOUR),
+    ("user", {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}, _ONE_HOUR),
+    (
+        "user",
+        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0=", "filename": "a.pdf"},
+        _ONE_HOUR,
+    ),
+    ("assistant", {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}, _ONE_HOUR),
+    ("assistant", {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}, _ONE_HOUR),
+    (
+        "assistant",
+        {"type": "mcp_tool_use", "id": "mcp_1", "name": "search", "server_name": "s", "input": {}},
+        _DEFAULT_TTL,
+    ),
     ("user", {"type": "guarded_text", "text": "four"}, _DEFAULT_TTL),
     ("user", {"type": "grounding_source", "text": "four"}, _DEFAULT_TTL),
     ("user", {"type": "query", "text": "four"}, _DEFAULT_TTL),

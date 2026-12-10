@@ -939,23 +939,29 @@ def _converse_blocks(block: object, system: bool) -> tuple[object, ...]:
     return (block,) if block_type in _CONVERSE_MARKED_BLOCK_TYPES else ()
 
 
+_CHAT_RESULT_MEDIA_BLOCK_TYPES: Final = frozenset({"image_url", "file", "input_image", "input_file"})
 _CHAT_MARKED_BLOCK_TYPES_BY_ROLE: Final[Mapping[str, frozenset[str]]] = {
-    "user": frozenset({"image_url", "file", "document"}),
-    "tool": frozenset({"image_url", "file"}),
-    "function": frozenset({"image_url", "file"}),
+    "user": _CHAT_RESULT_MEDIA_BLOCK_TYPES | {"document"},
+    "tool": _CHAT_RESULT_MEDIA_BLOCK_TYPES,
+    "function": _CHAT_RESULT_MEDIA_BLOCK_TYPES,
+    "assistant": frozenset({"server_tool_use"}),
 }
 
 
 def _chat_blocks(block: object, role: str | None) -> tuple[object, ...]:
     """The non-text block whose mark the Anthropic chat transformation is known to send.
 
-    A system message sends every block. A user turn sends an image URL, file or document, a
-    tool result an image URL or file, and an assistant turn none.
+    A system message sends every block. A user turn sends an image, file or document, a tool
+    result an image or file, and an assistant turn a server tool use or its result.
     """
     if role in ("system", "developer"):
         return (block,)
-    kept: Final = _CHAT_MARKED_BLOCK_TYPES_BY_ROLE.get(role or "", frozenset[str]())
-    return (block,) if _attribute_or_key(block, "type") in kept else ()
+    block_type: Final = _attribute_or_key(block, "type")
+    if not isinstance(block_type, str):
+        return ()
+    if role == "assistant" and block_type.endswith("_tool_result"):
+        return (block,)
+    return (block,) if block_type in _CHAT_MARKED_BLOCK_TYPES_BY_ROLE.get(role or "", ()) else ()
 
 
 def _non_text_blocks(block: object, role: str | None, route: MarkRoute) -> tuple[object, ...]:
