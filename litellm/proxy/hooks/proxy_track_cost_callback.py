@@ -688,11 +688,20 @@ class _ProxyDBLogger(CustomLogger):
         self._failure_counter_wait_seconds: Final = failure_counter_wait_seconds
         self._pending_increments: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tasks leave when done
 
+    @staticmethod
+    def _mark_local_cost_tracked(kwargs: ObjectMapping) -> None:
+        litellm_params: Final = kwargs.get("litellm_params")
+        if isinstance(litellm_params, Mapping):
+            metadata: Final = litellm_params.get("metadata")
+            if isinstance(metadata, dict):
+                metadata["_litellm_cost_tracked_in_process"] = True
+
     async def async_log_success_event(
         self, kwargs: ObjectMapping, response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         if self.spend_event_producer is None or not is_offloadable_success(response_obj, kwargs):
             await self._PROXY_track_cost_callback(dict(kwargs), response_obj, start_time, end_time)
+            self._mark_local_cost_tracked(kwargs)
             return
         event: Final = build_spend_event(
             kwargs,
@@ -704,8 +713,11 @@ class _ProxyDBLogger(CustomLogger):
         if isinstance(event, SpendEventBuildError):
             verbose_proxy_logger.warning("collector: tracking cost in-process, event not buildable: %s", event.reason)
             await self._PROXY_track_cost_callback(dict(kwargs), response_obj, start_time, end_time)
+            self._mark_local_cost_tracked(kwargs)
             return
-        await self.spend_event_producer.publish(event)
+        outcome: Final = await self.spend_event_producer.publish(event)
+        if outcome == "fallback":
+            self._mark_local_cost_tracked(kwargs)
 
     async def run_spend_event(self, line: bytes) -> None:
         """Run the unchanged cost pipeline on a serialized spend event (sidecar consumer and in-process fallback)."""

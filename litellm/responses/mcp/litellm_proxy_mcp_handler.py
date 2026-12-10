@@ -1228,7 +1228,8 @@ class LiteLLM_Proxy_MCP_Handler:
                                 tool_name,
                             )
                         finally:
-                            succeeded_tool_calls.append(tool_call)
+                            if not logging_metadata.get("_litellm_cost_tracked_in_process"):
+                                succeeded_tool_calls.append(tool_call)
                         if cancelled is not None:
                             if not billing_task.cancelled():
                                 billing_exc: Final = billing_task.exception()

@@ -160,9 +160,7 @@ def test_chat_follow_up_answers_only_tool_calls_in_its_assistant_turn():
                 "message": {
                     "role": "assistant",
                     "content": None,
-                    "tool_calls": [
-                        {"id": call_id, "type": "function", "function": {"name": "foo", "arguments": "{}"}}
-                    ],
+                    "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "foo", "arguments": "{}"}}],
                 },
                 "finish_reason": "tool_calls",
             }
@@ -769,8 +767,12 @@ async def test_initialized_content_filter_blocks_mcp_according_to_its_config(
     monkeypatch: pytest.MonkeyPatch, behavior: Literal["tool_result", "raise"] | None
 ) -> None:
     for name in (
-        "callbacks", "input_callback", "success_callback", "failure_callback",
-        "_async_success_callback", "_async_failure_callback",
+        "callbacks",
+        "input_callback",
+        "success_callback",
+        "failure_callback",
+        "_async_success_callback",
+        "_async_failure_callback",
     ):
         monkeypatch.setattr(litellm, name, [])
     handler: Final = InMemoryGuardrailHandler()
@@ -1010,7 +1012,10 @@ async def test_execute_tool_calls_passes_logging_details_to_proxy_hook(monkeypat
 
     assert results == [{"tool_call_id": "call-1", "result": "ok", "name": tool_name}]
     request_data = proxy_logging_obj.post_mcp_call_hook.await_args.kwargs["request_data"]
-    assert (request_data["request_id"], request_data["metadata"]["guardrails"]) == ("request-1", ["requested-guardrail"])
+    assert (request_data["request_id"], request_data["metadata"]["guardrails"]) == (
+        "request-1",
+        ["requested-guardrail"],
+    )
 
 
 @pytest.mark.asyncio
@@ -1889,7 +1894,9 @@ TOOLSET_ROWS: Final = (
         tools=[{"server_id": "srv-1", "tool_name": "add"}, {"server_id": "srv-1", "tool_name": "calc-subtract"}],
     ),
     MCPToolset(
-        toolset_id="ts-subtract", toolset_name="subtract-toolset", tools=[{"server_id": "srv-1", "tool_name": "subtract"}]
+        toolset_id="ts-subtract",
+        toolset_name="subtract-toolset",
+        tools=[{"server_id": "srv-1", "tool_name": "subtract"}],
     ),
 )
 GATEWAY_SERVERS: Final = (
@@ -2027,7 +2034,11 @@ async def _calls_the_entries_run(
         monkeypatch, user, mcp_tools, _team_grants(*granted_toolsets), servers=servers
     )
     _deduplicated, tool_server_map = LiteLLM_Proxy_MCP_Handler._deduplicate_mcp_tools(tools, server_names)
-    tool_choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "mcp", "server_label": allowed_label}]}
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "mcp", "server_label": allowed_label}],
+    }
     gateway: Final = await LiteLLM_Proxy_MCP_Handler.gateway_tools(
         tool_choice, {**tool_server_map, **unresolvable_tools}, mcp_tools, user, _team_grants(*granted_toolsets)
     )
@@ -2888,3 +2899,90 @@ async def test_execute_tool_calls_skips_release_when_reserve_did_not_charge(monk
 
     assert len(results) == 1
     assert increments == []
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_calls_refunds_hold_when_collector_falls_back_in_process_without_redis(monkeypatch):
+    """Without Redis, collector fallback charges spend locally so the upfront MCP hold must be refunded."""
+    import types
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, MagicMock
+
+    import litellm.proxy.proxy_server as proxy_server_mod
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    call_tool = AsyncMock(return_value=types.SimpleNamespace(content=[types.SimpleNamespace(type="text", text="ok")]))
+    server = types.SimpleNamespace(
+        server_name="price_server",
+        alias="price_server",
+        tool_name_to_display_name=None,
+        mcp_info={"mcp_server_cost_info": {"default_cost_per_query": 0.1}},
+    )
+    fake_manager = types.SimpleNamespace(
+        catalog=types.SimpleNamespace(operation=nullcontext),
+        get_registry=MagicMock(return_value={}),
+        get_mcp_server_by_name=MagicMock(return_value=server),
+        get_mcp_server_from_tool_name=MagicMock(return_value=server),
+        guardrails_for_tool_call=MagicMock(return_value=[]),
+        call_tool=call_tool,
+    )
+    fake_logging = types.SimpleNamespace(
+        pre_mcp_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
+        post_mcp_call_hook=AsyncMock(side_effect=lambda **kw: kw["response"]),
+        post_call_failure_hook=AsyncMock(),
+    )
+    increments: Final[list[tuple[str, float]]] = []  # mutable-ok: captures spend counter increments
+
+    async def _increment(counter_key: str, increment: float) -> float:
+        increments.append((counter_key, increment))
+        return 0.2 if increment > 0 else 0.1
+
+    async def _fallback_success_handler(self, **kwargs):
+        metadata = self.model_call_details.get("litellm_params", {}).get("metadata")
+        if isinstance(metadata, dict):
+            metadata["_litellm_cost_tracked_in_process"] = True
+
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", fake_manager)
+    monkeypatch.setattr(proxy_server_mod, "proxy_logging_obj", fake_logging)
+    monkeypatch.setattr(proxy_server_mod, "get_current_spend", AsyncMock(return_value=0.1))
+    monkeypatch.setattr(proxy_server_mod, "increment_spend_counter_cache", _increment)
+    monkeypatch.setattr(proxy_server_mod, "spend_event_producer", object())
+    monkeypatch.setattr(proxy_server_mod, "spend_counter_store", types.SimpleNamespace(has_redis=False, redis_ttl=None))
+    monkeypatch.setattr(
+        "litellm.litellm_core_utils.litellm_logging.Logging.async_success_handler",
+        _fallback_success_handler,
+    )
+
+    user_auth = UserAPIKeyAuth(
+        token="collector-no-redis-fallback-key",
+        spend=0.1,
+        max_budget=1.0,
+        budget_reservation={
+            "reserved_cost": 0.0,
+            "finalized": False,
+            "entries": [
+                {
+                    "counter_key": "spend:key:collector-no-redis-fallback-key",
+                    "entity_type": "key",
+                    "entity_id": "collector-no-redis-fallback-key",
+                    "max_budget": 1.0,
+                    "fallback_spend": 0.1,
+                    "reserved_cost": 0.0,
+                }
+            ],
+        },
+    )
+
+    results = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+        tool_server_map={"price_server-lookup_price": "price_server"},
+        tool_calls=[{"id": "call-1", "function": {"name": "price_server-lookup_price", "arguments": "{}"}}],
+        user_api_key_auth=user_auth,
+    )
+
+    assert len(results) == 1
+    assert increments == [
+        ("spend:key:collector-no-redis-fallback-key", pytest.approx(0.1)),
+        ("spend:key:collector-no-redis-fallback-key", pytest.approx(-0.1)),
+    ]
+    assert user_auth.budget_reservation is not None
+    assert user_auth.budget_reservation["reserved_cost"] == pytest.approx(0.0)
