@@ -1,7 +1,7 @@
 import gc
 import importlib
-import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -70,7 +70,8 @@ def _fake_pooler(tmp_path: Path) -> Path:
         textwrap.dedent(
             f"""\
             #!/bin/sh
-            "exec" {json.dumps(sys.executable)} "$0" "$@"
+            '''exec' {shlex.quote(sys.executable)} "$0" "$@"
+            ' '''
             import configparser, select, socket, sys
             if sys.argv[1:] == ["--version"]:
                 print("PgBouncer 1.25.2")

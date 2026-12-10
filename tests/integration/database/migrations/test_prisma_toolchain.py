@@ -17,6 +17,7 @@ the proxy gave up after four identical timeouts.
 import json
 import logging
 import os
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -40,7 +41,8 @@ HUNG_BOOTSTRAP_SECONDS = 30
 HUNG_DEPLOY_SECONDS = 60
 COMMAND_TIMEOUT_SECONDS = 1
 FAKE_PRISMA = """#!/bin/sh
-"exec" {python} "$0" "$@"
+'''exec' {python} "$0" "$@"
+' '''
 import json
 import os
 import pathlib
@@ -82,7 +84,7 @@ def _write_fake_prisma(tmp_path: Path) -> Path:
     bin_dir = tmp_path / "fakebin"
     bin_dir.mkdir()
     script = bin_dir / "prisma"
-    script.write_text(FAKE_PRISMA.format(python=json.dumps(sys.executable)))
+    script.write_text(FAKE_PRISMA.format(python=shlex.quote(sys.executable)))
     script.chmod(0o755)
     return bin_dir
 

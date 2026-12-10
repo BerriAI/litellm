@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import queue
+import shlex
 import signal
 import socket
 import stat
@@ -302,7 +303,8 @@ def _fake_pooler(
         textwrap.dedent(
             f"""\
             #!/bin/sh
-            "exec" {json.dumps(sys.executable)} "$0" "$@"
+            '''exec' {shlex.quote(sys.executable)} "$0" "$@"
+            ' '''
             import configparser, os, pathlib, select, signal, socket, sys, time
             if sys.argv[1:] == ["--version"]:
                 print({version_banner!r})

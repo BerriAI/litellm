@@ -1,5 +1,5 @@
-import json
 import os
+import shlex
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -22,7 +22,8 @@ from litellm_proxy_extras.prisma_toolchain import (
 
 
 FAKE_PRISMA = """#!/bin/sh
-"exec" {python} "$0" "$@"
+'''exec' {python} "$0" "$@"
+' '''
 import json
 import os
 import pathlib
@@ -64,7 +65,7 @@ def _write_fake_prisma(tmp_path: Path) -> Path:
     bin_dir = tmp_path / "fakebin"
     bin_dir.mkdir()
     script = bin_dir / "prisma"
-    script.write_text(FAKE_PRISMA.format(python=json.dumps(sys.executable)))
+    script.write_text(FAKE_PRISMA.format(python=shlex.quote(sys.executable)))
     script.chmod(0o755)
     return bin_dir
 
