@@ -253,8 +253,9 @@ def inline_remote_image_urls(media: RemoteMedia) -> bool:
 
 _DECODED_BODY_HEADERS: Final = frozenset({"content-encoding", "content-length", "transfer-encoding"})
 _BOUNDED_ACCEPT_ENCODING: Final = "gzip"
-_ZLIB_ENCODINGS: Final = frozenset({"gzip", "x-gzip", "deflate"})
+_KNOWN_CODINGS: Final = frozenset({"gzip", "x-gzip", "deflate", "br", "zstd", "compress", "x-compress"})
 _GZIP_OR_ZLIB_WINDOW_BITS: Final = zlib.MAX_WBITS | 32
+_RAW_DEFLATE_WINDOW_BITS: Final = -zlib.MAX_WBITS
 
 
 def _with_body_prefix(response: Response, prefix: bytes) -> Response:
@@ -266,9 +267,49 @@ def _with_body_prefix(response: Response, prefix: bytes) -> Response:
     )
 
 
-def _refuse_compressed_body(response: Response) -> None:
-    if (response.headers.get("content-encoding") or "identity").lower() != "identity":
-        raise litellm.ImageFetchError("Error: A download with a size limit needs an uncompressed response")
+def _identity_prefix(chunk: bytes, limit: int) -> bytes:
+    return chunk[:limit]
+
+
+def _inflate(decompress: Callable[[bytes, int], bytes], chunk: bytes, limit: int) -> bytes:
+    try:
+        return decompress(chunk, limit)
+    except zlib.error as e:
+        raise httpx.DecodingError(f"Error: The compressed media body is invalid: {e}") from e
+
+
+def _content_codings(response: Response) -> tuple[str, ...]:
+    labels: Final = response.headers.get_list("content-encoding", split_commas=True)
+    codings: Final = (label.lower() for label in labels)
+    return tuple(coding for coding in codings if coding in _KNOWN_CODINGS)
+
+
+def _deflate_window_bits(first_chunk: bytes) -> int:
+    try:
+        zlib.decompressobj(_GZIP_OR_ZLIB_WINDOW_BITS).decompress(first_chunk, 1)
+    except zlib.error:
+        return _RAW_DEFLATE_WINDOW_BITS
+    return _GZIP_OR_ZLIB_WINDOW_BITS
+
+
+def _inflater(window_bits: int) -> Callable[[bytes, int], bytes]:
+    return partial(_inflate, zlib.decompressobj(window_bits).decompress)
+
+
+def _bounded_decoder(codings: tuple[str, ...], first_chunk: bytes) -> Callable[[bytes, int], bytes] | None:
+    match codings:
+        case ():
+            return _identity_prefix
+        case ("gzip" | "x-gzip",):
+            return _inflater(_GZIP_OR_ZLIB_WINDOW_BITS)
+        case ("deflate",):
+            return _inflater(_deflate_window_bits(first_chunk))
+        case _:
+            return None
+
+
+def _refuse_undecodable(codings: tuple[str, ...]) -> bytes:
+    raise litellm.ImageFetchError(f"Error: A download with a size limit cannot decode a {', '.join(codings)} response")
 
 
 def _deadline_after(timeout: float | httpx.Timeout | None) -> float:
@@ -282,10 +323,18 @@ def _chunks_before(chunks: Iterable[bytes], deadline: float) -> Iterator[bytes]:
         yield chunk
 
 
-def _body_within(chunks: Iterable[bytes], max_bytes: int, deadline: float) -> bytes:
+def _body_within(response: Response, max_bytes: int, deadline: float) -> bytes:
+    if response.is_stream_consumed:
+        return response.content[:max_bytes]
+    codings: Final = _content_codings(response)
+    chunks: Final = _chunks_before(response.iter_raw(), deadline)
+    first: Final = next(chunks, b"")
+    decode: Final = _bounded_decoder(codings, first)
+    if decode is None:
+        return _refuse_undecodable(codings)
     body: Final = bytearray()
-    for chunk in _chunks_before(chunks, deadline):
-        body.extend(chunk[: max_bytes - len(body)])
+    for chunk in chain((first,), chunks):
+        body.extend(decode(chunk, max_bytes - len(body)))
         if len(body) >= max_bytes:
             break
     return bytes(body)
@@ -308,40 +357,29 @@ class _ImageBodyReader:
         with self.client.stream(
             "GET",
             url,
-            headers={**(headers or {}), "Accept-Encoding": "identity"},
+            headers={**(headers or {}), "Accept-Encoding": _BOUNDED_ACCEPT_ENCODING},
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
-            _refuse_compressed_body(response)
-            return _with_body_prefix(response, _body_within(response.iter_bytes(), self.max_bytes, self.deadline))
+            return _with_body_prefix(response, _body_within(response, self.max_bytes, self.deadline))
 
 
-def _identity_prefix(chunk: bytes, limit: int) -> bytes:
-    return chunk[:limit]
+async def _starting_with(first: bytes, rest: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    yield first
+    async for chunk in rest:
+        yield chunk
 
 
-def _inflate(decompress: Callable[[bytes, int], bytes], chunk: bytes, limit: int) -> bytes:
-    try:
-        return decompress(chunk, limit)
-    except zlib.error as e:
-        raise httpx.DecodingError(f"Error: The compressed media body is invalid: {e}") from e
-
-
-def _bounded_decoder(response: Response) -> Callable[[bytes, int], bytes]:
-    encoding: Final = (response.headers.get("content-encoding") or "identity").strip().lower()
-    if encoding == "identity":
-        return _identity_prefix
-    if encoding not in _ZLIB_ENCODINGS:
-        raise httpx.DecodingError(f"Error: A download with a size limit cannot decode a {encoding} response")
-    return partial(_inflate, zlib.decompressobj(_GZIP_OR_ZLIB_WINDOW_BITS).decompress)
-
-
-async def _async_decoded_prefix(
-    chunks: AsyncIterator[bytes], decode: Callable[[bytes, int], bytes], max_bytes: int
-) -> bytes:
+async def _async_decoded_prefix(response: Response, max_bytes: int) -> bytes:
+    codings: Final = _content_codings(response)
+    chunks: Final = response.aiter_raw()
+    first: Final = await anext(chunks, b"")
+    decode: Final = _bounded_decoder(codings, first)
+    if decode is None:
+        return _refuse_undecodable(codings)
     body: Final = bytearray()
-    async for chunk in chunks:
-        body.extend(decode(chunk, max(max_bytes - len(body), 1)))
+    async for chunk in _starting_with(first, chunks):
+        body.extend(decode(chunk, max_bytes - len(body)))
         if len(body) >= max_bytes:
             break
     return bytes(body)
@@ -371,7 +409,7 @@ class _AsyncBodyPrefixReader:
             prefix: Final = (
                 response.content[: self.max_bytes]
                 if response.is_stream_consumed
-                else await _async_decoded_prefix(response.aiter_raw(), _bounded_decoder(response), self.max_bytes)
+                else await _async_decoded_prefix(response, self.max_bytes)
             )
             return _with_body_prefix(response, prefix)
 
