@@ -6671,15 +6671,13 @@ def completion(
                 **mapping_special_params,
             )
 
-        # The `responses/` prefix is stripped from the model id, so the route decision needs the mode.
+        # The `responses/` prefix is stripped from the model id, so param mapping is told the bridge is used;
+        # `bedrock_route_for_request` returns chat_completions for it, and dispatch never sees this flag.
+        mapping_model_info: dict[str, object] | None = dict(model_info) if isinstance(model_info, Mapping) else None
+        if bridges_to_responses_api and custom_llm_provider == "bedrock":
+            mapping_model_info = {**(mapping_model_info or {}), "bridges_to_responses_api": True}
         validated_model_info: Final = (
-            _MODEL_INFO_ADAPTER.validate_python(
-                {**(model_info if isinstance(model_info, Mapping) else {}), "mode": "responses"}
-            )
-            if bridges_to_responses_api and custom_llm_provider == "bedrock"
-            else _MODEL_INFO_ADAPTER.validate_python(model_info)
-            if isinstance(model_info, Mapping)
-            else None
+            _MODEL_INFO_ADAPTER.validate_python(mapping_model_info) if mapping_model_info is not None else None
         )
         optional_params = optional_params_for_model_info(validated_model_info, reasoning_drop_warnings)
         fakes_stream: Final = partial(
