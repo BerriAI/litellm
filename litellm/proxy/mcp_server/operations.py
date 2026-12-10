@@ -830,8 +830,8 @@ def raise_if_unscoped_aggregate_request(
         detail={
             "error": "mcp_server_scope_required",
             "message": (
-                "This gateway requires an explicit MCP server scope: connect to /mcp/<server_name> "
-                "or send the x-mcp-servers header."
+                "This gateway requires an explicit MCP server scope: connect to /mcp/<server_name>, "
+                "/mcp/toolset/<toolset_name>, or send the x-mcp-servers header."
             ),
         },
     )
@@ -2510,6 +2510,18 @@ async def _execute_mcp_tool(
     if mcp_server is not None:
         mcp_server = await resolve_usable_server(  # rebind-ok: dispatch continues with the caller's profile view
             mcp_server, user_api_key_auth, preflight_token=False
+        )
+
+    from litellm.proxy.mcp_server.utils import parse_mcp_tools_header, tool_matches_requested_allowlist
+
+    requested_tools: Final = parse_mcp_tools_header(raw_headers)
+    if requested_tools is not None and not (
+        tool_matches_requested_allowlist(name, requested_tools, mcp_server)
+        or tool_matches_requested_allowlist(original_tool_name, requested_tools, mcp_server)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Tool '{name}' is not in the requested x-mcp-tools allowlist.",
         )
 
     effective_guardrail_auth: Final = await MCPRequestHandler.guardrail_auth_for_call(

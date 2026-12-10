@@ -999,3 +999,251 @@ async def test_a_toolset_scope_hydrates_key_grants_via_injected_reader() -> None
         {"tickets": "ci-bot"},
     )
     hydrated_read.assert_awaited_once_with(caller)
+
+
+@pytest.mark.asyncio
+async def test_standard_mcp_toolset_route_sets_toolset_id_and_name_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.mcp_context import mcp_active_toolset_id, mcp_active_toolset_name
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.mcp_server.server import handle_streamable_http_mcp
+    from litellm.types.mcp_server.mcp_toolset import MCPToolset, MCPToolsetTool
+
+    toolset: Final = MCPToolset(
+        toolset_id="ts-focused-1",
+        toolset_name="statsig-readonly",
+        tools=[MCPToolsetTool(server_id="srv-statsig", tool_name="get_gate")],
+    )
+    observed: list[tuple[str | None, str | None, str | None]] = []
+
+    async def fake_streamable_http(scope, receive, send) -> None:
+        observed.append((mcp_active_toolset_id.get(), mcp_active_toolset_name.get(), scope.get("_original_path")))
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": b'{"ok":true}'})
+
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(global_mcp_server_manager, "get_toolset_by_name_cached", AsyncMock(return_value=toolset))
+    monkeypatch.setattr("litellm.proxy.mcp_server.server.handle_streamable_http_mcp", fake_streamable_http)
+
+    client: Final = TestClient(proxy_server.app)
+    response: Final = client.post("/mcp/toolset/statsig-readonly", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+
+    assert response.status_code == 200, response.text
+    assert observed == [("ts-focused-1", "statsig-readonly", "/mcp/toolset/statsig-readonly")]
+    assert mcp_active_toolset_id.get() is None
+    assert mcp_active_toolset_name.get() is None
+    assert handle_streamable_http_mcp is not None
+
+
+@pytest.mark.asyncio
+async def test_path_toolset_resolution_prefers_registered_server_and_falls_back_to_toolset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations, server
+    from litellm.types.mcp_server.mcp_toolset import MCPToolset, MCPToolsetTool
+
+    toolset: Final = MCPToolset(
+        toolset_id="ts-focused-2",
+        toolset_name="devtooling",
+        tools=[MCPToolsetTool(server_id="srv-1", tool_name="get_gate")],
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(
+        operations.global_mcp_server_manager,
+        "get_toolset_by_name_cached",
+        AsyncMock(return_value=toolset),
+    )
+
+    monkeypatch.setattr(
+        operations.global_mcp_server_manager, "get_mcp_server_by_name", lambda name, client_ip=None: None
+    )
+    assert await server._resolve_path_toolset("/mcp/devtooling", None) == ("ts-focused-2", "devtooling")
+    assert await server._resolve_path_toolset("/mcp/a,b", None) is None
+
+    monkeypatch.setattr(
+        operations.global_mcp_server_manager,
+        "get_mcp_server_by_name",
+        lambda name, client_ip=None: MagicMock() if name == "devtooling" else None,
+    )
+    assert await server._resolve_path_toolset("/mcp/devtooling", None) is None
+
+
+@pytest.mark.asyncio
+async def test_toolset_initialize_scope_advertises_toolset_name_across_multiple_servers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server import operations, server
+    from litellm.proxy.mcp_server.mcp_context import mcp_active_toolset_name, mcp_gateway_server_name
+    from litellm.types.mcp import MCPAuth, MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    servers: Final = [
+        MCPServer(
+            server_id="srv-a",
+            name="statsig",
+            url="https://statsig.example.com/mcp",
+            transport=MCPTransport.http,
+            spec_version="2025-03-26",
+            auth_type=MCPAuth.none,
+        ),
+        MCPServer(
+            server_id="srv-b",
+            name="datadog",
+            url="https://datadog.example.com/mcp",
+            transport=MCPTransport.http,
+            spec_version="2025-03-26",
+            auth_type=MCPAuth.none,
+        ),
+    ]
+    monkeypatch.setattr(operations, "_get_allowed_mcp_servers_from_mcp_server_names", AsyncMock(return_value=servers))
+    monkeypatch.setattr(operations, "_merge_gateway_initialize_instructions", lambda allowed_mcp_servers: None)
+
+    token: Final = mcp_active_toolset_name.set("oncall-readonly")
+    try:
+        async with server._gateway_initialize_instructions_request_scope(
+            is_initialize=True,
+            user_api_key_auth=None,
+            mcp_servers=None,
+            client_ip=None,
+            scoped_server_endpoint=False,
+        ):
+            assert mcp_gateway_server_name.get() == "oncall-readonly"
+    finally:
+        mcp_active_toolset_name.reset(token)
+
+    assert mcp_gateway_server_name.get() is None
+
+
+def test_parse_mcp_tools_header_and_matching() -> None:
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.utils import parse_mcp_tools_header, tool_matches_requested_allowlist
+    from litellm.types.mcp import MCPAuth, MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    assert parse_mcp_tools_header(None) is None
+    assert parse_mcp_tools_header({"X-MCP-Tools": "  "}) is None
+    assert parse_mcp_tools_header({"X-MCP-Tools": " get_gate , list_gates "}) == ("get_gate", "list_gates")
+    assert MCPRequestHandler.get_mcp_server_auth_headers_from_headers({"x-mcp-tools": "get_gate"}) == {}
+
+    srv: Final = MCPServer(
+        server_id="srv-statsig",
+        name="statsig",
+        alias="statsig",
+        url="https://statsig.example.com/mcp",
+        transport=MCPTransport.http,
+        spec_version="2025-03-26",
+        auth_type=MCPAuth.none,
+        tool_name_to_display_name={"get_gate": "read_gate"},
+    )
+    assert tool_matches_requested_allowlist("statsig-get_gate", ("get_gate",), srv) is True
+    assert tool_matches_requested_allowlist("statsig-get_gate", ("read_gate",), srv) is True
+    assert tool_matches_requested_allowlist("statsig-delete_gate", ("get_gate", "read_gate"), srv) is False
+
+
+@pytest.mark.asyncio
+async def test_x_mcp_tools_narrows_listing_without_widening_permissions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp.types import Tool
+
+    from litellm.proxy.mcp_server import catalog
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.mcp_server.operations import prepare_context
+    from litellm.types.mcp import MCPAuth, MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    srv: Final = MCPServer(
+        server_id="srv-statsig",
+        name="statsig",
+        alias="statsig",
+        url="https://statsig.example.com/mcp",
+        transport=MCPTransport.http,
+        spec_version="2025-03-26",
+        auth_type=MCPAuth.none,
+        allowed_tools=["get_gate", "list_gates"],
+    )
+    upstream_tools: Final = [
+        Tool(name="statsig-get_gate", description="Get gate", inputSchema={"type": "object"}),
+        Tool(name="statsig-list_gates", description="List gates", inputSchema={"type": "object"}),
+        Tool(name="statsig-delete_gate", description="Delete gate", inputSchema={"type": "object"}),
+    ]
+    monkeypatch.setattr(
+        global_mcp_server_manager,
+        "get_tools_from_server",
+        AsyncMock(return_value=upstream_tools),
+    )
+    monkeypatch.setattr(global_mcp_server_manager, "record_listed_tools", lambda *args, **kwargs: None)
+
+    context: Final = prepare_context(raw_headers={"x-mcp-tools": "get_gate, delete_gate"})
+    result, _outcome = await catalog.get_filtered_server_tools(
+        server=srv,
+        context=context,
+        allowed_mcp_servers=[srv],
+        prefetched_oauth_creds={},
+    )
+
+    assert [tool.name for tool in result.tools] == ["statsig-get_gate"]
+    assert catalog._caller_scope(context, [srv]) != catalog._caller_scope(prepare_context(), [srv])
+
+
+@pytest.mark.asyncio
+async def test_x_mcp_tools_blocks_unlisted_tool_execution(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timezone
+
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPAuth, MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    srv: Final = MCPServer(
+        server_id="srv-statsig",
+        name="statsig",
+        alias="statsig",
+        url="https://statsig.example.com/mcp",
+        transport=MCPTransport.http,
+        spec_version="2025-03-26",
+        auth_type=MCPAuth.none,
+    )
+    monkeypatch.setattr(operations, "resolve_usable_server", AsyncMock(return_value=srv))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await operations._execute_mcp_tool(
+            name="statsig-delete_gate",
+            arguments={},
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            user_api_key_auth=None,
+            mcp_auth_header=None,
+            mcp_server_auth_headers=None,
+            oauth2_headers=None,
+            raw_headers={"x-mcp-tools": "get_gate"},
+            allowed_mcp_servers=[srv],
+            mcp_server=srv,
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "x-mcp-tools" in str(exc_info.value.detail)
+
+
+def test_toolset_oauth_protected_resource_discovery() -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from litellm.proxy.mcp_server.discoverable_endpoints import router
+
+    test_app: Final = FastAPI()
+    test_app.include_router(router)
+    client: Final = TestClient(test_app, base_url="https://gateway.example.com")
+
+    standard: Final = client.get("/.well-known/oauth-protected-resource/mcp/toolset/devtooling")
+    assert standard.status_code == 200, standard.text
+    assert standard.json() == {
+        "authorization_servers": ["https://gateway.example.com/mcp"],
+        "resource": "https://gateway.example.com/mcp/toolset/devtooling",
+    }
+
+    legacy: Final = client.get("/.well-known/oauth-protected-resource/toolset/devtooling/mcp")
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json() == {
+        "authorization_servers": ["https://gateway.example.com/mcp"],
+        "resource": "https://gateway.example.com/toolset/devtooling/mcp",
+    }

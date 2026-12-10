@@ -1015,7 +1015,17 @@ async def get_filtered_server_tools(
             )
 
         from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
-        from litellm.proxy.mcp_server.utils import strip_known_server_prefix
+        from litellm.proxy.mcp_server.utils import (
+            parse_mcp_tools_header,
+            strip_known_server_prefix,
+            tool_matches_requested_allowlist,
+        )
+
+        requested_tools: Final = parse_mcp_tools_header(raw_headers)
+        if requested_tools is not None:
+            filtered_tools = [
+                tool for tool in filtered_tools if tool_matches_requested_allowlist(tool.name, requested_tools, server)
+            ]
 
         record: Final = partial(
             global_mcp_server_manager.record_listed_tools,
@@ -1062,10 +1072,11 @@ async def get_filtered_server_tools(
 
 
 def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> str:
-    from litellm.proxy.mcp_server.utils import upstream_credential_headers
+    from litellm.proxy.mcp_server.utils import parse_mcp_tools_header, upstream_credential_headers
 
     caller: Final = context.user_api_key_auth
     headers: Final = context.raw_headers or {}
+    requested_tools: Final = parse_mcp_tools_header(headers)
     credential_names: Final = (
         upstream_credential_headers(headers)
         | frozenset({"authorization"})
@@ -1086,6 +1097,7 @@ def _caller_scope(context: OperationContext, servers: Sequence[MCPServer]) -> st
         context.protocol_version,
         context.mcp_proxy_mode,
         *((profile_ids,) if profile_ids else ()),
+        *((requested_tools,) if requested_tools is not None else ()),
     )
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 

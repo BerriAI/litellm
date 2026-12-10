@@ -70,6 +70,7 @@ from litellm.proxy.mcp_server.mcp_context import (  # noqa: F401  # legacy modul
     active_mcp_request_ctx_var,
     get_active_mcp_request_ctx,
     mcp_active_toolset_id,
+    mcp_active_toolset_name,
     mcp_gateway_initialize_instructions,
     mcp_gateway_server_name,
 )
@@ -1342,8 +1343,8 @@ if MCP_AVAILABLE:
                 return_exceptions=True,
             )
         merged: Final = operations._merge_gateway_initialize_instructions(allowed_mcp_servers=allowed)
-        scoped_server_name = None
-        if scoped_server_endpoint and len(allowed) == 1:
+        scoped_server_name: str | None = mcp_active_toolset_name.get()
+        if scoped_server_name is None and scoped_server_endpoint and len(allowed) == 1:
             scoped_server: Final = allowed[0]
             scoped_server_name = (
                 scoped_server.alias or scoped_server.server_name or scoped_server.name or scoped_server.server_id
@@ -1997,6 +1998,24 @@ if MCP_AVAILABLE:
 
     _apply_toolset_scope: Final = apply_toolset_scope
 
+    async def _resolve_path_toolset(path: str, client_ip: str | None) -> tuple[str, str] | None:
+        if mcp_active_toolset_id.get() is not None:
+            return None
+        path_targets: Final = _get_mcp_servers_in_path(path)
+        if not path_targets or len(path_targets) != 1:
+            return None
+        candidate: Final = path_targets[0]
+        if operations.global_mcp_server_manager.get_mcp_server_by_name(candidate, client_ip=client_ip) is not None:
+            return None
+        from litellm.proxy.proxy_server import prisma_client
+
+        if prisma_client is None:
+            return None
+        toolset: Final = await operations.global_mcp_server_manager.get_toolset_by_name_cached(prisma_client, candidate)
+        if toolset is None:
+            return None
+        return toolset.toolset_id, toolset.toolset_name
+
     async def _toolset_server_ids(toolset_id: str) -> set[str]:
         return set(
             await operations.global_mcp_server_manager.resolve_toolset_tool_permissions(toolset_ids=[toolset_id])
@@ -2641,6 +2660,7 @@ if MCP_AVAILABLE:
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
+        path_toolset_tokens: tuple[contextvars.Token[str | None], contextvars.Token[str | None]] | None = None
         try:
             reject_disallowed_mcp_origin(StarletteRequest(scope))
             bad_version: Final = unsupported_protocol_version(scope)
@@ -2711,8 +2731,16 @@ if MCP_AVAILABLE:
             scope_headers: Final = _scope_headers(scope)
             scope["headers"] = [(k, v) for k, v in scope_headers if k.lower() != b"x-mcp-toolset-id"]
 
+            resolved_path_toolset: Final = await _resolve_path_toolset(path, _client_ip)
+            if resolved_path_toolset is not None:
+                path_toolset_tokens = (
+                    mcp_active_toolset_id.set(resolved_path_toolset[0]),
+                    mcp_active_toolset_name.set(resolved_path_toolset[1]),
+                )
+                mcp_servers = None
+
             # Apply toolset scope if set server-side via ContextVar (set by
-            # /toolset/{name}/mcp and /{name}/mcp route handlers in proxy_server.py).
+            # /toolset/{name}/mcp, /mcp/toolset/{name}, /{name}/mcp, or /mcp/{name}).
             active_toolset_id: Final = mcp_active_toolset_id.get()
             toolset_allowed_server_ids: set[str] | None = None
             if active_toolset_id and user_api_key_auth is not None:
@@ -3048,9 +3076,14 @@ if MCP_AVAILABLE:
                 verbose_logger.exception("Failed to send error response: %s", response_error)
                 # If we can't send a proper response, re-raise the original error
                 raise e
+        finally:
+            if path_toolset_tokens is not None:
+                mcp_active_toolset_id.reset(path_toolset_tokens[0])
+                mcp_active_toolset_name.reset(path_toolset_tokens[1])
 
     async def handle_sse_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through SSE."""
+        path_toolset_tokens: tuple[contextvars.Token[str | None], contextvars.Token[str | None]] | None = None
         try:
             reject_disallowed_mcp_origin(StarletteRequest(scope))
             bad_version: Final = unsupported_protocol_version(scope)
@@ -3093,6 +3126,14 @@ if MCP_AVAILABLE:
             # Strip any client-supplied x-mcp-toolset-id to prevent forgery.
             scope_headers: Final = _scope_headers(scope)
             scope["headers"] = [(k, v) for k, v in scope_headers if k.lower() != b"x-mcp-toolset-id"]
+
+            resolved_path_toolset: Final = await _resolve_path_toolset(path, _sse_client_ip)
+            if resolved_path_toolset is not None:
+                path_toolset_tokens = (
+                    mcp_active_toolset_id.set(resolved_path_toolset[0]),
+                    mcp_active_toolset_name.set(resolved_path_toolset[1]),
+                )
+                mcp_servers = None
 
             # Apply toolset scope if set server-side via ContextVar so the
             # downstream probe list matches the fully-authorized server set
@@ -3218,6 +3259,10 @@ if MCP_AVAILABLE:
                 verbose_logger.exception("Failed to send error response: %s", response_error)
                 # If we can't send a proper response, re-raise the original error
                 raise e
+        finally:
+            if path_toolset_tokens is not None:
+                mcp_active_toolset_id.reset(path_toolset_tokens[0])
+                mcp_active_toolset_name.reset(path_toolset_tokens[1])
 
     app = FastAPI(
         title=LITELLM_MCP_SERVER_NAME,

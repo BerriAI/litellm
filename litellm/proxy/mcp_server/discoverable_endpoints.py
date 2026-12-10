@@ -3608,6 +3608,44 @@ async def oauth_authorization_server_aggregate(request: Request):
     return _build_aggregate_authorization_server_response(request, token_exchange_available(), jwt_bearer_available())
 
 
+def _build_toolset_protected_resource_response(
+    request: Request,
+    *,
+    toolset_name: str,
+    use_standard_pattern: bool,
+) -> dict[str, object]:
+    request_base_url: Final = get_request_base_url(request)
+    resource_path: Final = f"/mcp/toolset/{toolset_name}" if use_standard_pattern else f"/toolset/{toolset_name}/mcp"
+    return {
+        "authorization_servers": [f"{request_base_url}/mcp"],
+        "resource": f"{request_base_url}{resource_path}",
+    }
+
+
+@router.get(
+    f"/.well-known/oauth-protected-resource{well_known_root_suffix()}/mcp/toolset/{{toolset_name}}",
+    include_in_schema=False,
+)
+async def oauth_protected_resource_toolset_standard(request: Request, toolset_name: str):
+    return _build_toolset_protected_resource_response(
+        request,
+        toolset_name=toolset_name,
+        use_standard_pattern=True,
+    )
+
+
+@router.get(
+    f"/.well-known/oauth-protected-resource{well_known_root_suffix()}/toolset/{{toolset_name}}/mcp",
+    include_in_schema=False,
+)
+async def oauth_protected_resource_toolset_legacy(request: Request, toolset_name: str):
+    return _build_toolset_protected_resource_response(
+        request,
+        toolset_name=toolset_name,
+        use_standard_pattern=False,
+    )
+
+
 # Standard MCP pattern: /.well-known/oauth-protected-resource/mcp/{server_name}
 # This is the pattern expected by standard MCP clients (mcp-inspector, VSCode Copilot)
 @router.get(f"/.well-known/oauth-protected-resource{well_known_root_suffix()}/mcp/{{mcp_server_name}}")

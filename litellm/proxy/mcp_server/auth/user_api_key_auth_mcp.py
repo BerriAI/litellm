@@ -766,6 +766,8 @@ class MCPRequestHandler:
 
     LITELLM_MCP_ACCESS_GROUPS_HEADER_NAME = SpecialHeaders.mcp_access_groups.value
 
+    LITELLM_MCP_TOOLS_HEADER_NAME = "x-mcp-tools"
+
     @staticmethod
     async def process_mcp_request(
         scope: Scope,
@@ -2002,6 +2004,7 @@ class MCPRequestHandler:
                 if (
                     header_name.lower() == MCPRequestHandler.LITELLM_MCP_ACCESS_GROUPS_HEADER_NAME.lower()
                     or header_name.lower() == MCPRequestHandler.LITELLM_MCP_SERVERS_HEADER_NAME.lower()
+                    or header_name.lower() == MCPRequestHandler.LITELLM_MCP_TOOLS_HEADER_NAME.lower()
                 ):
                     continue
 

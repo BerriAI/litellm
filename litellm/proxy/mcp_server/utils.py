@@ -479,6 +479,43 @@ def match_known_server_prefix(name: str, known_prefixes: Iterable[str]) -> tuple
     return None
 
 
+MCP_TOOLS_HEADER_NAME: Final = "x-mcp-tools"
+
+
+def parse_mcp_tools_header(raw_headers: Mapping[str, str] | None) -> tuple[str, ...] | None:
+    if not raw_headers:
+        return None
+    header_value: str | None = None
+    for key, value in raw_headers.items():
+        if key.lower() == MCP_TOOLS_HEADER_NAME:
+            header_value = value
+            break
+    if header_value is None:
+        return None
+    tools: Final = tuple(name.strip() for name in header_value.split(",") if name.strip())
+    return tools or None
+
+
+def tool_matches_requested_allowlist(
+    tool_name: str,
+    requested_tools: Sequence[str],
+    server: MCPServer | None,
+) -> bool:
+    if tool_name in requested_tools:
+        return True
+    if server is not None:
+        raw_name: Final = strip_known_server_prefix(tool_name, server)
+        if match_known_tool_name(raw_name, server, requested_tools) is not None:
+            return True
+        if server.tool_name_to_display_name:
+            display_name: Final = server.tool_name_to_display_name.get(tool_name) or (
+                server.tool_name_to_display_name.get(raw_name) if raw_name != tool_name else None
+            )
+            if display_name is not None and display_name in requested_tools:
+                return True
+    return False
+
+
 _STRING_KEYED_OBJECT: Final = TypeAdapter(dict[str, object])
 
 
