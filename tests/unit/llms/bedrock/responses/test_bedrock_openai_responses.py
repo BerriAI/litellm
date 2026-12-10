@@ -777,16 +777,20 @@ def bedrock_responses_route(respx_mock: respx.MockRouter) -> respx.Route:
     )
 
 
+PRE_5_6_MODEL: Final = "us.openai.gpt-5.4"
+
+
+@pytest.mark.parametrize("model", [MODEL, PRE_5_6_MODEL])
 @pytest.mark.parametrize(
     ("drop", "extra_choice_fields"),
     [(None, {}), (None, {"name": "lookup_size"}), ("tool_choice", {})],
 )
 def test_chat_named_tool_choice_selects_a_declared_responses_function(
-    bedrock_responses_route: respx.Route, drop: str | None, extra_choice_fields: dict[str, str]
+    bedrock_responses_route: respx.Route, model: str, drop: str | None, extra_choice_fields: dict[str, str]
 ) -> None:
     name: Final = "lookup_color"
     litellm.completion(
-        model=f"bedrock/{MODEL}",
+        model=f"bedrock/{model}",
         model_info={"mode": "responses"},
         aws_region_name="us-east-1",
         api_key="synthetic-bedrock-token",
@@ -805,8 +809,13 @@ def test_chat_named_tool_choice_selects_a_declared_responses_function(
 
 @pytest.mark.parametrize(
     "deployment",
-    [{"model": f"bedrock/responses/{MODEL}"}, {"model": f"bedrock/{MODEL}", "model_info": {"mode": "responses"}}],
-    ids=["responses_prefix", "pinned_model_info"],
+    [
+        {"model": f"bedrock/responses/{MODEL}"},
+        {"model": f"bedrock/{MODEL}", "model_info": {"mode": "responses"}},
+        {"model": f"bedrock/responses/{PRE_5_6_MODEL}"},
+        {"model": f"bedrock/{PRE_5_6_MODEL}", "model_info": {"mode": "responses"}},
+    ],
+    ids=["responses_prefix", "pinned_model_info", "pre_5_6_responses_prefix", "pre_5_6_pinned_model_info"],
 )
 def test_responses_prefixed_model_keeps_openai_params_for_tool_requests(
     bedrock_responses_route: respx.Route, deployment: dict[str, object]

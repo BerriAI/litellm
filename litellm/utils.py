@@ -6446,10 +6446,14 @@ def get_optional_params(
     passed_params.pop("_litellm_reasoning_drop_logger", None)
     provider_config: BaseConfig | None = None
     if custom_llm_provider is not None and custom_llm_provider in [provider.value for provider in LlmProviders]:
-        provider_config = ProviderConfigManager.get_provider_chat_config(
-            model=model,
-            provider=LlmProviders(custom_llm_provider),
-            base_model=base_model,
+        provider_config = (
+            litellm.AmazonBedrockRuntimeChatCompletionsConfig()
+            if custom_llm_provider == "bedrock" and _litellm_bridges_to_responses_api
+            else ProviderConfigManager.get_provider_chat_config(
+                model=model,
+                provider=LlmProviders(custom_llm_provider),
+                base_model=base_model,
+            )
         )
     non_default_params: Final = pre_process_non_default_params(
         passed_params=passed_params,
