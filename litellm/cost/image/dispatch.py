@@ -28,7 +28,13 @@ def _deployment_prices_images_without_an_output_price(
 
 
 def _deployment_prices_image_from_usage(pricing: ModelInfo | None, image_response: ImageResponse) -> bool:
-    return pricing is not None and prices_tokens(pricing) and image_response.usage is not None
+    usage: Final = image_response.usage
+    return (
+        pricing is not None
+        and prices_tokens(pricing)
+        and usage is not None
+        and any((usage.input_tokens, usage.output_tokens, usage.total_tokens))
+    )
 
 
 _IMAGE_SIZE_PATTERN: Final = re.compile(r"\d+(?:x|-x-|\*)\d+")
