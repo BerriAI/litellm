@@ -3304,7 +3304,7 @@ class DBSpendUpdateWriter:
                             return
 
                         table = DAILY_SPEND_TABLES[entity_type]
-                        defaulted_key_columns = destructive_migration_runner.defaulted_key_columns(table.name)
+                        defaulted_key_columns: Final = destructive_migration_runner.defaulted_key_columns(table.name)
                         try:
                             # One statement per batch rather than per key: the same rows are
                             # aggregated, but concurrent writers no longer hold a batch's worth
