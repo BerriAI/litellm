@@ -19,6 +19,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.deployment_pricing import deployment_pricing
 from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
@@ -101,7 +102,6 @@ from litellm.redis.stores.spend_counters.types import customer_window_counter
 from litellm.responses.main import will_bridge_to_chat_completions
 from litellm.router import Router
 from litellm.router_api import RoutingContext
-from litellm.router_utils.model_group_pricing import deployment_pricing
 from litellm.rust_bridge._rust import BOUND_DEFAULT_MAX_OUTPUT_TOKENS
 from litellm.types.proxy.auth.customer_hierarchy import (
     AppDurationLimit,
