@@ -70,6 +70,8 @@ pub(crate) fn object_permission_entry(
         mcp_toolsets,
         search_tools,
         mcp_tool_search_enabled,
+        mcp_tool_search_ranking,
+        mcp_tool_search_embedding_model,
         skills,
         mcp_auth_profiles,
     } = row;
@@ -86,6 +88,8 @@ pub(crate) fn object_permission_entry(
         blocked_tools: Some(blocked_tools),
         search_tools: Some(search_tools),
         mcp_tool_search_enabled,
+        mcp_tool_search_ranking,
+        mcp_tool_search_embedding_model,
         skills: Some(skills),
         apps: None,
         mcp_auth_profiles: grants(mcp_auth_profiles.as_ref()),

@@ -3167,37 +3167,76 @@ def azure_upstream_routes(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class RefusingDeployment:
+    model: str
+    api_base: str
+    refused_effort: str
+    model_info: Mapping[str, object] | None = None
+
+
+_AZURE: Final = RefusingDeployment(_UNLISTED_AZURE_GPT_5_MODEL, _AZURE_TEST_API_BASE, "none")
+_AZURE_PINNED_TO_RESPONSES: Final = RefusingDeployment(
+    _UNLISTED_AZURE_GPT_5_MODEL, _AZURE_TEST_API_BASE, "none", {"mode": "responses"}
+)
+_AZURE_RESPONSES_PREFIX: Final = RefusingDeployment(
+    "azure/responses/gpt-5.6-litellm-unlisted", _AZURE_TEST_API_BASE, "none"
+)
+_FOUNDRY: Final = RefusingDeployment(
+    "azure_ai/gpt-5.6-litellm-unlisted", "https://example.services.ai.azure.com/openai/v1", "xhigh"
+)
+_CHATGPT: Final = RefusingDeployment("chatgpt/gpt-5.5", "https://chatgpt.example.com/backend-api/codex", "minimal")
+_OPENAI: Final = RefusingDeployment("openai/gpt-5.6", "https://api.openai.com/v1", "minimal")
+_TOOL_SEARCH: Final = {"type": "tool_search"}
+_DROP_WARNING_PREFIXES: Final = ("Dropping reasoning_effort=", "Dropping reasoning.effort=")
+
+
 @pytest.mark.parametrize(
-    ("request_params", "expected_sent_effort"),
+    ("deployment", "request_params", "expected_sent_effort"),
     [
-        pytest.param({"reasoning_effort": "none", "reasoningSummary": "auto"}, "none", id="summary-alias"),
+        pytest.param(_AZURE, {"reasoning_effort": "none", "reasoningSummary": "auto"}, "none", id="summary-alias"),
         pytest.param(
+            _AZURE,
             {"reasoning_effort": "none", "extra_body": {"reasoningSummary": "auto"}},
             "none",
             id="summary-alias-in-extra-body",
         ),
         pytest.param(
+            _AZURE,
             {"reasoning_effort": {"effort": "none", "summary": "auto"}, "tools": [_FUNCTION_TOOL]},
             None,
             id="dict-with-summary-and-tool",
         ),
         pytest.param(
-            {"reasoning_effort": {"effort": "none"}, "reasoningSummary": "auto"}, None, id="dict-with-summary-alias"
+            _AZURE,
+            {"reasoning_effort": {"effort": "none"}, "reasoningSummary": "auto"},
+            None,
+            id="dict-with-summary-alias",
         ),
-        pytest.param({"reasoning_effort": "none"}, None, id="chat"),
-        pytest.param({"reasoning_effort": "none", "tools": [_FUNCTION_TOOL]}, None, id="bridged-without-summary"),
-        pytest.param({"reasoning_effort": {"effort": "none", "summary": "auto"}}, None, id="dict-with-summary-on-chat"),
+        pytest.param(_AZURE, {"reasoning_effort": "none"}, None, id="chat"),
         pytest.param(
+            _AZURE, {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL]}, None, id="bridged-without-summary"
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": {"effort": "none", "summary": "auto"}},
+            None,
+            id="dict-with-summary-on-chat",
+        ),
+        pytest.param(
+            _AZURE,
             {"reasoning_effort": "none", "extra_body": {"reasoning_effort": "none"}},
             "none",
             id="effort-in-extra-body",
         ),
         pytest.param(
+            _AZURE,
             {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning_effort": "none"}},
             "none",
             id="effort-in-extra-body-bridged",
         ),
         pytest.param(
+            _AZURE,
             {
                 "reasoning_effort": "none",
                 "tools": [_FUNCTION_TOOL],
@@ -3207,6 +3246,7 @@ def azure_upstream_routes(
             id="effort-dict-in-extra-body-bridged",
         ),
         pytest.param(
+            _AZURE,
             {
                 "reasoning_effort": "none",
                 "reasoningSummary": "auto",
@@ -3216,18 +3256,280 @@ def azure_upstream_routes(
             id="summary-only-dict-in-extra-body-bridged",
         ),
         pytest.param(
+            _AZURE,
             {"reasoning_effort": "none", "extra_body": {"reasoning_effort": "low"}},
             "low",
             id="other-effort-in-extra-body",
         ),
         pytest.param(
+            _AZURE,
             {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning_effort": "low"}},
             "low",
             id="other-effort-in-extra-body-bridged",
         ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "reasoningSummary": "auto", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "reasoning_summary": "auto", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-beside-snake-case-summary-alias",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "reasoningSummary": "auto", "extra_body": {"reasoning": {"effort": "none"}}},
+            "none",
+            id="effort-in-reasoning-object-beside-summary-alias",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "reasoningSummary": "auto", "extra_body": {"reasoning": {"summary": "auto"}}},
+            None,
+            id="summary-only-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning": {"summary": "auto"}}},
+            None,
+            id="summary-only-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning": {"effort": "none"}}},
+            "none",
+            id="effort-in-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": {"effort": "none", "summary": "auto"},
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning": {"effort": "none"}},
+            },
+            "none",
+            id="dict-with-summary-and-effort-in-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "reasoning": {"effort": "none"}},
+            "none",
+            id="effort-in-top-level-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "reasoning": {"effort": "low"}},
+            "low",
+            id="other-effort-in-top-level-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": "none",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning_effort": "none", "reasoning": {"effort": "low"}},
+            },
+            "low",
+            id="reasoning-object-with-other-effort-after-effort-in-extra-body",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": "none",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning": {"effort": "low"}, "reasoning_effort": "none"},
+            },
+            "none",
+            id="effort-in-extra-body-after-reasoning-object-with-other-effort",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": "none",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning_effort": "low", "reasoning": {"effort": "none"}},
+            },
+            "none",
+            id="reasoning-object-with-effort-after-other-effort-in-extra-body",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": "none",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning": {"effort": "none"}, "reasoning_effort": "low"},
+            },
+            "low",
+            id="other-effort-in-extra-body-after-reasoning-object-with-effort",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_TOOL_SEARCH], "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-beside-tool-search",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_TOOL_SEARCH], "extra_body": {"reasoning": {"effort": "none"}}},
+            "none",
+            id="effort-in-reasoning-object-beside-tool-search",
+        ),
+        pytest.param(
+            _AZURE_PINNED_TO_RESPONSES,
+            {"reasoning_effort": "none", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-pinned-to-responses",
+        ),
+        pytest.param(
+            _AZURE_PINNED_TO_RESPONSES,
+            {"reasoning_effort": "none", "extra_body": {"reasoning": {"effort": "none"}}},
+            "none",
+            id="effort-in-reasoning-object-pinned-to-responses",
+        ),
+        pytest.param(
+            _AZURE_RESPONSES_PREFIX,
+            {"reasoning_effort": "none", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-with-responses-prefix",
+        ),
+        pytest.param(
+            _AZURE_RESPONSES_PREFIX,
+            {"reasoning_effort": "none", "extra_body": {"reasoning": {"effort": "none"}}},
+            "none",
+            id="effort-in-reasoning-object-with-responses-prefix",
+        ),
+        pytest.param(
+            _FOUNDRY,
+            {"reasoning_effort": "xhigh", "reasoningSummary": "auto", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="foundry-other-effort-in-reasoning-object-beside-summary-alias",
+        ),
+        pytest.param(
+            _FOUNDRY,
+            {"reasoning_effort": "xhigh", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning": {"effort": "xhigh"}}},
+            "xhigh",
+            id="foundry-effort-in-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _CHATGPT,
+            {"reasoning_effort": "minimal", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="chatgpt-other-effort-in-reasoning-object",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "extra_body": {"reasoning": {"effort": "none"}}},
+            None,
+            id="effort-in-reasoning-object-on-chat",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "reasoning": {"effort": "none"}},
+            None,
+            id="effort-in-top-level-reasoning-object-on-chat",
+        ),
+        pytest.param(
+            _OPENAI, {"reasoning_effort": "minimal", "reasoningSummary": "auto"}, None, id="openai-summary-alias"
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "reasoningSummary": "auto", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="openai-other-effort-in-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _OPENAI,
+            {
+                "reasoning_effort": "minimal",
+                "reasoningSummary": "auto",
+                "extra_body": {"reasoning": {"effort": "minimal"}},
+            },
+            None,
+            id="openai-effort-in-reasoning-object-beside-summary-alias",
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "reasoningSummary": "auto", "reasoning": {"effort": "low"}},
+            "low",
+            id="openai-other-effort-in-top-level-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="openai-other-effort-in-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _OPENAI,
+            {
+                "reasoning_effort": "minimal",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning": {"effort": "minimal"}},
+            },
+            None,
+            id="openai-effort-in-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _OPENAI,
+            {
+                "reasoning_effort": "minimal",
+                "reasoningSummary": "auto",
+                "extra_body": {"reasoning": {"summary": "auto"}},
+            },
+            None,
+            id="openai-summary-only-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _OPENAI,
+            {
+                "reasoning_effort": "minimal",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning_effort": "minimal", "reasoning": {"effort": "low"}},
+            },
+            "low",
+            id="openai-reasoning-object-with-other-effort-after-effort-in-extra-body",
+        ),
+        pytest.param(
+            _OPENAI,
+            {
+                "reasoning_effort": "minimal",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning": {"effort": "low"}, "reasoning_effort": "minimal"},
+            },
+            "low",
+            id="openai-effort-in-extra-body-after-reasoning-object-with-other-effort",
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "tools": [_FUNCTION_TOOL], "reasoning": {"effort": "low"}},
+            "low",
+            id="openai-other-effort-in-top-level-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="openai-other-effort-in-reasoning-object-on-chat",
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "extra_body": {"reasoning": {"effort": "minimal"}}},
+            None,
+            id="openai-effort-in-reasoning-object-on-chat",
+        ),
     ],
 )
 def test_reasoning_effort_drop_warning_fires_unless_the_provider_gets_the_dropped_effort(
+    deployment: RefusingDeployment,
     request_params: dict[str, object],
     expected_sent_effort: str | None,
     azure_upstream_routes: AzureUpstreamRoutes,
@@ -3235,19 +3537,20 @@ def test_reasoning_effort_drop_warning_fires_unless_the_provider_gets_the_droppe
 ):
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         litellm.completion(
-            model=_UNLISTED_AZURE_GPT_5_MODEL,
+            model=deployment.model,
             messages=[{"role": "user", "content": "hello"}],
-            api_base=_AZURE_TEST_API_BASE,
+            api_base=deployment.api_base,
             api_key="fake-key",
             api_version="2025-04-01-preview",
             drop_params=True,
+            model_info=None if deployment.model_info is None else dict(deployment.model_info),
             **request_params,
         )
 
     sent_effort: Final = azure_upstream_routes.sent_reasoning_effort()
-    drop_warnings: Final = [r.getMessage() for r in caplog.records if "Dropping reasoning_effort" in r.getMessage()]
+    drop_warnings: Final = [r for r in caplog.records if r.getMessage().startswith(_DROP_WARNING_PREFIXES)]
     assert sent_effort == expected_sent_effort
-    assert len(drop_warnings) == (0 if sent_effort == "none" else 1)
+    assert len(drop_warnings) == (0 if sent_effort == deployment.refused_effort else 1)
 
 
 @pytest.mark.parametrize(
