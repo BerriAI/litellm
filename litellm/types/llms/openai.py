@@ -12,22 +12,8 @@ from openai._legacy_response import (
     HttpxBinaryResponseContent as _HttpxBinaryResponseContent,
 )
 from openai._types import Response as SDKResponse
-from openai.lib.streaming._assistants import (
-    AssistantEventHandler,
-    AssistantStreamManager,
-    AsyncAssistantEventHandler,
-    AsyncAssistantStreamManager,
-)
 from openai.pagination import AsyncCursorPage, SyncCursorPage
 from openai.types import Batch, EmbeddingCreateParams, FileObject
-from openai.types.beta.assistant import Assistant
-from openai.types.beta.assistant_tool_param import AssistantToolParam
-from openai.types.beta.thread_create_params import (
-    Message as OpenAICreateThreadParamsMessage,
-)
-from openai.types.beta.threads.message import Message as OpenAIMessage
-from openai.types.beta.threads.message_content import MessageContent
-from openai.types.beta.threads.run import Run
 from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_audio_param import ChatCompletionAudioParam
 from openai.types.chat.chat_completion_modality import ChatCompletionModality
@@ -102,7 +88,29 @@ from litellm.types.responses.main import (
 from .base import CachedTokensDetails
 
 if TYPE_CHECKING:
+    from openai.lib.streaming._assistants import (
+        AssistantEventHandler,
+        AssistantStreamManager,
+        AsyncAssistantEventHandler,
+        AsyncAssistantStreamManager,
+    )
+    from openai.types.beta.assistant import Assistant
+    from openai.types.beta.assistant_tool_param import AssistantToolParam
+    from openai.types.beta.thread_create_params import (
+        Message as OpenAICreateThreadParamsMessage,
+    )
+    from openai.types.beta.threads.message import Message as OpenAIMessage
+    from openai.types.beta.threads.message_content import MessageContent
+    from openai.types.beta.threads.run import Run
+
     from litellm.types.utils import Usage
+
+
+def __getattr__(name: str) -> builtins.object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)
+
 
 FileContent = IO[bytes] | bytes | PathLike[str]
 
