@@ -439,7 +439,11 @@ class BaselineAccountingStore:
                 db_span("baseline_accounting", "LiteLLM_AutoRouterBaselineComparison"),
                 _primary_transaction(client) as db,
             ):
-                yield db
+                try:
+                    yield db
+                except Exception as write_error:
+                    await destructive_migration_runner.refresh_after_key_mismatch(write_error, client)
+                    raise
 
         return cls(transaction)
 

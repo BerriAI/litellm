@@ -2354,3 +2354,40 @@ def test_deployment_day_creates_its_rows_while_the_older_nine_column_key_is_live
             "ptu_flat_cost": 240.0,
         }
     ]
+
+
+class _KeyMismatchBatch(_FakeBatch):
+    """Postgres under the nine column key: a seven column upsert is rejected, a create goes through."""
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if any(data is not None for _, data in self._queued):
+            raise RuntimeError("there is no unique or exclusion constraint matching the ON CONFLICT specification")
+        return False
+
+
+@pytest.mark.asyncio
+async def test_a_write_rejected_for_its_key_rechecks_the_live_key_and_lands_on_the_retry(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.db.destructive_migrations import destructive_migration_runner
+
+    async def find_the_wide_key(_client: object) -> tuple[()]:
+        monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", True)
+        return ()
+
+    monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", False)
+    monkeypatch.setattr(destructive_migration_runner, "refresh", find_the_wide_key)
+    batches: Final = (_KeyMismatchBatch(MagicMock()), _KeyMismatchBatch(MagicMock()))
+    prisma: Final = MagicMock()
+    prisma.db.batch_.side_effect = batches
+    charge: Final = ptu_rollup._PTUCharge(
+        team_id="team_x", model_id="m1", model_name="gpt-4o-mini-ptu", flat_cost=240.0
+    )
+
+    written: Final = await ptu_rollup._write_deployment_day_with_retry(
+        prisma, ptu_rollup._DeploymentDay(date_str="2026-12-01", charges=(charge,))
+    )
+
+    assert written is True
+    assert batches[0].created == []
+    assert tuple(row["team_id"] for row in batches[1].created) == ("team_x",)

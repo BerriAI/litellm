@@ -393,6 +393,7 @@ async def _write_deployment_day_with_retry(prisma_client: "PrismaClient", deploy
                 _queue_deployment_day(batch.litellm_dailyteamspend, deployment_day)
             return True
         except Exception as exc:  # noqa: BLE001  # one bad deployment day must not stop the batch
+            await destructive_migration_runner.refresh_after_key_mismatch(exc, prisma_client)
             if attempt < _UPSERT_ATTEMPTS:
                 verbose_proxy_logger.warning(
                     "PTU rollup: write attempt %d/%d failed for model=%s teams=%s day=%s: %s",
