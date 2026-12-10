@@ -3324,7 +3324,9 @@ class DBSpendUpdateWriter:
                         except Exception as batch_error:
                             if is_conflict_key_mismatch(batch_error):
                                 _ = await destructive_migration_runner.refresh(prisma_client)
-                                if defaulted_key_columns != destructive_migration_runner.defaulted_key_columns(table.name):
+                                if defaulted_key_columns != destructive_migration_runner.defaulted_key_columns(
+                                    table.name
+                                ):
                                     continue
                             if db_write_failure_is_requeue_safe(batch_error):
                                 spend_log_error(
