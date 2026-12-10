@@ -6,13 +6,13 @@ import sys
 import threading
 import traceback
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from queue import SimpleQueue
 from types import MappingProxyType
 from typing import Awaitable, Callable, Final, Literal, Optional
-from urllib.parse import parse_qs
 from unittest.mock import ANY, MagicMock, patch
+from urllib.parse import parse_qs
 
 import httpx
 import openai
@@ -3627,3 +3627,62 @@ def test_azure_calls_with_the_same_timeout_and_retries_reuse_one_client(is_async
     )
 
     assert BaseAzureLLM().get_azure_openai_client(**resource) is BaseAzureLLM().get_azure_openai_client(**resource)
+
+
+@pytest.fixture
+def recording_models_proxy() -> Iterator[tuple[str, list[str]]]:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen_uris: Final[list[str]] = []
+    body: Final = json.dumps({"object": "list", "data": []}).encode()
+
+    class RecordingProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            seen_uris.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), RecordingProxyHandler)
+    thread: Final = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", seen_uris
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_azure_client_sends_requests_through_the_deployment_outbound_proxy(
+    recording_models_proxy: tuple[str, list[str]], is_async: bool
+):
+    proxy_url, seen_uris = recording_models_proxy
+    client: Final = BaseAzureLLM().get_azure_openai_client(
+        api_key="test-key",
+        api_base="http://resource.invalid",
+        api_version="2024-10-21",
+        litellm_params={"outbound_proxy": proxy_url},
+        _is_async=is_async,
+    )
+
+    if isinstance(client, (openai.AsyncAzureOpenAI, openai.AsyncOpenAI)):
+        async_client: Final = client
+
+        async def list_models() -> None:
+            await async_client.models.list()
+
+        asyncio.run(list_models())
+    else:
+        assert client is not None
+        client.models.list()
+
+    assert seen_uris == ["http://resource.invalid/openai/models?api-version=2024-10-21"]
