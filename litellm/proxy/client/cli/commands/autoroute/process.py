@@ -83,6 +83,7 @@ def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Po
             ],
             stdout=log_file,
             stderr=subprocess.STDOUT,
+            start_new_session=os.name != "nt",
         )
 
 
@@ -148,18 +149,29 @@ def is_running(pid: int) -> bool:
     return True
 
 
+def _signal_process_tree(pid: int, sig: int) -> None:
+    """Signal the process group led by pid, so workers the proxy spawned die with it.
+
+    A pid that leads no group of its own (a proxy recorded before launch_proxy started
+    its own session) is signalled alone, never the caller's group it would share.
+    """
+    with contextlib.suppress(ProcessLookupError):
+        if os.name != "nt" and os.getpgid(pid) == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+
+
 def terminate(pid: int, grace_period: float = 5.0) -> None:
-    """Terminate a process by pid, escalating from SIGTERM to SIGKILL if needed."""
+    """Terminate a process and its workers by pid, escalating from SIGTERM to SIGKILL if needed."""
     if not is_running(pid):
         return
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGTERM)
+    _signal_process_tree(pid, signal.SIGTERM)
     deadline: Final = time.monotonic() + grace_period
     while time.monotonic() < deadline and is_running(pid):
         time.sleep(0.2)
     if is_running(pid):
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
+        _signal_process_tree(pid, signal.SIGKILL)
 
 
 def stream_log(log_path: Path, stop_event: threading.Event) -> None:
