@@ -80,7 +80,11 @@ class VoyageContextualEmbeddingConfig(BaseEmbeddingConfig):
 
         Reference: https://docs.voyageai.com/reference/contextualized-embeddings-api
         """
-        if "encoding_format" in non_default_params:
+        if (
+            "encoding_format" in non_default_params
+            and non_default_params["encoding_format"] is not None
+            and non_default_params["encoding_format"] != "float"
+        ):
             optional_params["encoding_format"] = non_default_params["encoding_format"]
         if "dimensions" in non_default_params:
             optional_params["output_dimension"] = non_default_params["dimensions"]

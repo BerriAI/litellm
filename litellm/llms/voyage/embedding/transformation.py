@@ -38,8 +38,8 @@ class VoyageEmbeddingConfig(BaseEmbeddingConfig):
     Reference: https://docs.voyageai.com/reference/embeddings-api
     """
 
-    def __init__(self) -> None:
-        pass
+    def __init__(self, forwards_float_encoding_format: bool = False) -> None:
+        self.forwards_float_encoding_format: Final = forwards_float_encoding_format
 
     def get_complete_url(
         self,
@@ -75,7 +75,11 @@ class VoyageEmbeddingConfig(BaseEmbeddingConfig):
 
         Reference: https://docs.voyageai.com/reference/embeddings-api
         """
-        if "encoding_format" in non_default_params:
+        if (
+            "encoding_format" in non_default_params
+            and non_default_params["encoding_format"] is not None
+            and (self.forwards_float_encoding_format or non_default_params["encoding_format"] != "float")
+        ):
             optional_params["encoding_format"] = non_default_params["encoding_format"]
         if "dimensions" in non_default_params:
             optional_params["output_dimension"] = non_default_params["dimensions"]
