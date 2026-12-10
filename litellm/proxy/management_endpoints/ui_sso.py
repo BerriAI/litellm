@@ -104,7 +104,7 @@ from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.jwt import ClaimReading
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.team_grants import TeamModelAliasTable
-from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.auth.user_api_key_auth import has_iap_jwt, user_api_key_auth, user_api_key_auth_builder
 from litellm.proxy.common_utils.admin_ui_utils import (
     admin_ui_disabled,
     is_admin_ui_disabled,
@@ -117,6 +117,7 @@ from litellm.proxy.common_utils.html_forms.native_client_consent import team_sel
 from litellm.proxy.common_utils.state_cache import StateCache
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.discovery_endpoints.ui_discovery_endpoints import SSO_FALLBACK_COOKIE
 from litellm.proxy.management_endpoints.internal_user_endpoints import (
     add_new_user_to_default_team,
     check_if_default_team_set,
@@ -176,7 +177,7 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
     SSONewUserRequest,
     TeamMappings,
 )
-from litellm.types.proxy.ui_sso import ParsedOpenIDResult
+from litellm.types.proxy.ui_sso import ParsedOpenIDResult, ReturnedUITokenObject
 
 if TYPE_CHECKING:
     from fastapi_sso.sso.base import OpenID
@@ -938,6 +939,22 @@ def normalize_email(email: str | None) -> str | None:
     return email.lower() if isinstance(email, str) else email
 
 
+def _check_dashboard_email_domain(user_email: str | None, *, require_email: bool = False) -> None:
+    configured: Final = os.getenv("ALLOWED_EMAIL_DOMAINS")
+    if configured is None or (user_email is None and not require_email):
+        return
+
+    email_domain: Final = (user_email or "").partition("@")[2]
+    allowed_domains: Final = configured.split(",")
+    if not email_domain or email_domain not in allowed_domains:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "message": f"The email domain={email_domain}, is not an allowed email domain={allowed_domains}. Contact your admin to change this."
+            },
+        )
+
+
 def determine_role_from_groups(
     user_groups: list[str],
     role_mappings: "RoleMappings",
@@ -1181,6 +1198,67 @@ class _SSOUserAdmissionError(ProxyException):
     pass
 
 
+async def _iap_dashboard_login(request: Request, return_to: str | None) -> RedirectResponse:
+    from litellm.proxy.auth.login_utils import encode_ui_session_jwt
+    from litellm.proxy.proxy_server import (
+        general_settings_view,
+        master_key,
+        premium_user,
+        redis_usage_cache,
+        sso_flow_cache,
+    )
+
+    identity: Final = await user_api_key_auth_builder(
+        request=request,
+        api_key="",
+        azure_api_key_header=None,
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data={},
+        custom_litellm_key_header=None,
+    )
+    if not identity.jwt_claims or not identity.user_id or identity.user_role is None:
+        raise HTTPException(status_code=403, detail="IAP sign-in requires a mapped LiteLLM user")
+    _check_dashboard_email_domain(normalize_email(identity.user_email), require_email=True)
+    settings: Final = general_settings_view()
+    auth_header: Final = settings.get("litellm_key_header_name")
+    if not isinstance(auth_header, str) or master_key is None:
+        raise HTTPException(status_code=403, detail="IAP sign-in requires a configured assertion header")
+    ui_mode: Final = settings.get("ui_access_mode")
+    role: Final = identity.user_role.value
+    admin_only: Final = isinstance(ui_mode, str) and check_is_admin_only_access(ui_mode)
+    restricted_group: Final = (as_str_mapping(ui_mode) or {}).get("type") == "restricted_sso_group"
+    if restricted_group or (admin_only and not has_admin_ui_access(role)):
+        raise HTTPException(status_code=403, detail="IAP sign-in is not permitted by the dashboard access mode")
+    RouteChecks.should_call_route("/sso/key/generate", identity, request)
+    session: Final = ReturnedUITokenObject(
+        user_id=identity.user_id,
+        key=uuid.uuid4().hex,
+        user_email=identity.user_email,
+        user_role=role,
+        login_method="iap",
+        premium_user=premium_user,
+        auth_header_name=auth_header,
+        disabled_non_admin_personal_key_creation=get_disabled_non_admin_personal_key_creation(),
+        server_root_path=get_server_root_path(),
+        password_reset_required=False,
+    )
+    jwt_token: Final = encode_ui_session_jwt(session, master_key)
+    resumed: Final = await sso_return_to_redirect(
+        return_to=return_to if return_to is not None else read_return_to_cookie(request),
+        jwt_token=jwt_token,
+        redis_usage_cache=redis_usage_cache,
+        sso_flow_cache=sso_flow_cache,
+        request=request,
+    )
+    response: Final = resumed or _dashboard_redirect_response(
+        request, jwt_token, f"{get_custom_url(str(request.base_url)).rstrip('/')}/ui?login=success"
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @router.get("/sso/key/generate", tags=["experimental"], include_in_schema=False)
 async def google_login(
     request: Request,
@@ -1197,6 +1275,7 @@ async def google_login(
     """
     from litellm.proxy.proxy_server import (
         cli_sso_session_cache,
+        general_settings_view,
         prisma_client,
         saml_sso_cache,
         user_custom_ui_sso_sign_in_handler,
@@ -1216,6 +1295,14 @@ async def google_login(
     missing_env_vars: Final = show_missing_vars_in_env()
     if missing_env_vars is not None:
         return missing_env_vars
+
+    allow_iap_login: Final = not is_cli_sso_login and user_custom_ui_sso_sign_in_handler is None
+    if (
+        allow_iap_login
+        and request.cookies.get(SSO_FALLBACK_COOKIE) != "1"
+        and has_iap_jwt(request, general_settings_view())
+    ):
+        return await _iap_dashboard_login(request, return_to)
 
     # get url from request - always use regular callback, but set state for CLI
     redirect_url: Final = SSOAuthenticationHandler.get_redirect_url_for_sso(
@@ -4122,16 +4209,7 @@ class SSOAuthenticationHandler:
         user_id: str | None = getattr(result, "id", None) if result is not None else None
         user_role: str | None = None
 
-        if user_email is not None and os.getenv("ALLOWED_EMAIL_DOMAINS") is not None:
-            email_domain: Final = user_email.split("@")[1]
-            allowed_domains: Final = os.getenv("ALLOWED_EMAIL_DOMAINS").split(",")
-            if email_domain not in allowed_domains:
-                raise HTTPException(
-                    status_code=401,
-                    detail={
-                        "message": f"The email domain={email_domain}, is not an allowed email domain={allowed_domains}. Contact your admin to change this."
-                    },
-                )
+        _check_dashboard_email_domain(user_email)
 
         # Extract user_role from result (works for all SSO providers)
         if result is not None:

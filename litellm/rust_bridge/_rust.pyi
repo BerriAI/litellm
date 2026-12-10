@@ -1,4 +1,3 @@
-import builtins
 from asyncio import Future
 from collections.abc import Callable, Container, Mapping, Sequence
 from datetime import datetime
@@ -64,6 +63,7 @@ class RustDatabaseFailure(Exception):
     kind: str
     unavailable: bool
     requeue_safe: bool
+    tls_rejected: bool
 
 def trace_encode_error(message: str) -> bytes: ...
 def bundled_model_cost_map() -> bytes: ...
@@ -2050,13 +2050,6 @@ def auth_managed_agent_route_allowed(route: str, method: str | None = None) -> b
 def auth_route_matches_prefix(route: str, allowed_route: str) -> bool: ...
 def classify_billable_route(path: str, method: str) -> tuple[Literal["llm", "mcp", "a2a"], str] | None: ...
 def billable_route_passthrough_prefixes() -> list[str]: ...
-def budget_scope_ai_tool_id(user_agent: str) -> str | None: ...
-def budget_scope_match(dimensions: Mapping[str, Sequence[str]]) -> str: ...
-def budget_scope_valid_duration(duration: str) -> bool: ...
-def budget_scope_window(duration: str, today: str) -> tuple[str, str]: ...
-def budget_scope_counters(
-    scopes: Sequence[str], team_id: str, org_id: str | None, user_id: str | None, ai_tool: str | None, today: str
-) -> list[str]: ...
 def claude_code_listed_id(name: str, max_input_tokens: float | None, routes: Container[str]) -> str: ...
 def claude_code_read_back(id: str, routes: Container[str]) -> str | None: ...
 def claude_code_looks_listed(id: str) -> bool: ...
@@ -2395,47 +2388,6 @@ class RustEndUserRepository:
     def find_restricted_ids(self, limit: int) -> Future[list[str]]: ...
 
 @final
-class RustBudgetScopeRepository:
-    def __new__(cls, database: RustDatabase) -> RustBudgetScopeRepository: ...
-    def find(self, scope_id: str) -> Future[str | None]: ...
-    def of_team(self, team_id: str, org_id: str | None) -> Future[builtins.list[str]]: ...
-    def of_budget(self, budget_id: str) -> Future[builtins.list[str]]: ...
-    def list(self, team_id: str | None, org_id: str | None) -> Future[builtins.list[str]]: ...
-    def team_organization(self, team_id: str) -> Future[tuple[bool, str | None]]: ...
-    def create(
-        self,
-        scope_id: str,
-        budget_id: str,
-        matches: str,
-        per_member: bool,
-        actor: str,
-        new_budget: tuple[float, str] | None = None,
-    ) -> Future[None]: ...
-    def replace(
-        self,
-        scope_id: str,
-        new_scope_id: str,
-        budget_id: str,
-        matches: str,
-        per_member: bool,
-        actor: str,
-        budget_limit: tuple[float, str] | None = None,
-    ) -> Future[bool]: ...
-    def delete(self, scope_ids: Sequence[str]) -> Future[builtins.list[str]]: ...
-    def spend(
-        self,
-        start: str,
-        end: str,
-        *,
-        team_ids: Sequence[str] | None = None,
-        org_id: str | None = None,
-        user_ids: Sequence[str] | None = None,
-        ai_tools: Sequence[str] | None = None,
-        excluded_users: Sequence[str],
-        untagged: bool = False,
-    ) -> Future[builtins.list[str]]: ...
-
-@final
 class RustUserRepository:
     def __new__(cls, database: RustDatabase) -> RustUserRepository: ...
     def resolve(
@@ -2693,6 +2645,23 @@ class ModelCapacity:
         facts: Mapping[str, object],
         request: RequestRedis | None = None,
     ) -> Future[dict[str, object]]: ...
+    def reserve_turn(
+        self,
+        connection: ModelCapacityState,
+        key: Mapping[str, object],
+        model: str,
+        turn: str,
+        history_tokens: int,
+        call_type: str | None,
+        facts: Mapping[str, object],
+        request: RequestRedis | None = None,
+    ) -> Future[dict[str, object]]: ...
+    def refund_turn(
+        self,
+        connection: ModelCapacityState,
+        turn: str,
+        request: RequestRedis | None = None,
+    ) -> Future[dict[str, object]]: ...
     def charge_turn(
         self,
         connection: ModelCapacityState | None,
@@ -2883,7 +2852,6 @@ __all__ = [
     "RustAuthStep",
     "RustBridgeDeclined",
     "RustBudgetRepository",
-    "RustBudgetScopeRepository",
     "RustCacheInvalidation",
     "RustCallContext",
     "RustClaimIdentity",
@@ -2960,11 +2928,6 @@ __all__ = [
     "billable_route_passthrough_prefixes",
     "billable_service_tier",
     "budget_check_decision",
-    "budget_scope_ai_tool_id",
-    "budget_scope_counters",
-    "budget_scope_match",
-    "budget_scope_valid_duration",
-    "budget_scope_window",
     "bundled_model_cost_map",
     "classify_billable_route",
     "claude_code_listed_id",
@@ -3175,6 +3138,9 @@ class _PreRouteStep(_Step):
     model: str
     fallback_depth: int
     retry: int
+    excluded_ids: list[str]
+    skipped_ids: list[str]
+    target_order: int | None
 
 # One deployment's per-minute usage counters: `model` is the model its usage is counted under,
 # `minute` is `HH-MM` in UTC.
@@ -3491,6 +3457,7 @@ class RouterCoreHandle:
         usage_model: str | None = None,
         tracks_usage: bool | None = None,
         callbacks: Mapping[str, bool] | None = None,
+        cached_tokens: float = 0.0,
     ) -> RouterCall[_SuccessReportSteps]: ...
     # Count a success against any id, driven like `report_failure`; `done` carries `counted`.
     def count_success(
