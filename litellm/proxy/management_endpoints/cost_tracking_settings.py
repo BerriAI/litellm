@@ -29,6 +29,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 from litellm.proxy.management_endpoints.prompt_cache_prediction import router as prompt_cache_prediction_router
 from litellm.proxy.spend_tracking.customer_cost_margin import CUSTOMER_MARGIN_KEY, is_valid_customer_margin
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -575,6 +576,7 @@ async def update_block_requests_for_models_without_pricing(
 
 @router.post(
     "/cost/estimate",
+    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
     tags=["Cost Tracking"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=CostEstimateResponse,

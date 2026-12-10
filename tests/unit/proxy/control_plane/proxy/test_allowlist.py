@@ -1,192 +1,254 @@
-import importlib
 import re
 from typing import Final
 
 import pytest
-from fastapi import FastAPI, params
+from fastapi import APIRouter, FastAPI, params
 from fastapi.routing import APIRoute
 from starlette.routing import BaseRoute
 
-from litellm.proxy.control_plane.proxy.allowlist import UNCLASSIFIED, Allowed, Denied, decide
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane, include_router
+from litellm.proxy.control_plane.proxy.allowlist import (
+    NOT_SERVED,
+    Allowed,
+    Denied,
+    UnmarkedRoute,
+    compile_route_table,
+    decide,
+    load_route_table,
+    mounted_dataplane_routes,
+    route_table,
+    unmarked_routes,
+)
 
 
 @pytest.fixture(scope="module")
 def dataplane_routes() -> tuple[BaseRoute, ...]:
-    from litellm.proxy._lazy_features import LAZY_FEATURES
-    from litellm.proxy.proxy_server import app
-
-    lazy: Final = FastAPI()
-    for feature in LAZY_FEATURES:
-        feature.register_fn(lazy, importlib.import_module(feature.module_path))
-    return (*app.routes, *lazy.routes)
+    return mounted_dataplane_routes()
 
 
-def _concrete(route: BaseRoute) -> str:
-    template: Final[str] = getattr(route, "path")
-    return re.sub(r"\{[^}]+\}", "sample", template)
+def _api_routes(routes: tuple[BaseRoute, ...]) -> tuple[APIRoute, ...]:
+    return tuple(route for route in routes if isinstance(route, APIRoute))
 
 
-def _takes_multipart(route: BaseRoute) -> bool:
-    return isinstance(route, APIRoute) and any(
-        isinstance(field.field_info, (params.Form, params.File)) for field in route.dependant.body_params
-    )
+def _concrete(route: APIRoute) -> str:
+    return re.sub(r"\{[^}]+\}", "sample", route.path)
 
 
-def test_every_mounted_dataplane_route_is_allowed_or_denied_with_a_reason(
+def _allowed(route: APIRoute) -> bool:
+    return any(isinstance(decide(method, _concrete(route)), Allowed) for method in route.methods)
+
+
+def _takes_multipart(route: APIRoute) -> bool:
+    return any(isinstance(field.field_info, (params.Form, params.File)) for field in route.dependant.body_params)
+
+
+def _has_oauth_segment(route: APIRoute) -> bool:
+    return any(segment.lower().startswith("oauth") for segment in route.path.split("/"))
+
+
+def _dataplane(*routers: tuple[APIRouter, ControlPlaneAccess]) -> FastAPI:
+    app: Final = FastAPI()
+    for router, access in routers:
+        include_router(app, router, access)
+    return app
+
+
+def test_every_mounted_dataplane_route_declares_its_control_plane_access(
     dataplane_routes: tuple[BaseRoute, ...],
 ) -> None:
-    unclassified: Final = sorted(
-        {path for path in map(_concrete, dataplane_routes) if decide(path) == Denied(path, UNCLASSIFIED)}
+    assert unmarked_routes(dataplane_routes) == (), "declare control plane access on these routes"
+
+
+def test_committed_route_table_matches_the_routes_the_dataplane_mounts(dataplane_routes: tuple[BaseRoute, ...]) -> None:
+    assert load_route_table() == route_table(dataplane_routes), (
+        "regenerate it with python -m litellm.proxy.control_plane.proxy.allowlist"
     )
-    assert unclassified == [], f"classify these routes in the control plane allowlist: {unclassified}"
 
 
 def test_no_allowed_dataplane_route_needs_a_multipart_body(dataplane_routes: tuple[BaseRoute, ...]) -> None:
     multipart: Final = sorted(
-        {
-            path
-            for route in dataplane_routes
-            if _takes_multipart(route) and isinstance(decide(path := _concrete(route)), Allowed)
-        }
+        {route.path for route in _api_routes(dataplane_routes) if _takes_multipart(route) and _allowed(route)}
     )
-    assert multipart == [], f"the passthrough only forwards JSON bodies, deny these routes: {multipart}"
-
-
-def _has_oauth_segment(route: BaseRoute) -> bool:
-    template: Final[str] = getattr(route, "path")
-    return any(segment.lower().startswith("oauth") for segment in template.split("/"))
+    assert multipart == [], f"the passthrough only forwards JSON bodies, mark these routes file_upload: {multipart}"
 
 
 def test_no_allowed_dataplane_route_is_an_oauth_route(dataplane_routes: tuple[BaseRoute, ...]) -> None:
     oauth: Final = sorted(
-        {
-            path
-            for route in dataplane_routes
-            if _has_oauth_segment(route) and isinstance(decide(path := _concrete(route)), Allowed)
-        }
+        {route.path for route in _api_routes(dataplane_routes) if _has_oauth_segment(route) and _allowed(route)}
     )
-    assert oauth == [], f"OAuth routes never go through the control plane, deny these routes: {oauth}"
+    assert oauth == [], f"OAuth routes never go through the control plane, mark these routes auth: {oauth}"
+
+
+def test_a_new_route_is_reported_until_it_declares_access_and_then_follows_it() -> None:
+    widgets: Final = APIRouter()
+
+    @widgets.get("/widgets/{widget_id}")
+    def read_widget(widget_id: str) -> str:
+        return widget_id
+
+    unmarked: Final = FastAPI()
+    unmarked.include_router(widgets)
+    assert unmarked_routes(unmarked.routes) == (
+        UnmarkedRoute("/widgets/{widget_id}", f"{__name__}.{read_widget.__qualname__}"),
+    )
+
+    table: Final = compile_route_table(route_table(_dataplane((widgets, ControlPlaneAccess.MANAGEMENT)).routes))
+    assert decide("GET", "/widgets/w-1", table) == Allowed("/widgets/w-1")
+    assert decide("DELETE", "/widgets/w-1", table) == Denied("/widgets/w-1", NOT_SERVED)
+
+
+def test_a_route_that_declares_its_own_access_overrides_its_router() -> None:
+    widgets: Final = APIRouter()
+
+    @widgets.get("/widgets")
+    def list_widgets() -> list[str]:
+        return []
+
+    @widgets.post("/widgets/run", openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT))
+    def run_widget() -> str:
+        return "ran"
+
+    table: Final = compile_route_table(route_table(_dataplane((widgets, ControlPlaneAccess.MANAGEMENT)).routes))
+    assert decide("GET", "/widgets", table) == Allowed("/widgets")
+    decision: Final = decide("POST", "/widgets/run", table)
+    assert isinstance(decision, Denied) and "run models, guardrails or code" in decision.reason
+
+
+def test_a_literal_route_shadows_a_path_parameter_of_another_access() -> None:
+    management: Final = APIRouter()
+    oauth: Final = APIRouter()
+
+    @management.post("/guardrails/register")
+    def register_guardrail() -> str:
+        return "registered"
+
+    @oauth.post("/{server_name}/register")
+    def register_oauth_client(server_name: str) -> str:
+        return server_name
+
+    table: Final = compile_route_table(
+        route_table(_dataplane((oauth, ControlPlaneAccess.AUTH), (management, ControlPlaneAccess.MANAGEMENT)).routes)
+    )
+    assert decide("POST", "/guardrails/register", table) == Allowed("/guardrails/register")
+    decision: Final = decide("POST", "/github/register", table)
+    assert isinstance(decision, Denied) and "OAuth" in decision.reason
 
 
 @pytest.mark.parametrize(
-    "path",
+    ("method", "path"),
     [
-        "/credentials/by_name/oauth-provider",
-        "/v1/access_group",
-        "/v1/access_group/group-1",
-        "/v1/unified_access_group/group-1",
-        "/v1/model/deprecations",
-        "/v1/vector_store/list",
-        "/v1/agents/agent-1/kill_switch",
-        "/v1/tool/list",
-        "/v1/mcp/toolset/toolset-1",
-        "/v1/mcp/access_groups",
-        "/jwt/key/mapping/list",
-        "/policies/list",
-        "/policy/templates",
-        "/prompts/list",
-        "/search_tools/list",
-        "/project/new",
-        "/global/activity",
-        "/router/fields",
-        "/cache/settings",
-        "/update/default_team_settings",
-        "/get/default_team_settings",
-        "/alerts/monitoring",
-        "/skill-hub/skills",
-        "/guardrails/register",
+        ("GET", "/credentials/by_name/oauth-provider"),
+        ("GET", "/v1/access_group"),
+        ("GET", "/v1/access_group/group-1"),
+        ("GET", "/v1/unified_access_group/group-1"),
+        ("GET", "/v1/model/deprecations"),
+        ("GET", "/v1/vector_store/list"),
+        ("POST", "/v1/agents/agent-1/kill_switch"),
+        ("GET", "/v1/tool/list"),
+        ("GET", "/v1/mcp/toolset/toolset-1"),
+        ("GET", "/v1/mcp/access_groups"),
+        ("GET", "/jwt/key/mapping/list"),
+        ("GET", "/policies/list"),
+        ("GET", "/policy/templates"),
+        ("GET", "/prompts/list"),
+        ("GET", "/search_tools/list"),
+        ("POST", "/project/new"),
+        ("GET", "/global/activity"),
+        ("GET", "/router/fields"),
+        ("GET", "/cache/settings"),
+        ("PATCH", "/update/default_team_settings"),
+        ("GET", "/get/default_team_settings"),
+        ("GET", "/alerts/monitoring"),
+        ("GET", "/skill-hub/skills"),
+        ("POST", "/guardrails/register"),
+        ("POST", "/key/generate"),
+        ("GET", "key/list"),
+        ("POST", "/team/new"),
+        ("GET", "/user/info"),
+        ("GET", "/model/info"),
+        ("GET", "/v1/model/info"),
+        ("GET", "/model_group/info"),
+        ("GET", "/audit"),
+        ("GET", "/spend/logs"),
+        ("GET", "/router/settings"),
+        ("GET", "/v1/mcp/server"),
+        ("GET", "/v1/mcp/server/server-id"),
+        ("GET", "/health/readiness"),
+        ("GET", "/health/liveliness"),
+        ("GET", "/health/liveness"),
+        ("GET", "/health/latest"),
     ],
 )
-def test_management_families_the_dataplane_serves_are_allowed(path: str) -> None:
-    assert decide(path) == Allowed(path)
+def test_management_routes_the_dataplane_serves_are_allowed(method: str, path: str) -> None:
+    assert decide(method, path) == Allowed("/" + path.lstrip("/"))
 
 
 @pytest.mark.parametrize(
-    ("path", "fragment"),
+    ("method", "path", "fragment"),
     [
-        ("/github/mcp", "inference"),
-        ("/openai/v1/files", "inference"),
-        ("/github/authorize", "OAuth"),
-        ("/github/token", "OAuth"),
-        ("/v1/mcp/user-credentials", "per-user MCP credentials"),
-        ("/cache/settings/test", "connection tests"),
-        ("/config_overrides/hashicorp_vault/test_connection", "connection tests"),
-        ("/upload/logo", "multipart"),
-        ("/skill-hub/skills/my-skill/upload", "multipart"),
-        ("/prompts/test", "guardrail apply"),
-        ("/policy/templates/enrich", "AI helper"),
-        ("/policy/templates/enrich/stream", "AI helper"),
-        ("/policy/templates/suggest", "AI helper"),
-        ("/auto_router/test_routing", "AI helper"),
-        ("/guardrails/test_custom_code", "AI helper"),
-        ("/v1/mcp/oauth/token", "OAuth"),
-        ("/ui", "UI assets"),
-        ("/_next", "UI assets"),
-        ("/litellm-asset-prefix/_next", "UI assets"),
-        ("/scim/v2/Users", "SCIM"),
-        ("/lens/login", "Lens"),
-        ("/openapi.json", "UI assets"),
+        ("POST", "/v1/chat/completions", "inference"),
+        ("POST", "/chat/completions", "inference"),
+        ("POST", "/v1/embeddings", "inference"),
+        ("POST", "/v1/messages", "inference"),
+        ("POST", "/github/mcp", "inference"),
+        ("GET", "/openai/v1/files", "inference"),
+        ("GET", "/github/authorize", "OAuth"),
+        ("POST", "/github/token", "OAuth"),
+        ("POST", "/login", "auth bootstrap"),
+        ("GET", "/sso/key/generate", "auth bootstrap"),
+        ("POST", "/key/service-account/generate", "auth bootstrap"),
+        ("POST", "/key%2Fservice-account%2Fgenerate", "auth bootstrap"),
+        ("POST", "/key/service-account/generate/", "auth bootstrap"),
+        ("POST", "/v1/mcp/server/oauth/session", "OAuth"),
+        ("POST", "/v1/mcp/server/server-id/oauth-user-credential", "OAuth"),
+        ("GET", "/v1/mcp/server/server-id/oauth-user-credential/status", "OAuth"),
+        ("GET", "/v1/mcp/user-credentials", "per-user credentials"),
+        ("GET", "/config/yaml", "config"),
+        ("GET", "/health/drain", "lifecycle"),
+        ("GET", "/health/drain/", "lifecycle"),
+        ("GET", "/health", "health checks"),
+        ("GET", "/health/services", "health checks"),
+        ("GET", "/health/readiness/details", "health checks"),
+        ("POST", "/health/test_connection", "connection tests"),
+        ("POST", "/cache/settings/test", "connection tests"),
+        ("POST", "/config_overrides/hashicorp_vault/test_connection", "connection tests"),
+        ("POST", "/upload/logo", "multipart"),
+        ("PUT", "/skill-hub/skills/my-skill/upload", "multipart"),
+        ("POST", "/prompts/test", "run models, guardrails or code"),
+        ("POST", "/policy/templates/enrich", "run models, guardrails or code"),
+        ("POST", "/policy/templates/enrich/stream", "run models, guardrails or code"),
+        ("POST", "/policy/templates/suggest", "run models, guardrails or code"),
+        ("POST", "/auto_router/test_routing", "run models, guardrails or code"),
+        ("POST", "/guardrails/test_custom_code", "run models, guardrails or code"),
+        ("POST", "/guardrails/apply_guardrail", "run models, guardrails or code"),
+        ("GET", "/scim/v2/Users", "SCIM"),
+        ("GET", "/lens/login", "Lens"),
+        ("GET", "/", "UI assets"),
     ],
 )
-def test_route_families_that_stay_on_the_dataplane_are_denied_with_their_reason(path: str, fragment: str) -> None:
-    decision: Final = decide(path)
-    assert isinstance(decision, Denied), f"{path} was allowed"
+def test_routes_that_stay_on_the_dataplane_are_denied_with_their_reason(method: str, path: str, fragment: str) -> None:
+    decision: Final = decide(method, path)
+    assert isinstance(decision, Denied), f"{method} {path} was allowed"
     assert fragment in decision.reason
 
 
-def test_a_route_no_family_covers_is_denied_as_unclassified() -> None:
-    assert decide("/brand_new_admin/list") == Denied("/brand_new_admin/list", UNCLASSIFIED)
-
-
 @pytest.mark.parametrize(
-    "path",
+    ("method", "path"),
     [
-        "/key/generate",
-        "key/list",
-        "/team/new",
-        "/user/info",
-        "/model/info",
-        "/v1/model/info",
-        "/model_group/info",
-        "/management/v1/keys",
-        "/audit",
-        "/spend/logs",
-        "/router/settings",
+        ("GET", "/brand_new_admin/list"),
+        ("GET", "/ui"),
+        ("GET", "/_next/static/app.js"),
+        ("GET", "/openapi.json"),
+        ("DELETE", "/key/list"),
+        ("GET", "/credentialsx"),
+        ("GET", "/auditor/logs"),
+        ("GET", "/router_settings"),
+        ("GET", "/healthz"),
+        ("GET", "/v1/mcp/oauth/token"),
     ],
 )
-def test_management_routes_are_allowed_with_a_normalised_leading_slash(path: str) -> None:
-    assert decide(path) == Allowed("/" + path.lstrip("/"))
-
-
-@pytest.mark.parametrize(
-    ("path", "fragment"),
-    [
-        ("/v1/chat/completions", "inference"),
-        ("/chat/completions", "inference"),
-        ("/v1/embeddings", "inference"),
-        ("/v1/messages", "inference"),
-        ("/v1/mcp/server/oauth/client/register", "OAuth"),
-        ("/v1/mcp/server/oauth/client/callback", "OAuth"),
-        ("/guardrails/apply_guardrail", "guardrail apply"),
-        ("/guardrails/apply_guardrail/123", "guardrail apply"),
-        ("/mcp/tools/call", "inference"),
-        ("/login", "auth bootstrap"),
-        ("/sso/key/generate", "auth bootstrap"),
-        ("/key/service-account/generate", "auth bootstrap"),
-        ("/key%2Fservice-account%2Fgenerate", "auth bootstrap"),
-        ("/key/service-account/generate/", "auth bootstrap"),
-        ("/key/service-account/generate%2F", "auth bootstrap"),
-        ("/config/yaml", "config"),
-        ("/key/../config/yaml", "traversal"),
-        ("/key//info", "traversal"),
-        ("/health/drain", "lifecycle"),
-        ("/health/drain/", "lifecycle"),
-    ],
-)
-def test_inference_auth_and_traversal_are_denied(path: str, fragment: str) -> None:
-    decision: Final = decide(path)
-    assert isinstance(decision, Denied), f"{path} was allowed"
-    assert fragment in decision.reason
+def test_a_method_and_path_the_dataplane_does_not_serve_is_denied(method: str, path: str) -> None:
+    assert decide(method, path) == Denied(path, NOT_SERVED)
 
 
 @pytest.mark.parametrize(
@@ -200,90 +262,24 @@ def test_inference_auth_and_traversal_are_denied(path: str, fragment: str) -> No
         "/key/list/.",
         "/key/list/..",
         "/key/\\../login",
-        "/credentialsx",
-        "/auditor/logs",
-        "/router_settings",
-        "/healthz",
-        "/settings_export",
+        "/key/../config/yaml",
     ],
 )
-def test_encoded_dotted_or_boundary_breaking_paths_are_denied(path: str) -> None:
-    assert isinstance(decide(path), Denied), path
-
-
-@pytest.mark.parametrize("path", ["/credentials", "/credentials/by_name/x", "/audit", "/audit/1", "/settings"])
-def test_bare_management_routes_match_only_on_a_route_boundary(path: str) -> None:
-    assert decide(path) == Allowed(path)
-
-
-@pytest.mark.parametrize("path", ["/health/readiness", "/health/liveliness", "/health/liveness", "/health/latest"])
-def test_safe_health_routes_are_allowed(path: str) -> None:
-    assert decide(path) == Allowed(path)
-
-
-@pytest.mark.parametrize("version", ["", "/v1", "/v2", "/v12"])
-@pytest.mark.parametrize(
-    ("route", "fragment"),
-    [("/key/service-account/generate", "auth bootstrap"), ("/guardrails/apply_guardrail", "guardrail apply")],
-)
-@pytest.mark.parametrize("suffix", ["", "/", "/child"])
-def test_versioned_bootstrap_and_guardrail_routes_are_always_denied(
-    version: str, route: str, fragment: str, suffix: str
-) -> None:
-    decision: Final = decide(version + route + suffix)
-    assert isinstance(decision, Denied)
-    assert fragment in decision.reason
-
-
-@pytest.mark.parametrize(
-    "route",
-    [
-        "oauth/session",
-        "oauth/server-id/authorize",
-        "oauth/server-id/token",
-        "oauth/server-id/register",
-        "server-id/oauth-user-credential",
-        "server-id/oauth-user-credential/status",
-        "oauth2/client/register",
-        "server-id/OAUTH-user-credential",
-        "OaUtH2/client/token",
-    ],
-)
-def test_mcp_oauth_prefixed_segments_cannot_forward_credentials(route: str) -> None:
-    decision: Final = decide("/v1/mcp/server/" + route)
-    assert isinstance(decision, Denied)
-    assert "OAuth" in decision.reason
-
-
-@pytest.mark.parametrize("route", ["list", "new", "server-id", "server-id/health"])
-def test_mcp_management_without_oauth_segments_remains_allowed(route: str) -> None:
-    path: Final = "/v1/mcp/server/" + route
-    assert decide(path) == Allowed(path)
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/health",
-        "/health/services",
-        "/health/test_connection",
-        "/health/readiness/details",
-        "/health/liveness/details",
-    ],
-)
-def test_health_routes_that_probe_or_expose_details_are_denied(path: str) -> None:
-    assert isinstance(decide(path), Denied)
+def test_encoded_or_dotted_paths_are_denied(path: str) -> None:
+    decision: Final = decide("GET", path)
+    assert isinstance(decision, Denied) and decision.reason != NOT_SERVED, path
 
 
 def test_decided_path_is_the_decoded_path_the_dataplane_will_receive() -> None:
-    assert decide("key/info%3Fx") == Denied("/key/info%3Fx", "encoded or reserved path characters are not allowed")
-    assert decide("/team/my%20team/info") == Allowed("/team/my team/info")
+    assert decide("GET", "key/info%3Fx") == Denied(
+        "/key/info%3Fx", "encoded or reserved path characters are not allowed"
+    )
+    assert decide("POST", "/team/my%20team/info") == Denied("/team/my team/info", NOT_SERVED)
+    assert decide("GET", "/v1/access_group/my%20group") == Allowed("/v1/access_group/my group")
 
 
 def test_single_trailing_slash_is_removed_without_allowing_empty_segments() -> None:
-    root: Final = decide("/")
-    assert isinstance(root, Denied) and "UI assets" in root.reason
-    assert decide("key/list/") == Allowed("/key/list")
-    assert isinstance(decide("//x"), Denied)
-    assert isinstance(decide("/a//b"), Denied)
-    assert isinstance(decide("/key/list//"), Denied)
+    assert decide("GET", "key/list/") == Allowed("/key/list")
+    assert isinstance(decide("GET", "//x"), Denied)
+    assert isinstance(decide("GET", "/a//b"), Denied)
+    assert isinstance(decide("GET", "/key/list//"), Denied)

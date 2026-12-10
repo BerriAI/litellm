@@ -19,6 +19,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.models.skills import LiteLLM_SkillsTable
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
 from litellm.proxy.discovery_endpoints.agent_skills_archive import SkillArchive, build_skill_archive
 from litellm.types.proxy.discovery_endpoints.agent_skills_endpoints import (
@@ -117,6 +118,7 @@ async def agent_skills_index(
 
 @router.get(
     "/v1/skills/{skill_id}/archive",
+    openapi_extra=control_plane(ControlPlaneAccess.INFERENCE),
     dependencies=(Depends(ensure_index_enabled),),
     response_class=ZipArchiveResponse,
 )

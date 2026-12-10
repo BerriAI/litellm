@@ -72,6 +72,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     requestable_alias_names,
 )
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 from litellm.proxy.db.db_lookup_gate import db_lookup_stall_tracker
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.db.health_check_latest import (
@@ -1837,7 +1838,12 @@ async def health_check_history_endpoint(
         )
 
 
-@router.get("/health/latest", tags=["health"], dependencies=[Depends(user_api_key_auth)])
+@router.get(
+    "/health/latest",
+    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    tags=["health"],
+    dependencies=[Depends(user_api_key_auth)],
+)
 async def latest_health_checks_endpoint(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
@@ -2050,11 +2056,13 @@ async def _database_status(database: Database) -> Literal["connected", "disconne
 
 @router.get(
     "/settings",
+    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )
 @router.get(
     "/active/callbacks",
+    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -2359,6 +2367,7 @@ async def _resolve_public_readiness_db(database: Database | None, response: Resp
 
 @router.get(
     "/health/readiness",
+    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
     tags=["health"],
 )
 async def health_readiness(response: Response, database: DatabaseDep):
@@ -2418,6 +2427,7 @@ async def health_backlog():
 
 @router.get(
     "/health/drain",
+    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
     tags=["health"],
 )
 async def health_drain(request: Request):
@@ -2465,11 +2475,17 @@ async def health_drain(request: Request):
 
 
 @router.get(
-    "/health/liveliness",  # Historical LiteLLM name; doesn't match k8s terminology but kept for backwards compatibility
+    "/health/liveliness",
+    openapi_extra=control_plane(
+        ControlPlaneAccess.MANAGEMENT
+    ),  # Historical LiteLLM name; doesn't match k8s terminology but kept for backwards compatibility
     tags=["health"],
 )
 @router.get(
-    "/health/liveness",  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
+    "/health/liveness",
+    openapi_extra=control_plane(
+        ControlPlaneAccess.MANAGEMENT
+    ),  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
     tags=["health"],
 )
 async def health_liveliness(response: Response):
@@ -2487,6 +2503,7 @@ async def health_liveliness(response: Response):
 
 @router.options(
     "/health/readiness",
+    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
     tags=["health"],
 )
 async def health_readiness_options():
@@ -2503,10 +2520,14 @@ async def health_readiness_options():
 
 @router.options(
     "/health/liveliness",
+    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
     tags=["health"],
 )
 @router.options(
-    "/health/liveness",  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
+    "/health/liveness",
+    openapi_extra=control_plane(
+        ControlPlaneAccess.MANAGEMENT
+    ),  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
     tags=["health"],
 )
 async def health_liveliness_options():
@@ -2523,6 +2544,7 @@ async def health_liveliness_options():
 
 @router.post(
     "/health/test_connection",
+    openapi_extra=control_plane(ControlPlaneAccess.CONNECTION_TEST),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )

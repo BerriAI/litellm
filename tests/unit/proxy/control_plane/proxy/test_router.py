@@ -108,14 +108,14 @@ def test_writes_need_proxy_write_go_out_once_and_are_audited() -> None:
     assert transport.writes == [("POST", f"{EU}/key/generate", {"key_alias": "x"})]
     forwarded_headers: Final = transport.calls[0][2]
     assert forwarded_headers is not None and forwarded_headers["X-LiteLLM-Impersonate-User"] == "alice"
-    timed_out: Final = client.patch("/api/v1/dataplanes/eu/proxy/team/update", json={"team_id": "t"}, headers=editor)
+    timed_out: Final = client.post("/api/v1/dataplanes/eu/proxy/team/update", json={"team_id": "t"}, headers=editor)
     assert timed_out.status_code == 502 and "1 attempt" in timed_out.json()["detail"]
-    failed: Final = client.delete("/api/v1/dataplanes/eu/proxy/key/delete", headers=editor)
+    failed: Final = client.post("/api/v1/dataplanes/eu/proxy/key/delete", json={"keys": ["k"]}, headers=editor)
     assert (failed.status_code, failed.json()) == (400, {"error": {"message": "no such key"}})
     trail: Final = client.get("/api/v1/audit?dataplane=eu", headers=minter.headers(role="admin")).json()["items"]
     assert [(e["method"], e["path"], e["decision"], e["status"]) for e in trail] == [
-        ("DELETE", "/key/delete", "allowed", 400),
-        ("PATCH", "/team/update", "unreachable", None),
+        ("POST", "/key/delete", "allowed", 400),
+        ("POST", "/team/update", "unreachable", None),
         ("POST", "/key/generate", "allowed", 200),
         ("POST", "/key/generate", "denied", 403),
     ]
@@ -192,11 +192,11 @@ def test_audit_reads_are_clamped_to_the_callers_dataplane_binding() -> None:
 
 def test_a_redirecting_dataplane_is_a_502_and_the_redirect_is_never_followed() -> None:
     client, transport, minter = rig(
-        {f"{EU}/v1/mcp/server/tools/call": [httpx.Response(302, headers={"Location": "http://127.0.0.1:9/"})]}
+        {f"{EU}/v1/mcp/server": [httpx.Response(302, headers={"Location": "http://127.0.0.1:9/"})]}
     )
-    reply: Final = client.get("/api/v1/dataplanes/eu/proxy/v1/mcp/server/tools/call", headers=minter.headers("eu"))
+    reply: Final = client.get("/api/v1/dataplanes/eu/proxy/v1/mcp/server", headers=minter.headers("eu"))
     assert reply.status_code == 502 and "redirect" in reply.json()["detail"]
-    assert [url for url, _, _ in transport.calls] == [f"{EU}/v1/mcp/server/tools/call"]
+    assert [url for url, _, _ in transport.calls] == [f"{EU}/v1/mcp/server"]
     trail: Final = client.get("/api/v1/audit", headers=minter.headers(role="admin")).json()["items"]
     assert (trail[0]["decision"], trail[0]["status"]) == ("denied", 302)
 
@@ -231,11 +231,11 @@ def test_non_json_management_replies_preserve_the_body_and_headers() -> None:
             "Content-Disposition": 'attachment; filename="users.csv"',
             "Cache-Control": "private, max-age=0",
         },
-        request=httpx.Request("GET", f"{EU}/user/export"),
+        request=httpx.Request("GET", f"{EU}/user/list"),
     )
-    client, _, minter = rig({f"{EU}/user/export": [reply]})
+    client, _, minter = rig({f"{EU}/user/list": [reply]})
 
-    response: Final = client.get("/api/v1/dataplanes/eu/proxy/user/export", headers=minter.headers("eu"))
+    response: Final = client.get("/api/v1/dataplanes/eu/proxy/user/list", headers=minter.headers("eu"))
 
     assert response.status_code == 200
     assert response.content == content
@@ -250,11 +250,11 @@ def test_empty_management_replies_without_content_type_preserve_status_and_heade
         202,
         content=b"",
         headers={"Cache-Control": "private, max-age=0"},
-        request=httpx.Request("GET", f"{EU}/user/export"),
+        request=httpx.Request("GET", f"{EU}/user/list"),
     )
-    client, _, minter = rig({f"{EU}/user/export": [reply]})
+    client, _, minter = rig({f"{EU}/user/list": [reply]})
 
-    response: Final = client.get("/api/v1/dataplanes/eu/proxy/user/export", headers=minter.headers("eu"))
+    response: Final = client.get("/api/v1/dataplanes/eu/proxy/user/list", headers=minter.headers("eu"))
 
     assert (response.status_code, response.content) == (202, b"")
     assert response.headers["cache-control"] == "private, max-age=0"
@@ -266,11 +266,11 @@ def test_empty_json_management_reply_preserves_empty_body_and_content_type() -> 
         200,
         content=b"",
         headers={"Content-Type": "application/json"},
-        request=httpx.Request("GET", f"{EU}/user/export"),
+        request=httpx.Request("GET", f"{EU}/user/list"),
     )
-    client, _, minter = rig({f"{EU}/user/export": [reply]})
+    client, _, minter = rig({f"{EU}/user/list": [reply]})
 
-    response: Final = client.get("/api/v1/dataplanes/eu/proxy/user/export", headers=minter.headers("eu"))
+    response: Final = client.get("/api/v1/dataplanes/eu/proxy/user/list", headers=minter.headers("eu"))
 
     assert (response.status_code, response.content, response.headers["content-type"]) == (
         200,
@@ -285,11 +285,11 @@ def test_invalid_json_management_reply_preserves_exact_body_and_content_type() -
         200,
         content=content,
         headers={"Content-Type": "application/json"},
-        request=httpx.Request("GET", f"{EU}/user/export"),
+        request=httpx.Request("GET", f"{EU}/user/list"),
     )
-    client, _, minter = rig({f"{EU}/user/export": [reply]})
+    client, _, minter = rig({f"{EU}/user/list": [reply]})
 
-    response: Final = client.get("/api/v1/dataplanes/eu/proxy/user/export", headers=minter.headers("eu"))
+    response: Final = client.get("/api/v1/dataplanes/eu/proxy/user/list", headers=minter.headers("eu"))
 
     assert (response.status_code, response.content, response.headers["content-type"]) == (
         200,
@@ -318,11 +318,11 @@ def test_json_management_replies_forward_content_disposition() -> None:
         200,
         json={"users": []},
         headers={"Content-Disposition": 'attachment; filename="users.json"'},
-        request=httpx.Request("GET", f"{EU}/user/export"),
+        request=httpx.Request("GET", f"{EU}/user/list"),
     )
-    client, _, minter = rig({f"{EU}/user/export": [reply]})
+    client, _, minter = rig({f"{EU}/user/list": [reply]})
 
-    response: Final = client.get("/api/v1/dataplanes/eu/proxy/user/export", headers=minter.headers("eu"))
+    response: Final = client.get("/api/v1/dataplanes/eu/proxy/user/list", headers=minter.headers("eu"))
 
     assert response.json() == {"users": []}
     assert response.headers["content-disposition"] == 'attachment; filename="users.json"'
@@ -343,7 +343,11 @@ def test_head_is_forwarded_as_a_read_and_returns_no_body() -> None:
 def test_guardrail_apply_is_denied_even_under_a_management_prefix() -> None:
     client, transport, minter = rig({})
 
-    reply: Final = client.get("/api/v1/dataplanes/eu/proxy/guardrails/apply_guardrail", headers=minter.headers("eu"))
+    reply: Final = client.post(
+        "/api/v1/dataplanes/eu/proxy/guardrails/apply_guardrail",
+        json={},
+        headers=minter.headers("eu", role=EDITOR_ROLE),
+    )
 
     assert reply.status_code == 403 and "guardrail apply" in reply.json()["detail"]
     assert transport.calls == []

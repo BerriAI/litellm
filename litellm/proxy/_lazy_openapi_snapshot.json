@@ -1671,7 +1671,8 @@
           "summary": "List Access Groups",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/access_group/new": {
@@ -1718,7 +1719,8 @@
           "summary": "Create Model Group",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/access_group/{access_group}/budget": {
@@ -1766,7 +1768,8 @@
           "summary": "Delete Access Group Budget",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         },
         "get": {
           "description": "Get the shared budget of an access group, and the spend drawn against it.\n\nExample:\n```bash\ncurl -X GET 'http://localhost:4000/access_group/production-models/budget' \\\n  -H \"Authorization: Bearer $LITELLM_MASTER_KEY\"\n```\n\nParameters:\n- access_group: str - The access group name (URL path parameter)\n\nReturns:\n- AccessGroupBudgetResponse; budget is null when the group has no budget set\n\nRaises:\n- HTTPException 404: If access group not found",
@@ -1812,7 +1815,8 @@
           "summary": "Get Access Group Budget",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         },
         "put": {
           "description": "Set or replace the shared budget of an access group. Idempotent.\n\nEvery key that can reach a model in the group draws from this one budget.\n\nExample:\n```bash\ncurl -X PUT 'http://localhost:4000/access_group/production-models/budget' \\\n  -H \"Authorization: Bearer $LITELLM_MASTER_KEY\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\n    \"max_budget\": 100.0,\n    \"budget_duration\": \"30d\"\n  }'\n```\n\nParameters:\n- access_group: str - The access group name (URL path parameter)\n- max_budget: Optional[float] - Requests fail once the group's shared spend exceeds this\n- soft_budget: Optional[float] - Fires an alert when reached; requests still succeed\n- budget_duration: Optional[str] - Frequency of resetting the group's spend (e.g. '30d')\n- budget_id: Optional[str] - Link an existing budget instead of creating one\n\nReturns:\n- AccessGroupBudgetResponse with the stored budget and current spend\n\nRaises:\n- HTTPException 400: If no budget field is given, or budget_duration cannot be parsed\n- HTTPException 404: If access group not found",
@@ -1868,7 +1872,8 @@
           "summary": "Set Access Group Budget",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/access_group/{access_group}/delete": {
@@ -1916,7 +1921,8 @@
           "summary": "Delete Access Group",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/access_group/{access_group}/info": {
@@ -1964,7 +1970,8 @@
           "summary": "Get Access Group Info",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/access_group/{access_group}/update": {
@@ -2022,7 +2029,8 @@
           "summary": "Update Access Group",
           "tags": [
             "access_groups"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/v1/access_group": {
@@ -5482,7 +5490,8 @@
           "summary": "Get Agent Daily Activity Aggregated",
           "tags": [
             "agents"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/agent/daily/activity/aggregated/keys": {
@@ -5655,7 +5664,8 @@
           "summary": "Get Agent Daily Activity Aggregated Keys",
           "tags": [
             "agents"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/agent/daily/activity/aggregated/model_top_keys": {
@@ -5837,7 +5847,8 @@
           "summary": "Get Agent Daily Activity Model Top Keys",
           "tags": [
             "agents"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/agent/daily/activity/aggregated/search": {
@@ -6009,7 +6020,8 @@
           "summary": "Get Agent Daily Activity Aggregated Search",
           "tags": [
             "agents"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/agent/daily/activity/export": {
@@ -6202,7 +6214,8 @@
           "summary": "Get Agent Daily Activity Export",
           "tags": [
             "agents"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/v1/agents": {
@@ -7696,7 +7709,8 @@
           "summary": "Agent Skills Archive",
           "tags": [
             "anthropic_skills"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       }
     }
@@ -8934,7 +8948,8 @@
           "summary": "Get Marketplace",
           "tags": [
             "claude_code_marketplace"
-          ]
+          ],
+          "x-litellm-control-plane": "public"
         }
       },
       "/claude-code/plugins": {
@@ -9075,7 +9090,8 @@
           "summary": "Upload Plugin",
           "tags": [
             "claude_code_marketplace"
-          ]
+          ],
+          "x-litellm-control-plane": "file_upload"
         }
       },
       "/claude-code/plugins/{plugin_name}": {
@@ -10992,7 +11008,8 @@
           "summary": "Test Cyberark Connection",
           "tags": [
             "config_overrides"
-          ]
+          ],
+          "x-litellm-control-plane": "connection_test"
         }
       },
       "/config_overrides/hashicorp_vault": {
@@ -11160,7 +11177,8 @@
           "summary": "Test Hashicorp Vault Connection",
           "tags": [
             "config_overrides"
-          ]
+          ],
+          "x-litellm-control-plane": "connection_test"
         }
       }
     }
@@ -23251,7 +23269,8 @@
           "summary": "Apply Guardrail",
           "tags": [
             "guardrails"
-          ]
+          ],
+          "x-litellm-control-plane": "runs_caller_input"
         }
       },
       "/guardrails": {
@@ -23360,7 +23379,8 @@
           "summary": "Apply Guardrail",
           "tags": [
             "guardrails"
-          ]
+          ],
+          "x-litellm-control-plane": "runs_caller_input"
         }
       },
       "/guardrails/list": {
@@ -23708,7 +23728,8 @@
           "summary": "Test Custom Code Guardrail",
           "tags": [
             "guardrails"
-          ]
+          ],
+          "x-litellm-control-plane": "runs_caller_input"
         }
       },
       "/guardrails/ui/add_guardrail_settings": {
@@ -34565,7 +34586,8 @@
           "summary": "Cursor Chat Completions",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/cursor/models": {
@@ -34590,7 +34612,8 @@
           "summary": "Cursor Model List",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/cursor/v1/models": {
@@ -34615,7 +34638,8 @@
           "summary": "Cursor Model List",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/cursor/{endpoint}": {
@@ -36822,7 +36846,8 @@
           "summary": "Chat Completion",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openai/deployments/{model}/completions": {
@@ -36875,7 +36900,8 @@
           "summary": "Completion",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openai/deployments/{model}/embeddings": {
@@ -36928,7 +36954,8 @@
           "summary": "Embeddings",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openai/deployments/{model}/images/edits": {
@@ -36990,7 +37017,8 @@
           "summary": "Image Edit Api",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openai/deployments/{model}/images/generations": {
@@ -37042,7 +37070,8 @@
           "summary": "Image Generation",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openai/v1/realtime/calls": {
@@ -37149,7 +37178,8 @@
           "summary": "Responses Api",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openai/v1/responses/compact": {
@@ -37174,7 +37204,8 @@
           "summary": "Compact Response",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openai/v1/responses/input_tokens": {
@@ -37199,7 +37230,8 @@
           "summary": "Responses Input Tokens",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openai/v1/responses/{response_id}": {
@@ -37247,7 +37279,8 @@
           "summary": "Delete Response",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "get": {
           "description": "Get a response by ID.\n\nSupports both:\n- Polling IDs (litellm_poll_*): Returns cumulative cached content from background responses\n- Provider response IDs: Passes through to provider API\n\nFollows the OpenAI Responses API spec: https://platform.openai.com/docs/api-reference/responses/get\n\n```bash\n# Get polling response\ncurl -X GET http://localhost:4000/v1/responses/litellm_poll_abc123     -H \"Authorization: Bearer $LITELLM_MASTER_KEY\"\n\n# Get provider response\ncurl -X GET http://localhost:4000/v1/responses/resp_abc123     -H \"Authorization: Bearer $LITELLM_MASTER_KEY\"\n\n# Resume a background response's event stream after sequence number 7\ncurl -N \"http://localhost:4000/v1/responses/resp_abc123?stream=true&starting_after=7\"     -H \"Authorization: Bearer $LITELLM_MASTER_KEY\"\n```",
@@ -37339,7 +37372,8 @@
           "summary": "Get Response",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openai/v1/responses/{response_id}/cancel": {
@@ -37385,7 +37419,8 @@
           "summary": "Cancel Response",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openai/v1/responses/{response_id}/input_items": {
@@ -37488,7 +37523,8 @@
           "summary": "Get Response Input Items",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openai/{endpoint}": {
@@ -37756,7 +37792,8 @@
           "summary": "Openai Passthrough Route",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "get": {
           "description": "Dedicated pass-through to the OpenAI API with no overlap with LiteLLM's native\nimplementations (e.g. the Responses API at /v1/responses).\n\nExamples:\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -37800,7 +37837,8 @@
           "summary": "Openai Passthrough Route",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "patch": {
           "description": "Dedicated pass-through to the OpenAI API with no overlap with LiteLLM's native\nimplementations (e.g. the Responses API at /v1/responses).\n\nExamples:\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -37844,7 +37882,8 @@
           "summary": "Openai Passthrough Route",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "post": {
           "description": "Dedicated pass-through to the OpenAI API with no overlap with LiteLLM's native\nimplementations (e.g. the Responses API at /v1/responses).\n\nExamples:\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -37888,7 +37927,8 @@
           "summary": "Openai Passthrough Route",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "put": {
           "description": "Dedicated pass-through to the OpenAI API with no overlap with LiteLLM's native\nimplementations (e.g. the Responses API at /v1/responses).\n\nExamples:\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -37932,7 +37972,8 @@
           "summary": "Openai Passthrough Route",
           "tags": [
             "llm_passthrough"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/openrouter/{endpoint}": {
@@ -40591,7 +40632,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "get": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40609,7 +40651,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "head": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40627,7 +40670,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "options": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40645,7 +40689,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "patch": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40663,7 +40708,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "post": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40681,7 +40727,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "put": {
           "description": "Serve the aggregate MCP endpoint on the bare ``/mcp`` spelling: the\n``/mcp`` mount cannot match its bare prefix, and the resulting 307 breaks\nMCP clients behind TLS-terminating proxies.",
@@ -40699,7 +40746,8 @@
           "summary": "Aggregate Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/mcp-rest/test/connection": {
@@ -40941,7 +40989,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "get": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -40959,7 +41008,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "head": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -40977,7 +41027,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "options": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -40995,7 +41046,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "patch": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -41013,7 +41065,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "post": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -41031,7 +41084,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "put": {
           "description": "Serve the fixed three-tool MCP proxy surface.",
@@ -41049,7 +41103,8 @@
           "summary": "Proxy Mcp Route",
           "tags": [
             "mcp_app"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       }
     }
@@ -44580,7 +44635,8 @@
           "summary": "Get Callback Configs",
           "tags": [
             "mcp_discoverable"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/callbacks/list": {
@@ -44607,7 +44663,8 @@
           "summary": "List Callbacks",
           "tags": [
             "mcp_discoverable"
-          ]
+          ],
+          "x-litellm-control-plane": "management"
         }
       },
       "/guardrails/register": {
@@ -49033,7 +49090,8 @@
           "summary": "Get Client Ip",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-control-plane": "dataplane_local"
         }
       },
       "/v1/mcp/openapi-registry": {
@@ -49481,7 +49539,8 @@
           "summary": "Add Session Mcp Server",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-control-plane": "auth"
         }
       },
       "/v1/mcp/server/register": {
@@ -49790,7 +49849,8 @@
           "summary": "Delete Mcp Oauth User Credential",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-control-plane": "auth"
         },
         "post": {
           "description": "Store the calling user's OAuth2 token for an OpenAPI MCP server",
@@ -49846,7 +49906,8 @@
           "summary": "Store Mcp Oauth User Credential",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-control-plane": "auth"
         }
       },
       "/v1/mcp/server/{server_id}/oauth-user-credential/status": {
@@ -49894,7 +49955,8 @@
           "summary": "Get Mcp Oauth User Credential Status",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-control-plane": "auth"
         }
       },
       "/v1/mcp/server/{server_id}/pin": {
@@ -50784,7 +50846,8 @@
           "summary": "List Mcp User Credentials",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-control-plane": "user_credentials"
         }
       },
       "/v1/mcp/user-env-vars/status": {
@@ -50815,7 +50878,8 @@
           "summary": "List Mcp User Env Var Status",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-control-plane": "user_credentials"
         }
       }
     }
@@ -54502,7 +54566,8 @@
           "summary": "Enrich Policy Template",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-control-plane": "runs_caller_input"
         }
       },
       "/policy/templates/enrich/stream": {
@@ -54547,7 +54612,8 @@
           "summary": "Enrich Policy Template Stream",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-control-plane": "runs_caller_input"
         }
       },
       "/policy/templates/suggest": {
@@ -54596,7 +54662,8 @@
           "summary": "Suggest Policy Templates",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-control-plane": "runs_caller_input"
         }
       },
       "/policy/templates/test": {
@@ -54643,7 +54710,8 @@
           "summary": "Test Policy Template",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-control-plane": "runs_caller_input"
         }
       },
       "/policy/test": {
@@ -54690,7 +54758,8 @@
           "summary": "Test Policy Matching",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-control-plane": "runs_caller_input"
         }
       },
       "/policy/validate": {
@@ -54782,7 +54851,8 @@
           "summary": "Test Policies And Guardrails",
           "tags": [
             "policies"
-          ]
+          ],
+          "x-litellm-control-plane": "dataplane_local"
         }
       }
     }
@@ -56654,7 +56724,8 @@
           "summary": "Test Pipeline",
           "tags": [
             "policy_engine"
-          ]
+          ],
+          "x-litellm-control-plane": "runs_caller_input"
         }
       },
       "/policies/usage/overview": {
@@ -58014,7 +58085,8 @@
           "summary": "Test Prompt",
           "tags": [
             "prompts"
-          ]
+          ],
+          "x-litellm-control-plane": "runs_caller_input"
         }
       },
       "/prompts/{prompt_id}": {
@@ -58439,7 +58511,8 @@
           "summary": "Convert Prompt File To Json",
           "tags": [
             "prompts"
-          ]
+          ],
+          "x-litellm-control-plane": "dataplane_local"
         }
       }
     }
@@ -62365,7 +62438,8 @@
           "summary": "Test Search Tool Connection",
           "tags": [
             "search_tools"
-          ]
+          ],
+          "x-litellm-control-plane": "connection_test"
         }
       },
       "/search_tools/ui/available_providers": {
@@ -64835,7 +64909,8 @@
           "summary": "Scan Draft Skill",
           "tags": [
             "skill_hub"
-          ]
+          ],
+          "x-litellm-control-plane": "file_upload"
         }
       },
       "/skill-hub/skills/upload": {
@@ -64890,7 +64965,8 @@
           "summary": "Upload Skill",
           "tags": [
             "skill_hub"
-          ]
+          ],
+          "x-litellm-control-plane": "file_upload"
         }
       },
       "/skill-hub/skills/{name}": {
@@ -65384,7 +65460,8 @@
           "summary": "Replace Skill Archive",
           "tags": [
             "skill_hub"
-          ]
+          ],
+          "x-litellm-control-plane": "file_upload"
         }
       },
       "/skill-hub/skills/{name}/versions": {
@@ -66254,7 +66331,8 @@
           "summary": "Edit Submission Archive",
           "tags": [
             "skill_hub"
-          ]
+          ],
+          "x-litellm-control-plane": "file_upload"
         }
       },
       "/skill-hub/submissions/{submission_id}/withdraw": {
@@ -67141,7 +67219,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "get": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -67180,7 +67259,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "head": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -67219,7 +67299,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "options": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -67258,7 +67339,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "patch": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -67297,7 +67379,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "post": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -67336,7 +67419,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         },
         "put": {
           "description": "Namespace a toolset as its own MCP endpoint.\n\nConnecting to /toolset/<name>/mcp exposes exactly the tools defined in\nthe toolset. Access is enforced: API keys other than an admin's key with no\nteam must hold the toolset through one of their grant sources, or the\nrequest will be rejected with a 403.",
@@ -67375,7 +67459,8 @@
           "summary": "Toolset Mcp Route",
           "tags": [
             "tools"
-          ]
+          ],
+          "x-litellm-control-plane": "inference"
         }
       },
       "/v1/tool/list": {

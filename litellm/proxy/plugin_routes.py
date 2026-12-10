@@ -46,6 +46,7 @@ from litellm.proxy._types import PluginConfig, SpecialHeaders, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import derive_key_from_salt_key
 from litellm.proxy.common_utils.fips import fips_mode_active
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
 router: Final = APIRouter()
@@ -258,7 +259,7 @@ async def list_plugins(
     ]
 
 
-@router.get("/api/plugins/auth-token", tags=["plugins"])
+@router.get("/api/plugins/auth-token", openapi_extra=control_plane(ControlPlaneAccess.AUTH), tags=["plugins"])
 async def plugin_auth_token(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     plugin_name: str = "litellm-platform-plugin",

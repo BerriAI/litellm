@@ -29,6 +29,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.repositories.table_repositories import CacheConfigRepository
@@ -517,6 +518,7 @@ async def get_cache_settings(
 
 @router.post(
     "/cache/settings/test",
+    openapi_extra=control_plane(ControlPlaneAccess.CONNECTION_TEST),
     tags=["Cache Settings"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=CacheTestResponse,

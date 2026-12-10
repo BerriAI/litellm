@@ -14,6 +14,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 
 try:
@@ -622,6 +623,7 @@ async def delete_hashicorp_vault_config(
 
 @router.post(
     "/config_overrides/hashicorp_vault/test_connection",
+    openapi_extra=control_plane(ControlPlaneAccess.CONNECTION_TEST),
     tags=["Config Overrides"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -911,6 +913,7 @@ async def delete_cyberark_config(
 
 @router.post(
     "/config_overrides/cyberark/test_connection",
+    openapi_extra=control_plane(ControlPlaneAccess.CONNECTION_TEST),
     tags=["Config Overrides"],
     dependencies=[Depends(user_api_key_auth)],
 )

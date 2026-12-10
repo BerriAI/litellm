@@ -20,6 +20,7 @@ from litellm.proxy.artifacts.service import (
     Viewer,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -101,7 +102,12 @@ async def list_artifacts(
     )
 
 
-@router.get("/public/artifact", tags=["artifacts"], dependencies=_UNCACHED)
+@router.get(
+    "/public/artifact",
+    openapi_extra=control_plane(ControlPlaneAccess.PUBLIC),
+    tags=["artifacts"],
+    dependencies=_UNCACHED,
+)
 async def open_public_artifact(artifact_id: str) -> OpenedArtifact:
     """An artifact its owner made public, for a visitor who is not signed in. Answers 404 for every other
     artifact, and for all of them unless the admin set ``allow_public_links``."""

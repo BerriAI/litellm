@@ -29,6 +29,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.path_utils import safe_filename
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 from litellm.proxy.prompts.prompt_registry import (
     DEFAULT_PROMPT_ENVIRONMENT,
     get_base_prompt_id,
@@ -1010,6 +1011,7 @@ async def patch_prompt(
 
 @router.post(
     "/prompts/test",
+    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
     tags=["Prompt Management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -1152,6 +1154,7 @@ async def test_prompt(
 
 @router.post(
     "/utils/dotprompt_json_converter",
+    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
     tags=["prompts", "utils"],
     dependencies=[Depends(user_api_key_auth)],
 )

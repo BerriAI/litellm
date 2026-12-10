@@ -31,6 +31,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.callback_utils import CALLBACK_VAR_ENCRYPTED_PREFIX
 from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
 from litellm.proxy.common_utils.path_utils import is_within, safe_join
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 from litellm.proxy.guardrails.content_filter_data import CATEGORIES_DIR, DATA_ROOTS, category_dirs, find_category_file
 from litellm.proxy.guardrails.endpoint_image_scan import ignores_messages, scan_images
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.bounded_execution import (
@@ -2353,6 +2354,7 @@ class TestCustomCodeGuardrailResponse(LiteLLMBaseModel):
 
 @router.post(
     "/guardrails/test_custom_code",
+    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
     tags=["Guardrails"],
     response_model=TestCustomCodeGuardrailResponse,
 )
@@ -2683,8 +2685,16 @@ async def _emit_guardrail_success_logs(
     return updated_response
 
 
-@router.post("/guardrails/apply_guardrail", response_model=GuardrailEndpointResponse)
-@router.post("/apply_guardrail", response_model=GuardrailEndpointResponse)
+@router.post(
+    "/guardrails/apply_guardrail",
+    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
+    response_model=GuardrailEndpointResponse,
+)
+@router.post(
+    "/apply_guardrail",
+    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
+    response_model=GuardrailEndpointResponse,
+)
 async def apply_guardrail(
     fastapi_request: Request,
     request: ApplyGuardrailRequest,

@@ -19,6 +19,7 @@ from pydantic import ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 from litellm.proxy.mcp_server.oauth_utils import get_request_base_url
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
@@ -216,7 +217,12 @@ async def native_admin_context() -> NativeAdminContext:
     )
 
 
-@router.get(_PREFIX + "{token}", include_in_schema=False, response_class=HTMLResponse)
+@router.get(
+    _PREFIX + "{token}",
+    openapi_extra=control_plane(ControlPlaneAccess.AUTH),
+    include_in_schema=False,
+    response_class=HTMLResponse,
+)
 async def connect_page(
     request: Request,
     token: str,
@@ -248,7 +254,12 @@ async def connect_page(
     return page
 
 
-@router.post(_PREFIX + "{token}", include_in_schema=False, response_class=HTMLResponse)
+@router.post(
+    _PREFIX + "{token}",
+    openapi_extra=control_plane(ControlPlaneAccess.AUTH),
+    include_in_schema=False,
+    response_class=HTMLResponse,
+)
 async def connect_account(
     request: Request,
     token: str,

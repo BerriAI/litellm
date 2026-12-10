@@ -15,6 +15,7 @@ from litellm.models.skill_submission import (
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_access import resolve_skill_visibility
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep, SkillSubmissionRepositoryDep
 from litellm.proxy.discovery_endpoints.skill_hub_endpoints import (
     prepare_skill_replacement,
@@ -296,7 +297,11 @@ async def edit_submission(
     return _response(request, _changed(result), caller)
 
 
-@router.put("/{submission_id}/upload", response_model=SkillHubSubmission)
+@router.put(
+    "/{submission_id}/upload",
+    openapi_extra=control_plane(ControlPlaneAccess.FILE_UPLOAD),
+    response_model=SkillHubSubmission,
+)
 async def edit_submission_archive(
     request: Request,
     submission_id: str,

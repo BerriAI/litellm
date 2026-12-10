@@ -44,6 +44,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     safe_set_request_parsed_body,
 )
+from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
 from litellm.proxy.management_endpoints.sso_helper_utils import CLI_SSO_SESSIONS_TARGET
 from litellm.proxy.management_endpoints.ui_sso import (
     CLI_SSO_BROWSER_TEAM_CHOICE,
@@ -185,7 +186,11 @@ router.add_api_route(
 )
 
 
-@router.get("/.well-known/oauth-authorization-server", include_in_schema=False)
+@router.get(
+    "/.well-known/oauth-authorization-server",
+    openapi_extra=control_plane(ControlPlaneAccess.AUTH),
+    include_in_schema=False,
+)
 async def oauth_authorization_server(request: Request) -> JSONResponse:
     if not _is_gateway_enabled():
         return _oauth_error_response(_OAuthError(status_code=404, error="not_found"))
@@ -205,7 +210,9 @@ async def oauth_authorization_server(request: Request) -> JSONResponse:
     return JSONResponse(content=metadata.model_dump())
 
 
-@router.post("/oauth/device_authorization", include_in_schema=False)
+@router.post(
+    "/oauth/device_authorization", openapi_extra=control_plane(ControlPlaneAccess.AUTH), include_in_schema=False
+)
 async def device_authorization(request: Request) -> JSONResponse:
     from urllib.parse import urlencode
 
@@ -402,7 +409,7 @@ async def _handle_device_code_grant(device_code: str | None) -> Response:
     return credential
 
 
-@router.post("/oauth/token", include_in_schema=False)
+@router.post("/oauth/token", openapi_extra=control_plane(ControlPlaneAccess.AUTH), include_in_schema=False)
 async def oauth_token(
     request: Request, mint_proxy_credential: Annotated[MintProxyCredential, Depends(_proxy_credential_minter)]
 ) -> Response:
@@ -435,7 +442,7 @@ async def oauth_token(
     )
 
 
-@router.post("/oauth/revoke", include_in_schema=False)
+@router.post("/oauth/revoke", openapi_extra=control_plane(ControlPlaneAccess.AUTH), include_in_schema=False)
 async def oauth_revoke(request: Request) -> Response:
     if not _is_gateway_enabled():
         return _oauth_error_response(_OAuthError(status_code=404, error="not_found"))
