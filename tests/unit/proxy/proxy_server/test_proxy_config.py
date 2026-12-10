@@ -3242,7 +3242,7 @@ async def test_ssrf_block_message_names_a_config_section_load_config_honors(tmp_
     section_match = re.search(r"add the host to `user_url_allowed_hosts` in (\w+)\.", str(blocked.value))
     assert section_match is not None, str(blocked.value)
     section: Final = section_match.group(1)
-    assert section == "litellm_settings", f"block message points admins at {section}, which the docs contradict"
+    assert section == "general_settings", f"block message points admins at {section}, which the docs contradict"
 
     f = tmp_path / "c.yaml"
     f.write_text(f"model_list: []\n{section}:\n  user_url_allowed_hosts:\n    - '10.96.3.245:10002'\n")
@@ -4146,11 +4146,15 @@ async def test_ProxyConfig_load_config_warns_that_a_non_flag_litellm_settings_dr
     assert caplog.text.count("is not a flag value") == 1
     assert (
         f"litellm_settings.drop_params={logged} is not a flag value, treating it as off, except for Claude Code, "
-        "Codex, and VS Code Copilot Chat requests, which keep their drop_params default on" in caplog.text
+        "Codex, VS Code Copilot Chat, and opencode requests, which keep their drop_params default on" in caplog.text
     )
     assert should_auto_drop_params_for_agentic_cli("claude-cli/2.1.299 (external, cli)", False, proxy_config)
     assert should_auto_drop_params_for_agentic_cli("codex_cli_rs/0.165.0", False, proxy_config)
     assert should_auto_drop_params_for_agentic_cli("GitHubCopilotChat/0.74.0", False, proxy_config)
+    assert should_auto_drop_params_for_agentic_cli("opencode/latest/2.4.4/cli", False, proxy_config)
+    assert should_auto_drop_params_for_agentic_cli(
+        "opencode/1.19.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4", False, proxy_config
+    )
     assert not should_auto_drop_params_for_agentic_cli("curl/8.5.0", False, proxy_config)
 
 

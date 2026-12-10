@@ -70,6 +70,11 @@ import { BudgetFallbacksEditor } from "../key_team_helpers/BudgetFallbacksEditor
 import { END_USER_BUDGET_HINT, EndUserBudgetSelect } from "../key_team_helpers/EndUserBudgetSelect";
 import { BudgetWindowEntry, BudgetWindowsEditor } from "../key_team_helpers/BudgetWindowsEditor";
 import { ModelMaxBudget, ModelMaxBudgetEditor } from "../key_team_helpers/ModelMaxBudgetEditor";
+import {
+  ModelRateLimitEditor,
+  ModelRateLimitEntry,
+  perModelLimitOptions,
+} from "../key_team_helpers/ModelRateLimitEditor";
 import { TagRateLimitEditor, TagRateLimitEntry } from "../key_team_helpers/TagRateLimitEditor";
 import {
   excludeProxyWideSentinel,
@@ -120,7 +125,9 @@ const GENERATE_KEY_EXCLUDED_FIELDS = [
   "metadata",
   "tags",
   "guardrails",
+  "allowed_ips",
   "max_budget",
+  "model_max_budget",
   "budget_duration",
   "tpm_limit",
   "rpm_limit",
@@ -355,6 +362,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   const [budgetLimits, setBudgetLimits] = useState<BudgetWindowEntry[]>([]);
   const [modelMaxBudget, setModelMaxBudget] = useState<ModelMaxBudget>({});
   const [tagRateLimits, setTagRateLimits] = useState<TagRateLimitEntry[]>([]);
+  const [modelRateLimits, setModelRateLimits] = useState<ModelRateLimitEntry[]>([]);
   const [budgetFallbacks, setBudgetFallbacks] = useState<Record<string, string[]>>({});
   const [budgetFallbacksKey, setBudgetFallbacksKey] = useState<number>(0);
   const [routerSettingsKey, setRouterSettingsKey] = useState<number>(0);
@@ -405,6 +413,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     setSelectedProjectId(null);
     setBudgetLimits([]);
     setTagRateLimits([]);
+    setModelRateLimits([]);
     setBudgetFallbacks({});
     setBudgetFallbacksKey((k) => k + 1);
   };
@@ -547,6 +556,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
         budgetLimits,
         modelMaxBudget,
         tagRateLimits,
+        modelRateLimits,
         budgetFallbacks,
       };
       const built = buildKeyCreatePayload(input);
@@ -584,6 +594,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       setLensPolicy(null);
       setBudgetLimits([]);
       setTagRateLimits([]);
+      setModelRateLimits([]);
       setBudgetFallbacks({});
       setBudgetFallbacksKey((k) => k + 1);
       localStorage.removeItem("userData" + userID);
@@ -1412,6 +1423,21 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                         <Field className="mt-4">
                           <FieldLabel>
                             <span>
+                              {t("createKey.modelRateLimits.label")}{" "}
+                              <SimpleTooltip content={t("createKey.modelRateLimits.tooltip")}>
+                                <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                              </SimpleTooltip>
+                            </span>
+                          </FieldLabel>
+                          <ModelRateLimitEditor
+                            value={modelRateLimits}
+                            onChange={setModelRateLimits}
+                            availableModels={perModelLimitOptions(modelsToPick)}
+                          />
+                        </Field>
+                        <Field className="mt-4">
+                          <FieldLabel>
+                            <span>
                               {t("createKey.tagRateLimits.label")}{" "}
                               <SimpleTooltip content={t("createKey.tagRateLimits.tooltip")}>
                                 <Info className="ml-1 inline size-3.5 align-text-bottom" />
@@ -2011,6 +2037,17 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                           <ChevronDown className={SECTION_CHEVRON_CLASS} />
                         </CollapsibleTrigger>
                         <CollapsibleContent className="px-4 pb-3">
+                          {isProxyAdminRole(userRole ?? "") && (
+                            <MountedFormField name="allowed_ips" label={t("keyDetail.keyEditView.fields.allowedIps")}>
+                              {(control) => (
+                                <Input
+                                  {...control}
+                                  value={(control.value as string | undefined) ?? ""}
+                                  placeholder={t("keyDetail.keyEditView.fields.allowedIpsPlaceholder")}
+                                />
+                              )}
+                            </MountedFormField>
+                          )}
                           <SchemaFormFields
                             schemaComponent="GenerateKeyRequest"
                             setValue={form.setValue}

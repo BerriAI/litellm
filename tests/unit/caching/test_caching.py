@@ -33,6 +33,7 @@ from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.constants import (
     CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
     CALLER_MESSAGE_COUNT_KEY,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     SEMANTIC_CACHE_POLICY_KEY,
 )
 from litellm.caching.dual_cache import DualCache
@@ -48,7 +49,8 @@ from litellm.types.caching import (
     SemanticCacheScope,
 )
 from litellm.types.semantic_cache import SemanticCacheParams, SemanticCachePolicy
-from litellm.types.utils import Embedding, EmbeddingResponse, Usage
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.types.utils import Embedding, EmbeddingResponse, ModelResponse, Usage
 
 _CACHING_TEST_MESSAGES: Final = [{"role": "user", "content": "who is ishaan 5222"}]
 
@@ -117,6 +119,22 @@ def test_cache_key_debug_log_does_not_include_prompt_material(caplog):
     assert created_cache_key_logs
     assert all(prompt_marker not in message for message in created_cache_key_logs)
     assert any(cache_key in message for message in created_cache_key_logs)
+
+
+def test_cache_opt_in_debug_log_does_not_include_prompt_material(caplog: pytest.LogCaptureFixture) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, mode=CacheMode.default_off)
+    prompt_marker: Final = "secret prompt material"
+
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+        used: Final = cache.should_use_cache(
+            model="anthropic/claude-sonnet-4-5",
+            messages=[{"role": "user", "content": prompt_marker}],
+            system=prompt_marker,
+            cache={"use-cache": True},
+        )
+
+    assert used is True
+    assert prompt_marker not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -3040,3 +3058,49 @@ async def test_redis_response_cache_refresh_sets_worker_copy_lifetime_only_from_
     clock.now = first_written_at + expires_after_first_write + 1
     assert await cache.async_get_cache(dynamic_cache_object=dual, cache_key="entry") is None
     assert async_client.set.await_count == 2
+
+
+def _stored_chat_entry(model_prefix: str | None) -> Mapping[str, object]:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    response: Final = ModelResponse(
+        id="chatcmpl-stored",
+        created=1,
+        model="databricks/served-model",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+    )
+    if model_prefix is not None:
+        set_hidden_param(response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, model_prefix)
+    cache.add_cache(response, model="databricks/served-model", messages=[{"role": "user", "content": "hi"}])
+    return next(iter(cache.cache.cache_dict.values()))
+
+
+def test_a_recorded_model_prefix_leaves_the_stored_response_unchanged_for_every_reader() -> None:
+    assert _stored_chat_entry("databricks/")["response"] == _stored_chat_entry(None)["response"]
+
+
+
+def _sync_cache_hit(model_prefix: str | None, monkeypatch: pytest.MonkeyPatch) -> ModelResponse:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", cache)
+    stored: Final = ModelResponse(
+        id="chatcmpl-stored",
+        created=1,
+        model="databricks/served-model",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+    )
+    if model_prefix is not None:
+        set_hidden_param(stored, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, model_prefix)
+    messages: Final = [{"role": "user", "content": "hi"}]
+    cache.add_cache(stored, model="databricks/served-model", messages=messages)
+    return completion(model="databricks/served-model", messages=messages, caching=True)
+
+
+def test_a_sync_cache_hit_returns_the_same_body_and_keeps_the_recorded_model_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prefixed: Final = _sync_cache_hit("databricks/", monkeypatch)
+    unprefixed: Final = _sync_cache_hit(None, monkeypatch)
+
+    assert prefixed.model_dump() == unprefixed.model_dump()
+    assert prefixed._hidden_params.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) == "databricks/"
+    assert LITELLM_MODEL_PREFIX_HIDDEN_PARAM not in unprefixed._hidden_params
