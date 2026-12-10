@@ -801,9 +801,7 @@ def validate_tool_display_names(tool_name_to_display_name: Mapping[str, str] | N
             from fastapi import HTTPException
             from starlette import status
 
-            colliding = tuple(
-                original_name for original_name, mapped in non_empty_entries if mapped == display_name
-            )
+            colliding = tuple(original_name for original_name, mapped in non_empty_entries if mapped == display_name)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
