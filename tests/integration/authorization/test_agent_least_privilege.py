@@ -1,4 +1,5 @@
 import json
+import os
 import uuid
 from contextlib import ExitStack
 from pathlib import Path
@@ -10,6 +11,9 @@ import yaml
 from integration._support.client import Gateway, eventually, object_value, string_value
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
+
+from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
 
 def _write_access_config(directory: Path, *, default_deny: bool, model_name: str, api_base: str) -> Path:
@@ -169,6 +173,15 @@ def _listed_agent_ids(candidate: Gateway, key: str) -> frozenset[str]:
     response: Final = candidate.request("GET", "/v1/agents", key=key, headers={"Connection": "close"})
     assert response.status_code == 200, response.text
     return frozenset(string_value(object_value(agent)["agent_id"]) for agent in response.json())
+
+
+def _dashboard_ui_session_token(user_id: str) -> str:
+    user: Final = LiteLLM_UserTable(user_id=user_id, user_role="internal_user", models=[])
+    return ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(user)
+
+
+def _agent_detail(candidate: Gateway, agent_id: str, key: str) -> httpx.Response:
+    return candidate.request("GET", f"/v1/agents/{agent_id}", key=key, headers={"Connection": "close"})
 
 
 def _assert_successful_send(response: httpx.Response, marker: str) -> None:
@@ -340,3 +353,43 @@ def test_agent_access_default_deny_toggles_at_runtime_through_config_api(
             lambda responses: all(response.status_code == 200 for response in responses),
             seconds=40,
         )
+
+
+@pytest.mark.timeout(180)
+def test_agent_access_default_deny_dashboard_detail_admits_who_the_list_shows(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    agent_name: Final = "dashboard-detail-" + uuid.uuid4().hex
+    config: Final = _write_access_config(
+        tmp_path, default_deny=True, model_name="listing-" + agent_name, api_base=gateway.upstream_url + "/v1"
+    )
+
+    def upstream(request: Request) -> Reply:
+        return _peer_response(request, wire, agent_name)
+
+    with (
+        wire_server(upstream) as wire,
+        owned_proxy(gateway, tmp_path, {}, config=config, workers=2) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        agent_id: Final = _create_agent(candidate, wire, agent_name, scenario.cleanups)
+        granted_team: Final = scenario.team(object_permission={"agents": [agent_id]})
+        team_member: Final = _dashboard_ui_session_token(scenario.member(granted_team))
+        directly_granted: Final = _dashboard_ui_session_token(
+            scenario.user(user_role="internal_user", object_permission={"agents": [agent_id]})
+        )
+        outsider: Final = _dashboard_ui_session_token(scenario.member(scenario.team()))
+
+        for session in (team_member, directly_granted):
+            assert _listed_agent_ids(candidate, session) == frozenset({agent_id})
+            detail: Final = _agent_detail(candidate, agent_id, session)
+            assert detail.status_code == 200, detail.text
+            assert detail.json()["agent_id"] == agent_id, detail.text
+
+        assert _listed_agent_ids(candidate, outsider) == frozenset()
+        _assert_denial(_agent_detail(candidate, agent_id, outsider), agent_id)
+
+        team_key_detail: Final = _agent_detail(candidate, agent_id, scenario.key(team_id=granted_team))
+        assert team_key_detail.status_code == 200, team_key_detail.text
+        assert team_key_detail.json()["agent_id"] == agent_id, team_key_detail.text
