@@ -1,27 +1,27 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
 import type { GitHubApi } from "./auto-close-duplicates";
 import { MANIFEST } from "./issue-labels";
 import {
   BODY_CAP_CHARS,
   PAGE_SIZE,
-  chatClient,
-  labelIssueDomains,
-  parseClassification,
+  applyVerdicts,
+  parseVerdicts,
   readConfig,
-  userMessage,
-  type LlmClient,
+  unlabeledIssues,
   type OpenIssue,
 } from "./label-issue-domains";
 
 const DOMAINS = ["llm-translation", "routing", "unknown"];
+const REPO = "BerriAI/litellm";
 
 function issue(number: number, labels: readonly string[] = [], extra: Partial<OpenIssue> = {}): OpenIssue {
   return {
     number,
     title: `issue ${number}`,
     body: `body ${number}`,
-    html_url: `https://github.com/BerriAI/litellm/issues/${number}`,
+    html_url: `https://github.com/${REPO}/issues/${number}`,
+    state: "open",
     labels: labels.map((name) => ({ name })),
     ...extra,
   };
@@ -29,146 +29,136 @@ function issue(number: number, labels: readonly string[] = [], extra: Partial<Op
 
 function fakeApi(pages: readonly (readonly OpenIssue[])[]): { readonly api: GitHubApi; readonly calls: string[] } {
   const calls: string[] = [];
+  const byNumber = new Map(pages.flat().map((item) => [item.number, item]));
   const api: GitHubApi = {
     request: async <T>(method: string, path: string, body?: object): Promise<T> => {
       calls.push(`${method} ${path}${body === undefined ? "" : ` ${JSON.stringify(body)}`}`);
       if (method !== "GET") {
         return {} as T;
       }
-      const page = Number(new URL(`https://api.github.com${path}`).searchParams.get("page"));
-      return (pages[page - 1] ?? []) as T;
+      const url = new URL(`https://api.github.com${path}`);
+      const single = url.pathname.match(/\/issues\/(\d+)$/);
+      if (single !== null) {
+        const found = byNumber.get(Number(single[1]));
+        if (found === undefined) {
+          throw new Error(`GET ${path} failed: 404 Not Found`);
+        }
+        return found as T;
+      }
+      return (pages[Number(url.searchParams.get("page")) - 1] ?? []) as T;
     },
   };
   return { api, calls };
 }
 
-const answering = (answers: Readonly<Record<string, string>>): LlmClient => ({
-  complete: async (_system: string, user: string): Promise<string> => {
-    const title = user.split("\n")[0]?.replace("Title: ", "") ?? "";
-    const answer = answers[title];
-    if (answer === undefined) {
-      throw new Error("chat completion failed: 500 Internal Server Error");
-    }
-    return answer;
-  },
-});
-
-const verdict = (domain: string): string => JSON.stringify({ domain, confidence: "high", reason: "because" });
 const writes = (calls: readonly string[]): readonly string[] => calls.filter((call) => !call.startsWith("GET"));
 
-describe("parseClassification", () => {
-  test("reads the JSON object even when the model wraps it in prose or a code fence", () => {
-    const raw = `Here you go:\n\`\`\`json\n${verdict("routing")}\n\`\`\``;
-    expect(parseClassification(raw, DOMAINS)).toEqual({
-      kind: "classification",
-      classification: { domain: "routing", confidence: "high", reason: "because" },
-    });
-  });
+describe("unlabeledIssues", () => {
+  test("lists only open issues that have no domain label, and never pull requests", async () => {
+    const { api } = fakeApi([[issue(1), issue(2, ["bug", "domain:ui"]), issue(3, [], { pull_request: {} }), issue(4, ["bug"])]]);
 
-  test.each([
-    ["a domain outside the manifest", JSON.stringify({ domain: "security", confidence: "high", reason: "r" })],
-    ["a made-up confidence", JSON.stringify({ domain: "routing", confidence: "certain", reason: "r" })],
-    ["an empty reason", JSON.stringify({ domain: "routing", confidence: "low", reason: " " })],
-    ["no JSON at all", "I think this is routing"],
-    ["broken JSON", '{"domain": "routing"'],
-  ])("rejects %s", (_name, raw) => {
-    expect(parseClassification(raw, DOMAINS).kind).toBe("invalid");
-  });
-});
+    const found = await unlabeledIssues(api, { repo: REPO, maxIssues: 25 });
 
-describe("userMessage", () => {
-  test("caps a long body and says so", () => {
-    const message = userMessage({ title: "t", body: "x".repeat(BODY_CAP_CHARS + 50) });
-    expect(message).toContain(`[body truncated at ${BODY_CAP_CHARS} characters]`);
-    expect(message).not.toContain("x".repeat(BODY_CAP_CHARS + 1));
-  });
-
-  test("an issue with no body still carries its title", () => {
-    expect(userMessage({ title: "only a title", body: null })).toContain("Title: only a title");
-  });
-});
-
-describe("labelIssueDomains", () => {
-  const config = { repo: "BerriAI/litellm", dryRun: false, maxIssues: 25 };
-
-  test("labels only open issues that have no domain label, and skips pull requests", async () => {
-    const { api, calls } = fakeApi([
-      [issue(1), issue(2, ["bug", "domain:ui"]), issue(3, [], { pull_request: {} }), issue(4, ["bug"])],
-    ]);
-    const llm = answering({ "issue 1": verdict("routing"), "issue 4": verdict("llm-translation") });
-
-    const outcomes = await labelIssueDomains(api, llm, config, "prompt", DOMAINS);
-
-    expect(outcomes.map((outcome) => `${outcome.kind} ${outcome.number}`)).toEqual(["labeled 1", "labeled 4"]);
-    expect(writes(calls)).toEqual([
-      'POST /repos/BerriAI/litellm/issues/1/labels {"labels":["domain:routing"]}',
-      'POST /repos/BerriAI/litellm/issues/4/labels {"labels":["domain:llm-translation"]}',
-    ]);
-  });
-
-  test("a dry run classifies and writes nothing", async () => {
-    const { api, calls } = fakeApi([[issue(1)]]);
-
-    const outcomes = await labelIssueDomains(api, answering({ "issue 1": verdict("routing") }), { ...config, dryRun: true }, "prompt", DOMAINS);
-
-    expect(outcomes).toEqual([
-      { kind: "would-label", number: 1, title: "issue 1", html_url: issue(1).html_url, domain: "routing", confidence: "high", reason: "because" },
-    ]);
-    expect(writes(calls)).toEqual([]);
-  });
-
-  test("an invalid answer or a failed model call leaves that issue unlabeled and the rest still get labeled", async () => {
-    const { api, calls } = fakeApi([[issue(1), issue(2), issue(3)]]);
-    const llm = answering({ "issue 1": verdict("not-a-domain"), "issue 3": verdict("unknown") });
-
-    const outcomes = await labelIssueDomains(api, llm, config, "prompt", DOMAINS);
-
-    expect(outcomes.map((outcome) => outcome.kind)).toEqual(["failed", "failed", "labeled"]);
-    expect(writes(calls)).toEqual(['POST /repos/BerriAI/litellm/issues/3/labels {"labels":["domain:unknown"]}']);
+    expect(found.map((item) => item.number)).toEqual([1, 4]);
+    expect(found[0]).toEqual({ number: 1, title: "issue 1", url: issue(1).html_url, body: "body 1" });
   });
 
   test("keeps paging until it has enough unlabeled issues, then stops at the cap", async () => {
     const labeled = Array.from({ length: PAGE_SIZE }, (_, index) => issue(index + 1, ["domain:ui"]));
     const fresh = Array.from({ length: PAGE_SIZE }, (_, index) => issue(1000 + index));
     const { api, calls } = fakeApi([labeled, fresh, [issue(5000)]]);
-    const llm: LlmClient = { complete: async () => verdict("routing") };
 
-    const outcomes = await labelIssueDomains(api, llm, { ...config, maxIssues: 3 }, "prompt", DOMAINS);
+    const found = await unlabeledIssues(api, { repo: REPO, maxIssues: 3 });
 
-    expect(outcomes.map((outcome) => outcome.number)).toEqual([1000, 1001, 1002]);
-    expect(calls.filter((call) => call.startsWith("GET"))).toHaveLength(2);
+    expect(found.map((item) => item.number)).toEqual([1000, 1001, 1002]);
+    expect(calls).toHaveLength(2);
+  });
+
+  test("caps a long body and says so, and an empty body is an empty string", async () => {
+    const { api } = fakeApi([[issue(1, [], { body: "x".repeat(BODY_CAP_CHARS + 50) }), issue(2, [], { body: null })]]);
+
+    const [long, empty] = await unlabeledIssues(api, { repo: REPO, maxIssues: 25 });
+
+    expect(long?.body).toContain(`[body truncated at ${BODY_CAP_CHARS} characters]`);
+    expect(long?.body).not.toContain("x".repeat(BODY_CAP_CHARS + 1));
+    expect(empty?.body).toBe("");
   });
 });
 
-describe("chatClient", () => {
-  const realFetch = globalThis.fetch;
-  afterEach(() => {
-    globalThis.fetch = realFetch;
+describe("parseVerdicts", () => {
+  test("keeps the number and the domain and drops anything else", () => {
+    const raw = JSON.stringify([{ number: 7, domain: "routing", reason: "fallback did not fire" }]);
+    expect(parseVerdicts(raw, DOMAINS)).toEqual({ kind: "verdicts", verdicts: [{ number: 7, domain: "routing" }] });
   });
 
-  const respondWith = (payload: object): void => {
-    globalThis.fetch = (async () => new Response(JSON.stringify(payload))) as unknown as typeof fetch;
-  };
-
-  test("returns the first choice's text", async () => {
-    respondWith({ choices: [{ finish_reason: "stop", message: { content: "answer" } }] });
-    expect(await chatClient("https://llm.example.com/v1", "key", "m").complete("s", "u")).toBe("answer");
+  test.each([
+    ["a domain outside the manifest", [{ number: 7, domain: "security" }]],
+    ["a full label instead of a domain", [{ number: 7, domain: "domain:routing" }]],
+    ["a number that is not an issue number", [{ number: "7", domain: "routing" }]],
+    ["the same issue twice", [{ number: 7, domain: "routing" }, { number: 7, domain: "unknown" }]],
+    ["an object instead of an array", { number: 7, domain: "routing" }],
+  ])("rejects %s", (_name, verdicts) => {
+    expect(parseVerdicts(JSON.stringify(verdicts), DOMAINS).kind).toBe("invalid");
   });
 
-  test("names the output cap when a reasoning model spends it all before answering", async () => {
-    respondWith({ choices: [{ finish_reason: "length", message: { content: "" } }] });
-    expect(chatClient("https://llm.example.com/v1", "key", "m").complete("s", "u")).rejects.toThrow("ran out of");
+  test("rejects text that is not JSON", () => {
+    expect(parseVerdicts("#7 is routing", DOMAINS).kind).toBe("invalid");
+  });
+});
+
+describe("applyVerdicts", () => {
+  const config = { repo: REPO, dryRun: false, maxIssues: 25 };
+
+  test("adds one domain label per issue and nothing else", async () => {
+    const { api, calls } = fakeApi([[issue(1), issue(4, ["bug"])]]);
+
+    const outcomes = await applyVerdicts(api, config, [
+      { number: 1, domain: "routing" },
+      { number: 4, domain: "llm-translation" },
+    ]);
+
+    expect(outcomes.map((outcome) => outcome.kind)).toEqual(["labeled", "labeled"]);
+    expect(writes(calls)).toEqual([
+      `POST /repos/${REPO}/issues/1/labels {"labels":["domain:routing"]}`,
+      `POST /repos/${REPO}/issues/4/labels {"labels":["domain:llm-translation"]}`,
+    ]);
+  });
+
+  test("a dry run checks every issue and writes nothing", async () => {
+    const { api, calls } = fakeApi([[issue(1)]]);
+
+    const outcomes = await applyVerdicts(api, { ...config, dryRun: true }, [{ number: 1, domain: "routing" }]);
+
+    expect(outcomes).toEqual([{ kind: "would-label", number: 1, domain: "routing" }]);
+    expect(writes(calls)).toEqual([]);
+  });
+
+  test("skips a pull request, a closed issue, and an issue someone labeled in the meantime", async () => {
+    const { api, calls } = fakeApi([
+      [issue(1, [], { pull_request: {} }), issue(2, [], { state: "closed" }), issue(3, ["domain:ui"]), issue(4)],
+    ]);
+
+    const outcomes = await applyVerdicts(
+      api,
+      config,
+      [1, 2, 3, 4].map((number) => ({ number, domain: "routing" })),
+    );
+
+    expect(outcomes.map((outcome) => outcome.kind)).toEqual(["skipped", "skipped", "skipped", "labeled"]);
+    expect(writes(calls)).toEqual([`POST /repos/${REPO}/issues/4/labels {"labels":["domain:routing"]}`]);
+  });
+
+  test("refuses a batch larger than the cap before touching GitHub", async () => {
+    const { api, calls } = fakeApi([[issue(1), issue(2)]]);
+    const verdicts = [1, 2].map((number) => ({ number, domain: "routing" }));
+
+    expect(applyVerdicts(api, { ...config, maxIssues: 1 }, verdicts)).rejects.toThrow("MAX_ISSUES=1");
+    expect(calls).toEqual([]);
   });
 });
 
 describe("readConfig", () => {
-  const env = {
-    GITHUB_TOKEN: "token",
-    GITHUB_REPOSITORY: "BerriAI/litellm",
-    ISSUE_DOMAIN_API_BASE: "https://llm.example.com/v1",
-    ISSUE_DOMAIN_API_KEY: "key",
-    ISSUE_DOMAIN_MODEL: "some-model",
-  };
+  const env = { GITHUB_TOKEN: "token", GITHUB_REPOSITORY: REPO };
 
   test("is a dry run unless DRY_RUN is exactly false", () => {
     expect(readConfig(env).dryRun).toBe(true);
@@ -177,8 +167,7 @@ describe("readConfig", () => {
   });
 
   test.each([
-    ["a missing model", { ...env, ISSUE_DOMAIN_MODEL: undefined }],
-    ["a base URL with no scheme", { ...env, ISSUE_DOMAIN_API_BASE: "llm.example.com" }],
+    ["a missing token", { ...env, GITHUB_TOKEN: undefined }],
     ["a repo that is not owner/name", { ...env, GITHUB_REPOSITORY: "litellm" }],
     ["a cap of zero", { ...env, MAX_ISSUES: "0" }],
   ])("refuses %s", (_name, bad) => {
