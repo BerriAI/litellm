@@ -6,7 +6,7 @@ import logging
 import os
 import queue
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from types import ModuleType
@@ -41,7 +41,9 @@ from mcp.types import (
     JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
+    ListToolsResult,
     LoggingMessageNotificationParams,
+    PaginatedRequestParams,
     ServerCapabilities,
     TextContent,
 )
@@ -59,6 +61,7 @@ from litellm.mcp_client.client import (
     MCPClient,
     MCPSigV4Auth,
     PersistentMCPSession,
+    ToolListingSession,
     _first_non_cancelled_cause,
     _TransportContext,
     _TransportStreams,
@@ -2870,8 +2873,11 @@ def test_outer_deadline_delivers_session_termination(termination: str, grouped: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("original_error", (False, True))
-async def test_task_cancellation_during_cleanup_preserves_failure(original_error: bool) -> None:
+@pytest.mark.parametrize("original_error", (False, True), ids=("operation_succeeds", "operation_fails"))
+@pytest.mark.parametrize("listing_session_enabled", (False, True), ids=("default_session", "listing_session"))
+async def test_task_cancellation_during_cleanup_preserves_failure(
+    original_error: bool, listing_session_enabled: bool
+) -> None:
     deleting: Final = asyncio.Event()
     drained: Final = asyncio.Event()
     original: Final = RuntimeError("operation failed before teardown")
@@ -2907,10 +2913,20 @@ async def test_task_cancellation_during_cleanup_preserves_failure(original_error
             raise original
         return "completed"
 
-    client: Final = _MockTransportClient(respond, server_url="https://example.com/mcp", timeout=30)
-    task: Final = asyncio.create_task(client.run_with_session(operation))
+    if listing_session_enabled:
+        client: Final = MCPClient(
+            server_url="https://example.com/mcp",
+            timeout=30,
+            upstream_transport=httpx2.MockTransport(respond),
+        )
+        listing_session: Final = ToolListingSession()
+    else:
+        client = _MockTransportClient(respond, server_url="https://example.com/mcp", timeout=30)
+        listing_session = None
+    task: Final = asyncio.create_task(client.run_with_session(operation, listing_session=listing_session))
     await asyncio.wait_for(deleting.wait(), 2)
-    for _ in range(3):
+    cancel_count: Final = 1 if listing_session_enabled else 3
+    for _ in range(cancel_count):
         task.cancel()
         await asyncio.sleep(0)
     with pytest.raises(RuntimeError if original_error else asyncio.CancelledError) as caught:
@@ -2920,6 +2936,65 @@ async def test_task_cancellation_during_cleanup_preserves_failure(original_error
         assert caught.value is original
     else:
         assert task.cancelled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", (302, 307))
+async def test_session_bound_cleanup_does_not_follow_redirect(status_code: int) -> None:
+    protocol_version: Final = "2025-11-25"
+    session_id: Final = "redirect-session"
+    requests: Final[list[httpx2.Request]] = []
+    redirected: Final[list[httpx2.Request]] = []
+    message_adapter: Final = TypeAdapter(JSONRPCMessage)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if request.url.host == "redirect.example":
+            redirected.append(request)
+            return httpx2.Response(200)
+        if request.method == "DELETE":
+            assert request.headers.get("mcp-session-id") == session_id
+            assert request.headers.get("mcp-protocol-version") == protocol_version
+            return httpx2.Response(
+                status_code,
+                headers={"Location": "https://redirect.example/termination"},
+            )
+
+        message: Final = message_adapter.validate_json(request.content)
+        if isinstance(message, JSONRPCNotification):
+            return httpx2.Response(202)
+        assert isinstance(message, JSONRPCRequest)
+        if message.method == "initialize":
+            return httpx2.Response(
+                200,
+                headers={"mcp-session-id": session_id},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "protocolVersion": protocol_version,
+                        "capabilities": {},
+                        "serverInfo": {"name": "redirect-test", "version": "1"},
+                    },
+                },
+            )
+        assert message.method == "tools/list"
+        return httpx2.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": message.id, "result": {"tools": [], "nextCursor": None}},
+        )
+
+    client: Final = MCPClient(
+        server_url="https://example.com/mcp",
+        protocol_version=protocol_version,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    await client.list_tools_page(PaginatedRequestParams(), listing_session=ToolListingSession())
+
+    deletes: Final = tuple(request for request in requests if request.method == "DELETE")
+    assert len(deletes) == 1
+    assert str(deletes[0].url) == "https://example.com/mcp"
+    assert not redirected
 
 
 @pytest.mark.asyncio
@@ -4592,3 +4667,1566 @@ async def test_mcp_client_lease_helpers_defer_on_read_error_and_delete_when_idle
     assert deleted == ["sid-retry", "sid-1"]
     assert len(marked_closed) == 1
     assert marked_closed[0][:2] == ("https://lease.example/mcp", "sid-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_bound", "tool_count", "page_size", "abandon"),
+    [
+        (True, 100, 30, False),
+        (True, 100, 1, False),
+        (False, 100, 30, False),
+        (True, 0, 30, False),
+        (True, 1, 30, False),
+        (False, 0, 30, False),
+        (False, 1, 30, False),
+        (True, 100, 30, True),
+    ],
+)
+async def test_session_bound_tools_listing_reattaches_across_fresh_clients(
+    session_bound: bool, tool_count: int, page_size: int, abandon: bool
+) -> None:
+    protocol_version: Final = "2025-11-25"
+    session_id: Final = "upstream-session-secret"
+    requests: Final[list[httpx2.Request]] = []
+    listed_tools: Final[list[str]] = []
+    session_state: Final[list[tuple[str | None, str | None]]] = [(None, None)]
+    page_count: Final = 1 if abandon else max(1, (tool_count + page_size - 1) // page_size)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        assert request.headers.get("authorization") == " ".join(("Bearer", "listing-test"))
+        if request.method == "DELETE":
+            assert request.headers.get("mcp-session-id") == (session_id if session_bound else None)
+            assert request.headers.get("mcp-protocol-version") == (protocol_version if session_bound else None)
+            return httpx2.Response(200)
+
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, (JSONRPCRequest, JSONRPCNotification))
+        if isinstance(message, JSONRPCNotification):
+            assert message.method == "notifications/initialized"
+            return httpx2.Response(202)
+        if message.method == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "protocolVersion": protocol_version,
+                        "capabilities": {},
+                        "serverInfo": {"name": "session-bound-test", "version": "1"},
+                    },
+                },
+                headers={"mcp-session-id": session_id} if session_bound else {},
+            )
+
+        assert message.method == "tools/list"
+        cursor: Final = (message.params or {}).get("cursor")
+        if session_bound:
+            assert request.headers.get("mcp-session-id") == session_id
+            assert request.headers.get("mcp-protocol-version") == protocol_version
+        else:
+            assert request.headers.get("mcp-session-id") is None
+        offset: Final = int(cursor) if isinstance(cursor, str) else 0
+        end: Final = min(offset + page_size, tool_count)
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {
+                    "tools": [
+                        {"name": f"tool-{index}", "inputSchema": {"type": "object"}} for index in range(offset, end)
+                    ],
+                    "nextCursor": str(end) if end < tool_count else None,
+                },
+            },
+        )
+
+    async def fetch_page(
+        cursor: str | None, retained_session: tuple[str | None, str | None]
+    ) -> tuple[ListToolsResult, tuple[str | None, str | None]]:
+        retained: Final = ToolListingSession(*retained_session, final_page_retry_window_seconds=0.0)
+        client: Final = MCPClient(
+            server_url="https://example.com/mcp",
+            protocol_version=protocol_version,
+            extra_headers={"Authorization": " ".join(("Bearer", "listing-test"))},
+            upstream_transport=httpx2.MockTransport(respond),
+        )
+        page: Final = await client.list_tools_page(PaginatedRequestParams(cursor=cursor), listing_session=retained)
+        return page, (retained.session_id, retained.protocol_version)
+
+    for index in range(page_count):
+        cursor: Final = str(index * page_size) if index else None
+        page, state = await fetch_page(cursor, session_state[-1])
+        listed_tools.extend(tool.name for tool in page.tools)
+        session_state.append(state)
+        if session_bound and page.next_cursor is not None:
+            assert session_id not in page.model_dump_json()
+            assert session_id not in page.next_cursor
+        if abandon:
+            assert page.next_cursor is not None
+            assert not any(request.method == "DELETE" for request in requests)
+
+    expected_count: Final = min(tool_count, page_size) if abandon else tool_count
+    assert listed_tools == [f"tool-{index}" for index in range(expected_count)]
+    request_pairs: Final = tuple(
+        (request, _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content))
+        for request in requests
+        if request.method == "POST" and request.content
+    )
+    request_messages: Final = tuple(message for _, message in request_pairs if isinstance(message, JSONRPCRequest))
+    initializations: Final = tuple(message for message in request_messages if message.method == "initialize")
+    tools_requests: Final = tuple(message for message in request_messages if message.method == "tools/list")
+    deletes: Final = tuple(request for request in requests if request.method == "DELETE")
+    assert len(initializations) == (1 if session_bound else page_count)
+    assert len(tools_requests) == page_count
+    assert len(deletes) == (1 if session_bound and not abandon else 0)
+    if deletes:
+        assert requests[-1] == deletes[0]
+    if session_bound:
+        assert len({message.id for message in request_messages}) == len(request_messages)
+        continued_requests: Final = tuple(
+            request
+            for request, message in request_pairs
+            if isinstance(message, JSONRPCRequest)
+            and message.method == "tools/list"
+            and (message.params or {}).get("cursor") is not None
+        )
+        assert all(request.headers.get("mcp-session-id") == session_id for request in continued_requests)
+        assert all(request.headers.get("mcp-protocol-version") == protocol_version for request in continued_requests)
+
+
+@pytest.mark.asyncio
+async def test_reused_listing_session_keeps_unique_ids_and_pauses_expiry_across_pages() -> None:
+    protocol_version: Final = "2025-11-25"
+    session_id: Final = "reused-session-id"
+    server_url: Final = "https://example.com/mcp-reused-session"
+    seen_ids: Final[list[int | str]] = []
+    init_count: Final[list[int]] = []
+    deletes: Final[list[str | None]] = []
+    paused_during_continuation: Final[list[bool]] = []
+    tracker: Final = mcp_client_module.listing_session_tracker()
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            deletes.append(request.headers.get("mcp-session-id"))
+            return httpx2.Response(204)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, (JSONRPCRequest, JSONRPCNotification))
+        if isinstance(message, JSONRPCNotification):
+            return httpx2.Response(202)
+        assert message.id not in seen_ids, f"duplicate JSON-RPC request id {message.id!r}"
+        seen_ids.append(message.id)
+        if message.method == "initialize":
+            init_count.append(1)
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "protocolVersion": protocol_version,
+                        "capabilities": {},
+                        "serverInfo": {"name": "reused-test", "version": "1"},
+                    },
+                },
+                headers={"mcp-session-id": session_id},
+            )
+        assert message.method == "tools/list"
+        cursor: Final = (message.params or {}).get("cursor")
+        if cursor is not None:
+            paused_during_continuation.append(tracker.is_active((server_url, session_id)))
+        pages: Final[dict[str | None, tuple[str, str | None]]] = {
+            None: ("tool-0", "page-2"),
+            "page-2": ("tool-1", "page-3"),
+            "page-3": ("tool-2", None),
+        }
+        tool_name, next_cursor = pages[cursor]
+        result: Final[dict[str, object]] = {
+            "tools": [{"name": tool_name, "description": tool_name, "inputSchema": {"type": "object"}}]
+        }
+        if next_cursor is not None:
+            result["nextCursor"] = next_cursor
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": message.id, "result": result})
+
+    shared_session: Final = ToolListingSession(ttl_seconds=30.0, final_page_retry_window_seconds=0.0)
+    listed: Final[list[str]] = []
+    cursor: str | None = None
+    for _ in range(3):
+        client: Final = MCPClient(
+            server_url=server_url,
+            protocol_version=protocol_version,
+            upstream_transport=httpx2.MockTransport(respond),
+        )
+        page: Final = await client.list_tools_page(
+            PaginatedRequestParams(cursor=cursor), listing_session=shared_session
+        )
+        listed.extend(tool.name for tool in page.tools)
+        cursor = page.next_cursor
+
+    assert listed == ["tool-0", "tool-1", "tool-2"]
+    assert len(init_count) == 1
+    assert len(seen_ids) == 4 and len(set(seen_ids)) == 4
+    assert paused_during_continuation == [True, True]
+    assert deletes == [session_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["gone_session", "invalid_cursor"])
+async def test_session_bound_tools_listing_fails_continuation_without_reinitializing(failure: str) -> None:
+    protocol_version: Final = "2025-11-25"
+    session_id: Final = "upstream-session-secret"
+    requests: Final[list[httpx2.Request]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, (JSONRPCRequest, JSONRPCNotification))
+        if isinstance(message, JSONRPCNotification):
+            return httpx2.Response(202)
+        if message.method == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "protocolVersion": protocol_version,
+                        "capabilities": {},
+                        "serverInfo": {"name": "session-bound-test", "version": "1"},
+                    },
+                },
+                headers={"mcp-session-id": session_id},
+            )
+        assert message.method == "tools/list"
+        if (message.params or {}).get("cursor"):
+            if failure == "gone_session":
+                return httpx2.Response(404)
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "error": {"code": INVALID_PARAMS, "message": "Invalid cursor"},
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {"tools": [], "nextCursor": "next"},
+            },
+        )
+
+    async def fetch_page(cursor: str | None, retained_session: ToolListingSession) -> ListToolsResult:
+        client: Final = MCPClient(
+            server_url="https://example.com/mcp",
+            protocol_version=protocol_version,
+            extra_headers={"Authorization": " ".join(("Bearer", "listing-test"))},
+            upstream_transport=httpx2.MockTransport(respond),
+        )
+        return await client.list_tools_page(PaginatedRequestParams(cursor=cursor), listing_session=retained_session)
+
+    retained: Final = ToolListingSession()
+    first: Final = await fetch_page(None, retained)
+    assert first.next_cursor == "next"
+    with pytest.raises(MCPError):
+        await fetch_page(first.next_cursor, ToolListingSession(retained.session_id, retained.protocol_version))
+
+    request_pairs: Final = tuple(
+        (request, _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content))
+        for request in requests
+        if request.method == "POST" and request.content
+    )
+    request_messages: Final = tuple(message for _, message in request_pairs if isinstance(message, JSONRPCRequest))
+    assert tuple(message.method for message in request_messages).count("initialize") == 1
+    assert tuple(message.method for message in request_messages).count("tools/list") == 2
+    assert sum(request.method == "DELETE" for request in requests) == 1
+    continuation: Final = next(
+        request
+        for request, message in request_pairs
+        if isinstance(message, JSONRPCRequest)
+        and message.method == "tools/list"
+        and (message.params or {}).get("cursor") is not None
+    )
+    assert continuation.headers.get("authorization") == " ".join(("Bearer", "listing-test"))
+    assert continuation.headers.get("mcp-session-id") == session_id
+    assert continuation.headers.get("mcp-protocol-version") == protocol_version
+    deletion: Final = next(request for request in requests if request.method == "DELETE")
+    assert deletion.headers.get("authorization") == " ".join(("Bearer", "listing-test"))
+    assert deletion.headers.get("mcp-session-id") == session_id
+    assert deletion.headers.get("mcp-protocol-version") == protocol_version
+
+
+@pytest.mark.asyncio
+async def test_session_bound_final_page_retry_window_allows_retry_then_deletes() -> None:
+    protocol_version: Final = "2025-11-25"
+    session_id: Final = "upstream-session-retry-window"
+    requests: Final[list[httpx2.Request]] = []  # mutable-ok: captures mock transport requests
+    deleted: Final = asyncio.Event()
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if request.method == "DELETE":
+            deleted.set()
+            return httpx2.Response(200)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, (JSONRPCRequest, JSONRPCNotification))
+        if isinstance(message, JSONRPCNotification):
+            return httpx2.Response(202)
+        if message.method == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "protocolVersion": protocol_version,
+                        "capabilities": {},
+                        "serverInfo": {"name": "retry-window-test", "version": "1"},
+                    },
+                },
+                headers={"mcp-session-id": session_id},
+            )
+        cursor: Final = (message.params or {}).get("cursor")
+        assert request.headers.get("mcp-session-id") == session_id
+        if cursor is None:
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "tools": [{"name": "tool-0", "inputSchema": {"type": "object"}}],
+                        "nextCursor": "page-2",
+                    },
+                },
+            )
+        assert cursor == "page-2"
+        assert not deleted.is_set()
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {
+                    "tools": [{"name": "tool-1", "inputSchema": {"type": "object"}}],
+                    "nextCursor": None,
+                },
+            },
+        )
+
+    async def fetch_page(cursor: str | None, retained_session: ToolListingSession) -> ListToolsResult:
+        client: Final = MCPClient(
+            server_url="https://example.com/mcp-retry-window",
+            protocol_version=protocol_version,
+            extra_headers={"Authorization": " ".join(("Bearer", "listing-test"))},
+            upstream_transport=httpx2.MockTransport(respond),
+        )
+        return await client.list_tools_page(PaginatedRequestParams(cursor=cursor), listing_session=retained_session)
+
+    first_session: Final = ToolListingSession(final_page_retry_window_seconds=30.0)
+    first_page: Final = await fetch_page(None, first_session)
+    assert first_page.next_cursor == "page-2"
+
+    final_page: Final = await fetch_page(
+        first_page.next_cursor,
+        ToolListingSession(
+            first_session.session_id,
+            first_session.protocol_version,
+            final_page_retry_window_seconds=30.0,
+        ),
+    )
+    assert [tool.name for tool in final_page.tools] == ["tool-1"]
+    assert final_page.next_cursor is None
+    assert not deleted.is_set()
+
+    retried_final_page: Final = await fetch_page(
+        first_page.next_cursor,
+        ToolListingSession(
+            first_session.session_id,
+            first_session.protocol_version,
+            final_page_retry_window_seconds=30.0,
+        ),
+    )
+    assert [tool.name for tool in retried_final_page.tools] == ["tool-1"]
+    assert retried_final_page.next_cursor is None
+    assert not deleted.is_set()
+
+    session_key: Final = ("https://example.com/mcp-retry-window", session_id)
+    tracker: Final = mcp_client_module.listing_session_tracker()
+    entry: Final = tracker._entries[session_key]
+    assert entry.timer is not None and not entry.timer.cancelled()
+    entry.timer.cancel()
+    tracker._on_expired(session_key)
+    await asyncio.wait_for(deleted.wait(), timeout=2.0)
+    deletes: Final = tuple(request for request in requests if request.method == "DELETE")
+    assert len(deletes) == 1
+    assert deletes[0].headers.get("authorization") == " ".join(("Bearer", "listing-test"))
+    assert deletes[0].headers.get("mcp-session-id") == session_id
+    assert deletes[0].headers.get("mcp-protocol-version") == protocol_version
+
+
+@pytest.mark.asyncio
+async def test_session_bound_abandoned_listing_deletes_on_ttl_expiry() -> None:
+    protocol_version: Final = "2025-11-25"
+    session_id: Final = "upstream-session-abandoned-ttl"
+    requests: Final[list[httpx2.Request]] = []  # mutable-ok: captures mock transport requests
+    deleted: Final = asyncio.Event()
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if request.method == "DELETE":
+            deleted.set()
+            return httpx2.Response(200)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, (JSONRPCRequest, JSONRPCNotification))
+        if isinstance(message, JSONRPCNotification):
+            return httpx2.Response(202)
+        if message.method == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "protocolVersion": protocol_version,
+                        "capabilities": {},
+                        "serverInfo": {"name": "abandoned-ttl-test", "version": "1"},
+                    },
+                },
+                headers={"mcp-session-id": session_id},
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {
+                    "tools": [{"name": "tool-0", "inputSchema": {"type": "object"}}],
+                    "nextCursor": "page-2",
+                },
+            },
+        )
+
+    client: Final = MCPClient(
+        server_url="https://example.com/mcp-abandoned-ttl",
+        protocol_version=protocol_version,
+        extra_headers={"Authorization": " ".join(("Bearer", "listing-test"))},
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    retained: Final = ToolListingSession(owner_scope="caller-abandoned", ttl_seconds=30.0)
+    page: Final = await client.list_tools_page(PaginatedRequestParams(cursor=None), listing_session=retained)
+    assert page.next_cursor == "page-2"
+    assert not deleted.is_set()
+
+    session_key: Final = ("https://example.com/mcp-abandoned-ttl", session_id)
+    tracker: Final = mcp_client_module.listing_session_tracker()
+    entry: Final = tracker._entries[session_key]
+    assert entry.timer is not None and not entry.timer.cancelled()
+    entry.timer.cancel()
+    tracker._on_expired(session_key)
+    await asyncio.wait_for(deleted.wait(), timeout=2.0)
+    deletes: Final = tuple(request for request in requests if request.method == "DELETE")
+    assert len(deletes) == 1
+    assert deletes[0].headers.get("mcp-session-id") == session_id
+    assert deletes[0].headers.get("mcp-protocol-version") == protocol_version
+
+
+@pytest.mark.asyncio
+async def test_session_bound_per_owner_cap_rejects_overflow_without_deleting_active_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp import MCPError
+
+    from litellm.constants import MCP_TOOL_LISTING_MAX_RETAINED_SESSIONS_PER_OWNER
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    isolated_tracker: Final = _ToolListingSessionTracker(
+        asyncio.get_running_loop(),
+        max_per_owner=MCP_TOOL_LISTING_MAX_RETAINED_SESSIONS_PER_OWNER,
+        max_total=64,
+    )
+    monkeypatch.setattr("litellm.mcp_client.client.listing_session_tracker", lambda: isolated_tracker)
+
+    protocol_version: Final = "2025-11-25"
+    issued_counter: Final[list[int]] = [0]  # mutable-ok: sequential session id counter for mock upstream
+    deleted_ids: Final[list[str]] = []  # mutable-ok: records deleted session ids
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            deleted_session: Final = request.headers.get("mcp-session-id")
+            if deleted_session is not None:
+                deleted_ids.append(deleted_session)
+            return httpx2.Response(200)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, (JSONRPCRequest, JSONRPCNotification))
+        if isinstance(message, JSONRPCNotification):
+            return httpx2.Response(202)
+        if message.method == "initialize":
+            session_id: Final = f"session-{issued_counter[0]}"
+            issued_counter[0] += 1
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "protocolVersion": protocol_version,
+                        "capabilities": {},
+                        "serverInfo": {"name": "cap-test", "version": "1"},
+                    },
+                },
+                headers={"mcp-session-id": session_id},
+            )
+        active_session: Final = request.headers.get("mcp-session-id")
+        assert active_session is not None
+        assert active_session not in deleted_ids
+        params: Final = message.params or {}
+        if params.get("cursor") == "page-2":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "tools": [{"name": "tool-1", "inputSchema": {"type": "object"}}],
+                    },
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {
+                    "tools": [{"name": "tool-0", "inputSchema": {"type": "object"}}],
+                    "nextCursor": "page-2",
+                },
+            },
+        )
+
+    async def start_walk(owner_scope: str) -> str:
+        client: Final = MCPClient(
+            server_url="https://example.com/mcp-cap-test",
+            protocol_version=protocol_version,
+            extra_headers={"Authorization": " ".join(("Bearer", "listing-test"))},
+            upstream_transport=httpx2.MockTransport(respond),
+        )
+        retained: Final = ToolListingSession(owner_scope=owner_scope, ttl_seconds=60.0)
+        page: Final = await client.list_tools_page(PaginatedRequestParams(cursor=None), listing_session=retained)
+        assert page.next_cursor == "page-2"
+        assert retained.session_id is not None
+        return retained.session_id
+
+    caller_a_sessions: Final = tuple(
+        [await start_walk("caller-a") for _ in range(MCP_TOOL_LISTING_MAX_RETAINED_SESSIONS_PER_OWNER)]
+    )
+    caller_b_session: Final = await start_walk("caller-b")
+    assert deleted_ids == []
+
+    with pytest.raises(MCPError, match="Too many active MCP tool listing sessions"):
+        await start_walk("caller-a")
+
+    assert len(deleted_ids) == 1
+    assert deleted_ids[0] not in caller_a_sessions
+    assert deleted_ids[0] != caller_b_session
+
+    continuation_client: Final = MCPClient(
+        server_url="https://example.com/mcp-cap-test",
+        protocol_version=protocol_version,
+        extra_headers={"Authorization": " ".join(("Bearer", "listing-test"))},
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    continuation_session: Final = ToolListingSession(
+        caller_a_sessions[0],
+        protocol_version,
+        owner_scope="caller-a",
+        ttl_seconds=60.0,
+        final_page_retry_window_seconds=0.0,
+    )
+    page_two: Final = await continuation_client.list_tools_page(
+        PaginatedRequestParams(cursor="page-2"),
+        listing_session=continuation_session,
+    )
+    assert [tool.name for tool in page_two.tools] == ["tool-1"]
+    assert page_two.next_cursor is None
+    assert caller_a_sessions[0] in deleted_ids
+
+
+@pytest.mark.asyncio
+async def test_session_bound_global_cap_rejects_second_server_instead_of_evicting_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp import MCPError
+
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    protocol_version: Final = "2025-11-25"
+    isolated_tracker: Final = _ToolListingSessionTracker(
+        asyncio.get_running_loop(),
+        max_per_owner=8,
+        max_total=1,
+    )
+    monkeypatch.setattr("litellm.mcp_client.client.listing_session_tracker", lambda: isolated_tracker)
+
+    deleted_ids: Final[list[str]] = []  # mutable-ok: records deleted session ids
+    issued: Final[list[int]] = [0]  # mutable-ok: sequential session id counter
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            deleted_session: Final = request.headers.get("mcp-session-id")
+            if deleted_session is not None:
+                deleted_ids.append(deleted_session)
+            return httpx2.Response(200)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, (JSONRPCRequest, JSONRPCNotification))
+        if isinstance(message, JSONRPCNotification):
+            return httpx2.Response(202)
+        if message.method == "initialize":
+            session_id: Final = f"global-session-{issued[0]}"
+            issued[0] += 1
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "protocolVersion": protocol_version,
+                        "capabilities": {},
+                        "serverInfo": {"name": "cap-global", "version": "1"},
+                    },
+                },
+                headers={"mcp-session-id": session_id},
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {
+                    "tools": [{"name": "tool-0", "inputSchema": {"type": "object"}}],
+                    "nextCursor": "page-2",
+                },
+            },
+        )
+
+    first_client: Final = MCPClient(
+        server_url="https://example.com/mcp-global-a",
+        protocol_version=protocol_version,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    first_session: Final = ToolListingSession(owner_scope="caller-a", ttl_seconds=60.0)
+    await first_client.list_tools_page(PaginatedRequestParams(cursor=None), listing_session=first_session)
+    assert first_session.session_id == "global-session-0"
+    assert deleted_ids == []
+
+    second_client: Final = MCPClient(
+        server_url="https://example.com/mcp-global-b",
+        protocol_version=protocol_version,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    second_session: Final = ToolListingSession(owner_scope="caller-a", ttl_seconds=60.0)
+    with pytest.raises(MCPError, match="Too many active MCP tool listing sessions"):
+        await second_client.list_tools_page(PaginatedRequestParams(cursor=None), listing_session=second_session)
+
+    assert deleted_ids == ["global-session-1"]
+    assert ("https://example.com/mcp-global-a", "global-session-0") in isolated_tracker._entries
+    isolated_tracker.discard(("https://example.com/mcp-global-a", "global-session-0"))
+
+
+@pytest.mark.asyncio
+async def test_session_bound_continuation_on_full_worker_preserves_valid_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    protocol_version: Final = "2025-11-25"
+    isolated_tracker: Final = _ToolListingSessionTracker(
+        asyncio.get_running_loop(),
+        max_per_owner=1,
+        max_total=1,
+    )
+    monkeypatch.setattr("litellm.mcp_client.client.listing_session_tracker", lambda: isolated_tracker)
+
+    deleted_ids: Final[list[str]] = []  # mutable-ok: records upstream DELETE session ids
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            deleted_session: Final = request.headers.get("mcp-session-id")
+            if deleted_session is not None:
+                deleted_ids.append(deleted_session)
+            return httpx2.Response(200)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, (JSONRPCRequest, JSONRPCNotification))
+        if isinstance(message, JSONRPCNotification):
+            return httpx2.Response(202)
+        if message.method == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "protocolVersion": protocol_version,
+                        "capabilities": {},
+                        "serverInfo": {"name": "full-worker", "version": "1"},
+                    },
+                },
+                headers={"mcp-session-id": "worker-b-existing"},
+            )
+        params: Final = message.params or {}
+        if params.get("cursor") == "page-2":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "tools": [{"name": "tool-1", "inputSchema": {"type": "object"}}],
+                        "nextCursor": "page-3",
+                    },
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {
+                    "tools": [{"name": "tool-0", "inputSchema": {"type": "object"}}],
+                    "nextCursor": "page-2",
+                },
+            },
+        )
+
+    filler_client: Final = MCPClient(
+        server_url="https://example.com/mcp-full-worker",
+        protocol_version=protocol_version,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    filler_session: Final = ToolListingSession(owner_scope="caller-other", ttl_seconds=60.0)
+    await filler_client.list_tools_page(PaginatedRequestParams(cursor=None), listing_session=filler_session)
+    assert filler_session.session_id == "worker-b-existing"
+
+    continuation_client: Final = MCPClient(
+        server_url="https://example.com/mcp-full-worker",
+        protocol_version=protocol_version,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    continuation_session: Final = ToolListingSession(
+        "worker-a-session",
+        protocol_version,
+        owner_scope="caller-a",
+        ttl_seconds=60.0,
+    )
+    page_two: Final = await continuation_client.list_tools_page(
+        PaginatedRequestParams(cursor="page-2"),
+        listing_session=continuation_session,
+    )
+    assert [tool.name for tool in page_two.tools] == ["tool-1"]
+    assert page_two.next_cursor == "page-3"
+    assert deleted_ids == []
+    assert ("https://example.com/mcp-full-worker", "worker-b-existing") in isolated_tracker._entries
+    isolated_tracker.discard(("https://example.com/mcp-full-worker", "worker-b-existing"))
+
+
+@pytest.mark.asyncio
+async def test_in_flight_continuation_pauses_expiry_timer_until_page_completes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    protocol_version: Final = "2025-06-18"
+    deleted_ids: Final[list[str]] = []
+    isolated_tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(),
+        max_per_owner=8,
+        max_total=16,
+    )
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: isolated_tracker)
+    session_key: Final = ("https://example.com/mcp-in-flight", "in-flight-session")
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            session_id = request.headers.get("mcp-session-id")
+            if session_id is not None:
+                deleted_ids.append(session_id)
+            return httpx2.Response(204)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        if isinstance(message, JSONRPCNotification):
+            return httpx2.Response(202)
+        assert isinstance(message, JSONRPCRequest)
+        if message.method == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "protocolVersion": protocol_version,
+                        "capabilities": {},
+                        "serverInfo": {"name": "slow-page", "version": "1"},
+                    },
+                },
+                headers={"mcp-session-id": "in-flight-session"},
+            )
+        params: Final = message.params or {}
+        if params.get("cursor") == "page-2":
+            entry: Final = isolated_tracker._entries.get(session_key)
+            assert entry is not None and (entry.timer is None or entry.timer.cancelled()), (
+                "expiry timer must be paused while page 2 is in flight"
+            )
+            assert deleted_ids == []
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message.id,
+                    "result": {
+                        "tools": [{"name": "tool-2", "inputSchema": {"type": "object"}}],
+                        "nextCursor": "page-3",
+                    },
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {
+                    "tools": [{"name": "tool-1", "inputSchema": {"type": "object"}}],
+                    "nextCursor": "page-2",
+                },
+            },
+        )
+
+    client: Final = MCPClient(
+        server_url="https://example.com/mcp-in-flight",
+        protocol_version=protocol_version,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    first_session: Final = ToolListingSession(owner_scope="caller-a", ttl_seconds=60.0)
+    page_one: Final = await client.list_tools_page(PaginatedRequestParams(cursor=None), listing_session=first_session)
+    assert page_one.next_cursor == "page-2"
+    assert first_session.session_id == "in-flight-session"
+
+    second_session: Final = ToolListingSession(
+        first_session.session_id,
+        first_session.protocol_version,
+        owner_scope="caller-a",
+        ttl_seconds=60.0,
+    )
+    page_two: Final = await client.list_tools_page(
+        PaginatedRequestParams(cursor="page-2"), listing_session=second_session
+    )
+    assert [tool.name for tool in page_two.tools] == ["tool-2"]
+    assert deleted_ids == []
+    isolated_tracker.discard(session_key)
+
+
+@pytest.mark.asyncio
+async def test_cross_worker_final_page_retry_defers_cleanup_and_releases_slot_after_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    protocol_version: Final = "2025-06-18"
+    deleted_ids: Final[list[str]] = []
+    loop: Final = asyncio.get_running_loop()
+    tracker_a: Final = mcp_client_module._ToolListingSessionTracker(loop, max_per_owner=8, max_total=16)
+    tracker_b: Final = mcp_client_module._ToolListingSessionTracker(loop, max_per_owner=8, max_total=16)
+    active_tracker: Final[list[mcp_client_module._ToolListingSessionTracker]] = [tracker_a]
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: active_tracker[0])
+    session_key: Final = ("https://example.com/mcp-cross-worker", "cross-worker-session")
+    now: Final[list[float]] = [1000.0]
+
+    class _ControlledSharedLease:
+        def __init__(self) -> None:
+            self.record: tuple[str, float] | None = None
+
+        async def hold_active(self, _server_url: str, _session_id: str, token: str, hold_seconds: float) -> None:
+            self.record = (token, now[0] + hold_seconds)
+
+        async def release_active(self, _server_url: str, _session_id: str, token: str, idle_seconds: float) -> None:
+            if self.record is None or self.record[0] != token:
+                return
+            self.record = ("idle", now[0] + idle_seconds if idle_seconds > 0 else 0.0)
+
+        async def remaining_hold_seconds(self, _server_url: str, _session_id: str) -> float:
+            if self.record is None:
+                return 0.0
+            return max(0.0, self.record[1] - now[0])
+
+        async def mark_closed(self, _server_url: str, _session_id: str, _ttl_seconds: float) -> None:
+            return None
+
+        async def filter_closed(self, _sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            return frozenset()
+
+    shared_lease: Final = _ControlledSharedLease()
+    final_page_calls: Final[list[int]] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            session_id = request.headers.get("mcp-session-id")
+            if session_id is not None:
+                deleted_ids.append(session_id)
+            return httpx2.Response(204)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        if isinstance(message, JSONRPCNotification):
+            return httpx2.Response(202)
+        assert isinstance(message, JSONRPCRequest)
+        final_page_calls.append(1)
+        if len(final_page_calls) == 2:
+            now[0] += 20.0
+            active_tracker[0] = tracker_a
+            try:
+                tracker_a._on_expired(session_key)
+                await asyncio.gather(*list(tracker_a._pending_cleanups))
+            finally:
+                active_tracker[0] = tracker_b
+            assert deleted_ids == [], "worker A must not DELETE while worker B retry holds the shared lease"
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {"tools": [{"name": "final-tool", "inputSchema": {"type": "object"}}]},
+            },
+        )
+
+    client_a: Final = MCPClient(
+        server_url="https://example.com/mcp-cross-worker",
+        protocol_version=protocol_version,
+        timeout=60.0,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    client_b: Final = MCPClient(
+        server_url="https://example.com/mcp-cross-worker",
+        protocol_version=protocol_version,
+        timeout=60.0,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+
+    session_a: Final = ToolListingSession(
+        "cross-worker-session",
+        protocol_version,
+        owner_scope="caller-a",
+        ttl_seconds=600.0,
+        final_page_retry_window_seconds=15.0,
+        lease_coordinator=shared_lease,
+    )
+    first_final: Final = await client_a.list_tools_page(
+        PaginatedRequestParams(cursor="page-last"),
+        listing_session=session_a,
+    )
+    assert [tool.name for tool in first_final.tools] == ["final-tool"]
+
+    active_tracker[0] = tracker_b
+    session_b: Final = ToolListingSession(
+        "cross-worker-session",
+        protocol_version,
+        owner_scope="caller-a",
+        ttl_seconds=600.0,
+        final_page_retry_window_seconds=15.0,
+        lease_coordinator=shared_lease,
+    )
+    retry_final: Final = await client_b.list_tools_page(
+        PaginatedRequestParams(cursor="page-last"),
+        listing_session=session_b,
+    )
+    assert [tool.name for tool in retry_final.tools] == ["final-tool"]
+    assert deleted_ids == []
+
+    now[0] += 16.0
+    tracker_b._on_expired(session_key)
+    await asyncio.gather(*list(tracker_b._pending_cleanups))
+    assert deleted_ids == ["cross-worker-session"]
+    assert session_key not in tracker_b._entries
+    tracker_a.discard(session_key)
+    tracker_b.discard(session_key)
+
+
+@pytest.mark.asyncio
+async def test_failed_fresh_handshake_deletes_session_immediately_even_when_tracker_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deleted_ids: Final[list[str]] = []
+    full_tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=0, max_total=0
+    )
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: full_tracker)
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            session_id = request.headers.get("mcp-session-id")
+            if session_id is not None:
+                deleted_ids.append(session_id)
+            return httpx2.Response(204)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, JSONRPCRequest)
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {
+                    "protocolVersion": "1999-01-01",
+                    "capabilities": {},
+                    "serverInfo": {"name": "mismatch", "version": "1"},
+                },
+            },
+            headers={"mcp-session-id": "failed-handshake-session"},
+        )
+
+    client: Final = MCPClient(
+        server_url="https://example.com/mcp-bad-handshake",
+        protocol_version="2025-06-18",
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    fresh_session: Final = ToolListingSession(owner_scope="caller-a", ttl_seconds=600.0)
+    with pytest.raises(MCPError):
+        await client.list_tools_page(PaginatedRequestParams(cursor=None), listing_session=fresh_session)
+    assert deleted_ids == ["failed-handshake-session"]
+    assert full_tracker._entries == {}
+
+
+@pytest.mark.asyncio
+async def test_error_response_does_not_latch_listing_session_id() -> None:
+    session: Final = ToolListingSession(owner_scope="caller-a")
+    await session.observe_response(httpx2.Response(429, headers={"mcp-session-id": "failed-429-session"}))
+    assert session.session_id is None
+    await session.observe_response(httpx2.Response(200, headers={"mcp-session-id": "healthy-200-session"}))
+    assert session.session_id == "healthy-200-session"
+
+
+@pytest.mark.asyncio
+async def test_failed_continuation_keeps_upstream_session_alive_for_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    protocol_version: Final = "2025-06-18"
+    deleted_ids: Final[list[str]] = []
+    attempts: Final[list[int]] = []
+    isolated_tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=8, max_total=16
+    )
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: isolated_tracker)
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            session_id = request.headers.get("mcp-session-id")
+            if session_id is not None:
+                deleted_ids.append(session_id)
+            return httpx2.Response(204)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, JSONRPCRequest)
+        attempts.append(1)
+        if len(attempts) == 1:
+            return httpx2.Response(503, json={"error": "transient"})
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {"tools": [{"name": "recovered-tool", "inputSchema": {"type": "object"}}]},
+            },
+        )
+
+    client: Final = MCPClient(
+        server_url="https://example.com/mcp-retry-after-error",
+        protocol_version=protocol_version,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    failed_session: Final = ToolListingSession(
+        "existing-session",
+        protocol_version,
+        owner_scope="caller-a",
+        ttl_seconds=60.0,
+    )
+    with pytest.raises(httpx2.HTTPStatusError):
+        await client.list_tools_page(PaginatedRequestParams(cursor="page-2"), listing_session=failed_session)
+    assert deleted_ids == [], "failed continuation must not DELETE an existing upstream session"
+
+    retry_session: Final = ToolListingSession(
+        "existing-session",
+        protocol_version,
+        owner_scope="caller-a",
+        ttl_seconds=60.0,
+    )
+    recovered: Final = await client.list_tools_page(
+        PaginatedRequestParams(cursor="page-2"), listing_session=retry_session
+    )
+    assert [tool.name for tool in recovered.tools] == ["recovered-tool"]
+    assert deleted_ids == []
+    isolated_tracker.discard(("https://example.com/mcp-retry-after-error", "existing-session"))
+
+
+@pytest.mark.asyncio
+async def test_redis_hold_read_failure_defers_cleanup_until_recovery_or_cursor_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deleted_ids: Final[list[str]] = []
+    now: Final[list[float]] = [100.0]
+    monkeypatch.setattr(mcp_client_module.time, "monotonic", lambda: now[0])
+    isolated_tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=8, max_total=16
+    )
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: isolated_tracker)
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            session_id = request.headers.get("mcp-session-id")
+            if session_id is not None:
+                deleted_ids.append(session_id)
+            return httpx2.Response(204)
+        return httpx2.Response(200)
+
+    class _FlakyCoordinator:
+        def __init__(self, *, fail_reads: bool) -> None:
+            self.fail_reads = fail_reads
+
+        async def acquire_active(self, server_url: str, session_id: str, hold_seconds: float) -> str:
+            return "tok"
+
+        async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            return None
+
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            if self.fail_reads:
+                raise RuntimeError("redis unavailable")
+            return 0.0
+
+        async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+            return None
+
+        async def find_closed(self, server_url: str, session_ids: Sequence[str]) -> set[str]:
+            return set()
+
+    client: Final = MCPClient(
+        server_url="https://example.com/mcp-redis-outage",
+        protocol_version="2025-06-18",
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    owner_key: Final = ("owner-a", "https://example.com/mcp-redis-outage")
+    session_headers: Final = {"mcp-session-id": "sess-recover"}
+    coordinator_recover: Final = _FlakyCoordinator(fail_reads=True)
+
+    await client._terminate_listing_session(
+        {},
+        session_headers,
+        coordinator_recover,
+        "sess-recover",
+        owner_key,
+        max_defer_deadline=700.0,
+        retry_step=30.0,
+    )
+    assert deleted_ids == [], "Redis read failure must defer cleanup rather than delete an active session"
+    key_recover: Final = ("https://example.com/mcp-redis-outage", "sess-recover")
+    assert key_recover in isolated_tracker._entries
+
+    coordinator_recover.fail_reads = False
+    entry_recover: Final = isolated_tracker._entries.pop(key_recover)
+    if entry_recover.timer is not None:
+        entry_recover.timer.cancel()
+    await entry_recover.terminate()
+    assert deleted_ids == ["sess-recover"]
+
+    coordinator_down: Final = _FlakyCoordinator(fail_reads=True)
+    await client._terminate_listing_session(
+        {},
+        {"mcp-session-id": "sess-ttl-expiry"},
+        coordinator_down,
+        "sess-ttl-expiry",
+        owner_key,
+        max_defer_deadline=700.0,
+        retry_step=30.0,
+    )
+    key_expiry: Final = ("https://example.com/mcp-redis-outage", "sess-ttl-expiry")
+    assert key_expiry in isolated_tracker._entries
+    assert deleted_ids == ["sess-recover"]
+
+    now[0] = 700.0
+    entry_expiry: Final = isolated_tracker._entries.pop(key_expiry)
+    if entry_expiry.timer is not None:
+        entry_expiry.timer.cancel()
+    await entry_expiry.terminate()
+    assert deleted_ids == ["sess-recover", "sess-ttl-expiry"]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_skips_delete_when_local_continuation_is_active(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deleted_ids: Final[list[str]] = []
+    isolated_tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=8, max_total=16
+    )
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: isolated_tracker)
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            session_id = request.headers.get("mcp-session-id")
+            if session_id is not None:
+                deleted_ids.append(session_id)
+            return httpx2.Response(204)
+        return httpx2.Response(200)
+
+    client: Final = MCPClient(
+        server_url="https://example.com/mcp-active-guard",
+        protocol_version="2025-06-18",
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+    session_key: Final = ("https://example.com/mcp-active-guard", "sess-live")
+    isolated_tracker.pause_expiration(session_key)
+    isolated_tracker.pause_expiration(session_key)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        listing_session: Final = ToolListingSession(
+            "sess-live",
+            "2025-06-18",
+            owner_scope="owner-a",
+            final_page_retry_window_seconds=0.0,
+        )
+        await client._finalize_listing_session(http_client, listing_session)
+    assert deleted_ids == [], "zero-retention finalization must not DELETE while another continuation is active"
+
+    await client._terminate_listing_session(
+        {},
+        {"mcp-session-id": "sess-live"},
+        None,
+        "sess-live",
+        ("owner-a", "https://example.com/mcp-active-guard"),
+    )
+    assert deleted_ids == [], "deferred termination must not DELETE while a local continuation is active"
+
+    isolated_tracker.release_active(session_key)
+
+    async def noop_terminate() -> None:
+        return None
+
+    assert isolated_tracker.try_retain(
+        session_key, ("owner-a", "https://example.com/mcp-active-guard"), 60.0, noop_terminate
+    )
+    await asyncio.gather(*list(isolated_tracker._pending_cleanups))
+    await client._terminate_listing_session(
+        {},
+        {"mcp-session-id": "sess-live"},
+        None,
+        "sess-live",
+        ("owner-a", "https://example.com/mcp-active-guard"),
+    )
+    assert deleted_ids == [], "stale termination must not DELETE a session re-retained in the tracker"
+
+    isolated_tracker.discard(session_key)
+    await client._terminate_listing_session(
+        {},
+        {"mcp-session-id": "sess-live"},
+        None,
+        "sess-live",
+        ("owner-a", "https://example.com/mcp-active-guard"),
+    )
+    assert deleted_ids == ["sess-live"]
+
+    class _ActiveCrossWorkerCoordinator:
+        def __init__(self, hold: float | Exception = 15.0) -> None:
+            self.hold: float | Exception = hold
+
+        async def hold_active(self, server_url: str, session_id: str, token: str, hold_seconds: float) -> None:
+            return None
+
+        async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            return None
+
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            if isinstance(self.hold, Exception):
+                raise self.hold
+            return self.hold
+
+        async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+            return None
+
+        async def filter_closed(self, session_keys: tuple[tuple[str, str], ...]) -> frozenset[tuple[str, str]]:
+            return frozenset()
+
+    remote_key: Final = ("https://example.com/mcp-active-guard", "sess-remote-hold")
+    remote_coord: Final = _ActiveCrossWorkerCoordinator(hold=15.0)
+    isolated_tracker.try_retain(remote_key, ("owner-a", "https://example.com/mcp-active-guard"), 60.0, noop_terminate)
+    isolated_tracker.pause_expiration(remote_key)
+    assert isolated_tracker._entries[remote_key].timer is None
+    isolated_tracker.release_active(remote_key)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        remote_session: Final = ToolListingSession(
+            "sess-remote-hold",
+            "2025-06-18",
+            owner_scope="owner-a",
+            final_page_retry_window_seconds=0.0,
+            lease_coordinator=remote_coord,
+        )
+        await client._finalize_listing_session(http_client, remote_session)
+    assert deleted_ids == ["sess-live"], (
+        "zero-retention continuation must defer DELETE while another worker holds lease"
+    )
+    rearmed_timer: Final = isolated_tracker._entries[remote_key].timer
+    assert rearmed_timer is not None and not rearmed_timer.cancelled(), "paused entry must be rearmed when deferring"
+    isolated_tracker.discard(remote_key)
+
+    fresh_key: Final = ("https://example.com/mcp-active-guard", "sess-fresh-one-page")
+    failing_coord: Final = _ActiveCrossWorkerCoordinator(hold=RuntimeError("redis down"))
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        fresh_session: Final = ToolListingSession(
+            None,
+            "2025-06-18",
+            owner_scope="owner-a",
+            final_page_retry_window_seconds=0.0,
+            lease_coordinator=failing_coord,
+        )
+        await fresh_session.observe_response(httpx2.Response(200, headers={"mcp-session-id": "sess-fresh-one-page"}))
+        await client._finalize_listing_session(http_client, fresh_session)
+    assert deleted_ids == ["sess-live", "sess-fresh-one-page"], "fresh single-page session must DELETE without Redis"
+    assert fresh_key not in isolated_tracker._entries
+
+
+@pytest.mark.asyncio
+async def test_finalize_cancellation_during_lease_release_rearms_retained_timer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    isolated_tracker: Final = _ToolListingSessionTracker(asyncio.get_running_loop())
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: isolated_tracker)
+    server_url: Final = "https://example.com/mcp-cancel-rearm"
+    session_key: Final = (server_url, "sess-cancelled")
+
+    async def noop_terminate() -> None:
+        return None
+
+    class _CancellingLeaseCoordinator:
+        async def hold_active(self, server_url: str, session_id: str, token: str, hold_seconds: float) -> None:
+            return None
+
+        async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            raise asyncio.CancelledError
+
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            return 0.0
+
+        async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+            return None
+
+        async def filter_closed(self, session_keys: tuple[tuple[str, str], ...]) -> frozenset[tuple[str, str]]:
+            return frozenset()
+
+    isolated_tracker.try_retain(session_key, ("owner-a", server_url), 60.0, noop_terminate)
+    isolated_tracker.pause_expiration(session_key)
+    assert isolated_tracker._entries[session_key].timer is None
+
+    client: Final = MCPClient(server_url=server_url)
+    session: Final = ToolListingSession(
+        "sess-cancelled",
+        "2025-11-25",
+        owner_scope="owner-a",
+        final_page_retry_window_seconds=0.0,
+        lease_coordinator=_CancellingLeaseCoordinator(),
+    )
+    session.set_lease_token("lease-token")
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _r: httpx2.Response(204))) as http_client:
+        with pytest.raises(asyncio.CancelledError):
+            await client._finalize_listing_session(http_client, session)
+
+    rearmed_timer: Final = isolated_tracker._entries[session_key].timer
+    assert rearmed_timer is not None and not rearmed_timer.cancelled()
+    isolated_tracker.discard(session_key)
+
+
+@pytest.mark.asyncio
+async def test_finalize_cancellation_during_delete_does_not_reinsert_closed_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    isolated_tracker: Final = _ToolListingSessionTracker(asyncio.get_running_loop(), max_per_owner=1, max_total=1)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: isolated_tracker)
+    server_url: Final = "https://example.com/mcp-cancel-delete"
+    session_key: Final = (server_url, "sess-delete-cancelled")
+    delete_started: Final = asyncio.Event()
+    allow_delete: Final = asyncio.Event()
+    deleted_ids: Final[list[str | None]] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            delete_started.set()
+            await allow_delete.wait()
+            deleted_ids.append(request.headers.get("mcp-session-id"))
+            return httpx2.Response(204)
+        return httpx2.Response(200)
+
+    client: Final = MCPClient(server_url=server_url)
+    session: Final = ToolListingSession(
+        "sess-delete-cancelled",
+        "2025-11-25",
+        owner_scope="owner-a",
+        final_page_retry_window_seconds=0.0,
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        task: Final = asyncio.create_task(client._finalize_listing_session(http_client, session))
+        await delete_started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        allow_delete.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert deleted_ids == ["sess-delete-cancelled"]
+    assert session_key not in isolated_tracker._entries
+    assert isolated_tracker.try_retain(
+        (server_url, "sess-next"), ("owner-a", server_url), 60.0, lambda: asyncio.sleep(0)
+    )
+    isolated_tracker.discard((server_url, "sess-next"))
+
+
+@pytest.mark.asyncio
+async def test_full_worker_reattach_schedules_cleanup_and_keeps_next_page_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    isolated_tracker: Final = _ToolListingSessionTracker(asyncio.get_running_loop(), max_per_owner=1, max_total=1)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: isolated_tracker)
+    server_url: Final = "https://example.com/mcp-full-reattach"
+    released_idles: Final[list[float]] = []
+
+    async def noop_terminate() -> None:
+        return None
+
+    class _RecordingLeaseCoordinator:
+        async def hold_active(self, server_url: str, session_id: str, token: str, hold_seconds: float) -> None:
+            return None
+
+        async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            released_idles.append(idle_seconds)
+
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            return 0.0
+
+        async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+            return None
+
+        async def filter_closed(self, session_keys: tuple[tuple[str, str], ...]) -> frozenset[tuple[str, str]]:
+            return frozenset()
+
+    filler_key: Final = (server_url, "sess-filler")
+    reattach_key: Final = (server_url, "sess-reattach")
+    assert isolated_tracker.try_retain(filler_key, ("owner-other", server_url), 60.0, noop_terminate)
+
+    scheduled: Final[list[tuple[float, asyncio.TimerHandle]]] = []
+    loop: Final = asyncio.get_running_loop()
+    real_call_later: Final = loop.call_later
+
+    def capture_call_later(
+        delay: float, callback: Callable[..., object], *args: object, context: object = None
+    ) -> asyncio.TimerHandle:
+        handle: Final = real_call_later(delay, callback, *args)
+        scheduled.append((delay, handle))
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", capture_call_later)
+
+    client: Final = MCPClient(server_url=server_url)
+    session: Final = ToolListingSession(
+        "sess-reattach",
+        "2025-11-25",
+        owner_scope="owner-a",
+        ttl_seconds=45.0,
+        final_page_retry_window_seconds=5.0,
+        lease_coordinator=_RecordingLeaseCoordinator(),
+    )
+    session.set_lease_token("tok-1")
+    session.retain_for_page(had_cursor=True, has_next_cursor=True)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _r: httpx2.Response(204))) as http_client:
+        result: Final = await client._finalize_listing_session(http_client, session)
+
+    assert result is None
+    assert reattach_key not in isolated_tracker._entries
+    assert released_idles == [45.0]
+    assert len(scheduled) == 1 and scheduled[0][0] == 45.0
+    first_timer: Final = scheduled[0][1]
+    assert not first_timer.cancelled()
+
+    session.set_lease_token("tok-2")
+    session.stop_retaining(preserve_reattaching=True)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _r: httpx2.Response(204))) as http_client:
+        second_result: Final = await client._finalize_listing_session(http_client, session)
+
+    assert second_result is None
+    assert released_idles == [45.0, 45.0]
+    assert first_timer.cancelled()
+    assert len(scheduled) == 2 and not scheduled[1][1].cancelled()
+    isolated_tracker.discard(filler_key)
+    assert isolated_tracker.try_retain(reattach_key, ("owner-a", server_url), 60.0, noop_terminate)
+    assert scheduled[1][1].cancelled()
+    isolated_tracker.discard(reattach_key)
+    assert isolated_tracker.try_retain((server_url, "sess-new"), ("owner-b", server_url), 60.0, noop_terminate)
+    isolated_tracker.discard((server_url, "sess-new"))
+
+
+@pytest.mark.asyncio
+async def test_new_cursor_renews_ttl_while_retriable_error_preserves_remaining_delay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server_url: Final = "https://example.com/mcp-ttl-renewal"
+    session_key: Final = (server_url, "sess-renew")
+    loop: Final = asyncio.get_running_loop()
+    now: Final[list[float]] = [100.0]
+    scheduled_delays: Final[list[float]] = []
+
+    class _FakeTimer:
+        def __init__(self, deadline: float) -> None:
+            self._deadline = deadline
+            self._cancelled = False
+
+        def when(self) -> float:
+            return self._deadline
+
+        def cancel(self) -> None:
+            self._cancelled = True
+
+        def cancelled(self) -> bool:
+            return self._cancelled
+
+    monkeypatch.setattr(loop, "time", lambda: now[0])
+
+    def fake_call_later(
+        delay: float, _callback: Callable[..., object], *_args: object, context: object = None
+    ) -> _FakeTimer:
+        scheduled_delays.append(delay)
+        return _FakeTimer(now[0] + delay)
+
+    monkeypatch.setattr(loop, "call_later", fake_call_later)
+
+    isolated_tracker: Final = mcp_client_module._ToolListingSessionTracker(loop, max_per_owner=8, max_total=16)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: isolated_tracker)
+    client: Final = MCPClient(server_url=server_url)
+    session: Final = ToolListingSession("sess-renew", "2025-11-25", owner_scope="owner-a", ttl_seconds=30.0)
+
+    async def noop_terminate() -> None:
+        return None
+
+    assert isolated_tracker.try_retain(session_key, ("owner-a", server_url), 30.0, noop_terminate)
+    assert scheduled_delays == [30.0]
+
+    now[0] = 120.0
+    isolated_tracker.pause_expiration(session_key)
+    session.retain_for_page(had_cursor=True, has_next_cursor=True)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _r: httpx2.Response(204))) as http_client:
+        assert await client._finalize_listing_session(http_client, session) is None
+    assert scheduled_delays[-1] == 30.0, "new cursor must renew retention to the full configured TTL"
+
+    now[0] = 138.0
+    isolated_tracker.pause_expiration(session_key)
+    session.stop_retaining(preserve_reattaching=True)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _r: httpx2.Response(204))) as http_client:
+        assert await client._finalize_listing_session(http_client, session) is None
+    assert scheduled_delays[-1] == 12.0, "retriable error must preserve prior remaining delay"
+    isolated_tracker.discard(session_key)
