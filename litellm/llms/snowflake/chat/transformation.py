@@ -77,8 +77,6 @@ _CORTEX_OPENAI_ONLY_PARAMS: Final = (
     "stop",
 )
 
-_CORTEX_REASONING_EFFORTS: Final = frozenset({"none", "minimal", "low", "medium", "high"})
-
 _PARAMS_OPENAI_REASONING_MODELS_REJECT: Final = frozenset(
     {"frequency_penalty", "logit_bias", "presence_penalty", "stop"}
 )
@@ -321,17 +319,23 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         requested: Final = mapped.pop("reasoning_effort")
         effort_object: Final = as_str_mapping(requested)
         effort: Final = requested if effort_object is None else effort_object.get("effort")
-        if effort in _CORTEX_REASONING_EFFORTS:
-            return {**mapped, "reasoning_effort": effort}
-        if effort is None or litellm.drop_params or drop_params:
+        dropping: Final = litellm.drop_params or drop_params
+        is_single_tier: Final = effort_object is None or (effort is not None and len(effort_object) == 1)
+        if not (is_single_tier or dropping):
+            raise litellm.UnsupportedParamsError(
+                message=(
+                    f"snowflake/{model.removeprefix('snowflake/')} takes reasoning_effort as a single tier, "
+                    f"not {requested!r}. To drop unsupported params set `litellm.drop_params = True`"
+                ),
+                status_code=400,
+            )
+        if effort is None:
             return mapped
-        raise litellm.UnsupportedParamsError(
-            message=(
-                f"reasoning_effort={effort!r} is not supported for snowflake/{model.removeprefix('snowflake/')}. "
-                "To drop unsupported params set `litellm.drop_params = True`"
-            ),
-            status_code=400,
-        )
+        openai_name: Final = model.lower().removeprefix("snowflake/").removeprefix(_OPENAI_MODEL_PREFIX)
+        return {
+            **mapped,
+            **litellm.OpenAIConfig().map_openai_params({"reasoning_effort": effort}, {}, openai_name, dropping),
+        }
 
     def get_complete_url(
         self,

@@ -293,7 +293,7 @@ class OpenAIConfig(BaseConfig):
         reasoning_drop_logger: WarningLogger = verbose_logger,
         declared_reasoning_efforts: Collection[str] | None = None,
         allowed_openai_params: Collection[str] = (),
-    ) -> dict:
+    ) -> dict[str, object]:
         """ """
         if openaiOSeriesConfig.is_model_o_series_model(model=model):
             return openaiOSeriesConfig.map_openai_params(

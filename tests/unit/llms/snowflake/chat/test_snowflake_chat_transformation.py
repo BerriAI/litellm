@@ -976,12 +976,13 @@ class TestSnowflakeChatCompletion:
     @pytest.mark.parametrize(
         ("reasoning_effort", "drop_params", "sent"),
         [
-            ({"effort": "high", "summary": "detailed"}, False, {"reasoning_effort": "high"}),
-            ({"summary": "detailed"}, False, {}),
+            ({"effort": "high"}, False, {"reasoning_effort": "high"}),
+            ({"effort": "high", "summary": "detailed"}, True, {"reasoning_effort": "high"}),
+            ({"summary": "detailed"}, True, {}),
             ("xhigh", True, {}),
         ],
     )
-    def test_reasoning_effort_reaches_cortex_only_as_a_tier_it_documents(
+    def test_reasoning_effort_reaches_cortex_only_as_a_tier_the_model_takes(
         self, reasoning_effort: object, drop_params: bool, sent: dict[str, object]
     ):
         sent_bodies: Final[list[dict[str, object] | None]] = []
@@ -1006,7 +1007,10 @@ class TestSnowflakeChatCompletion:
         assert sent_body is not None
         assert {name: value for name, value in sent_body.items() if name == "reasoning_effort"} == sent
 
-    def test_reasoning_effort_tier_cortex_does_not_document_is_rejected_before_any_request(self):
+    @pytest.mark.parametrize(
+        "reasoning_effort", ["xhigh", {"effort": "high", "summary": "detailed"}, {"summary": "detailed"}]
+    )
+    def test_reasoning_effort_cortex_cannot_take_is_rejected_before_any_request(self, reasoning_effort: object):
         requests_seen: Final[list[httpx.Request]] = []
 
         def cortex_answers(request: httpx.Request) -> httpx.Response:
@@ -1021,7 +1025,7 @@ class TestSnowflakeChatCompletion:
                 account_id="FAKE-ACCOUNT",
                 api_base=FAKE_API_BASE,
                 client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(cortex_answers))),
-                reasoning_effort="xhigh",
+                reasoning_effort=reasoning_effort,
             )
 
         assert requests_seen == []
@@ -1051,7 +1055,7 @@ class TestSnowflakeChatCompletion:
             api_base=FAKE_API_BASE,
             client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(cortex_answers))),
             response_format={"type": "json_object"},
-            reasoning_effort={"effort": "low", "summary": "auto"},
+            reasoning_effort={"effort": "low"},
         )
 
         assert len(sent_bodies) == 1
