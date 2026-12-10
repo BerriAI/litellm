@@ -2833,7 +2833,7 @@ async def test_handle_logging_proxy_only_error_logs_a_refused_key_whose_team_var
     with (
         patch.object(Logging, "async_failure_handler", new=AsyncMock(return_value=None)),
         patch.object(Logging, "failure_handler", return_value=None),
-        patch("litellm.proxy.utils.threading.Thread"),
+        patch("litellm.proxy.utils.threading"),
     ):
         await ProxyLogging(user_api_key_cache=UserApiKeyCache())._handle_logging_proxy_only_error(
             request_data=request_data,
@@ -2869,7 +2869,7 @@ async def test_handle_logging_proxy_only_error_logs_a_refused_key_redacted_when_
         patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
         patch.object(Logging, "async_failure_handler", new=AsyncMock(return_value=None)),
         patch.object(Logging, "failure_handler", return_value=None),
-        patch("litellm.proxy.utils.threading.Thread"),
+        patch("litellm.proxy.utils.threading"),
     ):
         await ProxyLogging(user_api_key_cache=UserApiKeyCache())._handle_logging_proxy_only_error(
             request_data=request_data,
