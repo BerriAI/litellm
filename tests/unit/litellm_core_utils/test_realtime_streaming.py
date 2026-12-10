@@ -2280,6 +2280,61 @@ async def test_a_realtime_session_screens_every_turn_with_the_one_copy_it_picked
 
 
 @pytest.mark.asyncio
+async def test_a_realtime_session_screens_typed_turns_with_the_pre_call_copy_of_a_mixed_mode_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CountingGuardrail(CustomGuardrail):
+        def __init__(self, event_hook: GuardrailEventHooks) -> None:
+            super().__init__(guardrail_name="screen-pool", event_hook=event_hook, default_on=True)
+            self.calls = 0
+
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict,
+            input_type: Literal["request", "response"],
+            logging_obj: LiteLLMLoggingObj | None = None,
+        ) -> GenericGuardrailAPIInputs:
+            self.calls += 1
+            return inputs
+
+    pre_call_copy: Final = CountingGuardrail(GuardrailEventHooks.pre_call)
+    post_call_copy: Final = CountingGuardrail(GuardrailEventHooks.post_call)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        litellm.Router(
+            model_list=[],
+            guardrail_list=[
+                {"guardrail_name": "screen-pool", "callback": member, "litellm_params": {"guardrail": "custom"}}
+                for member in (pre_call_copy, post_call_copy)
+            ],
+        ),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [pre_call_copy, post_call_copy])
+    user_text: Final = json.dumps(
+        {
+            "type": "conversation.item.create",
+            "item": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        }
+    )
+
+    async def run_session() -> None:
+        client_ws: Final = MagicMock()
+        client_ws.send_text = AsyncMock()
+        client_ws.receive_text = AsyncMock(side_effect=[user_text] * 5 + [Exception("connection closed")])
+        backend_ws: Final = MagicMock()
+        backend_ws.send = AsyncMock()
+        backend_ws.recv = AsyncMock(side_effect=ConnectionClosed(None, None))
+        logging_obj: Final = _mock_logging()
+        logging_obj.pre_call = MagicMock()
+        await RealTimeStreaming(client_ws, backend_ws, logging_obj).client_ack_messages()
+
+    for sessions in range(1, 21):
+        await run_session()
+        assert (pre_call_copy.calls, post_call_copy.calls) == (5 * sessions, 0)
+
+
+@pytest.mark.asyncio
 async def test_realtime_function_call_output_guardrail_blocks_and_returns_error(monkeypatch: pytest.MonkeyPatch):
     """
     Test that a client-supplied function_call_output whose content triggers a

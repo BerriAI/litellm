@@ -1,6 +1,6 @@
 import json
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
@@ -239,21 +239,27 @@ def _in_role_scope(guardrail: "CustomGuardrail", role: str) -> bool:
     )
 
 
-def realtime_session_callbacks(
-    callbacks: Iterable[object], request_data: Mapping[str, object], picks: GuardrailPicks
-) -> tuple[object, ...]:
-    from litellm.types.guardrails import GuardrailEventHooks
-
-    check_data: Final = {**request_data, "stream": True}
-    session_hooks: Final = (
-        GuardrailEventHooks.realtime_input_transcription,
-        GuardrailEventHooks.pre_call,
-        GuardrailEventHooks.post_call,
+@dataclass(slots=True)
+class RealtimeGuardrailPicks:
+    by_event_hooks: dict[frozenset[str], GuardrailPicks] = field(  # mutable-ok: one pick set per kind of check
+        default_factory=dict
     )
+
+    def for_event_hooks(self, event_hooks: Iterable[str]) -> GuardrailPicks:
+        return self.by_event_hooks.setdefault(frozenset(event_hooks), GuardrailPicks())
+
+
+def realtime_session_callbacks(
+    callbacks: Iterable[object],
+    request_data: Mapping[str, object],
+    event_hooks: Sequence["GuardrailEventHooks"],
+    picks: RealtimeGuardrailPicks,
+) -> tuple[object, ...]:
+    check_data: Final = {**request_data, "stream": True}
     return proxy_load_balanced_callbacks(
         callbacks,
-        lambda callback: any(callback.should_run_guardrail(data=check_data, event_type=hook) for hook in session_hooks),
-        picks,
+        lambda callback: realtime_runner_guardrail(callback, check_data, event_hooks) is not None,
+        picks.for_event_hooks(event_hooks),
     )
 
 

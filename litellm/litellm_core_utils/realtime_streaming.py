@@ -39,7 +39,6 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
     without,
 )
-from litellm.litellm_core_utils.guardrail_load_balancing import GuardrailPicks
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.realtime.transcription_protocol import (
     SESSION_UPDATE_EVENT_TYPES,
@@ -66,6 +65,7 @@ from .realtime_errors import client_close_code, realtime_error_event, websocket_
 from .realtime_guardrails import (
     RealtimeGuardedItem,
     RealtimeGuardrailBlock,
+    RealtimeGuardrailPicks,
     RealtimeGuardrailRewrite,
     RealtimeGuardrailVerdict,
     RealtimeMessageText,
@@ -537,7 +537,7 @@ class RealTimeStreaming:
     ):
         self.websocket: _ClientWebSocket = websocket
         self._listens_only: Final = listens_only
-        self._guardrail_picks: Final = GuardrailPicks()
+        self._guardrail_picks: Final = RealtimeGuardrailPicks()
         self._clock: Final = clock
         self._joined_at: Final = clock()
         self._call_closed_at: float | None = None
@@ -1849,10 +1849,11 @@ class RealTimeStreaming:
 
     def _guardrail_callbacks(self) -> Sequence[object]:
         """A session that only listens to a call it does not carry cannot hold back or replace a turn, so it screens nothing."""
-        return (
-            ()
-            if self._listens_only
-            else realtime_session_callbacks(litellm.callbacks, self.request_data, self._guardrail_picks)
+        return () if self._listens_only else litellm.callbacks
+
+    def _screening_callbacks(self, event_hooks: Sequence["GuardrailEventHooks"]) -> tuple[object, ...]:
+        return realtime_session_callbacks(
+            self._guardrail_callbacks(), self.request_data, event_hooks, self._guardrail_picks
         )
 
     def _has_realtime_guardrails_for_event_hooks(
@@ -1913,11 +1914,12 @@ class RealTimeStreaming:
                 (transcript,), "user", item_id, pre_block_backend_message, event_hooks
             )
             return isinstance(verdict, RealtimeGuardrailBlock)
+        screened_hooks: Final = event_hooks or (GuardrailEventHooks.realtime_input_transcription,)
         if realtime_screening_guardrails(
             "user",
-            event_hooks or (GuardrailEventHooks.realtime_input_transcription,),
+            screened_hooks,
             {**self.request_data, "stream": True},
-            self._guardrail_callbacks(),
+            self._screening_callbacks(screened_hooks),
         ):
             raise TypeError(f"Realtime guardrails cannot screen a {type(transcript).__name__} transcript")
         return False
@@ -1965,13 +1967,16 @@ class RealTimeStreaming:
         """
         from litellm.types.guardrails import GuardrailEventHooks
 
+        screened_hooks: Final = (
+            event_hooks if event_hooks is not None else (GuardrailEventHooks.realtime_input_transcription,)
+        )
         block: Final = await realtime_guardrail_verdict(
             texts,
             role,
-            event_hooks if event_hooks is not None else (GuardrailEventHooks.realtime_input_transcription,),
+            screened_hooks,
             self.request_data,
             self.user_api_key_dict,
-            self._guardrail_callbacks(),
+            self._screening_callbacks(screened_hooks),
         )
         if not isinstance(block, RealtimeGuardrailBlock):
             return block

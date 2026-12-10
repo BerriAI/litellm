@@ -1414,7 +1414,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
         self.logging_only_guardrail_masked: bool = False
-        self._logging_only_guardrail_picks: Final = GuardrailPicks()
+        self._logging_only_guardrail_picks: GuardrailPicks = GuardrailPicks()
 
     def copy_for_new_call(self, litellm_call_id: str, start_time: datetime.datetime) -> "Logging":
         """One turn of a long-lived connection: the connection's deployment, key and metadata under its own call id,
@@ -1453,6 +1453,7 @@ class Logging(LiteLLMLoggingBaseClass):
         new_call.deferred_success_result = None
         new_call.streaming_chunks = []
         new_call.sync_streaming_chunks = []
+        new_call._logging_only_guardrail_picks = GuardrailPicks()
         return new_call
 
     def reset_caching_details(self) -> None:

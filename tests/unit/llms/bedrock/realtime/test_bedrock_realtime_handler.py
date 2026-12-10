@@ -2058,6 +2058,34 @@ class TestBedrockRealtimeGuardrails:
         forward.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_a_session_screens_typed_turns_with_the_pre_call_copy_of_a_mixed_mode_pool(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pre_call_copy: Final = self._guardrail()
+        post_call_copy: Final = self._guardrail(event_hook=GuardrailEventHooks.post_call)
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.llm_router",
+            litellm.Router(
+                model_list=[],
+                guardrail_list=[
+                    {"guardrail_name": "no_secrets", "callback": member, "litellm_params": {"guardrail": "custom"}}
+                    for member in (pre_call_copy, post_call_copy)
+                ],
+            ),
+        )
+
+        async def run_session() -> None:
+            session: Final = BedrockRealtimeGuardrails(callbacks=lambda: (pre_call_copy, post_call_copy))
+            for _ in range(5):
+                await session.screen_client_event(
+                    json.loads(self._user_text(self.CLEAN_TEXT)), RealtimeClientWS(), AsyncMock()
+                )
+
+        for sessions in range(1, 21):
+            await run_session()
+            assert (len(pre_call_copy.checked), len(post_call_copy.checked)) == (5 * sessions, 0)
+
+    @pytest.mark.asyncio
     async def test_blocked_typed_message_never_reaches_bedrock_and_the_violation_is_voiced(
         self, stub_aws_models: None
     ) -> None:

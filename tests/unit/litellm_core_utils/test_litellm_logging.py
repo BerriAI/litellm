@@ -4889,6 +4889,61 @@ def test_a_balanced_pool_of_logging_only_guardrails_runs_one_copy_per_logged_req
     assert all(member.calls > 0 for member in copies)
 
 
+def test_each_websocket_turn_picks_its_own_copy_from_a_balanced_pool_of_logging_only_guardrails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    class CountingGuardrail(CustomGuardrail):
+        def __init__(self) -> None:
+            super().__init__(guardrail_name="mask-pool", event_hook=GuardrailEventHooks.logging_only, default_on=True)
+            self.calls = 0
+
+        def logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            self.calls += 1
+            return kwargs, result
+
+    copies: Final = (CountingGuardrail(), CountingGuardrail())
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        litellm.Router(
+            model_list=[],
+            guardrail_list=[
+                {"guardrail_name": "mask-pool", "callback": member, "litellm_params": {"guardrail": "custom"}}
+                for member in copies
+            ],
+        ),
+    )
+    connection: Final = LitellmLogging(
+        model="gpt-5.5",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.aresponses_websocket.value,
+        start_time=time.time(),
+        litellm_call_id="connection-call",
+        function_id="connection-call",
+    )
+
+    def log_turn(index: int) -> tuple[int, ...]:
+        before: Final = tuple(member.calls for member in copies)
+        turn: Final = connection.copy_for_new_call(litellm_call_id=f"turn-{index}", start_time=datetime.datetime.now())
+        with patch.object(turn, "get_combined_callback_list", return_value=list(copies)):
+            turn.success_handler(
+                result=ModelResponse(choices=[{"message": {"role": "assistant", "content": "hello"}}]),
+                start_time=datetime.datetime.now(),
+                end_time=datetime.datetime.now(),
+                cache_hit=False,
+            )
+        return tuple(member.calls - calls for member, calls in zip(copies, before))
+
+    turns: Final = tuple(log_turn(index) for index in range(20))
+    assert all(sorted(ran) == [0, 1] for ran in turns)
+    assert {ran.index(1) for ran in turns} == {0, 1}
+
+
 def test_success_handler_runs_guardrail_logging_hook_when_enabled(logging_obj):
     """Ensure CustomGuardrail logging_hook runs when should_run_guardrail is True."""
     import datetime

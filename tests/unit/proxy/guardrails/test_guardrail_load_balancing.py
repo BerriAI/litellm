@@ -32,6 +32,7 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.router_api import ChangeSet
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.guardrails import GuardrailEventHooks, GuardrailStreamScope
+from litellm.types.router import GuardrailTypedDict
 from litellm.types.utils import CallTypesLiteral, ModelResponseStream
 
 
@@ -1183,13 +1184,19 @@ class _LoggedMessages(Handler):
         self.messages.append(record.getMessage())
 
 
-def _pool(name: str, copies: tuple[CustomGuardrail, ...], mode: str, weights: tuple[int, ...] = ()) -> list[dict]:
+def _pool(
+    name: str, copies: tuple[CustomGuardrail, ...], mode: str, weights: tuple[int, ...] = ()
+) -> list[GuardrailTypedDict]:
     return [
         {
             "guardrail_name": name,
             "id": f"{name}-{index}",
             "callback": cb,
-            "litellm_params": {"guardrail": "custom", "mode": mode, **({"weight": weights[index]} if weights else {})},
+            "litellm_params": (
+                {"guardrail": "custom", "mode": mode, "weight": weights[index]}
+                if weights
+                else {"guardrail": "custom", "mode": mode}
+            ),
         }
         for index, cb in enumerate(copies)
     ]

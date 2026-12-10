@@ -33,13 +33,13 @@ from litellm.constants import (
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
 )
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
-from litellm.litellm_core_utils.guardrail_load_balancing import GuardrailPicks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.realtime_errors import realtime_error_event
 from litellm.litellm_core_utils.realtime_guardrails import (
     RealtimeGuardedItem,
     RealtimeGuardrailBlock,
+    RealtimeGuardrailPicks,
     RealtimeGuardrailRewrite,
     RealtimeGuardrailVerdict,
     RealtimeToolOutput,
@@ -533,7 +533,7 @@ class BedrockRealtimeGuardrails:
         self._request_data: Final = request_data
         self._user_api_key_dict: Final = user_api_key_dict
         self._callbacks: Final = callbacks
-        self._guardrail_picks: Final = GuardrailPicks()
+        self._guardrail_picks: Final = RealtimeGuardrailPicks()
         self._violation_count = 0
         self._drop_next_response_create = False
         self._failed = False
@@ -552,7 +552,7 @@ class BedrockRealtimeGuardrails:
                 (hook,),
                 self._request_data,
                 self._user_api_key_dict,
-                realtime_session_callbacks(self._callbacks(), self._request_data, self._guardrail_picks),
+                realtime_session_callbacks(self._callbacks(), self._request_data, (hook,), self._guardrail_picks),
             )
         except Exception as e:  # noqa: BLE001  # a guardrail that cannot decide fails closed, never as a Bedrock failure
             verbose_proxy_logger.warning("Bedrock Realtime: a guardrail failed, ending the session: %s", e)
