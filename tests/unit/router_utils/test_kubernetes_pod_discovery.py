@@ -2212,3 +2212,38 @@ def test_unresolved_deployment_does_not_record_pod_selection(
 
     assert resolved is deployment
     assert KUBERNETES_POD_ROUTING_KEY not in resolved
+
+
+def test_session_affinity_stays_sticky_when_blake2b_takes_no_digest_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A FIPS Python that routes BLAKE2b through OpenSSL rejects digest_size, as seen on UBI9 Python 3.12."""
+    ips: Final = ("10.0.0.1", "10.0.0.2", "10.0.0.3")
+    session_ids: Final = tuple(f"session-{index}" for index in range(30))
+
+    def openssl_blake2b(data: bytes = b"", *, usedforsecurity: bool = True, **kwargs: object) -> object:
+        if kwargs:
+            raise TypeError("openssl_blake2b() takes at most 2 arguments (3 given)")
+        raise ValueError("blake2b is blocked when usedforsecurity=True")
+
+    monkeypatch.setattr(hashlib, "blake2b", openssl_blake2b)
+    _stub_sync_dns(monkeypatch, *ips)
+    discovery: Final = KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment)
+
+    def hosts(session_id: str) -> tuple[str, ...]:
+        return tuple(
+            httpx.URL(
+                _api_base(
+                    discovery.resolve_deployment(
+                        _deployment(), {"metadata": {"session_id": session_id, "request_retry_count": retry_count}}
+                    )
+                )
+            ).host
+            for retry_count in range(len(ips))
+        )
+
+    first_pass: Final = {session_id: hosts(session_id) for session_id in session_ids}
+
+    assert first_pass == {session_id: hosts(session_id) for session_id in session_ids}
+    assert all(sorted(ranked) == sorted(ips) for ranked in first_pass.values())
+    assert {ranked[0] for ranked in first_pass.values()} == set(ips)
