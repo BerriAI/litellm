@@ -16,7 +16,7 @@ from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
 
 if TYPE_CHECKING:
-    from litellm.proxy._types import LiteLLM_VerificationToken
+    from litellm.proxy._types import LiteLLM_VerificationToken, UserAPIKeyAuth
 
 
 @pytest.fixture
@@ -1914,11 +1914,13 @@ class _OrgMembershipRows:
     def __init__(self, rows: Sequence[tuple[str, str]]) -> None:
         self.rows: set[tuple[str, str]] = set(rows)
 
-    async def delete(self, where: Mapping[str, Mapping[str, str]]) -> _Row:
+    async def delete(self, where: Mapping[str, Mapping[str, str]]) -> _Row | None:
         member: Final = (
             where["user_id_organization_id"]["user_id"],
             where["user_id_organization_id"]["organization_id"],
         )
+        if member not in self.rows:
+            return None
         self.rows.remove(member)
         return _Row(user_id=member[0], organization_id=member[1])
 
@@ -2246,3 +2248,105 @@ async def test_legacy_update_refuses_a_budget_reassignment_it_cannot_honor_and_s
         )
 
     assert (exc.value.status_code, saved_permissions) == (status_code, [])
+
+
+def _org_with_a_global_admin_member(target_role: str, *, is_member: bool) -> _OrgMemberDeletePrisma:
+    admin_member: Final = {"user_id": "global-admin", "user_email": None, "role": "user"}
+    return _OrgMemberDeletePrisma(
+        teams=(
+            {
+                "team_id": "team-eng",
+                "organization_id": "org-eng",
+                "members_with_roles": [admin_member] if is_member else [],
+            },
+        ),
+        users=(
+            {
+                "user_id": "global-admin",
+                "user_email": "global-admin@example.com",
+                "user_role": target_role,
+                "teams": ["team-eng", "team-ext"] if is_member else ["team-ext"],
+            },
+        ),
+        team_memberships=(("team-eng", "global-admin"),) if is_member else (),
+        keys=(),
+        org_memberships=(("global-admin", "org-eng"), ("global-admin", "org-ext")) if is_member else (),
+    )
+
+
+def _caller_of_org_eng(rust_auth_stores: RustAuthStores, caller_role: str) -> "UserAPIKeyAuth":
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    global_role: Final = "internal_user" if caller_role == "org_admin" else caller_role
+    rust_auth_stores.user.rows["caller"] = {
+        "user_id": "caller",
+        "user_role": global_role,
+        "organization_memberships": [
+            {
+                "user_id": "caller",
+                "organization_id": "org-eng",
+                "user_role": "org_admin",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+        ],
+    }
+    return UserAPIKeyAuth(user_id="caller", user_role=global_role)
+
+
+async def _remove_global_admin_from_org_eng(
+    monkeypatch: pytest.MonkeyPatch, prisma: _OrgMemberDeletePrisma, caller: "UserAPIKeyAuth"
+) -> object:
+    from litellm.proxy._types import OrganizationMemberDeleteRequest
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.management_endpoints.organization_endpoints import organization_member_delete
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", None)
+    return await organization_member_delete(
+        data=OrganizationMemberDeleteRequest(organization_id="org-eng", user_id="global-admin"),
+        user_api_key_dict=caller,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_role", ["proxy_admin", "proxy_admin_viewer"])
+@pytest.mark.parametrize("caller_role", ["org_admin", "proxy_admin"])
+async def test_organization_member_delete_removes_only_the_org_membership_of_a_global_admin(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, target_role: str, caller_role: str
+) -> None:
+    prisma: Final = _org_with_a_global_admin_member(target_role, is_member=True)
+
+    removed: Final = await _remove_global_admin_from_org_eng(
+        monkeypatch, prisma, _caller_of_org_eng(rust_auth_stores, caller_role)
+    )
+
+    assert (removed.user_id, removed.organization_id) == ("global-admin", "org-eng")
+    assert prisma.writer_db.litellm_organizationmembership.rows == {("global-admin", "org-ext")}
+    assert prisma.writer_db.litellm_teamtable.rows["team-eng"]["members_with_roles"] == []
+    assert prisma.writer_db.litellm_teammembership.rows == set()
+    assert prisma.writer_db.litellm_usertable.rows == {
+        "global-admin": {
+            "user_id": "global-admin",
+            "user_email": "global-admin@example.com",
+            "user_role": target_role,
+            "teams": ["team-ext"],
+        }
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_role", ["org_admin", "proxy_admin"])
+async def test_organization_member_delete_of_a_non_member_returns_the_same_result_for_every_admin(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, caller_role: str
+) -> None:
+    prisma: Final = _org_with_a_global_admin_member("proxy_admin", is_member=False)
+
+    removed: Final = await _remove_global_admin_from_org_eng(
+        monkeypatch, prisma, _caller_of_org_eng(rust_auth_stores, caller_role)
+    )
+
+    assert removed is None
+    assert prisma.writer_db.litellm_organizationmembership.rows == set()
+    assert prisma.writer_db.litellm_usertable.rows["global-admin"]["user_role"] == "proxy_admin"

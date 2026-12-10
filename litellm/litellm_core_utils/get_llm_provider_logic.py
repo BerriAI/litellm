@@ -69,6 +69,16 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
     return url_path == endpoint_path or url_path.startswith(endpoint_path + "/")
 
 
+def _is_default_https_origin(api_base: str) -> bool:
+    """True when ``api_base`` is HTTPS on the default port, the only origin a provider is inferred for."""
+    parsed: Final = urlparse(api_base if "://" in api_base else f"https://{api_base}")
+    try:
+        port: Final = parsed.port
+    except ValueError:
+        return False
+    return parsed.scheme.lower() == "https" and port in (None, 443)
+
+
 def is_openai_compatible_endpoint(api_base: str) -> bool:
     return any(_endpoint_matches_api_base(endpoint, api_base) for endpoint in litellm.openai_compatible_endpoints)
 
@@ -439,9 +449,12 @@ def _get_llm_provider(
                     elif endpoint == "https://api.inceptionlabs.ai/v1":
                         custom_llm_provider = "inception"
                         dynamic_api_key = get_secret_str("INCEPTION_API_KEY")
-                    elif endpoint == "https://api.hyperbolic.xyz/v1":
+                    elif endpoint in (
+                        "https://api.hyperbolic.ai/inference/v1",
+                        "https://api.hyperbolic.xyz/v1",
+                    ) and _is_default_https_origin(api_base):
                         custom_llm_provider = "hyperbolic"
-                        dynamic_api_key = get_secret_str("HYPERBOLIC_API_KEY")
+                        dynamic_api_key = api_key or get_secret_str("HYPERBOLIC_API_KEY")
                     elif endpoint == "https://ai-gateway.vercel.sh/v1":
                         custom_llm_provider = "vercel_ai_gateway"
                         dynamic_api_key = get_secret_str("VERCEL_AI_GATEWAY_API_KEY")
@@ -575,8 +588,6 @@ def _get_llm_provider(
             custom_llm_provider = "compactifai"
         elif model.startswith("ovhcloud/"):
             custom_llm_provider = "ovhcloud"
-        elif model.startswith("lemonade/"):
-            custom_llm_provider = "lemonade"
         elif model.startswith("clarifai/"):
             custom_llm_provider = "clarifai"
         elif model.startswith("amazon_nova"):

@@ -1,4 +1,121 @@
 {
+  "conversationChat": {
+    "backToDashboard": "Back to dashboard",
+    "messages": "Conversation messages",
+    "emptyThread": "Send a message to start the conversation.",
+    "you": "You",
+    "assistant": "Assistant",
+    "readOnly": "This agent is no longer available. You can still read the conversation.",
+    "message": "Message",
+    "writeMessage": "Write a message",
+    "agent": "A2A agent",
+    "turnModel": "Model for this turn",
+    "tools": "Tools",
+    "toolRunning": "Running",
+    "toolDone": "Done",
+    "toolFailed": "Failed",
+    "scrollToBottom": "Scroll to latest message",
+    "toolsUsed": "Used {{count}} tools",
+    "stop": "Stop",
+    "send": "Send",
+    "saved": "Saved conversations",
+    "new": "New chat",
+    "loadMore": "Load more",
+    "title": "Conversation title",
+    "save": "Save",
+    "cancel": "Cancel",
+    "rename": "Rename",
+    "delete": "Delete",
+    "deleteTitle": "Delete this conversation?",
+    "deleteDescription": "This permanently removes the saved messages.",
+    "welcome": "How can I help?",
+    "chooseBackend": "Choose a model or an A2A agent to start. An agent stays with its conversation.",
+    "renewalPrompt": "Draft a renewal check-in",
+    "meetingPrompt": "Prepare for a customer meeting",
+    "nextStepsPrompt": "Summarize next steps",
+    "draft": "Draft message",
+    "draftPlaceholder": "Start with a question or choose a prompt",
+    "backend": "Conversation backend",
+    "noBackends": "No models or agents available",
+    "models": "Models",
+    "agents": "A2A agents",
+    "start": "Start chat"
+  },
+  "lensCollection": {
+    "messageContent": "Include prompts and responses",
+    "headline": "Understand where your tokens go",
+    "copy": "Find out what your company spends on tasks like code review and customer support. Use real requests to test cheaper models and build guardrails.",
+    "askAdmin": "Ask your gateway administrator to connect Lens.",
+    "check": "Check connection",
+    "unreachable": "Couldn’t reach Lens. Check the deployment and try again.",
+    "default": "Gateway default",
+    "rule": "Collection rule",
+    "find": "Find an organization, team, user, or key",
+    "previous": "Previous",
+    "next": "Next",
+    "noMatch": "No matches.",
+    "noRules": "No exceptions. The gateway default applies.",
+    "chooseScope": "Add a rule",
+    "contentLocked": "Your deployment manages this setting.",
+    "contentHelp": "When enabled, people with trace access can read the messages. This covers what the gateway collects, not telemetry an app uploads itself.",
+    "contentNeedsDefault": "Choose a gateway default under Trace collection before changing this.",
+    "yourCollection": "Your collection settings",
+    "scopes": {
+      "organization": "Organization",
+      "team": "Team",
+      "user": "User",
+      "key": "Virtual key"
+    },
+    "choices": {
+      "inherit": "Inherit",
+      "on": "On",
+      "off": "Off"
+    },
+    "modes": {
+      "selected": "Selected only",
+      "everyone": "Everyone",
+      "paused": "Paused"
+    },
+    "reasons": {
+      "unconfigured": "Gateway collection not set up",
+      "gateway": "Gateway default",
+      "key": "Key rule",
+      "user": "User rule",
+      "team": "Team rule",
+      "organization": "Organization rule",
+      "paused": "Gateway paused",
+      "excluded": "Excluded by administrator",
+      "optedOut": "User opted out"
+    },
+    "ruleFor": "Collection rule for {{name}}",
+    "rules": "Collection rules",
+    "ruleHelp": "Set exceptions for organizations, teams, people, or keys.",
+    "name": "Name",
+    "scope": "Scope",
+    "effective": "Collecting",
+    "search": "Search by name",
+    "dataPrivacy": "Data and privacy",
+    "optOutHelp": "People can opt out in their account menu or here in Lens. Saved opt-outs always apply.",
+    "settings": "Lens settings",
+    "collectionTab": "Trace collection",
+    "privacyTab": "Privacy",
+    "setupDefaultHelp": "Keys and teams already excluded from Lens stay off. You can review them below. Prompts and responses are included unless you turn that off under Privacy.",
+    "defaultHelp": "Choose whose gateway requests appear in Lens.",
+    "modeHelp": {
+      "selected": "Collect only the scopes you turn on.",
+      "everyone": "Collect by default across the gateway.",
+      "paused": "Stop all new collection."
+    },
+    "yourKeys": "Your virtual keys",
+    "connectedShort": "Connected",
+    "manageHelp": "Manage which requests your gateway sends to Lens.",
+    "memberHelp": "Manage how Lens collects your gateway requests.",
+    "yourApps": "Your apps",
+    "inheritRule": "Use inherited setting",
+    "keyInherits": "Lens collection follows the gateway's Lens settings.",
+    "override": "Set Lens collection for this resource",
+    "formPaused": "Lens collection is paused for this gateway."
+  },
   "lensControls": {
     "title": "Lens",
     "tracing": "Tracing",
@@ -338,6 +455,7 @@
         "title": "Agent Identity: Okta",
         "issuer": "Authorization server:",
         "clientId": "Client ID:",
+        "workloadPrincipalId": "Workload principal ID:",
         "requiredScopes": "Required scopes:",
         "anyScope": "Any scope",
         "evidenceNote": "Recent evidence comes from a validated Okta token matching this binding. It is persisted across restarts and cleared when the binding changes. Tool and model permissions are checked separately."
@@ -1860,6 +1978,93 @@
       }
     }
   },
+  "artifacts": {
+    "view": {
+      "title": "Artifacts",
+      "intro": "Pages your agents published through the gateway. You see your own artifacts and the ones shared with you (admins see all).",
+      "loadMore": "Load more",
+      "toasts": {
+        "shared": "Updated sharing for {{name}}",
+        "shareFailed": "Could not update sharing: {{error}}",
+        "deleted": "Deleted {{name}}",
+        "deleteFailed": "Delete failed: {{error}}",
+        "linkCopied": "Link copied"
+      },
+      "deleteModal": {
+        "title": "Delete artifact",
+        "message": "The page and its link stop working. This action cannot be undone.",
+        "infoTitle": "Artifact",
+        "fields": {
+          "title": "Title",
+          "artifactId": "Artifact ID",
+          "owner": "Owner"
+        }
+      },
+      "off": {
+        "title": "Artifacts are off on this gateway",
+        "description": "A gateway admin turns them on by setting artifacts_enabled to true under general_settings in the proxy config."
+      },
+      "loadFailed": "Could not load artifacts"
+    },
+    "visibility": {
+      "private": "Private",
+      "team": "Team",
+      "everyone": "Everyone on this gateway",
+      "public": "Public link"
+    },
+    "visibilityHelp": {
+      "private": "Only you and the people you invite can open it.",
+      "team": "Members of the artifact's team can open it.",
+      "everyone": "Every signed-in user of this gateway can open it, in any team or organization.",
+      "public": "Anyone with the link can open it, without signing in."
+    },
+    "table": {
+      "empty": {
+        "titleFiltered": "No matching artifacts",
+        "title": "No artifacts yet",
+        "descriptionFiltered": "No artifact title matches this search.",
+        "description": "Pages published with the litellm_publish_artifact MCP tool will appear here."
+      },
+      "loading": "Loading artifacts…",
+      "searchPlaceholder": "Search titles…",
+      "actions": {
+        "open": "Open actions for {{name}}",
+        "view": "Open",
+        "copyLink": "Copy link",
+        "share": "Share",
+        "delete": "Delete"
+      },
+      "columns": {
+        "title": "Title",
+        "visibility": "Visibility",
+        "owner": "Owner",
+        "updated": "Updated",
+        "actions": "Actions"
+      }
+    },
+    "viewer": {
+      "loading": "Loading artifact…",
+      "notice": "Published through this gateway by user {{owner}}, not by the gateway itself. Never enter a password or an API key on this page.",
+      "frameTitle": "Artifact: {{title}}",
+      "missingTitle": "This artifact cannot be opened",
+      "missingBody": "It does not exist, or it has not been shared with you.",
+      "missingId": "This link has no artifact in it.",
+      "back": "Go to Artifacts"
+    },
+    "shareDialog": {
+      "title": "Share {{name}}",
+      "description": "Choose who can open this artifact. Changes apply to the next request.",
+      "visibility": "Visibility",
+      "invite": "Invite people",
+      "invitePlaceholder": "Search by email or user ID",
+      "inviteHelp": "Gateway users who can open this artifact whatever its visibility. Remove everyone to withdraw all invites.",
+      "inviteEmpty": "No matching users",
+      "inviteLoading": "Loading users…",
+      "inviteClear": "Remove all invites",
+      "cancel": "Cancel",
+      "save": "Save"
+    }
+  },
   "memory": {
     "page": {
       "title": "Memory"
@@ -2162,6 +2367,7 @@
       "saving": "Saving..."
     },
     "scanning": {
+      "referenceHint": "To scan this skill before publishing, upload a ZIP or import a copy from GitHub or skills.sh.",
       "title": "Security scan",
       "scan": "Scan for threats",
       "running": "Scanning…",
@@ -2509,6 +2715,8 @@
         "noPrompts": "No prompts specified",
         "allowedRoutes": "Allowed Routes",
         "allRoutesAllowed": "All routes allowed",
+        "allowedIps": "Allowed IPs",
+        "allIpsAllowed": "All IPs allowed",
         "allowedPassThroughRoutes": "Allowed Pass-Through Routes",
         "noPassThroughRoutes": "No pass-through routes specified",
         "disableGlobalGuardrails": "Disable Global Guardrails",
@@ -2580,6 +2788,8 @@
         "allowedRoutes": "Allowed Routes",
         "allowedRoutesHint": "List of allowed routes for the key (comma-separated). Can be specific routes (e.g., '/chat/completions') or route patterns (e.g., 'llm_api_routes', 'management_routes', '/keys/*'). Leave empty to allow all routes.",
         "allowedRoutesPlaceholder": "Enter allowed routes (comma-separated). Special values: llm_api_routes, management_routes. Examples: llm_api_routes, /chat/completions, /keys/*. Leave empty to allow all routes",
+        "allowedIps": "Allowed IPs",
+        "allowedIpsPlaceholder": "Comma-separated IPs or CIDRs. Leave empty to allow all IPs",
         "maxBudget": "Max Budget (USD)",
         "maxBudgetPlaceholder": "Enter a numerical value",
         "softBudget": "Soft Budget (USD)",
@@ -3028,7 +3238,8 @@
         "keyIdPlaceholder": "Enter Key ID…",
         "status": "Status",
         "statusPlaceholder": "All statuses"
-      }
+      },
+      "openKeyRowLabel": "Open key {{name}}"
     }
   },
   "regenerateKeyModal": {
@@ -3716,7 +3927,8 @@
         "noModels": "No models",
         "blocked": "Blocked",
         "active": "Active"
-      }
+      },
+      "openProjectRowLabel": "Open project {{name}}"
     },
     "detail": {
       "loading": "Loading",
@@ -3773,7 +3985,8 @@
         "created": "Created",
         "lastActive": "Last Active",
         "never": "Never"
-      }
+      },
+      "openKeyRowLabel": "Open key {{name}}"
     },
     "form": {
       "basicInformation": "Basic Information",
@@ -4778,7 +4991,8 @@
       },
       "loading": "Loading workflow runs…",
       "empty": "No workflow runs yet",
-      "searchPlaceholder": "Search runs…"
+      "searchPlaceholder": "Search runs…",
+      "openRunRowLabel": "Open workflow run {{id}}"
     },
     "filters": {
       "title": "Filters",
@@ -5821,6 +6035,11 @@
           "label": "Enable Chat page (page will refresh)",
           "description": "If enabled, shows the Chat page in the UI sidebar, letting users chat with an LLM and connect their own MCP server credentials via OAuth."
         },
+        "enableNewChat": {
+          "ariaLabel": "Use the new Chat",
+          "label": "Use the new Chat",
+          "description": "Chat in the workspace switcher opens the new standalone Chat, with conversations saved on the gateway. When off, it opens the existing Chat page."
+        },
         "enableMoyai": {
           "ariaLabel": "Enable Moyai",
           "label": "[BETA] Enable Moyai",
@@ -5863,7 +6082,7 @@
       "selectedCount_other": "{{count}} pages selected",
       "notSet": "Not set (all pages visible)",
       "defaultHint": "By default, all pages are visible to internal users. Select specific pages to restrict visibility.",
-      "adminOnlyNote": "Note: Only pages accessible to internal user roles are shown here. Admin-only pages are excluded as they cannot be made visible to internal users regardless of this setting.",
+      "adminOnlyNote": "Note: Only pages this setting can show or hide for non-admin users are listed here. Organizations and Internal Users only ever appear for organization admins. Other admin-only pages are excluded because this setting cannot make them visible.",
       "configure": "Configure Page Visibility",
       "save": "Save Page Visibility Settings",
       "reset": "Reset to Default (All Pages)"
@@ -7984,7 +8203,8 @@
         "noMatchTitle": "No matching models",
         "noMatchBody": "Adjust the search or filters to see more models.",
         "emptyTitle": "No models available",
-        "emptyBody": "Models made public by the proxy admin will appear here."
+        "emptyBody": "Models made public by the proxy admin will appear here.",
+        "openRowLabel": "Open model {{name}}"
       },
       "agents": {
         "title": "Available Agents",
@@ -7996,7 +8216,8 @@
         "loading": "Loading agents…",
         "noMatchTitle": "No matching agents",
         "noMatchBody": "Adjust the search or skill filter to see more agents.",
-        "showing": "Showing {{shown}} of {{total}} agents"
+        "showing": "Showing {{shown}} of {{total}} agents",
+        "openRowLabel": "Open agent {{name}}"
       },
       "mcp": {
         "title": "Available MCP Servers",
@@ -8008,7 +8229,8 @@
         "loading": "Loading MCP servers…",
         "noMatchTitle": "No matching MCP servers",
         "noMatchBody": "Adjust the search or transport filter to see more servers.",
-        "showing": "Showing {{shown}} of {{total}} MCP servers"
+        "showing": "Showing {{shown}} of {{total}} MCP servers",
+        "openRowLabel": "Open MCP server {{name}}"
       },
       "modelDialog": {
         "fallbackTitle": "Model Details",
@@ -8817,6 +9039,7 @@
         "agents": "Agents",
         "workflowRuns": "Workflow Runs",
         "memory": "Memory",
+        "artifacts": "Artifacts",
         "mcpServers": "MCP Servers",
         "skills": "Skills Hub",
         "guardrails": "Guardrails",
@@ -8845,6 +9068,7 @@
         "routerSettings": "Router Settings",
         "loggingAndAlerts": "Logging & Alerts",
         "adminSettings": "Admin Settings",
+        "lensSettings": "Lens Settings",
         "costTracking": "Cost Tracking",
         "uiTheme": "UI Theme",
         "telemetry": "Telemetry",
@@ -8862,6 +9086,7 @@
       "workflows": "Track and inspect durable workflow run history",
       "mcpServers": "Configure Model Context Protocol servers",
       "memory": "Inspect and manage agent memory entries stored under /v1/memory",
+      "artifacts": "Browse and share pages your agents published through the gateway",
       "guardrails": "Set up content moderation and safety guardrails",
       "policies": "Define access control and usage policies",
       "searchTools": "Configure RAG search and retrieval tools",
@@ -8872,6 +9097,7 @@
       "costOptimization": "Track and configure cost-saving features: prompt compression, caching, and auto routing",
       "logs": "Access request and response logs",
       "lens": "Review agent activity and investigate patterns with supporting evidence",
+      "lensSettings": "Choose whose requests appear in Lens and what they include",
       "guardrailsMonitor": "Monitor guardrail performance and view logs",
       "users": "Manage internal user accounts and permissions",
       "teams": "Create and manage teams for access control",
@@ -11964,6 +12190,9 @@
         },
         "reco": {
           "description": "Reco AI agent security. Checks every prompt against your Reco policies before the model call, blocking prompt injection and sensitive data leaks."
+        },
+        "crowdstrikeAidr": {
+          "description": "CrowdStrike AIDR scans prompts and responses for AI security risks and applies the policies configured in CrowdStrike."
         }
       },
       "subcategories": {
@@ -13062,7 +13291,8 @@
         "formula": "guardrail + guardrail + … = guardrail cost",
         "explanation": "Each guardrail's cost is its units per counter × that counter's per-unit price from the cost map. Open a guardrail for its per-counter math."
       },
-      "unpricedTooltip": "{{summary}}: these units have no known price and are left out of the cost"
+      "unpricedTooltip": "{{summary}}: these units have no known price and are left out of the cost",
+      "openGuardrailRowLabel": "Open guardrail {{name}}"
     },
     "detail": {
       "loading": "Loading",
@@ -15613,7 +15843,10 @@
         "loading": "Loading request logs…",
         "searchPlaceholder": "Search logs by ID…",
         "filtersTitle": "Filters",
-        "filtersDescription": "Narrow down request logs"
+        "filtersDescription": "Narrow down request logs",
+        "openSessionRowLabel": "Open session {{id}}",
+        "openRequestRowLabel": "Open request {{id}}",
+        "openRequestRowLabelNoId": "Open request"
       },
       "filters": {
         "search": "Search",
@@ -15741,7 +15974,8 @@
         "action": "Action",
         "allActions": "All Actions",
         "table": "Table",
-        "allTables": "All Tables"
+        "allTables": "All Tables",
+        "openRowLabel": "Open audit log {{action}} {{objectId}}"
       },
       "columns": {
         "timestamp": "Timestamp",
@@ -16147,10 +16381,6 @@
       "view": "View user record"
     },
     "clientPanel": {
-      "allAITools": "All AI tools",
-      "toolMemberFilter": "Showing {{tool}} usage for {{member}} in {{team}}",
-      "toolTeamFilter": "Showing {{tool}} usage in {{team}}",
-      "clearFilters": "Clear filters",
       "tokenBreakdown": {
         "unavailable": "Unavailable",
         "cacheReads": "Cache reads",
@@ -16351,8 +16581,6 @@
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
         "opencode": "Open-source terminal coding agent",
-        "antigravity": "Google's agentic development platform",
-        "geminiCli": "Google's terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
         "hermes": "Open-source agent",
@@ -17421,20 +17649,6 @@
   },
   "teams": {
     "teamInfo": {
-      "aiToolBudgets": {
-        "title": "AI tool budgets",
-        "tools": "AI tool IDs (comma-separated)",
-        "limit": "Limit (USD)",
-        "duration": "Budget duration (UTC)",
-        "perMember": "Per team member",
-        "create": "Create AI tool budget",
-        "delete": "Delete budget scope",
-        "refresh": "Refresh spend",
-        "loading": "Loading AI tool budgets…",
-        "error": "Could not load AI tool budgets.",
-        "empty": "No AI tool budgets for this team.",
-        "spend": "${{spend}} spent / ${{limit}} limit per {{duration}}"
-      },
       "tabs": {
         "overview": "Overview",
         "myUser": "My User",
@@ -17907,51 +18121,6 @@
         "allowAccess": "Allow Access"
       },
       "empty": "No permissions available"
-    },
-    "aiToolBudgets": {
-      "sharedLimit": "Shared limit",
-      "remove": "Remove",
-      "removeFor": "Remove {{tool}} shared limit",
-      "title": "Per AI tool limits",
-      "column": "AI tools",
-      "viewDetails": "View AI tool spend and limits",
-      "setLimits": "Set limits",
-      "addLimit": "Add limit",
-      "emptyDescription": "Limit spend per AI tool, like {{tool1}}, {{tool2}} or {{tool3}}.",
-      "description": "Set a spend limit and optional reset period for each tool.",
-      "teamDescription": "Set shared tool limits and default limits for team members.",
-      "resetPeriod": "Reset period",
-      "lifetime": "Never",
-      "period1d": "Daily",
-      "period7d": "Weekly",
-      "period30d": "Monthly",
-      "resetsAt": "Resets {{date}}",
-      "teamDefault": "Team default",
-      "override": "Member override",
-      "memberDefaultLimit": "Default per member (USD)",
-      "memberDefaultSummary": "{{limit}} default per member",
-      "balance": "{{spend}} of {{limit}}",
-      "withoutLimit": "{{spend}} spent · No limit",
-      "atLimit": "At limit",
-      "nearLimit": "Near limit",
-      "limit": "Limit (USD)",
-      "limitFor": "{{tool}} limit (USD)",
-      "unlimited": "No limit",
-      "set": "Set limit",
-      "setFor": "Set {{tool}} limit",
-      "edit": "Edit limit",
-      "editFor": "Edit {{tool}} limit",
-      "cancel": "Cancel",
-      "save": "Save",
-      "saveFor": "Save {{tool}} limit",
-      "saved": "AI tool budget saved",
-      "saveError": "Could not save the AI tool budget. Please try again.",
-      "moreTools": "Tools with no spend or limit",
-      "allToolsUsage": "View usage for all AI tools",
-      "viewUsage": "View usage",
-      "clientUsage": "View usage for {{tool}}",
-      "loadError": "Could not load AI tool budgets.",
-      "loading": "Loading AI tool budgets…"
     },
     "memberTab": {
       "rolledOver": "${{amount}} carried over",
