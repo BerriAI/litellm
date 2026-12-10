@@ -108216,7 +108216,6 @@
         "metadata": {"comment":"per image at the default image_size auto (about 2048x2048) with one 1K reference image, which the page prices at $0.06 above 1K plus $0.02 per 1K reference image and fal billed as 3.2 x-fal-billable-units at the pricing API unit price $0.025 on 2026-12-10; a 1K output is $0.03, a reference image above 1K is $0.07, high reasoning adds $0.02, and ultra reasoning adds $0.20; the row stays on a flat per-image price because the /fal_ai pass-through, the only LiteLLM route that reaches this endpoint, rejects a billable-unit row while krea/v3 rows carry different unit rates"},
         "mode": "image_generation",
         "output_cost_per_image": 0.08,
-        "output_cost_per_pixel": 2.384185791015625e-08,
         "source": "https://fal.ai/models/krea/v3/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -108229,7 +108228,6 @@
         "metadata": {"comment":"per image at the default image_size auto (about 2048x2048), which the page prices at $0.06 above 1K and fal billed as 2.4 x-fal-billable-units at the pricing API unit price $0.025 on 2026-12-10; a 1K image is $0.03 (1.2 units) and high reasoning adds $0.02; the row stays on a flat per-image price because the /fal_ai pass-through, the only LiteLLM route that reaches this endpoint, rejects a billable-unit row while krea/v3 rows carry different unit rates"},
         "mode": "image_generation",
         "output_cost_per_image": 0.06,
-        "output_cost_per_pixel": 2.384185791015625e-08,
         "source": "https://fal.ai/models/krea/v3/text-to-image",
         "supported_endpoints": [
             "/v1/images/generations"
