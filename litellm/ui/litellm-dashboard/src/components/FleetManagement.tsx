@@ -12,6 +12,7 @@ import {
   hasScope,
 } from "@/lib/http/controlPlane";
 import { ControlPlaneSectionHeader, ErrorNotice, ResultsTable, ScopedButton } from "./ControlPlaneShared";
+import { type FleetLifecycle, FleetLifecycleDialog } from "./FleetLifecycleDialog";
 import { FleetResourceEditor } from "./FleetResourceEditor";
 import type { FleetDraft } from "./fleetConfiguration";
 
@@ -32,6 +33,7 @@ function useFleetResources({ kind, api, principal, planes }: Props) {
   const queryClient = useQueryClient();
   const [editor, setEditor] = useState<Editor>();
   const [selected, setSelected] = useState<Resource>();
+  const [lifecycle, setLifecycle] = useState<FleetLifecycle>();
   const queryKey = ["control-plane", "fleet-managed", kind] as const;
   const isModel = kind === "model";
   const reason = hasScope(principal, "fleet:write") ? undefined : t("requiresScope", { scope: "fleet:write" });
@@ -78,6 +80,13 @@ function useFleetResources({ kind, api, principal, planes }: Props) {
     await queryClient.invalidateQueries({ queryKey });
   }
 
+  async function changed({ action, resource }: FleetLifecycle) {
+    setLifecycle(undefined);
+    if (action === "delete") setSelected(resource);
+    else if (selected?.id === resource.id) setSelected(undefined);
+    await queryClient.invalidateQueries({ queryKey });
+  }
+
   return {
     isModel,
     reason,
@@ -92,7 +101,50 @@ function useFleetResources({ kind, api, principal, planes }: Props) {
     setEditor,
     setSelected,
     saved,
+    lifecycle,
+    setLifecycle,
+    changed,
   };
+}
+
+function FleetResourceName({ name, deleted }: { name: string; deleted: boolean }) {
+  const { t } = useTranslation("translation", { keyPrefix: "controlPlane" });
+  return (
+    <span className="inline-flex items-center gap-2">
+      {name}
+      {deleted && <Badge variant="outline">{t("fleetManagement.status.deleted")}</Badge>}
+    </span>
+  );
+}
+
+type RowActionsProps = {
+  row: Resource & { deleted: boolean };
+  isModel: boolean;
+  reason: string | undefined;
+  onStatus: () => void;
+  onEdit: () => void;
+  onLifecycle: (action: FleetLifecycle["action"]) => void;
+};
+
+function FleetRowActions({ row, isModel, reason, onStatus, onEdit, onLifecycle }: RowActionsProps) {
+  const { t } = useTranslation("translation", { keyPrefix: "controlPlane" });
+  const deletedReason = reason ?? (row.deleted ? t("fleetManagement.alreadyDeleted") : undefined);
+  return (
+    <div className="flex flex-wrap gap-2">
+      <Button type="button" size="sm" variant="outline" onClick={onStatus}>
+        {t("fleetManagement.viewStatus")}
+      </Button>
+      <ScopedButton reason={deletedReason} size="sm" variant="outline" onClick={onEdit}>
+        {t(isModel ? "fleetManagement.editModel" : "fleetManagement.editKey")}
+      </ScopedButton>
+      <ScopedButton reason={reason} size="sm" variant="outline" onClick={() => onLifecycle("release")}>
+        {t("fleetManagement.release")}
+      </ScopedButton>
+      <ScopedButton reason={deletedReason} size="sm" variant="destructive" onClick={() => onLifecycle("delete")}>
+        {t("delete")}
+      </ScopedButton>
+    </div>
+  );
 }
 
 export function FleetManagement(props: Props) {
@@ -111,6 +163,9 @@ export function FleetManagement(props: Props) {
     setEditor,
     setSelected,
     saved,
+    lifecycle,
+    setLifecycle,
+    changed,
   } = useFleetResources(props);
   const columns = [
     t(isModel ? "fleetManagement.modelName" : "fleetManagement.keyAlias"),
@@ -147,27 +202,18 @@ export function FleetManagement(props: Props) {
           columns={columns}
           rowKeys={resources.data.map((row) => row.id)}
           rows={resources.data.map((row) => [
-            row.name,
+            <FleetResourceName key={row.id} name={row.name} deleted={row.deleted} />,
             row.dataplanes.join(", "),
             ...("fleet_model_id" in row ? [row.tpm, row.rpm] : []),
-            <div key={row.id} className="flex flex-wrap gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => setSelected({ id: row.id, name: row.name })}
-              >
-                {t("fleetManagement.viewStatus")}
-              </Button>
-              <ScopedButton
-                reason={reason}
-                size="sm"
-                variant="outline"
-                onClick={() => setEditor({ mode: "edit", id: row.id })}
-              >
-                {t(isModel ? "fleetManagement.editModel" : "fleetManagement.editKey")}
-              </ScopedButton>
-            </div>,
+            <FleetRowActions
+              key={row.id}
+              row={row}
+              isModel={isModel}
+              reason={reason}
+              onStatus={() => setSelected({ id: row.id, name: row.name })}
+              onEdit={() => setEditor({ mode: "edit", id: row.id })}
+              onLifecycle={(action) => setLifecycle({ action, resource: { id: row.id, name: row.name } })}
+            />,
           ])}
           onRefresh={() => void resources.refetch()}
           isFetching={resources.isFetching}
@@ -185,6 +231,13 @@ export function FleetManagement(props: Props) {
           onSaved={(id, name) => void saved(id, name)}
         />
       )}
+      <FleetLifecycleDialog
+        kind={props.kind}
+        lifecycle={lifecycle}
+        api={props.api}
+        onClose={() => setLifecycle(undefined)}
+        onDone={(done) => void changed(done)}
+      />
       {selected && (
         <section className="space-y-3 rounded-lg border p-4">
           <h2 className="text-lg font-semibold">{t("fleetManagement.statusFor", { name: selected.name })}</h2>

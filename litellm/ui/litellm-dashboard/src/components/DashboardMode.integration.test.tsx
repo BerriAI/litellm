@@ -1197,6 +1197,76 @@ describe("control plane dashboard mode", () => {
     );
   });
 
+  it("deletes a fleet model on every target and shows each target as deleted", async () => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: null });
+    const model = { fleet_model_id: "fleet-chat", model_name: "Fleet chat", revision: "r1", tpm: null, rpm: 43 };
+    let deleted = false;
+    const target = (dataplane_id: string) => ({
+      dataplane_id,
+      model_id: `${dataplane_id}-deployment`,
+      state: deleted ? "deleted" : "applied",
+      desired_revision: deleted ? "r2" : "r1",
+      attempted_revision: deleted ? "r2" : "r1",
+      applied_revision: deleted ? "r2" : "r1",
+      last_error: null,
+    });
+    const status = () => ({ ...model, deleted, dataplanes: [target("east"), target("west")] });
+    overrideResponse(fetcher, "/fleet/models/managed", () =>
+      Response.json([{ ...model, deleted, dataplanes: ["east", "west"] }]),
+    );
+    overrideResponse(fetcher, "/fleet/models/fleet-chat/status", () => Response.json(status()));
+    overrideResponse(fetcher, "/fleet/models/fleet-chat", () => {
+      deleted = true;
+      return Response.json(status(), { status: 202 });
+    });
+    await signIn("fleet-models");
+    const row = within(await screen.findByRole("row", { name: /Fleet chat/ }));
+    fireEvent.click(row.getByRole("button", { name: "Delete" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Delete Fleet chat" }));
+    expect(dialog.getByText(/deletes this deployment on every target dataplane/)).toBeInTheDocument();
+    fireEvent.click(dialog.getByRole("button", { name: "Delete everywhere" }));
+    expect(await screen.findByRole("row", { name: /east deleted r2 r2 r2/i })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /west deleted r2 r2 r2/i })).toBeInTheDocument();
+    expect(fetcher).toHaveBeenCalledWith(
+      `${prefix}/fleet/models/fleet-chat`,
+      expect.objectContaining({ method: "DELETE" }),
+    );
+    const deletedRow = within(screen.getByRole("row", { name: /^Fleet chat/ }));
+    expect(await deletedRow.findByText("Deleted")).toBeInTheDocument();
+    expect(deletedRow.getByRole("button", { name: "Delete" })).toBeDisabled();
+    expect(deletedRow.getByRole("button", { name: "Edit model" })).toBeDisabled();
+    expect(deletedRow.getByRole("button", { name: "Release" })).toBeEnabled();
+  });
+
+  it("releases a fleet key without deleting it and keeps the dialog open when the release fails", async () => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read", "fleet:write"], bindings: null });
+    const key = { fleet_key_id: "abc", key_alias: "Retail key", revision: "r1", deleted: false, dataplanes: ["east"] };
+    let attempts = 0;
+    overrideResponse(fetcher, "/fleet/keys", () => Response.json(attempts > 1 ? [] : [key]));
+    overrideResponse(fetcher, "/fleet/keys/abc/release", () => {
+      attempts += 1;
+      return attempts === 1
+        ? Response.json({ detail: "Fleet key is being reconciled." }, { status: 409 })
+        : Response.json({ remaining: [] });
+    });
+    await signIn("fleet-keys");
+    const row = within(await screen.findByRole("row", { name: /Retail key/ }));
+    fireEvent.click(row.getByRole("button", { name: "Release" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Release Retail key" }));
+    expect(dialog.getByText(/keeps working on each dataplane/)).toBeInTheDocument();
+    fireEvent.click(dialog.getByRole("button", { name: "Release" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("409: Fleet key is being reconciled.");
+    fireEvent.click(dialog.getByRole("button", { name: "Release" }));
+    expect(await screen.findByText("No adopted fleet keys.")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const releases = fetcher.mock.calls.filter(([url]) => url === `${prefix}/fleet/keys/abc/release`);
+    expect(releases).toHaveLength(2);
+    expect(releases[1][1]).toEqual(
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ dataplanes: [] }) }),
+    );
+    expect(fetcher.mock.calls.some(([, options]) => options?.method === "DELETE")).toBe(false);
+  });
+
   it("leaves legacy worker mode on the existing dashboard", async () => {
     const fetcher = vi.fn(async () => Response.json({ is_control_plane: true, workers: [{ id: "west" }] }));
     vi.stubGlobal("fetch", fetcher);
