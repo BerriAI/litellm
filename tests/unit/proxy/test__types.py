@@ -1,6 +1,4 @@
 import json
-import subprocess
-import sys
 from typing import Final
 
 import pytest
@@ -52,6 +50,7 @@ SERVER_ONLY_MARKERS = (
     "mcp_session_resource_server_ids",
     "via_virtual_key",
 )
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 
 def _server_only_marker_value(marker: str, value: str) -> str | tuple[str, ...]:
@@ -793,13 +792,7 @@ except ValidationError as exc:
 
 
 def test_sdk_callers_of_proxy_types_import_and_validate_allowed_ips_without_fastapi() -> None:
-    result: Final = subprocess.run(
-        [sys.executable, "-c", _IMPORT_SDK_CALLERS_OF_PROXY_TYPES_WITHOUT_FASTAPI],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
+    result: Final = run_child_interpreter(_IMPORT_SDK_CALLERS_OF_PROXY_TYPES_WITHOUT_FASTAPI, timeout=120)
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
