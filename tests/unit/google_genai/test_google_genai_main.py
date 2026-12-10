@@ -5,6 +5,7 @@ Test to verify the Google GenAI generate_content adapter functionality
 
 import asyncio
 import base64
+import contextlib
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from datetime import datetime
@@ -20,6 +21,10 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm.google_genai.main import agenerate_content_stream, generate_content_stream
+from litellm.google_genai.streaming_iterator import (
+    AsyncCustomGenerateContentStreamingIterator,
+    CustomGenerateContentStreamingIterator,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -1973,6 +1978,27 @@ async def test_custom_native_stream_whose_usage_leaves_out_the_prompt_count_bill
 
 
 @pytest.mark.asyncio
+async def test_custom_native_stream_whose_total_already_counts_the_prompt_bills_like_one_reporting_the_prompt_count(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = {"contents": [{"role": "user", "parts": [{"text": _PARIS_PROMPT}]}]}
+    modality_counts: Final = [{"modality": "TEXT", "tokenCount": 7}, {"modality": "IMAGE", "tokenCount": 258}]
+    reported_usage: Final = {
+        "candidatesTokenCount": 4 + 400,
+        "thoughtsTokenCount": 400,
+        "totalTokenCount": 7 + 258 + 4 + 400,
+        "promptTokensDetails": modality_counts,
+    }
+    without_prompt_count: Final = await _billed_tokens(
+        monkeypatch, request, ({**_USAGELESS_CHUNK, "usageMetadata": reported_usage},)
+    )
+    with_prompt_count: Final = await _billed_tokens(
+        monkeypatch, request, ({**_USAGELESS_CHUNK, "usageMetadata": {**reported_usage, "promptTokenCount": 7 + 258}},)
+    )
+    assert without_prompt_count == with_prompt_count
+
+
+@pytest.mark.asyncio
 async def test_custom_native_stream_keeps_the_per_modality_prompt_counts_an_earlier_chunk_reported(
     native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2087,6 +2113,31 @@ async def test_custom_native_stream_with_no_gemini_chunk_to_send_fails_and_logs_
     assert recorder.calls == (hook,)
     assert handler.stream.closed.is_set()
     assert "failed to close" not in str(raised.value)
+
+
+async def _read_then_close(stream: object) -> None:
+    if isinstance(stream, CustomGenerateContentStreamingIterator):
+        with contextlib.closing(stream):
+            _ = await _read_frames(stream)
+        return
+    assert isinstance(stream, AsyncCustomGenerateContentStreamingIterator)
+    async with contextlib.aclosing(stream):
+        _ = await _read_frames(stream)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_native_stream_that_fails_mid_stream_keeps_its_error_when_the_handler_stream_fails_to_close(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    handler: Final = ClosableStreamContentLLM((_USAGELESS_CHUNK, f"data: {json.dumps(_USAGELESS_CHUNK)}"))
+    _use_custom_handler(monkeypatch, handler)
+    hook: Final = "agenerate_content_stream" if is_async else "generate_content_stream"
+    stream: Final = await _open_custom_stream(is_async, dict(model="native_image_test/stream-model", contents=[]))
+    with pytest.raises(litellm.APIConnectionError, match=f"(?<!a)custom {hook} chunks must be GenerateContentResponse"):
+        await _read_then_close(stream)
+    await _logs_flushed()
+    assert handler.stream.closed.is_set()
 
 
 _GUARDRAIL_CHECKED_EXTRA_BODY: Final = MappingProxyType(

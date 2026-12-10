@@ -3,6 +3,7 @@ import contextvars
 import json
 import traceback
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
+from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
@@ -249,6 +250,16 @@ def _usage_metadata(chunk: Mapping[str, JsonValue]) -> Mapping[str, JsonValue] |
     return usage if isinstance(usage, dict) else None
 
 
+def _token_count(usage: Mapping[str, JsonValue], key: str) -> int:
+    count: Final = usage.get(key)
+    return count if isinstance(count, int) else 0
+
+
+def _totals_without_the_prompt(usage: Mapping[str, JsonValue]) -> tuple[int, int]:
+    answer_tokens: Final = _token_count(usage, "candidatesTokenCount") + _token_count(usage, "toolUsePromptTokenCount")
+    return (answer_tokens, answer_tokens + _token_count(usage, "thoughtsTokenCount"))
+
+
 def _with_prompt_tokens(
     usage: Mapping[str, JsonValue], prompt_tokens: int, prompt_details: Mapping[str, JsonValue]
 ) -> Mapping[str, JsonValue]:
@@ -257,7 +268,11 @@ def _with_prompt_tokens(
         **usage,
         **prompt_details,
         "promptTokenCount": prompt_tokens,
-        **({"totalTokenCount": total + prompt_tokens} if isinstance(total, int) else {}),
+        **(
+            {"totalTokenCount": total + prompt_tokens}
+            if isinstance(total, int) and total in _totals_without_the_prompt(usage)
+            else {}
+        ),
     }
 
 
@@ -391,7 +406,8 @@ class AsyncCustomGenerateContentStreamingIterator:
     async def aclose(self) -> None:
         await self._chunks.aclose()
         if self._source is not None:
-            _ = await self._source.aclose()
+            with suppress(Exception):
+                _ = await self._source.aclose()
 
     def _start_stream_logging(self) -> asyncio.Task[object]:
         if self._stream_logging_task is None:
@@ -464,7 +480,8 @@ class CustomGenerateContentStreamingIterator:
     def close(self) -> None:
         self._chunks.close()
         if self._source is not None:
-            _ = self._source.close()
+            with suppress(Exception):
+                _ = self._source.close()
 
     def _log_success(self) -> None:
         if self._success_logged:
