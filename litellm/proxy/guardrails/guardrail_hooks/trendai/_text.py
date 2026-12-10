@@ -25,6 +25,12 @@ class CombinedTexts:
     groups: tuple[TextGroup, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ScanUnit:
+    texts: CombinedTexts
+    windows: tuple[TrendAITextWindow, ...]
+
+
 def utf8_windows(
     content: str,
     *,
@@ -137,3 +143,79 @@ def split_group_redaction(group: TextGroup, redacted: str) -> tuple[str, ...] | 
     if len(redacted) != len(group.content):
         return None
     return tuple(redacted[start:end] for start, end in group.spans)
+
+
+def split_combined_redaction(combined: CombinedTexts, redacted: str) -> tuple[str, ...] | None:
+    """Map a redacted ``combined.content`` back onto every text slot. Groups are joined with newlines, so while no
+    mask adds or removes a line break each group keeps its own lines whatever length the masks have."""
+    if len(combined.groups) == 1:
+        return split_group_redaction(combined.groups[0], redacted)
+    lines: Final = redacted.split("\n")
+    line_counts: Final = tuple(group.content.count("\n") + 1 for group in combined.groups)
+    if len(lines) != sum(line_counts):
+        return None
+    starts: Final = (0, *accumulate(line_counts[:-1]))
+    groups_parts: Final = tuple(
+        split_group_redaction(group, "\n".join(lines[start : start + count]))
+        for group, start, count in zip(combined.groups, starts, line_counts, strict=True)
+    )
+    resolved: Final = tuple(parts for parts in groups_parts if parts is not None)
+    if len(resolved) != len(groups_parts):
+        return None
+    return tuple(chain.from_iterable(resolved))
+
+
+def plan_scan_units(
+    combined: CombinedTexts,
+    *,
+    chunk_size_bytes: int,
+    overlap_chars: int,
+    max_windows: int,
+) -> tuple[ScanUnit, ...] | None:
+    """Pack whole groups into windows of at most ``chunk_size_bytes`` so a window's redaction maps back to its
+    groups even when masks change the text's length. A group too big for one window is scanned alone in overlapping
+    windows. Returns None when the plan needs more than ``max_windows`` windows."""
+    units: Final = tuple(
+        islice(_iter_scan_units(combined.groups, chunk_size_bytes, overlap_chars, max_windows), max_windows + 1)
+    )
+    return units if sum(len(unit.windows) for unit in units) <= max_windows else None
+
+
+def _iter_scan_units(
+    groups: Sequence[TextGroup], chunk_size_bytes: int, overlap_chars: int, max_windows: int
+) -> Iterator[ScanUnit]:
+    batch: tuple[TextGroup, ...] = ()  # rebind-ok: groups packed into the window being filled
+    batch_bytes = 0  # rebind-ok: UTF-8 size of the window being filled
+    for group in groups:
+        group_bytes = len(group.content.encode("utf-8"))
+        if batch and batch_bytes + 1 + group_bytes <= chunk_size_bytes:
+            batch = (*batch, group)
+            batch_bytes += 1 + group_bytes
+            continue
+        if batch:
+            yield _packed_unit(batch)
+        if group_bytes <= chunk_size_bytes:
+            batch = (group,)
+            batch_bytes = group_bytes
+            continue
+        batch = ()
+        batch_bytes = 0
+        yield ScanUnit(
+            texts=CombinedTexts(content=group.content, groups=(group,)),
+            windows=utf8_windows(
+                group.content,
+                chunk_size_bytes=chunk_size_bytes,
+                overlap_chars=overlap_chars,
+                max_windows=max_windows + 1,
+            ),
+        )
+    if batch:
+        yield _packed_unit(batch)
+
+
+def _packed_unit(groups: tuple[TextGroup, ...]) -> ScanUnit:
+    content: Final = "\n".join(group.content for group in groups)
+    return ScanUnit(
+        texts=CombinedTexts(content=content, groups=groups),
+        windows=(TrendAITextWindow(text=content, start=0),),
+    )

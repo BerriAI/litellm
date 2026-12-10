@@ -100,6 +100,10 @@ async def _scan(
             "https://api.xdr.trendmicro.com/v3.0/aiSecurity/applyGuardrails",
         ),
         (
+            "https://api.xdr.trendmicro.co.jp",
+            "https://api.xdr.trendmicro.co.jp/v3.0/aiSecurity/applyGuardrails",
+        ),
+        (
             "https://self-hosted.example.com/guard/",
             "https://self-hosted.example.com/guard/applyGuardrails",
         ),
@@ -178,6 +182,29 @@ async def test_outbound_scan_uses_secret_manager_fallback_unless_key_is_explicit
         result: Final = await guardrail.apply_guardrail(inputs=inputs, request_data={}, input_type="request")
 
     assert result == inputs
+
+
+def test_base_url_and_application_name_use_secret_manager_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRENDAI_AI_GUARD_BASE_URL", "https://env.example.com")
+    monkeypatch.setenv("TMV1_APPLICATION_NAME", "env-app")
+    monkeypatch.setattr(
+        litellm,
+        "secret_manager_client",
+        _SecretStore(
+            MappingProxyType(
+                {"TRENDAI_AI_GUARD_BASE_URL": "https://managed.example.com", "TMV1_APPLICATION_NAME": "managed-app"}
+            )
+        ),
+    )
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.HASHICORP_VAULT)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+
+    guardrail: Final = TrendAIGuardrail(
+        api_key="test-key", guardrail_name="trendai", event_hook=GuardrailEventHooks.pre_call
+    )
+
+    assert guardrail.api_url == "https://managed.example.com/applyGuardrails"
+    assert guardrail.app_name == "managed-app"
 
 
 def test_negative_stream_overlap_is_rejected() -> None:
@@ -517,13 +544,7 @@ async def test_request_scans_every_message_and_writes_redactions_back() -> None:
             "request",
         )
 
-    assert scanned == [
-        "system prompt\nfirst turn a@b.com\nreply\nmail a@b.com now",
-        "system prompt",
-        "first turn a@b.com",
-        "reply",
-        "mail a@b.com now",
-    ]
+    assert scanned == ["system prompt\nfirst turn a@b.com\nreply\nmail a@b.com now"]
     assert result["texts"] == ["system prompt", "first turn [EMAIL]", "reply", "mail [EMAIL] now"]
     (record,) = _guardrail_records(request_data)
     assert record["guardrail_status"] == "success"
@@ -584,13 +605,7 @@ async def test_chat_completions_scans_and_redacts_every_role_including_multipart
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert scanned == [
-        "mail a@b.com\nprevious reply\nmail a@b.com\nmail a@b.com",
-        "mail a@b.com",
-        "previous reply",
-        "mail a@b.com",
-        "mail a@b.com",
-    ]
+    assert scanned == ["mail a@b.com\nprevious reply\nmail a@b.com\nmail a@b.com"]
     assert out["messages"] == [
         {"role": "user", "content": "mail [EMAIL]"},
         {"role": "assistant", "content": "previous reply"},
@@ -640,7 +655,7 @@ async def test_converse_redaction_preserves_native_field_positions(
         )
 
     expected_parts: Final = ["lookup", *tool_input.values(), "mail a@b.com", tool_result, "a@b.com"]
-    assert scanned == ["\n".join(expected_parts), *expected_parts]
+    assert scanned == ["\n".join(expected_parts)]
     assert request_data["data"] == {
         "messages": [
             *original_history,
@@ -685,7 +700,7 @@ async def test_system_and_assistant_messages_without_user_turn_are_scanned() -> 
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert scanned == ["System a@b.com\nAssistant a@b.com", "System a@b.com", "Assistant a@b.com"]
+    assert scanned == ["System a@b.com\nAssistant a@b.com"]
     assert out["messages"] == [
         {"role": "system", "content": "System [EMAIL]"},
         {"role": "assistant", "content": "Assistant [EMAIL]"},
@@ -761,7 +776,7 @@ async def test_fail_open_still_masks_later_window_when_earlier_window_fails() ->
             "request",
         )
 
-    assert scanned == ["transient-error\n", "mail a@b.com", "transient-error", "mail a@b.com"]
+    assert scanned == ["transient-error", "mail a@b.com"]
     assert result["texts"] == ["transient-error", "mail [EMAIL]"]
     (record,) = _guardrail_records(request_data)
     assert record["guardrail_status"] == "guardrail_failed_to_respond"
@@ -850,9 +865,12 @@ async def test_payload_exceeding_max_scan_windows_is_rejected_without_scanning(
 
 @pytest.mark.asyncio
 async def test_multi_message_redaction_preserves_role_boundaries_when_mask_lengths_shift() -> None:
+    scanned: Final[list[str]] = []  # mutable-ok: records each scan the mock receives
+
     def respond(request: httpx.Request) -> httpx.Response:
         body: Final = json.loads(request.content)
         prompt: Final = body["prompt"]
+        scanned.append(prompt)
         redacted: Final = prompt.replace("a@b.com", "[E]").replace("c@d.com", "[EMAILADDR]")
         if redacted != prompt:
             return httpx.Response(200, json={"action": "allow", "redactedRequest": {"prompt": redacted}})
@@ -864,7 +882,7 @@ async def test_multi_message_redaction_preserves_role_boundaries_when_mask_lengt
                 "model": "gpt-5.4",
                 "messages": [
                     {"role": "system", "content": "Secret a@b.com"},
-                    {"role": "user", "content": "Hello c@d.com"},
+                    {"role": "user", "content": "Hello\nc@d.com"},
                 ],
                 "metadata": {},
             },
@@ -873,8 +891,9 @@ async def test_multi_message_redaction_preserves_role_boundaries_when_mask_lengt
 
     assert out["messages"] == [
         {"role": "system", "content": "Secret [E]"},
-        {"role": "user", "content": "Hello [EMAILADDR]"},
+        {"role": "user", "content": "Hello\n[EMAILADDR]"},
     ]
+    assert scanned == ["Secret a@b.com\nHello\nc@d.com"]
 
 
 @pytest.mark.asyncio
@@ -909,21 +928,132 @@ async def test_cross_boundary_redaction_that_vanishes_per_message_fails_closed()
 
 
 @pytest.mark.asyncio
-async def test_multi_message_redaction_exceeding_max_scan_windows_is_rejected() -> None:
-    respond, scanned = _engine(redact={"a@b.com": "[EMAIL]"})
-    texts: Final = ["a@b.com", *(f"msg-{index}" for index in range(MAX_SCAN_WINDOWS))]
+async def test_mask_that_needs_context_from_an_earlier_message_is_kept() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        prompt: Final = body["prompt"]
+        masks: Final = (("a@b.com", "[EMAIL]"),) + ((("hunter2", "[SECRET]"),) if "my password is" in prompt else ())
+        hits: Final = tuple(mask for mask in masks if mask[0] in prompt)
+        if not hits:
+            return httpx.Response(200, json={"action": "allow"})
+        redacted: Final = reduce(lambda value, mask: value.replace(*mask), hits, prompt)
+        return httpx.Response(200, json={"action": "allow", "redactedRequest": {"prompt": redacted}})
+
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        guardrail: Final = _guardrail(async_handler=client, unreachable_fallback="fail_open")
+        result, _ = await _apply(
+            _guardrail(async_handler=client, unreachable_fallback="fail_open"),
+            {
+                "texts": ["my password is", "hunter2, mail a@b.com"],
+                "structured_messages": [
+                    {"role": "user", "content": "my password is"},
+                    {"role": "user", "content": "hunter2, mail a@b.com"},
+                ],
+            },
+            "request",
+        )
+
+    assert result["texts"] == ["my password is", "[SECRET], mail [EMAIL]"]
+
+
+@pytest.mark.asyncio
+async def test_mask_that_removes_a_line_break_fails_closed_instead_of_shifting_text_between_messages() -> None:
+    respond, _ = _engine(redact={"1 Main St\nSpringfield": "[ADDRESS]"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         request_data: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: hook mutates metadata in place
-        with pytest.raises(GuardrailRaisedException, match="scan limit exceeded") as raised:
-            await guardrail.apply_guardrail(
-                inputs={"texts": texts},
+        with pytest.raises(GuardrailRaisedException, match="redaction") as raised:
+            await _guardrail(async_handler=client, unreachable_fallback="fail_open").apply_guardrail(
+                inputs={"texts": ["ship to", "1 Main St\nSpringfield", "thanks"]},
                 request_data=request_data,
                 input_type="request",
             )
 
-    assert raised.value.status_code == 400
+    assert raised.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_mask_that_removes_a_line_break_inside_a_lone_message_still_applies() -> None:
+    respond, _ = _engine(redact={"1 Main St\nSpringfield": "[ADDRESS]"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result, _ = await _apply(
+            _guardrail(async_handler=client),
+            {"texts": ["ship to 1 Main St\nSpringfield"]},
+            "request",
+        )
+
+    assert result["texts"] == ["ship to [ADDRESS]"]
+
+
+@pytest.mark.asyncio
+async def test_multipart_message_in_a_window_without_redactions_keeps_its_parts() -> None:
+    respond, scanned = _engine(redact={"a@b.com": "[EMAIL]"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result, _ = await _apply(
+            _guardrail(async_handler=client, request_content_chunk_size_bytes=16, stream_overlap_size=0),
+            {
+                "texts": ["hello ", "world", "mail a@b.com"],
+                "structured_messages": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "hello "}, {"type": "text", "text": "world"}],
+                    },
+                    {"role": "user", "content": "mail a@b.com"},
+                ],
+            },
+            "request",
+        )
+
+    assert scanned == ["hello world", "mail a@b.com"]
+    assert result["texts"] == ["hello ", "world", "mail [EMAIL]"]
+
+
+@pytest.mark.asyncio
+async def test_long_conversation_with_length_changing_masks_scans_each_message_once() -> None:
+    respond, scanned = _engine(redact={"a@b.com": "[EMAIL ADDRESS]"})
+    texts: Final = [*(f"msg-{index:03d}" for index in range(MAX_SCAN_WINDOWS * 2)), "mail a@b.com"]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result, _ = await _apply(
+            _guardrail(async_handler=client, request_content_chunk_size_bytes=62, stream_overlap_size=0),
+            {"texts": texts},
+            "request",
+        )
+
+    assert result["texts"] == [*texts[:-1], "mail [EMAIL ADDRESS]"]
+    assert len(scanned) < MAX_SCAN_WINDOWS
+    assert max(len(text.encode("utf-8")) for text in scanned) <= 62
+    assert "\n".join(scanned) == "\n".join(texts)
+
+
+@pytest.mark.asyncio
+async def test_message_too_big_for_one_window_is_scanned_alone_beside_packed_messages() -> None:
+    respond, scanned = _engine(redact={"a@b.com": "[EMAIL]"})
+    big: Final = "x" * 40 + " a@b.com"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result, _ = await _apply(
+            _guardrail(async_handler=client, request_content_chunk_size_bytes=32, stream_overlap_size=8),
+            {"texts": ["hi a@b.com", big, "bye"]},
+            "request",
+        )
+
+    assert result["texts"] == ["hi [EMAIL]", "x" * 40 + " [EMAIL]", "bye"]
+    assert scanned == ["hi a@b.com", "x" * 32, "x" * 16 + " a@b.com", "bye"]
+
+
+@pytest.mark.asyncio
+async def test_multi_message_redaction_needs_no_rescan_when_masks_keep_line_breaks() -> None:
+    respond, scanned = _engine(redact={"a@b.com": "[EMAIL]"})
+    texts: Final = ["a@b.com", *(f"msg-{index}" for index in range(MAX_SCAN_WINDOWS))]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result, request_data = await _apply(
+            _guardrail(async_handler=client, unreachable_fallback="fail_open"),
+            {"texts": texts},
+            "request",
+        )
+
+    assert result["texts"] == ["[EMAIL]", *texts[1:]]
     assert len(scanned) == 1
+    (record,) = _guardrail_records(request_data)
+    assert record["guardrail_status"] == "success"
+    assert record["guardrail_response"]["redacted"] is True
 
 
 def test_utf8_windows_max_windows_bounds_lazy_generation() -> None:
@@ -1072,7 +1202,7 @@ async def test_response_block_overrides_earlier_choice_provider_failure_under_fa
                 input_type="response",
             )
 
-    assert scanned == ["transient-error\n", "forbidden"]
+    assert scanned == ["transient-error", "forbidden"]
     assert raised.value.status_code == 400
     assert raised.value.blocked_content is True
     (record,) = _guardrail_records(request_data)
@@ -1148,7 +1278,7 @@ async def test_response_scans_every_choice() -> None:
             "response",
         )
 
-    assert scanned == ["first SECRET\nsecond SECRET", "first SECRET", "second SECRET"]
+    assert scanned == ["first SECRET\nsecond SECRET"]
     assert result["texts"] == ["first ******", "second ******"]
 
 
@@ -1215,13 +1345,7 @@ async def test_responses_redaction_keeps_instructions_and_tool_items() -> None:
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert scanned == [
-        "be terse\nmail a@b.com\na@b.com\nmail a@b.com",
-        "be terse",
-        "mail a@b.com",
-        "a@b.com",
-        "mail a@b.com",
-    ]
+    assert scanned == ["be terse\nmail a@b.com\na@b.com\nmail a@b.com"]
     assert out["instructions"] == "be terse"
     assert out["input"] == [
         {"role": "user", "content": "mail [EMAIL]"},
@@ -1253,13 +1377,7 @@ async def test_anthropic_redaction_preserves_system_and_image_content() -> None:
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert scanned == [
-        "be terse\nfirst a@b.com\nreply\nmail a@b.com",
-        "be terse",
-        "first a@b.com",
-        "reply",
-        "mail a@b.com",
-    ]
+    assert scanned == ["be terse\nfirst a@b.com\nreply\nmail a@b.com"]
     assert out["system"] == "be terse"
     assert out["messages"] == [
         {"role": "user", "content": "first [EMAIL]"},
@@ -1276,7 +1394,7 @@ async def test_anthropic_redaction_preserves_system_and_image_content() -> None:
     ("prompt", "expected", "expected_scanned"),
     [
         ("mail a@b.com", "mail [EMAIL]", ["mail a@b.com"]),
-        (["mail ", "a@b.com"], ["mail ", "[EMAIL]"], ["mail \na@b.com", "mail ", "a@b.com"]),
+        (["mail ", "a@b.com"], ["mail ", "[EMAIL]"], ["mail \na@b.com"]),
     ],
 )
 async def test_text_completion_redaction_still_rewrites_the_prompt(
@@ -1413,6 +1531,34 @@ async def test_default_buffering_withholds_all_chunks_when_a_later_window_fails(
     assert raised.value.status_code == (400 if verdict == "block" else 503)
     assert raised.value.blocked_content is (verdict == "block")
     assert scanned == ["aaaaa", "bbbbb", "zzzzz"]
+
+
+@pytest.mark.asyncio
+async def test_streamed_response_that_needs_masking_is_blocked_instead_of_sent_raw() -> None:
+    respond, scanned = _engine(redact={"a@b.com": "[EMAIL]"})
+    request_data: Final[dict[str, object]] = {  # mutable-ok: hook mutates metadata in place
+        "stream": True,
+        "metadata": {"guardrails": ["trendai"]},
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        callback: Final = _guardrail(async_handler=client, event_hook=GuardrailEventHooks.post_call)
+        async with aclosing(
+            UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+                response=_streaming_response(("mail ", "a@b.com")),
+                request_data=request_data,
+                guardrail_to_apply=callback,
+            )
+        ) as stream:
+            with pytest.raises(GuardrailRaisedException, match="cannot be masked") as raised:
+                await anext(stream)
+
+    assert raised.value.status_code == 400
+    assert raised.value.blocked_content is True
+    assert scanned == ["mail a@b.com"]
+    (record,) = _guardrail_records(request_data)
+    assert record["guardrail_status"] == "guardrail_intervened"
+    assert record["guardrail_response"]["action"] == "block"
 
 
 def _logged_call(user_text: str, assistant_text: str) -> tuple[dict[str, object], ModelResponse]:
