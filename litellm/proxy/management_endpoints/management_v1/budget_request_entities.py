@@ -257,7 +257,9 @@ async def _load_entity_rows(
     db: "PrismaTransaction", entity_type: _SimpleEntityType, entity_ids: frozenset[str]
 ) -> tuple[tuple[Entity, EntityRow], ...]:
     table, key = _entity_table(db, entity_type)
-    rows: Final = await table.find_many(where={key: {"in": sorted(entity_ids)}})
+    rows: Final = await table.find_many(
+        where={key: {"in": sorted(entity_ids)}}  # bounded-ok: callers bound entities to page_size <= 200
+    )
     return tuple(
         (Entity(entity_type, _ENTITY_ID.validate_python(getattr(row, key, None))), EntityRow.model_validate(row))
         for row in rows
@@ -290,7 +292,11 @@ async def load_current_budget_figures(
     rows: Final = tuple(chain.from_iterable((*batches, await _load_membership_rows(db, entities))))
     budget_ids: Final = sorted({row.budget_id for _, row in rows if row.budget_id is not None})
     budgets: Final = (
-        await db.litellm_budgettable.find_many(where={"budget_id": {"in": budget_ids}}) if budget_ids else ()
+        await db.litellm_budgettable.find_many(
+            where={"budget_id": {"in": budget_ids}}  # bounded-ok: at most one budget_id per row (page_size <= 200)
+        )
+        if budget_ids
+        else ()
     )
     caps: Final = {budget.budget_id: budget.max_budget for budget in budgets}
     return {
