@@ -5157,6 +5157,21 @@ async def test_ProxyConfig__update_general_settings_updates_daily_tag_spend_rete
 
 
 @pytest.mark.asyncio
+async def test_ProxyConfig__update_general_settings_schedules_cleanup_for_daily_spend_retention_alone(monkeypatch):
+    real_scheduler = _paused_scheduler(monkeypatch)
+    pc = ProxyConfig()
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", pc.settings)
+    try:
+        await pc._update_general_settings({"maximum_daily_spend_retention_period": "90d"})
+        from litellm.proxy import proxy_server
+
+        assert proxy_server.general_settings["maximum_daily_spend_retention_period"] == "90d"
+        assert real_scheduler.get_job("spend_log_cleanup_job") is not None, "runtime retention did not schedule cleanup"
+    finally:
+        real_scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig__update_general_settings_schedules_cleanup_when_db_row_was_already_applied(monkeypatch):
     """A config reload applies the db row to the store before the side effects run, so the
     before/after snapshot is equal; the job must still be scheduled when none is running."""

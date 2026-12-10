@@ -1147,7 +1147,12 @@ async def test_periodic_reload_job_scheduled_without_store_model_in_db(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_initialize_scheduled_jobs_registers_cleanup_when_retention_lives_only_in_the_db(monkeypatch):
+@pytest.mark.parametrize(
+    "retention_key", ["maximum_daily_tag_spend_retention_period", "maximum_daily_spend_retention_period"]
+)
+async def test_initialize_scheduled_jobs_registers_cleanup_when_retention_lives_only_in_the_db(
+    monkeypatch, retention_key
+):
     """With no config file, the startup DB sync rebinds general_settings to a store holding the
     retention period; the cleanup job must be registered from that live value, not the stale
     empty dict the caller passed in."""
@@ -1165,7 +1170,7 @@ async def test_initialize_scheduled_jobs_registers_cleanup_when_retention_lives_
     mock_proxy_logging.db_spend_update_writer = MagicMock()
     mock_proxy_config = _mock_scheduled_proxy_config()
     db_settings = proxy_server_module.ProxyConfig().settings
-    db_settings.apply_db_row("general_settings", {"maximum_daily_tag_spend_retention_period": "30d"})
+    db_settings.apply_db_row("general_settings", {retention_key: "30d"})
 
     async def sync_from_db(*args: object, **kwargs: object) -> None:
         proxy_server_module._bind_general_settings_store(db_settings)

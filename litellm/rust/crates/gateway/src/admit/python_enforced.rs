@@ -28,6 +28,8 @@ pub enum PythonEnforced {
     HealthCheckRetentionPeriod,
     #[strum(serialize = "general_settings.maximum_daily_tag_spend_retention_period")]
     DailyTagSpendRetentionPeriod,
+    #[strum(serialize = "general_settings.maximum_daily_spend_retention_period")]
+    DailySpendRetentionPeriod,
     #[strum(serialize = "general_settings.maximum_spend_logs_size")]
     SpendLogsSize,
 }
@@ -51,6 +53,7 @@ impl PythonEnforced {
             | Self::AutorouterSessionRetentionPeriod
             | Self::HealthCheckRetentionPeriod
             | Self::DailyTagSpendRetentionPeriod
+            | Self::DailySpendRetentionPeriod
             | Self::SpendLogsSize => SPEND_LOG_CLEANUP,
         }
     }
@@ -73,6 +76,10 @@ impl PythonEnforced {
             ),
             Self::DailyTagSpendRetentionPeriod => matches!(
                 settings.maximum_daily_tag_spend_retention_period,
+                Some(Some(_))
+            ),
+            Self::DailySpendRetentionPeriod => matches!(
+                settings.maximum_daily_spend_retention_period,
                 Some(Some(_))
             ),
             Self::SpendLogsSize => matches!(settings.maximum_spend_logs_size, Some(Some(_))),
@@ -172,6 +179,10 @@ mod tests {
         "general_settings:\n  maximum_daily_tag_spend_retention_period: 30d\n",
         vec![PythonEnforced::DailyTagSpendRetentionPeriod]
     )]
+    #[case::the_daily_spend_period(
+        "general_settings:\n  maximum_daily_spend_retention_period: 30d\n",
+        vec![PythonEnforced::DailySpendRetentionPeriod]
+    )]
     #[case::a_size_checked_on_its_own_interval(
         "general_settings:\n  maximum_spend_logs_size: 10GB\n",
         vec![PythonEnforced::SpendLogsSize]
@@ -183,7 +194,7 @@ mod tests {
     #[case::every_trigger_null(
         "general_settings:\n  maximum_autorouter_session_retention_period: null\n  \
          maximum_health_check_retention_period: null\n  maximum_daily_tag_spend_retention_period: null\n  \
-         maximum_spend_logs_size: null\n",
+         maximum_daily_spend_retention_period: null\n  maximum_spend_logs_size: null\n",
         vec![]
     )]
     #[case::settings_that_only_tune_a_cleanup_start_none(

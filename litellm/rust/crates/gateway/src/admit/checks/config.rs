@@ -305,6 +305,7 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
         maximum_autorouter_session_retention_period: _,
         maximum_health_check_retention_period: _,
         maximum_daily_tag_spend_retention_period: _,
+        maximum_daily_spend_retention_period: _,
         maximum_spend_logs_size: _,
         forward_client_headers_to_llm_api: _,
         cancel_on_disconnect,

@@ -5809,6 +5809,7 @@ _RETENTION_RULE_KEYS: Final = (
     "maximum_autorouter_session_retention_period",
     "maximum_health_check_retention_period",
     "maximum_daily_tag_spend_retention_period",
+    "maximum_daily_spend_retention_period",
 )
 _CLEANUP_SCHEDULE_KEYS: Final = (
     *_RETENTION_RULE_KEYS,
@@ -21883,6 +21884,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "maximum_spend_logs_retention_period": "String",
         "maximum_health_check_retention_period": "String",
         "maximum_daily_tag_spend_retention_period": "String",
+        "maximum_daily_spend_retention_period": "String",
         "maximum_spend_logs_cleanup_batch_size": "Integer",
         "maximum_spend_logs_cleanup_max_batches": "Integer",
         "maximum_spend_logs_cleanup_run_budget": "String",

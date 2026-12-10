@@ -824,6 +824,124 @@ async def test_spend_logs_retention_alone_keeps_daily_tag_spend_forever():
     assert not any('"LiteLLM_DailyTagSpend"' in sql for sql in tables)
 
 
+_DAILY_SPEND_ROLLUPS: Final = (
+    "LiteLLM_DailyUserSpend",
+    "LiteLLM_DailyTeamSpend",
+    "LiteLLM_DailyOrganizationSpend",
+    "LiteLLM_DailyEndUserSpend",
+    "LiteLLM_DailyAgentSpend",
+    "LiteLLM_DailyCustomerMemberSpend",
+    "LiteLLM_DailyGlobalSpend",
+)
+
+
+def _endless_backlog_db(clock: _ManualClock) -> MagicMock:
+    db: Final = MagicMock()
+    _wire_tx(db)
+
+    async def _delete_batch(_query: str, *_args: object) -> int:
+        clock.advance(0.1)
+        return 1000
+
+    db.execute_raw = AsyncMock(side_effect=_delete_batch)
+    return db
+
+
+@pytest.mark.asyncio
+async def test_daily_spend_retention_alone_prunes_the_seven_entity_rollups_by_calendar_day():
+    client = _mock_prisma_for_retention([0] * 7)
+    cleaner = SpendLogCleanup(general_settings={"maximum_daily_spend_retention_period": "90d"})
+    cutoff_day_before_the_run = (datetime.now(timezone.utc) - timedelta(days=90)).date().isoformat()
+    await cleaner.cleanup_old_spend_logs(client)
+    cutoff_day_after_the_run = (datetime.now(timezone.utc) - timedelta(days=90)).date().isoformat()
+    calls = client.db.execute_raw.call_args_list
+    assert tuple(call[0][0].split('"')[1] for call in calls) == _DAILY_SPEND_ROLLUPS
+    assert all('WHERE "date" < $1' in call[0][0] for call in calls)
+    assert {call[0][1] for call in calls} <= {cutoff_day_before_the_run, cutoff_day_after_the_run}
+
+
+@pytest.mark.asyncio
+async def test_spend_logs_retention_alone_keeps_the_daily_spend_rollups_forever():
+    client = _mock_prisma_for_retention([0, 0, 0])
+    cleaner = SpendLogCleanup(general_settings={"maximum_spend_logs_retention_period": "7d"})
+    await cleaner.cleanup_old_spend_logs(client)
+    tables = {call[0][0].split('"')[1] for call in client.db.execute_raw.call_args_list}
+    assert not tables & set(_DAILY_SPEND_ROLLUPS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "earlier_group",
+    [
+        {"maximum_spend_logs_retention_period": "7d"},
+        {"maximum_autorouter_session_retention_period": "365d"},
+        {"maximum_health_check_retention_period": "30d"},
+        {"maximum_daily_tag_spend_retention_period": "90d"},
+    ],
+)
+async def test_a_backlog_in_an_earlier_group_or_rollup_cannot_starve_any_daily_spend_rollup(earlier_group):
+    clock: Final = _ManualClock()
+    client = MagicMock(db=_endless_backlog_db(clock))
+    cleaner = SpendLogCleanup(
+        general_settings={
+            **earlier_group,
+            "maximum_daily_spend_retention_period": "90d",
+            "maximum_spend_logs_cleanup_max_batches": 500,
+            "maximum_spend_logs_cleanup_run_budget": "10s",
+        },
+        clock=clock,
+    )
+
+    await cleaner.cleanup_old_spend_logs(client)
+
+    tables = {call[0][0].split('"')[1] for call in client.db.execute_raw.call_args_list}
+    assert set(_DAILY_SPEND_ROLLUPS) <= tables
+    assert clock.now < 10.15, f"splitting the budget must not extend the run: {clock.now}s"
+
+
+@pytest.mark.asyncio
+async def test_a_daily_spend_rollup_backlog_cannot_starve_the_size_pass():
+    clock: Final = _ManualClock()
+    db = _endless_backlog_db(clock)
+    _wire_size_probes(db, [_storage(allocated=10 * 1024**3, live=100, dead=0)], cutoff=datetime.now(timezone.utc))
+    cleaner = _size_cleaner(
+        {
+            "maximum_daily_spend_retention_period": "90d",
+            "maximum_spend_logs_cleanup_cron": "0 3 * * *",
+            "maximum_spend_logs_cleanup_max_batches": 500,
+            "maximum_spend_logs_cleanup_run_budget": "10s",
+        },
+        clock=clock,
+    )
+
+    await cleaner.cleanup_old_spend_logs(MagicMock(db=db))
+
+    tables = {call[0][0].split('"')[1] for call in db.deletes.call_args_list}
+    assert "LiteLLM_DailyUserSpend" in tables
+    assert "LiteLLM_SpendLogs" in tables, "the size pass was starved by the daily spend rollup backlog"
+
+
+@pytest.mark.asyncio
+async def test_a_daily_spend_rollup_backlog_is_the_run_outcome_and_names_each_rollup_in_the_summary(caplog):
+    db = MagicMock()
+    _wire_tx(db)
+    db.execute_raw = AsyncMock(return_value=1000)
+    cleaner = SpendLogCleanup(
+        general_settings={"maximum_daily_spend_retention_period": "90d", "maximum_spend_logs_cleanup_max_batches": 2}
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        outcome = await cleaner.cleanup_old_spend_logs(MagicMock(db=db))
+
+    assert outcome == "batch_cap_reached"
+    (summary,) = [
+        record.getMessage() for record in caplog.records if "Spend log cleanup run finished" in record.getMessage()
+    ]
+    assert [
+        table for table in _DAILY_SPEND_ROLLUPS if f"{table}: deleted=2000 stop_reason=batch_cap_reached" in summary
+    ] == list(_DAILY_SPEND_ROLLUPS)
+
+
 @pytest.mark.asyncio
 async def test_each_retention_key_cuts_off_at_its_own_horizon():
     client = _mock_prisma_for_retention([0, 0, 0, 0, 0, 0, 0])
@@ -2101,6 +2219,7 @@ def test_drop_oldest_partitions_while_only_drops_fully_elapsed_partitions_oldest
     [
         ({}, False, False),
         ({"maximum_spend_logs_retention_period": "7d"}, True, False),
+        ({"maximum_daily_spend_retention_period": "90d"}, True, False),
         ({"maximum_spend_logs_size": "180GB"}, False, True),
         ({"maximum_spend_logs_size": "180GB", "maximum_spend_logs_retention_period": "7d"}, True, True),
         ({"maximum_spend_logs_size": "180GB", "maximum_spend_logs_cleanup_cron": "0 3 * * *"}, True, False),
