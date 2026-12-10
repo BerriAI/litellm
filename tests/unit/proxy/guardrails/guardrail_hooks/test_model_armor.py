@@ -4093,12 +4093,14 @@ async def test_model_armor_refusal_reaches_openai_stream_clients(
             assert response.status_code == 200
             frames: Final = tuple([frame async for frame in response.body_iterator])
             assert frames[0] == ": ping\n\n"
+            refusal_frame: Final = frames[1]
+            assert isinstance(refusal_frame, str)
             if responses:
-                assert frames[1].startswith("event: error\n")
+                assert refusal_frame.startswith("event: error\n")
                 assert len(frames) == 2
             else:
                 assert frames[2:] == ("data: [DONE]\n\n",)
-            refusal: Final = json.loads(next(line[6:] for line in frames[1].splitlines() if line.startswith("data: ")))
+            refusal: Final = json.loads(next(line[6:] for line in refusal_frame.splitlines() if line.startswith("data: ")))
             assert refusal["error"]["message"] == message
         else:
             assert isinstance(response, JSONResponse)
