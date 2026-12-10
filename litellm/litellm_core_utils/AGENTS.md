@@ -14,7 +14,7 @@
 - Startup and `register_model(url)` fetch with `use_http_settings=False`, which reads env vars only like main's bare httpx. Reload passes `use_http_settings=True`, so Rust layers the configured HTTP settings on top
 - The local map is the packaged backup file. `LITELLM_LOCAL_MODEL_COST_MAP`, offline mode, a reload under either, the startup of the `lite` and `litellm-proxy` CLI processes, and startup after any fetch failure install it
   - A file with the bytes of the map compiled into the extension installs that map without a parse, and so does an install that ships without the file
-  - A changed file is parsed. The compiled map never stands in for one Rust rejects: startup raises `ValueError`, and a reload returns `ModelCostMapReloadUnavailable`, keeps the current map and leaves the source info
+  - A changed file is parsed. The compiled map never stands in for one Rust rejects or one that cannot be read: startup raises `ValueError` or the `OSError`, and a reload returns `ModelCostMapReloadUnavailable`, keeps the current map and leaves the source info
 - A reload never falls back after a failed fetch and keeps the current map
 - `register_model(url)` makes one attempt and registers nothing on failure
 - `utils._register_on_current_map` reruns the whole pass on the new table after `RustTableSwapped`, and its last attempt passes `rows=None`, so no entry is lost

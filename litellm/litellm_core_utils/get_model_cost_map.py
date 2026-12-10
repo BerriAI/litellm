@@ -309,7 +309,8 @@ def _rows_with_rules_set(installed: RustInstalled) -> dict[str, dict[str, object
 
 
 def _packaged_model_cost_map() -> bytes | None:
-    """The packaged backup file, or ``None`` in an install that ships without it."""
+    """The packaged backup file, or ``None`` in an install that ships without it. A file that is there and cannot be
+    read raises ``OSError``: it can be a changed file, so the compiled map does not take its place."""
     try:
         return GetModelCostMap.read_local_model_cost_map_bytes()
     except FileNotFoundError:
@@ -332,7 +333,8 @@ def _packaged_file_rejected(rejected: RustRejected) -> str:
 
 
 def _install_local_model_cost_map() -> RustInstalled:
-    """The local map for a load that can only raise: ``ValueError`` when the core rejects the packaged file."""
+    """The local map for a load that can only raise: ``ValueError`` when the core rejects the packaged file, and the
+    ``OSError`` of a file that cannot be read."""
     match _local_model_cost_map():
         case RustRejected() as rejected:
             raise ValueError(_packaged_file_rejected(rejected))
@@ -384,6 +386,11 @@ def _warn_ignored_fetch_hooks(sleep: object, rng: object, client: object) -> Non
         )
 
 
+def _local_reload_unavailable(reason: str) -> ModelCostMapReloadUnavailable:
+    verbose_logger.warning("LiteLLM: model cost map reload failed: %s. Keeping the currently loaded map.", reason)
+    return ModelCostMapReloadUnavailable(reason=reason)
+
+
 async def refetch_model_cost_map(
     url: str,
     timeout: float | None = None,
@@ -398,21 +405,21 @@ async def refetch_model_cost_map(
     When the remote map is off, install the packaged backup without a fetch.
 
     Unlike ``get_model_cost_map`` a failed fetch never falls back to the
-    packaged backup: on any failure, a packaged backup the core rejects
-    included, it returns ``ModelCostMapReloadUnavailable`` and the map already
-    installed stays.
+    packaged backup: on any failure, a packaged backup that cannot be read or
+    that the core rejects included, it returns ``ModelCostMapReloadUnavailable``
+    and the map already installed stays.
     """
     _warn_ignored_fetch_hooks(sleep, rng, client)
 
     source: Final = _remote(url, use_http_settings=True)
     if source is None:
-        match _local_model_cost_map():
+        try:
+            local: Final = _local_model_cost_map()
+        except OSError as unreadable:
+            return _local_reload_unavailable(f"the packaged model cost map could not be read: {unreadable}")
+        match local:
             case RustRejected() as rejected:
-                reason: Final = _packaged_file_rejected(rejected)
-                verbose_logger.warning(
-                    "LiteLLM: model cost map reload failed: %s. Keeping the currently loaded map.", reason
-                )
-                return ModelCostMapReloadUnavailable(reason=reason)
+                return _local_reload_unavailable(_packaged_file_rejected(rejected))
             case installed:
                 _mark_rows_with_rules_set("local", None, True, None, datetime.now(timezone.utc))
                 return ModelCostMapReloaded(model_count=_install(installed))
@@ -545,7 +552,8 @@ def get_model_cost_map(
        thread, validates integrity, and falls back to the local backup on any
        failure.
 
-    A local backup the core rejects raises ``ValueError``.
+    A local backup the core rejects raises ``ValueError``, and one that is
+    there but cannot be read raises ``OSError``.
     """
     _warn_ignored_fetch_hooks(sleep, rng, client)
     started: Final = datetime.now(timezone.utc)
@@ -560,8 +568,8 @@ def get_model_cost_map(
     if isinstance(refreshed, CostMapRefreshed):
         _mark_rows_with_rules_set("remote", source.shown_url, False, None, started)
         return _rows_with_rules_set(model_cost_inputs.install_refreshed(refreshed))
-    fallback: Final = _install_local_model_cost_map()
     retries: Final = fetch_policy(timeout, max_attempts).max_attempts - 1
+    fallback: Final = _install_local_model_cost_map()
     if isinstance(refreshed, CostMapKept) and refreshed.retryable and retries > 0:
         _start_refresh(source, timeout, retries, started)
     return _rows_with_rules_set(fallback)
