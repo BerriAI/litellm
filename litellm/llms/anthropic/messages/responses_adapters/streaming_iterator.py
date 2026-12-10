@@ -328,6 +328,8 @@ class AnthropicResponsesStreamWrapper:
         )
         block_idx: Final = streamed_block_idx if left_out is None else still_open_without_item_id
         if block_idx < 0:
+            if still_open_without_item_id >= 0:
+                self._chunk_queue.append({"type": "content_block_stop", "index": still_open_without_item_id})
             self._replay_whole_reasoning_item(item, item_id)
             return
         if left_out:

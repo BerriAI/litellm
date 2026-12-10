@@ -1598,21 +1598,20 @@ class _ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(httpx
         await asyncio.Event().wait()
 
 
-async def _frames_until_a_block_closes(sse: AnthropicResponsesSSEByteStream) -> tuple[bytes, ...]:
+async def _frames_until_blocks_close(sse: AnthropicResponsesSSEByteStream, blocks: int) -> tuple[bytes, ...]:
     frame: Final = await sse.__anext__()
-    if b'"content_block_stop"' in frame:
-        return (frame,)
-    return (frame, *await _frames_until_a_block_closes(sse))
+    still_to_close: Final = blocks - (b'"content_block_stop"' in frame)
+    return (frame, *(await _frames_until_blocks_close(sse, still_to_close) if still_to_close else ()))
 
 
 class _RelayedThinking(NamedTuple):
-    thinking_blocks: int
+    blocks_opened_and_closed: tuple[str, ...]
     thinking: tuple[str, ...]
     billed_output_tokens: int
 
 
 async def _relay_deltas_without_an_item_id_then_their_whole_item(
-    delta_type: str, streamed: str, whole_item_parts: tuple[str, ...]
+    delta_type: str, streamed: str, whole_item_parts: tuple[str, ...], blocks: int
 ) -> _RelayedThinking:
     upstream: Final = ResponsesAPIStreamingIterator(
         response=httpx.Response(
@@ -1628,12 +1627,18 @@ async def _relay_deltas_without_an_item_id_then_their_whole_item(
         custom_llm_provider="openai",
     )
     sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
-    events: Final = [json.loads(frame.split(b"data: ", 1)[1]) for frame in await _frames_until_a_block_closes(sse)]
+    events: Final = [
+        json.loads(frame.split(b"data: ", 1)[1]) for frame in await _frames_until_blocks_close(sse, blocks)
+    ]
     partial: Final = sse.partial_response_on_disconnect()
     await sse.aclose()
     assert partial is not None
     return _RelayedThinking(
-        thinking_blocks=[event["type"] for event in events].count("content_block_start"),
+        blocks_opened_and_closed=tuple(
+            f"{event['type']} {event['index']}"
+            for event in events
+            if event["type"] in ("content_block_start", "content_block_stop")
+        ),
         thinking=tuple(
             event["delta"]["thinking"]
             for event in events
@@ -1677,10 +1682,10 @@ async def test_thinking_streamed_without_an_item_id_is_sent_and_billed_once_when
     streamed: str, whole_item_parts: tuple[str, ...], thinking_sent_once: str
 ) -> None:
     relayed: Final = await _relay_deltas_without_an_item_id_then_their_whole_item(
-        "response.reasoning_summary_text.delta", streamed, whole_item_parts
+        "response.reasoning_summary_text.delta", streamed, whole_item_parts, blocks=1
     )
 
-    assert relayed.thinking_blocks == 1
+    assert relayed.blocks_opened_and_closed == ("content_block_start 0", "content_block_stop 0")
     assert "".join(relayed.thinking) == thinking_sent_once
     assert relayed.billed_output_tokens == litellm.token_counter(model="gpt-5.4-nano", text=thinking_sent_once)
 
@@ -1707,10 +1712,15 @@ async def test_a_whole_reasoning_item_that_does_not_continue_thinking_streamed_w
     delta_type: str, streamed: str, whole_item_text: str
 ) -> None:
     relayed: Final = await _relay_deltas_without_an_item_id_then_their_whole_item(
-        delta_type, streamed, (whole_item_text,)
+        delta_type, streamed, (whole_item_text,), blocks=2
     )
 
-    assert relayed.thinking_blocks == 2
+    assert relayed.blocks_opened_and_closed == (
+        "content_block_start 0",
+        "content_block_stop 0",
+        "content_block_start 1",
+        "content_block_stop 1",
+    )
     assert relayed.thinking == (streamed, whole_item_text)
     assert relayed.billed_output_tokens == litellm.token_counter(model="gpt-5.4-nano", text=streamed + whole_item_text)
 
