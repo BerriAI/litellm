@@ -1660,6 +1660,23 @@ def test_max_tokens_of_a_price_registered_model_is_the_window_the_server_reports
     assert litellm.get_max_tokens("ollama_chat/capped-probe") == 40960
 
 
+@pytest.mark.respx(assert_all_called=False)
+def test_max_tokens_of_a_price_registered_model_stays_the_server_window_once_a_router_serves_it(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", _CALL_API_BASE)
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("ollama_chat/routed-probe", "ollama_chat")
+    litellm.Router(
+        model_list=[
+            {"model_name": "routed", "litellm_params": {"model": "ollama_chat/routed-probe", "api_base": _CALL_API_BASE}}
+        ]
+    )
+
+    assert litellm.get_max_tokens("ollama_chat/routed-probe") == 40960
+
+
 def test_max_tokens_of_a_price_registered_model_is_unknown_when_the_server_lookup_fails(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:

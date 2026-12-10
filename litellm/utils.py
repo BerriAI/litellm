@@ -7585,10 +7585,11 @@ def get_max_tokens(model: str) -> int | None:
             return None
 
     try:
+        row: Final = _builtin_cost_map().get(model)
+        if row is not None and model.partition("/")[0] in _OLLAMA_ROUTES and row.get("max_output_tokens") is None:
+            return get_model_info(model)["max_output_tokens"]
         if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
             return litellm.model_cost[model]["max_output_tokens"]
-        if model in litellm.model_cost and model.partition("/")[0] in _OLLAMA_ROUTES:
-            return get_model_info(model)["max_output_tokens"]
         get_llm_provider: Final = litellm_utils.get_llm_provider
         model, custom_llm_provider, _, _ = get_llm_provider(model=model)
         if custom_llm_provider == "huggingface":
