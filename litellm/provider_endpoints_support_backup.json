@@ -5497,7 +5497,7 @@
       "url": "https://vuto.ai/developers",
       "endpoints": {
         "chat_completions": true,
-        "responses": false,
+        "responses": true,
         "text_completion": false,
         "embeddings": false,
         "image_generations": true,
