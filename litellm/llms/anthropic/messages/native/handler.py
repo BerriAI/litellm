@@ -352,13 +352,13 @@ def _deployment_supports_cache_control_ttl(model_info: object) -> bool:
 
 
 def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
-    if not isinstance(model_info, dict):
-        return frozenset()
-    return frozenset(
-        capability
-        for capability in ("thinking_always_on", "supports_between_tools_thinking")
-        if model_info.get(capability) is True
-    )
+    match model_info:
+        case {"thinking_always_on": True, "supports_between_tools_thinking": True}:
+            return frozenset({"thinking_always_on", "supports_between_tools_thinking"})
+        case {"thinking_always_on": True}:
+            return frozenset({"thinking_always_on"})
+        case _:
+            return frozenset()
 
 
 def _native_messages_config(
