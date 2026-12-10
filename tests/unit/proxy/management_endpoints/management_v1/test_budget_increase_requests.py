@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Final
 
 import httpx
@@ -593,3 +594,69 @@ def test_oss_quota_acquires_global_advisory_lock_across_entities(monkeypatch: py
     resp: Final = _file(http, "user", "u-lock-1")
     assert resp.status_code == 201, resp.text
     assert ("budget_increase_request:oss_quota",) in seen_locks
+
+
+def test_cloned_budget_preserves_budget_reset_at() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    reset_at: Final = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
+    asyncio.run(
+        database.litellm_budgettable.create(
+            data={
+                "budget_id": "timed-budget",
+                "max_budget": 100.0,
+                "budget_duration": "30d",
+                "budget_reset_at": reset_at,
+            }
+        )
+    )
+    asyncio.run(
+        database.litellm_teammembership.create(
+            data={"user_id": "member-reset", "team_id": "team-reset", "spend": 91.0, "budget_id": "timed-budget"}
+        )
+    )
+    path: Final = _request_path(_file(http, "team_member", "team-reset:member-reset"))
+    approved: Final = http.post(f"{path}/approve", json={"new_max_budget": 250.0})
+    assert approved.status_code == 200, approved.text
+    member_budget_id: Final = _STRING.validate_python(
+        database.litellm_teammembership.rows["member-reset"].model_dump()["budget_id"]
+    )
+    cloned: Final = database.litellm_budgettable.rows[member_budget_id].model_dump()
+    assert cloned["budget_duration"] == "30d"
+    assert cloned["budget_reset_at"] == reset_at
+
+
+def test_unlimited_budget_approval_clears_user_and_team_cap() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, "user", "u-unlim")
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "unlimited-budget", "max_budget": None}))
+    submitted: Final = http.post(
+        REQUESTS,
+        json={
+            "entity_type": "user",
+            "entity_id": "u-unlim",
+            "requested_budget_id": "unlimited-budget",
+            "justification": "Remove spend cap for production service account",
+        },
+    )
+    assert submitted.status_code == 201, submitted.text
+    approved: Final = http.post(f"{_request_path(submitted)}/approve")
+    assert approved.status_code == 200, approved.text
+    assert database.litellm_usertable.rows["u-unlim"].model_dump()["max_budget"] is None
+
+
+def test_key_with_own_and_linked_budget_reports_own_max_budget() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "linked-cap", "max_budget": 500.0}))
+    asyncio.run(
+        database.litellm_verificationtoken.create(
+            data={"token": "tok-override", "max_budget": 100.0, "budget_id": "linked-cap", "spend": 92.0}
+        )
+    )
+    created: Final = _file(http, "key", "tok-override")
+    assert created.status_code == 201, created.text
+    listed: Final = http.get(REQUESTS)
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["data"][0]["current_max_budget"] == 100.0

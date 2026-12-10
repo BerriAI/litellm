@@ -253,7 +253,7 @@ async def _submit(
     if not enterprise:
         async with db_span("get_data", "LiteLLM_BudgetIncreaseRequest"):
             await db.query_first(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+                "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended($1::text, 0))",
                 "budget_increase_request:oss_quota",
             )
     quota: Final = await _quota(store, is_enterprise=enterprise)
