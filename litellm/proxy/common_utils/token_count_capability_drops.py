@@ -155,5 +155,6 @@ def dropped_tool_params(
             {**target.litellm_params, **sent_params},
             target.litellm_params.get("allowed_openai_params"),
             tuple(drop_policy(target.litellm_params).additional_drop_params),
+            target.model_info,
         )
     )

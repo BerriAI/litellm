@@ -91,7 +91,7 @@ from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
     append_returned_tools,
     merge_guardrailed_tools,
 )
-from litellm.responses.additional_tools import additional_tools_in_input
+from litellm.responses.additional_tools import additional_tools_in_input, additional_tools_items
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
     output_compaction_summary,
@@ -1253,7 +1253,8 @@ def _patch_or_convert_request_fields(
         LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(structured_messages)
     )
     return _RequestFields(
-        input=_with_tool_searches_restored(input_items, raw_input), instructions=converted_instructions
+        input=(*additional_tools_items(raw_input), *_with_tool_searches_restored(input_items, raw_input)),
+        instructions=converted_instructions,
     )
 
 

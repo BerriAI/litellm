@@ -10053,30 +10053,41 @@ def _tool_drop_router() -> Router:
     return Router(
         model_list=[
             {
-                "model_name": model_name,
-                "litellm_params": {"model": model, "aws_region_name": "us-west-2", "drop_params": True, **params},
-            }
-            for model_name, model, params in (
-                ("r1-converse", "bedrock/us.deepseek.r1-v1:0", {}),
-                ("r1-chat-completions", "bedrock/chat_completions/us.deepseek.r1-v1:0", {}),
-                (
-                    "r1-reasoning-off",
-                    "bedrock/chat_completions/us.deepseek.r1-v1:0",
-                    {"reasoning_effort": "none"},
-                ),
-                (
-                    "r1-profile",
-                    "bedrock/chat_completions/us.deepseek.r1-v1:0",
-                    {"model_id": "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/r1"},
-                ),
-                (
-                    "r1-reasoning-off-dropped-top-k",
-                    "bedrock/chat_completions/us.deepseek.r1-v1:0",
-                    {"reasoning_effort": "none", "top_k": 5, "additional_drop_params": ["top_k"]},
-                ),
-                ("ollama-llama", "ollama/llama3.2", {}),
-                ("lemonade-model", "lemonade/some-model", {}),
-            )
+                "model_name": "r1-tools-with-reasoning",
+                "litellm_params": {
+                    "model": "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                    "aws_region_name": "us-west-2",
+                    "drop_params": True,
+                },
+                "model_info": {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True},
+            },
+            *(
+                {
+                    "model_name": model_name,
+                    "litellm_params": {"model": model, "aws_region_name": "us-west-2", "drop_params": True, **params},
+                }
+                for model_name, model, params in (
+                    ("r1-converse", "bedrock/us.deepseek.r1-v1:0", {}),
+                    ("r1-chat-completions", "bedrock/chat_completions/us.deepseek.r1-v1:0", {}),
+                    (
+                        "r1-reasoning-off",
+                        "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                        {"reasoning_effort": "none"},
+                    ),
+                    (
+                        "r1-profile",
+                        "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                        {"model_id": "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/r1"},
+                    ),
+                    (
+                        "r1-reasoning-off-dropped-top-k",
+                        "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                        {"reasoning_effort": "none", "top_k": 5, "additional_drop_params": ["top_k"]},
+                    ),
+                    ("ollama-llama", "ollama/llama3.2", {}),
+                    ("lemonade-model", "lemonade/some-model", {}),
+                )
+            ),
         ]
     )
 
@@ -10199,6 +10210,13 @@ _ROUTE_COUNTS: Final = MappingProxyType({"utils": _utils_count, "anthropic": _an
         ),
         pytest.param(
             "utils", "r1-reasoning-off-dropped-top-k", {}, True, id="utils_deployment_drops_its_converse_only_param"
+        ),
+        pytest.param(
+            "utils",
+            "r1-tools-with-reasoning",
+            {"reasoning_effort": "high"},
+            True,
+            id="utils_deployment_sends_tools_with_reasoning",
         ),
     ),
 )

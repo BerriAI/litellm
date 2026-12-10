@@ -3,7 +3,7 @@ Helper util for handling anthropic-specific cost calculation
 - e.g.: prompt caching
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Final, Optional
 
 from pydantic import TypeAdapter, ValidationError
@@ -17,6 +17,8 @@ from litellm.cost.shared.utils import (
     get_provider_specific_speed_multiplier,
     get_web_search_requests_from_usage,
 )
+from litellm.exceptions import ModelNotMappedError
+from litellm.types.llms.anthropic import advisor_iteration
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
@@ -48,6 +50,61 @@ def is_unbilled_refusal(message: Mapping[str, object], output_tokens: int) -> bo
     except ValidationError:
         return True
     return not (isinstance(category, str) and category in _REFUSAL_CATEGORIES_BILLED_BEFORE_OUTPUT)
+
+
+_USAGE_ITERATIONS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+
+
+def advisor_iterations(usage: "Usage | None") -> tuple[tuple[str, "Usage"], ...]:
+    """The advisor sub-inferences ``usage`` reports, each as the model that ran it and the tokens it used.
+
+    Anthropic bills an ``advisor_message`` iteration at the rates of the model the iteration names, apart from the
+    executor's own tokens: https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool#usage-and-billing"""
+    try:
+        iterations: Final = _USAGE_ITERATIONS.validate_python(getattr(usage, "iterations", None) or ())
+    except ValidationError:
+        return ()
+    inference_geo: Final = getattr(usage, "inference_geo", None)
+    return tuple(
+        (
+            advisor["model"],
+            litellm.AnthropicConfig().calculate_usage(
+                usage_object={**advisor, "inference_geo": inference_geo}, reasoning_content=None
+            ),
+        )
+        for advisor in map(advisor_iteration, iterations)
+        if advisor is not None
+    )
+
+
+def is_priced(model: str, custom_llm_provider: str | None) -> bool:
+    """Whether the cost map gives ``model`` a rate of its own, which a model known only by a fallback rule lacks."""
+    try:
+        model_info: Final = litellm.utils.get_model_info_helper(
+            model=model, custom_llm_provider=custom_llm_provider, preserve_unset_costs=True
+        )
+    except ModelNotMappedError:
+        return False
+    return model_info.get("input_cost_per_token") is not None
+
+
+def advisor_cost(
+    usage: "Usage | None",
+    custom_llm_provider: str | None,
+    request_cost: Callable[["Usage", str | None], float],
+    *,
+    custom_pricing: bool,
+) -> float:
+    """What the advisor sub-inferences of ``usage`` cost, each at the rates of the model that ran it.
+
+    ``request_cost`` prices tokens the way the request's own tokens are priced, region and service tier included,
+    at the rates of the model it is given or of the request's own model when given none. The request's own model
+    bills an advisor model the cost map does not price, and every advisor when ``custom_pricing`` says the
+    deployment sets its own rates."""
+    return sum(
+        request_cost(advisor_usage, None if custom_pricing or not is_priced(advisor, custom_llm_provider) else advisor)
+        for advisor, advisor_usage in advisor_iterations(usage)
+    )
 
 
 def cost_per_token(
