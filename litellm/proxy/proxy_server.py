@@ -5286,7 +5286,9 @@ def _section_keeping_refreshed_password(section: str, settings: object, raw_sett
     return {**resolved_settings, block_name: {**_CACHE_PARAMS.validate_python(resolved_block), "password": reference}}
 
 
-def keeping_refreshed_redis_passwords(resolved: Mapping[str, object], raw: Mapping[str, object]) -> dict[str, object]:
+def keeping_refreshed_redis_passwords(
+    resolved: Mapping[str, object], raw: Mapping[str, object]
+) -> Mapping[str, object]:
     """`resolved` with the password of each Redis block that has password refresh on put back as the `os.environ/`
     reference `raw` wrote, because the refresh re-reads the password by that name on every new connection."""
     return {
@@ -6735,8 +6737,10 @@ class ProxyConfig:
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
 
-        config = keeping_refreshed_redis_passwords(
-            resolved=self._check_for_os_environ_vars(config=config), raw=_CACHE_PARAMS.validate_python(config)
+        config = dict(
+            keeping_refreshed_redis_passwords(
+                resolved=self._check_for_os_environ_vars(config=config), raw=_CACHE_PARAMS.validate_python(config)
+            )
         )
         self._apply_resolved_runtime_settings(config)
 
