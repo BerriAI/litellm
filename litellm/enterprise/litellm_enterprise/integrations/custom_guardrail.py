@@ -23,6 +23,7 @@ class EnterpriseCustomGuardrailHelper:
         - If no request tag matches, fall back to default mode(s).
         """
         from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+        from litellm.litellm_core_utils.call_kwargs import optional_str
         from litellm.litellm_core_utils.core_helpers import (
             as_str_mapping,
             get_metadata_variable_name_from_kwargs,
@@ -70,6 +71,8 @@ class EnterpriseCustomGuardrailHelper:
         matched_mode = None
         if request_tags:
             for tag in request_tags:
+                if event_type is GuardrailEventHooks.logging_only and optional_str(tag) is None:
+                    continue
                 if tag in event_hook.tags:
                     matched_mode = event_hook.tags[tag]
                     break

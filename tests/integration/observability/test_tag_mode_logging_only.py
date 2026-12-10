@@ -32,11 +32,13 @@ FORBIDDEN_WORD: Final = "synthetic-forbidden-word"
 OBSERVE_TAG: Final = "observe-tag"
 ENFORCE_TAG: Final = "enforce-tag"
 ANOTHER_TAG: Final = "another-tag"
+MCP_TAG: Final = "mcp-tag"
 BAGGAGE_MAPPED_TO_OBSERVE_TAG: Final = "scan=observe"
 BAGGAGE_MAPPED_TO_ENFORCE_TAG: Final = "scan=enforce"
 ALWAYS_OBSERVES: Final = "always-observes"
 OBSERVES_ITS_TAG: Final = "observes-its-tag"
 ENFORCES_ITS_TAG_ELSE_OBSERVES: Final = "enforces-its-tag-else-observes"
+ENFORCES_MCP_TAG_ELSE_OBSERVES: Final = "enforces-mcp-tag-else-observes"
 ENFORCES_ANOTHER_TAG: Final = "enforces-another-tag"
 FLAGGED_REQUEST_CLEAN_RESPONSE: Final = ("guardrail_flagged", "success")
 CLEAN_REQUEST_CLEAN_RESPONSE: Final = ("success", "success")
@@ -85,6 +87,9 @@ def _rig_config(root: Path) -> Path:
             _word_filter(OBSERVES_ITS_TAG, {"tags": {OBSERVE_TAG: "logging_only"}}, default_on=False),
             _word_filter(
                 ENFORCES_ITS_TAG_ELSE_OBSERVES, {"tags": {ENFORCE_TAG: "pre_call"}, "default": "logging_only"}
+            ),
+            _word_filter(
+                ENFORCES_MCP_TAG_ELSE_OBSERVES, {"tags": {MCP_TAG: "pre_mcp_call"}, "default": "logging_only"}
             ),
             _word_filter(ENFORCES_ANOTHER_TAG, {"tags": {ANOTHER_TAG: "pre_call"}}),
         ],
@@ -204,7 +209,13 @@ def _scan_statuses(row: dict[str, JsonValue]) -> dict[str, tuple[JsonValue, ...]
     )
     return {
         name: tuple(entry["guardrail_status"] for entry in recorded if entry["guardrail_name"] == name)
-        for name in (ALWAYS_OBSERVES, OBSERVES_ITS_TAG, ENFORCES_ITS_TAG_ELSE_OBSERVES, ENFORCES_ANOTHER_TAG)
+        for name in (
+            ALWAYS_OBSERVES,
+            OBSERVES_ITS_TAG,
+            ENFORCES_ITS_TAG_ELSE_OBSERVES,
+            ENFORCES_MCP_TAG_ELSE_OBSERVES,
+            ENFORCES_ANOTHER_TAG,
+        )
     }
 
 
@@ -216,6 +227,7 @@ def test_tag_mapped_to_logging_only_gets_its_request_scanned(rig: Rig, tagged_ca
         ALWAYS_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
         OBSERVES_ITS_TAG: FLAGGED_REQUEST_CLEAN_RESPONSE,
         ENFORCES_ITS_TAG_ELSE_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
+        ENFORCES_MCP_TAG_ELSE_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
         ENFORCES_ANOTHER_TAG: NOT_SCANNED,
     }
 
@@ -227,6 +239,7 @@ def test_untagged_request_gets_the_default_mode_and_skips_a_guardrail_with_no_de
         ALWAYS_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
         OBSERVES_ITS_TAG: NOT_SCANNED,
         ENFORCES_ITS_TAG_ELSE_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
+        ENFORCES_MCP_TAG_ELSE_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
         ENFORCES_ANOTHER_TAG: NOT_SCANNED,
     }
 
@@ -238,8 +251,24 @@ def test_tag_mapped_to_pre_call_does_not_remove_the_default_logging_scan(rig: Ri
         ALWAYS_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
         OBSERVES_ITS_TAG: NOT_SCANNED,
         ENFORCES_ITS_TAG_ELSE_OBSERVES: ("success", "success", "success"),
+        ENFORCES_MCP_TAG_ELSE_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
         ENFORCES_ANOTHER_TAG: NOT_SCANNED,
     }, f"{ENFORCES_ITS_TAG_ELSE_OBSERVES} should record its pre_call check and the default's two logging scans"
+
+
+def test_tag_that_is_not_a_string_does_not_remove_the_default_logging_scan(rig: Rig) -> None:
+    response_id: Final = _chat(rig, _prompt("nothing forbidden"), metadata={"tags": [ENFORCE_TAG, ANOTHER_TAG, ["x"]]})
+
+    assert _scan_statuses(_spend_row(response_id)) == {
+        ALWAYS_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
+        OBSERVES_ITS_TAG: NOT_SCANNED,
+        ENFORCES_ITS_TAG_ELSE_OBSERVES: ("success", "success", "success"),
+        ENFORCES_MCP_TAG_ELSE_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
+        ENFORCES_ANOTHER_TAG: ("success",),
+    }, (
+        f"{ENFORCES_MCP_TAG_ELSE_OBSERVES} matches none of the string tags, so its logging-time lookup reaches "
+        "the list tag and its default should still scan"
+    )
 
 
 def test_baggage_mapped_tag_the_caller_did_not_send_selects_no_logging_mode(rig: Rig) -> None:
@@ -251,6 +280,7 @@ def test_baggage_mapped_tag_the_caller_did_not_send_selects_no_logging_mode(rig:
         ALWAYS_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
         OBSERVES_ITS_TAG: NOT_SCANNED,
         ENFORCES_ITS_TAG_ELSE_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
+        ENFORCES_MCP_TAG_ELSE_OBSERVES: FLAGGED_REQUEST_CLEAN_RESPONSE,
         ENFORCES_ANOTHER_TAG: NOT_SCANNED,
     }
 
@@ -270,5 +300,6 @@ def test_baggage_mapped_tag_selects_no_logging_mode_after_a_pre_call_guardrail_s
         ALWAYS_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
         OBSERVES_ITS_TAG: NOT_SCANNED,
         ENFORCES_ITS_TAG_ELSE_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
+        ENFORCES_MCP_TAG_ELSE_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
         ENFORCES_ANOTHER_TAG: ("success",),
     }

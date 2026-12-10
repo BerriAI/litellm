@@ -174,7 +174,7 @@ def test_custom_guardrail_with_mode_tag_value_list(monkeypatch):
         is True
     )
 
-    # Tag matches, its list has no logging_only → the default still fires for logging_only
+    # Tag matches, its list has no logging_only, so the default still fires for logging_only
     assert (
         cg.should_run_guardrail(
             data={
@@ -429,6 +429,18 @@ def _logging_payload(**litellm_params: object) -> dict[str, object]:
             True,
             id="tag_mapped_to_a_list_holding_logging_only",
         ),
+        pytest.param(
+            Mode(tags={"test_tag": ["pre_call", "logging_only"]}, default="pre_call"),
+            {"metadata": {"tags": ["test_tag"]}},
+            True,
+            id="tag_mapped_to_a_list_holding_logging_only_beside_a_pre_call_default",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": ["pre_call", "logging_only"]}),
+            {"metadata": {"tags": ["test_tag"]}},
+            True,
+            id="tag_mapped_to_a_list_holding_logging_only_without_default",
+        ),
     ],
 )
 def test_logging_only_tag_mode_follows_the_tags_of_the_logged_request(
@@ -450,6 +462,57 @@ def test_logging_only_tag_mode_follows_the_tags_of_the_logged_request(
     assert cg.should_run_guardrail(data=logged, event_type=GuardrailEventHooks.logging_only) is runs
 
 
+@pytest.mark.parametrize(
+    ("mode", "tags", "runs"),
+    [
+        pytest.param(
+            Mode(tags={"test_tag": "pre_call"}, default="logging_only"), [["x"]], True, id="list_tag_keeps_the_default"
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "pre_call"}, default="logging_only"),
+            [{"a": 1}],
+            True,
+            id="dict_tag_keeps_the_default",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "logging_only"}), [["test_tag"]], False, id="list_holding_a_mode_tag_selects_no_mode"
+        ),
+        pytest.param(
+            Mode(tags={"1": "logging_only", "True": "logging_only", "None": "logging_only"}),
+            [1, True, None],
+            False,
+            id="number_bool_and_null_tags_select_no_mode",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "logging_only"}),
+            [["x"], "test_tag"],
+            True,
+            id="string_tag_after_a_list_tag_selects_its_mode",
+        ),
+        pytest.param(
+            Mode(tags={"test_tag": "logging_only"}),
+            ["test_tag", {"a": 1}],
+            True,
+            id="string_tag_before_a_dict_tag_selects_its_mode",
+        ),
+    ],
+)
+def test_logging_only_tag_mode_never_matches_a_logged_tag_that_is_not_a_string(
+    monkeypatch: pytest.MonkeyPatch, mode: Mode, tags: list[object], runs: bool
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    cg: Final = CustomGuardrail(
+        guardrail_name="test_guardrail",
+        supported_event_hooks=[GuardrailEventHooks.pre_call, GuardrailEventHooks.logging_only],
+        event_hook=mode,
+        default_on=True,
+    )
+    logged: Final = _logging_payload(metadata={"tags": tags})
+
+    assert cg.should_run_guardrail(data=logged, event_type=GuardrailEventHooks.logging_only) is runs
+
+
+@pytest.mark.parametrize("sent_tags", [[], [["x"]]], ids=["no_other_tag", "beside_a_tag_that_is_not_a_string"])
 @pytest.mark.parametrize(
     ("stamped_slot", "beside"),
     [
@@ -485,6 +548,7 @@ def test_logging_only_tag_mode_follows_the_tags_of_the_logged_request(
 )
 def test_logging_only_tag_mode_ignores_logged_baggage_mapped_tags_the_caller_did_not_send(
     monkeypatch: pytest.MonkeyPatch,
+    sent_tags: list[object],
     stamped_slot: str,
     beside: dict[str, object],
     mode: Mode,
@@ -508,7 +572,7 @@ def test_logging_only_tag_mode_ignores_logged_baggage_mapped_tags_the_caller_did
     request: Final = cast(Request, SimpleNamespace(state=SimpleNamespace(litellm_baggage_mapped_tags=("test_tag",))))
     data: Final = {
         "messages": [{"role": "user", "content": "test"}],
-        stamped_slot: {"tags": [], "caller_tags": caller_tags},
+        stamped_slot: {"tags": [*sent_tags], "caller_tags": caller_tags},
     }
     LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, data)
     logged: Final = _logging_payload(**{**beside, stamped_slot: data[stamped_slot]})
