@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
@@ -13090,6 +13091,35 @@ async def test_mantle_responses_missing_dependency_is_not_retried(monkeypatch, m
         with pytest.raises(ModuleNotFoundError, match="pip install boto3"):
             litellm.responses(model="bedrock_mantle/openai.gpt-oss-120b", input="ping", num_retries=1)
     assert attempts == ["botocore"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        partial(litellm.completion, messages=[{"role": "user", "content": "ping"}]),
+        partial(litellm.responses, input="ping"),
+    ],
+    ids=["completion", "responses"],
+)
+def test_sync_retries_without_tenacity_raise_the_provider_error(monkeypatch, call):
+    import sys
+
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setitem(sys.modules, "tenacity", None)
+    arguments = dict(
+        model="openai/test-model",
+        api_key="test-key",
+        api_base="https://openai-test.invalid/v1",
+        num_retries=1,
+        max_retries=0,
+    )
+    with respx.mock as upstream:
+        upstream.post(url__regex=r"https://openai-test\.invalid/v1/.*").respond(
+            500, json={"error": {"message": "provider is down", "type": "server_error"}}
+        )
+        with pytest.raises(litellm.InternalServerError, match="provider is down") as caught:
+            call(**arguments)
+    assert caught.value.status_code == 500
 
 
 @pytest.mark.asyncio

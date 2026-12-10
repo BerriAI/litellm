@@ -2827,7 +2827,11 @@ def client(original_function):
                         or isinstance(e, openai.APIConnectionError)
                     ):
                         kwargs["num_retries"] = num_retries
-                        return litellm.completion_with_retries(*args, **kwargs)
+                        try:
+                            return litellm.completion_with_retries(*args, **kwargs)
+                        except ImportError as retry_import_error:
+                            if retry_import_error.name != "tenacity":
+                                raise
                 elif (
                     isinstance(e, litellm.exceptions.ContextWindowExceededError)
                     and context_window_fallback_dict
@@ -2866,7 +2870,11 @@ def client(original_function):
                         or isinstance(e, openai.APIConnectionError)
                     ):
                         kwargs["num_retries"] = num_retries
-                        return litellm.responses_with_retries(*args, **kwargs)
+                        try:
+                            return litellm.responses_with_retries(*args, **kwargs)
+                        except ImportError as retry_import_error:
+                            if retry_import_error.name != "tenacity":
+                                raise
             traceback_exception: Final = traceback.format_exc()
             end_time = datetime.datetime.now()
 
