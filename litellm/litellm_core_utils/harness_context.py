@@ -195,14 +195,18 @@ def iter_human_asks_newest_first(
     )
 
 
+def _metadata_user_agent_matches(metadata: object, matches: Callable[[str], bool]) -> bool:
+    if not isinstance(metadata, Mapping):
+        return False
+    user_agent: Final = metadata.get("user_agent")
+    return isinstance(user_agent, str) and matches(user_agent)
+
+
 def _request_user_agent_matches(request_kwargs: Mapping[str, object], matches: Callable[[str], bool]) -> bool:
-    for metadata_key in ("litellm_metadata", "metadata"):
-        metadata = request_kwargs.get(metadata_key)
-        if isinstance(metadata, Mapping):
-            user_agent = metadata.get("user_agent")
-            if isinstance(user_agent, str) and matches(user_agent):
-                return True
-    return False
+    return any(
+        _metadata_user_agent_matches(request_kwargs.get(metadata_key), matches)
+        for metadata_key in ("litellm_metadata", "metadata")
+    )
 
 
 def reminder_markers_for_request(request_kwargs: Mapping[str, object]) -> MarkerPairs:

@@ -64,7 +64,9 @@ class _SemanticMatchOutcome(NamedTuple):
     error_type: str | None = None
 
 
-_NON_TEXT_MEDIA_PART_TYPES: Final = frozenset({"image_url", "image", "input_image", "input_audio", "file", "document"})
+_NON_TEXT_MEDIA_PART_TYPES: Final = frozenset(
+    {"image_url", "image", "input_image", "input_audio", "audio_url", "video_url", "file", "document"}
+)
 
 
 def _has_non_text_media_part(content: object) -> bool:
