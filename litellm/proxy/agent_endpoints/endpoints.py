@@ -796,7 +796,13 @@ async def get_agent_by_id(
             AgentRequestHandler,
         )
 
-        is_allowed = await AgentRequestHandler.is_agent_allowed(agent_id=agent_id, user_api_key_auth=user_api_key_dict)
+        registered_agent: Final = AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
+        is_allowed: Final = await AgentRequestHandler.is_agent_allowed(
+            agent_id=agent_id, user_api_key_auth=user_api_key_dict
+        ) or (
+            registered_agent is not None
+            and bool(await accessible_agents(user_api_key_dict, all_agents=(registered_agent,)))
+        )
         if not is_allowed:
             raise HTTPException(
                 status_code=403,
