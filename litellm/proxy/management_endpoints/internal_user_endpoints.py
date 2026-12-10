@@ -885,6 +885,16 @@ def _redact_scim_enterprise_metadata(
     return {k: v for k, v in metadata.items() if k not in _SCIM_DIRECTORY_METADATA_KEYS}
 
 
+_TeamRowT = TypeVar("_TeamRowT", bound=LiteLLM_TeamTable)
+
+
+def _sanitize_user_info_team(team: _TeamRowT) -> _TeamRowT:
+    metadata: Final = as_str_mapping(attribute_or_none(team, "metadata"))
+    if not isinstance(metadata, dict):
+        return team
+    return team.model_copy(update={"metadata": strip_callback_config(metadata)})
+
+
 def _build_user_info_response(
     user_id: str | None,
     user_info: Any | None,
@@ -899,7 +909,10 @@ def _build_user_info_response(
         user_info = {"spend": spend}
 
     returned_keys: Final = _process_keys_for_user_info(keys=keys, all_teams=teams_1)
-    team_list.sort(key=lambda x: getattr(x, "team_alias", "") or "")
+    sanitized_team_list: Final = sorted(
+        (_sanitize_user_info_team(team) for team in team_list),
+        key=lambda x: getattr(x, "team_alias", "") or "",
+    )
 
     _user_info: Final = user_info.model_dump() if isinstance(user_info, BaseModel) else user_info
     if isinstance(_user_info, dict):
@@ -1239,7 +1252,7 @@ async def _get_user_info_for_proxy_admin(user_api_key_dict: UserAPIKeyAuth):
         user_id=admin_user_id,
         user_info=admin_user_info,
         keys=returned_keys,
-        teams=_teams_in_db,
+        teams=[_sanitize_user_info_team(team) for team in _teams_in_db],
     )
 
 
