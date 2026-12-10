@@ -2504,11 +2504,16 @@ def get_response_cost_from_hidden_params(
 
 
 def _cost_map_input_share(model: str, usage: object, call_type: CallTypesLiteral) -> float:
-    if not isinstance(usage, Usage):
+    chat_usage: Final = (
+        ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+        if isinstance(usage, ResponseAPIUsage)
+        else usage
+    )
+    if not isinstance(chat_usage, Usage):
         return 0.0
     try:
         priced_input, priced_output = cost_per_token(
-            model=model, custom_llm_provider="fireworks_ai", usage_object=usage, call_type=call_type
+            model=model, custom_llm_provider="fireworks_ai", usage_object=chat_usage, call_type=call_type
         )
     except Exception as pricing_error:  # noqa: BLE001  # cost_per_token raises plain Exception for an unmapped model
         verbose_logger.debug("No cost map price for reported-cost split of %s: %s", model, pricing_error)

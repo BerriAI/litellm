@@ -11596,24 +11596,37 @@ def test_fireworks_reported_cost_keeps_a_cost_breakdown_that_sums_to_the_billed_
     assert breakdown["original_cost"] == cost
 
 
-def test_fireworks_reported_cost_breakdown_is_split_by_the_served_model_price():
+_FIREWORKS_SERVED_MODEL: Final = "fireworks_ai/glm-5p3-flash"
+
+
+@pytest.mark.parametrize(
+    ("response", "call_type"),
+    [
+        (
+            ModelResponse(
+                model=_FIREWORKS_SERVED_MODEL,
+                usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120, cost=_FIREWORKS_REPORTED_COST),
+            ),
+            "acompletion",
+        ),
+        (_fireworks_responses_api_response().model_copy(update={"model": _FIREWORKS_SERVED_MODEL}), "aresponses"),
+    ],
+)
+def test_fireworks_reported_cost_breakdown_is_split_by_the_served_model_price(response, call_type):
     logging_obj: Final = Logging(
         model=_FIREWORKS_ROUTER,
         messages=[{"role": "user", "content": "hi"}],
         stream=False,
-        call_type="acompletion",
+        call_type=call_type,
         start_time=datetime.datetime.now(),
         litellm_call_id="fireworks-served-model-split",
         function_id="fireworks-served-model-split",
     )
     cost: Final = response_cost_calculator(
-        response_object=ModelResponse(
-            model="fireworks_ai/glm-5p3-flash",
-            usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120, cost=_FIREWORKS_REPORTED_COST),
-        ),
+        response_object=response,
         model=_FIREWORKS_ROUTER,
         custom_llm_provider="fireworks_ai",
-        call_type="acompletion",
+        call_type=call_type,
         optional_params={},
         litellm_logging_obj=logging_obj,
     )
