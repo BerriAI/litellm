@@ -1471,3 +1471,32 @@ async def test_a_delegated_response_is_charged_at_the_regional_price_of_its_sess
     )
 
     assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{model}:1d") == pytest.approx(regional_cost), model
+
+
+@pytest.mark.asyncio
+async def test_direct_call_charges_the_called_models_budget_when_a_provider_router_served_another_model() -> None:
+    called_model: Final = "accounts/fireworks/routers/auto"
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "model": called_model,
+            "custom_llm_provider": "fireworks_ai",
+            "standard_logging_object": {
+                "call_type": "acompletion",
+                "response_cost": CHAT_COST,
+                "model": "glm-5p3-flash",
+                "model_group": "",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {called_model: {"budget_limit": 0.0001, "time_period": "1d"}}
+                }
+            },
+        },
+    )
+
+    assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{called_model}:1d") == pytest.approx(CHAT_COST)
