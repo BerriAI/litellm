@@ -71,6 +71,17 @@ pub(super) async fn find_team(
     )
 }
 
+pub(super) async fn block_status(
+    executor: impl PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Option<bool>, Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/block_status.sql", team_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 /// Up to two teams whose alias is `team_alias`, so a caller can tell a unique alias from a shared one.
 pub(super) async fn find_teams_by_alias(
     executor: impl PgExecutor<'_>,

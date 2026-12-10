@@ -183,6 +183,10 @@ impl AuthStore {
         });
     }
 
+    pub async fn team_block_status(&self, team_id: &str) -> Result<Option<bool>, Error> {
+        self.teams.block_status(team_id).await
+    }
+
     /// `get_team_object`: the cached team, else the database's, cached with `last_refreshed_at`
     /// set to the read time, like `cache_team_object`.
     pub async fn find_team(&self, team_id: &str) -> Result<Option<TeamEntry>, Error> {

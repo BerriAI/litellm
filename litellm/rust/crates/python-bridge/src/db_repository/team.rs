@@ -40,6 +40,16 @@ impl RustTeamRepository {
         )
     }
 
+    fn block_status<'py>(&self, py: Python<'py>, team_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository.block_status(&team_id).await.map_err(map_error)
+            })?,
+        )
+    }
+
     fn find_up_to_two_by_alias<'py>(
         &self,
         py: Python<'py>,

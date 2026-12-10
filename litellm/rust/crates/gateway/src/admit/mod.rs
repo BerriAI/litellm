@@ -94,7 +94,7 @@ pub struct Admit {
     /// The proxy's address and route allowlists, read by the rule the Python proxy reads them with.
     allowlists: Allowlists,
     auth: Auth<RustRows>,
-    end_users: EndUsers,
+    auth_store: AuthStoreSource,
     /// How much of a body is read before its caller is authenticated: the proxy's
     /// `max_request_size_mb` when it applies, and never more than the Rust route reads.
     unauthenticated_body_limit: usize,
@@ -109,8 +109,8 @@ pub struct Admit {
     services: Option<Arc<Services>>,
 }
 
-/// Where the end user a body names is read from.
-enum EndUsers {
+/// Where admission reads the state of a team or end user.
+enum AuthStoreSource {
     /// The store a virtual key is read from.
     Store(Arc<AuthStore>),
     /// The proxy reads no database either, so no end user has a row.
@@ -182,10 +182,10 @@ impl Admit {
             environment: state.variables.clone(),
             stored,
             auth: state.auth(config),
-            end_users: match (&state.auth_store, state.database_unread) {
-                (Some(store), _) => EndUsers::Store(store.clone()),
-                (None, false) => EndUsers::NoDatabase,
-                (None, true) => EndUsers::Unread,
+            auth_store: match (&state.auth_store, state.database_unread) {
+                (Some(store), _) => AuthStoreSource::Store(store.clone()),
+                (None, false) => AuthStoreSource::NoDatabase,
+                (None, true) => AuthStoreSource::Unread,
             },
             unauthenticated_body_limit: body_limit::max_bytes(
                 &config.general_settings,
@@ -218,7 +218,7 @@ impl Admit {
             unserved_exclusion: None,
             allowlists: Allowlists::new(&config.general_settings),
             auth: host::auth::auth(config, None, false),
-            end_users: EndUsers::NoDatabase,
+            auth_store: AuthStoreSource::NoDatabase,
             unauthenticated_body_limit: MAX_BODY_BYTES,
             config: config.clone(),
             environment: Environment::default(),
@@ -320,10 +320,10 @@ impl Admit {
         let Some(end_user_id) = checks::end_user_id(fields) else {
             return Ok(caller);
         };
-        let store = match &self.end_users {
-            EndUsers::Store(store) => Some(store.as_ref()),
-            EndUsers::NoDatabase => None,
-            EndUsers::Unread => return Err(Reason::new(Refused::Body, "end_user")),
+        let store = match &self.auth_store {
+            AuthStoreSource::Store(store) => Some(store.as_ref()),
+            AuthStoreSource::NoDatabase => None,
+            AuthStoreSource::Unread => return Err(Reason::new(Refused::Body, "end_user")),
         };
         let Ok(end_user) = Box::pin(host::auth::find_end_user(store, end_user_id)).await else {
             return Err(Reason::new(Refused::Body, "end_user"));
@@ -426,6 +426,22 @@ impl Admit {
         let caller = authenticated.as_ref().ok();
         let team_id =
             caller.and_then(|caller| caller.affiliation.holder.team().map(|team| team.id()));
+        if let Some(id) = team_id {
+            let blocked = match &self.auth_store {
+                AuthStoreSource::Store(store) => {
+                    !matches!(store.team_block_status(id).await, Ok(None | Some(false)))
+                }
+                AuthStoreSource::Unread => true,
+                AuthStoreSource::NoDatabase => false,
+            };
+            if blocked {
+                return Err(refuse(
+                    parts,
+                    body,
+                    Reason::new(Refused::Credential, "team_blocked"),
+                ));
+            }
+        }
         if let Some(team_id) = team_id
             && caller.is_some_and(|caller| matches!(caller.credential, Credential::Jwt { .. }))
             && let Model::Named(Some(model)) = model_from_body(&fields)
