@@ -3479,10 +3479,10 @@ class ProxyBaseLLMRequestProcessing:
         model_name: Final = ProxyBaseLLMRequestProcessing._get_deployment_model_name(litellm_logging_obj)
         classifier_cost: Final = _classifier_cost_from_request_data(request_data)
         raw_recovered: Final[object] = (
-            getattr(litellm_logging_obj, "recovered_provider_errors", None)
+            attribute_or_none(litellm_logging_obj, "recovered_provider_errors")
             or (
                 litellm_logging_obj.model_call_details.get("recovered_provider_errors")
-                if isinstance(getattr(litellm_logging_obj, "model_call_details", None), Mapping)
+                if isinstance(attribute_or_none(litellm_logging_obj, "model_call_details"), Mapping)
                 else None
             )
             if litellm_logging_obj is not None

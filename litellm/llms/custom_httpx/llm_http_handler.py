@@ -108,6 +108,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
+    attribute_or_none,
     callable_of,
     float_of,
     iter_items,
@@ -2923,7 +2924,7 @@ class BaseLLMHTTPHandler:
     ) -> StandardLoggingRecoveredProviderError:
         raw_status: Final[object] = getattr(error.response, "status_code", 0)
         status_code: Final[int] = raw_status if isinstance(raw_status, int) else 0
-        raw_text_attr: Final[object] = getattr(error.response, "text", None)
+        raw_text_attr: Final = attribute_or_none(error.response, "text")
         raw_text: Final[str] = raw_text_attr if isinstance(raw_text_attr, str) else str(error)
         trigger: Final[str] = self._anthropic_messages_recovery_trigger(
             status_code,
