@@ -1557,6 +1557,16 @@ def add_provider_specific_fields(object: BaseModel, provider_specific_fields: di
     object.provider_specific_fields = provider_specific_fields  # rebind-ok: sets the field on the caller's model
 
 
+def _merge_reasoning_alias(reasoning_content: str | None, reasoning: object) -> tuple[str | None, bool]:
+    if reasoning is None:
+        return reasoning_content, True
+    if not isinstance(reasoning, str):
+        return reasoning_content, False
+    if reasoning_content:
+        return reasoning_content, True
+    return (reasoning if reasoning or reasoning_content is None else reasoning_content), True
+
+
 class Message(SafeAttributeModel, OpenAIObject):
     content: str | None
     role: Literal["assistant", "user", "system", "tool", "function"]
@@ -1586,6 +1596,14 @@ class Message(SafeAttributeModel, OpenAIObject):
         annotations: list[ChatCompletionAnnotation] | None = None,
         **params,
     ) -> None:
+        resolved_reasoning_content, pop_reasoning = (
+            _merge_reasoning_alias(reasoning_content, params["reasoning"])
+            if "reasoning" in params
+            else (reasoning_content, False)
+        )
+        if pop_reasoning:
+            params.pop("reasoning")
+
         init_values: Final[dict[str, Any]] = {
             "content": content,
             "role": role or "assistant",  # handle null input
@@ -1615,8 +1633,8 @@ class Message(SafeAttributeModel, OpenAIObject):
         if annotations is not None:
             init_values["annotations"] = annotations
 
-        if reasoning_content is not None:
-            init_values["reasoning_content"] = reasoning_content
+        if resolved_reasoning_content is not None:
+            init_values["reasoning_content"] = resolved_reasoning_content
 
         super().__init__(
             **init_values,
@@ -1641,7 +1659,7 @@ class Message(SafeAttributeModel, OpenAIObject):
         if "refusal" not in params and hasattr(self, "refusal"):
             del self.refusal
 
-        if reasoning_content is None:
+        if resolved_reasoning_content is None:
             # ensure default response matches OpenAI spec
             if hasattr(self, "reasoning_content"):
                 del self.reasoning_content
@@ -1712,11 +1730,16 @@ class Delta(SafeAttributeModel, OpenAIObject):
         **params,
     ) -> None:
         # Map 'reasoning' to 'reasoning_content' for providers that return
-        # delta.reasoning (e.g., Cerebras, Groq gpt-oss models).
+        # delta.reasoning (e.g., Cerebras, Groq gpt-oss, vLLM 0.10+ models).
         # Must be done before super().__init__ to prevent 'reasoning' from
         # leaking as an extra attribute on the parent model.
-        if reasoning_content is None and "reasoning" in params:
-            reasoning_content = params.pop("reasoning", None)
+        resolved_reasoning_content, pop_reasoning = (
+            _merge_reasoning_alias(reasoning_content, params["reasoning"])
+            if "reasoning" in params
+            else (reasoning_content, False)
+        )
+        if pop_reasoning:
+            params.pop("reasoning")
 
         super().__init__(**params)
         add_provider_specific_fields(self, params.get("provider_specific_fields", {}))
@@ -1779,8 +1802,8 @@ class Delta(SafeAttributeModel, OpenAIObject):
         if annotations is not None:
             extra["annotations"] = annotations
 
-        if reasoning_content is not None:
-            self.reasoning_content = reasoning_content
+        if resolved_reasoning_content is not None:
+            self.reasoning_content = resolved_reasoning_content
         else:
             # ensure default response matches OpenAI spec
             del self.reasoning_content

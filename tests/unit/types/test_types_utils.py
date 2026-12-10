@@ -532,6 +532,49 @@ def test_delta_maps_reasoning_to_reasoning_content():
     delta4 = Delta(content="hello")
     assert not hasattr(delta4, "reasoning_content")
 
+    # Empty or null reasoning_content falls back to populated reasoning without leaking
+    delta5 = Delta(content=None, reasoning_content="", reasoning="from_r")
+    assert delta5.reasoning_content == "from_r"
+    assert not hasattr(delta5, "reasoning")
+
+    # Populated reasoning_content drops duplicate/null reasoning alias
+    delta6 = Delta(reasoning_content="from_rc", reasoning=None)
+    assert delta6.reasoning_content == "from_rc"
+    assert not hasattr(delta6, "reasoning")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_reasoning"),
+    [
+        ({"reasoning": "thinking step by step"}, "thinking step by step"),
+        ({"reasoning_content": "direct reasoning"}, "direct reasoning"),
+        ({"reasoning_content": "from_rc", "reasoning": "from_r"}, "from_rc"),
+        ({"reasoning_content": "from_rc", "reasoning": None}, "from_rc"),
+        ({"reasoning_content": None, "reasoning": "from_r"}, "from_r"),
+        ({"reasoning_content": "", "reasoning": "from_r"}, "from_r"),
+        ({"reasoning_content": "", "reasoning": None}, ""),
+        ({"reasoning": ""}, ""),
+        ({"reasoning": None}, None),
+        ({}, None),
+    ],
+)
+def test_message_maps_reasoning_to_reasoning_content(
+    kwargs: dict[str, object], expected_reasoning: str | None
+) -> None:
+    """Message normalizes vLLM 0.10+ / OpenAI-compatible `reasoning` to `reasoning_content` like Delta."""
+    from litellm.types.utils import Message
+
+    for message in (
+        Message(role="assistant", content="answer", **kwargs),
+        Message.model_validate({"role": "assistant", "content": "answer", **kwargs}),
+    ):
+        if expected_reasoning is None:
+            assert not hasattr(message, "reasoning_content")
+        else:
+            assert message.reasoning_content == expected_reasoning
+        assert not hasattr(message, "reasoning")
+
+
 
 def test_message_accepts_thinking_block_with_null_signature():
     """Open-source reasoning models (DeepSeek-R1, Qwen, etc.) emit thinking blocks
