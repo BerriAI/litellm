@@ -30,6 +30,7 @@ model LiteLLM_BudgetTable {
   customer_members LiteLLM_CustomerMemberTable[] @relation("CustomerMemberBudget")
   customer_member_overrides LiteLLM_CustomerMemberTable[] @relation("CustomerMemberBudgetOverride")
   customer_team_overrides LiteLLM_CustomerTeamTable[] @relation("CustomerTeamBudgetOverride")
+  budget_increase_requests LiteLLM_BudgetIncreaseRequest[]
   budget_id String @id @default(uuid())
   name String?
   max_budget Float?
@@ -226,7 +227,7 @@ model LiteLLM_BudgetIncreaseRequest {
   request_id String @id @default(uuid())
   entity_type String
   entity_id String
-  requested_max_budget Float
+  requested_budget_id String
   justification String
   status String @default("pending_review")
   submitted_by String
@@ -234,10 +235,11 @@ model LiteLLM_BudgetIncreaseRequest {
   reviewed_by String?
   reviewed_at DateTime?
   denial_reason String?
-  autorouter_model String?
+  litellm_budget_table LiteLLM_BudgetTable @relation(fields: [requested_budget_id], references: [budget_id], onDelete: Restrict)
 
   @@index([entity_type, entity_id])
   @@index([entity_id])
+  @@index([requested_budget_id])
   @@index([status, submitted_at])
 }
 
