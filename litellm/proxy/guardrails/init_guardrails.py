@@ -1,3 +1,4 @@
+import math
 from collections.abc import Mapping, Sequence
 from typing import Final, cast
 
@@ -63,14 +64,23 @@ def _numeric_weight(weight: object) -> float | None:
         return None
 
 
+def _valid_weight(weight: object) -> float | None:
+    numeric_weight: Final = _numeric_weight(weight)
+    if numeric_weight is None or not math.isfinite(numeric_weight) or numeric_weight < 0:
+        return None
+    return numeric_weight
+
+
 def _with_weight(params: GuardrailLiteLLMParams, guardrail_name: str | None, weight: object) -> GuardrailLiteLLMParams:
     if weight is None:
         return params
-    numeric_weight: Final = _numeric_weight(weight)
-    if numeric_weight is None:
-        verbose_proxy_logger.warning("Ignoring non-numeric weight %r on guardrail %s", weight, guardrail_name)
+    valid_weight: Final = _valid_weight(weight)
+    if valid_weight is None:
+        verbose_proxy_logger.warning(
+            "Ignoring weight %r on guardrail %s, expected a finite number of 0 or more", weight, guardrail_name
+        )
         return params
-    return {**params, "weight": numeric_weight}
+    return {**params, "weight": valid_weight}
 
 
 def _populate_router_guardrail_list(guardrail_list: list[Guardrail], router: Router | None = None) -> None:

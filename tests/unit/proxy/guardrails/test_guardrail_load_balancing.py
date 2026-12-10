@@ -821,7 +821,13 @@ async def test_same_name_guardrail_outside_the_router_pool_still_runs(outside_po
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("weights", "expected"),
-    (((0, 1), {"masked-west"}), (("0", "2.5"), {"masked-west"}), (("heavy", "light"), {"masked-east", "masked-west"})),
+    (
+        ((0, 1), {"masked-west"}),
+        (("0", "2.5"), {"masked-west"}),
+        (("heavy", "light"), {"masked-east", "masked-west"}),
+        ((-1, 1), {"masked-west"}),
+        (("inf", "1"), {"masked-west"}),
+    ),
 )
 async def test_config_weights_steer_the_pick(
     weights: tuple[object, object], expected: set[str], monkeypatch: pytest.MonkeyPatch
