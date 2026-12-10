@@ -2557,7 +2557,7 @@ def test_fireworks_request_rewrites_tools_without_touching_the_callers_tool() ->
     assert tools == tools_before
 
 
-def test_firerouter_reported_cost_keeps_operator_discount_and_served_model_header(monkeypatch: pytest.MonkeyPatch):
+def test_firerouter_reported_cost_is_billed_as_is_and_served_model_header_is_kept(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(litellm, "cost_discount_config", {"fireworks_ai": 0.5})
     raw: Final = httpx.Response(
         status_code=200,
@@ -2585,10 +2585,13 @@ def test_firerouter_reported_cost_keeps_operator_discount_and_served_model_heade
     )
 
     assert response.hidden_params["additional_headers"]["llm_provider-x-firerouter-served-model"] == "glm-5p3-flash"
-    assert response_cost_calculator(
-        response_object=response,
-        model="accounts/fireworks/routers/auto",
-        custom_llm_provider="fireworks_ai",
-        call_type="completion",
-        optional_params={},
-    ) == pytest.approx(0.004 * 0.5)
+    assert (
+        response_cost_calculator(
+            response_object=response,
+            model="accounts/fireworks/routers/auto",
+            custom_llm_provider="fireworks_ai",
+            call_type="completion",
+            optional_params={},
+        )
+        == 0.004
+    )
