@@ -355,7 +355,6 @@ def test_agent_access_default_deny_toggles_at_runtime_through_config_api(
         )
 
 
-@pytest.mark.timeout(180)
 def test_agent_access_default_deny_dashboard_detail_admits_who_the_list_shows(
     gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

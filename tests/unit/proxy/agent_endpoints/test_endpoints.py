@@ -468,6 +468,22 @@ class TestAgentRBACInternalUser:
             resp = self.internal_client.get("/v1/agents/agent-123", headers={"Authorization": "Bearer k"})
         assert resp.status_code == 200
 
+    def test_default_deny_keeps_403_for_an_ungranted_agent_missing_from_the_registry(self):
+        from litellm.proxy import proxy_server
+
+        self.mock_registry.get_agent_by_id = MagicMock(return_value=None)
+        with (
+            patch.object(proxy_server, "general_settings", {"agent_access_default_deny": True}),
+            patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
+        ):
+            mock_prisma.writer_db = mock_prisma.db
+            mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
+            resp = self.internal_client.get("/v1/agents/agent-123", headers={"Authorization": "Bearer k"})
+        assert resp.status_code == 403
+        assert resp.json() == {
+            "detail": "Agent 'agent-123' is not allowed for your key/team. Contact proxy admin for access."
+        }
+
     def test_should_block_internal_user_from_creating_agent(self):
         resp = self.internal_client.post(
             "/v1/agents",
