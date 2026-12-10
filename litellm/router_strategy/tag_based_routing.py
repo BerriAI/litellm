@@ -351,7 +351,6 @@ def _pin_meets_inherited_policy(
     pinned: _DeploymentLike,
     inherited_tags: object,
     routing_prefix: str,
-    request_positive_tags: Sequence[str],
     match_any: bool,
 ) -> bool:
     inherited_required, inherited_excluded, inherited_positive = _inherited_constraint_sets(
@@ -364,9 +363,9 @@ def _pin_meets_inherited_policy(
     if not inherited_positive:
         return True
     pinned_tags: Final = pinned.get("litellm_params", MappingProxyType({})).get("tags") or ()
-    return is_valid_deployment_tag(
-        pinned_tags, (*request_positive_tags, *inherited_positive) if match_any else inherited_positive, match_any
-    )
+    if match_any:
+        return bool(pinned_tags)
+    return is_valid_deployment_tag(pinned_tags, inherited_positive, match_any)
 
 
 def _resolve_or_fail_open(
@@ -672,7 +671,7 @@ async def get_deployments_for_tag(
         excluded_set: Final = frozenset(excluded_patterns)
         required_set: Final = frozenset(required_tags)
         if pinned is not None and _pin_meets_inherited_policy(
-            pinned, metadata.get("inherited_tags"), routing_prefix, positive_tags, match_any
+            pinned, metadata.get("inherited_tags"), routing_prefix, match_any
         ):
             return [pinned]
         allowed_deployments: Final = _exclude_deployments(healthy_deployments, excluded_set)

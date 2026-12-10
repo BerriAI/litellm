@@ -2,6 +2,7 @@
 # This tests litellm router
 
 
+import itertools
 import logging
 from typing import Final, Literal
 
@@ -3637,3 +3638,57 @@ async def test_without_tag_routing_prefix_unprefixed_caller_tags_still_route(tag
     )
 
     assert await _pool(router, {"tags": tags}) == expected
+
+
+_PIN_GROUP: Final = (("eu", ["region:eu"]), ("us", ["region:us"]), ("both", ["region:eu", "region:us"]), ("bare", []))
+
+
+async def _tag_pool_or_nothing(
+    router: litellm.Router, tags: list[str], inherited: list[str], pinned_deployment_id: str | None = None
+) -> frozenset[str]:
+    request_deployments: Final = router.get_model_list(model_name="chat")
+    try:
+        deployments: Final = await get_deployments_for_tag(
+            ctx=router._core_ctx,
+            model="chat",
+            healthy_deployments=request_deployments,
+            request_deployments=request_deployments,
+            request_kwargs={"metadata": {"tags": tags, "inherited_tags": inherited}},
+            pinned_deployment_id=pinned_deployment_id,
+        )
+    except ValueError:
+        return frozenset()
+    return frozenset(deployment["model_info"]["id"] for deployment in deployments)
+
+
+async def _reachable_with_some_caller_tags(router: litellm.Router, inherited: list[str]) -> frozenset[str]:
+    caller_tags: Final = ("region:eu", "region:us")
+    pools: Final = [
+        await _tag_pool_or_nothing(router, [*inherited, *chosen], inherited)
+        for size in range(len(caller_tags) + 1)
+        for chosen in itertools.combinations(caller_tags, size)
+    ]
+    return frozenset().union(*pools)
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("match_any", [True, False])
+@pytest.mark.parametrize(
+    "inherited",
+    [[], ["region:eu"], ["team-meshy"], ["&region:eu"], ["!region:us"], ["region:eu", "!region:us"]],
+)
+@pytest.mark.parametrize("pinned", [deployment_id for deployment_id, _ in _PIN_GROUP])
+async def test_a_video_pin_never_reaches_a_deployment_the_key_could_not_reach_by_adding_request_tags(
+    match_any: bool, inherited: list[str], pinned: str
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[_deployment(deployment_id, tags) for deployment_id, tags in _PIN_GROUP],
+        enable_tag_filtering=True,
+        tag_filtering_match_any=match_any,
+    )
+
+    pinned_pool: Final = await _tag_pool_or_nothing(router, list(inherited), inherited, pinned_deployment_id=pinned)
+
+    assert pinned_pool != {pinned} or pinned in await _reachable_with_some_caller_tags(router, inherited), (
+        f"the pin reached {pinned} with key tags {inherited}, which no caller tags reach by ordinary routing"
+    )

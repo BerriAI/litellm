@@ -833,7 +833,7 @@ async def test_video_status_retry_keeps_the_key_tag_exclusion(respx_mock: respx.
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("inherited_tag", ["default", "&default"])
+@pytest.mark.parametrize("inherited_tag", ["&default", "!tokenhub"])
 async def test_video_status_reports_cooldown_when_the_key_tag_deployment_and_the_pin_both_cool_down(
     inherited_tag: str, respx_mock: respx.MockRouter
 ) -> None:
@@ -1048,25 +1048,31 @@ async def test_chat_404_still_cools_down_the_deployment(respx_mock: respx.MockRo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("match_any", "request_tags", "expected_key"),
+    ("match_any", "request_tags", "inherited_tags", "expected_key"),
     [
-        (True, ["region:eu"], "Bearer key-eu"),
-        (True, ["region:eu", "region:us"], "Bearer key-us"),
-        (False, ["region:eu"], "Bearer key-eu"),
+        (True, ["region:eu"], ["region:eu"], "Bearer key-us"),
+        (True, ["team-meshy"], ["team-meshy"], "Bearer key-us"),
+        (True, ["region:eu", "region:us"], ["region:eu"], "Bearer key-us"),
+        (False, ["region:eu"], ["region:eu"], "Bearer key-eu"),
     ],
     ids=[
-        "match_any_key_tag_alone",
+        "match_any_key_routing_tag_alone",
+        "match_any_key_accounting_tag_alone",
         "match_any_caller_adds_the_pinned_tag",
-        "match_all_key_tag_alone",
+        "match_all_key_routing_tag_alone",
     ],
 )
-async def test_video_status_pin_yields_to_a_key_routing_tag(
-    match_any: bool, request_tags: list[str], expected_key: str, respx_mock: respx.MockRouter
+async def test_video_status_pin_yields_to_a_key_routing_tag_only_under_match_all(
+    match_any: bool,
+    request_tags: list[str],
+    inherited_tags: list[str],
+    expected_key: str,
+    respx_mock: respx.MockRouter,
 ) -> None:
     router: Final = _tagged_sora_router(("eu", ["region:eu"]), ("us", ["region:us"]), match_any=match_any)
 
     keys: Final = await _poll_status_keys(
-        router, "sora", "us", respx_mock, tags={"tags": request_tags, "inherited_tags": ["region:eu"]}
+        router, "sora", "us", respx_mock, tags={"tags": request_tags, "inherited_tags": inherited_tags}
     )
 
     assert keys == {expected_key}
