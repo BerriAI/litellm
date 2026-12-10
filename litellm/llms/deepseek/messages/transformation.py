@@ -101,18 +101,20 @@ def _content_blocks(content: object) -> Sequence[object]:
     return _OBJECT_LIST.validate_python(content) if isinstance(content, list) else ()
 
 
-def _message_fields(message: object) -> Mapping[str, object]:
-    return _FIELDS.validate_python(message) if isinstance(message, dict) else {}
+def _fields(value: object) -> Mapping[str, object]:
+    return _FIELDS.validate_python(value) if isinstance(value, dict) else {}
 
 
-def _continues_tool_loop(message: object) -> bool:
-    fields: Final = _message_fields(message)
-    if fields.get("role") == "assistant":
-        return True
+def _only_tool_results(message: object) -> bool:
+    fields: Final = _fields(message)
     blocks: Final = _content_blocks(fields.get("content"))
     return (
         fields.get("role") == "user" and bool(blocks) and all(_block_type(block) == "tool_result" for block in blocks)
     )
+
+
+def _continues_tool_loop(message: object) -> bool:
+    return _fields(message).get("role") == "assistant" or _only_tool_results(message)
 
 
 def _empty_thinking_block() -> Mapping[str, object]:
@@ -120,7 +122,7 @@ def _empty_thinking_block() -> Mapping[str, object]:
 
 
 def _with_thinking_block(message: object) -> object:
-    fields: Final = _message_fields(message)
+    fields: Final = _fields(message)
     if fields.get("role") != "assistant":
         return message
     content: Final = fields.get("content")
@@ -134,8 +136,11 @@ def _with_thinking_block(message: object) -> object:
     return {**fields, "content": [_empty_thinking_block(), *blocks]}
 
 
-def _thinking_disabled(thinking: object) -> bool:
-    return isinstance(thinking, dict) and _FIELDS.validate_python(thinking).get("type") == "disabled"
+def _thinking_off(params: Mapping[str, object]) -> bool:
+    return (
+        _fields(params.get("thinking")).get("type") == "disabled"
+        or _fields(params.get("output_config")).get("effort") == "none"
+    )
 
 
 def _open_tool_loop_start(messages: Sequence[object]) -> int:
@@ -145,13 +150,19 @@ def _open_tool_loop_start(messages: Sequence[object]) -> int:
     return next(real_turn_ends, 0)
 
 
+def with_open_tool_loop_thinking(messages: Sequence[object], params: Mapping[str, object]) -> Sequence[object]:
+    loop_start: Final = _open_tool_loop_start(messages)
+    open_loop: Final = messages[loop_start:]
+    if _thinking_off(params) or not any(map(_only_tool_results, open_loop)):
+        return messages
+    return [*messages[:loop_start], *map(_with_thinking_block, open_loop)]
+
+
 def _with_open_tool_loop_thinking(request: Mapping[str, object]) -> Mapping[str, object]:
     messages: Final = request.get("messages")
-    if _thinking_disabled(request.get("thinking")) or not isinstance(messages, list):
+    if not isinstance(messages, list):
         return request
-    turns: Final = _OBJECT_LIST.validate_python(messages)
-    loop_start: Final = _open_tool_loop_start(turns)
-    return {**request, "messages": [*turns[:loop_start], *map(_with_thinking_block, turns[loop_start:])]}
+    return {**request, "messages": with_open_tool_loop_thinking(_OBJECT_LIST.validate_python(messages), request)}
 
 
 def deepseek_anthropic_base(api_base: str | None) -> str:

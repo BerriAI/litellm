@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -449,13 +450,12 @@ def _tool_result_turn(tool_id: str, *trailing: Mapping[str, object]) -> Mapping[
 
 
 def _outbound_messages(
-    messages: Sequence[Mapping[str, object]], thinking: Mapping[str, object] | None = None
+    messages: Sequence[Mapping[str, object]], params: Mapping[str, object] = MappingProxyType({})
 ) -> object:
     return DeepSeekAnthropicMessagesConfig().transform_anthropic_messages_request(
         model="deepseek-v4-flash",
         messages=[dict(message) for message in messages],
-        anthropic_messages_optional_request_params={"max_tokens": 1024}
-        | ({} if thinking is None else {"thinking": dict(thinking)}),
+        anthropic_messages_optional_request_params={"max_tokens": 1024, **params},
         litellm_params=GenericLiteLLMParams(),
         headers={},
     )["messages"]
@@ -552,6 +552,11 @@ def _outbound_messages(
             [_QUESTION, _ANSWER, _FOLLOW_UP],
             id="plain_conversation",
         ),
+        pytest.param(
+            [_QUESTION, {"role": "assistant", "content": '{"color": "'}],
+            [_QUESTION, {"role": "assistant", "content": '{"color": "'}],
+            id="prefill_without_a_tool_result",
+        ),
     ],
 )
 def test_deepseek_anthropic_messages_adds_empty_thinking_to_open_tool_loop_turns(
@@ -576,19 +581,26 @@ def test_deepseek_anthropic_messages_keeps_existing_thinking_in_the_open_tool_lo
 
 
 @pytest.mark.parametrize(
-    ("thinking", "expected_tool_use_turn"),
+    ("params", "expected_tool_use_turn"),
     [
-        pytest.param({"type": "disabled"}, _tool_use_turn("toolu_1"), id="disabled"),
+        pytest.param({"thinking": {"type": "disabled"}}, _tool_use_turn("toolu_1"), id="disabled"),
         pytest.param(
-            {"type": "enabled", "budget_tokens": 1024}, _tool_use_turn("toolu_1", _EMPTY_THINKING), id="enabled"
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+            _tool_use_turn("toolu_1", _EMPTY_THINKING),
+            id="enabled",
         ),
-        pytest.param({"type": "adaptive"}, _tool_use_turn("toolu_1", _EMPTY_THINKING), id="adaptive"),
+        pytest.param({"thinking": {"type": "adaptive"}}, _tool_use_turn("toolu_1", _EMPTY_THINKING), id="adaptive"),
+        pytest.param({"output_config": {"effort": "none"}}, _tool_use_turn("toolu_1"), id="output_config_effort_none"),
+        pytest.param({"reasoning_effort": "none"}, _tool_use_turn("toolu_1"), id="reasoning_effort_none"),
+        pytest.param(
+            {"output_config": {"effort": "high"}}, _tool_use_turn("toolu_1", _EMPTY_THINKING), id="effort_high"
+        ),
     ],
 )
-def test_deepseek_anthropic_messages_adds_empty_thinking_unless_thinking_is_disabled(
-    thinking: Mapping[str, object], expected_tool_use_turn: Mapping[str, object]
+def test_deepseek_anthropic_messages_adds_empty_thinking_unless_thinking_is_off(
+    params: Mapping[str, object], expected_tool_use_turn: Mapping[str, object]
 ) -> None:
-    outbound: Final = _outbound_messages([_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1")], thinking)
+    outbound: Final = _outbound_messages([_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1")], params)
 
     assert outbound == [_QUESTION, expected_tool_use_turn, _tool_result_turn("toolu_1")]
 

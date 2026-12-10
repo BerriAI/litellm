@@ -31,6 +31,7 @@ from litellm.llms.deepseek.messages.transformation import (
     DeepSeekAnthropicMessagesConfig,
     deepseek_anthropic_base,
     sanitize_tools_for_deepseek,
+    with_open_tool_loop_thinking,
 )
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
 
@@ -41,6 +42,7 @@ DEEPSEEK_API_HOST: Final = "api.deepseek.com"
 _ESTIMATED_COUNT_STATUSES: Final = frozenset({400, 404, 405, 408, 422, 429})
 _TOOLS: Final = TypeAdapter(list[dict[str, JsonValue]])
 _OPTIONS: Final = TypeAdapter(dict[str, JsonValue])
+_MESSAGES: Final = TypeAdapter(list[dict[str, JsonValue]])
 
 deepseek_count_tokens_handler: Final = AnthropicCountTokensHandler()
 
@@ -205,7 +207,12 @@ class DeepSeekTokenCounter(BaseTokenCounter):
         try:
             result: Final = await self._handler.handle_count_tokens_request(
                 model=model_to_use,
-                messages=[dict(message) for message in with_unrendered_blocks_as_text(messages)],
+                messages=[
+                    dict(message)
+                    for message in with_unrendered_blocks_as_text(
+                        _MESSAGES.validate_python(with_open_tool_loop_thinking(messages, count_options))
+                    )
+                ],
                 auth_header=model_info.validate_environment(
                     headers={},
                     model=model_to_use,

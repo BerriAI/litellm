@@ -271,6 +271,43 @@ async def test_messages_count_sends_the_effort_messages_inference_sends() -> Non
     assert sent.get("thinking") == sent_by_inference.get("thinking")
 
 
+_TOOL_LOOP: Final[list[dict[str, JsonValue]]] = [
+    *_WEATHER_IN_SF,
+    {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "SF"}}],
+    },
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "sunny"}]},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "thinking_blocks"),
+    (
+        pytest.param({}, 1, id="thinking_on_by_default"),
+        pytest.param({"thinking": {"type": "disabled"}}, 0, id="thinking_disabled"),
+        pytest.param({"output_config": {"effort": "none"}}, 0, id="effort_none"),
+    ),
+)
+async def test_messages_count_sends_the_tool_loop_history_messages_inference_sends(
+    options: dict[str, JsonValue], thinking_blocks: int
+) -> None:
+    sent_by_inference: Final = DeepSeekAnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="deepseek-v4-pro",
+        messages=[dict(message) for message in _TOOL_LOOP],
+        anthropic_messages_optional_request_params={**options, "max_tokens": 4096},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    _, route = await _count(httpx.Response(200, json={"input_tokens": 354}), count_options=options, messages=_TOOL_LOOP)
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["messages"] == sent_by_inference["messages"]
+    assert [block["type"] for block in sent["messages"][1]["content"]].count("thinking") == thinking_blocks
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", (404, 405))
 async def test_a_missing_count_route_leaves_the_count_to_the_estimate(status_code: int) -> None:

@@ -254,8 +254,9 @@ fn sanitize_tool(tool: Recognized<MessagesTool>) -> Recognized<MessagesTool> {
 
 /// In thinking mode DeepSeek answers 400 unless every assistant turn after the last real turn (one
 /// that is neither an assistant turn nor a user turn of only tool results) carries a thinking
-/// block, so each such turn without one gets an empty block first. Earlier turns are sent as
-/// given, and nothing changes when the request disables thinking.
+/// block once a tool result follows it, so each such turn without one gets an empty block first.
+/// Earlier turns and a prefill with no tool result before it are sent as given, and nothing
+/// changes when the request disables thinking.
 fn with_open_tool_loop_thinking(request: MessagesRequest) -> MessagesRequest {
     if matches!(
         request.params.thinking,
@@ -268,6 +269,12 @@ fn with_open_tool_loop_thinking(request: MessagesRequest) -> MessagesRequest {
         .iter()
         .rposition(|message| !continues_tool_loop(message))
         .map_or(0, |last_real_turn| last_real_turn + 1);
+    if !request.messages[loop_start..]
+        .iter()
+        .any(is_tool_result_turn)
+    {
+        return request;
+    }
     MessagesRequest {
         messages: request
             .messages
@@ -286,15 +293,20 @@ fn with_open_tool_loop_thinking(request: MessagesRequest) -> MessagesRequest {
 }
 
 fn continues_tool_loop(message: &Recognized<Message>) -> bool {
-    match message {
-        Recognized::Known(message) => {
-            message.role == ASSISTANT_ROLE
-                || (message.role == USER_ROLE && only_tool_results(message))
+    is_tool_result_turn(message)
+        || match message {
+            Recognized::Known(message) => message.role == ASSISTANT_ROLE,
+            Recognized::Unrecognized(message) => {
+                message.get("role").and_then(Value::as_str) == Some(ASSISTANT_ROLE)
+            }
         }
-        Recognized::Unrecognized(message) => {
-            message.get("role").and_then(Value::as_str) == Some(ASSISTANT_ROLE)
-        }
-    }
+}
+
+fn is_tool_result_turn(message: &Recognized<Message>) -> bool {
+    matches!(
+        message,
+        Recognized::Known(message) if message.role == USER_ROLE && only_tool_results(message)
+    )
 }
 
 fn only_tool_results(message: &Message) -> bool {
@@ -752,6 +764,10 @@ mod tests {
         json!([question(), assistant(json!("Paris is sunny.")), follow_up()]),
         json!([question(), assistant(json!("Paris is sunny.")), follow_up()])
     )]
+    #[case::prefill_without_a_tool_result(
+        json!([question(), assistant(json!("{\"color\": \""))]),
+        json!([question(), assistant(json!("{\"color\": \""))])
+    )]
     fn open_tool_loop_turns_get_an_empty_thinking_block(
         #[case] messages: Value,
         #[case] expected: Value,
@@ -766,7 +782,7 @@ mod tests {
         json!([empty_thinking(), tool_use("toolu_1")])
     )]
     #[case::adaptive(json!({"type": "adaptive"}), json!([empty_thinking(), tool_use("toolu_1")]))]
-    fn only_disabled_thinking_leaves_the_open_tool_loop_as_sent(
+    fn disabled_thinking_leaves_the_open_tool_loop_as_sent(
         #[case] thinking: Value,
         #[case] expected_content: Value,
     ) {
@@ -779,5 +795,30 @@ mod tests {
             Some(thinking),
         );
         assert_eq!(messages[1]["content"], expected_content);
+    }
+
+    #[rstest]
+    #[case::output_config(json!({"output_config": {"effort": "none"}}))]
+    #[case::reasoning_effort(json!({"reasoning_effort": "none"}))]
+    fn effort_none_adds_the_block_only_while_the_sent_request_still_thinks(#[case] params: Value) {
+        let messages = json!([
+            question(),
+            assistant(json!([tool_use("toolu_1")])),
+            tool_result("toolu_1")
+        ]);
+        let body =
+            json!({"model": "deepseek-v4-pro", "max_tokens": 100, "messages": messages.clone()})
+                .as_object()
+                .into_iter()
+                .chain(params.as_object())
+                .flatten()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect::<serde_json::Map<_, _>>();
+        let sent = transformed(Value::Object(body));
+        let still_thinks = sent["thinking"]["type"] != "disabled";
+        assert_eq!(
+            sent["messages"][1]["content"][0] == empty_thinking(),
+            still_thinks
+        );
     }
 }
