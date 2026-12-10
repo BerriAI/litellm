@@ -5,13 +5,15 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import Request
 from pydantic import TypeAdapter
 
 import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.caching.dual_cache import DualCache
 from litellm.models.budget import BudgetLimit
-from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth, ProxyException
+from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth, ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CUSTOMER_MEMBER_ID_HEADER,
     CUSTOMER_ORG_ALIAS_HEADER,
@@ -34,6 +36,7 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     select_customer_team,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.utils import ProxyLogging
 from litellm.proxy.management_helpers.customer_hierarchy import ErrorCode, Failure
 from litellm.proxy.spend_tracking.budget_reservation import customer_window_counters
 from litellm.redis.stores.connection import connect
@@ -1247,3 +1250,59 @@ async def test_customer_window_floor_checks_reuse_main_cache_and_one_mget_per_re
     assert backend.redis == {counter.counter_key: 4.0 for counter in counters}
     assert len(backend.commands) == 2
     assert all(command.startswith("MGET ") for command in backend.commands)
+
+
+_RAG_QUERY_ROUTE: Final = "/v1/rag/query"
+_RAG_QUERY_BODY: Final = MappingProxyType(
+    {
+        "model": "model-a",
+        "messages": [{"role": "user", "content": "question-a"}],
+        "retrieval_config": {"vector_store_id": "store-a"},
+        "rerank": MappingProxyType({"enabled": True, "model": "rerank-model-a"}),
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "allowed_models, check_rerank_model, refused",
+    (
+        (["model-a"], True, True),
+        (["model-a", "rerank-model-a"], True, False),
+        (["model-a"], False, False),
+    ),
+    ids=("only_the_chat_model_allowed", "both_models_allowed", "rerank_check_off"),
+)
+@pytest.mark.asyncio
+async def test_rag_query_rerank_model_is_checked_against_the_customer_hierarchy_allowed_models(
+    monkeypatch: pytest.MonkeyPatch, allowed_models: Sequence[str], check_rerank_model: bool, refused: bool
+) -> None:
+    monkeypatch.setattr("litellm.rag_query_check_rerank_model", check_rerank_model)
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": _RAG_QUERY_ROUTE, "headers": [], "query_string": b""}
+    )
+    check: Final = common_checks(
+        request_body=dict(_RAG_QUERY_BODY),
+        team_object=None,
+        user_object=None,
+        end_user_object=None,
+        global_proxy_spend=None,
+        general_settings={},
+        route=_RAG_QUERY_ROUTE,
+        llm_router=None,
+        proxy_logging_obj=MagicMock(spec=ProxyLogging),
+        valid_token=UserAPIKeyAuth(
+            token="hashed-token-a",
+            customer_hierarchy=customer_hierarchy_from_member_row(
+                _row(template={"allowed_models": list(allowed_models)}), NOW
+            ),
+        ),
+        request=request,
+        skip_budget_checks=True,
+    )
+
+    if not refused:
+        assert await check is True
+        return
+    with pytest.raises(ProxyException) as exc:
+        await check
+    assert exc.value.code == "403"
