@@ -170,16 +170,22 @@ def configured_artifacts_server() -> BuiltinArtifactsServer | None:
     )
 
 
-def _resolve_artifact_tool_name(name: str, builtin: BuiltinArtifactsServer | None = None) -> str | None:
+def _registered_artifacts_server() -> BuiltinArtifactsServer | None:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    registered: Final = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
+    return registered if isinstance(registered, BuiltinArtifactsServer) else None
+
+
+def _resolve_artifact_tool_name(name: str, builtin: BuiltinArtifactsServer | None) -> str | None:
     if name in ARTIFACT_TOOL_NAMES:
         return name
-    server: Final = builtin if builtin is not None else configured_artifacts_server()
-    if server is None:
+    if builtin is None:
         return None
     from litellm.proxy.mcp_server.utils import match_known_tool_name
 
     return next(
-        (bare for bare in ARTIFACT_TOOL_NAMES if match_known_tool_name(bare, server, (name,)) is not None),
+        (bare for bare in ARTIFACT_TOOL_NAMES if match_known_tool_name(bare, builtin, (name,)) is not None),
         None,
     )
 
@@ -361,7 +367,7 @@ async def dispatch_artifact_tool(
 ) -> CallToolResult | None:
     """A native definition carries its destination even after the feature is disabled. An upstream tool can
     have the same display name, so the name alone cannot identify the intended destination."""
-    builtin: Final = configured_artifacts_server()
+    builtin: Final = _registered_artifacts_server()
     bare_name: Final = _resolve_artifact_tool_name(name, builtin)
     if bare_name is None:
         return None

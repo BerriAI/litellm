@@ -699,6 +699,7 @@ async def test_builtin_artifacts_server_does_not_shadow_user_server_named_artifa
     monkeypatch.setattr(global_mcp_server_manager, "registry", {"custom-artifacts-id": custom})
     assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) is None
     assert global_mcp_server_manager.get_mcp_server_by_id("custom-artifacts-id") is custom
+    assert await dispatch_artifact_tool(f"{ARTIFACTS_MCP_NAME}-litellm_list_artifacts", {}, OWNER_KEY) is None
 
 
 @pytest.mark.asyncio
