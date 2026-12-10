@@ -1,9 +1,10 @@
 import codecs
 import json
 from bisect import bisect_left
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain, groupby, repeat
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -857,7 +858,9 @@ def _positions_by_block(events: Sequence[_StreamItem], event_type: str) -> Mappi
     indexed: Final = sorted(
         (index, position)
         for position, event in enumerate(events)
-        if isinstance(event, Mapping) and event.get("type") == event_type and (index := _block_index(event)) is not None
+        if not isinstance(event, _UnappliedFrame)
+        and event.get("type") == event_type
+        and (index := _block_index(event)) is not None
     )
     return MappingProxyType(
         {
@@ -916,7 +919,7 @@ _BLOCK_CONTENT_EVENT_TYPES: Final = frozenset({"content_block_delta", "content_b
 
 
 def _event_type(item: _StreamItem) -> object:
-    return item.get("type") if isinstance(item, Mapping) else None
+    return None if isinstance(item, _UnappliedFrame) else item.get("type")
 
 
 def _block_order_key(block_start: Callable[[int, int], int], position: int, item: _StreamItem) -> tuple[int, bool, int]:
@@ -992,14 +995,16 @@ def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamIte
     return tuple((started_at_its_index(position, item), item) for (_, _, position), item in ordered)
 
 
+def _block_indexes(events: Sequence[Mapping[str, object]], event_type: str) -> Iterator[int]:
+    return (index for event in events if event.get("type") == event_type and (index := _block_index(event)) is not None)
+
+
 def _with_every_block_stopped(events: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
     """The events plus a stop for each unstopped block, since assembly records a hosted call only at its stop."""
-    stops: Final = _positions_by_block(events, "content_block_stop")
-    unstopped: Final = chain.from_iterable(
-        repeat(index, len(index_starts) - len(stops.get(index, ())))
-        for index, index_starts in _positions_by_block(events, "content_block_start").items()
+    unstopped: Final = Counter(_block_indexes(events, "content_block_start")) - Counter(
+        _block_indexes(events, "content_block_stop")
     )
-    return (*events, *({"type": "content_block_stop", "index": index} for index in unstopped))
+    return (*events, *({"type": "content_block_stop", "index": index} for index in sorted(unstopped.elements())))
 
 
 def _as_the_sdks_apply(item: _StreamItem) -> _StreamItem:
