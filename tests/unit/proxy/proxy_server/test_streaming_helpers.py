@@ -894,7 +894,12 @@ def _logged_in_chatgpt_deployment(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     )
 
 
-def _serve_the_full_reply_as_responses_events(respx_mock: respx.MockRouter) -> None:
+_FOUR_TREES_RESPONSES_USAGE: Final = MappingProxyType({"input_tokens": 12, "output_tokens": 4, "total_tokens": 16})
+
+
+def _serve_the_full_reply_as_responses_events(
+    respx_mock: respx.MockRouter, usage: Mapping[str, int] = _FOUR_TREES_RESPONSES_USAGE
+) -> None:
     completed: Final = {
         "id": "resp_four_trees",
         "object": "response",
@@ -910,7 +915,7 @@ def _serve_the_full_reply_as_responses_events(respx_mock: respx.MockRouter) -> N
                 "content": [{"type": "output_text", "text": _FULL_REPLY, "annotations": []}],
             }
         ],
-        "usage": {"input_tokens": 12, "output_tokens": 4, "total_tokens": 16},
+        "usage": dict(usage),
     }
     events: Final = (
         {"type": "response.created", "response": {**completed, "status": "in_progress", "output": [], "usage": None}},
@@ -1892,6 +1897,84 @@ class _BlocksTheStreamAfterItsFirstWord(CustomGuardrail):
             yield chunk
             if chunk.choices and chunk.choices[0].delta.content:
                 raise HTTPException(status_code=400, detail="cedar is not allowed")
+
+
+class _BlocksTheFinishFrame(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="blocks-the-finish-frame", event_hook=GuardrailEventHooks.post_call, default_on=True
+        )
+
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        response: AsyncIterator[ModelResponseStream],
+        request_data: dict[str, object],
+    ) -> AsyncIterator[ModelResponseStream]:
+        async for chunk in response:
+            if chunk.choices and chunk.choices[0].finish_reason is not None:
+                raise ModifyResponseException(message="the reply is not allowed", model="luna", request_data={})
+            yield chunk
+
+
+_USAGE_COUNTING_HIDDEN_INSTRUCTIONS: Final = MappingProxyType(
+    {"input_tokens": 1668, "output_tokens": 18, "total_tokens": 1686}
+)
+
+
+async def _row_of_a_cached_chatgpt_reply_blocked_at_its_finish_frame(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment: Mapping[str, object],
+    stored_usage: Mapping[str, int],
+) -> SpendLogsPayload:
+    for registered in ("success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, registered, [])
+    _serve_the_full_reply_as_responses_events(respx_mock, usage=stored_usage)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode="default_off"))
+    router: Final = _luna_router(deployment, cache_responses=True)
+    _ = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [ProxyDBLogger()],
+        _LoggedEvents(),
+        {**_FOUR_TREES_AS_A_RESPONSES_STREAM, **_USE_THE_CACHE},
+        "aresponses",
+    )
+    events, rows = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [_BlocksTheFinishFrame(), ProxyDBLogger()],
+        _LoggedEvents(),
+        {**_FOUR_TREES_STREAM, **_USE_THE_CACHE, "stream_options": {"include_usage": True}},
+    )
+    assert events[-1]["error"]["message"] == "the reply is not allowed"
+    (row,) = rows
+    return row
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_cached_chatgpt_reply_blocked_at_its_finish_frame_counts_what_it_streamed_and_not_the_stored_usage(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, tmp_path: Path
+) -> None:
+    deployment: Final = _logged_in_chatgpt_deployment(monkeypatch, tmp_path)
+
+    stored_as_counted: Final = await _row_of_a_cached_chatgpt_reply_blocked_at_its_finish_frame(
+        monkeypatch, respx_mock, deployment, _FOUR_TREES_RESPONSES_USAGE
+    )
+    stored_with_hidden_instructions: Final = await _row_of_a_cached_chatgpt_reply_blocked_at_its_finish_frame(
+        monkeypatch, respx_mock, deployment, _USAGE_COUNTING_HIDDEN_INSTRUCTIONS
+    )
+
+    assert [
+        (row["status"], row["cache_hit"], row["spend"]) for row in (stored_as_counted, stored_with_hidden_instructions)
+    ] == [("failure", "True", 0.0)] * 2
+    assert (stored_with_hidden_instructions["prompt_tokens"], stored_with_hidden_instructions["completion_tokens"]) == (
+        stored_as_counted["prompt_tokens"],
+        stored_as_counted["completion_tokens"],
+    )
+    assert stored_as_counted["completion_tokens"] > 0
 
 
 class _WatchesTheReply(CustomGuardrail):

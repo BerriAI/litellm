@@ -2626,7 +2626,7 @@ class CustomStreamWrapper:
             partial_response: Final = litellm.stream_chunk_builder(
                 chunks=(
                     [chunk.model_copy(update={"usage": None}) for chunk in streamed]
-                    if self.custom_llm_provider == "cached_response"
+                    if self._replays_a_cached_reply
                     else streamed
                 ),
                 messages=self.messages if isinstance(self.messages, list) else None,
