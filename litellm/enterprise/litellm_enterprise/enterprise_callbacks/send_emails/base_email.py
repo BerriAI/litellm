@@ -3,13 +3,11 @@ Base class for sending emails to user after creating keys or invite links
 
 """
 
-import hashlib
 import html
 import json
 import os
 from datetime import datetime, timezone
 from decimal import Decimal
-from math import isclose
 from typing import Final, List, Literal, Optional
 
 from litellm_enterprise.types.enterprise_callbacks.send_emails import (
@@ -61,8 +59,10 @@ from litellm.proxy._types import (
     WebhookEvent,
 )
 from litellm.proxy.common_utils.budget_alerts import (
+    organization_reached_threshold,
     parse_budget_alert_recipients as _parse_email_list,
 )
+from litellm.proxy.spend_tracking.organization_alert_retries import organization_email_key, recipient_digest
 from litellm.repositories.table_repositories import InvitationLinkRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_bool
@@ -102,9 +102,6 @@ def _render_email_body(
 
 
 def _max_budget_alert_id(user_info: CallInfo) -> str:
-    if user_info.event_group == Litellm_EntityType.ORGANIZATION:
-        period: Final = user_info.budget_reset_at.isoformat() if user_info.budget_reset_at else "lifetime"
-        return f"organization:{user_info.organization_id}:{period}"
     if user_info.event_group == Litellm_EntityType.TEAM:
         return f"team:{user_info.team_id}"
     if user_info.event_group == Litellm_EntityType.TEAM_MEMBER:
@@ -515,6 +512,8 @@ class BaseEmailLogger(CustomLogger):
                     group=group,
                     group_title=group.title(),
                     alias=html.escape(alias or ""),
+                    period=(f" (period ending {event.budget_reset_at:%Y-%m-%d %H:%M %Z})" if organization and event.budget_reset_at else ""),
+                    spend_label="Spend at crossing" if organization else "Current Spend",
                     percentage=percentage,
                     spend=spend_str,
                     max_budget=max_budget_str,
@@ -758,17 +757,14 @@ class BaseEmailLogger(CustomLogger):
                 continue
 
             threshold_amount = user_info.max_budget * (threshold_pct / 100.0)
-            # Both the threshold and the sum of committed charges are binary floats.
-            at_org_threshold = user_info.event_group == Litellm_EntityType.ORGANIZATION and isclose(
-                user_info.spend, threshold_amount, rel_tol=1e-12
+            reached = (
+                organization_reached_threshold(user_info.spend, threshold_amount)
+                if user_info.event_group == Litellm_EntityType.ORGANIZATION else user_info.spend >= threshold_amount
             )
-            if user_info.spend < threshold_amount and not at_org_threshold:
+            if not reached:
                 continue
 
             _id = _max_budget_alert_id(user_info)
-            _cache_key = (
-                f"email_budget_alerts:max_budget_alert:{threshold_pct}:{_id}"
-            )
 
             # Parse emails + auto-include owner
             emails = _parse_email_list(raw_emails)
@@ -802,6 +798,7 @@ class BaseEmailLogger(CustomLogger):
                 team_alias=user_info.team_alias,
                 organization_id=user_info.organization_id,
                 organization_alias=user_info.organization_alias,
+                budget_reset_at=user_info.budget_reset_at,
                 user_email=user_info.user_email,
                 key_alias=user_info.key_alias,
                 projected_exceeded_date=user_info.projected_exceeded_date,
@@ -811,12 +808,15 @@ class BaseEmailLogger(CustomLogger):
 
             if user_info.event_group == Litellm_EntityType.ORGANIZATION:
                 for recipient in dict.fromkeys(emails):
-                    digest = hashlib.sha256(recipient.encode()).hexdigest()
+                    key = organization_email_key(
+                        user_info.organization_id, user_info.budget_reset_at, threshold_str, recipient_digest(recipient)
+                    )
                     if not await self._send_organization_threshold(
-                        f"{_cache_key}:{digest}", ttl, webhook_event, threshold_pct, recipient
+                        key, ttl, webhook_event, threshold_pct, recipient
                     ):
                         delivered = False
             else:
+                _cache_key = f"email_budget_alerts:max_budget_alert:{threshold_pct}:{_id}"
                 await self._send_claimed_threshold(
                     _cache, _cache_key, ttl, webhook_event, threshold_pct, list(set(emails))
                 )

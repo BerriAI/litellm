@@ -137,9 +137,9 @@ GROUP_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
 
                     <p> Hi, <br/>
 
-                    {group_title} <b>{alias}</b> has reached <b>{percentage}% of its {group} budget</b>. <br /> <br />
+                    {group_title} <b>{alias}</b> has reached <b>{percentage}% of its {group} budget</b>{period}. <br /> <br />
 
-                    <b>Current Spend:</b> {spend} <br />
+                    <b>{spend_label}:</b> {spend} <br />
                     <b>{group_title} Budget:</b> {max_budget} <br />
                     <b>Alert Threshold:</b> {alert_threshold} ({percentage}%) <br />
 

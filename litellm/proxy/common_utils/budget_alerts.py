@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from math import isclose
 from typing import Annotated, Final, TypeAlias
 
 from pydantic import AfterValidator, TypeAdapter, ValidationError
@@ -18,6 +19,10 @@ def parse_budget_alert_recipients(raw: object) -> list[str]:
 MAX_BUDGET_ALERT_EMAILS: Final = "max_budget_alert_emails"
 _RECIPIENT_MAP: Final = TypeAdapter(Mapping[str, str | Sequence[str]])
 _PERCENTAGES: Final = frozenset(str(pct) for pct in range(1, 101))
+
+
+def organization_reached_threshold(spend: float, threshold: float) -> bool:
+    return spend >= threshold or isclose(spend, threshold, rel_tol=1e-12)
 
 
 def _threshold_recipients(pct: str, value: str | Sequence[str]) -> Sequence[str]:

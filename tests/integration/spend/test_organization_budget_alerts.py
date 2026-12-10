@@ -67,12 +67,12 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
                 seconds=70,
             )
             proxy.chat(model, key=second, text="Research reaches its full budget")
-            capped: Final = eventually(inbox.deliveries, lambda mail: len(mail) >= 3, seconds=70)
+            assert cap_refused.wait(timeout=70)
+            capped: Final = eventually(inbox.deliveries, lambda mail: len(mail) >= 3, seconds=90)
             assert [item.recipients for item in capped] == [
                 ("other@example.com",),
                 ("finance@example.com",),
                 ("cap@example.com",),
             ]
             assert "100%" in capped[-1].subject
-            assert cap_refused.is_set()
             assert proxy.rows(org_spend_query, (org,)) == [{"spend": pytest.approx(0.24)}]

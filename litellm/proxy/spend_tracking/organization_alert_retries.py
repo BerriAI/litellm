@@ -1,66 +1,108 @@
-"""Track organizations with outstanding budget emails. Redis stores IDs, never email addresses."""
+"""Retain the crossing until its recipient accepts the message or is removed from the threshold."""
 
+import hashlib
 import time
 from collections.abc import Sequence
+from datetime import datetime
 from itertools import islice
 from typing import Final
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm._internal_context import with_service_target
 from litellm.caching.dual_cache import DualCache
 
-_QUEUE: Final = "email_budget_alerts:pending_organizations"
+_QUEUE: Final = "{organization_budget_emails}:due"
+_EVENTS: Final = "{organization_budget_emails}:events"
 _BATCH: Final = 32
-_IDS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
-_ENQUEUE: Final = "return redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])"
+_ENQUEUE: Final = """
+for i = 2, #ARGV, 2 do
+    if redis.call('HSETNX', KEYS[2], ARGV[i], ARGV[i + 1]) == 1 then
+        redis.call('ZADD', KEYS[1], ARGV[1], ARGV[i])
+    end
+end
+"""
 _RESERVE: Final = """
 local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[3])
+if #ids == 0 then return {} end
 for _, id in ipairs(ids) do redis.call('ZADD', KEYS[1], ARGV[2], id) end
-return ids
+return redis.call('HMGET', KEYS[2], unpack(ids))
 """
 _ACK: Final = """
 for i = 2, #ARGV do
     if tonumber(redis.call('ZSCORE', KEYS[1], ARGV[i])) == tonumber(ARGV[1]) then
         redis.call('ZREM', KEYS[1], ARGV[i])
+        redis.call('HDEL', KEYS[2], ARGV[i])
     end
 end
 """
+_PAYLOADS: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+
+
+def recipient_digest(recipient: str) -> str:
+    return hashlib.sha256(recipient.encode()).hexdigest()
+
+
+def organization_email_key(organization_id: str | None, reset_at: datetime | None, percentage: str, digest: str) -> str:
+    period: Final = reset_at.isoformat() if reset_at else "lifetime"
+    return f"email_budget_alerts:max_budget_alert:{percentage}:organization:{organization_id}:{period}:{digest}"
+
+
+class OrganizationThresholdEmail(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    organization_id: str
+    budget_reset_at: datetime | None
+    spend: float
+    max_budget: float
+    percentage: str
+    recipient_hash: str
+
+    @property
+    def key(self) -> str:
+        return organization_email_key(self.organization_id, self.budget_reset_at, self.percentage, self.recipient_hash)
 
 
 class OrganizationAlertRetries:
     def __init__(self, cache: DualCache) -> None:
         self._cache: Final = cache
-        self._local: Final[dict[str, float]] = {}  # mutable-ok: outstanding orgs on single-worker proxies without Redis
+        self._local: Final[
+            dict[str, tuple[float, OrganizationThresholdEmail]]
+        ] = {}  # mutable-ok: pending local deliveries
 
     @with_service_target("budget_alert_delivery")
-    async def enqueue(self, organization_id: str) -> None:
-        due: Final = time.time() + 2
+    async def enqueue(self, events: Sequence[OrganizationThresholdEmail]) -> None:
+        now: Final = time.time()
         redis: Final = self._cache.redis_cache
         if redis is None:
-            self._local[organization_id] = due
-        else:
-            await redis.async_register_script(_ENQUEUE)(keys=(_QUEUE,), args=(due, organization_id))
+            for event in events:
+                self._local.setdefault(event.key, (now, event))
+        elif events:
+            args: Final = tuple(value for event in events for value in (event.key, event.model_dump_json()))
+            await redis.async_register_script(_ENQUEUE)(keys=(_QUEUE, _EVENTS), args=(now, *args))
 
     @with_service_target("budget_alert_delivery")
-    async def reserve(self) -> tuple[float, tuple[str, ...]]:
+    async def reserve(self) -> tuple[float, tuple[OrganizationThresholdEmail, ...]]:
         now: Final = time.time()
-        # A failed or interrupted retry becomes eligible on another worker after the lease.
         deadline: Final = now + 60
         redis: Final = self._cache.redis_cache
         if redis is not None:
-            raw: Final = await redis.async_register_script(_RESERVE)(keys=(_QUEUE,), args=(now, deadline, _BATCH))
-            return deadline, _IDS.validate_python(raw)
-        ids: Final = tuple(islice((key for key, due in self._local.items() if due <= now), _BATCH))
-        self._local.update(dict.fromkeys(ids, deadline))
-        return deadline, ids
+            raw: Final = await redis.async_register_script(_RESERVE)(
+                keys=(_QUEUE, _EVENTS), args=(now, deadline, _BATCH)
+            )
+            return deadline, tuple(
+                OrganizationThresholdEmail.model_validate_json(s) for s in _PAYLOADS.validate_python(raw)
+            )
+        events: Final = tuple(islice((event for due, event in self._local.values() if due <= now), _BATCH))
+        self._local.update((event.key, (deadline, event)) for event in events)
+        return deadline, events
 
     @with_service_target("budget_alert_delivery")
-    async def acknowledge(self, deadline: float, ids: Sequence[str]) -> None:
+    async def acknowledge(self, deadline: float, keys: Sequence[str]) -> None:
         redis: Final = self._cache.redis_cache
         if redis is not None:
-            await redis.async_register_script(_ACK)(keys=(_QUEUE,), args=(deadline, *ids))
+            await redis.async_register_script(_ACK)(keys=(_QUEUE, _EVENTS), args=(deadline, *keys))
         else:
-            for key in ids:
-                if self._local.get(key) == deadline:
+            for key in keys:
+                local = self._local.get(key)
+                if local is not None and local[0] == deadline:
                     del self._local[key]

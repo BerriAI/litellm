@@ -1255,7 +1255,7 @@ async def test_decimal_organization_threshold_alerts_at_the_exact_amount(
     await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert.model_copy(update={"spend": spend}))
     assert [c.kwargs["to_email"] for c in mock_send_email.call_args_list] == [["finance@example.com"]]
     body = mock_send_email.call_args.kwargs["html_body"]
-    assert f"Current Spend:</b> {amount} <br" in body
+    assert f"Spend at crossing:</b> {amount} <br" in body
     assert f"Alert Threshold:</b> {amount} (20%)" in body
 
 
