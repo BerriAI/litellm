@@ -938,6 +938,79 @@ def iter_request_fallback_targets(request_body: Mapping[str, object]) -> Iterato
         yield from _iter_fallback_targets(value, 0)
 
 
+_CLIENT_TAG_METADATA_SLOTS: Final = ("metadata", "litellm_metadata")
+_OBJECT_TUPLE_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+
+
+def _is_tag_list(value: object, *, ignore_system_tags: bool = False) -> bool:
+    if not isinstance(value, list) or value == []:
+        return False
+    if not ignore_system_tags:
+        return True
+    from litellm.proxy.litellm_pre_call_utils import is_system_tag
+
+    tags: Final = _OBJECT_TUPLE_ADAPTER.validate_python(value)
+    return any(not (isinstance(tag, str) and is_system_tag(tag)) for tag in tags)
+
+
+def _slot_carries_tags(container: Mapping[str, object], *, ignore_system_tags: bool = False) -> bool:
+    return any(
+        (slot_value := _coerce_metadata_to_dict(container.get(slot))) is not None
+        and _is_tag_list(slot_value.get("tags"), ignore_system_tags=ignore_system_tags)
+        for slot in _CLIENT_TAG_METADATA_SLOTS
+    )
+
+
+def _metadata_has_client_tags(metadata: object) -> bool:
+    coerced: Final = _coerce_metadata_to_dict(metadata)
+    return coerced is not None and "tags" in coerced
+
+
+def _iter_caller_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
+    user_config: Final = request_body.get("user_config")
+    for source in (
+        request_body,
+        _coerce_metadata_to_dict(user_config) or {},
+        *_iter_user_config_litellm_params(user_config),
+    ):
+        yield from iter_request_fallback_targets(source)
+        yield from _iter_fallback_targets(source.get("default_fallbacks"), 0)
+
+
+def request_headers_carry_client_tags(request: Request) -> bool:
+    from starlette.datastructures import Headers
+
+    from litellm.proxy.litellm_pre_call_utils import is_system_tag
+
+    headers: Final[object] = getattr(request, "headers", None)
+    if not isinstance(headers, Headers):
+        return False
+    return any(
+        (stripped := member.strip()) and not is_system_tag(stripped)
+        for member in ",".join(headers.getlist("x-litellm-tags")).split(",")
+    )
+
+
+def request_body_carries_client_tags(request_body: Mapping[str, object], *, ignore_system_tags: bool = False) -> bool:
+    """A fallback target's metadata replaces the request's on that hop."""
+    if _metadata_has_client_tags(request_body.get("metadata")):
+        return True
+    return (
+        _is_tag_list(request_body.get("tags"), ignore_system_tags=ignore_system_tags)
+        or _slot_carries_tags(request_body, ignore_system_tags=ignore_system_tags)
+        or any(
+            _is_tag_list(target.get("tags"), ignore_system_tags=False)
+            or _slot_carries_tags(target, ignore_system_tags=False)
+            for target in _iter_caller_fallback_targets(request_body)
+            if isinstance(target, Mapping)
+        )
+        or any(
+            _is_tag_list(params.get("tags")) or _slot_carries_tags(params)
+            for params in _iter_user_config_litellm_params(request_body.get("user_config"))
+        )
+    )
+
+
 def fallback_target_model_name(target: object) -> str | None:
     if isinstance(target, str):
         return target

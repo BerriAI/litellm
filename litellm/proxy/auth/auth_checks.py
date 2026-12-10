@@ -204,8 +204,10 @@ from .auth_utils import (
     get_request_route,
     get_request_route_template,
     mark_authentication_failure,
+    request_body_carries_client_tags,
     request_dispatched_to_pass_through_endpoint,
     request_fallback_model_names,
+    request_headers_carry_client_tags,
 )
 
 if TYPE_CHECKING:
@@ -902,13 +904,20 @@ def _enforce_user_param_check(
         raise Exception(f"'user' param not passed in. 'enforce_user_param'={general_settings['enforce_user_param']}")
 
 
-def _reject_clientside_metadata_tags_check(
+_CURSOR_MODEL_LIST_ROUTES: Final[frozenset[str]] = frozenset(("/cursor/models", "/cursor/v1/models"))
+
+
+def reject_clientside_metadata_tags_check(
     general_settings: Mapping[str, object],
     request_body: Mapping[str, object],
     route: str,
     request: Request | None = None,
 ) -> None:
     if not general_settings.get("reject_clientside_metadata_tags", False):
+        return
+    if route in MODEL_DISCOVERY_ROUTES or route in _CURSOR_MODEL_LIST_ROUTES:
+        return
+    if not RouteChecks.runs_inference_checks(route=route):
         return
 
     original_client_tags: Final = (
@@ -918,18 +927,20 @@ def _reject_clientside_metadata_tags_check(
         original_client_tags
         if isinstance(original_client_tags, bool)
         else (
-            "metadata" in request_body
-            and isinstance(request_body["metadata"], dict)
-            and "tags" in request_body["metadata"]
+            request_body_carries_client_tags(request_body, ignore_system_tags=True)
+            or (request is not None and request_headers_carry_client_tags(request))
         )
     )
-    if RouteChecks.runs_inference_checks(route=route) and has_client_tags:
+    if has_client_tags:
         raise ProxyException(
             message=f"Client-side 'metadata.tags' not allowed in request. 'reject_clientside_metadata_tags'={general_settings['reject_clientside_metadata_tags']}. Tags can only be set via key or team metadata, or by configured request_tag_mappings.",
             type=ProxyErrorTypes.bad_request_error,
             param="metadata.tags",
             code=status.HTTP_400_BAD_REQUEST,
         )
+
+
+_reject_clientside_metadata_tags_check: Final = reject_clientside_metadata_tags_check
 
 
 def _global_proxy_budget_check(global_proxy_spend: float | None, skip_budget_checks: bool, route: str) -> None:

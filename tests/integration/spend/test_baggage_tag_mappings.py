@@ -964,7 +964,7 @@ def _rejected_client_tag(client_tag: RejectedClientTag, tag: str) -> tuple[Mappi
         ("body", True, (400,)),
         ("metadata_json", True, (200, 400)),
         ("metadata_json", False, (200, 400)),
-        ("litellm_metadata", True, (200,)),
+        ("litellm_metadata", True, (400,)),
     ],
     ids=[
         "baggage_only",

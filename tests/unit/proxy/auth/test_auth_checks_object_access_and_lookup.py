@@ -13126,3 +13126,350 @@ async def test_one_rows_skipped_email_does_not_hold_back_another_rows_fill() -> 
     third: Final = await _sign_in(table, claim_id="third", email="owner@example.com", cache=third_cache)
 
     assert third is not None and third.user_email == "owner@example.com"
+
+
+_CLIENT_TAG_ROUTES: Final = ["/v1/chat/completions", "/v1/messages", "/v1/responses"]
+_CLIENT_TAG_LOCATIONS_REFUSED: Final[Mapping[str, Mapping[str, object]]] = {
+    "top-level": {"tags": ["usecase:a"]},
+    "litellm_metadata": {"litellm_metadata": {"tags": ["usecase:a"]}},
+    "metadata-json": {"metadata": '{"tags":["usecase:a"]}'},
+    "litellm_metadata-json": {"litellm_metadata": '{"tags":["usecase:a"]}'},
+    "fallback-target": {"fallbacks": [{"model": "b", "metadata": {"tags": ["usecase:a"]}}]},
+    "fallback-target-litellm_metadata": {"fallbacks": [{"model": "b", "litellm_metadata": {"tags": ["usecase:a"]}}]},
+    "nested-fallback-target": {
+        "fallbacks": [{"model": "b", "fallbacks": [{"model": "c", "metadata": {"tags": ["usecase:a"]}}]}]
+    },
+    "router-settings-override-fallback": {
+        "router_settings_override": {"context_window_fallbacks": [{"model": "b", "metadata": {"tags": ["usecase:a"]}}]}
+    },
+    "user-config-default-metadata": {"user_config": {"default_litellm_params": {"metadata": {"tags": ["usecase:a"]}}}},
+    "user-config-default-top-level": {"user_config": {"default_litellm_params": {"tags": ["usecase:a"]}}},
+    "user-config-default-litellm_metadata": {
+        "user_config": {"default_litellm_params": {"litellm_metadata": {"tags": ["usecase:a"]}}}
+    },
+    "user-config-deployment-tags": {
+        "user_config": {"model_list": [{"model_name": "b", "litellm_params": {"model": "b", "tags": ["usecase:a"]}}]}
+    },
+    "user-config-json": {"user_config": '{"default_litellm_params":{"metadata":{"tags":["usecase:a"]}}}'},
+    "user-config-fallback-metadata": {
+        "user_config": {"fallbacks": [{"a": [{"model": "b", "metadata": {"tags": ["usecase:a"]}}]}]}
+    },
+    "user-config-context-window-fallback-top-level": {
+        "user_config": {"context_window_fallbacks": [{"a": [{"model": "b", "tags": ["usecase:a"]}]}]}
+    },
+    "default-fallbacks-metadata": {"default_fallbacks": [{"model": "b", "metadata": {"tags": ["usecase:a"]}}]},
+    "user-config-default-fallbacks-metadata": {
+        "user_config": {"default_fallbacks": [{"model": "b", "metadata": {"tags": ["usecase:a"]}}]}
+    },
+    "user-config-default-fallbacks-litellm_metadata": {
+        "user_config": {"default_fallbacks": ["b", {"model": "c", "litellm_metadata": {"tags": ["usecase:a"]}}]}
+    },
+    "user-config-default-params-fallbacks": {
+        "user_config": {"default_litellm_params": {"fallbacks": [{"model": "b", "metadata": {"tags": ["usecase:a"]}}]}}
+    },
+}
+_CLIENT_TAG_LOCATIONS_ALLOWED: Final[Mapping[str, Mapping[str, object]]] = {
+    "no-tags": {},
+    "top-level-empty-list": {"tags": []},
+    "top-level-null": {"tags": None},
+    "top-level-text": {"tags": "usecase:a"},
+    "fallbacks-without-tags": {"fallbacks": ["b", {"model": "c"}, {"a": ["b"]}]},
+    "metadata-other-keys": {"metadata": {"user_id": "u"}},
+    "fallback-target-metadata-without-tags": {"fallbacks": [{"model": "b", "metadata": {"user_id": "u"}}]},
+    "fallback-target-empty-tags": {"fallbacks": [{"model": "b", "metadata": {"tags": []}}]},
+    "metadata-not-json": {"metadata": "not json"},
+    "litellm_metadata-empty": {"litellm_metadata": {}},
+    "litellm_metadata-empty-tags": {"litellm_metadata": {"tags": []}},
+    "user-config-without-tags": {
+        "user_config": {
+            "default_litellm_params": {"metadata": {"user_id": "u"}},
+            "model_list": [{"model_name": "b", "litellm_params": {"model": "b"}}],
+        }
+    },
+    "user-config-default-empty-tags": {"user_config": {"default_litellm_params": {"metadata": {"tags": []}}}},
+    "user-config-fallback-without-tags": {"user_config": {"fallbacks": [{"a": ["b", {"model": "c", "timeout": 5}]}]}},
+    "user-config-default-fallbacks-without-tags": {"user_config": {"default_fallbacks": ["b", {"model": "c"}]}},
+    "user-config-default-params-fallbacks-without-tags": {
+        "user_config": {"default_litellm_params": {"fallbacks": [{"model": "b"}]}}
+    },
+}
+_CLIENT_TAG_LOCATIONS_REFUSED_ON_THE_TIP: Final[Mapping[str, Mapping[str, object]]] = {
+    "metadata": {"metadata": {"tags": ["usecase:a"]}},
+    "metadata-empty-list": {"metadata": {"tags": []}},
+    "metadata-json-empty-tags": {"metadata": '{"tags":[]}'},
+    "metadata-json-null-tags": {"metadata": '{"tags":null}'},
+}
+
+
+def _client_tag_rejection_on_route(route: str, body: Mapping[str, object], header_tags: bool = False) -> int | None:
+    from litellm.proxy.auth.auth_checks import _reject_clientside_metadata_tags_check
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    request: Final = Request({"type": "http", "headers": [(b"x-litellm-tags", b"usecase:a")] if header_tags else []})
+    request_data: Final = json.loads(json.dumps(body))
+    LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(request_data=request_data, route=route)
+    LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
+        request=request, request_data=request_data, user_api_key_dict=UserAPIKeyAuth(api_key="qa-key")
+    )
+    try:
+        _reject_clientside_metadata_tags_check({"reject_clientside_metadata_tags": True}, request_data, route)
+    except ProxyException as error:
+        return int(error.code)
+    return None
+
+
+@pytest.mark.parametrize("route", _CLIENT_TAG_ROUTES)
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        *(pytest.param(body, 400, id=location) for location, body in _CLIENT_TAG_LOCATIONS_REFUSED.items()),
+        *(pytest.param(body, 400, id=location) for location, body in _CLIENT_TAG_LOCATIONS_REFUSED_ON_THE_TIP.items()),
+        *(pytest.param(body, None, id=location) for location, body in _CLIENT_TAG_LOCATIONS_ALLOWED.items()),  # pyright: ignore[reportUnknownArgumentType]  # mixed-shape literal table
+    ],
+)
+def test_client_tags_get_the_metadata_tags_refusal_in_every_place_the_router_reads_them(
+    route: str, body: Mapping[str, object], expected: int | None
+) -> None:
+    assert _client_tag_rejection_on_route(route, body) == expected
+
+
+@pytest.mark.parametrize("route", _CLIENT_TAG_ROUTES)
+def test_x_litellm_tags_header_is_refused_on_every_route_the_setting_covers(route: str) -> None:
+    assert _client_tag_rejection_on_route(route, {}, header_tags=True) == 400
+
+
+@pytest.mark.parametrize("location", list(_CLIENT_TAG_LOCATIONS_REFUSED))
+def test_client_tags_are_not_checked_when_the_setting_is_off_or_the_route_is_not_an_llm_route(location: str) -> None:
+    from litellm.proxy.auth.auth_checks import _reject_clientside_metadata_tags_check
+
+    body: Final = dict(_CLIENT_TAG_LOCATIONS_REFUSED[location])
+
+    results: Final = (
+        _reject_clientside_metadata_tags_check(
+            {"reject_clientside_metadata_tags": False}, body, "/v1/chat/completions"
+        ),
+        _reject_clientside_metadata_tags_check({}, body, "/v1/chat/completions"),
+        _reject_clientside_metadata_tags_check({"reject_clientside_metadata_tags": True}, body, "/key/generate"),
+    )
+
+    assert results == (None, None, None)
+
+
+def test_the_refusal_for_a_top_level_tag_is_the_same_body_as_for_metadata_tags() -> None:
+    from litellm.proxy.auth.auth_checks import _reject_clientside_metadata_tags_check
+
+    settings: Final = {"reject_clientside_metadata_tags": True}
+
+    def refusal_for(body: Mapping[str, object]) -> ProxyException:
+        with pytest.raises(ProxyException) as caught:
+            _reject_clientside_metadata_tags_check(settings, dict(body), "/v1/chat/completions")
+        return caught.value
+
+    refusals: Final = tuple(refusal_for(body) for body in ({"metadata": {"tags": ["a"]}}, {"tags": ["a"]}))
+
+    assert (refusals[0].message, refusals[0].type, refusals[0].param, refusals[0].code) == (
+        refusals[1].message,
+        refusals[1].type,
+        refusals[1].param,
+        refusals[1].code,
+    )
+
+
+def test_fallback_system_prefixed_tags_are_not_exempted_when_ignoring_system_tags() -> None:
+    from litellm.proxy.auth.auth_utils import request_body_carries_client_tags
+
+    body: Final = {"fallbacks": [{"model": "b", "metadata": {"tags": ["litellm:forged"]}}]}
+
+    assert request_body_carries_client_tags(body, ignore_system_tags=True) is True
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param({"metadata": {"tags": ["litellm:sys"]}}, True, id="metadata-system-tag"),
+        pytest.param({"metadata": '{"tags":[]}'}, True, id="metadata-json-empty"),
+        pytest.param({"metadata": '{"tags":null}'}, True, id="metadata-json-null"),
+        pytest.param({"metadata": '{"tags":["litellm:sys"]}'}, True, id="metadata-json-system-tag"),
+        pytest.param(
+            {"fallbacks": [{"gpt-4": [{"model": "gpt-4o", "tags": ["usecase:a"]}]}]},
+            True,
+            id="fallback-top-level-tags",
+        ),
+        pytest.param(
+            {"default_fallbacks": [{"model": "b", "metadata": {"tags": ["litellm:forged"]}}]},
+            True,
+            id="default-fallbacks-system-tag",
+        ),
+        pytest.param(
+            {"user_config": {"default_fallbacks": [{"model": "b", "metadata": {"tags": ["litellm:forged"]}}]}},
+            True,
+            id="user-config-default-fallbacks-system-tag",
+        ),
+        pytest.param(
+            {"user_config": {"default_fallbacks": ["b", {"model": "c"}]}},
+            False,
+            id="user-config-default-fallbacks-untagged",
+        ),
+        pytest.param({"tags": ["litellm:sys"]}, False, id="top-level-system-tag"),
+        pytest.param({"litellm_metadata": {"tags": ["litellm:sys"]}}, False, id="litellm-metadata-system-tag"),
+    ],
+)
+def test_baggage_tag_check_matches_plain_strip_then_reject_path(body: Mapping[str, object], expected: bool) -> None:
+    from litellm.proxy.auth.auth_utils import request_body_carries_client_tags
+    from litellm.proxy.litellm_pre_call_utils import strip_caller_system_tags
+
+    plain_body: Final = json.loads(json.dumps(body))
+    strip_caller_system_tags(plain_body)
+    plain_rejected: Final = request_body_carries_client_tags(plain_body, ignore_system_tags=False)
+    baggage_rejected: Final = request_body_carries_client_tags(body, ignore_system_tags=True)
+
+    assert plain_rejected is expected
+    assert baggage_rejected is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_mode", ["no-auth", "custom-auth"])
+@pytest.mark.parametrize("reject_enabled", [True, False])
+@pytest.mark.parametrize(
+    ("body", "headers", "carries_tags"),
+    [
+        pytest.param({"metadata": {"tags": ["usecase:a"]}}, [], True, id="metadata-tags"),
+        pytest.param(
+            {"user_config": {"default_litellm_params": {"metadata": {"tags": ["usecase:a"]}}}},
+            [],
+            True,
+            id="user-config-default-tags",
+        ),
+        pytest.param(
+            {"user_config": {"default_fallbacks": [{"model": "b", "metadata": {"tags": ["usecase:a"]}}]}},
+            [],
+            True,
+            id="user-config-default-fallbacks-tags",
+        ),
+        pytest.param({}, [(b"x-litellm-tags", b"usecase:a")], True, id="x-litellm-tags-header"),
+        pytest.param({}, [], False, id="no-tags"),
+    ],
+)
+async def test_client_tags_refusal_runs_in_no_auth_and_custom_auth_without_common_checks(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_mode: str,
+    reject_enabled: bool,
+    body: Mapping[str, object],
+    headers: list[tuple[bytes, bytes]],
+    carries_tags: bool,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server_mod
+    from litellm.proxy.auth.user_api_key_auth import run_centralized_common_checks
+
+    async def _custom_auth(**_kwargs: object) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(token="custom-token", user_id="u1")
+
+    monkeypatch.setattr(proxy_server_mod, "master_key", None if auth_mode == "no-auth" else "test-master")
+    monkeypatch.setattr(proxy_server_mod, "user_custom_auth", _custom_auth if auth_mode == "custom-auth" else None)
+    monkeypatch.setattr(
+        proxy_server_mod,
+        "general_settings",
+        {"reject_clientside_metadata_tags": reject_enabled},
+    )
+    request: Final = Request({"type": "http", "headers": headers})
+    call: Final = run_centralized_common_checks(
+        user_api_key_auth_obj=UserAPIKeyAuth(token="test-token", user_id="u1"),
+        request=request,
+        request_data=dict(body),
+        route="/v1/chat/completions",
+    )
+    if reject_enabled and carries_tags:
+        with pytest.raises(ProxyException) as caught:
+            await call
+        assert int(caught.value.code) == 400
+    else:
+        assert await call is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("public_routes", "route", "is_inference_route"),
+    [
+        pytest.param(["/v1/chat/completions"], "/v1/chat/completions", True, id="exact-public-inference"),
+        pytest.param(["/v1/*"], "/v1/chat/completions", True, id="wildcard-public-inference"),
+        pytest.param([], "/health/liveness", False, id="builtin-public-health"),
+        pytest.param(["/health"], "/health", False, id="configured-public-health"),
+        pytest.param(["/v1/models"], "/v1/models", False, id="public-v1-models"),
+        pytest.param(["/models"], "/models", False, id="public-models"),
+        pytest.param(["/cursor/v1/models"], "/cursor/v1/models", False, id="public-cursor-models"),
+        pytest.param(["/v1/model/info"], "/v1/model/info", False, id="public-model-info"),
+    ],
+)
+@pytest.mark.parametrize("reject_enabled", [True, False])
+@pytest.mark.parametrize(
+    ("body", "headers", "carries_tags"),
+    [
+        pytest.param({"metadata": {"tags": ["usecase:a"]}}, [], True, id="metadata-tags"),
+        pytest.param({}, [(b"x-litellm-tags", b"usecase:a")], True, id="x-litellm-tags-header"),
+        pytest.param({}, [], False, id="no-tags"),
+    ],
+)
+async def test_client_tags_refusal_runs_on_public_inference_routes_without_affecting_non_inference_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    public_routes: list[str],
+    route: str,
+    is_inference_route: bool,
+    reject_enabled: bool,
+    body: Mapping[str, object],
+    headers: list[tuple[bytes, bytes]],
+    carries_tags: bool,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server_mod
+    from litellm.proxy.auth.user_api_key_auth import run_centralized_common_checks
+
+    monkeypatch.setattr(proxy_server_mod, "master_key", "test-master")
+    monkeypatch.setattr(proxy_server_mod, "user_custom_auth", None)
+    monkeypatch.setattr(proxy_server_mod, "premium_user", True)
+    monkeypatch.setattr(
+        proxy_server_mod,
+        "general_settings",
+        {
+            "public_routes": public_routes,
+            "reject_clientside_metadata_tags": reject_enabled,
+        },
+    )
+    request: Final = Request({"type": "http", "headers": headers})
+    call: Final = run_centralized_common_checks(
+        user_api_key_auth_obj=UserAPIKeyAuth(token="public-token", user_id="u1"),
+        request=request,
+        request_data=dict(body),
+        route=route,
+    )
+    if reject_enabled and is_inference_route and carries_tags:
+        with pytest.raises(ProxyException) as caught:
+            await call
+        assert int(caught.value.code) == 400
+    else:
+        assert await call is None
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/v1/models",
+        "/models",
+        "/cursor/models",
+        "/cursor/v1/models",
+        "/model/info",
+        "/v1/model/info",
+    ],
+)
+def test_client_tags_refusal_skips_model_listing_and_info_routes(route: str) -> None:
+    from litellm.proxy.auth.auth_checks import reject_clientside_metadata_tags_check
+
+    request: Final = Request({"type": "http", "headers": [(b"x-litellm-tags", b"usecase:a")]})
+    assert (
+        reject_clientside_metadata_tags_check(
+            general_settings={"reject_clientside_metadata_tags": True},
+            request_body={"metadata": {"tags": ["usecase:a"]}},
+            route=route,
+            request=request,
+        )
+        is None
+    )
+

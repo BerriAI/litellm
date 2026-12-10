@@ -2888,10 +2888,12 @@ class LiteLLMProxyRequestSetup:
             raise unbudgeted_tag
         if isinstance(unbudgeted_tag, str):
             raise mapping_rejection(f"Mapped tag {unbudgeted_tag} requires an existing tag budget")
-        client_has_tags: Final = (isinstance(client_metadata, dict) and "tags" in client_metadata) or (
-            get_metadata_variable_name_from_kwargs(request_data) == "metadata"
-            and any(member.strip() for member in request.headers.get("x-litellm-tags", "").split(","))
-        )
+        from litellm.proxy.auth.auth_utils import request_body_carries_client_tags, request_headers_carry_client_tags
+
+        client_has_tags: Final = request_body_carries_client_tags(
+            {**request_data, "metadata": client_metadata} if "metadata" in request_data else request_data,
+            ignore_system_tags=True,
+        ) or request_headers_carry_client_tags(request)
         mapped_tags: Final = tuple(tag for tag, _ in mapped)
         request.state.litellm_baggage_client_metadata_tags = client_has_tags  # rebind-ok: request input flag
         request.state.litellm_baggage_mapped_tags = mapped_tags  # rebind-ok: per-request immutable mapped tags
