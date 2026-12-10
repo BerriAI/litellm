@@ -1,5 +1,6 @@
 """Cross-group fallbacks of a router core: where the chain comes from, how it is walked, and what is raised."""
 
+import logging
 from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Final
@@ -1352,15 +1353,37 @@ def stream_failing_before_content(make_core: MakeCore, host: ScriptedHost) -> Ro
 
 
 def test_a_sync_stream_failing_before_content_starts_no_fallback_past_the_total_timeout(
-    make_core: MakeCore, host: ScriptedHost
+    make_core: MakeCore, host: ScriptedHost, caplog: pytest.LogCaptureFixture
 ) -> None:
     core: Final = stream_failing_before_content(make_core, host)
     stream: Final = core.completion(model="a", messages=MESSAGES, total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
     host.sleep_sync(10)
 
-    with pytest.raises(litellm.RateLimitError):
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Router"), pytest.raises(litellm.RateLimitError):
         collect_texts_sync(stream)
     assert host.deployments_called("completion") == ["a"]
+    assert [record for record in caplog.records if "Fallback also failed" in record.getMessage()] == []
+
+
+def test_a_sync_stream_whose_fallback_fails_as_the_total_timeout_runs_out_still_logs_that_the_fallback_failed(
+    make_core: MakeCore, host: ScriptedHost, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fails_as_the_budget_runs_out(**_: object) -> BaseException:
+        host.sleep_sync(3)
+        return server_error()
+
+    host.answer("openai/a", chat_stream(error=rate_limit(), leading_role_chunk=True, sync=True))
+    host.answer("openai/b", fails_as_the_budget_runs_out)
+    core: Final = build(
+        make_core, model_list=[deployment("a", "a", stream=True), deployment("b", "b")], fallbacks=[{"a": ["b"]}]
+    )
+    stream: Final = core.completion(model="a", messages=MESSAGES, total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    host.sleep_sync(2)
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Router"), pytest.raises(litellm.RateLimitError):
+        collect_texts_sync(stream)
+    assert host.deployments_called("completion") == ["a", "b"]
+    assert [record for record in caplog.records if "Fallback also failed" in record.getMessage()] != []
 
 
 def test_a_sync_stream_failing_before_content_falls_back_within_what_is_left_of_the_total_timeout(

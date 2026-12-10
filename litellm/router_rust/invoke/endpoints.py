@@ -947,6 +947,10 @@ class Counters:
         if plan.total_key is not None:
             self.total_calls[self._key(plan.total_key, call.model_name, call.group)] += 1
 
+    def retract_start(self, plan: Plan, call: AttemptCall) -> None:
+        if plan.total_key is not None:
+            self.total_calls[self._key(plan.total_key, call.model_name, call.group)] -= 1
+
     def succeeded(self, plan: Plan, call: AttemptCall) -> None:
         if plan.success_key is not None:
             self.success_calls[self._key(plan.success_key, call.model_name, call.group)] += 1

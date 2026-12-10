@@ -216,6 +216,9 @@ class StreamAttempt:
             caller_key_origin=self.caller_key_origin,
         )
 
+    def total_timeout_spent(self) -> bool:
+        return self.total_deadline is not None and self.total_deadline.remaining() == 0
+
     def fallback_sync(self, trigger: BaseException) -> object:
         with under_total_deadline(self.total_deadline):
             return self.core.recover_stream_sync(
@@ -1382,6 +1385,7 @@ def wrap_chat_stream_sync(
             ):
                 _raise_original_mid_stream_error(e)
             trigger: Final = _fallback_trigger(e, (litellm_exceptions.ContextWindowExceededError,))
+            skipped_for_total_timeout: Final = attempt.total_timeout_spent()
             try:
                 fallback_response = attempt.fallback_sync(trigger)  # rebind-ok: rebound as the stream advances
                 if hasattr(fallback_response, "__iter__"):
@@ -1403,7 +1407,8 @@ def wrap_chat_stream_sync(
                 else:
                     yield None
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
-                verbose_router_logger.error("Fallback also failed: %s", fallback_error)
+                if not skipped_for_total_timeout:
+                    verbose_router_logger.error("Fallback also failed: %s", fallback_error)
                 _raise_fallback_failure(fallback_error)
         finally:
             for closable in (model_response, fallback_response):

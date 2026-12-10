@@ -631,6 +631,29 @@ def test_sync_calls_whose_total_timeout_runs_out_before_their_attempt_leave_the_
     assert isinstance(answered, litellm.ModelResponse)
 
 
+@pytest.mark.parametrize(
+    "slow_down",
+    [
+        lambda core, host, picked: core.register_plugin(_SlowPick(host, picked)),
+        lambda core, host, picked: host.lists["callbacks"].append(_SlowSetup(host)),
+    ],
+    ids=["pick", "pre_call_check"],
+)
+def test_a_sync_responses_call_whose_total_timeout_runs_out_before_its_attempt_counts_no_call(
+    make_core: MakeCore, host: ScriptedHost, slow_down: Callable[[RouterCore, ScriptedHost, Mapping[str, object]], None]
+) -> None:
+    picked: Final = deployment("g", "a")
+    core: Final = make_core(model_list=[picked])
+    slow_down(core, host, picked)
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+
+    with pytest.raises(litellm.Timeout):
+        core.responses(model="g", input="hi", total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    assert host.calls_to("responses") == []
+    assert sum(core.total_calls.values()) == 0  # pyright: ignore[reportAttributeAccessIssue]  # a public counter
+
+
 def test_a_sync_call_the_router_streams_by_default_runs_unbounded_under_a_total_timeout_keyword(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

@@ -6034,6 +6034,10 @@ class _Driver:
                 sent=stream.request,
             )
 
+    def _given_up_to_total_timeout(self, call: AttemptCall) -> BaseException:
+        self._core._endpoints.counters.retract_start(self._plan, call)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        return _total_timeout_error(self)
+
     def attempt_sync(self, step: Mapping[str, object]) -> Mapping[str, object] | BaseException:
         step = self._resolve_pods_sync(step)  # rebind-ok: see attempt
         deployment: Mapping[str, object] = as_str_mapping(step.get("deployment")) or {}  # rebind-ok: see attempt
@@ -6052,7 +6056,7 @@ class _Driver:
                 log_refused_call_sync(call, call.refused)
                 raise call.refused
             if _total_timeout_spent():
-                return _total_timeout_error(self)
+                return self._given_up_to_total_timeout(call)
             try:
                 self._core._endpoints.sync_pre_call_checks(self._plan, deployment, self._request)  # pyright: ignore[reportPrivateUsage]  # see above
             except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
@@ -6061,7 +6065,7 @@ class _Driver:
             bounded: Final = within_total_timeout(call.kwargs)
             if bounded is None:
                 io_token_refund_failure(self._core._usage, call.kwargs)  # pyright: ignore[reportPrivateUsage]  # see above
-                return _total_timeout_error(self)
+                return self._given_up_to_total_timeout(call)
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
