@@ -28,7 +28,7 @@ H3_TEXT_MODEL = "minimax/h3/text-to-video"
 H3_REFERENCE_MODEL = "minimax/h3/reference-to-video"
 H3_MAX_TEXT_MODEL = "minimax/h3-max/text-to-video"
 H3_MAX_TURBO_IMAGE_MODEL = "minimax/h3-max-turbo/image-to-video"
-H3_MAX_RECAST_MODEL = "minimax/h3-max/recast"
+H3_MAX_MODEL = "minimax/h3-max/relight"
 
 
 @pytest.mark.asyncio
@@ -425,7 +425,7 @@ class TestFalAIVideoTransformation:
         response.json.return_value = {"request_id": "abc"}
 
         video: Final = self.config.transform_video_create_response(
-            model=H3_MAX_RECAST_MODEL,
+            model=H3_MAX_MODEL,
             raw_response=response,
             logging_obj=self.logging_obj,
             custom_llm_provider="fal_ai",
@@ -433,9 +433,9 @@ class TestFalAIVideoTransformation:
         )
 
         assert video.usage == {"duration_seconds": 5.0}
-        row: Final = litellm.model_cost[f"fal_ai/{H3_MAX_RECAST_MODEL}"]
+        row: Final = litellm.model_cost[f"fal_ai/{H3_MAX_MODEL}"]
         assert default_video_cost_calculator(
-            model=H3_MAX_RECAST_MODEL,
+            model=H3_MAX_MODEL,
             duration_seconds=5.0,
             custom_llm_provider="fal_ai",
             model_info=None,

@@ -535,6 +535,7 @@ class PrometheusMetricLabels:
         UserAPIKeyLabelNames.USER_AGENT.value,
         UserAPIKeyLabelNames.MODEL_ID.value,
         UserAPIKeyLabelNames.API_PROVIDER.value,
+        UserAPIKeyLabelNames.SERVICE_TIER.value,
     ]
 
     litellm_deployment_latency_per_output_token = [

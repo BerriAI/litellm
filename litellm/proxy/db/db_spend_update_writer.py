@@ -865,12 +865,6 @@ def _iso_timestamp(value: datetime | str) -> str:
     return value.isoformat() if isinstance(value, datetime) else value
 
 
-def _ai_tool(payload: SpendLogsPayload) -> str:
-    if "ai_tool" not in payload:
-        return ""
-    return payload["ai_tool"] or ""
-
-
 class DBSpendUpdateWriter:
     """
     Module responsible for
@@ -3714,8 +3708,6 @@ class DBSpendUpdateWriter:
             return
 
         endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        user_id: Final = payload["user"]
-        ai_tool: Final = _ai_tool(payload)
         daily_transaction_key: Final = safe_dumps(
             (
                 payload["team_id"],
@@ -3725,13 +3717,9 @@ class DBSpendUpdateWriter:
                 payload["custom_llm_provider"],
                 base_daily_transaction.get("mcp_namespaced_tool_name"),
                 endpoint_str,
-                user_id,
-                ai_tool,
             )
         )
-        daily_transaction: Final = DailyTeamSpendTransaction(
-            team_id=payload["team_id"], user_id=user_id, ai_tool=ai_tool, **base_daily_transaction
-        )
+        daily_transaction: Final = DailyTeamSpendTransaction(team_id=payload["team_id"], **base_daily_transaction)
         await self.daily_team_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_org_transaction(

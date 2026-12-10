@@ -54,6 +54,7 @@ from litellm.proxy.auth.password_policy import (
     validate_passwords_bulk,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception, proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time, keeps_budget_reset
@@ -73,6 +74,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     ROLLOVER_BUDGET_FIELDS,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    check_opted_out_global_guardrails_caller_permission,
     require_caller_user_id_for_non_admin,
     semantic_cache_metadata_changed,
     user_api_key_has_admin_view,
@@ -90,6 +92,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     raise_on_lens_switch_change,
     raise_on_logging_credential_change,
     require_model_max_budget_license,
+    resolve_key_allowed_ips,
     validated_customer_key_metadata,
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
@@ -138,6 +141,7 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
     UserSearchWhere,
     UserUpdateResult,
 )
+from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest
 from litellm.types.proxy.management_endpoints.scim_v2 import (
     SCIM_DIRECTORY_METADATA_KEYS,
 )
@@ -684,6 +688,10 @@ async def new_user(
 
         if data.auto_create_key and isinstance(user_api_key_dict, UserAPIKeyAuth):
             enforce_batch_limits_are_admin_only(data, None, user_api_key_dict, "key")
+            check_opted_out_global_guardrails_caller_permission(
+                data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
+                user_api_key_dict,
+            )
             enforce_budget_throttle_metadata_is_admin_only(data, None, user_api_key_dict)
             enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
             raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
@@ -704,6 +712,10 @@ async def new_user(
         data_json = data.json()
         data_json = _update_internal_new_user_params(data_json, data)
         _validate_new_user_rollover(data_json, data.rollover_max_budget)
+        allowed_ips: Final = GenerateKeyRequest.validate_allowed_ips(data_json.get("allowed_ips"))
+        effective_allowed_ips: Final = (
+            None if data_json.get("table_name") == "user" else resolve_key_allowed_ips(allowed_ips, actor)
+        )
         # Persist the requested grants as their own row and link it, mirroring key/team creation.
         # generate_key_helper_fn only forwards object_permission_id, so without this the entitlement
         # the caller sent would be dropped on the floor.
@@ -718,9 +730,11 @@ async def new_user(
             teams = check_if_default_team_set()
         organization_ids: Final = cast(list[str] | None, data_json.pop("organizations", None))
 
+        key_params: Final = {name: value for name, value in data_json.items() if name != "allowed_ips"}
         response: Final = await generate_key_helper_fn(
             request_type="user",
-            **data_json,
+            **key_params,
+            allowed_ips=effective_allowed_ips,
             llm_router=None,
             actor=actor,
             key_writer=None,
@@ -3031,6 +3045,9 @@ async def delete_user(
     )
     if isinstance(deleted_users, str):
         raise HTTPException(status_code=500, detail={"error": deleted_users})
+    await PrismaChatStore(prisma_client).delete_for_principals(
+        user_ids=data.user_ids, key_hashes=hashed_tokens_to_delete
+    )
     return deleted_users
 
 

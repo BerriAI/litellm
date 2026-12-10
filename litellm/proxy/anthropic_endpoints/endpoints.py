@@ -55,7 +55,7 @@ from litellm.proxy.common_utils.token_count_log import answered_with_litellm_cal
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
 from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
 from litellm.proxy.litellm_pre_call_utils import (
-    forwarded_anthropic_oauth_token,
+    forwarded_request_anthropic_oauth_token,
     request_routing_metadata,
     should_auto_drop_params_for_agentic_cli,
 )
@@ -389,7 +389,7 @@ async def count_tokens(
 async def _count_tokens(
     request: Request, user_api_key_dict: UserAPIKeyAuth, litellm_call_id: str
 ) -> JSONResponse | Mapping[str, object]:
-    from litellm.proxy.proxy_server import count_request_tokens, llm_router, proxy_config
+    from litellm.proxy.proxy_server import count_request_tokens, general_settings_view, llm_router, proxy_config
 
     try:
         request_data: Final = await read_request_body(request=request)
@@ -429,7 +429,7 @@ async def _count_tokens(
             call_endpoint=True,
             messages_format="anthropic",
             litellm_call_id=litellm_call_id,
-            client_oauth_token=forwarded_anthropic_oauth_token(request.headers),
+            client_oauth_token=await forwarded_request_anthropic_oauth_token(request, general_settings_view()),
             caller=user_api_key_dict,
             request_routing=request_routing_metadata(
                 request, _COUNT_REQUEST_FIELDS.validate_python(data), user_api_key_dict

@@ -28,12 +28,14 @@ from litellm.litellm_core_utils.batch_utils import (
     job_charged_once_marker_key,
     job_to_charge_once,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, reconstruct_model_name, require_attributes
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.llms.bedrock.common_utils import get_bedrock_base_model, get_bedrock_cross_region_inference_regions
+from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
 from litellm.proxy.hooks.model_budget_shared_windows import (
     PROXY_SHARED_WINDOWS,
@@ -972,10 +974,14 @@ def budget_names_of(provider_model: str) -> tuple[str, ...]:
 
 
 def _requested_model_name(
-    metadata: Mapping[str, object], standard_logging_payload: StandardLoggingPayload
+    metadata: Mapping[str, object],
+    standard_logging_payload: StandardLoggingPayload,
+    kwargs: Mapping[str, object],
+    response_obj: object,
 ) -> str | None:
     """The model name the request was gated on: a team-scoped deployment's public name, since the router renames
-    its model group to a unique internal one, else the model group, else the deployment's model."""
+    its model group to a unique internal one, else the model group, else the deployment's model, which for a
+    FireRouter call is the model the call asked for, since the logged model is the one FireRouter served."""
     team_public_model_name: Final = _metadata_value(metadata.get("model_info"), "team_public_model_name")
     if (
         isinstance(team_public_model_name, str)
@@ -983,7 +989,23 @@ def _requested_model_name(
         and _GLOB_WILDCARD not in team_public_model_name
     ):
         return team_public_model_name
-    return standard_logging_payload.get("model_group") or standard_logging_payload.get("model")
+    called_model: Final = kwargs.get("model")
+    response_hidden_params: Final[object] = getattr(response_obj, HIDDEN_PARAMS_ATTR, None)
+    return (
+        standard_logging_payload.get("model_group")
+        or (
+            reconstruct_model_name(called_model, "fireworks_ai", metadata)
+            if isinstance(called_model, str)
+            and kwargs.get("custom_llm_provider") == "fireworks_ai"
+            and (
+                get_fireworks_served_model(response_hidden_params)
+                or get_fireworks_served_model(standard_logging_payload.get("hidden_params"))
+            )
+            is not None
+            else None
+        )
+        or standard_logging_payload.get("model")
+    )
 
 
 def _metadata_value(metadata: object, key: str) -> object | None:
@@ -1374,6 +1396,8 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         model: Final = _requested_model_name(
             metadata=_metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
             standard_logging_payload=standard_logging_payload,
+            kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
+            response_obj=response_obj,
         )
         if model is None:
             return
