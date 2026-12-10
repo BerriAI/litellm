@@ -378,6 +378,9 @@ def _last_live_usage_seconds(results: Sequence[Mapping[str, object]], event_type
     )
 
 
+_SESSION_TIME_BILLED_PROVIDERS: Final = frozenset({LlmProviders.XAI.value, LlmProviders.ZOOM_AI.value})
+
+
 def _live_session_wall_clock_seconds(litellm_logging_obj: LitellmLoggingObject | None) -> float:
     if litellm_logging_obj is None:
         return 0.0
@@ -601,7 +604,8 @@ def handle_realtime_stream_cost_calculation(
             addon_pricing_models=_transcription_addon_pricing_models(litellm_logging_obj),
             deployment_model_info=token_model_info,
         )
-        if any(r.get("type") == _TRANSCRIPTION_COMPLETED_EVENT_TYPE for r in results)
+        if custom_llm_provider != LlmProviders.ZOOM_AI.value
+        and any(r.get("type") == _TRANSCRIPTION_COMPLETED_EVENT_TYPE for r in results)
         else 0.0
     )
     translation_cost: Final = handle_realtime_translation_cost_calculation(
@@ -639,14 +643,14 @@ def handle_realtime_stream_cost_calculation(
     xai_metered: Final = (
         _xai_metered_usage(litellm_logging_obj) if custom_llm_provider == LlmProviders.XAI.value else None
     )
-    xai_audio_seconds: Final = (
+    billed_audio_seconds: Final = (
         xai_metered.audio_seconds_sent + xai_metered.audio_seconds_received
         if xai_metered is not None and xai_metered.push_to_talk
         else _live_session_wall_clock_seconds(litellm_logging_obj)
-        if custom_llm_provider == LlmProviders.XAI.value
+        if custom_llm_provider in _SESSION_TIME_BILLED_PROVIDERS
         else 0.0
     )
-    audio_duration_cost: Final = xai_audio_seconds * _first_live_model_rate(
+    audio_duration_cost: Final = billed_audio_seconds * _first_live_model_rate(
         potential_model_names,
         custom_llm_provider,
         "input_cost_per_second",

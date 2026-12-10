@@ -18,6 +18,7 @@ from litellm.constants import (
     REALTIME_CREDENTIAL_RESOLUTION_TIMEOUT_SECONDS,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
     REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
+    ZOOM_AI_VOICE_AGENT_URL,
     request_timeout,
 )
 from litellm.exceptions import BadRequestError
@@ -88,6 +89,8 @@ from ..llms.vertex_ai.realtime.transformation import (
 )
 from ..llms.vertex_ai.vertex_llm_base import VertexBase
 from ..llms.xai.realtime.handler import XAIRealtime
+from ..llms.zoom_ai.realtime.handler import ZoomAIRealtime
+from ..llms.zoom_ai.realtime.transformation import zoom_ai_think_provider
 from ..utils import client as wrapper_client
 
 if TYPE_CHECKING:
@@ -99,7 +102,7 @@ openai_live_sessions: Final = OpenAILiveSessions()
 bedrock_realtime: Final = BedrockRealtime()
 xai_realtime: Final = XAIRealtime()
 vertex_llm_base: Final = VertexBase()
-base_llm_http_handler = BaseLLMHTTPHandler()
+base_llm_http_handler: Final = BaseLLMHTTPHandler()
 _EMPTY_MODEL_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 _EMPTY_AUTH_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
@@ -174,6 +177,16 @@ def _build_litellm_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
 
 
 _GUARDRAIL_OPT_OUT_METADATA_KEYS: Final = ("user_api_key_metadata", "user_api_key_team_metadata")
+
+
+def _query_params_with_provider_model(
+    query_params: RealtimeQueryParams | None, model: str
+) -> RealtimeQueryParams | None:
+    """A client `model` becomes the provider's model name, never a proxy alias. A missing one stays missing,
+    since transcription-only sessions like OpenAI's `?intent=transcription` omit it"""
+    if query_params is None or "model" not in query_params:
+        return query_params
+    return {**query_params, "model": model}
 
 
 def _session_litellm_metadata(kwargs: Mapping[str, object]) -> Mapping[str, object]:
@@ -1000,13 +1013,7 @@ async def _arealtime(
         api_key=api_key,
     )
 
-    # If the client supplied `model` in the URL, ensure it uses the normalized
-    # provider model (no proxy aliases). If they omitted it, preserve that shape
-    # for transcription-only sessions like OpenAI's `?intent=transcription`.
-    if query_params is not None:
-        query_params = {**query_params}
-        if "model" in query_params:
-            query_params["model"] = model
+    upstream_query_params: Final = _query_params_with_provider_model(query_params, model)
 
     litellm_logging_obj: Final = logging_obj_of(raw_logging_obj)
     litellm_logging_obj.update_from_kwargs(
@@ -1073,7 +1080,7 @@ async def _arealtime(
             headers=headers,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
-            query_params=query_params,
+            query_params=upstream_query_params,
         )
     elif _custom_llm_provider in AZURE_OPENAI_AUDIO_PROVIDERS:
         api_base = dynamic_api_base or litellm_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
@@ -1099,7 +1106,7 @@ async def _arealtime(
             configured_realtime_protocol,
             model=model,
             base_model=_deployment_base_model(kwargs, _custom_llm_provider),
-            query_params=query_params,
+            query_params=upstream_query_params,
             realtime_mode=realtime_mode,
             websocket=websocket,
         )
@@ -1114,7 +1121,7 @@ async def _arealtime(
             timeout=timeout,
             logging_obj=litellm_logging_obj,
             realtime_protocol=realtime_protocol.name,
-            query_params=query_params,
+            query_params=upstream_query_params,
             realtime_mode=realtime_mode,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
@@ -1135,7 +1142,7 @@ async def _arealtime(
             api_key=api_key,
             client=None,
             timeout=timeout,
-            query_params=query_params,
+            query_params=upstream_query_params,
             realtime_mode=realtime_mode,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
@@ -1194,9 +1201,23 @@ async def _arealtime(
             api_key=api_key,
             client=None,
             timeout=timeout,
-            query_params=query_params,
+            query_params=upstream_query_params,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
+        )
+    elif _custom_llm_provider == "zoom_ai":
+        await ZoomAIRealtime(think_provider=zoom_ai_think_provider(deployment_params)).async_realtime(
+            model=model,
+            websocket=websocket,
+            logging_obj=litellm_logging_obj,
+            api_base=api_base or ZOOM_AI_VOICE_AGENT_URL,
+            api_key=dynamic_api_key,
+            client=None,
+            timeout=timeout,
+            query_params=upstream_query_params,
+            user_api_key_dict=kwargs.get("user_api_key_dict"),
+            litellm_metadata=session_litellm_metadata,
+            drop_params=drop_params,
         )
     elif _custom_llm_provider == "vertex_ai":
         vertex_credentials: Final = _vertex_credentials_of(
@@ -1257,7 +1278,7 @@ async def _arealtime(
             headers=headers,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
-            query_params=query_params,
+            query_params=upstream_query_params,
         )
     else:
         raise ValueError(f"Unsupported model: {model}")
@@ -1430,6 +1451,10 @@ async def realtime_health_check(
     elif custom_llm_provider == "xai":
         url = xai_realtime.construct_url(
             api_base=resolved_api_base or "https://api.x.ai/v1", query_params={"model": model}
+        )
+    elif custom_llm_provider == "zoom_ai":
+        url = ZoomAIRealtime().construct_url(
+            api_base=resolved_api_base or ZOOM_AI_VOICE_AGENT_URL, query_params={"model": model}
         )
     elif custom_llm_provider == "vertex_ai":
         if is_vertex_speech_to_text_model(model):

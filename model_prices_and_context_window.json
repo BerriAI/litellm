@@ -70727,6 +70727,56 @@
             "/v1/audio/transcriptions"
         ]
     },
+    "zoom_ai/voice-agent": {
+        "input_cost_per_second": 0.000416666666667,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.025/60 seconds = $0.00041667 per second of session time",
+            "original_pricing_per_minute": 0.025,
+            "pricing_tier": "Voice Agent Standard"
+        },
+        "mode": "realtime",
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "text",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text",
+            "audio"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true
+    },
+    "zoom_ai/voice-agent-byol": {
+        "input_cost_per_second": 0.0003,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.018/60 seconds = $0.00030000 per second of session time",
+            "original_pricing_per_minute": 0.018,
+            "pricing_tier": "Voice Agent Bring your own LLM"
+        },
+        "mode": "realtime",
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "text",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text",
+            "audio"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true
+    },
     "zoom_ai/whisper": {
         "input_cost_per_second": 9.667e-05,
         "litellm_provider": "zoom_ai",
