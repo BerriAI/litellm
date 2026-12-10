@@ -56,12 +56,35 @@ class BudgetTable(Table):
         )
 
 
+class TeamMembershipTable(Table):
+    def __init__(self, database: Database) -> None:
+        super().__init__("user_id", database)
+
+    async def find_unique(
+        self, where: Mapping[str, object], include: Mapping[str, object] | None = None
+    ) -> Record | None:
+        compound: Final = where.get("user_id_team_id")
+        if isinstance(compound, Mapping):
+            row: Final = self.rows.get(str(compound["user_id"]))
+            if row is not None and row.model_dump().get("team_id") == compound["team_id"]:
+                return row
+            return None
+        return await super().find_unique(where=where, include=include)
+
+    def matches(self, row: Record, where: Mapping[str, object]) -> bool:
+        compound: Final = where.get("user_id_team_id")
+        if isinstance(compound, Mapping):
+            return super().matches(row, compound)
+        return super().matches(row, where)
+
+
 class BudgetRequestDatabase(Database):
     def __init__(self) -> None:
         super().__init__()
         self.litellm_budgettable = BudgetTable("budget_id", self)
         self.litellm_organizationtable = EntityTable("organization_id", self)
         self.litellm_teamtable = EntityTable("team_id", self)
+        self.litellm_teammembership = TeamMembershipTable(self)
         self.litellm_usertable = EntityTable("user_id", self)
         self.litellm_verificationtoken = EntityTable("token", self)
         self.litellm_budgetincreaserequest = Table("request_id", self)
@@ -372,3 +395,117 @@ def test_insights_degrade_cleanly_when_lens_is_unavailable(failure: str, monkeyp
     result: Final = http.get(f"{path}/insights")
     assert result.status_code == 200, result.text
     assert result.json() == {"lens_connected": False, "insights": None}
+
+
+def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pytest.MonkeyPatch) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, app = _endpoint_client(database)
+    asyncio.run(
+        database.litellm_teammembership.create(
+            data={"user_id": "member-1", "team_id": "team-1", "spend": 90.0, "budget_id": None}
+        )
+    )
+    created_resp: Final = _file(http, "team_member", "team-1:member-1")
+    path: Final = _request_path(created_resp)
+    created: Final = created_resp.json()
+    assert created["entity_type"] == "team_member"
+    assert created["entity_id"] == "team-1:member-1"
+
+    approved: Final = http.post(f"{path}/approve", json={"new_max_budget": 175.0})
+    assert approved.status_code == 200, approved.text
+    membership_row: Final = database.litellm_teammembership.rows["member-1"].model_dump()
+    linked_budget_id: Final = _STRING.validate_python(membership_row["budget_id"])
+    assert database.litellm_budgettable.rows[linked_budget_id].model_dump()["max_budget"] == 175.0
+
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example")
+    seen_urls: list[str] = []  # mutable-ok: test capture
+
+    def lens(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(200, json={"ai_utilization_score": 82, "recommendation": "approve"})
+
+    _lens_client(app, httpx.MockTransport(lens))
+    insights: Final = http.get(f"{path}/insights")
+    assert insights.status_code == 200, insights.text
+    assert seen_urls == ["https://lens.example/lens/insights/users/member-1"]
+    assert insights.json()["lens_connected"] is True
+
+
+def test_oss_quota_enforces_ten_all_time_requests_and_enterprise_is_unlimited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    monkeypatch.setattr(proxy_server, "premium_user", False)
+    monkeypatch.delenv("LITELLM_LICENSE", raising=False)
+    for idx in range(10):
+        _entity(database, "user", f"u-{idx}")
+        resp = _file(http, "user", f"u-{idx}")
+        assert resp.status_code == 201, resp.text
+    quota_oss: Final = http.get(f"{REQUESTS}/quota")
+    assert quota_oss.status_code == 200, quota_oss.text
+    assert quota_oss.json()["is_enterprise"] is False
+    assert quota_oss.json()["limit_all_time"] == 10
+    assert quota_oss.json()["remaining"] == 0
+    assert quota_oss.json()["enterprise_required_for_unlimited"] is True
+    assert "Enterprise" in quota_oss.json()["upgrade_message"]
+
+    _entity(database, "user", "u-11")
+    blocked: Final = _file(http, "user", "u-11")
+    assert blocked.status_code == 402, blocked.text
+
+    monkeypatch.setenv("LITELLM_LICENSE", "test-enterprise-license")
+    quota_ent: Final = http.get(f"{REQUESTS}/quota")
+    assert quota_ent.status_code == 200, quota_ent.text
+    assert quota_ent.json()["is_enterprise"] is True
+    assert quota_ent.json()["limit_all_time"] is None
+    assert quota_ent.json()["remaining"] is None
+    allowed: Final = _file(http, "user", "u-11")
+    assert allowed.status_code == 201, allowed.text
+
+
+def test_on_demand_chart_png_endpoint_renders_valid_png() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, "key", "tok-chart")
+    path: Final = _request_path(_file(http, "key", "tok-chart"))
+    chart: Final = http.get(f"{path}/chart.png")
+    assert chart.status_code == 200, chart.text
+    assert chart.headers["content-type"] == "image/png"
+    assert chart.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_liteadmin_card_payload_includes_requester_key_justification_and_lens_suggestion() -> None:
+    from litellm.proxy.management_endpoints.management_v1.budget_request_notifications import (
+        build_liteadmin_card_payload,
+    )
+
+    payload: Final = build_liteadmin_card_payload(
+        request_id="req-12345678",
+        entity_type="key",
+        entity_label="eks-checkout-agent-key",
+        submitted_by="@alex.rivera",
+        justification="Peak holiday checkout traffic on EKS pods",
+        current_spend=92.5,
+        current_max_budget=100.0,
+        requested_max_budget=200.0,
+        lens_insights={
+            "ai_utilization_score": 79,
+            "recommendation": "approve",
+            "recommendation_reason": "Low avoidable waste (18%) and 42% prompt cache efficiency.",
+            "sessions": 148,
+            "avoidable_waste_pct": 18,
+            "avoidable_waste_usd": 16.65,
+            "cache_hit_pct": 42,
+            "model_mix": [{"model": "claude-sonnet-4-5", "pct": 59}],
+        },
+    )
+    rendered: Final = str(payload)
+    assert "@alex.rivera" in rendered
+    assert "eks-checkout-agent-key" in rendered
+    assert "Peak holiday checkout traffic on EKS pods" in rendered
+    assert "Lens AI Utilization: 79/100" in rendered
+    assert "Approve increase" in rendered
+

@@ -1,3 +1,4 @@
+import os
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import (
@@ -12,9 +13,10 @@ from typing import (
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
+from litellm._logging import verbose_proxy_logger
 from litellm.integrations.lens.proxy.adapter import Identity, delegated_identity
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -30,8 +32,20 @@ from litellm.types.proxy.management_endpoints.management_v1 import ListResponse
 
 from .budget_request_entities import Entity, EntityType
 from .budget_request_insights import BudgetRequestInsights, fetch_budget_request_insights, lens_http_client
+from .budget_request_notifications import (
+    DEFAULT_BUDGET_APPROVAL_MULTIPLIER,
+    DEFAULT_BUDGET_APPROVAL_THRESHOLD_PCT,
+    DailySpendPoint,
+    ModelSpendSlice,
+    UsageChartData,
+    build_liteadmin_card_payload,
+    notify_liteadmin,
+    render_usage_chart_png,
+)
 from .common import MANAGEMENT_V1_PREFIX
 from .customers import customer_actor, get_customer_hierarchy, get_user_api_key_cache, list_response, resolve
+
+OSS_MAX_ALL_TIME_BUDGET_INCREASE_REQUESTS: Final = 10
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
@@ -85,6 +99,56 @@ class BudgetIncreaseDenial(BaseModel):
 class BudgetIncreaseApproval(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    new_max_budget: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None
+
+
+class BudgetIncreaseQuota(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    is_enterprise: bool
+    enterprise_required_for_unlimited: bool = True
+    used_all_time: int
+    limit_all_time: int | None = None
+    remaining: int | None = None
+    upgrade_message: str | None = None
+
+
+def is_enterprise_budget_approval_license() -> bool:
+    try:
+        from litellm.proxy.proxy_server import premium_user
+
+        if bool(premium_user):
+            return True
+    except (ImportError, AttributeError):
+        verbose_proxy_logger.debug("proxy_server.premium_user unavailable; falling back to LITELLM_LICENSE")
+    return bool((os.getenv("LITELLM_LICENSE") or "").strip())
+
+
+async def _quota(store: CustomerHierarchyStore, *, is_enterprise: bool | None = None) -> BudgetIncreaseQuota:
+    used: Final = await _table(store).count(where={})
+    enterprise: Final = is_enterprise_budget_approval_license() if is_enterprise is None else is_enterprise
+    if enterprise:
+        return BudgetIncreaseQuota(
+            is_enterprise=True,
+            enterprise_required_for_unlimited=True,
+            used_all_time=used,
+            limit_all_time=None,
+            remaining=None,
+            upgrade_message=None,
+        )
+    remaining: Final = max(0, OSS_MAX_ALL_TIME_BUDGET_INCREASE_REQUESTS - used)
+    return BudgetIncreaseQuota(
+        is_enterprise=False,
+        enterprise_required_for_unlimited=True,
+        used_all_time=used,
+        limit_all_time=OSS_MAX_ALL_TIME_BUDGET_INCREASE_REQUESTS,
+        remaining=remaining,
+        upgrade_message=(
+            f"LiteLLM OSS includes {OSS_MAX_ALL_TIME_BUDGET_INCREASE_REQUESTS} free all-time budget approval requests "
+            f"({remaining} remaining). Upgrade to LiteLLM Enterprise for unlimited approvals."
+        ),
+    )
+
 
 class _RequestRepository(PrismaTableRepository[object]):
     table_name = "litellm_budgetincreaserequest"
@@ -108,7 +172,11 @@ async def _transaction(
 
 
 async def _submit(
-    store: CustomerHierarchyStore, body: BudgetIncreaseSubmission, submitted_by: str
+    store: CustomerHierarchyStore,
+    body: BudgetIncreaseSubmission,
+    submitted_by: str,
+    *,
+    is_enterprise: bool | None = None,
 ) -> SmartBudgetIncreaseRequest:
     db: Final = _db(store)
     entity: Final = Entity(body.entity_type, body.entity_id)
@@ -122,6 +190,9 @@ async def _submit(
     table: Final = _table(store)
     if await table.count(where={"entity_type": entity.type, "entity_id": entity.id, "status": "pending_review"}):
         raise HTTPException(409, "This entity already has a pending budget increase request")
+    quota: Final = await _quota(store, is_enterprise=is_enterprise)
+    if not quota.is_enterprise and quota.remaining == 0:
+        raise HTTPException(402, quota.upgrade_message or "OSS budget approval request limit reached")
     current: Final = await entity.load(db)
     row: Final = await table.create(
         data={
@@ -164,6 +235,7 @@ async def _decide(
     decision: _Decision,
     *,
     denial_reason: str | None = None,
+    new_max_budget: float | None = None,
     assignment: AutorouterAssignment | None = None,
     llm_router: "Router | None" = None,
 ) -> tuple[SmartBudgetIncreaseRequest, tuple[str, ...]]:
@@ -185,7 +257,8 @@ async def _decide(
     entity: Final = Entity(result.entity_type, result.entity_id)
     row: Final = await entity.load(_db(store))
     if decision == "approved":
-        await entity.approve_budget(_db(store), row, result.requested_max_budget, actor)
+        approved_cap: Final = new_max_budget if new_max_budget is not None else result.requested_max_budget
+        await entity.approve_budget(_db(store), row, approved_cap, actor)
     elif assignment is not None:
         await entity.assign_autorouter(_db(store), row, llm_router, assignment.autorouter_model)
     return result, entity.cache_keys(row)
@@ -197,6 +270,12 @@ def get_budget_request_router() -> "Router | None":
     return llm_router
 
 
+@router.get("/quota", response_model=BudgetIncreaseQuota)
+async def get_budget_increase_quota(_actor: _Actor, hierarchy: _Hierarchy) -> BudgetIncreaseQuota:
+    """Return OSS all-time request quota usage (10 free on OSS, unlimited on Enterprise)."""
+    return await _transaction(hierarchy, _quota)
+
+
 @router.post("", status_code=201, response_model=SmartBudgetIncreaseRequest)
 @management_endpoint_span_wrapper
 async def submit_budget_increase_request(
@@ -204,9 +283,16 @@ async def submit_budget_increase_request(
 ) -> SmartBudgetIncreaseRequest:
     """Submit a budget increase request. For a key, use the stored token hash as its entity ID."""
     Entity(body.entity_type, body.entity_id).authorize_submission(user_api_key_dict)
-    return await _transaction(
+    created: Final = await _transaction(
         hierarchy, lambda store: _submit(store, body, user_api_key_dict.user_id or user_api_key_dict.key_alias or "key")
     )
+    await _maybe_notify_liteadmin_for_request(
+        created,
+        key_metadata=user_api_key_dict.metadata if isinstance(user_api_key_dict.metadata, Mapping) else None,
+        team_metadata=user_api_key_dict.team_metadata if isinstance(user_api_key_dict.team_metadata, Mapping) else None,
+        entity_label=user_api_key_dict.key_alias or created.entity_id,
+    )
+    return created
 
 
 @router.get("", response_model=ListResponse[SmartBudgetIncreaseRequest])
@@ -239,7 +325,10 @@ async def approve_budget_increase_request(
     body: Annotated[BudgetIncreaseApproval | None, Body()] = None,
 ) -> SmartBudgetIncreaseRequest:
     """Approve a pending request and raise its entity's budget cap as a proxy admin."""
-    result, keys = await _transaction(hierarchy, lambda store: _decide(store, request_id, actor, "approved"))
+    approved_cap: Final = body.new_max_budget if body is not None else None
+    result, keys = await _transaction(
+        hierarchy, lambda store: _decide(store, request_id, actor, "approved", new_max_budget=approved_cap)
+    )
     await evict_and_broadcast(keys, cache)
     return result
 
@@ -287,3 +376,133 @@ async def get_budget_increase_insights(
     """Read Lens insights for the entity on this request as a proxy admin."""
     result: Final = await _transaction(hierarchy, lambda store: _get(store, request_id))
     return await fetch_budget_request_insights(Entity(result.entity_type, result.entity_id), identity, client)
+
+
+@router.get("/{request_id}/chart.png")
+async def get_budget_increase_chart(
+    request_id: str,
+    _actor: _Actor,
+    hierarchy: _Hierarchy,
+) -> Response:
+    """Render an on-demand usage chart PNG for the request without persisting blobs in Postgres."""
+    result: Final = await _transaction(hierarchy, lambda store: _get(store, request_id))
+    chart_png: Final = render_usage_chart_png(
+        UsageChartData(
+            entity_label=f"{result.entity_type}:{result.entity_id[:16]}",
+            current_spend=result.current_spend or 0.0,
+            current_max_budget=result.current_max_budget or result.requested_max_budget,
+        )
+    )
+    return Response(content=chart_png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+def _resolve_approver_channel(
+    key_metadata: Mapping[str, object] | None,
+    team_metadata: Mapping[str, object] | None,
+) -> str | None:
+    for meta in (key_metadata or {}, team_metadata or {}):
+        for field in ("budget_approval_slack_target", "team_lead_slack_id"):
+            raw = meta.get(field)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return None
+
+
+async def _maybe_notify_liteadmin_for_request(
+    req: SmartBudgetIncreaseRequest,
+    *,
+    key_metadata: Mapping[str, object] | None,
+    team_metadata: Mapping[str, object] | None,
+    entity_label: str,
+    lens_insights: object = None,
+    daily_points: tuple[DailySpendPoint, ...] = (),
+    model_slices: tuple[ModelSpendSlice, ...] = (),
+    http_client: httpx.AsyncClient | None = None,
+) -> bool:
+    channel: Final = _resolve_approver_channel(key_metadata, team_metadata)
+    if channel is None:
+        return False
+    current_spend: Final = req.current_spend or 0.0
+    current_cap: Final = req.current_max_budget or req.requested_max_budget
+    chart_png: Final = render_usage_chart_png(
+        UsageChartData(
+            entity_label=entity_label,
+            current_spend=current_spend,
+            current_max_budget=current_cap,
+            daily_points=daily_points,
+            model_slices=model_slices,
+        )
+    )
+    card: Final = build_liteadmin_card_payload(
+        request_id=req.request_id,
+        entity_type=req.entity_type,
+        entity_label=entity_label,
+        submitted_by=req.submitted_by,
+        justification=req.justification,
+        current_spend=current_spend,
+        current_max_budget=current_cap,
+        requested_max_budget=req.requested_max_budget,
+        lens_insights=lens_insights if isinstance(lens_insights, Mapping) else None,
+    )
+    return await notify_liteadmin(
+        channel=channel,
+        request_id=req.request_id,
+        payload=card,
+        chart_png=chart_png,
+        http_client=http_client,
+    )
+
+
+async def maybe_trigger_key_budget_threshold(
+    valid_token: UserAPIKeyAuth,
+    *,
+    hierarchy: CustomerHierarchy,
+    http_client: httpx.AsyncClient | None = None,
+) -> SmartBudgetIncreaseRequest | None:
+    """Auto-open a pending budget increase request when a virtual key reaches 90% of its cap."""
+    if valid_token.max_budget is None or valid_token.max_budget <= 0 or valid_token.spend is None:
+        return None
+    key_meta: Final = valid_token.metadata if isinstance(valid_token.metadata, Mapping) else {}
+    team_meta: Final = valid_token.team_metadata if isinstance(valid_token.team_metadata, Mapping) else {}
+    channel: Final = _resolve_approver_channel(key_meta, team_meta)
+    if channel is None and not key_meta.get("budget_approval_enabled") and not team_meta.get("budget_approval_enabled"):
+        return None
+    threshold_raw: Final = key_meta.get("budget_approval_threshold_pct") or team_meta.get("budget_approval_threshold_pct")
+    threshold_pct: Final = (
+        max(1, min(100, int(threshold_raw)))
+        if isinstance(threshold_raw, int) and not isinstance(threshold_raw, bool)
+        else DEFAULT_BUDGET_APPROVAL_THRESHOLD_PCT
+    )
+    if valid_token.spend < valid_token.max_budget * (threshold_pct / 100.0):
+        return None
+    justification_raw: Final = key_meta.get("budget_approval_justification") or team_meta.get(
+        "budget_approval_justification"
+    )
+    justification: Final = (
+        justification_raw.strip()
+        if isinstance(justification_raw, str) and justification_raw.strip()
+        else f"Auto-triggered at {threshold_pct}% of virtual-key budget cap"
+    )
+    submission: Final = BudgetIncreaseSubmission(
+        entity_type="key",
+        entity_id=valid_token.token,
+        requested_max_budget=round(valid_token.max_budget * DEFAULT_BUDGET_APPROVAL_MULTIPLIER, 6),
+        justification=justification,
+        current_max_budget=valid_token.max_budget,
+        current_spend=valid_token.spend,
+    )
+    try:
+        created: Final = await _transaction(
+            hierarchy,
+            lambda store: _submit(store, submission, valid_token.user_id or valid_token.key_alias or "key"),
+        )
+    except HTTPException:
+        return None
+    await _maybe_notify_liteadmin_for_request(
+        created,
+        key_metadata=key_meta,
+        team_metadata=team_meta,
+        entity_label=valid_token.key_alias or valid_token.token[:12],
+        http_client=http_client,
+    )
+    return created

@@ -7119,6 +7119,35 @@ def _budget_exceeded_throttle_pct(valid_token: UserAPIKeyAuth) -> float | None:
     return pct if pct is not None and should_throttle_budget_exceeded(valid_token) else None
 
 
+def _maybe_schedule_budget_approval_threshold_check(*, valid_token: UserAPIKeyAuth) -> None:
+    if valid_token.max_budget is None or valid_token.max_budget <= 0 or valid_token.spend is None:
+        return
+    key_meta: Final = valid_token.metadata if isinstance(valid_token.metadata, dict) else {}
+    team_meta: Final = valid_token.team_metadata if isinstance(valid_token.team_metadata, dict) else {}
+    has_config: Final = any(
+        bool(meta.get(field))
+        for meta in (key_meta, team_meta)
+        for field in ("budget_approval_slack_target", "team_lead_slack_id", "budget_approval_enabled")
+    )
+    if not has_config:
+        return
+    if valid_token.spend < valid_token.max_budget * 0.9:
+        return
+
+    async def _run() -> None:
+        from litellm.proxy.management_endpoints.management_v1.budget_increase_requests import (
+            maybe_trigger_key_budget_threshold,
+        )
+        from litellm.proxy.management_endpoints.management_v1.customers import get_customer_hierarchy
+
+        try:
+            await maybe_trigger_key_budget_threshold(valid_token, hierarchy=get_customer_hierarchy())
+        except Exception as exc:  # noqa: BLE001  # background threshold task must never fail auth checks
+            verbose_proxy_logger.debug("budget_increase_requests: auto-threshold trigger failed: %s", exc)
+
+    asyncio.create_task(_run())
+
+
 async def virtual_key_max_budget_check(
     valid_token: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
@@ -7147,6 +7176,9 @@ async def virtual_key_max_budget_check(
             valid_token=valid_token.model_copy(update={"spend": spend}),
             proxy_logging_obj=proxy_logging_obj,
             user_obj=user_obj,
+        )
+        _maybe_schedule_budget_approval_threshold_check(
+            valid_token=valid_token.model_copy(update={"spend": spend}),
         )
         if percentage_alert is None:
             call_info: Final = CallInfo(

@@ -15,11 +15,17 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # legacy client factory has untyped options
 )
 
-from .budget_request_entities import Entity
+from .budget_request_entities import Entity, parse_team_member_id
 
 _TIMEOUT: Final = 3.0
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue, config=ConfigDict(allow_inf_nan=False))
-_PLURAL: Final = {"user": "users", "team": "teams", "organization": "organizations", "key": "keys"}
+_PLURAL: Final = {
+    "user": "users",
+    "team": "teams",
+    "team_member": "users",
+    "organization": "organizations",
+    "key": "keys",
+}
 
 
 class BudgetRequestInsights(BaseModel):
@@ -53,7 +59,8 @@ async def fetch_budget_request_insights(
             return BudgetRequestInsights()
         if url.query or url.fragment or entity.id in (".", ".."):
             return BudgetRequestInsights()
-        endpoint: Final = f"{base}/lens/insights/{_PLURAL[entity.type]}/{quote(entity.id, safe='')}"
+        lens_entity_id: Final = parse_team_member_id(entity.id)[1] if entity.type == "team_member" else entity.id
+        endpoint: Final = f"{base}/lens/insights/{_PLURAL[entity.type]}/{quote(lens_entity_id, safe='')}"
         async with (
             asyncio.timeout(_TIMEOUT),
             client.stream("GET", endpoint, headers=_headers(base, identity), follow_redirects=False) as response,
