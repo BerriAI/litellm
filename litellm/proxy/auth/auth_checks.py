@@ -1332,18 +1332,21 @@ def _router_groups_serving(model: str, llm_router: Router | None) -> tuple[str, 
     )
 
 
-async def _token_can_call_a_group_serving(
-    model: str,
-    llm_router: Router | None,
-    group_allowed: Callable[[str], Awaitable[None]],
-) -> bool:
-    for group in _router_groups_serving(model, llm_router):
+async def _any_candidate_allowed(
+    candidates: tuple[str, ...],
+    check: Callable[[str], Awaitable[None]],
+) -> None:
+    first_error: ProxyException | None = None
+    for candidate in candidates:
         try:
-            await group_allowed(group)
-        except ProxyException:
+            await check(candidate)
+        except ProxyException as exc:
+            if first_error is None:
+                first_error = exc
             continue
-        return True
-    return False
+        return
+    if first_error is not None:
+        raise first_error
 
 
 async def _check_advisor_models_access(
@@ -1365,8 +1368,10 @@ async def _check_advisor_models_access(
         else valid_token
     )
 
-    async def advisor_name_allowed(name: str) -> None:
+    async def key_allows(name: str) -> None:
         await can_key_call_resolved_model(model=name, llm_model_list=None, valid_token=token, llm_router=llm_router)
+
+    async def agent_allows(name: str) -> None:
         await can_agent_call_model(
             model=name,
             valid_token=token,
@@ -1375,18 +1380,17 @@ async def _check_advisor_models_access(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
-        if (
-            team_object is None
-            and user_object is not None
-            and not (_is_dashboard_session(token) and personal_key_team_model_access_applies(token))
-        ):
-            await can_user_call_model(
-                model=name,
-                llm_router=llm_router,
-                user_object=user_object,
-                key_model_aliases=None,
-            )
-        if end_user_object is not None and end_user_object.models:
+
+    async def user_allows(name: str) -> None:
+        await can_user_call_model(
+            model=name,
+            llm_router=llm_router,
+            user_object=user_object,
+            key_model_aliases=None,
+        )
+
+    async def customer_allows(name: str) -> None:
+        if end_user_object is not None:
             can_customer_access_model(
                 model=name, end_user_object=end_user_object, llm_router=llm_router, valid_token=token
             )
@@ -1396,16 +1400,26 @@ async def _check_advisor_models_access(
         return
     registry: Final = llm_router.registry() if llm_router is not None else None
     group_names: Final = registry.names(kind="group_set") if registry is not None else frozenset[str]()
+    check_user: Final = (
+        team_object is None
+        and user_object is not None
+        and not (_is_dashboard_session(token) and personal_key_team_model_access_applies(token))
+    )
+    check_customer: Final = end_user_object is not None and bool(end_user_object.models)
     alias_guard: Final = _IGNORE_GLOBAL_AND_ROUTER_ALIASES.set(True)
     try:
         for advisor_model in advisor_models:
-            try:
-                await advisor_name_allowed(advisor_model)
-            except ProxyException:
-                if advisor_model in group_names or not await _token_can_call_a_group_serving(
-                    advisor_model, llm_router, advisor_name_allowed
-                ):
-                    raise
+            candidates: Final = (
+                (advisor_model,)
+                if advisor_model in group_names
+                else (advisor_model, *_router_groups_serving(advisor_model, llm_router))
+            )
+            await _any_candidate_allowed(candidates, key_allows)
+            await _any_candidate_allowed(candidates, agent_allows)
+            if check_user:
+                await _any_candidate_allowed(candidates, user_allows)
+            if check_customer:
+                await _any_candidate_allowed(candidates, customer_allows)
     finally:
         _IGNORE_GLOBAL_AND_ROUTER_ALIASES.reset(alias_guard)
 
