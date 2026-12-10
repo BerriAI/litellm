@@ -750,6 +750,8 @@ _AGENT_PRICE: Final[TypeAdapter[float]] = TypeAdapter(Annotated[NonNegativeFloat
 _DECODED_BODY: Final = TypeAdapter(object)
 _LoggedResponse = TypeVar("_LoggedResponse")
 _LoggedMessages = TypeVar("_LoggedMessages")
+_Isolated = TypeVar("_Isolated")
+_NO_REQUEST_SNAPSHOT: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -950,11 +952,11 @@ def _reads_messages_before_masking(callback: object, call_type: str) -> bool:
     return isinstance(callback, CustomLogger) and callback.reads_messages_before_masking(call_type) is True
 
 
-def _isolated_logging_payload(payload: StandardLoggingPayload | None) -> StandardLoggingPayload | None:
+def _isolated_copy(value: _Isolated) -> _Isolated:
     try:
-        return copy.deepcopy(payload)
+        return copy.deepcopy(value)
     except Exception:  # noqa: BLE001  # SDK metadata can hold values deepcopy rejects, such as a lock
-        return None if payload is None else payload.copy()
+        return copy.copy(value)
 
 
 def _log_prepare_callbacks(callbacks: Iterable[object], call_type: str) -> tuple[object, ...]:
@@ -1058,6 +1060,15 @@ async def _deliver_attempt_ended(
 class _LogHookRun:
     details: dict[str, object]  # mutable-ok: legacy logging hooks take and return the live call details
     result: object
+
+
+@dataclass(frozen=True, slots=True)
+class _HeldSyncSuccess:
+    result: object
+    start_time: datetime.datetime
+    end_time: datetime.datetime
+    cache_hit: bool | None
+    request_snapshot: Mapping[str, object]
 
 
 @dataclass(slots=True, eq=False)
@@ -1408,7 +1419,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
         self._sync_success_scheduled: bool = False
-        self._held_sync_success: tuple[object, datetime.datetime, datetime.datetime, bool | None] | None = None
+        self._held_sync_success: _HeldSyncSuccess | None = None
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
         self._stream_failure_claimed: bool = False
         self._stream_success_refused: bool = False
@@ -4736,7 +4747,25 @@ class Logging(LiteLLMLoggingBaseClass):
                     cache_hit=cache_hit,
                     for_async_request=for_async_request,
                     ends_stream=False,
+                    request_snapshot=_NO_REQUEST_SNAPSHOT,
                     **kwargs,
+                )
+        finally:
+            self._restore_correlation_context()
+
+    def _held_success_handler(
+        self, held: _HeldSyncSuccess, standard_logging_object: StandardLoggingPayload | None
+    ) -> None:
+        try:
+            with post_response_phase(), outside_mirrored_call(), self._parent_otel_span_anchored():
+                self._success_handler_body(
+                    result=held.result,
+                    start_time=held.start_time,
+                    end_time=held.end_time,
+                    cache_hit=held.cache_hit,
+                    for_async_request=True,
+                    request_snapshot=held.request_snapshot,
+                    standard_logging_object=standard_logging_object,
                 )
         finally:
             self._restore_correlation_context()
@@ -4762,6 +4791,7 @@ class Logging(LiteLLMLoggingBaseClass):
         cache_hit: bool | None = None,
         for_async_request: bool = False,
         ends_stream: bool = False,
+        request_snapshot: Mapping[str, object] = _NO_REQUEST_SNAPSHOT,
         **kwargs: Any,  # kwargs-ok: forwarded from success_handler
     ) -> None:
         verbose_logger.debug("Logging Details LiteLLM-Success Call: Cache_hit=%s", cache_hit)
@@ -4848,9 +4878,13 @@ class Logging(LiteLLMLoggingBaseClass):
                 self.model_call_details
                 if not for_async_request
                 else (
-                    dict(self.model_call_details)
+                    {**self.model_call_details, **request_snapshot}
                     if isolated_logging_payload is None
-                    else {**self.model_call_details, "standard_logging_object": isolated_logging_payload}
+                    else {
+                        **self.model_call_details,
+                        **request_snapshot,
+                        "standard_logging_object": isolated_logging_payload,
+                    }
                 )
             )
             callbacks: Final = self.get_combined_callback_list(
@@ -5532,6 +5566,7 @@ class Logging(LiteLLMLoggingBaseClass):
             self._get_completed_success_callbacks(asynchronous=True) if not self.stream else callbacks
         )
 
+        self._snapshot_held_sync_success()
         result = _REDACTED_RESULT.validate_python(
             redact_message_input_output_from_logging(
                 model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
@@ -6399,7 +6434,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if self._should_run_sync_callbacks_for_async_calls() is False:
             return
         if self._sync_success_waits_for_async_log_prepare():
-            self._held_sync_success = (result, start_time, end_time, cache_hit)
+            self._held_sync_success = _HeldSyncSuccess(result, start_time, end_time, cache_hit, _NO_REQUEST_SNAPSHOT)
             return
         if not self.claim_sync_success_log():
             return
@@ -6423,44 +6458,37 @@ class Logging(LiteLLMLoggingBaseClass):
             and any(_reads_messages_before_masking(callback, self.call_type) for callback in async_callbacks)
         )
 
+    def _snapshot_held_sync_success(self) -> None:
+        held: Final = self._held_sync_success
+        if held is None:
+            return
+        self._held_sync_success = _HeldSyncSuccess(
+            result=_isolated_copy(held.result),
+            start_time=held.start_time,
+            end_time=held.end_time,
+            cache_hit=held.cache_hit,
+            request_snapshot=(
+                MappingProxyType({"messages": _isolated_copy(self._model_call_details_view["messages"])})
+                if "messages" in self._model_call_details_view
+                else _NO_REQUEST_SNAPSHOT
+            ),
+        )
+
     def release_held_sync_success(self) -> None:
         held: Final = self._held_sync_success
         self._held_sync_success = None
         if held is None or not self.claim_sync_success_log():
             return
-        self._submit_held_sync_success(
-            *held,
-            standard_logging_object=_isolated_logging_payload(self.model_call_details.get("standard_logging_object")),
-        )
+        payload: Final[StandardLoggingPayload | None] = self.model_call_details.get("standard_logging_object")
+        self._submit_held_sync_success(held, _isolated_copy(payload))
 
     def _submit_held_sync_success(
-        self,
-        result: object,
-        start_time: datetime.datetime,
-        end_time: datetime.datetime,
-        cache_hit: bool | None,
-        standard_logging_object: StandardLoggingPayload | None,
+        self, held: _HeldSyncSuccess, standard_logging_object: StandardLoggingPayload | None
     ) -> None:
         try:
-            executor.submit(
-                self.success_handler,
-                result,
-                start_time,
-                end_time,
-                cache_hit,
-                for_async_request=True,
-                standard_logging_object=standard_logging_object,
-            )
+            executor.submit(self._held_success_handler, held, standard_logging_object)
         except RuntimeError:
-            copy_context().run(
-                self.success_handler,
-                result,
-                start_time,
-                end_time,
-                cache_hit,
-                for_async_request=True,
-                standard_logging_object=standard_logging_object,
-            )
+            copy_context().run(self._held_success_handler, held, standard_logging_object)
 
     def handle_sync_cache_hit_success_callbacks(
         self,

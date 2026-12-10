@@ -5469,6 +5469,83 @@ async def test_a_held_sync_log_and_the_async_log_both_arrive_when_request_metada
     assert not async_logged.empty()
 
 
+@pytest.mark.asyncio
+async def test_a_held_sync_log_runs_its_logging_hooks_on_the_request_before_an_async_masking_hook_rewrote_it() -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    hook_saw: Final[queue.Queue[tuple[tuple[object, ...], object]]] = queue.Queue()
+    sync_logged: Final[queue.Queue[tuple[object, ...]]] = queue.Queue()
+
+    def response_text(result: object) -> object:
+        return ModelResponse.model_validate(result).choices[0].model_dump()["message"]["content"]
+
+    class MaskingGuardrail(CustomGuardrail):
+        def logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            for message in TypeAdapter(list[object]).validate_python(kwargs["messages"]):
+                if isinstance(message, dict):
+                    message["content"] = "<MASKED>"
+            if isinstance(result, ModelResponse):
+                result.choices[0].message.content = "<MASKED>"  # pyright: ignore[reportAttributeAccessIssue]  # non-streaming choice
+            return kwargs, result
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return self.logging_hook(kwargs, result, call_type)
+
+    class ReadsBeforeMasking(CustomLogger):
+        def reads_messages_before_masking(self, call_type: str) -> bool:
+            return True
+
+    class SyncHookLogger(CustomLogger):
+        def logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            hook_saw.put_nowait((_logged_contents(kwargs), response_text(result)))
+            return kwargs, result
+
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            sync_logged.put_nowait(_logged_contents(kwargs))
+
+    masking: Final = MaskingGuardrail(guardrail_name="mask", default_on=True, event_hook=GuardrailEventHooks.logging_only)
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "my email is jane.doe@example.com"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="sync-hook-before-mask",
+        function_id="sync-hook-before-mask",
+        dynamic_success_callbacks=[SyncHookLogger(), masking],
+        dynamic_async_success_callbacks=[masking, ReadsBeforeMasking()],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}]
+    )
+
+    logging_obj.handle_sync_success_callbacks_for_async_calls(result=response, start_time=start, end_time=start)
+    await logging_obj.async_success_handler(result=response, start_time=start, end_time=start)
+
+    assert await asyncio.to_thread(sync_logged.get, timeout=10) == ("<MASKED>",)
+    assert hook_saw.get_nowait() == (("my email is jane.doe@example.com",), "ok")
+
+
 _EXITS_RIGHT_AFTER_ACOMPLETION: Final = """
 import asyncio
 
