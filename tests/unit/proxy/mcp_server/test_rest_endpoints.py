@@ -15,6 +15,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Response
 from mcp.types import CallToolResult, TextContent, Tool
+from pydantic import TypeAdapter
 from starlette.requests import Request
 
 import litellm
@@ -22,6 +23,7 @@ from litellm.constants import MCP_TOOL_LISTING_TIMEOUT
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
+    LiteLLM_ObjectPermissionTable,
     NewMCPServerRequest,
     UpdateMCPServerRequest,
     UserAPIKeyAuth,
@@ -56,6 +58,9 @@ def _rendered_log_message(call):
     message = str(call.args[0])
     values = call.args[1:]
     return message % values if values else message
+
+
+_ERROR_DETAIL: Final = TypeAdapter(dict[str, object])
 
 
 def _build_request(
@@ -5122,7 +5127,7 @@ class TestClientAllowlistOnRestRoutes:
         with_callback: Final = await rejection()
 
         assert (with_callback.status_code, with_callback.detail) == (403, without_callback.detail)
-        assert "mcp_allowed_clients" in with_callback.detail["details"]
+        assert "mcp_allowed_clients" in str(_ERROR_DETAIL.validate_python(with_callback.detail)["details"])
         assert without_callback.headers is None
         assert with_callback.headers == {"x-callback-trace": "trace-1"}
 
@@ -5324,11 +5329,11 @@ async def test_rest_tool_call_sets_callback_response_headers_without_changing_th
 
     auth: Final = UserAPIKeyAuth(
         api_key="sk-traced",
-        object_permission={
-            "object_permission_id": "traced",
-            "mcp_servers": ["traced"],
-            "mcp_tool_search_enabled": virtual,
-        },
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="traced",
+            mcp_servers=["traced"],
+            mcp_tool_search_enabled=virtual,
+        ),
     )
     managed: Final = MCPServer(
         server_id="traced",
@@ -5341,7 +5346,7 @@ async def test_rest_tool_call_sets_callback_response_headers_without_changing_th
     global_mcp_tool_registry.register_tool(
         name="traced-echo", description="Echo", input_schema={"type": "object"}, handler=echo
     )
-    payload: Final = {
+    payload: Final[dict[str, object]] = {
         "server_id": "traced",
         "name": "mcp_tool_call" if virtual else "traced-echo",
         "arguments": {"tool_name": "traced-echo", "arguments": {}} if virtual else {},
@@ -5421,7 +5426,9 @@ async def test_failed_rest_tool_call_gives_the_headers_callback_the_request_data
                 Response(),
                 user_api_key_dict=UserAPIKeyAuth(
                     api_key="sk-failing",
-                    object_permission={"object_permission_id": "failing", "mcp_servers": ["failing"]},
+                    object_permission=LiteLLM_ObjectPermissionTable(
+                        object_permission_id="failing", mcp_servers=["failing"]
+                    ),
                 ),
             )
     finally:
@@ -5480,7 +5487,7 @@ async def test_rest_tool_call_drops_unsafe_and_unencodable_callback_response_hea
         response,
         user_api_key_dict=UserAPIKeyAuth(
             api_key="sk-filtered",
-            object_permission={"object_permission_id": "filtered", "mcp_servers": ["filtered"]},
+            object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="filtered", mcp_servers=["filtered"]),
         ),
     )
     try:
@@ -5490,7 +5497,10 @@ async def test_rest_tool_call_drops_unsafe_and_unencodable_callback_response_hea
         else:
             with pytest.raises(HTTPException) as error:
                 await call
-            assert (error.value.status_code, error.value.detail["error"]) == (400, "missing_parameter")
+            assert (error.value.status_code, _ERROR_DETAIL.validate_python(error.value.detail)["error"]) == (
+                400,
+                "missing_parameter",
+            )
             assert error.value.headers == {"x-callback-trace": "café-1"}
     finally:
         global_mcp_tool_registry.unregister_tools_with_prefix("filtered-")

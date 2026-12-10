@@ -1419,7 +1419,7 @@ if MCP_AVAILABLE:
 
         async def callback_headers(result: object) -> Mapping[str, str]:
             headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
-                data=processor.data,  # pyright: ignore[reportUnknownMemberType]  # the processor holds a bare dict
+                data=processor.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the processor holds a bare dict
                 user_api_key_dict=user_api_key_dict,
                 response=result,
                 request_headers=dict(request.headers),
