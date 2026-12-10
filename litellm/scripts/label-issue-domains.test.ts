@@ -200,9 +200,10 @@ describe("readConfig", () => {
 });
 
 describe("the prompt", () => {
-  test("describes exactly the domains in the label manifest", async () => {
+  test("describes exactly the domains and the priorities in the label manifest", async () => {
     const prompt = await Bun.file(`${import.meta.dir}/../../.github/prompts/issue-domain.md`).text();
-    const described = [...prompt.matchAll(/^- `([a-z-]+)`:/gm)].map((match) => match[1]);
-    expect(described.toSorted()).toEqual(Object.keys(MANIFEST.domain).toSorted());
+    const described = [...prompt.matchAll(/^- `([a-z0-9-]+)`:/gm)].map((match) => match[1]);
+    const allowed = [...Object.keys(MANIFEST.domain), ...Object.keys(MANIFEST.priority)];
+    expect(described.toSorted()).toEqual(allowed.toSorted());
   });
 });

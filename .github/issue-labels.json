@@ -33,10 +33,10 @@
     "question": { "color": "5319E7", "description": "A local setup problem with nothing yet shown broken in our code" }
   },
   "priority": {
-    "p0": { "color": "B60205", "description": "We broke it or it is bleeding: regression, leak, endpoint down, wrong cache hit, security, data loss" },
-    "p1": { "color": "D93F0B", "description": "A supported path does the wrong thing and there is no real way around it" },
-    "p2": { "color": "FBCA04", "description": "Broken, but a workaround keeps the feature working or only a corner case hits it" },
-    "p3": { "color": "C5DEF5", "description": "Nothing is broken: a feature, a question, a docs gap, cosmetics" }
+    "p0": { "color": "B60205", "description": "Outage or damage, no workaround: proxy cannot start, most requests fail, auth broken, data loss" },
+    "p1": { "color": "D93F0B", "description": "A major feature is fully broken with no workaround, or a p0 failure that has a workaround" },
+    "p2": { "color": "FBCA04", "description": "A partial bug: a smaller provider, one param, a corner case, or anything with a workaround" },
+    "p3": { "color": "C5DEF5", "description": "Nothing is broken: a feature request, a question, a docs gap, or a cosmetic issue" }
   },
   "lift": {
     "small": { "color": "BFD4F2", "description": "At most half a day: one file, reproduction included, clear fix" },
