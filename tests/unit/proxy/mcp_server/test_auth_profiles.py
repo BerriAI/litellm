@@ -197,6 +197,107 @@ def test_every_missing_credential_is_named() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "token_url",
+    [
+        "https://issuer",
+        "https://issuer.example/token",
+        "https://idp.example/oauth/token?tenant=acme",
+        "HTTPS://ISSUER.EXAMPLE/token",
+        "http://localhost:8080/token",
+        "http://127.0.0.1:8080/token",
+        "http://[::1]:8080/token",
+        "http://idp.internal:8443/oauth/token",
+    ],
+    ids=[
+        "single-label",
+        "public-https",
+        "with-query",
+        "uppercase-scheme",
+        "localhost",
+        "ipv4-loopback",
+        "ipv6-loopback",
+        "intranet-http",
+    ],
+)
+def test_oauth_profile_accepts_absolute_http_and_https_token_urls(token_url: str) -> None:
+    profiles: Final = parse_auth_profiles(
+        "tickets",
+        [
+            {
+                "id": "build",
+                "auth_type": "oauth2",
+                "oauth2_flow": "client_credentials",
+                "client_id": "id",
+                "client_secret": "secret",
+                "token_url": token_url,
+            }
+        ],
+    )
+    assert isinstance(profiles, tuple)
+    assert profile_credentials_error("tickets", profiles) is None
+
+
+@pytest.mark.parametrize(
+    "token_url",
+    [
+        "/oauth/token",
+        "issuer.example/token",
+        "ftp://issuer.example/token",
+        "file:///etc/passwd",
+        "https://",
+        "http:///token",
+        "   ",
+        "https://issuer.example/token ",
+        "https://issuer.example/my token",
+        "https://issuer.example/token#frag",
+        "https://issuer.example/token#",
+        "https://alice@issuer.example/token",
+        "https://" + "alice" + ":" + "placeholder" + "@issuer.example/token",
+        "https://issuer.example\\evil/token",
+        "https://[invalid",
+        "https://issuer.example:99999/token",
+    ],
+    ids=[
+        "relative-path",
+        "schemeless",
+        "ftp-scheme",
+        "file-scheme",
+        "missing-host",
+        "triple-slash",
+        "whitespace-only",
+        "trailing-whitespace",
+        "internal-whitespace",
+        "fragment",
+        "empty-fragment",
+        "embedded-username",
+        "embedded-userinfo",
+        "backslash-in-host",
+        "invalid-ipv6",
+        "invalid-port",
+    ],
+)
+def test_oauth_profile_rejects_invalid_token_url_without_echoing_value(token_url: str) -> None:
+    profiles: Final = parse_auth_profiles(
+        "tickets",
+        [
+            {
+                "id": "build",
+                "auth_type": "oauth2",
+                "oauth2_flow": "client_credentials",
+                "client_id": "id",
+                "client_secret": "secret",
+                "token_url": token_url,
+            }
+        ],
+    )
+    assert isinstance(profiles, tuple)
+    assert profile_credentials_error("tickets", profiles) == InvalidAuthProfiles(
+        "Profile 'build' of MCP server 'tickets' has an invalid token_url; "
+        "expected an http:// or https:// URL without embedded credentials or a fragment"
+    )
+
+
 def _profile_digest(*profiles: Mapping[str, str]) -> str:
     parsed: Final = parse_auth_profiles("tickets", profiles)
     assert isinstance(parsed, tuple)
