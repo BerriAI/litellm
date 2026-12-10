@@ -347,23 +347,38 @@ def _pinned_deployment(
     )
 
 
+def _inherited_tags_of_request(request_kwargs: _RequestKwargsLike, metadata: Mapping[str, object]) -> object:
+    if "inherited_tags" in metadata:
+        return metadata["inherited_tags"]
+    return next(
+        (
+            other["inherited_tags"]
+            for name in ("metadata", "litellm_metadata")
+            if isinstance(other := request_kwargs.get(name), Mapping) and "inherited_tags" in other
+        ),
+        None,
+    )
+
+
 def _pin_meets_inherited_policy(
     pinned: _DeploymentLike,
-    excluded_set: frozenset[str],
-    required_set: frozenset[str],
-    inherited_excluded_set: frozenset[str] | None,
-    inherited_required_set: frozenset[str] | None,
-    inherited_positive_tags: Sequence[str],
+    inherited_tags: object,
+    routing_prefix: str,
     request_positive_tags: Sequence[str],
     match_any: bool,
 ) -> bool:
-    if not _trusted_only_pool((pinned,), excluded_set, required_set, inherited_excluded_set, inherited_required_set):
+    inherited_required, inherited_excluded, inherited_positive = _inherited_constraint_sets(
+        inherited_tags, routing_prefix
+    )
+    if inherited_required is None or inherited_excluded is None:
+        return True
+    if not _require_all_tags(_exclude_deployments((pinned,), inherited_excluded), inherited_required):
         return False
-    if not inherited_positive_tags:
+    if not inherited_positive:
         return True
     pinned_tags: Final = pinned.get("litellm_params", MappingProxyType({})).get("tags") or ()
     return is_valid_deployment_tag(
-        pinned_tags, request_positive_tags if match_any else inherited_positive_tags, match_any
+        pinned_tags, (*request_positive_tags, *inherited_positive) if match_any else inherited_positive, match_any
     )
 
 
@@ -663,21 +678,14 @@ async def get_deployments_for_tag(
         required_tags, positive_tags, excluded_patterns = _split_tags(
             _tags_that_route(request_tags or (), metadata, routing_prefix)
         )
-        inherited_required_set, inherited_excluded_set, inherited_positive_tags = _inherited_constraint_sets(
+        inherited_required_set, inherited_excluded_set, _ = _inherited_constraint_sets(
             metadata.get("inherited_tags"), routing_prefix
         )
 
         excluded_set: Final = frozenset(excluded_patterns)
         required_set: Final = frozenset(required_tags)
         if pinned is not None and _pin_meets_inherited_policy(
-            pinned,
-            excluded_set,
-            required_set,
-            inherited_excluded_set,
-            inherited_required_set,
-            inherited_positive_tags,
-            positive_tags,
-            match_any,
+            pinned, _inherited_tags_of_request(request_kwargs, metadata), routing_prefix, positive_tags, match_any
         ):
             return [pinned]
         allowed_deployments: Final = _exclude_deployments(healthy_deployments, excluded_set)

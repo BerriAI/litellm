@@ -801,6 +801,37 @@ async def test_video_status_pin_yields_to_a_key_tag_exclusion(respx_mock: respx.
 
 
 @pytest.mark.asyncio
+async def test_video_status_retry_keeps_the_key_tag_exclusion(respx_mock: respx.MockRouter) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "sora",
+                "litellm_params": {"model": "openai/sora-2", "api_key": f"key-{deployment_id}", "tags": [tag]},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, tag in (("other", "default"), ("creator", "tokenhub"))
+        ],
+        enable_tag_filtering=True,
+        num_retries=2,
+        retry_after=0,
+    )
+    route: Final = respx_mock.get("https://api.openai.com/v1/videos/video_raw").respond(
+        500, json={"error": {"message": "upstream failed"}}
+    )
+    video_id: Final = encode_video_id_with_provider("video_raw", "openai", "sora", deployment_id="creator")
+
+    with pytest.raises(litellm.InternalServerError):
+        await router.avideo_status(
+            model="sora",
+            video_id=video_id,
+            metadata={"tags": ["!tokenhub"], "inherited_tags": ["!tokenhub"]},
+        )
+
+    assert {call.request.headers["authorization"] for call in route.calls} == {"Bearer key-other"}
+    assert route.call_count > 1
+
+
+@pytest.mark.asyncio
 async def test_video_status_on_a_routing_group_polls_the_member_deployment_that_created_the_video(
     respx_mock: respx.MockRouter,
 ) -> None:
