@@ -19,10 +19,15 @@ print(Probe.__pydantic_complete__, Probe(1).root, Probe.__pydantic_complete__)
 _IMPORT_PROBE: Final = """
 import litellm
 from litellm.types.integrations.custom_logger_v2 import KeyIdentity, UsageRecord
-from litellm.types.interactions import Content, InteractionSseEvent, Tool
+from pydantic import RootModel
+from litellm.types.interactions import Tool, generated
 
-models = (Content, InteractionSseEvent, Tool, KeyIdentity, UsageRecord)
-built_at_import = [model.__name__ for model in models if model.__pydantic_complete__]
+roots = [
+    value
+    for value in vars(generated).values()
+    if isinstance(value, type) and issubclass(value, RootModel) and value.__module__ == generated.__name__
+]
+built_at_import = [model.__name__ for model in (*roots, KeyIdentity, UsageRecord) if model.__pydantic_complete__]
 tool = Tool.model_validate({"type": "google_search"})
 usage = UsageRecord.model_validate({})
 print(built_at_import, type(tool.root).__name__, tool.model_dump(exclude_none=True), usage == UsageRecord())

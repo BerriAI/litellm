@@ -44,6 +44,10 @@ class LiteLLMBaseModel(BaseModel):
         if not model.__pydantic_complete__:
             model.model_rebuild(raise_errors=False)
 
+    def __setstate__(self, state: Mapping[str, object]) -> None:
+        self.model_post_init(None)
+        super().__setstate__({**state})
+
 
 class LiteLLMRootModel(RootModel[_RootT], Generic[_RootT]):  # frozen-ok: Interactions roots are mutable public types
     model_config = ConfigDict(defer_build=DEFER_PYDANTIC_BUILD)
@@ -68,3 +72,7 @@ class LiteLLMRootModel(RootModel[_RootT], Generic[_RootT]):  # frozen-ok: Intera
     def model_post_init(self, context: object, /) -> None:
         if not type(self).__pydantic_complete__:
             type(self).model_rebuild(raise_errors=False)
+
+    def __setstate__(self, state: Mapping[str, object]) -> None:
+        self.model_post_init(None)
+        super().__setstate__({**state})
