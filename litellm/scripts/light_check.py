@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Final, NamedTuple
 
 from default_branch import resolve_base_ref
-from lint_base_counts import resolve_base_point
+from lint_base_counts import REPO_GIT, Git, resolve_base_point
 from type_check_gate import (
     ANY_CAPS,
     BASEDPYRIGHT_THREADS,
@@ -302,6 +302,15 @@ def exit_code(found: Sequence[Breach], reformat: Sequence[str]) -> int:
     return 1 if reformat or any(b.rule not in ANY_CAPS for b in found) else 0
 
 
+def shared_base_point(base_ref: str, git: Git = REPO_GIT) -> str:
+    if not git(["merge-base", base_ref, "HEAD"]).strip():
+        raise SystemExit(
+            f"check-light: HEAD shares no history with {base_ref}, which happens in a shallow clone. "
+            + "Run `git fetch --unshallow origin` and retry."
+        )
+    return resolve_base_point(base_ref, git)
+
+
 def main() -> int:
     parser: Final = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base", default=None, help="Comparison ref (default: origin's default branch)")
@@ -311,7 +320,7 @@ def main() -> int:
     def git(*cmd: str) -> str:
         return _run(("git", *cmd), REPO_ROOT)
 
-    base_point: Final = resolve_base_point(resolve_base_ref(args.base, REPO_ROOT))
+    base_point: Final = shared_base_point(resolve_base_ref(args.base, REPO_ROOT))
     scope: Final = parse_scope(
         git("diff", "--name-status", "-M", base_point),
         git("ls-files", "--others", "--exclude-standard").splitlines(),

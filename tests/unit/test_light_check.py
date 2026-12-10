@@ -3,6 +3,7 @@
 from typing import Final
 
 import light_check as light
+import pytest
 
 
 def test_scope_takes_changed_python_files_and_their_base_names() -> None:
@@ -60,3 +61,12 @@ def test_any_growth_alone_passes_and_every_other_growth_or_reformat_fails() -> N
     assert light.exit_code((any_growth,), ()) == 0
     assert light.exit_code((any_growth, real_growth), ()) == 1
     assert light.exit_code((), ("litellm/main.py",)) == 1
+
+
+def test_a_base_with_no_shared_history_stops_instead_of_diffing_against_its_tip() -> None:
+    def git(found: str) -> light.Git:
+        return lambda cmd: found if cmd[0] == "merge-base" else ""
+
+    assert light.shared_base_point("origin/main", git("abc123\n")) == "abc123"
+    with pytest.raises(SystemExit, match="shallow"):
+        light.shared_base_point("origin/main", git(""))
