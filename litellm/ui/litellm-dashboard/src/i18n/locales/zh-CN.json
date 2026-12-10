@@ -1,4 +1,11 @@
 {
+  "controlPlane": {
+    "dashboardMode": "仪表板模式",
+    "fleetMode": "集群",
+    "models": "模型",
+    "selectADataplaneToOpenThisPage": "请选择数据平面以打开此页面。",
+    "dataplaneChanged": "数据平面已更改，未提交剩余更改。"
+  },
   "conversationChat": {
     "messages": "对话消息",
     "emptyThread": "发送消息以开始对话。",
@@ -715,6 +722,7 @@
       }
     },
     "cardDiscovery": {
+      "controlPlaneUnavailable": "无法通过控制平面发现代理卡片。",
       "errors": {
         "noAccessToken": "没有可用的访问令牌，请重新登录。",
         "fillConnectionDetails": "请先在上方填写智能体的连接信息",
@@ -19901,6 +19909,7 @@
       "baseModelHelp": "您的 Azure 部署实际使用的模型，用于准确跟踪成本。请从<docs>此处</docs>选择名称"
     },
     "handleAddModelSubmit": {
+      "dataplaneChanged": "数据平面已更改，未提交剩余模型。",
       "failedToParseExtraParams": "解析 LiteLLM 额外参数失败：{{error}}",
       "failedToCreateModel": "创建模型失败：{{error}}",
       "failedToAddModel": "添加模型失败：{{error}}"
