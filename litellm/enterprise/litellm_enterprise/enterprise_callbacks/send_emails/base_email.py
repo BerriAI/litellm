@@ -37,9 +37,9 @@ from litellm.integrations.email_templates.key_rotated_email import (
     KEY_ROTATED_MESSAGE,
 )
 from litellm.integrations.email_templates.templates import (
+    GROUP_MAX_BUDGET_ALERT_EMAIL_TEMPLATE,
     MAX_BUDGET_ALERT_EMAIL_TEMPLATE,
     SOFT_BUDGET_ALERT_EMAIL_TEMPLATE,
-    TEAM_MAX_BUDGET_ALERT_EMAIL_TEMPLATE,
     TEAM_MEMBER_MAX_BUDGET_ALERT_EMAIL_TEMPLATE,
     TEAM_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE,
 )
@@ -93,11 +93,23 @@ def _render_email_body(
 
 
 def _max_budget_alert_id(user_info: CallInfo) -> str:
+    if user_info.event_group == Litellm_EntityType.ORGANIZATION:
+        period: Final = user_info.budget_reset_at.isoformat() if user_info.budget_reset_at else "lifetime"
+        return f"organization:{user_info.organization_id}:{period}"
     if user_info.event_group == Litellm_EntityType.TEAM:
         return f"team:{user_info.team_id}"
     if user_info.event_group == Litellm_EntityType.TEAM_MEMBER:
         return f"team_member:{user_info.user_id}:{user_info.team_id}"
     return user_info.token or user_info.user_id or "default_id"
+
+
+def _threshold_claim_ttl(user_info: CallInfo) -> int:
+    if user_info.event_group != Litellm_EntityType.ORGANIZATION:
+        return EMAIL_BUDGET_ALERT_TTL
+    if user_info.budget_reset_at is None:
+        return 100 * 365 * 24 * 60 * 60
+    remaining: Final = user_info.budget_reset_at.timestamp() - datetime.now(timezone.utc).timestamp()
+    return max(0, int(remaining)) + EMAIL_BUDGET_ALERT_TTL
 
 
 def _soft_budget_alert_id(user_info: CallInfo) -> str:
@@ -476,10 +488,19 @@ class BaseEmailLogger(CustomLogger):
                     email_support_contact=email_params.support_contact,
                     email_footer=email_params.signature,
                 )
-            elif event.event_group == Litellm_EntityType.TEAM:
-                email_html_content = TEAM_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
+            elif event.event_group in (Litellm_EntityType.TEAM, Litellm_EntityType.ORGANIZATION):
+                organization: Final = event.event_group == Litellm_EntityType.ORGANIZATION
+                group: Final = "organization" if organization else "team"
+                alias: Final = (
+                    (event.organization_alias or event.organization_id)
+                    if organization
+                    else (event.team_alias or event.team_id)
+                )
+                email_html_content = GROUP_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
                     email_logo_url=email_params.logo_url,
-                    team_alias=html.escape(event.team_alias or event.team_id or ""),
+                    group=group,
+                    group_title=group.title(),
+                    alias=html.escape(alias or ""),
                     percentage=percentage,
                     spend=spend_str,
                     max_budget=max_budget_str,
@@ -500,7 +521,10 @@ class BaseEmailLogger(CustomLogger):
                     email_support_contact=email_params.support_contact,
                     email_footer=email_params.signature,
                 )
-            await self.send_email(
+            send: Final = (
+                self.send_email_and_confirm if event.event_group == Litellm_EntityType.ORGANIZATION else self.send_email
+            )
+            await send(
                 from_email=self.DEFAULT_LITELLM_EMAIL,
                 to_email=recipient_emails,
                 subject=email_params.subject,
@@ -728,7 +752,7 @@ class BaseEmailLogger(CustomLogger):
 
             # Parse emails + auto-include owner
             emails = _parse_email_list(raw_emails)
-            if user_info.user_email:
+            if user_info.user_email and user_info.event_group != Litellm_EntityType.ORGANIZATION:
                 emails.append(user_info.user_email)
             if not emails:
                 verbose_proxy_logger.warning(
@@ -742,7 +766,7 @@ class BaseEmailLogger(CustomLogger):
             send_count = await _cache.async_increment_cache(
                 key=_cache_key,
                 value=1,
-                ttl=EMAIL_BUDGET_ALERT_TTL,
+                ttl=_threshold_claim_ttl(user_info),
             )
             if send_count is not None and send_count > 1:
                 continue
@@ -751,6 +775,8 @@ class BaseEmailLogger(CustomLogger):
                 event_message = f"Team Member Budget Alert - {threshold_pct}% of Team Member Budget Reached"
             elif user_info.event_group == Litellm_EntityType.TEAM:
                 event_message = f"Team Budget Alert - {threshold_pct}% of Team Budget Reached"
+            elif user_info.event_group == Litellm_EntityType.ORGANIZATION:
+                event_message = f"Organization Budget Alert - {threshold_pct}% of Organization Budget Reached"
             else:
                 event_message = f"Max Budget Alert - {threshold_pct}% of Maximum Budget Reached"
             webhook_event = WebhookEvent(
@@ -765,6 +791,7 @@ class BaseEmailLogger(CustomLogger):
                 team_id=user_info.team_id,
                 team_alias=user_info.team_alias,
                 organization_id=user_info.organization_id,
+                organization_alias=user_info.organization_alias,
                 user_email=user_info.user_email,
                 key_alias=user_info.key_alias,
                 projected_exceeded_date=user_info.projected_exceeded_date,

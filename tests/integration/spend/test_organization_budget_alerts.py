@@ -1,0 +1,68 @@
+from pathlib import Path
+from typing import Final
+
+import pytest
+import yaml
+from integration._support.client import Gateway, eventually
+from integration._support.mail import smtp_sink
+from integration._support.process import owned_proxy
+
+
+@pytest.mark.parametrize("ledger", [True, False], ids=["ledger", "direct"])
+def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway, tmp_path: Path, ledger: bool) -> None:
+    base: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config: Final = {
+        **base,
+        "general_settings": {**base["general_settings"], "alerting": ["email"], "use_spend_logs_ledger": ledger},
+    }
+    path: Final = tmp_path / "organization-emails.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with smtp_sink() as inbox:
+        smtp: Final = {
+            "SMTP_HOST": inbox.host,
+            "SMTP_PORT": str(inbox.port),
+            "SMTP_TLS": "False",
+            "SMTP_SENDER_EMAIL": "alerts@integration.test",
+        }
+        with owned_proxy(gateway, tmp_path, smtp, workers=2, config=path) as proxy, proxy.scenario() as scenario:
+            model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+            org: Final = scenario.organization(
+                organization_alias="Research & Design",
+                max_budget=0.24,
+                metadata={"max_budget_alert_emails": {"50": ["finance@example.com"], "100": ["cap@example.com"]}},
+            )
+            other: Final = scenario.organization(
+                max_budget=0.12, metadata={"max_budget_alert_emails": {"50": ["other@example.com"]}}
+            )
+            owner: Final = scenario.user(user_email="owner@example.com")
+            first, second, unrelated = (
+                scenario.key(team_id=scenario.team(organization_id=identity), user_id=owner)
+                for identity in (org, org, other)
+            )
+            proxy.chat(model, key=first, text="First charge in Research")
+            proxy.chat(model, key=unrelated, text="Independent organization")
+            early: Final = eventually(inbox.deliveries, lambda mail: bool(mail), seconds=70)
+            assert [item.recipients for item in early] == [("other@example.com",)]
+
+            proxy.chat(model, key=second, text="Research reaches half its budget")
+            half: Final = eventually(inbox.deliveries, lambda mail: len(mail) >= 2, seconds=70)[1]
+            assert half.recipients == ("finance@example.com",)
+            assert "50%" in half.subject and "Organization" in half.subject
+            assert all(value in half.html for value in ("Research &amp; Design", "$0.12", "$0.24"))
+
+            proxy.chat(model, key=first, text="Third Research charge")
+            org_spend_query: Final = 'SELECT spend FROM "LiteLLM_OrganizationTable" WHERE organization_id=%s'
+            eventually(
+                lambda: proxy.rows(org_spend_query, (org,)),
+                lambda rows: rows == [{"spend": pytest.approx(0.18)}],
+                seconds=70,
+            )
+            proxy.chat(model, key=second, text="Research reaches its full budget")
+            capped: Final = eventually(inbox.deliveries, lambda mail: len(mail) >= 3, seconds=70)
+            assert [item.recipients for item in capped] == [
+                ("other@example.com",),
+                ("finance@example.com",),
+                ("cap@example.com",),
+            ]
+            assert "100%" in capped[-1].subject
+            assert proxy.rows(org_spend_query, (org,)) == [{"spend": pytest.approx(0.24)}]

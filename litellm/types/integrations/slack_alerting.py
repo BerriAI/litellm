@@ -339,6 +339,8 @@ class CallInfo(LiteLLMPydanticObjectBase):
     team_id: str | None = None
     team_alias: str | None = None
     organization_id: str | None = None
+    organization_alias: str | None = None
+    budget_reset_at: dt | None = None
     project_id: str | None = None
     user_email: str | None = None
     key_alias: str | None = None

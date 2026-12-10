@@ -1209,6 +1209,27 @@ async def test_team_budget_alert_names_the_team_and_goes_only_to_the_configured_
 
 
 @pytest.mark.asyncio
+async def test_organization_threshold_can_alert_again_after_budget_resets(
+    base_email_logger: BaseEmailLogger, mock_send_email: mock.AsyncMock
+) -> None:
+    for month in (1, 1, 2, 2):
+        await base_email_logger.budget_alerts(
+            type="max_budget_alert",
+            user_info=CallInfo(
+                event_group=Litellm_EntityType.ORGANIZATION,
+                organization_id="research",
+                budget_reset_at=datetime(2030, month, 1, tzinfo=timezone.utc),
+                spend=90,
+                max_budget=100,
+                max_budget_alert_emails={"90": ["finance@example.com"]},
+            ),
+        )
+    assert [call.kwargs["to_email"] for call in mock_send_email.call_args_list] == [
+        ["finance@example.com"], ["finance@example.com"]
+    ]
+
+
+@pytest.mark.asyncio
 async def test_team_budget_alert_is_sent_once_per_team_and_threshold_across_rotating_keys(
     base_email_logger: BaseEmailLogger, mock_send_email: mock.AsyncMock
 ) -> None:
