@@ -111,6 +111,7 @@ from litellm.types.llms.anthropic import (
     AnthropicThinkingParam,
     AnthropicWebSearchTool,
     AnthropicWebSearchUserLocation,
+    advisor_iteration,
 )
 from litellm.types.llms.openai import (
     REASONING_EFFORT,
@@ -217,6 +218,11 @@ _NATIVE_OUTPUT_STRING_FORMATS: Final = frozenset(
 NATIVE_OUTPUT_MAX_UNION_PARAMETERS: Final = 16
 NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS: Final = 24
 NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
+
+
+def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
+    count: Final = iteration.get(field)
+    return int(count) if isinstance(count, (int, float)) and 0 < count < float("inf") else 0
 
 
 def _tool_call_ids_failing(
@@ -637,6 +643,8 @@ class _AnthropicUsageIteration(TypedDict, total=False):
     cache_creation_input_tokens: ReadOnly[int | None]
     cache_read_input_tokens: ReadOnly[int | None]
     cache_creation: ReadOnly[_AnthropicCacheCreation]
+    type: ReadOnly[str | None]
+    model: ReadOnly[str | None]
 
 
 class _AnthropicToolResultBlock(TypedDict, total=False):
@@ -3381,7 +3389,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         self,
         usage_object: Mapping[str, Any],
         reasoning_content: str | None,
-        completion_response: dict | None = None,
+        completion_response: dict[str, Any] | None = None,
         speed: str | None = None,
     ) -> Usage:
         # NOTE: Sometimes the usage object has None set explicitly for token counts, meaning .get() & key access returns None, and we need to account for this
@@ -3392,7 +3400,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         _usage: Final = usage_object
         cache_creation_input_tokens: int = 0
         cache_read_input_tokens: int = 0
-        iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
+        reported_iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
+        iterations: Final = (
+            tuple(it for it in reported_iterations if advisor_iteration(it) is None)
+            if reported_iterations
+            else reported_iterations
+        )
         usage_cache_creation: Final[_AnthropicCacheCreation | None] = _usage.get("cache_creation")
         cache_creation_token_details: Final = self._resolve_cache_creation_token_details(
             iterations, usage_cache_creation
@@ -3409,10 +3422,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         resolved_speed: Final = raw_speed if isinstance(raw_speed, str) else speed
 
         if iterations:
-            prompt_tokens = sum(it.get("input_tokens", 0) or 0 for it in iterations)
-            completion_tokens = sum(it.get("output_tokens", 0) or 0 for it in iterations)
-            cache_creation_input_tokens = sum(it.get("cache_creation_input_tokens", 0) or 0 for it in iterations)
-            cache_read_input_tokens = sum(it.get("cache_read_input_tokens", 0) or 0 for it in iterations)
+            prompt_tokens = sum(_iteration_tokens(it, "input_tokens") for it in iterations)
+            completion_tokens = sum(_iteration_tokens(it, "output_tokens") for it in iterations)
+            cache_creation_input_tokens = sum(_iteration_tokens(it, "cache_creation_input_tokens") for it in iterations)
+            cache_read_input_tokens = sum(_iteration_tokens(it, "cache_read_input_tokens") for it in iterations)
             prompt_tokens += cache_creation_input_tokens + cache_read_input_tokens
 
         if not iterations:
@@ -3470,7 +3483,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
             completion_tokens_details=completion_token_details,
-            iterations=iterations,
+            iterations=reported_iterations,
             server_tool_use=(
                 ServerToolUse(
                     web_search_requests=web_search_requests,

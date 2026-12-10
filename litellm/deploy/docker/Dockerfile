@@ -19,8 +19,8 @@ ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf2
 FROM $UV_IMAGE AS uvbin
 
 FROM $LITELLM_BUILD_IMAGE AS prisma-openssl-builder
-ARG OPENSSL_VERSION=3.5.9
-ARG OPENSSL_SHA256=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+ARG OPENSSL_VERSION=3.5.10
+ARG OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 USER root
 RUN apk add --no-cache build-base perl curl
 WORKDIR /build
@@ -222,6 +222,15 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
     cp litellm/proxy/logo.png /var/lib/litellm/assets/logo.png && \
     touch /var/lib/litellm/ui/.litellm_ui_ready
 
+RUN export PYTHONDONTWRITEBYTECODE=1 && \
+    find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
+    python -m compileall -q -j0 --invalidation-mode checked-hash \
+        "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && \
+    PRISMA_PATH="$(python -c 'import os, prisma; print(os.path.dirname(prisma.__file__))')" && \
+    PROXY_EXTRAS_PATH="$(python -c 'import os, litellm_proxy_extras; print(os.path.dirname(litellm_proxy_extras.__file__))')" && \
+    chmod -R g=u,g+w "$PRISMA_PATH" "$PROXY_EXTRAS_PATH" /var/lib/litellm && \
+    chmod -R a+rX /opt/prisma
+
 FROM $LITELLM_BUILD_IMAGE AS liteadmin-builder
 COPY --from=uvbin /uv /usr/local/bin/uv
 RUN apk add --no-cache python-3.13
@@ -285,10 +294,11 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     PRISMA_ENGINES_CHECKSUM_IGNORE_MISSING=1 \
     PRISMA_OFFLINE_MODE=true
 
-# Copy only what runtime needs. The application is installed inside the venv;
-# the rest of the builder's /app is source and build metadata that must not
-# ship (manifest-scanning tools attribute everything in it to this image).
-COPY --from=builder /app/.venv /app/.venv
+RUN mkdir -p /app/.cache /app/litellm/proxy /app/ui/docker-entrypoint.d /var/run/litellm /var/lib/litellm && \
+    chown -R 65532:0 /app /var/run/litellm /var/lib/litellm && \
+    chmod 0775 /app/.cache /var/run/litellm /var/lib/litellm
+
+COPY --chown=65532:0 --from=builder /app/.venv /app/.venv
 
 FROM runtime-venv AS runtime-venv-standard
 COPY --from=liteadmin-builder /opt/liteadmin /opt/liteadmin
@@ -296,32 +306,22 @@ COPY --from=liteadmin-builder /opt/liteadmin /opt/liteadmin
 FROM runtime-venv AS runtime-venv-fips
 
 FROM runtime-venv-${FLAVOR} AS runtime-app
-COPY --from=builder /app/litellm/deploy/docker/docker-entrypoint.sh /app/docker-entrypoint.sh
-COPY --from=builder /app/litellm/schema.prisma /app/litellm/schema.prisma
-COPY --from=builder /app/litellm/schema.prisma /app/schema.prisma
-COPY --from=builder /app/litellm/runtime/gateway /app/gateway
-COPY --from=builder /app/litellm/proxy/prisma_migration.py /app/litellm/proxy/prisma_migration.py
-# enterprise/ is imported by source path at runtime (proxy_cli puts the
-# working directory on sys.path; litellm/proxy/hooks resolves
-# litellm.enterprise.enterprise_hooks from it)
+COPY --chown=65532:0 --from=builder /app/litellm/deploy/docker/docker-entrypoint.sh /app/docker-entrypoint.sh
+COPY --chown=65532:0 --from=builder /app/litellm/schema.prisma /app/litellm/schema.prisma
+COPY --chown=65532:0 --from=builder /app/litellm/schema.prisma /app/schema.prisma
+COPY --chown=65532:0 --from=builder /app/litellm/runtime/gateway /app/gateway
+COPY --chown=65532:0 --from=builder /app/litellm/proxy/prisma_migration.py /app/litellm/proxy/prisma_migration.py
 COPY --from=builder /opt/prisma /opt/prisma
-COPY --from=builder /var/lib/litellm /var/lib/litellm
+COPY --chown=65532:0 --from=builder /var/lib/litellm /var/lib/litellm
 COPY litellm/ui/nginx.conf /etc/nginx/nginx.conf
-COPY litellm/ui/docker-entrypoint.d/40-litellm-runtime-config.sh /app/ui/docker-entrypoint.d/40-litellm-runtime-config.sh
+COPY --chown=65532:0 litellm/ui/docker-entrypoint.d/40-litellm-runtime-config.sh /app/ui/docker-entrypoint.d/40-litellm-runtime-config.sh
 
-RUN find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
-    mkdir -p /app/.cache /var/run/litellm && \
-    chown -R 65532:0 /app /var/lib/litellm /var/run/litellm && \
-    chmod -R g=u,g+w /app/.cache /var/lib/litellm /var/run/litellm && \
-    PRISMA_PATH="$(python -c 'import os, prisma; print(os.path.dirname(prisma.__file__))')" && \
-    PROXY_EXTRAS_PATH="$(python -c 'import os, litellm_proxy_extras; print(os.path.dirname(litellm_proxy_extras.__file__))')" && \
-    chmod -R g=u,g+w "$PRISMA_PATH" "$PROXY_EXTRAS_PATH" && \
-    chmod -R a+rX /opt/prisma && \
-    test -x /opt/prisma/binaries/node_modules/.bin/prisma && \
+RUN test -x /opt/prisma/binaries/node_modules/.bin/prisma && \
     test -f /opt/prisma/binaries/node_modules/prisma/build/index.js && \
     ls /opt/prisma/binaries/node_modules/@prisma/engines/query-engine-* >/dev/null && \
     python -c "from prisma.client import BINARY_PATHS; paths = list(BINARY_PATHS.query_engine.values()); assert paths and all(p.startswith('/opt/prisma/') for p in paths), paths" && \
     python -c "from litellm.rust_bridge import _rust" && \
+    python -c "import importlib.util, os, sysconfig; src = os.path.join(sysconfig.get_path('purelib'), 'litellm', 'proxy', 'proxy_server.py'); assert os.path.exists(importlib.util.cache_from_source(src)), src" && \
     python -c "import gateway.launch, litellm.runtime.backend.main"
 
 USER 65532:65532
