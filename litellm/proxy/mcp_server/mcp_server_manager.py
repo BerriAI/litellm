@@ -4051,6 +4051,20 @@ class MCPServerManager:
         resource_server_ids: Final = user_api_key_auth.mcp_session_resource_server_ids
         return None if resource_server_ids is None else frozenset(resource_server_ids)
 
+    def _filter_builtin_artifacts_for_caller(
+        self,
+        server_ids: Sequence[str],
+        user_api_key_auth: UserAPIKeyAuth | None,
+    ) -> tuple[str, ...]:
+        if user_api_key_auth is not None and not user_api_key_auth.user_id:
+            return tuple(
+                server_id
+                for server_id in server_ids
+                if server_id != ARTIFACTS_MCP_ID
+                or not isinstance(self.get_mcp_server_by_id(server_id), BuiltinArtifactsServer)
+            )
+        return tuple(server_ids)
+
     async def get_allowed_mcp_servers(
         self,
         user_api_key_auth: UserAPIKeyAuth | None = None,
@@ -4066,6 +4080,20 @@ class MCPServerManager:
         2. If admin, not bound to a real team, and no object_permission, return all servers
         3. Otherwise, use standard permission checks
         """
+        allowed: Final = await self._get_allowed_mcp_servers_unfiltered(
+            user_api_key_auth,
+            access=access,
+            general_settings=general_settings,
+        )
+        return list(self._filter_builtin_artifacts_for_caller(allowed, user_api_key_auth))
+
+    async def _get_allowed_mcp_servers_unfiltered(
+        self,
+        user_api_key_auth: UserAPIKeyAuth | None = None,
+        *,
+        access: MCPServerAccess | None = None,
+        general_settings: Mapping[str, object] | None = None,
+    ) -> Sequence[str]:
         if managed_agent_policy(user_api_key_auth) is not None:
             managed: Final = await MCPRequestHandler.get_allowed_mcp_servers(user_api_key_auth)
             return managed if access is None else [server for server in managed if server in access.server_ids]

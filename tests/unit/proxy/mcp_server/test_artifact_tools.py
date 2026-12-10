@@ -719,3 +719,15 @@ async def test_builtin_artifacts_server_cannot_be_deleted_or_edited_via_manageme
         )
     assert edit_exc.value.status_code == 400
     assert "artifacts_enabled" in str(edit_exc.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_builtin_artifacts_server_excluded_from_allowed_servers_without_user_id(prisma):
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    anonymous_key = UserAPIKeyAuth(user_id=None, api_key="k-team-only")
+    user_key = UserAPIKeyAuth(user_id="alice", api_key="k-alice")
+
+    assert ARTIFACTS_MCP_ID not in await global_mcp_server_manager.get_allowed_mcp_servers(anonymous_key)
+    assert ARTIFACTS_MCP_ID in await global_mcp_server_manager.get_allowed_mcp_servers(user_key)
