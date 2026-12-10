@@ -31,6 +31,9 @@ from litellm.llms.anthropic.messages.responses_adapters.handler import (
     _build_responses_kwargs,
 )
 from litellm.llms.anthropic.messages.utils import model_reasoning_efforts
+from litellm.completion_extras.litellm_responses_transformation.transformation import (
+    LiteLLMResponsesTransformationHandler,
+)
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
 from litellm.router import Router
 from litellm.utils import is_generalized_model_info
@@ -555,6 +558,27 @@ def test_build_responses_kwargs_lifts_a_deployment_pinned_to_minimal_to_low_when
         ({**pinned, "effort": "low"}, None) if drop_params else sent_as_configured
     )
     assert (not_searching.get("reasoning"), not_searching.get("reasoning_effort")) == sent_as_configured
+
+
+@pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-5-nano"])
+def test_build_responses_kwargs_lifts_a_pinned_minimal_with_the_reasoning_summary_a_pinned_low_gets(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setenv("LITELLM_REASONING_AUTO_SUMMARY", "true")
+
+    searching: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model=f"openai/{model}",
+        tools=[{"type": "web_search_20250305", "name": "web_search"}],
+        extra_kwargs={"custom_llm_provider": "openai", "reasoning_effort": "minimal", "drop_params": True},
+    )
+    pinned_low: Final = LiteLLMResponsesTransformationHandler().map_reasoning_effort(
+        "low", f"openai/{model}", "openai"
+    )
+
+    assert "summary" in pinned_low
+    assert searching.get("reasoning") == pinned_low
 
 
 @pytest.mark.parametrize("model", ["gpt-5.6", "gpt-6.2-sol"])

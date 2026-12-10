@@ -1535,7 +1535,7 @@ class _SearchesThenHangingProviderStream(httpx.AsyncByteStream):
         await asyncio.Event().wait()
 
 
-def test_a_disconnect_right_after_the_search_blocks_bills_each_search_the_client_received() -> None:
+def test_a_disconnect_right_after_the_search_blocks_keeps_each_search_in_the_partial_response() -> None:
     searches: Final = tuple(
         {"type": "web_search_call", "id": call_id, "status": "completed", "action": {"type": "search", "query": query}}
         for call_id, query in (("ws_0abc", "latest Python release"), ("ws_0def", "Python 3.15 release date"))

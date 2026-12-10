@@ -37,7 +37,7 @@ from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.instructions_length import with_long_instructions_in_input
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
-from litellm.responses.utils import auto_reasoning_summary
+from litellm.responses.utils import auto_reasoning_summary, opt_in_auto_reasoning_summary
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
 from litellm.types.llms.anthropic import (
     AllAnthropicMessageValues,
@@ -489,6 +489,15 @@ def _reasoning_web_search_accepts(reasoning: object, responses_kwargs: Mapping[s
     )
 
 
+def _lifted_deployment_reasoning(pinned_effort: object, model: str, provider: str | None) -> Mapping[str, object]:
+    pinned_params: Final = as_str_mapping(pinned_effort)
+    if pinned_params is not None:
+        return {**pinned_params, "effort": _WEB_SEARCH_EFFORT_FLOOR}
+    summary: Final = opt_in_auto_reasoning_summary(model, provider)
+    lifted: Final = {"effort": _WEB_SEARCH_EFFORT_FLOOR}
+    return lifted if summary is None else {**lifted, "summary": summary}
+
+
 def _warn_lifting_deployment_effort(model: str) -> None:
     verbose_logger.warning(
         "Sending reasoning.effort=low instead of the deployment's minimal for %s, OpenAI refuses minimal "
@@ -756,10 +765,9 @@ def _build_responses_kwargs(
     )
     if lifts_deployment_effort:
         _warn_lifting_deployment_effort(model)
-        responses_kwargs["reasoning"] = {
-            **(as_str_mapping(forwarded_kwargs.get("reasoning_effort")) or {}),
-            "effort": _WEB_SEARCH_EFFORT_FLOOR,
-        }
+        responses_kwargs["reasoning"] = _lifted_deployment_reasoning(
+            forwarded_kwargs.get("reasoning_effort"), model, provider
+        )
 
     if stream:
         responses_kwargs["stream"] = True
