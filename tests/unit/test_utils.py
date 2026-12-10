@@ -6601,6 +6601,45 @@ async def test_a_model_level_post_call_pool_checks_each_response_with_one_copy(m
 
 
 @pytest.mark.asyncio
+async def test_a_fallback_models_pre_call_pool_checks_each_request_with_one_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    class CountingGuardrail(CustomGuardrail):
+        def __init__(self) -> None:
+            super().__init__(guardrail_name="cc-pre", event_hook=GuardrailEventHooks.pre_call)
+            self.calls = 0
+
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            self.calls += 1
+            return data
+
+    copies: Final = (CountingGuardrail(), CountingGuardrail())
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        litellm.Router(
+            model_list=[],
+            guardrail_list=[
+                {"guardrail_name": "cc-pre", "callback": member, "litellm_params": {"guardrail": "custom"}}
+                for member in copies
+            ],
+        ),
+    )
+    monkeypatch.setattr(litellm, "callbacks", list(copies))
+
+    async def check_one_request() -> tuple[int, ...]:
+        before: Final = tuple(member.calls for member in copies)
+        await async_pre_call_deployment_hook(
+            kwargs={"model": "gpt-5.6", "guardrails": ["cc-pre"], "messages": [{"role": "user", "content": "hi"}]},
+            call_type="acompletion",
+        )
+        return tuple(member.calls - calls for member, calls in zip(copies, before))
+
+    checks: Final = [await check_one_request() for _ in range(20)]
+    assert all(sorted(ran) == [0, 1] for ran in checks)
+    assert {ran.index(1) for ran in checks} == {0, 1}
+
+
+@pytest.mark.asyncio
 @respx.mock
 async def test_wrapper_async_leaves_success_deployment_hook_off_requested_fake_stream(
     monkeypatch: pytest.MonkeyPatch,

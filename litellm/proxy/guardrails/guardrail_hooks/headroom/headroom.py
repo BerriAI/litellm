@@ -908,6 +908,13 @@ class HeadroomGuardrail(CustomGuardrail):
 
         return {**inputs, "structured_messages": compressed, "tools": merged_tools}  # pyright: ignore[reportReturnType]
 
+    def runs_pre_call_deployment_hook(self, kwargs: Mapping[str, object]) -> bool:
+        return super().runs_pre_call_deployment_hook(kwargs) or (
+            bool(kwargs.get("stream"))
+            and not kwargs.get("background")
+            and has_headroom_retrieve_tool(kwargs.get("tools"))
+        )
+
     async def async_pre_call_deployment_hook(
         self,
         kwargs: dict[str, object],

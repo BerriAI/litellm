@@ -2177,7 +2177,9 @@ async def async_pre_call_deployment_hook(
             body={"type": "invalid_request_error", "param": resolved.field},
         )
     modified_kwargs = dict(resolved)
-    callbacks: Final = litellm.callbacks
+    callbacks: Final = proxy_load_balanced_callbacks(
+        litellm.callbacks, lambda member: member.runs_pre_call_deployment_hook(kwargs), GuardrailPicks()
+    )
     if (
         include_v2
         and Hook.pre_deployment_call in CustomLoggerV2.declared_hooks

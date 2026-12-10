@@ -51,7 +51,7 @@ from litellm.proxy.guardrails.guardrail_hooks.tool_permission import (
     ToolPermissionGuardrail,
 )
 from litellm.proxy.types_utils.utils import get_instance_fn, load_local_module
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, load_balanced_callbacks
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import GuardrailsRepository
 from litellm.secret_managers.main import get_secret
@@ -513,12 +513,22 @@ class GuardrailRegistry:
         """
         Returns the initialized guardrail callback for a given guardrail name
         """
-        active_guardrails = litellm.logging_callback_manager.get_custom_loggers_for_type(callback_type=CustomGuardrail)
-        for active_guardrail in active_guardrails:
-            if isinstance(active_guardrail, CustomGuardrail):
-                if active_guardrail.guardrail_name == guardrail_name:
-                    return active_guardrail
-        return None
+        active_guardrails: Final = litellm.logging_callback_manager.get_custom_loggers_for_type(
+            callback_type=CustomGuardrail
+        )
+        named: Final = tuple(
+            active_guardrail
+            for active_guardrail in active_guardrails
+            if isinstance(active_guardrail, CustomGuardrail) and active_guardrail.guardrail_name == guardrail_name
+        )
+        return next(
+            (
+                picked
+                for picked in load_balanced_callbacks(named, lambda _copy: True)
+                if isinstance(picked, CustomGuardrail) and picked.guardrail_name == guardrail_name
+            ),
+            None,
+        )
 
     ###########################################################
     ########### DB management helpers for guardrails ###########

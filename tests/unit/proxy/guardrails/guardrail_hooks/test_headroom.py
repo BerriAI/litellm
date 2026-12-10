@@ -2425,6 +2425,31 @@ async def test_pre_call_deployment_hook_converts_stream_only_for_ccr_chat_comple
 
 
 @pytest.mark.asyncio
+async def test_a_pooled_headroom_guardrail_still_converts_a_retrieve_tool_stream(monkeypatch: pytest.MonkeyPatch):
+    from litellm.utils import async_pre_call_deployment_hook
+
+    copies: Final = (_make_guardrail(), _make_guardrail())
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        litellm.Router(
+            model_list=[],
+            guardrail_list=[
+                {"guardrail_name": member.guardrail_name, "callback": member, "litellm_params": {"guardrail": "headroom"}}
+                for member in copies
+            ],
+        ),
+    )
+    monkeypatch.setattr(litellm, "callbacks", list(copies))
+
+    result: Final = await async_pre_call_deployment_hook(
+        kwargs={"model": "gpt-4o", "stream": True, "tools": [_retrieve_tool_definition()]}, call_type="acompletion"
+    )
+
+    assert result["stream"] is False
+    assert result[HEADROOM_CONVERTED_STREAM_KEY] is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("call_type", (CallTypes.acompletion, CallTypes.aresponses))
 async def test_pre_call_deployment_hook_moves_stream_options_off_the_forced_non_stream_call(
     guardrail: HeadroomGuardrail, call_type: CallTypes

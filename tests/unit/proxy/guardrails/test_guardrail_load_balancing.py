@@ -1293,3 +1293,21 @@ async def test_a_replaced_guardrail_list_steers_the_next_pick(monkeypatch: pytes
     assert await calls_per_copy() == (0, 20)
     _ = router.apply(ChangeSet(assign={"guardrail_list": _pool("reload-lb", copies, "pre_call", (1, 0))}))
     assert await calls_per_copy() == (20, 0)
+
+
+@pytest.mark.parametrize(("weights", "expected"), (((0, 1), {"g1"}), ((), {"g0", "g1"})))
+def test_a_guardrail_called_by_name_runs_a_copy_picked_by_weight(
+    weights: tuple[int, ...], expected: set[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    copies: Final = tuple(MockGuardrail("byname-lb", f"g{index}", event_hook=GuardrailEventHooks.pre_call) for index in range(2))
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        Router(model_list=[], guardrail_list=_pool("byname-lb", copies, "pre_call", weights)),
+    )
+    monkeypatch.setattr(litellm, "callbacks", list(copies))
+    registry: Final = guardrail_registry.GuardrailRegistry()
+
+    picked: Final = [registry.get_initialized_guardrail_callback("byname-lb") for _ in range(40)]
+
+    assert {getattr(callback, "guardrail_id", None) for callback in picked} == expected
+
