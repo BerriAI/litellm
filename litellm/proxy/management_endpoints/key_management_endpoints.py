@@ -537,6 +537,7 @@ _KEY_METADATA_REQUEST_FIELDS: Final = frozenset(
 
 _DECODED_JSON: Final = TypeAdapter(object)
 _ROLLOVER_CAP_VALUE: Final[TypeAdapter[BudgetRolloverCap]] = TypeAdapter(BudgetRolloverCap)
+_KEY_DISALLOWED_MODELS: Final[TypeAdapter[Sequence[str] | None]] = TypeAdapter(Sequence[str] | None)
 _METADATA_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _HASHED_TOKEN: Final = re.compile(r"[0-9a-f]{64}")
 
@@ -6165,7 +6166,7 @@ async def generate_key_helper_fn(
     rotation_interval: str | None = None,
     router_settings: dict[str, object] | None = None,
     access_group_ids: list[str] | None = None,
-    disallowed_models: list[str] | None = None,
+    disallowed_models: object = None,
     budget_limits: list | None = None,  # multiple concurrent budget windows
     *,
     llm_router: Router | None = None,
@@ -6310,7 +6311,7 @@ async def generate_key_helper_fn(
             "object_permission_id": object_permission_id,
             "router_settings": router_settings_json,
             "access_group_ids": access_group_ids or [],
-            "disallowed_models": disallowed_models or [],
+            "disallowed_models": _KEY_DISALLOWED_MODELS.validate_python(disallowed_models) or [],
         }
 
         # Add rotation fields if auto_rotate is enabled
