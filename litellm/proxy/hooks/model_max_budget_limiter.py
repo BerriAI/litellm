@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSet
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.llms.bedrock.common_utils import get_bedrock_base_model, get_bedrock_cross_region_inference_regions
+from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
 from litellm.proxy.hooks.model_budget_shared_windows import (
     PROXY_SHARED_WINDOWS,
@@ -975,8 +976,8 @@ def _requested_model_name(
     metadata: Mapping[str, object], standard_logging_payload: StandardLoggingPayload, kwargs: Mapping[str, object]
 ) -> str | None:
     """The model name the request was gated on: a team-scoped deployment's public name, since the router renames
-    its model group to a unique internal one, else the model group, else the model the call asked for, since the
-    logged model is the one a provider-side router served."""
+    its model group to a unique internal one, else the model group, else the deployment's model, which for a
+    FireRouter call is the model the call asked for, since the logged model is the one FireRouter served."""
     team_public_model_name: Final = _metadata_value(metadata.get("model_info"), "team_public_model_name")
     if (
         isinstance(team_public_model_name, str)
@@ -985,14 +986,13 @@ def _requested_model_name(
     ):
         return team_public_model_name
     called_model: Final = kwargs.get("model")
-    custom_llm_provider: Final = kwargs.get("custom_llm_provider")
     return (
         standard_logging_payload.get("model_group")
         or (
-            reconstruct_model_name(
-                called_model, custom_llm_provider if isinstance(custom_llm_provider, str) else None, metadata
-            )
+            reconstruct_model_name(called_model, "fireworks_ai", metadata)
             if isinstance(called_model, str)
+            and kwargs.get("custom_llm_provider") == "fireworks_ai"
+            and get_fireworks_served_model(standard_logging_payload.get("hidden_params")) is not None
             else None
         )
         or standard_logging_payload.get("model")

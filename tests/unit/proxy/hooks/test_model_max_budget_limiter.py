@@ -1489,6 +1489,7 @@ async def test_direct_call_charges_the_called_models_budget_when_a_provider_rout
                 "response_cost": CHAT_COST,
                 "model": "glm-5p3-flash",
                 "model_group": "",
+                "hidden_params": {"additional_headers": {"llm_provider-x-firerouter-served-model": "glm-5p3-flash"}},
                 "metadata": {"user_api_key_hash": KEY_HASH},
             },
             "litellm_params": {
@@ -1500,3 +1501,32 @@ async def test_direct_call_charges_the_called_models_budget_when_a_provider_rout
     )
 
     assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{called_model}:1d") == pytest.approx(CHAT_COST)
+
+
+@pytest.mark.asyncio
+async def test_direct_call_without_a_served_model_header_charges_the_logged_models_budget() -> None:
+    logged_model: Final = "openai/gpt-5.4-mini"
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "model": "gpt-5.4-mini",
+            "custom_llm_provider": "openai",
+            "standard_logging_object": {
+                "call_type": "acompletion",
+                "response_cost": CHAT_COST,
+                "model": logged_model,
+                "model_group": "",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {logged_model: {"budget_limit": 0.0001, "time_period": "1d"}}
+                }
+            },
+        },
+    )
+
+    assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{logged_model}:1d") == pytest.approx(CHAT_COST)
