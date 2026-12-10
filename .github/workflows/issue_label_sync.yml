@@ -19,6 +19,9 @@ on:
       - litellm/scripts/sync-issue-labels.ts
       - litellm/scripts/sync-issue-labels.test.ts
       - litellm/scripts/issue-labels.ts
+      - litellm/scripts/label-issue-domains.ts
+      - litellm/scripts/label-issue-domains.test.ts
+      - .github/prompts/issue-domain.md
 
 permissions: {}
 
@@ -40,8 +43,8 @@ jobs:
         with:
           bun-version: "1.4.0"
 
-      - name: Test the sync
-        run: bun test litellm/scripts/sync-issue-labels.test.ts
+      - name: Test the sync and the domain labeler
+        run: bun test litellm/scripts/sync-issue-labels.test.ts litellm/scripts/label-issue-domains.test.ts
 
   sync-issue-labels:
     if: github.event_name != 'pull_request' && github.repository == 'BerriAI/litellm'
