@@ -118,6 +118,21 @@ async def test_fim_stream_reports_the_usage_mistral_sends(
     assert (await _streamed_usage(sync_stream))[-1] == (1500, 7)
 
 
+@pytest.mark.asyncio
+async def test_fim_stream_keeps_the_token_estimate_when_the_server_sends_empty_usage(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://codestral.mistral.ai/v1/fim/completions").mock(
+        return_value=httpx.Response(200, content=_fim_stream_body_with_usage(usage_on_own_chunk=False, usage={}))
+    )
+
+    prompt_tokens, completion_tokens = (await _streamed_usage(sync_stream=False))[-1]
+
+    assert prompt_tokens > 0
+    assert completion_tokens > 0
+
+
 _CACHED_USAGE: Final = {**_USAGE, "prompt_tokens_details": {"cached_tokens": 1400}}
 
 
@@ -143,9 +158,11 @@ def _fim_reply_with_cached_usage(request: httpx.Request) -> httpx.Response:
     )
 
 
-async def _logged_cost(capture: _LoggedCosts, stream: bool) -> object:
+async def _logged_cost(
+    capture: _LoggedCosts, stream: bool, model: str = "text-completion-codestral/codestral-latest"
+) -> object:
     response: Final = await litellm.atext_completion(
-        model="text-completion-codestral/codestral-latest",
+        model=model,
         prompt="def f(",
         stream=stream,
         api_key="codestral-key",
@@ -174,6 +191,25 @@ async def test_fim_stream_bills_cached_prompt_tokens_like_the_non_streamed_reque
     monkeypatch.setattr(litellm, "callbacks", [capture])
     streamed_cost: Final = await _logged_cost(capture, stream=True)
     non_streamed_cost: Final = await _logged_cost(capture, stream=False)
+
+    assert isinstance(non_streamed_cost, float) and non_streamed_cost > 0
+    assert streamed_cost == pytest.approx(non_streamed_cost)
+
+
+@pytest.mark.asyncio
+async def test_fim_stream_on_the_retired_codestral_name_bills_like_the_non_streamed_request(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    # Mistral answers codestral-2405 requests as codestral-latest (direct FIM call, 2026-12-09)
+    respx_mock.post("https://codestral.mistral.ai/v1/fim/completions").mock(side_effect=_fim_reply_with_cached_usage)
+    capture: Final = _LoggedCosts()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    streamed_cost: Final = await _logged_cost(capture, stream=True, model="text-completion-codestral/codestral-2405")
+    non_streamed_cost: Final = await _logged_cost(
+        capture, stream=False, model="text-completion-codestral/codestral-2405"
+    )
 
     assert isinstance(non_streamed_cost, float) and non_streamed_cost > 0
     assert streamed_cost == pytest.approx(non_streamed_cost)

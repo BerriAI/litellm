@@ -18,7 +18,7 @@ class _StreamChunkFields(TypedDict, total=False, extra_items=object):
 
 
 def _with_usage(chunk: GenericStreamingChunk, usage_fields: Mapping[str, object] | None) -> GenericStreamingChunk:
-    if usage_fields is None:
+    if not usage_fields:
         return chunk
     with_usage: Final[GenericStreamingChunk] = {
         **chunk,
