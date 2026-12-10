@@ -108,6 +108,7 @@ _HAPPY_WAN_PROFILE: Final[_ModelProfile] = replace(
     reference_key="start_image_url",
     default_duration="5",  # https://fal.ai/models/alibaba/happy-wan/us/prime/text-to-video/api (2026-12-10)
 )
+_COST_MAP_RESOLUTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({"1440p": "2k", "2160p": "4k"})
 _QUEUE_NAMESPACES: Final[frozenset[str]] = frozenset(("workflows", "comfy"))
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -154,8 +155,16 @@ def _profile_for_model(model: str) -> _ModelProfile:
         return _FLUX_3_MAX_PROFILE
     if model.startswith("alibaba/happy-wan/") and model.endswith(("/text-to-video", "/image-to-video")):
         return _HAPPY_WAN_PROFILE
-    is_seedance_reference: Final = model.startswith("bytedance/seedance-") and model.endswith("/reference-to-video")
-    return _SEEDANCE_REFERENCE_PROFILE if is_seedance_reference else _SEEDANCE_PROFILE
+    takes_reference_list: Final = model.startswith(("bytedance/seedance-", "blackforestlabs/flux-3.1/")) and (
+        model.endswith("/reference-to-video")
+    )
+    return _SEEDANCE_REFERENCE_PROFILE if takes_reference_list else _SEEDANCE_PROFILE
+
+
+def _billed_resolution(resolution: object, profile: _ModelProfile) -> str | None:
+    if not isinstance(resolution, str):
+        return profile.default_resolution
+    return _COST_MAP_RESOLUTION_LABELS.get(resolution.lower(), resolution)
 
 
 def _resolution_for_short_side(short_side: int, profile: _ModelProfile) -> str:
@@ -488,10 +497,7 @@ class FalAIVideoConfig(BaseVideoConfig):
             key: value
             for key, value in (
                 ("duration_seconds", duration),
-                (
-                    "video_resolution",
-                    resolution if isinstance(resolution, str) else profile.default_resolution,
-                ),
+                ("video_resolution", _billed_resolution(resolution, profile)),
             )
             if value is not None
         }

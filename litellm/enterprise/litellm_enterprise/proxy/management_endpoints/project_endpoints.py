@@ -34,7 +34,7 @@ from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN, TeamAccess, is_team_admin, is_team_member
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management.users.service import org_admin_org_ids
-from litellm.proxy.management_endpoints.common_utils import _set_object_metadata_field
+from litellm.proxy.management_endpoints.common_utils import _set_object_metadata_field, validate_budget_duration
 from litellm.proxy.management_endpoints.team_admin_field_permissions import team_admin_may_manage_projects
 from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_proxy_pools
 from litellm.proxy.management_helpers.customer_hierarchy import BUDGET_REFERENCE_FIELDS
@@ -57,7 +57,7 @@ from litellm.repositories.base_repository import record_to_dict
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.project_repository import ProjectRepository
+from litellm.repositories.project_repository import ProjectRepository, project_model_spend
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -726,6 +726,8 @@ async def new_project(
                 },
             )
 
+        validate_budget_duration(data.budget_duration)
+
         # ADD METADATA FIELDS
         for field in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
             if getattr(data, field, None) is not None:
@@ -938,6 +940,8 @@ async def update_project(
                     "error": "Project management is an enterprise feature. " + CommonProxyErrors.not_premium_user.value
                 },
             )
+
+        validate_budget_duration(data.budget_duration)
 
         # ADD METADATA FIELDS
         for field in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
@@ -1344,7 +1348,9 @@ async def project_info(
                 detail={"error": "You don't have access to this project"},
             )
 
-        return project
+        return LiteLLM_ProjectTable.model_validate(project, from_attributes=True).model_copy(
+            update={"model_spend": await project_model_spend(prisma_client.db, project_id)}
+        )
     except Exception as e:
         verbose_proxy_logger.exception(
             "litellm.proxy.management_endpoints.project_endpoints.project_info(): Exception occured - {}".format(str(e))
