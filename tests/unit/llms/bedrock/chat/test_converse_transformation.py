@@ -8842,7 +8842,7 @@ def test_bedrock_json_mode_fake_stream_preserves_preamble_in_chunks() -> None:
         assert [tool["toolSpec"]["name"] for tool in tool_config["tools"]] == ["json_tool_call"]
         return httpx.Response(200, json=response_json, request=request)
 
-    model: Final = "bedrock/us.anthropic.claude-opus-5-5"
+    model: Final = "bedrock/us.anthropic.claude-sonnet-4-20250514-v1:0"
     client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
     stream: Final = completion(
         model=model,
@@ -8859,8 +8859,8 @@ def test_bedrock_json_mode_fake_stream_preserves_preamble_in_chunks() -> None:
                 },
             },
         },
-        thinking={"type": "adaptive"},
-        max_tokens=1500,
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        max_tokens=2048,
         stream=True,
         aws_access_key_id="fake",
         aws_secret_access_key="fake",

@@ -107,7 +107,7 @@ class JsonModeAssistantMessage(BaseModel):
     provider_specific_fields: JsonModePreambleFields | None = None
 
 
-BEDROCK_JSON_SCHEMA_BACKEND: Final = "bedrock/us.anthropic.claude-opus-5-5"
+BEDROCK_JSON_SCHEMA_BACKEND: Final = "bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0"
 WAREHOUSE_PROMPT: Final = (
     "A warehouse has 3 shelves. Shelf A holds 17 boxes of 24 items, shelf B holds 9 boxes of 36 items minus 13 "
     "damaged items, and shelf C holds twice as many items as shelf B. How many usable items are there in total? "
@@ -230,8 +230,8 @@ class TestBedrockNative:
                     model=model,
                     messages=[{"role": "user", "content": WAREHOUSE_PROMPT}],
                     response_format=WAREHOUSE_RESPONSE_FORMAT,
-                    extra_body={"thinking": {"type": "adaptive"}},
-                    max_tokens=1500,
+                    extra_body={"thinking": {"type": "enabled", "budget_tokens": 1024}},
+                    max_tokens=2048,
                 )
                 .choices[0]
                 .message
