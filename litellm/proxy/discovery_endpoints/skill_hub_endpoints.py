@@ -67,6 +67,7 @@ from litellm.proxy.discovery_endpoints.skill_download_export import router as do
 from litellm.proxy.discovery_endpoints.skill_hub_mutations import (
     SkillMutationError,
     archive_writer,
+    draft_scanner,
     publication_error,
     write_skill,
     write_target,
@@ -542,7 +543,7 @@ async def draft_archive(file: UploadFile | None, source: ImportSkillRequest | No
 
 @router.post("/scan", response_model=SkillScanReport)
 async def scan_draft_skill(
-    caller: Annotated[UserAPIKeyAuth, Depends(archive_writer)],
+    caller: Annotated[UserAPIKeyAuth, Depends(draft_scanner)],
     client: Annotated[httpx.AsyncClient, Depends(import_http_client)],
     file: Annotated[UploadFile | None, File(description="Unpublished Agent Skill ZIP")] = None,
     source: Annotated[

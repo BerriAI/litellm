@@ -1004,6 +1004,17 @@ async def test_draft_scans_require_a_writer_and_configured_scanner(hub: HubClien
     assert response.status_code == status, response.text
 
 
+async def test_draft_scan_limit_leaves_room_to_publish(hub: HubClient) -> None:
+    archive = _zip(FILES)
+    for _ in range(10):
+        response = await hub.client.post(f"{HUB}/scan", headers=_headers(MASTER_KEY), files={"file": ("skill.zip", archive)})
+        assert response.status_code == 503, response.text
+    limited = await hub.client.post(f"{HUB}/scan", headers=_headers(MASTER_KEY), files={"file": ("skill.zip", archive)})
+    assert limited.status_code == 429 and limited.headers["retry-after"] == "60", limited.text
+    published = await _upload(hub, archive, MASTER_KEY)
+    assert published.status_code == 200, published.text
+
+
 async def test_unconfigured_scanning_preserves_manual_approval(pending_hub: HubClient) -> None:
     hub = pending_hub
     created = await _upload(hub, _zip(FILES), MEMBER_KEY, version=None)
