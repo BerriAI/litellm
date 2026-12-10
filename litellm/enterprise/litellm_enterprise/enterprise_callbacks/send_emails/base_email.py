@@ -8,6 +8,7 @@ import html
 import json
 import os
 from datetime import datetime, timezone
+from decimal import Decimal
 from math import isclose
 from typing import Final, List, Literal, Optional
 
@@ -68,6 +69,11 @@ from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import LITELLM_LOGO_URL
 
 _BUDGET_ALERT_CLAIMS_TARGET: Final = "budget_alert_claims"
+
+
+def _organization_email_amount(value: float) -> str:
+    # Suppress accumulated float noise without rounding sub-cent charges to zero.
+    return f"${Decimal(format(value, '.12g')):f}"
 
 
 def _render_email_body(
@@ -467,6 +473,10 @@ class BaseEmailLogger(CustomLogger):
             if event.max_budget is not None
             else "N/A"
         )
+        if event.event_group == Litellm_EntityType.ORGANIZATION and event.max_budget is not None:
+            spend_str = _organization_email_amount(event.spend or 0.0)
+            max_budget_str = _organization_email_amount(event.max_budget)
+            alert_threshold_str = _organization_email_amount(event.max_budget * threshold_fraction)
 
         if recipient_emails:
             # Multi-threshold path: batch send with generic key-based greeting
@@ -666,9 +676,10 @@ class BaseEmailLogger(CustomLogger):
             if user_info.max_budget is not None and user_info.spend is not None:
                 if user_info.max_budget_alert_emails:
                     # New path: multi-threshold alerts
-                    return await self._handle_multi_threshold_max_budget_alert(
+                    delivered = await self._handle_multi_threshold_max_budget_alert(
                         user_info=user_info, _cache=_cache
                     )
+                    return delivered if user_info.event_group == Litellm_EntityType.ORGANIZATION else None
 
                 alert_threshold = (
                     user_info.max_budget * EMAIL_BUDGET_ALERT_MAX_SPEND_ALERT_PERCENTAGE

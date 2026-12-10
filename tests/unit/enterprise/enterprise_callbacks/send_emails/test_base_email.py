@@ -1237,9 +1237,11 @@ async def test_organization_retries_only_the_refused_recipient(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("budget", "spend"), [(0.90, 0.18), (0.35, 0.06 + 0.01)])
+@pytest.mark.parametrize(
+    ("budget", "spend", "amount"), [(0.90, 0.18, "$0.18"), (0.35, 0.06 + 0.01, "$0.07"), (0.0005, 0.0001, "$0.0001")]
+)
 async def test_decimal_organization_threshold_alerts_at_the_exact_amount(
-    base_email_logger: BaseEmailLogger, mock_send_email: mock.AsyncMock, budget: float, spend: float
+    base_email_logger: BaseEmailLogger, mock_send_email: mock.AsyncMock, budget: float, spend: float, amount: str
 ) -> None:
     alert: Final = CallInfo(
         event_group=Litellm_EntityType.ORGANIZATION,
@@ -1252,6 +1254,9 @@ async def test_decimal_organization_threshold_alerts_at_the_exact_amount(
     mock_send_email.assert_not_called()
     await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert.model_copy(update={"spend": spend}))
     assert [c.kwargs["to_email"] for c in mock_send_email.call_args_list] == [["finance@example.com"]]
+    body = mock_send_email.call_args.kwargs["html_body"]
+    assert f"Current Spend:</b> {amount} <br" in body
+    assert f"Alert Threshold:</b> {amount} (20%)" in body
 
 
 @pytest.mark.asyncio
