@@ -1,6 +1,7 @@
 import asyncio
+import threading
 from collections.abc import AsyncIterator, Iterator
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 
 import anyio
@@ -12,7 +13,18 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.router_config import build_router_config
 from litellm.router_python_host import python_host
 from litellm.router_rust.core import RustCore
-from litellm.router_rust.invoke.streaming import StreamAttempt, _until_first_output, wrap_anthropic_stream
+from litellm.router_rust.invoke.streaming import (
+    StreamAttempt,
+    _chat_cache_read_tokens,
+    _chat_total_tokens,
+    _logged_cache_read_tokens,
+    _responses_usage,
+    _until_first_output,
+    _usage_cache_read_tokens,
+    _usage_total_tokens,
+    wrap_anthropic_stream,
+)
+from litellm.types.utils import GenericStreamingChunk
 
 
 class _ManualClock:
@@ -207,3 +219,142 @@ async def test_messages_text_deltas_reach_the_client_as_they_arrive_while_a_retr
         delta: next(sent for chunk, sent in relayed if delta in chunk) for delta in deltas
     }
     assert sent_when_delta_relayed == {delta: frames.index(delta) + 1 for delta in deltas}, relayed
+
+
+_CACHED_USAGE: Final = MappingProxyType(
+    {"input_tokens": 45, "input_tokens_details": {"cached_tokens": 30}, "output_tokens": 5, "total_tokens": 50}
+)
+
+
+def _responses_terminal_event(usage: object) -> SimpleNamespace:
+    return SimpleNamespace(type="response.completed", response=SimpleNamespace(usage=usage))
+
+
+@pytest.mark.parametrize(
+    ("last", "source"),
+    [
+        pytest.param(_responses_terminal_event(dict(_CACHED_USAGE)), None, id="on-the-terminal-event"),
+        pytest.param(
+            SimpleNamespace(type="response.output_text.delta"),
+            SimpleNamespace(completed_response=_responses_terminal_event(dict(_CACHED_USAGE))),
+            id="on-the-completed-response-the-source-kept",
+        ),
+    ],
+)
+def test_a_finished_responses_stream_reports_the_cache_reads_of_the_usage_its_total_comes_from(
+    last: object, source: object
+) -> None:
+    usage: Final = _responses_usage(last, source)
+
+    assert (_usage_total_tokens(usage), _usage_cache_read_tokens(usage)) == (50, 30)
+
+
+def test_a_finished_chat_stream_reports_the_cache_reads_of_the_usage_its_hidden_params_carry() -> None:
+    hidden_usage: Final = {
+        "prompt_tokens": 45,
+        "completion_tokens": 5,
+        "total_tokens": 50,
+        "prompt_tokens_details": {"cached_tokens": 30},
+    }
+    last: Final = SimpleNamespace(usage=None, _hidden_params={"usage": hidden_usage})
+
+    assert (_chat_total_tokens(last), _chat_cache_read_tokens(last)) == (50, 30)
+
+
+def test_a_drained_stream_reports_the_cache_reads_of_the_logged_payload_its_total_comes_from() -> None:
+    logged: Final = {
+        "total_tokens": 50,
+        "metadata": {
+            "usage_object": {
+                "prompt_tokens": 45,
+                "completion_tokens": 5,
+                "total_tokens": 50,
+                "prompt_tokens_details": {"cached_tokens": 30},
+            }
+        },
+    }
+
+    assert (_usage_total_tokens(logged), _logged_cache_read_tokens(logged)) == (50, 30)
+
+
+def test_a_provider_usage_record_cannot_pass_a_nested_usage_object_off_as_its_cache_reads() -> None:
+    impersonating: Final = {
+        "prompt_tokens": 45,
+        "completion_tokens": 5,
+        "total_tokens": 50,
+        "metadata": {
+            "usage_object": {
+                "prompt_tokens": 45,
+                "completion_tokens": 5,
+                "total_tokens": 50,
+                "prompt_tokens_details": {"cached_tokens": 45},
+            }
+        },
+    }
+
+    assert _usage_cache_read_tokens(impersonating) == 0
+
+
+def test_a_usage_record_the_normalizer_cannot_read_takes_no_cache_reads_off() -> None:
+    malformed: Final = {
+        "input_tokens": 15,
+        "output_tokens": 5,
+        "cache_read_input_tokens": 30,
+        "cache_creation_input_tokens": "many",
+    }
+
+    assert _usage_cache_read_tokens(malformed) == 0
+
+
+def test_a_usage_record_whose_cache_read_reports_disagree_takes_the_smallest_off() -> None:
+    disagreeing: Final = {
+        "input_tokens": 45,
+        "input_tokens_details": {"cached_tokens": 0},
+        "prompt_tokens_details": {"cached_tokens": 30},
+        "output_tokens": 5,
+        "total_tokens": 50,
+    }
+
+    assert _usage_cache_read_tokens(disagreeing) == 0
+
+
+class _ProviderStreamHeldOpen(litellm.CustomLLM):
+    def __init__(self, released: threading.Event) -> None:
+        super().__init__()
+        self._released: Final = released
+
+    def streaming(self, *args: object, **kwargs: object) -> Iterator[GenericStreamingChunk]:
+        try:
+            yield GenericStreamingChunk(text="hello ", is_finished=False, finish_reason="", index=0)
+            yield GenericStreamingChunk(text="world", is_finished=True, finish_reason="stop", index=0)
+        finally:
+            self._released.set()
+
+
+@pytest.mark.parametrize("closes_by", ("close", "with_block"))
+def test_a_sync_router_stream_closed_before_its_first_read_releases_the_provider_stream(
+    monkeypatch: pytest.MonkeyPatch, closes_by: str
+) -> None:
+    released: Final = threading.Event()
+    monkeypatch.setattr(
+        litellm,
+        "custom_provider_map",
+        [{"provider": "held-open-provider", "custom_handler": _ProviderStreamHeldOpen(released)}],
+    )
+    monkeypatch.setattr(litellm, "provider_list", list(litellm.provider_list))
+    monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "held", "litellm_params": {"model": "held-open-provider/model"}}]
+    )
+    stream: Final = router.completion(model="held", messages=[{"role": "user", "content": "hi"}], stream=True)
+    assert isinstance(stream, litellm.CustomStreamWrapper)
+    assert not released.is_set()
+
+    if closes_by == "close":
+        stream.close()
+    else:
+        with stream:
+            pass
+
+    assert released.is_set()
+    assert list(stream) == []

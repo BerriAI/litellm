@@ -243,6 +243,24 @@ describe("KeyInfoView", () => {
     await userEvent.click(await screen.findByRole("button", { name: /more key actions/i }));
   };
 
+  it("shows each configured IP or network once in key settings", async () => {
+    vi.mocked(useAuthorized).mockReturnValue({ ...baseUseAuthorizedMock, userRole: "Admin" });
+    renderWithProviders(
+      <KeyInfoView
+        keyData={{ ...MOCK_KEY_DATA, allowed_ips: ["192.0.2.7", "2001:db8::/32", "192.0.2.7"] }}
+        onClose={() => {}}
+        keyId="test-key-id"
+        teams={[]}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(screen.getByText("Allowed IPs")).toBeVisible();
+    expect(screen.getByText("192.0.2.7")).toBeVisible();
+    expect(screen.getByText("2001:db8::/32")).toBeVisible();
+  });
+
   it("shows key-scoped auto-router usage as its own admin tab", async () => {
     vi.mocked(useAuthorized).mockReturnValue({ ...baseUseAuthorizedMock, userRole: "Admin" });
     renderWithProviders(<KeyInfoView keyData={MOCK_KEY_DATA} onClose={() => {}} keyId="test-key-id" teams={[]} />);
@@ -1040,6 +1058,58 @@ describe("KeyInfoView", () => {
       await userEvent.click(screen.getByRole("button", { name: /edit settings/i }));
       expect(await screen.findByTestId("key-edit-view-stub")).toBeInTheDocument();
       expect(editViewMocks.editingMemberKeyAsTeamAdmin).toBe(true);
+    });
+
+    describe("for a user-role member of the key's team", () => {
+      const teamId = "test-team-id";
+      const memberUserId = "team-member-user";
+      const ownerlessTeamKey = { ...MOCK_KEY_DATA, team_id: teamId, user_id: null } as unknown as typeof MOCK_KEY_DATA;
+      const signInAsMemberOfTeamGranting = (teamMemberPermissions: string[]) => {
+        vi.mocked(useTeams).mockReturnValue({
+          teams: [
+            {
+              team_id: teamId,
+              team_alias: "Test Team",
+              models: [],
+              max_budget: null,
+              budget_duration: null,
+              tpm_limit: null,
+              rpm_limit: null,
+              organization_id: "org-1",
+              created_at: "2025-01-01T00:00:00Z",
+              keys: [],
+              members_with_roles: [{ user_id: memberUserId, role: "user" }],
+              team_member_permissions: teamMemberPermissions,
+              spend: 0,
+            },
+          ],
+          setTeams: vi.fn(),
+        });
+        vi.mocked(useAuthorized).mockReturnValue({
+          ...baseUseAuthorizedMock,
+          userId: memberUserId,
+          userRole: "Internal User",
+        });
+      };
+
+      it("should open the edit form, and keep Regenerate hidden, when the team grants /key/update", async () => {
+        signInAsMemberOfTeamGranting(["/key/info", "/key/update"]);
+
+        await renderAndOpenSettingsTab(ownerlessTeamKey);
+
+        expect(screen.queryByRole("button", { name: /regenerate/i })).not.toBeInTheDocument();
+        await userEvent.click(screen.getByRole("button", { name: /edit settings/i }));
+        expect(await screen.findByTestId("key-edit-view-stub")).toBeInTheDocument();
+        expect(editViewMocks.editingMemberKeyAsTeamAdmin).toBe(false);
+      });
+
+      it("should not show the Edit Settings button when the team does not grant /key/update", async () => {
+        signInAsMemberOfTeamGranting(["/key/info"]);
+
+        await renderAndOpenSettingsTab(ownerlessTeamKey);
+
+        expect(screen.queryByRole("button", { name: /edit settings/i })).not.toBeInTheDocument();
+      });
     });
   });
 

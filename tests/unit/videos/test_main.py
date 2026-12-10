@@ -609,3 +609,68 @@ async def test_routed_video_generation_on_a_caller_made_logging_object_bills_the
         video: Final = await router.avideo_generation(**request, litellm_logging_obj=logging_obj)
     assert upstream.call_count == 1
     assert video._hidden_params["response_cost"] == pytest.approx(seconds * price_per_second)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_served_by_an_unpriced_deployment_bills_the_catalog_price_after_a_custom_priced_one_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    catalog_price_per_second: Final = 0.005
+    seconds: Final = 4
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            "fal_ai/fal-ai/scripted-catalog-video/text-to-video": {
+                "litellm_provider": "fal_ai",
+                "mode": "video_generation",
+                "output_cost_per_second": catalog_price_per_second,
+            },
+        },
+    )
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="avideo_generation",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime(2026, 1, 1),
+        is_async_call=True,
+        model="scripted-video-group",
+        prompt="clip",
+        seconds=str(seconds),
+        litellm_call_id="retried-call",
+    )
+    router: Final = litellm.Router(
+        num_retries=1,
+        model_list=[
+            {
+                "model_name": "scripted-video-group",
+                "litellm_params": {
+                    "model": "fal_ai/fal-ai/scripted-failing-video/text-to-video",
+                    "api_key": "synthetic-fal-key",
+                    "output_cost_per_second": 1.0,
+                    "order": 1,
+                },
+                "model_info": {"id": "custom-priced"},
+            },
+            {
+                "model_name": "scripted-video-group",
+                "litellm_params": {
+                    "model": "fal_ai/fal-ai/scripted-catalog-video/text-to-video",
+                    "api_key": "synthetic-fal-key",
+                    "order": 2,
+                },
+                "model_info": {"id": "catalog-priced"},
+            },
+        ],
+    )
+    with respx.mock:
+        failing: Final = respx.post("https://queue.fal.run/fal-ai/scripted-failing-video/text-to-video").mock(
+            return_value=httpx.Response(401, json={"detail": "unauthorized"})
+        )
+        serving: Final = respx.post("https://queue.fal.run/fal-ai/scripted-catalog-video/text-to-video").mock(
+            return_value=httpx.Response(200, json={"request_id": "retried-clip"})
+        )
+        video: Final = await router.avideo_generation(**request, litellm_logging_obj=logging_obj)
+    assert (failing.call_count, serving.call_count) == (1, 1)
+    assert video._hidden_params["response_cost"] == pytest.approx(seconds * catalog_price_per_second)

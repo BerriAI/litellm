@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     native_redacted_thinking_data,
     responses_reasoning_items_from_thinking_blocks,
     strip_encrypted_reasoning_from_messages,
+    thinking_block_from_reasoning_item,
 )
 
 
@@ -170,6 +171,50 @@ def test_native_redacted_thinking_data_only_unwraps_the_converse_base64_layer(da
 @pytest.mark.parametrize("data", [_NATIVE_REDACTED_DATA, _CONVERSE_REDACTED_DATA], ids=["native", "legacy-wrapped"])
 def test_converse_redacted_content_wraps_claude_native_data_exactly_once(data: str) -> None:
     assert converse_redacted_content(data) == _CONVERSE_REDACTED_DATA
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        pytest.param(
+            {
+                "type": "reasoning",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "17 * 23 is 391."}],
+                "encrypted_content": "opaque-bytes",
+            },
+            {
+                "type": "thinking",
+                "thinking": "17 * 23 is 391.",
+                "signature": encrypted_reasoning_signature("opaque-bytes"),
+            },
+            id="raw-reasoning-text-without-summary",
+        ),
+        pytest.param(
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Multiplied the numbers."}],
+                "content": [{"type": "reasoning_text", "text": "17 * 23 is 391."}],
+                "encrypted_content": "opaque-bytes",
+            },
+            {
+                "type": "thinking",
+                "thinking": "Multiplied the numbers.",
+                "signature": encrypted_reasoning_signature("opaque-bytes"),
+            },
+            id="summary-wins-over-raw-reasoning-text",
+        ),
+        pytest.param(
+            {"type": "reasoning", "summary": [], "content": [], "encrypted_content": "opaque-bytes"},
+            {"type": "redacted_thinking", "data": encrypted_reasoning_signature("opaque-bytes")},
+            id="no-readable-text",
+        ),
+    ],
+)
+def test_reasoning_item_becomes_redacted_thinking_only_when_it_has_no_readable_text(
+    item: dict[str, object], expected: dict[str, object]
+) -> None:
+    assert thinking_block_from_reasoning_item(item) == expected
 
 
 _TURN_SETTINGS_MARKER: Final = "litellm_turn_settings:"

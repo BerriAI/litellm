@@ -268,8 +268,10 @@ fn redacted_choice(choice: &Value) -> Value {
                 copy.set(key, with_redacted_provider_fields(holder));
             }
         }
-        if is_set(source, "token_ids") {
-            copy.set("token_ids", Value::None);
+        for field in ["token_ids", "logprobs"] {
+            if is_set(source, field) {
+                copy.set(field, Value::None);
+            }
         }
         let body_key = ["message", "delta"]
             .into_iter()
@@ -379,6 +381,7 @@ fn redacted_output_part(part: &Value, fields: &[&str]) -> Value {
         Value::Dict(items) => Value::Dict(
             items
                 .iter()
+                .filter(|(key, _)| !matches!(key, Value::Str(name) if name == "logprobs"))
                 .map(|(key, value)| {
                     let redacts = !matches!(value, Value::None)
                         && matches!(key, Value::Str(name) if fields.contains(&name.as_str()));
@@ -683,6 +686,7 @@ pub(crate) fn redacted_request_body(body: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use litellm_python_compat::json;
+    use rstest::rstest;
 
     use super::{redacted_request_body, redacted_response};
 
@@ -702,6 +706,22 @@ mod tests {
         assert_eq!(
             json::dumps_compact(&redacted_response(&parsed("[1]"))).unwrap(),
             r#"{"text":"redacted-by-litellm"}"#
+        );
+    }
+
+    #[rstest]
+    #[case::chat_choice(
+        r#"{"choices":[{"message":{"content":"hi"},"logprobs":{"content":[{"token":"hi","bytes":[104,105],"logprob":-0.1}]}}]}"#,
+        r#"{"choices":[{"message":{"content":"redacted-by-litellm"},"logprobs":null}]}"#
+    )]
+    #[case::responses_api_text_part(
+        r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"hi","logprobs":[{"token":"hi","bytes":[104,105],"logprob":-0.1}]}]}]}"#,
+        r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"redacted-by-litellm"}]}]}"#
+    )]
+    fn redacted_answers_lose_their_logprobs(#[case] response: &str, #[case] expected: &str) {
+        assert_eq!(
+            json::dumps_compact(&redacted_response(&parsed(response))).unwrap(),
+            expected
         );
     }
 

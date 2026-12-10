@@ -8,7 +8,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTable, LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.mcp_server import mcp_server_manager
-from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements, MCPRequestHandler
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
 from litellm.types.proxy.agent_identity import ManagedAgentContext
@@ -460,6 +460,27 @@ async def test_delegation_never_borrows_another_teams_server_or_tools(
     assert await MCPRequestHandler.get_allowed_tools_for_server("linear", auth) == []
     ordinary: Final = await MCPRequestHandler.reload_admitted_user("human", requires_fresh_policy=True)
     assert set(await MCPRequestHandler.resolve_admitted_subject_servers(ordinary)) == {"slack", "linear"}
+
+
+@pytest.mark.asyncio
+async def test_delegated_server_grant_revoked_after_rate_limit_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    user: Final = LiteLLM_UserTable(user_id="human", teams=["team"], organization_memberships=[])
+    team: Final = LiteLLM_TeamTable(
+        team_id="team",
+        members_with_roles=[{"user_id": "human", "role": "user"}],
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="team-grant", mcp_servers=["slack"]),
+        metadata={"mcp_rpm_limit": {"slack": 10}},
+    )
+    revoked: Final = team.model_copy(
+        update={"object_permission": LiteLLM_ObjectPermissionTable(object_permission_id="team-grant", mcp_servers=[])}
+    )
+    monkeypatch.setattr(auth_checks, "get_user_object", AsyncMock(return_value=user))
+    monkeypatch.setattr(auth_checks, "get_team_object", AsyncMock(side_effect=(team, team, team, revoked, revoked)))
+    auth: Final = actor(None, delegated=True)
+    auth.team_id = "team"
+
+    with CatalogEntitlements().bind():
+        assert await MCPRequestHandler.get_allowed_mcp_servers(auth) == []
 
 
 @pytest.mark.asyncio
