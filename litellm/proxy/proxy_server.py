@@ -5244,10 +5244,25 @@ def _set_redis_usage_cache(coordination_redis_cache: RedisCache | None) -> None:
 
 def _resolve_coordination_redis_env_refs(raw_params: Mapping[str, object]) -> dict[str, object]:
     """Resolve `os.environ/VAR` references in a coordination_redis block."""
-    return {
-        key: (get_secret(value) if isinstance(value, str) and value.startswith("os.environ/") else value)
-        for key, value in raw_params.items()
-    }
+    return dict(
+        litellm._redis.resolve_secret_references(
+            raw_params,
+            keeps_password_reference=litellm._redis.password_refresh_enabled(raw_params.get("password_refresh")),
+        )
+    )
+
+
+_CACHE_PARAMS: Final = TypeAdapter(Mapping[str, object])
+
+
+def _resolved_cache_params(cache_params: Mapping[str, object]) -> Mapping[str, object]:
+    """Resolve `os.environ/VAR` references in `cache_params`. A Redis cache with password refresh on keeps its
+    password as the reference the refresh re-reads."""
+    return litellm._redis.resolve_secret_references(
+        cache_params,
+        keeps_password_reference=cache_params.get("type", "redis") == "redis"
+        and litellm._redis.password_refresh_enabled(cache_params.get("password_refresh")),
+    )
 
 
 def build_redis_usage_cache(redis_params: Mapping[str, object]) -> RedisCache:
@@ -6940,7 +6955,6 @@ class ProxyConfig:
                     if (cache_type == "redis" or cache_type == "redis-semantic") and len(cache_params.keys()) == 0:
                         cache_host = get_secret("REDIS_HOST", None)
                         cache_port = get_secret("REDIS_PORT", None)
-                        cache_password = None
                         cache_params.update(
                             {
                                 "type": cache_type,
@@ -6949,15 +6963,17 @@ class ProxyConfig:
                             }
                         )
 
-                        if get_secret("REDIS_PASSWORD", None) is not None:
-                            cache_password = get_secret("REDIS_PASSWORD", None)
+                        if (
+                            not (cache_type == "redis" and litellm._redis.password_refresh_enabled(None))
+                            and get_secret("REDIS_PASSWORD", None) is not None
+                        ):
                             cache_params.update(
                                 {
-                                    "password": cache_password,
+                                    "password": get_secret("REDIS_PASSWORD", None),
                                 }
                             )
 
-                        # Assuming cache_type, cache_host, cache_port, and cache_password are strings
+                        # Assuming cache_type, cache_host, and cache_port are strings
                         verbose_proxy_logger.debug(
                             "%sCache Type:%s %s",
                             blue_color_code,
@@ -6976,17 +6992,9 @@ class ProxyConfig:
                             reset_color_code,
                             cache_port,
                         )
-                        verbose_proxy_logger.debug(
-                            "%sCache Password:%s %s",
-                            blue_color_code,
-                            reset_color_code,
-                            cache_password,
-                        )
 
                     # users can pass os.environ/ variables on the proxy - we should read them from the env
-                    for key, value in cache_params.items():
-                        if isinstance(value, str) and value.startswith("os.environ/"):
-                            cache_params[key] = get_secret(value)
+                    cache_params.update(_resolved_cache_params(_CACHE_PARAMS.validate_python(cache_params)))
 
                     ## to pass a complete url, or set ssl=True, etc. just set it as `os.environ[REDIS_URL] = <your-redis-url>`, _redis.py checks for REDIS specific environment variables
                     _set_redis_usage_cache(

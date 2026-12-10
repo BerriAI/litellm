@@ -14026,6 +14026,29 @@ def test_init_coordination_redis_resolves_os_environ_references():
     assert usage_cache.init_kwargs["host"] == "resolved-host"
 
 
+def test_init_coordination_redis_keeps_a_refreshed_password_as_a_reference():
+    """With password_refresh on, the Redis client re-reads the password by name, so the block must hand it the
+    reference and the setting instead of the value read at startup."""
+    usage_cache, _, _ = _run_init_coordination_redis(
+        config={
+            "general_settings": {
+                "coordination_redis": {
+                    "host": "os.environ/COORD_REDIS_HOST",
+                    "password": "os.environ/COORD_REDIS_PASSWORD",
+                    "password_refresh": True,
+                }
+            }
+        },
+        env={"COORD_REDIS_HOST": "resolved-host", "COORD_REDIS_PASSWORD": "read-at-startup"},
+    )
+
+    assert usage_cache.init_kwargs == {
+        "host": "resolved-host",
+        "password": "os.environ/COORD_REDIS_PASSWORD",
+        "password_refresh": True,
+    }
+
+
 def test_init_coordination_redis_startup_nodes_builds_cluster_client():
     """A coordination_redis block with startup_nodes must construct a cluster
     client, so cluster-aware consumers (v3 rate limiter) take the cluster path."""

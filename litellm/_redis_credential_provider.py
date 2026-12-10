@@ -9,6 +9,8 @@ from urllib.parse import urlencode
 
 from redis.credentials import CredentialProvider
 
+from litellm._logging import verbose_logger
+
 if TYPE_CHECKING:
     from botocore.credentials import Credentials
 
@@ -125,6 +127,83 @@ class GCPIAMCredentialProvider(CredentialProvider):
     async def get_credentials_async(self) -> tuple[str]:
         token: Final = await asyncio.to_thread(_get_cached_gcp_iam_token, self._gcp_service_account)
         return (token,)
+
+
+class RefreshingPasswordCredentialProvider(CredentialProvider):
+    """Re-reads a static Redis password by its secret name, so a rotated password reaches every new connection.
+
+    A password is reused for `refresh_seconds`. One caller reads at a time. The rest use the last password read,
+    or wait for the read when there is none yet. A read that fails or finds nothing keeps the last password read.
+    """
+
+    def __init__(
+        self,
+        secret_name: str,
+        read: Callable[[str], str | None],
+        refresh_seconds: float,
+        username: str | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._secret_name: Final = secret_name
+        self._read: Final = read
+        self._refresh_seconds: Final = refresh_seconds
+        self._username: Final = username
+        self._clock: Final = clock
+        self._lock: Final = threading.Lock()
+        self._held: tuple[str, float] | None = None
+        self._read_is_failing: bool = False
+
+    def seed(self, password: str) -> None:
+        """Start from a password the caller already read, unless one is held."""
+        with self._lock:
+            if self._held is None:
+                self._held = (password, self._clock() + self._refresh_seconds)
+
+    def _fresh_password(self) -> str | None:
+        held: Final = self._held
+        return held[0] if held is not None and self._clock() < held[1] else None
+
+    def _read_outcome(self) -> tuple[str | None, str]:
+        try:
+            return self._read(self._secret_name) or None, "the secret has no value"
+        except Exception as error:  # noqa: BLE001  # each secret manager client raises its own SDK's errors
+            return None, type(error).__name__
+
+    def _password(self) -> str:
+        fresh: Final = self._fresh_password()
+        if fresh is not None:
+            return fresh
+        held: Final = self._held
+        if held is not None and not self._lock.acquire(blocking=False):
+            return held[0]
+        if held is None:
+            _ = self._lock.acquire()
+        try:
+            return self._fresh_password() or self._refreshed_password()
+        finally:
+            self._lock.release()
+
+    def _refreshed_password(self) -> str:
+        read, problem = self._read_outcome()
+        if read is None and not self._read_is_failing:
+            verbose_logger.warning(
+                "Redis password refresh could not read secret %s (%s). Keeping the last password read.",
+                self._secret_name,
+                problem,
+            )
+        self._read_is_failing = read is None
+        password: Final = read if read is not None else (None if self._held is None else self._held[0])
+        if password is None:
+            raise RuntimeError(f"Unable to read the Redis password from secret {self._secret_name}")
+        self._held = (password, self._clock() + self._refresh_seconds)
+        return password
+
+    def get_credentials(self) -> tuple[str] | tuple[str, str]:
+        password: Final = self._password()
+        return (self._username, password) if self._username else (password,)
+
+    async def get_credentials_async(self) -> tuple[str] | tuple[str, str]:
+        return await asyncio.to_thread(self.get_credentials)
 
 
 _ELASTICACHE_SERVICE_NAME: Final = "elasticache"

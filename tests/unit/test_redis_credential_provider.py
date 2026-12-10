@@ -1,12 +1,14 @@
 import asyncio
 import builtins
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from litellm._redis_credential_provider import ElastiCacheIAMCredentialProvider
+from litellm._redis_credential_provider import ElastiCacheIAMCredentialProvider, RefreshingPasswordCredentialProvider
 
 
 class _FakeCredentials:
@@ -234,3 +236,174 @@ def test_elasticache_provider_encodes_reserved_characters_in_the_user_name():
     assert returned_user_name == user_name
     assert query["User"] == [user_name]
     assert query["Action"] == ["connect"]
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _Secret:
+    """A secret store whose value can rotate or whose read can fail."""
+
+    def __init__(self, value: str | None) -> None:
+        self.value = value
+        self.error: Exception | None = None
+        self.asked: list[str] = []
+
+    def __call__(self, secret_name: str) -> str | None:
+        self.asked.append(secret_name)
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+
+def _refreshing_provider(secret: _Secret, clock: _Clock, username: str | None = None):
+    return RefreshingPasswordCredentialProvider(
+        secret_name="CACHE_PASSWORD",
+        read=secret,
+        refresh_seconds=30.0,
+        username=username,
+        clock=clock,
+    )
+
+
+def test_refreshing_password_provider_picks_up_a_rotated_password_after_the_reuse_window():
+    secret, clock = _Secret("before-rotation"), _Clock()
+    provider = _refreshing_provider(secret, clock)
+
+    first = provider.get_credentials()
+    secret.value = "after-rotation"
+    clock.now += 29.0
+    inside_window = provider.get_credentials()
+    clock.now += 1.0
+    after_window = provider.get_credentials()
+
+    assert (first, inside_window, after_window, secret.asked) == (
+        ("before-rotation",),
+        ("before-rotation",),
+        ("after-rotation",),
+        ["CACHE_PASSWORD", "CACHE_PASSWORD"],
+    )
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("secret manager is down"), None], ids=["read raises", "no value"])
+def test_refreshing_password_provider_keeps_the_last_password_until_a_read_works_again(failure):
+    secret, clock = _Secret("last-good"), _Clock()
+    provider = _refreshing_provider(secret, clock)
+    provider.get_credentials()
+
+    secret.value, secret.error = None, failure
+    clock.now += 30.0
+    during_outage = provider.get_credentials()
+    still_inside_window = provider.get_credentials()
+    secret.value, secret.error = "rotated", None
+    clock.now += 30.0
+    after_recovery = provider.get_credentials()
+
+    assert (during_outage, still_inside_window, after_recovery, len(secret.asked)) == (
+        ("last-good",),
+        ("last-good",),
+        ("rotated",),
+        3,
+    )
+
+
+def test_refreshing_password_provider_warns_once_per_outage_and_never_logs_the_password(caplog):
+    secret, clock = _Secret("last-good-password"), _Clock()
+    provider = _refreshing_provider(secret, clock)
+    provider.get_credentials()
+    secret.error = RuntimeError("denied for last-good-password")
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        for _ in range(3):
+            clock.now += 30.0
+            provider.get_credentials()
+
+    warnings = [record.getMessage() for record in caplog.records if "password refresh" in record.getMessage()]
+    assert len(warnings) == 1
+    assert "CACHE_PASSWORD" in warnings[0]
+    assert "last-good-password" not in caplog.text
+
+
+def test_refreshing_password_provider_fails_the_connection_when_no_password_was_ever_read():
+    provider = _refreshing_provider(_Secret(None), _Clock())
+
+    with pytest.raises(RuntimeError, match="CACHE_PASSWORD"):
+        provider.get_credentials()
+
+
+def test_refreshing_password_provider_seed_is_used_first_and_never_replaces_a_read_password():
+    secret, clock = _Secret("from-secret-manager"), _Clock()
+    provider = _refreshing_provider(secret, clock)
+
+    provider.seed("read-at-startup")
+    seeded = provider.get_credentials()
+    clock.now += 30.0
+    refreshed = provider.get_credentials()
+    provider.seed("stale-startup-value")
+
+    assert (seeded, refreshed, provider.get_credentials(), len(secret.asked)) == (
+        ("read-at-startup",),
+        ("from-secret-manager",),
+        ("from-secret-manager",),
+        1,
+    )
+
+
+def test_refreshing_password_provider_sends_the_username_with_the_password():
+    provider = _refreshing_provider(_Secret("secret-value"), _Clock(), username="cache-user")
+
+    assert provider.get_credentials() == ("cache-user", "secret-value")
+    assert asyncio.run(provider.get_credentials_async()) == ("cache-user", "secret-value")
+
+
+def test_refreshing_password_provider_reads_once_for_connections_opened_together():
+    release = threading.Event()
+    asked: list[str] = []
+
+    def slow_read(secret_name: str) -> str:
+        asked.append(secret_name)
+        release.wait(timeout=5)
+        return "shared-password"
+
+    provider = RefreshingPasswordCredentialProvider(
+        secret_name="CACHE_PASSWORD", read=slow_read, refresh_seconds=30.0, clock=_Clock()
+    )
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        connections = [pool.submit(provider.get_credentials) for _ in range(8)]
+        release.set()
+        credentials = [connection.result(timeout=5) for connection in connections]
+
+    assert credentials == [("shared-password",)] * 8
+    assert asked == ["CACHE_PASSWORD"]
+
+
+def test_refreshing_password_provider_does_not_hold_connections_behind_a_slow_read():
+    release, reading = threading.Event(), threading.Event()
+    clock = _Clock()
+
+    def read(secret_name: str) -> str:
+        if not reading.is_set():
+            return "last-good"
+        release.wait(timeout=5)
+        return "rotated"
+
+    provider = RefreshingPasswordCredentialProvider(
+        secret_name="CACHE_PASSWORD", read=read, refresh_seconds=30.0, clock=clock
+    )
+    provider.get_credentials()
+    clock.now += 30.0
+    reading.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        slow_refresh = pool.submit(provider.get_credentials)
+        while not provider._lock.locked():
+            threading.Event().wait(0.001)
+        meanwhile = provider.get_credentials()
+        release.set()
+        refreshed = slow_refresh.result(timeout=5)
+
+    assert (meanwhile, refreshed, provider.get_credentials()) == (("last-good",), ("rotated",), ("rotated",))

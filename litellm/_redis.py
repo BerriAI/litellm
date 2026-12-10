@@ -13,7 +13,7 @@ import json
 # s/o [@Frank Colson](https://www.linkedin.com/in/frank-colson-422b9b183/) for this redis implementation
 import os
 from collections.abc import Callable, Mapping
-from functools import reduce
+from functools import lru_cache, reduce
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit, urlunsplit
@@ -28,14 +28,17 @@ from litellm._redis_credential_provider import (
     AzureADCredentialProvider,
     ElastiCacheIAMCredentialProvider,
     GCPIAMCredentialProvider,
+    RefreshingPasswordCredentialProvider,
     generate_gcp_iam_access_token,
 )
 from litellm.constants import (
     REDIS_CLUSTER_HEALTH_CHECK_INTERVAL,
     REDIS_CONNECTION_POOL_TIMEOUT,
+    REDIS_PASSWORD_REFRESH_SECONDS,
     REDIS_SOCKET_TIMEOUT,
 )
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
+from litellm.secret_managers.main import read_secret_from_manager, secret_manager_would_be_consulted
 
 from ._logging import verbose_logger
 
@@ -43,6 +46,10 @@ _generate_gcp_iam_access_token = generate_gcp_iam_access_token
 
 AZURE_REDIS_SCOPE: Final = "https://redis.azure.com/.default"
 _UNWRAPPED_INIT: Final = TypeAdapter(object)
+
+_PASSWORD_REFRESH_SETTING: Final = "password_refresh"
+_SECRET_REFERENCE_PREFIX: Final = "os.environ/"
+_DEFAULT_PASSWORD_SECRET: Final = "REDIS_PASSWORD"
 
 _AWS_IAM_KWARG_NAMES: Final = (
     "aws_iam_auth",
@@ -518,12 +525,72 @@ def _or_secrets(value: object, read: Callable[[str], object], *names: str) -> ob
     return reduce(lambda found, name: found or read(name), names, value)
 
 
+def password_refresh_enabled(setting: object) -> bool:
+    """Whether a Redis config's `password_refresh` value, or else `REDIS_PASSWORD_REFRESH`, turns the refresh on."""
+    configured: Final = (
+        get_secret(setting) if isinstance(setting, str) and setting.startswith(_SECRET_REFERENCE_PREFIX) else setting
+    )
+    return _coerces_to_true(get_secret("REDIS_PASSWORD_REFRESH") if configured is None else configured)
+
+
+def resolve_secret_references(params: Mapping[str, object], keeps_password_reference: bool) -> Mapping[str, object]:
+    """Resolve the `os.environ/` references in a Redis config. A password that password refresh re-reads by name
+    stays a reference."""
+    return {
+        key: get_secret(value)
+        if isinstance(value, str)
+        and value.startswith(_SECRET_REFERENCE_PREFIX)
+        and not (key == "password" and keeps_password_reference)
+        else value
+        for key, value in params.items()
+    }
+
+
+def _read_refreshed_password(secret_name: str) -> str | None:
+    if secret_manager_would_be_consulted(secret_name):
+        return read_secret_from_manager(secret_name)
+    return os.environ.get(secret_name)
+
+
+@lru_cache(maxsize=None)
+def _refreshing_password_provider(secret_name: str, username: str | None) -> RefreshingPasswordCredentialProvider:
+    return RefreshingPasswordCredentialProvider(
+        secret_name=secret_name,
+        read=_read_refreshed_password,
+        refresh_seconds=REDIS_PASSWORD_REFRESH_SECONDS,
+        username=username,
+    )
+
+
+def _refreshed_secret_name(configured_password: object) -> str | None:
+    if configured_password is None:
+        return _DEFAULT_PASSWORD_SECRET
+    if isinstance(configured_password, str) and configured_password.startswith(_SECRET_REFERENCE_PREFIX):
+        return configured_password.removeprefix(_SECRET_REFERENCE_PREFIX)
+    verbose_logger.warning(
+        "Redis password_refresh is on, but the password is written in the config instead of as an "
+        "os.environ/ reference, so it cannot be re-read and stays fixed."
+    )
+    return None
+
+
+def _with_refreshing_password(merged: Mapping[str, object], configured_password: object) -> Mapping[str, object]:
+    password: Final = _setting_text(merged, "password")
+    secret_name: Final = None if password is None else _refreshed_secret_name(configured_password)
+    if password is None or secret_name is None:
+        return merged
+    provider: Final = _refreshing_password_provider(secret_name, _setting_text(merged, "username"))
+    provider.seed(password)
+    return {**{k: v for k, v in merged.items() if k != "password"}, "credential_provider": provider}
+
+
 def merge_redis_kwargs(
     env_overrides: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: _get_redis_client_logic swaps settings for client objects in place
     overrides: Final = {
         k: get_secret(v.replace("os.environ/", "")) if isinstance(v, str) and v.startswith("os.environ/") else v
         for k, v in env_overrides.items()
+        if k != _PASSWORD_REFRESH_SETTING
     }
     # An explicitly configured connection target outranks REDIS_URL from the
     # environment. Without this, the url branch strips the caller's
@@ -573,7 +640,11 @@ def merge_redis_kwargs(
         else ()
     )
     filled: Final = (*targets, *identities.items(), *azure, *aws)
-    return {**layered, **{k: v for k, v in filled if v is not None}}
+    merged: Final = {**layered, **{k: v for k, v in filled if v is not None}}
+    iam_enabled: Final = gcp_enabled or azure_enabled or _coerces_to_true(layered.get("aws_iam_auth"))
+    if iam_enabled or not password_refresh_enabled(env_overrides.get(_PASSWORD_REFRESH_SETTING)):
+        return merged
+    return dict(_with_refreshing_password(merged, env_overrides.get("password")))
 
 
 def _get_redis_client_logic(**env_overrides: object) -> dict[str, object]:

@@ -356,12 +356,24 @@ def get_secret_bool(
         return str_to_bool(_secret_value)
 
 
+def read_secret_from_manager(secret_name: str) -> str | None:
+    """Read `secret_name` from the configured secret manager, raising what the manager raises instead of
+    falling back to the environment the way `get_secret` does."""
+    key_management_system: Final = litellm._key_management_system
+    key_management_settings: Final = litellm._key_management_settings
+    is_hosted: Final = secret_manager_would_be_consulted(secret_name)
+    return get_secret_from_manager(
+        client=_SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client),
+        key_manager=key_management_system.value if key_management_system is not None and is_hosted else "local",
+        secret_name=secret_name,
+        key_management_settings=key_management_settings,
+    )
+
+
 def get_secret(
     secret_name: str,
     default_value: str | bool | None = None,
 ) -> str | bool | None:
-    key_management_system: Final = litellm._key_management_system
-    key_management_settings: Final = litellm._key_management_settings
     secret = None
 
     if secret_name.startswith("os.environ/"):
@@ -461,25 +473,7 @@ def get_secret(
     try:
         if _should_read_secret_from_secret_manager() and litellm.secret_manager_client is not None:
             try:
-                client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
-                key_manager = "local"
-                if key_management_system is not None:
-                    key_manager = key_management_system.value
-
-                if key_management_settings is not None:
-                    if (
-                        key_management_settings.hosted_keys is not None
-                        and secret_name not in key_management_settings.hosted_keys
-                    ):  # allow user to specify which keys to check in hosted key manager
-                        key_manager = "local"
-
-                # Delegate to the secret manager handler
-                secret = get_secret_from_manager(
-                    client=client,
-                    key_manager=key_manager,
-                    secret_name=secret_name,
-                    key_management_settings=key_management_settings,
-                )
+                secret = read_secret_from_manager(secret_name)
             except Exception as e:  # check if it's in os.environ
                 verbose_logger.error(
                     "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",

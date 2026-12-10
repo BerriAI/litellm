@@ -33,17 +33,22 @@ from litellm._redis import (
     get_redis_connection_pool,
     get_redis_url_from_environment,
     merge_redis_kwargs,
+    password_refresh_enabled,
+    resolve_secret_references,
 )
 from litellm._redis_credential_provider import (
     AzureADCredentialProvider,
     ElastiCacheIAMCredentialProvider,
     GCPIAMCredentialProvider,
+    RefreshingPasswordCredentialProvider,
     _token_cache,
 )
 from litellm.caching.redis_cache import RedisCache
 from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.constants import REDIS_CLUSTER_HEALTH_CHECK_INTERVAL
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.proxy._types import CoordinationRedisParams
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 
 class _StubCredentialProvider(CredentialProvider):
@@ -3410,3 +3415,272 @@ def test_redis_py_kwargs_catalog_names_the_environment_kwargs_python_reads():
     catalogued: Final = frozenset(name for name, arg in _REDIS_PY_KWARGS["args"].items() if arg["environment"])
 
     assert catalogued == frozenset(_get_redis_env_kwarg_mapping().values())
+
+
+@pytest.fixture
+def password_read_every_connection(monkeypatch):
+    """Password refresh with no reuse window, so each read of the provider reaches the secret."""
+    monkeypatch.setattr(litellm._redis, "REDIS_PASSWORD_REFRESH_SECONDS", 0.0)
+    litellm._redis._refreshing_password_provider.cache_clear()
+    yield
+    litellm._redis._refreshing_password_provider.cache_clear()
+
+
+def test_password_refresh_is_off_unless_asked_for(clean_redis_environment, monkeypatch):
+    monkeypatch.setenv("CACHE_PASSWORD", "fixed-password")
+
+    redis_kwargs = _get_redis_client_logic(host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD")
+
+    assert redis_kwargs["password"] == "fixed-password"
+    assert "credential_provider" not in redis_kwargs
+
+
+@pytest.mark.parametrize(
+    ("setting", "environment", "expected"),
+    [
+        (True, None, True),
+        ("true", None, True),
+        ("os.environ/CACHE_REFRESH", None, True),
+        (False, "true", False),
+        ("false", "true", False),
+        (None, "true", True),
+        (None, "false", False),
+        (None, None, False),
+    ],
+)
+def test_password_refresh_setting_wins_over_the_environment(
+    clean_redis_environment, monkeypatch, setting, environment, expected
+):
+    monkeypatch.setenv("CACHE_REFRESH", "true")
+    if environment is None:
+        monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
+    else:
+        monkeypatch.setenv("REDIS_PASSWORD_REFRESH", environment)
+
+    assert password_refresh_enabled(setting) is expected
+
+
+def test_password_refresh_sends_the_rotated_password_on_the_next_connection(
+    clean_redis_environment, password_read_every_connection, monkeypatch
+):
+    monkeypatch.setenv("CACHE_PASSWORD", "before-rotation")
+    redis_kwargs = _get_redis_client_logic(
+        host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD", password_refresh=True
+    )
+    provider = redis_kwargs["credential_provider"]
+
+    before = provider.get_credentials()
+    monkeypatch.setenv("CACHE_PASSWORD", "after-rotation")
+
+    assert (before, provider.get_credentials()) == (("before-rotation",), ("after-rotation",))
+    assert "password" not in redis_kwargs
+    assert "password_refresh" not in redis_kwargs
+
+
+def test_password_refresh_from_the_environment_re_reads_redis_password(
+    clean_redis_environment, password_read_every_connection, monkeypatch
+):
+    monkeypatch.setenv("REDIS_PASSWORD_REFRESH", "true")
+    monkeypatch.setenv("REDIS_PASSWORD", "before-rotation")
+    monkeypatch.setenv("REDIS_USERNAME", "cache-user")
+    provider = _get_redis_client_logic(host="redis-host", port=6379)["credential_provider"]
+
+    before = provider.get_credentials()
+    monkeypatch.setenv("REDIS_PASSWORD", "after-rotation")
+
+    assert (before, provider.get_credentials()) == (
+        ("cache-user", "before-rotation"),
+        ("cache-user", "after-rotation"),
+    )
+
+
+def test_password_refresh_drops_the_url_userinfo_it_replaces(
+    clean_redis_environment, password_read_every_connection, monkeypatch
+):
+    monkeypatch.setenv("CACHE_PASSWORD", "rotating-password")
+
+    redis_kwargs = _get_redis_client_logic(
+        url="rediss://url-user:url-pass@cache.example.com:6380",
+        password="os.environ/CACHE_PASSWORD",
+        password_refresh=True,
+    )
+
+    assert redis_kwargs["url"] == "rediss://cache.example.com:6380"
+    assert redis_kwargs["credential_provider"].get_credentials() == ("rotating-password",)
+
+
+def test_password_refresh_keeps_a_password_written_in_the_config_fixed(
+    clean_redis_environment, password_read_every_connection
+):
+    redis_kwargs = _get_redis_client_logic(
+        host="redis-host", port=6379, password="written-password", password_refresh=True
+    )
+
+    assert redis_kwargs["password"] == "written-password"
+    assert "credential_provider" not in redis_kwargs
+    assert "password_refresh" not in redis_kwargs
+
+
+def test_password_refresh_leaves_a_redis_without_a_password_alone(
+    clean_redis_environment, password_read_every_connection
+):
+    redis_kwargs = _get_redis_client_logic(host="redis-host", port=6379, password_refresh=True)
+
+    assert "credential_provider" not in redis_kwargs
+    assert "password" not in redis_kwargs
+
+
+def test_password_refresh_does_not_replace_iam_authentication(
+    clean_redis_environment, password_read_every_connection, monkeypatch
+):
+    monkeypatch.setenv("CACHE_PASSWORD", "rotating-password")
+
+    redis_kwargs = _get_redis_client_logic(
+        host="cache.example.com",
+        port=6380,
+        ssl=True,
+        password="os.environ/CACHE_PASSWORD",
+        password_refresh=True,
+        aws_iam_auth=True,
+        aws_iam_user_name="iam-user",
+        aws_iam_cache_name="cache.example.com",
+        aws_iam_region="us-east-1",
+    )
+
+    assert isinstance(redis_kwargs["credential_provider"], ElastiCacheIAMCredentialProvider)
+
+
+def test_password_refresh_does_not_replace_a_caller_credential_provider(
+    clean_redis_environment, password_read_every_connection, monkeypatch
+):
+    monkeypatch.setenv("CACHE_PASSWORD", "rotating-password")
+    provider = _StubCredentialProvider()
+
+    redis_kwargs = _get_redis_client_logic(
+        host="redis-host",
+        port=6379,
+        password="os.environ/CACHE_PASSWORD",
+        password_refresh=True,
+        credential_provider=provider,
+    )
+
+    assert redis_kwargs["credential_provider"] is provider
+
+
+def test_password_refresh_shares_one_provider_between_clients_of_the_same_secret(
+    clean_redis_environment, password_read_every_connection, monkeypatch
+):
+    monkeypatch.setenv("CACHE_PASSWORD", "rotating-password")
+    monkeypatch.setenv("OTHER_PASSWORD", "other-password")
+    settings = {"host": "redis-host", "port": 6379, "password_refresh": True}
+
+    first = merge_redis_kwargs({**settings, "password": "os.environ/CACHE_PASSWORD"})["credential_provider"]
+    second = merge_redis_kwargs({**settings, "password": "os.environ/CACHE_PASSWORD"})["credential_provider"]
+    other = merge_redis_kwargs({**settings, "password": "os.environ/OTHER_PASSWORD"})["credential_provider"]
+
+    assert first is second
+    assert other is not first
+
+
+def _built_sync_client(**settings: object) -> CredentialProvider:
+    return get_redis_client(**settings).connection_pool.make_connection().credential_provider
+
+
+def _built_async_client(**settings: object) -> CredentialProvider:
+    return get_redis_async_client(**settings).connection_pool.connection_kwargs["credential_provider"]
+
+
+def _built_async_pool(**settings: object) -> CredentialProvider:
+    pool = get_redis_connection_pool(**settings)
+    assert pool is not None
+    return pool.connection_kwargs["credential_provider"]
+
+
+@pytest.mark.parametrize("build", [_built_sync_client, _built_async_client, _built_async_pool])
+@pytest.mark.parametrize(
+    "target",
+    [{"host": "redis-host", "port": 6379}, {"url": "redis://redis-host:6379"}],
+    ids=["host and port", "url"],
+)
+def test_password_refresh_reaches_every_client_the_cache_builds(
+    clean_redis_environment, password_read_every_connection, monkeypatch, build, target
+):
+    monkeypatch.setenv("CACHE_PASSWORD", "before-rotation")
+
+    provider = build(**target, password="os.environ/CACHE_PASSWORD", password_refresh=True)
+    monkeypatch.setenv("CACHE_PASSWORD", "after-rotation")
+
+    assert isinstance(provider, RefreshingPasswordCredentialProvider)
+    assert provider.get_credentials() == ("after-rotation",)
+
+
+class _RotatingSecretManager(CustomSecretManager):
+    def __init__(self, value: str | None) -> None:
+        super().__init__(secret_manager_name="rotating-test-manager")
+        self.value = value
+        self.is_down = False
+
+    def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+        if secret_name != "CACHE_PASSWORD":
+            return None
+        if self.is_down:
+            raise RuntimeError("secret manager is down")
+        return self.value
+
+    async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+        return self.sync_read_secret(secret_name)
+
+
+@pytest.fixture
+def rotating_secret_manager(monkeypatch):
+    manager = _RotatingSecretManager("before-rotation")
+    monkeypatch.setattr(litellm, "secret_manager_client", manager)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    return manager
+
+
+def test_password_refresh_reads_the_secret_manager_and_not_the_startup_environment(
+    clean_redis_environment, password_read_every_connection, rotating_secret_manager, monkeypatch
+):
+    monkeypatch.setenv("CACHE_PASSWORD", "injected-at-task-start")
+    provider = _get_redis_client_logic(
+        host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD", password_refresh=True
+    )["credential_provider"]
+
+    before = provider.get_credentials()
+    rotating_secret_manager.value = "after-rotation"
+
+    assert (before, provider.get_credentials()) == (("before-rotation",), ("after-rotation",))
+
+
+def test_password_refresh_keeps_the_rotated_password_while_the_secret_manager_is_down(
+    clean_redis_environment, password_read_every_connection, rotating_secret_manager, monkeypatch
+):
+    monkeypatch.setenv("CACHE_PASSWORD", "injected-at-task-start")
+    provider = _get_redis_client_logic(
+        host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD", password_refresh=True
+    )["credential_provider"]
+    rotating_secret_manager.value = "after-rotation"
+    rotated = provider.get_credentials()
+
+    rotating_secret_manager.is_down = True
+
+    assert (rotated, provider.get_credentials()) == (("after-rotation",), ("after-rotation",))
+
+
+@pytest.mark.parametrize(
+    ("password_refresh", "expected_password"),
+    [(True, "os.environ/CACHE_PASSWORD"), (None, "resolved-password")],
+    ids=["refresh on", "refresh off"],
+)
+def test_resolving_a_redis_config_keeps_only_a_refreshed_password_as_a_reference(
+    clean_redis_environment, monkeypatch, password_refresh, expected_password
+):
+    monkeypatch.setenv("CACHE_PASSWORD", "resolved-password")
+    monkeypatch.setenv("CACHE_HOST", "cache.example.com")
+    params = {"host": "os.environ/CACHE_HOST", "port": 6379, "password": "os.environ/CACHE_PASSWORD"}
+
+    resolved = resolve_secret_references(params, keeps_password_reference=password_refresh_enabled(password_refresh))
+
+    assert resolved == {"host": "cache.example.com", "port": 6379, "password": expected_password}
