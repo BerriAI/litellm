@@ -429,6 +429,7 @@ class TestStreamErrorBodyIsText:
             ('{"error":{"code":429,"message":"Café quota"}}'.encode("latin-1"), "application/json; charset=iso-8859-1; profile=x"),
             ('{"error":{"code":429,"message":"Café quota"}}'.encode("utf-8"), "application/json; charset=x-unknown"),
             (b'{"error":{"code":429,"message":"Caf\xe9 quota"}}', "application/json; charset=utf-8"),
+            ('{"error":{"code":429,"message":"Café quota"}}'.encode("utf-8"), "application/json; charset=us-ascii"),
         ],
     )
     def test_a_body_with_nothing_to_mask_keeps_the_upstream_bytes_and_headers(
@@ -611,17 +612,32 @@ class TestEchoedRequestCredentialMasking:
         assert self.secret not in str(err)
         assert err.text.endswith("\nhere")
 
-    def test_a_credential_too_short_to_be_a_key_is_not_masked_everywhere(self):
-        request: Final = httpx.Request("POST", "https://example.com/v1/models", headers={"x-api-key": "short"})
+    @pytest.mark.parametrize("placeholder", ["short", "anything", "placeholderkey"])
+    def test_a_placeholder_credential_is_not_masked_out_of_ordinary_words(self, placeholder: str):
+        request: Final = httpx.Request("POST", "https://example.com/v1/models", headers={"x-api-key": placeholder})
+        body: Final = f"You cannot do {placeholder} right now"
         orig: Final = httpx.HTTPStatusError(
             message="Client error",
             request=request,
-            response=httpx.Response(400, request=request, content=b"a short story"),
+            response=httpx.Response(400, request=request, content=body.encode()),
         )
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=False)
 
-        assert exc_info.value.text == "a short story"
+        assert exc_info.value.text == body
+
+    def test_a_long_letters_only_credential_is_masked(self):
+        secret: Final = "abcdefghijklmnopqrstuvwxyz"
+        request: Final = httpx.Request("POST", "https://example.com/v1/models", headers={"x-api-key": secret})
+        orig: Final = httpx.HTTPStatusError(
+            message="Client error",
+            request=request,
+            response=httpx.Response(400, request=request, content=f"bad key {secret}".encode()),
+        )
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=False)
+
+        assert exc_info.value.text == "bad key [REDACTED_API_KEY]"
 
 
 class TestRequestUrlKeyMasking:

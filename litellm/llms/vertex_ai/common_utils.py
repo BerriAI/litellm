@@ -251,8 +251,9 @@ class VertexAIError(BaseLLMException):
         message: str,
         headers: dict | httpx.Headers | None = None,
         body: dict[str, object] | None = None,  # mutable-ok: BaseLLMException stores body as a dict
+        response: httpx.Response | None = None,
     ):
-        super().__init__(message=message, status_code=status_code, headers=headers, body=body)
+        super().__init__(message=message, status_code=status_code, headers=headers, body=body, response=response)
 
 
 def redact_vertex_ai_metadata_from_logged_object(obj: object) -> None:

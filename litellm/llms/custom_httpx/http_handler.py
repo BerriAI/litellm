@@ -846,6 +846,7 @@ def _with_utf8_charset(content_type: str) -> str:
 _CREDENTIAL_HEADERS: Final = frozenset(("authorization", "api-key", "x-api-key", "x-goog-api-key"))
 _CREDENTIAL_QUERY_PARAMS: Final = frozenset(("key", "api_key", "api-key"))
 _MIN_ECHOED_SECRET_LENGTH: Final = 8
+_MIN_LETTERS_ONLY_SECRET_LENGTH: Final = 20
 
 
 def credential_header_values(headers: Mapping[str, object] | None) -> tuple[str, ...]:
@@ -858,9 +859,15 @@ def credential_header_values(headers: Mapping[str, object] | None) -> tuple[str,
     )
 
 
+def _looks_like_a_secret(credential: str) -> bool:
+    if len(credential) >= _MIN_LETTERS_ONLY_SECRET_LENGTH:
+        return True
+    return len(credential) >= _MIN_ECHOED_SECRET_LENGTH and not credential.isalpha()
+
+
 def mask_echoed_credentials(text: str, credentials: Iterable[str]) -> str:
     secrets: Final = sorted(
-        frozenset(credential for credential in credentials if len(credential) >= _MIN_ECHOED_SECRET_LENGTH),
+        frozenset(credential for credential in credentials if _looks_like_a_secret(credential)),
         key=len,
         reverse=True,
     )
@@ -899,7 +906,10 @@ class _RebuiltBody:
 
 
 def _rebuilt_body(masked_text: str | None, response: httpx.Response) -> _RebuiltBody | None:
-    if masked_text is None or masked_text == _text_httpx_reads(response):
+    httpx_text: Final = _text_httpx_reads(response)
+    if masked_text is None or masked_text == httpx_text:
+        return None
+    if httpx_text is not None and masked_text == decode_error_body(response.content, response):
         return None
     utf8: Final = masked_text.encode("utf-8")
     if "content-type" not in response.headers:

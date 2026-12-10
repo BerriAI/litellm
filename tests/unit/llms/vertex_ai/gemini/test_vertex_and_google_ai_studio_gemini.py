@@ -15092,3 +15092,43 @@ async def test_gemini_stream_error_names_gemini_as_the_provider(respx_mock: resp
 
     assert excinfo.value.llm_provider == "gemini"
     assert "Vertex_ai_beta" not in str(excinfo.value)
+
+
+async def _drain_router_stream(router: litellm.Router, sync: bool) -> None:
+    messages: Final = [{"role": "user", "content": "hi"}]
+    if sync:
+        for _ in router.completion(model="gemini", messages=messages, stream=True):
+            pass
+        return
+    async for _ in await router.acompletion(model="gemini", messages=messages, stream=True):
+        pass
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.parametrize("sync", [True, False])
+async def test_a_router_gemini_stream_rejection_carries_the_masked_provider_body(
+    respx_mock: respx.MockRouter, sync: bool
+) -> None:
+    respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*:streamGenerateContent.*").mock(
+        return_value=httpx.Response(
+            429,
+            json={
+                "error": {
+                    "code": 429,
+                    "message": "Quota exceeded for key=AIzaSyEchoedSecret0123456789",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "gemini", "litellm_params": {"model": "gemini/gemini-2.5-flash", "api_key": "test-api-key"}}
+        ],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.RateLimitError) as excinfo:
+        await _drain_router_stream(router, sync=sync)
+
+    assert json.loads(excinfo.value.response.content)["error"]["message"] == "Quota exceeded for key=[REDACTED_API_KEY]"

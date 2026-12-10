@@ -4148,6 +4148,7 @@ def _rejected_stream_error(rejection: httpx.HTTPStatusError) -> VertexAIError:
             decode_error_body(rejection.response.content, rejection.response)
         ),
         headers=rejection.response.headers,
+        response=rejection.response,
     )
 
 
