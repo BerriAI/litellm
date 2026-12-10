@@ -7,6 +7,8 @@ import sys
 import time
 import tracemalloc
 import uuid
+import zlib
+from collections.abc import Callable, Iterable, Iterator
 from functools import reduce
 from typing import Final
 
@@ -852,33 +854,122 @@ async def test_inline_remote_media_fails_when_the_copies_of_a_repeated_link_toge
         await _inline_remote_media(mode, links, max_total_bytes=2 * _INLINED_PNG_BYTES - 1)
 
 
-def _serve_a_gzipped_png(monkeypatch):
-    url: Final = f"http://img.example/{uuid.uuid4()}.png"
-    gzipped: Final = Response(
-        200, content=gzip.compress(PNG_BODY), headers={"content-type": "image/png", "content-encoding": "gzip"}
-    )
-    links, _ = _serve_png_links(monkeypatch, gzipped, url)
-    return url, links
+async def _streamed(chunks: Iterable[bytes]):
+    for chunk in chunks:
+        yield chunk
 
 
-def test_inline_remote_media_refuses_a_compressed_response_to_a_sync_download_with_a_budget(monkeypatch):
-    _, links = _serve_a_gzipped_png(monkeypatch)
+def _serve_streamed_png(monkeypatch, mode: str, content_encoding: str | None, chunks: Callable[[], Iterable[bytes]]):
+    headers: Final = {"content-type": "image/png", **({"content-encoding": content_encoding} if content_encoding else {})}
+    fetched: Final[list[str]] = []
 
-    with pytest.raises(litellm.ImageFetchError, match="uncompressed response"):
-        inline_remote_media(links, max_total_bytes=10 * len(PNG_BODY))
+    def serve(request: Request) -> Response:
+        fetched.append(str(request.url))
+        return Response(200, headers=headers, content=iter(chunks()) if mode == "sync" else _streamed(chunks()))
+
+    transport: Final = MockTransport(serve)
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=Client(transport=transport)))
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=transport))
+    return f"http://img.example/{uuid.uuid4()}.png", fetched
 
 
-async def test_an_async_download_with_a_byte_limit_decodes_a_compressed_response_and_limits_its_decoded_size(
-    monkeypatch,
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_decodes_a_compressed_response_and_limits_its_decoded_size(
+    monkeypatch, mode
 ):
-    within_limit, _ = _serve_a_gzipped_png(monkeypatch)
-    assert await async_convert_url_to_base64(within_limit, max_bytes=len(PNG_BODY)) == (
+    within_limit, _ = _serve_streamed_png(monkeypatch, mode, "gzip", lambda: (gzip.compress(PNG_BODY),))
+    assert await _convert_url(mode, within_limit, max_bytes=len(PNG_BODY)) == (
         f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
     )
 
-    past_limit, _ = _serve_a_gzipped_png(monkeypatch)
+    past_limit, _ = _serve_streamed_png(monkeypatch, mode, "gzip", lambda: (gzip.compress(PNG_BODY),))
     with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
-        await async_convert_url_to_base64(past_limit, max_bytes=len(PNG_BODY) - 1)
+        await _convert_url(mode, past_limit, max_bytes=len(PNG_BODY) - 1)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_applies_it_to_a_response_its_client_already_read(monkeypatch, mode):
+    transport: Final = MockTransport(
+        lambda request: Response(200, headers={"content-type": "image/png"}, content=PNG_BODY)
+    )
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=Client(transport=transport)))
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=transport))
+
+    assert await _convert_url(mode, f"http://img.example/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await _convert_url(mode, f"http://img.example/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY) - 1)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_fails_on_a_corrupt_compressed_body(monkeypatch, mode):
+    url, _ = _serve_streamed_png(monkeypatch, mode, "gzip", lambda: (b"not a gzip stream",))
+
+    with pytest.raises(litellm.ImageFetchError, match="Unable to fetch image"):
+        await _convert_url(mode, url, max_bytes=len(PNG_BODY))
+
+
+def _raw_deflate(data: bytes) -> bytes:
+    compressor: Final = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    return compressor.compress(data) + compressor.flush()
+
+
+def _unencoded(data: bytes) -> bytes:
+    return data
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize(
+    ("content_encoding", "encode"),
+    (
+        ("UTF-8", _unencoded),
+        ("aws-chunked", _unencoded),
+        ("identity", _unencoded),
+        ("deflate", zlib.compress),
+        ("deflate", _raw_deflate),
+        ("X-GZIP", gzip.compress),
+        ("gzip, identity", gzip.compress),
+    ),
+)
+async def test_a_download_with_a_byte_limit_decodes_each_coding_it_can_bound_and_ignores_unknown_labels(
+    monkeypatch, mode, content_encoding, encode
+):
+    url, _ = _serve_streamed_png(monkeypatch, mode, content_encoding, lambda: (encode(PNG_BODY),))
+
+    assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("content_encoding", ("br", "zstd", "compress", "gzip, gzip"))
+async def test_a_download_with_a_byte_limit_refuses_a_coding_it_cannot_bound_without_retrying(
+    monkeypatch, mode, content_encoding
+):
+    url, fetched = _serve_streamed_png(monkeypatch, mode, content_encoding, lambda: (PNG_BODY,))
+
+    with pytest.raises(litellm.ImageFetchError, match=f"cannot decode a {content_encoding} response"):
+        await _convert_url(mode, url, max_bytes=len(PNG_BODY))
+    assert len(fetched) == 1
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_stops_reading_once_the_body_passes_its_limit(monkeypatch, mode):
+    sent: Final[list[bytes]] = []
+
+    def endless_body() -> Iterator[bytes]:
+        for _ in range(1000):
+            sent.append(PNG_BODY)
+            yield PNG_BODY
+
+    url, _ = _serve_streamed_png(monkeypatch, mode, None, endless_body)
+
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await _convert_url(mode, url, max_bytes=len(PNG_BODY))
+    assert len(sent) < 1000
 
 
 def _drip(body: bytes, seconds_per_byte: float):
@@ -916,35 +1007,22 @@ def test_a_download_with_a_byte_limit_sent_in_tiny_chunks_holds_about_its_limit_
     assert peak < 5 * limit
 
 
+@pytest.mark.parametrize("mode", ("sync", "async"))
 @pytest.mark.parametrize(
-    ("encoding", "compression", "refusal"),
-    (
-        ("gzip", "gzip", "remaining request budget"),
-        ("deflate", "zlib", "remaining request budget"),
-        ("br", "brotli", "after 3 attempts"),
-    ),
+    ("encoding", "compress"),
+    (("gzip", gzip.compress), ("deflate", zlib.compress), ("deflate", _raw_deflate)),
 )
-async def test_an_async_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_a_compressed_body(
-    monkeypatch, encoding, compression, refusal
+async def test_a_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_a_compressed_body(
+    monkeypatch, mode, encoding, compress
 ):
     limit: Final = 200_000
-    body: Final = pytest.importorskip(compression).compress(bytes(20 * limit))
-
-    async def streamed():
-        yield body
-
-    transport: Final = MockTransport(
-        lambda request: Response(
-            200, headers={"content-type": "image/png", "content-encoding": encoding}, content=streamed()
-        )
-    )
-    monkeypatch.setattr(litellm, "user_url_validation", False)
-    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=transport))
+    body: Final = compress(bytes(20 * limit))
+    url, _ = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (body,))
 
     tracemalloc.start()
     try:
-        with pytest.raises(litellm.ImageFetchError, match=refusal):
-            await async_convert_url_to_base64(f"http://img.example/{uuid.uuid4()}.png", max_bytes=limit)
+        with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+            await _convert_url(mode, url, max_bytes=limit)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
