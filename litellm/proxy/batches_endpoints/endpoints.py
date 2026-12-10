@@ -51,6 +51,7 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_query,
 )
 from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_create_may_exist
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     BATCH_CREATE_HIDDEN_PARAM,
     _is_base64_encoded_unified_file_id,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -331,6 +332,10 @@ async def create_batch(
             "Request received by LiteLLM:\n%s",
             json.dumps(data, indent=4),
         )
+        # Resolved even with no response cache yet, so rows stay partitioned if caching starts mid-batch.
+        cache_partition: Final = LiteLLMProxyRequestSetup.get_configured_exact_cache_partition(
+            user_api_key_dict, proxy_config
+        )
         base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         (
             data,
@@ -493,6 +498,7 @@ async def create_batch(
                     provider=executed_provider,
                     user_api_key_dict=user_api_key_dict,
                     request_tags=request_tags_from_request_data(_create_batch_data),
+                    cache_partition=cache_partition,
                 )
                 if executed_provider is not None
                 else await _create_provider_batch_for_managed_file(
