@@ -17,6 +17,13 @@ def apply_routing_group_priority(
     return prioritized
 
 
+def member_group_name(groups: Sequence[RoutingGroup], model_name: str) -> str | None:
+    owners: Final = tuple(
+        group.group_name for group in groups if group.routing_strategy != "priority" and model_name in group.models
+    )
+    return owners[0] if len(owners) == 1 else None
+
+
 VALID_ROUTING_STRATEGIES: Final = ("simple-shuffle", "lar1", *(s.value for s in RoutingStrategy))
 
 
@@ -58,25 +65,6 @@ def parse_routing_groups(
     for group in groups:
         if group.routing_strategy != "priority":
             validate_routing_strategy(group.routing_strategy)
-
-    owners_by_model: Final = tuple(
-        (
-            model_name,
-            tuple(
-                group.group_name
-                for group in groups
-                if group.routing_strategy != "priority" and model_name in group.models
-            ),
-        )
-        for model_name in dict.fromkeys(model_name for group in groups for model_name in group.models)
-    )
-    conflicts: Final = tuple(
-        f"model_name '{model_name}' appears in {' and '.join(repr(owner) for owner in owners)}"
-        for model_name, owners in owners_by_model
-        if len(owners) > 1
-    )
-    if conflicts:
-        raise ValueError(f"routing_groups: {'; '.join(conflicts)}. Each model may belong to at most one group.")
 
     unknown_models: Final = (
         tuple(
