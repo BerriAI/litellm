@@ -2111,7 +2111,10 @@ class _FakeUserTable:
 @pytest.fixture
 def project_access_db(monkeypatch):
     db = mock.MagicMock(
-        litellm_teamtable=_FakeTeamTable(), litellm_projecttable=_FakeProjectTable(), litellm_usertable=_FakeUserTable()
+        litellm_teamtable=_FakeTeamTable(),
+        litellm_projecttable=_FakeProjectTable(),
+        litellm_usertable=_FakeUserTable(),
+        query_raw=mock.AsyncMock(return_value=[]),
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", mock.MagicMock(db=db))
 
