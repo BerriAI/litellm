@@ -8,16 +8,14 @@ from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.common_utils.fips_jwt import compute_jwt_hmac_in_fips_provider
 from litellm.proxy.common_utils.fips_sigv4 import (
     FIPS_MODE_ENV_VAR,
+    MIN_HMAC_KEY_BYTES,
     compute_sigv4_hmac_in_fips_provider,
     fips_mode_environment_variable_is_on,
 )
 from litellm.secret_managers.main import str_to_bool
 
 FIPS_MODE_SETTING: Final = "fips_mode"
-_KEY_DERIVATION_KEY_MIN_BYTES: Final = 14
-KEY_DERIVATION_KEY_RULE: Final = (
-    f"at least {_KEY_DERIVATION_KEY_MIN_BYTES * 8} bits ({_KEY_DERIVATION_KEY_MIN_BYTES} bytes)"
-)
+KEY_DERIVATION_KEY_RULE: Final = f"at least {MIN_HMAC_KEY_BYTES * 8} bits ({MIN_HMAC_KEY_BYTES} bytes)"
 _SETTING: Final = f"general_settings.{FIPS_MODE_SETTING}"
 _NEW_SALT_KEY: Final = f"{SALT_KEY_ENV_VAR}=sk-$(openssl rand -hex 32)"
 _FIPS_MODE_ACTIVE: Final = threading.Event()
@@ -31,7 +29,7 @@ def key_derivation_key(salt_key: str) -> bytes | None:
     """The key fips_mode derives its keys from, the UTF-8 bytes of salt_key as given (bytes an environment variable
     could not decode are kept as they were). None when that is under 112 bits (14 bytes)."""
     key: Final = salt_key.encode("utf-8", "surrogateescape")
-    return key if len(key) >= _KEY_DERIVATION_KEY_MIN_BYTES else None
+    return key if len(key) >= MIN_HMAC_KEY_BYTES else None
 
 
 def _config_fips_mode(general_settings: Mapping[str, object]) -> bool | None:

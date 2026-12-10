@@ -7,7 +7,7 @@ if TYPE_CHECKING:
     from botocore.auth import BaseSigner
 
 # SP 800-131A Rev. 2 Table 9: HMAC keys shorter than 112 bits are disallowed.
-_MIN_HMAC_KEY_BYTES: Final = 14
+MIN_HMAC_KEY_BYTES: Final = 14
 _SIGN: Final = "_sign"
 FIPS_MODE_ENV_VAR: Final = "LITELLM_FIPS_MODE"
 # With awscrt installed, botocore maps these names to its CRT signers, which sign in awscrt's own bundled AWS-LC.
@@ -22,7 +22,7 @@ _REPLACED_SIGNERS: Final[dict[str, "type[BaseSigner]"]] = {}  # mutable-ok: put 
 
 
 def _provider_sign(signer: object, key: bytes, msg: str, hex: bool = False) -> bytes | str:
-    if len(key) < _MIN_HMAC_KEY_BYTES:
+    if len(key) < MIN_HMAC_KEY_BYTES:
         raise ValueError("fips_mode needs an AWS secret access key of at least 10 characters")
     tag: Final = hmac.digest(key, msg.encode("utf-8"), "sha256")
     return tag.hex() if hex else tag
