@@ -1,41 +1,12 @@
 from collections.abc import Mapping, Sequence
-from typing import ClassVar, Final, cast
+from typing import ClassVar, Final
 
-import litellm
-from litellm.litellm_core_utils.prompt_templates.factory import (
-    convert_generic_image_chunk_to_openai_image_obj,
-    convert_to_anthropic_image_obj,
-)
-from litellm.litellm_core_utils.prompt_templates.image_handling import (
-    convert_url_to_base64,
-)
-from litellm.types.llms.openai import (
-    AllMessageValues,
-    ChatCompletionFileObject,
-    ChatCompletionImageObject,
-    ChatCompletionImageUrlObject,
-)
-from litellm.types.llms.vertex_ai import ContentType, PartType
+from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.vertex_ai import ContentType
 from litellm.utils import supports_reasoning
 
-from ...vertex_ai.common_utils import gemini_fetches_url_itself
-from ...vertex_ai.gemini.transformation import gemini_convert_messages_with_history
+from ...vertex_ai.gemini.transformation import gemini_convert_messages_with_history, inline_ai_studio_tool_result_media
 from ...vertex_ai.gemini.vertex_and_google_ai_studio_gemini import GEMINI_SERVICE_TIER_ALIASES, VertexGeminiConfig
-
-
-def _image_url_fields(img_element: ChatCompletionImageObject) -> tuple[str | None, str | None]:
-    image_value: Final = img_element.get("image_url")
-    if isinstance(image_value, dict):
-        return image_value.get("url"), image_value.get("format")
-    return image_value, None
-
-
-def _image_url_with_url(
-    image_value: str | ChatCompletionImageUrlObject, url: str
-) -> str | ChatCompletionImageUrlObject:
-    if isinstance(image_value, dict):
-        return {**image_value, "url": url}
-    return url
 
 
 class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
@@ -135,49 +106,8 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
         model: str | None = None,
         litellm_params: dict[str, object] | None = None,
     ) -> list[ContentType]:
-        """
-        Google AI Studio Gemini does not support HTTP/HTTPS URLs for files.
-        Convert them to base64 data instead.
-        """
-        for message in messages:
-            _message_content = message.get("content")
-            if _message_content is not None and isinstance(_message_content, list):
-                _parts: list[PartType] = []
-                for element in _message_content:
-                    if element.get("type") == "image_url":
-                        img_element = cast(ChatCompletionImageObject, element)  # cast-ok: runtime type tag checked
-                        _image_url, format = _image_url_fields(img_element)
-                        if _image_url and "https://" in _image_url and not gemini_fetches_url_itself(_image_url):
-                            image_obj = convert_to_anthropic_image_obj(_image_url, format=format)
-                            converted_image_url = convert_generic_image_chunk_to_openai_image_obj(image_obj)
-                            img_element["image_url"] = _image_url_with_url(
-                                img_element["image_url"], converted_image_url
-                            )
-                    elif element.get("type") == "file":
-                        file_element = cast(ChatCompletionFileObject, element)
-                        _file_field = file_element.get("file")
-                        if _file_field is None:
-                            raise litellm.BadRequestError(
-                                message="Content block has type='file' but is missing the required 'file' field",
-                                model=model,
-                                llm_provider="gemini",
-                            )
-                        file_id = _file_field.get("file_id")
-                        if (
-                            file_id
-                            and ("http://" in file_id or "https://" in file_id)
-                            and not gemini_fetches_url_itself(file_id)
-                        ):
-                            # Convert HTTP/HTTPS file URL to base64 data
-                            try:
-                                base64_data = convert_url_to_base64(file_id)
-                                _file_field["file_data"] = base64_data
-                                _file_field.pop("file_id", None)
-                            except Exception:
-                                # If conversion fails, leave as is and let the API handle it
-                                pass
         return gemini_convert_messages_with_history(
-            messages=messages,
+            messages=inline_ai_studio_tool_result_media(messages),
             model=model,
             litellm_params=litellm_params,
             custom_llm_provider="gemini",

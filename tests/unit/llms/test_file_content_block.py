@@ -17,6 +17,7 @@ import asyncio
 import copy
 from typing import List, cast
 
+import httpx
 import pytest
 
 import litellm
@@ -31,6 +32,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     get_file_ids_from_messages,
     update_messages_with_model_file_ids,
 )
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.vertex_ai.gemini.transformation import (
@@ -144,63 +146,18 @@ def test_google_ai_studio_transform_messages_explicit_null_file_field_raises_bad
         config.transform_messages(messages=_explicit_null_file_in_content(), model="gemini-2.0-flash")
 
 
-def test_google_ai_studio_transform_messages_http_file_id_converts_to_base64(monkeypatch):
-    """Google AI Studio rejects raw HTTP(S) file URLs; _transform_messages should
-    fetch and replace them with base64 `file_data` before conversion."""
-    # Data URL shape so downstream Gemini media parsing accepts the inlined bytes
-    # (mirrors real `convert_url_to_base64` output from `_process_image_response`).
-    fake_file_data = "data:application/pdf;base64,aGVsbG8="
-
-    def _fake_convert_url_to_base64(url: str) -> str:
-        assert url == "https://example.com/doc.pdf"
-        return fake_file_data
-
-    monkeypatch.setattr(
-        "litellm.llms.gemini.chat.transformation.convert_url_to_base64",
-        _fake_convert_url_to_base64,
-    )
-    messages = cast(
-        List[AllMessageValues],
-        [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "hello"},
-                    {
-                        "type": "file",
-                        "file": {
-                            "file_id": "https://example.com/doc.pdf",
-                            "format": "pdf",
-                        },
-                    },
-                ],
-            }
-        ],
-    )
-    config = GoogleAIStudioGeminiConfig()
-    config.transform_messages(messages=messages, model="gemini-2.0-flash")
-    content = messages[0].get("content")
-    assert isinstance(content, list)
-    file_block = next(c for c in content if isinstance(c, dict) and c.get("type") == "file")
-    file_field = file_block.get("file")
-    assert isinstance(file_field, dict)
-    assert file_field.get("file_data") == fake_file_data
-    assert "file_id" not in file_field
-
-
-def test_google_ai_studio_transform_messages_http_file_id_convert_failure_leaves_file_unchanged(
+def test_google_ai_studio_transform_messages_sends_an_https_file_id_as_a_link_and_leaves_the_message_alone(
     monkeypatch,
 ):
-    """If convert_url_to_base64 fails, the Studio prep step must not mutate the block
-    (see try/except in GoogleAIStudioGeminiConfig._transform_messages)."""
-    https_id = "https://example.com/missing.pdf"
+    fetched = []
 
-    def _raise(_url: str) -> str:
-        raise litellm.ImageFetchError("simulated fetch failure")
+    def serve(request: httpx.Request) -> httpx.Response:
+        fetched.append(str(request.url))
+        return httpx.Response(200, content=b"%PDF-1.4", headers={"content-type": "application/pdf"})
 
+    monkeypatch.setattr(litellm, "user_url_validation", False)
     monkeypatch.setattr(
-        "litellm.llms.gemini.chat.transformation.convert_url_to_base64",
-        _raise,
+        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(serve)))
     )
     messages = cast(
         List[AllMessageValues],
@@ -209,27 +166,21 @@ def test_google_ai_studio_transform_messages_http_file_id_convert_failure_leaves
                 "role": "user",
                 "content": [
                     {"type": "text", "text": "hello"},
-                    {
-                        "type": "file",
-                        "file": {
-                            "file_id": https_id,
-                            "format": "application/pdf",
-                        },
-                    },
+                    {"type": "file", "file": {"file_id": "https://example.com/doc.pdf", "format": "application/pdf"}},
                 ],
             }
         ],
     )
-    config = GoogleAIStudioGeminiConfig()
-    config.transform_messages(messages=messages, model="gemini-2.0-flash")
-    content = messages[0].get("content")
-    assert isinstance(content, list)
-    file_block = next(c for c in content if isinstance(c, dict) and c.get("type") == "file")
-    file_field = file_block.get("file")
-    assert isinstance(file_field, dict)
-    assert file_field.get("file_id") == https_id
-    assert file_field.get("format") == "application/pdf"
-    assert "file_data" not in file_field
+    sent = copy.deepcopy(messages)
+
+    contents = GoogleAIStudioGeminiConfig().transform_messages(messages=messages, model="gemini-3.8-flash")
+
+    assert contents[0]["parts"] == [
+        {"text": "hello"},
+        {"file_data": {"mime_type": "application/pdf", "file_uri": "https://example.com/doc.pdf"}},
+    ]
+    assert messages == sent
+    assert fetched == []
 
 
 # ---------------------------------------------------------------------------

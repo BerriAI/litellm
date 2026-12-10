@@ -27,7 +27,7 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 from litellm.types.llms import openai
 from litellm.types import completion
 from litellm.types.llms.vertex_ai import ContentType, RequestBody
-from tests.unit.conftest import AsyncOnlyImageFetch
+from tests.unit.conftest import ONE_PIXEL_PNG, AsyncOnlyImageFetch
 
 
 @pytest.mark.asyncio
@@ -478,6 +478,105 @@ async def test_vertex_ai_async_transform_inlines_only_the_urls_gemini_cannot_fet
     assert sorted(async_only_image_fetch.fetched) == sorted([plain_http_png, extensionless_https])
 
 
+def _file_link(url: str, mime_type: str) -> dict[str, dict[str, str]]:
+    return {"file_data": {"mime_type": mime_type, "file_uri": url}}
+
+
+async def _gemini_ai_studio_async_request_body(
+    messages: list[openai.AllMessageValues], model: str = "gemini-3.8-flash"
+) -> RequestBody:
+    return await transformation.async_transform_request_body(
+        gemini_api_key=None,
+        messages=messages,
+        api_base=None,
+        model=model,
+        client=None,
+        timeout=None,
+        extra_headers=None,
+        optional_params={},
+        logging_obj=Mock(),
+        custom_llm_provider="gemini",
+        litellm_params={},
+        vertex_project=None,
+        vertex_location=None,
+        vertex_auth_header=None,
+    )
+
+
+async def test_gemini_ai_studio_async_transform_sends_https_links_google_can_fetch(async_only_image_fetch):
+    jpg = f"https://img.example/{uuid.uuid4()}.jpg"
+    presigned_png = (
+        f"https://bucket.example/{uuid.uuid4()}.png"
+        "?X-Amz-Signature=abc&response-content-disposition=attachment%3B%20filename%3Dreport.pdf"
+    )
+    upper_jpg = f"https://img.example/{uuid.uuid4()}.JPG"
+    hinted_image = f"https://cdn.example/files/{uuid.uuid4().hex}"
+    hinted_file = f"https://cdn.example/files/{uuid.uuid4().hex}"
+    pdf = f"https://docs.example/{uuid.uuid4()}.pdf"
+    extensionless = f"https://cdn.example/files/{uuid.uuid4().hex}"
+    plain_http = f"http://img.example/{uuid.uuid4()}.png"
+
+    body = await _gemini_ai_studio_async_request_body(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe these"},
+                    {"type": "image_url", "image_url": {"url": jpg}},
+                    {"type": "image_url", "image_url": {"url": presigned_png}},
+                    {"type": "image_url", "image_url": upper_jpg},
+                    {"type": "image_url", "image_url": {"url": hinted_image, "format": "image/jpeg"}},
+                    {"type": "file", "file": {"file_id": hinted_file, "format": "image/jpeg"}},
+                    {"type": "file", "file": {"file_id": pdf}},
+                    {"type": "image_url", "image_url": {"url": extensionless}},
+                    {"type": "image_url", "image_url": {"url": plain_http}},
+                ],
+            }
+        ]
+    )
+
+    inlined = {"inline_data": {"mime_type": "image/png", "data": async_only_image_fetch.base64_png}}
+    assert body["contents"][0]["parts"] == [
+        {"text": "Describe these"},
+        _file_link(jpg, "image/jpeg"),
+        _file_link(presigned_png, "image/png"),
+        _file_link(upper_jpg, "image/jpeg"),
+        _file_link(hinted_image, "image/jpeg"),
+        _file_link(hinted_file, "image/jpeg"),
+        _file_link(pdf, "application/pdf"),
+        inlined,
+        inlined,
+    ]
+    assert sorted(async_only_image_fetch.fetched) == sorted([extensionless, plain_http])
+
+
+async def test_gemini_ai_studio_async_transform_still_inlines_a_linked_image_in_a_tool_result(async_only_image_fetch):
+    image = f"https://img.example/{uuid.uuid4()}.png"
+
+    body = await _gemini_ai_studio_async_request_body(
+        [
+            {"role": "user", "content": "Take a screenshot"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "text", "text": "done"}, {"type": "image_url", "image_url": {"url": image}}],
+            },
+        ]
+    )
+
+    sent = json.dumps(body["contents"])
+    assert async_only_image_fetch.fetched == [image]
+    assert image not in sent
+    assert async_only_image_fetch.base64_png in sent
+
+
 def _echo_request_parts(request: httpx.Request) -> httpx.Response:
     parts: Final = json.loads(request.content)["contents"][0]["parts"]
     return httpx.Response(
@@ -658,6 +757,117 @@ def test_gemini_ai_studio_sync_completion_lets_gemini_fetch_youtube_links_itself
         {"file_data": {"mime_type": "video/mp4", "file_uri": watch_link}},
         {"file_data": {"mime_type": "video/mp4", "file_uri": short_link}},
     ]
+
+
+def test_gemini_ai_studio_sync_completion_sends_https_links_google_can_fetch(
+    async_only_image_fetch: AsyncOnlyImageFetch,
+) -> None:
+    jpg: Final = f"https://img.example/{uuid.uuid4()}.jpg"
+    presigned_png: Final = f"https://bucket.example/{uuid.uuid4()}.png?X-Amz-Signature=abc"
+    hinted_image: Final = f"https://cdn.example/files/{uuid.uuid4().hex}"
+    hinted_file: Final = f"https://cdn.example/files/{uuid.uuid4().hex}"
+    response: Final = litellm.completion(
+        model="gemini/gemini-3.8-flash",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe these"},
+                    {"type": "image_url", "image_url": {"url": jpg}},
+                    {"type": "image_url", "image_url": {"url": presigned_png}},
+                    {"type": "image_url", "image_url": {"url": hinted_image, "format": "image/jpeg"}},
+                    {"type": "file", "file": {"file_id": hinted_file, "format": "image/jpeg"}},
+                ],
+            }
+        ],
+        api_key="fake-gemini-key",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_echo_request_parts))),
+    )
+
+    assert json.loads(response.choices[0].message.content) == [
+        {"text": "Describe these"},
+        _file_link(jpg, "image/jpeg"),
+        _file_link(presigned_png, "image/png"),
+        _file_link(hinted_image, "image/jpeg"),
+        _file_link(hinted_file, "image/jpeg"),
+    ]
+
+
+@pytest.fixture
+def served_png(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    fetched: Final[list[str]] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        fetched.append(str(request.url))
+        return httpx.Response(200, content=ONE_PIXEL_PNG, headers={"content-type": "image/png"})
+
+    transport: Final = httpx.MockTransport(serve)
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=transport)))
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=transport))
+    return fetched
+
+
+@pytest.mark.parametrize("model", ["gemini-3.8-flash", "gemini-2.5-flash"])
+async def test_gemini_ai_studio_sync_and_async_transforms_build_the_same_contents(
+    served_png: list[str], model: str
+) -> None:
+    user_link: Final = f"https://img.example/{uuid.uuid4()}.png"
+    tool_image: Final = f"https://img.example/{uuid.uuid4()}.png"
+    tool_pdf: Final = f"https://docs.example/{uuid.uuid4()}.pdf"
+
+    def messages() -> list[openai.AllMessageValues]:
+        return [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Compare these"},
+                    {"type": "image_url", "image_url": {"url": user_link}},
+                    {"type": "image_url", "image_url": {"url": f"http://img.example/{model}.png"}},
+                    {"type": "image_url", "image_url": {"url": f"https://cdn.example/files/{model}"}},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [
+                    {"type": "text", "text": "done"},
+                    {"type": "image_url", "image_url": {"url": tool_image}},
+                    {"type": "file", "file": {"file_id": tool_pdf, "format": "application/pdf"}},
+                ],
+            },
+        ]
+
+    sync_body: Final = transformation.sync_transform_request_body(
+        gemini_api_key=None,
+        messages=messages(),
+        api_base=None,
+        model=model,
+        client=None,
+        timeout=None,
+        extra_headers=None,
+        optional_params={},
+        logging_obj=Mock(),
+        custom_llm_provider="gemini",
+        litellm_params={},
+        vertex_project=None,
+        vertex_location=None,
+        vertex_auth_header=None,
+    )
+    async_body: Final = await _gemini_ai_studio_async_request_body(messages(), model)
+
+    sent: Final = json.dumps(sync_body["contents"])
+    assert sync_body["contents"] == async_body["contents"]
+    assert _file_link(user_link, "image/png") in sync_body["contents"][0]["parts"]
+    assert tool_image not in sent
+    assert tool_pdf not in sent
 
 
 _WEB_PAGE_LINKS: Final = (

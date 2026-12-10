@@ -214,14 +214,14 @@ async def gemini_count_contents(
     from litellm.litellm_core_utils.asyncify import asyncify
     from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_media
     from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
-    from litellm.llms.vertex_ai.gemini.transformation import should_inline_remote_media
+    from litellm.llms.vertex_ai.gemini.transformation import should_inline_cached_remote_media
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     config: Final = GoogleAIStudioGeminiConfig() if custom_llm_provider == "gemini" else VertexGeminiConfig()
     try:
         chat_messages: Final = await async_inline_remote_media(
             list(_chat_messages(messages, messages_format, model, custom_llm_provider)),
-            should_inline=should_inline_remote_media(custom_llm_provider),
+            should_inline=should_inline_cached_remote_media(custom_llm_provider),
         )
         return await asyncify(config.transform_messages)(
             messages=chat_messages, model=model, litellm_params=dict(litellm_params)

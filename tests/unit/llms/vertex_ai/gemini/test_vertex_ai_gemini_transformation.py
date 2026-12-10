@@ -3758,22 +3758,42 @@ def test_convert_tool_response_with_url_image(content_type: str, nested: bool) -
     )
 
 
-@respx.mock
-@pytest.mark.parametrize(
-    ("mime_type", "slice_fields", "gemini_slice"),
-    [
-        ("audio/mpeg", {"audio_metadata": _AUDIO_SLICE}, {"audio_metadata": _GEMINI_AUDIO_SLICE}),
-        (
-            "video/mp4",
-            {"video_metadata": {"start_offset": "5s", "content_layers": ["FRAMES"]}},
-            {"video_metadata": {"startOffset": "5s", "contentLayers": ["FRAMES"]}},
-        ),
-    ],
+_SLICE_CASES: Final = (
+    ("audio/mpeg", {"audio_metadata": _AUDIO_SLICE}, {"audio_metadata": _GEMINI_AUDIO_SLICE}),
+    (
+        "video/mp4",
+        {"video_metadata": {"start_offset": "5s", "content_layers": ["FRAMES"]}},
+        {"video_metadata": {"startOffset": "5s", "contentLayers": ["FRAMES"]}},
+    ),
 )
-def test_sync_https_download_keeps_the_slice_of_an_image_url_part(
+
+
+@respx.mock
+@pytest.mark.parametrize(("mime_type", "slice_fields", "gemini_slice"), _SLICE_CASES)
+def test_sync_https_link_keeps_the_slice_of_an_image_url_part(
     mime_type: str, slice_fields: dict[str, object], gemini_slice: dict[str, object]
 ) -> None:
     media_url: Final = "https://8.8.8.8/interview-recording"
+    messages: Final = cast(
+        list[AllMessageValues],
+        [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": media_url, "format": mime_type, **slice_fields}}],
+            }
+        ],
+    )
+    result: Final = GoogleAIStudioGeminiConfig()._transform_messages(messages, model="gemini-4-argon")
+    link: Final = {"file_data": {"mime_type": mime_type, "file_uri": media_url}}
+    assert result == [{"role": "user", "parts": [{**link, **gemini_slice}, {"text": " "}]}]
+
+
+@respx.mock
+@pytest.mark.parametrize(("mime_type", "slice_fields", "gemini_slice"), _SLICE_CASES)
+def test_sync_http_download_keeps_the_slice_of_an_image_url_part(
+    mime_type: str, slice_fields: dict[str, object], gemini_slice: dict[str, object]
+) -> None:
+    media_url: Final = "http://8.8.8.8/interview-recording"
     respx.get(media_url).mock(return_value=httpx.Response(200, content=b"media", headers={"content-type": mime_type}))
     messages: Final = cast(
         list[AllMessageValues],

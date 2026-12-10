@@ -64,7 +64,7 @@ def test_completion_with_invalid_image_url(monkeypatch):
                 {"type": "text", "text": "hi"},
                 {
                     "type": "image_url",
-                    "image_url": {"url": "https://invalid.example/image.png"},
+                    "image_url": {"url": "http://invalid.example/image.png"},
                 },
             ],
         }
