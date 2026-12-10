@@ -1546,7 +1546,7 @@ def test_convert_to_model_response_object_with_real_error():
     assert exc_info.value.status_code == 429
 
 @pytest.mark.parametrize("message", [None, ""])
-def test_convert_to_model_response_object_with_null_or_empty_error_message(message):
+def test_convert_to_model_response_object_with_null_or_empty_error_message(message: str | None) -> None:
     with pytest.raises(Exception, match=r"^Error in response object$") as exc_info:
         convert_to_model_response_object(
             model_response_object=ModelResponse(),
