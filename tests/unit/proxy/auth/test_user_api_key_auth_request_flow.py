@@ -8206,9 +8206,11 @@ async def test_session_token_is_refused_once_the_user_is_deleted(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/chat/completions", "/user/update", "/scim/v2/Users/member-1"])
 @pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN])
-async def test_session_token_is_refused_once_the_user_is_scim_deactivated(monkeypatch, role, route):
-    cli_token = _mint_session_token(monkeypatch, role=role)
-    deactivated_row = _session_user_row(role=role).model_copy(update={"metadata": {"scim_active": False}})
+async def test_session_token_is_refused_once_the_user_is_scim_deactivated(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, route: str
+) -> None:
+    cli_token: Final = _mint_session_token(monkeypatch, role=role)
+    deactivated_row: Final = _session_user_row(role=role).model_copy(update={"metadata": {"scim_active": False}})
 
     with pytest.raises(ProxyException, match="deactivated via SCIM") as exc_info:
         await _authenticate_session_token_against_db(
@@ -8226,11 +8228,13 @@ async def test_session_token_is_refused_once_the_user_is_scim_deactivated(monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scim_active", [True, None])
-async def test_session_token_of_a_scim_active_user_still_authenticates(monkeypatch, scim_active):
-    cli_token = _mint_session_token(monkeypatch)
-    metadata = {} if scim_active is None else {"scim_active": scim_active}
+async def test_session_token_of_a_scim_active_user_still_authenticates(
+    monkeypatch: pytest.MonkeyPatch, scim_active: bool | None
+) -> None:
+    cli_token: Final = _mint_session_token(monkeypatch)
+    metadata: Final[dict[str, bool]] = {} if scim_active is None else {"scim_active": scim_active}
 
-    token = await _authenticate_session_token_against_db(
+    token: Final = await _authenticate_session_token_against_db(
         cli_token,
         user_row=_session_user_row().model_copy(update={"metadata": metadata}),
         team_row=LiteLLM_TeamTableCachedObj(team_id=SESSION_TEAM_ID),
