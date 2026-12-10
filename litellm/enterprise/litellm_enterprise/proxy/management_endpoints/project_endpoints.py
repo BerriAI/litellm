@@ -57,7 +57,7 @@ from litellm.repositories.base_repository import record_to_dict
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.project_repository import ProjectRepository
+from litellm.repositories.project_repository import ProjectRepository, project_model_spend
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -1344,7 +1344,9 @@ async def project_info(
                 detail={"error": "You don't have access to this project"},
             )
 
-        return project
+        return LiteLLM_ProjectTable.model_validate(record_to_dict(project)).model_copy(
+            update={"model_spend": await project_model_spend(prisma_client, project_id)}
+        )
     except Exception as e:
         verbose_proxy_logger.exception(
             "litellm.proxy.management_endpoints.project_endpoints.project_info(): Exception occured - {}".format(str(e))
