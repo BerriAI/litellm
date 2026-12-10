@@ -9572,8 +9572,6 @@ def get_standard_logging_object_payload(
         if isinstance(final_response_obj, dict):
             response_model_name = final_response_obj.get("model")
 
-        # For Azure Model Router and Fireworks FireRouter, preserve the actual model in the
-        # top-level standard logging payload.
         from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
         from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
 
