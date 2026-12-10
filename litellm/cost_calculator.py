@@ -2529,7 +2529,13 @@ def _fireworks_reported_cost(
     reported_cost: Final = get_fireworks_reported_cost(usage)
     if reported_cost is None:
         return None
-    input_cost: Final = reported_cost * _cost_map_input_share(model, usage, call_type)
+    priced_models: Final = tuple(
+        name for name in (getattr(response_object, "model", None), model) if isinstance(name, str)
+    )
+    input_share: Final = next(
+        filter(None, (_cost_map_input_share(name, usage, call_type) for name in priced_models)), 0.0
+    )
+    input_cost: Final = reported_cost * input_share
     _store_cost_breakdown_in_logging_obj(
         litellm_logging_obj=litellm_logging_obj,
         prompt_tokens_cost_usd_dollar=input_cost,

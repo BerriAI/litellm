@@ -11594,3 +11594,30 @@ def test_fireworks_reported_cost_keeps_a_cost_breakdown_that_sums_to_the_billed_
     assert breakdown["total_cost"] == cost == _FIREWORKS_REPORTED_COST
     assert breakdown["input_cost"] + breakdown["output_cost"] == pytest.approx(cost)
     assert breakdown["original_cost"] == cost
+
+
+def test_fireworks_reported_cost_breakdown_is_split_by_the_served_model_price():
+    logging_obj: Final = Logging(
+        model=_FIREWORKS_ROUTER,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="fireworks-served-model-split",
+        function_id="fireworks-served-model-split",
+    )
+    cost: Final = response_cost_calculator(
+        response_object=ModelResponse(
+            model="fireworks_ai/glm-5p3-flash",
+            usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120, cost=_FIREWORKS_REPORTED_COST),
+        ),
+        model=_FIREWORKS_ROUTER,
+        custom_llm_provider="fireworks_ai",
+        call_type="acompletion",
+        optional_params={},
+        litellm_logging_obj=logging_obj,
+    )
+    breakdown: Final = logging_obj.cost_breakdown
+    assert breakdown is not None
+    assert 0 < breakdown["input_cost"] < cost
+    assert breakdown["input_cost"] + breakdown["output_cost"] == pytest.approx(cost)
