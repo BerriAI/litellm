@@ -16731,7 +16731,7 @@
       },
       "title": "团队内各用户费用",
       "downloadCsv": "下载 CSV",
-      "attributionNote": "按请求从费用日志中归因，因此包含未使用虚拟密钥的 JWT/SSO 流量",
+      "attributionNote": "根据每日用量归因于每个密钥或会话的当前所有者。未使用密钥或密钥没有所有者的请求显示在（无用户）下。",
       "loadFailed": "按用户统计的费用加载失败",
       "selectTeam": "选择团队以查看各用户费用",
       "noUserSpend": "此时间范围内无用户费用",
