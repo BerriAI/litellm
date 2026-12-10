@@ -1204,7 +1204,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         except Exception:
                             verbose_logger.exception("Failed to run post-call logging for MCP tool call %s", tool_name)
                         cancelled: asyncio.CancelledError | None = None
-                        billing_task: Final = asyncio.ensure_future(
+                        billing_task = asyncio.ensure_future(
                             litellm_logging_obj.async_success_handler(
                                 result=result,
                                 start_time=start_time,
@@ -1232,7 +1232,7 @@ class LiteLLM_Proxy_MCP_Handler:
                                 succeeded_tool_calls.append(tool_call)
                         if cancelled is not None:
                             if not billing_task.cancelled():
-                                billing_exc: Final = billing_task.exception()
+                                billing_exc = billing_task.exception()
                                 if billing_exc is not None:
                                     verbose_logger.exception(
                                         "Failed to log MCP tool call success for %s",

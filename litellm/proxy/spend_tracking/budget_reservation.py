@@ -219,6 +219,32 @@ def get_reserved_counter_keys(budget_reservation: dict | None) -> set:
     }
 
 
+_MAX_FOLLOW_ON_COUNTER_CACHE: Final = 4096
+_FOLLOW_ON_COUNTERS: Final[dict[str, tuple[_BudgetCounter, ...]]] = {}  # mutable-ok: bounded per-reservation counter lookup
+
+
+def _remember_follow_on_counters(reservation: Mapping[str, object], counters: tuple[_BudgetCounter, ...]) -> None:
+    reservation_id: Final = reservation.get("reservation_id")
+    if not isinstance(reservation_id, str) or not reservation_id:
+        return
+    if len(_FOLLOW_ON_COUNTERS) >= _MAX_FOLLOW_ON_COUNTER_CACHE:
+        _FOLLOW_ON_COUNTERS.pop(next(iter(_FOLLOW_ON_COUNTERS)), None)
+    _FOLLOW_ON_COUNTERS[reservation_id] = counters
+
+
+def _lookup_follow_on_counters(reservation: Mapping[str, object]) -> tuple[_BudgetCounter, ...] | None:
+    reservation_id: Final = reservation.get("reservation_id")
+    if not isinstance(reservation_id, str) or not reservation_id:
+        return None
+    return _FOLLOW_ON_COUNTERS.get(reservation_id)
+
+
+def _forget_follow_on_counters(reservation: Mapping[object, object]) -> None:
+    reservation_id: Final = reservation.get("reservation_id")
+    if isinstance(reservation_id, str) and reservation_id:
+        _FOLLOW_ON_COUNTERS.pop(reservation_id, None)
+
+
 def _counter_from_reservation_entry(entry: Mapping[str, object]) -> _BudgetCounter | None:
     counter_key: Final = entry.get("counter_key")
     max_budget: Final = _to_float(entry.get("max_budget"))
@@ -387,10 +413,10 @@ async def reserve_additional_budget(
         for entry in cast(list[object], raw_entries)  # cast-ok: runtime isinstance(raw_entries, list)
         if isinstance(entry, dict)
     ]
-    raw_follow_on: Final = budget_reservation.get("_follow_on_counters")
+    remembered_counters: Final = _lookup_follow_on_counters(budget_reservation)
     counters: Final[tuple[_BudgetCounter, ...]] = (
-        tuple(c for c in raw_follow_on if isinstance(c, _BudgetCounter))
-        if isinstance(raw_follow_on, tuple)
+        remembered_counters
+        if remembered_counters is not None
         else tuple(counter for entry in entries if (counter := _counter_from_reservation_entry(entry)) is not None)
     )
     if not counters:
@@ -780,15 +806,17 @@ async def _native_budget_plan(
             }
             for counter in reservable
         ]
-        return {
+        shell_reservation: Final[dict[str, object]] = {  # mutable-ok: updated in place during follow-on reservations
             "reserved_cost": 0.0,
             "entries": entries,
             "finalized": False,
             "callback_bound": False,
             "input_cost": 0.0,
             "input_tokens": input_tokens,
-            "_follow_on_counters": reservable,
+            "reservation_id": new_reservation_id(),
         }
+        _remember_follow_on_counters(shell_reservation, reservable)
+        return shell_reservation
     reservation: Final = await reserve_native(
         {
             "counters": [
@@ -822,7 +850,7 @@ async def _native_budget_plan(
         ),
     )
     if reservation is not None:
-        reservation["_follow_on_counters"] = reservable
+        _remember_follow_on_counters(reservation, reservable)
     return reservation
 
 
@@ -834,6 +862,8 @@ async def reconcile_budget_reservation(
 ) -> tuple[PendingSpendIncrement, ...]:
     if not budget_reservation or budget_reservation.get("finalized") is True:
         return ()
+    if finalize:
+        _forget_follow_on_counters(budget_reservation)
     _ = float(budget_reservation.get("reserved_cost") or 0.0)
     pending: Final = await settle_native_reservation(
         budget_reservation, float(actual_cost or 0.0), apply_consistent=apply_consistent
