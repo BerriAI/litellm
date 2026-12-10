@@ -18,6 +18,7 @@ from litellm.cost.shared.utils import (
     get_web_search_requests_from_usage,
     google_maps_grounding_requests,
 )
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.types.llms.openai import (
     FileSearchTool,
     ResponsesAPIResponse,
@@ -27,6 +28,7 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import (
     ChatCompletionAnnotation,
     ImageSVGUsage,
+    LiteLLMRealtimeStreamLoggingObject,
     Message,
     ModelInfo,
     ModelResponse,
@@ -290,8 +292,7 @@ class StandardBuiltInToolCostTracking:
         return None
 
     @staticmethod
-    def _image_generation_svg_tool_model(response_object: ResponsesAPIResponse) -> str | None:
-        tools: Final[Sequence[object]] = cast(Sequence[object], response_object.tools or ())  # cast-ok: dict tool union
+    def _image_generation_svg_tool_model(tools: Sequence[object]) -> str | None:
         for tool in tools:
             if _output_item_field(tool, "type") != "image_generation":
                 continue
@@ -433,24 +434,50 @@ class StandardBuiltInToolCostTracking:
         }
 
     @staticmethod
-    def _handle_image_generation_cost(response_object: object, custom_llm_provider: str | None) -> float:
-        if not isinstance(response_object, ResponsesAPIResponse):
-            return 0.0
-        output: Final[Sequence[object]] = cast(Sequence[object], response_object.output)  # cast-ok: isinstance-narrowed
-        completed_items: Final = tuple(
+    def _completed_image_generation_items(output: Sequence[object]) -> tuple[object, ...]:
+        return tuple(
             output_item
             for output_item in output
             if _output_item_type(output_item) == "image_generation_call"
             and _output_item_field(output_item, "status") == "completed"
         )
-        if not completed_items:
-            return 0.0
-        svg_tool_model: Final = StandardBuiltInToolCostTracking._image_generation_svg_tool_model(response_object)
-        svg_authoring_cost: Final = sum(
+
+    @staticmethod
+    def _image_generation_svg_authoring_cost(
+        completed_items: Sequence[object], tools: Sequence[object], custom_llm_provider: str | None
+    ) -> float:
+        svg_tool_model: Final = StandardBuiltInToolCostTracking._image_generation_svg_tool_model(tools)
+        return sum(
             StandardBuiltInToolCostTracking._image_generation_svg_usage_cost(
                 output_item, svg_tool_model, custom_llm_provider
             )
             for output_item in completed_items
+        )
+
+    @staticmethod
+    def _handle_image_generation_cost(response_object: object, custom_llm_provider: str | None) -> float:
+        if isinstance(response_object, LiteLLMRealtimeStreamLoggingObject):
+            from litellm.cost.realtime.calculator import responses_ws_billable_payloads
+
+            return sum(
+                StandardBuiltInToolCostTracking._image_generation_svg_authoring_cost(
+                    StandardBuiltInToolCostTracking._completed_image_generation_items(
+                        as_object_list(payload.get("output")) or ()
+                    ),
+                    as_object_list(payload.get("tools")) or (),
+                    custom_llm_provider,
+                )
+                for payload in responses_ws_billable_payloads(response_object)
+            )
+        if not isinstance(response_object, ResponsesAPIResponse):
+            return 0.0
+        output: Final[Sequence[object]] = cast(Sequence[object], response_object.output)  # cast-ok: dict output union
+        completed_items: Final = StandardBuiltInToolCostTracking._completed_image_generation_items(output)
+        if not completed_items:
+            return 0.0
+        tools: Final[Sequence[object]] = cast(Sequence[object], response_object.tools or ())  # cast-ok: dict tool union
+        svg_authoring_cost: Final = StandardBuiltInToolCostTracking._image_generation_svg_authoring_cost(
+            completed_items, tools, custom_llm_provider
         )
         tool_model: Final = StandardBuiltInToolCostTracking._image_generation_tool_model(response_object)
         if tool_model is None:

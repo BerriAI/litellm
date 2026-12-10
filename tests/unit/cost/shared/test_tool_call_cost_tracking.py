@@ -4,6 +4,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
@@ -574,6 +575,43 @@ _ASSISTANT_MESSAGE_OUTPUT_ITEM = {
 
 _GPT_IMAGE_1_HIGH_1024_COST_KEY = "high/1024-x-1024/gpt-image-1"
 _GPT_IMAGE_1_TOOLS = [{"type": "image_generation", "model": "gpt-image-1"}]
+
+
+@pytest.mark.parametrize("include_reported_model", [True, False])
+def test_responses_websocket_bills_completed_svg_authoring(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, include_reported_model: bool
+) -> None:
+    author: Final = "gpt-6-luna"
+    rates: Final = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token": 0.001,
+        "output_cost_per_token": 0.003,
+    }
+    monkeypatch.setitem(litellm.model_cost, author, rates)
+    monkeypatch.setitem(litellm.model_cost, f"openai/{author}", rates)
+    svg: Final = {"input_tokens": 5, "output_tokens": 7, "reasoning_tokens": 3}
+    item: Final = {
+        "type": "image_generation_call",
+        "status": "completed",
+        "svg_usage": {**svg, "model": author} if include_reported_model else svg,
+    }
+    terminal: Final = {
+        "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14},
+        "tools": [{"type": "image_generation", "output_format": "svg", "svg": {"model": author}}],
+    }
+
+    def cost(output: list[dict[str, object]]) -> float:
+        return litellm.completion_cost(
+            completion_response=ResponsesWebSocketTokenUsageProcessor.create_logging_object(
+                [{"type": "response.completed", "response": {**terminal, "output": output}}]
+            ),
+            model="gpt-5-nano",
+            custom_llm_provider="openai",
+            call_type="aresponses_websocket",
+        )
+
+    assert cost([item, {**item, "status": "in_progress"}]) - cost([]) == pytest.approx(5 * 0.001 + 7 * 0.003)
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["openai", None])

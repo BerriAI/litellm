@@ -214,6 +214,15 @@ def _billable_responses_ws_events(
     )
 
 
+def responses_ws_billable_payloads(
+    response: LiteLLMRealtimeStreamLoggingObject,
+) -> tuple[Mapping[str, object], ...]:
+    events: Final = _billable_responses_ws_events(
+        cast(Sequence[Mapping[str, object]], response.results)  # cast-ok: raw WS frames, unvalidated field
+    )
+    return tuple(payload for event, _ in events if (payload := as_str_mapping(event.get("response"))) is not None)
+
+
 class ResponsesWebSocketTokenUsageProcessor(BaseTokenUsageProcessor):
     @staticmethod
     def collect_usage_from_responses_ws_results(
