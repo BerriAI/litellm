@@ -30,6 +30,7 @@ from litellm.constants import (
     BATCH_LINE_ITEMS_MAX_PART_BYTES,
     MANAGED_OBJECT_STALENESS_CUTOFF_DAYS,
     MAX_OBJECTS_PER_POLL_CYCLE,
+    UNPOLLED_BATCH_STATUSES,
 )
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
@@ -76,7 +77,6 @@ TERMINAL_MANAGED_OBJECT_STATUSES: Final[Tuple[str, ...]] = (
     "stale_expired",
 )
 
-UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
 
 
 class _ReadableFileContent(Protocol):
