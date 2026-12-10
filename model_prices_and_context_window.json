@@ -135058,7 +135058,6 @@
         "max_output_tokens": 8192,
         "mode": "audio_transcription",
         "output_cost_per_token": 1.5e-05,
-        "rpm": 10,
         "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-transcribe-live-1",
         "supported_endpoints": [
             "/v1/realtime"
