@@ -1047,12 +1047,13 @@ async def get_filtered_server_tools(
         else:
             listing_updates.callback(record)
 
-        if mcp_proxy_mode:
-            from litellm.proxy.mcp_server.tool_search import with_mcp_proxy_identity
+        from litellm.proxy.mcp_server.tool_search import with_mcp_proxy_identity
 
-            final_tools: Final = [with_mcp_proxy_identity(tool, server.server_id) for tool in scoped_tools]
-        else:
-            final_tools = apply_display_name_overrides(scoped_tools, server)
+        final_tools: Final = (
+            [with_mcp_proxy_identity(tool, server.server_id) for tool in scoped_tools]
+            if mcp_proxy_mode
+            else apply_display_name_overrides(scoped_tools, server)
+        )
 
         verbose_logger.debug(
             "Successfully fetched %s tools from server %s, %s after filtering",
