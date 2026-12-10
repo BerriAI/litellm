@@ -224,6 +224,7 @@ from litellm.router_strategy.auto_router.auto_router_tuning_baseline import (
     tuning_limit_violation,
 )
 from litellm.rust_bridge.catalog import NATIVE_MESSAGES_TARGETS, Target
+from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.utils import (
     PRICING_OVERRIDES_KEY,
     CallTypes,
@@ -410,6 +411,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyRespons
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.integrations.lens.proxy.adapter import router as lens_router
+from litellm.integrations.lens.proxy.collection_endpoints import router as lens_collection_router
 from litellm.integrations.lens.proxy.pages import router as lens_pages_router
 from litellm.integrations.lens.proxy.privacy_endpoints import router as lens_privacy_router
 from litellm.integrations.otel.runtime import background_job_span, traced_background_job
@@ -487,6 +489,7 @@ from litellm.proxy.analytics_endpoints.analytics_endpoints import (
     router as analytics_router,
 )
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload
+from litellm.proxy.artifacts.endpoints import router as artifacts_router
 from litellm.proxy.auth.auth_checks import (
     ROLE_BASED_PERMISSIONS_ADAPTER,
     ExperimentalUIJWTToken,
@@ -555,6 +558,8 @@ from litellm.proxy.bug_report_config import build_proxy_bug_report
 
 ## Import All Misc routes here ##
 from litellm.proxy.caching_routes import router as caching_router
+from litellm.proxy.chat_endpoints import CHAT_PREFIX, require_new_chat_ui
+from litellm.proxy.chat_endpoints import router as chat_router
 from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # legacy module exports
     KNOWN_PROXY_ROUTES,
     ProxyBaseLLMRequestProcessing,
@@ -736,6 +741,7 @@ from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import (
     SPEND_LOG_RETENTION_JOB,
     SPEND_LOG_SIZE_CHECK_JOB,
 )
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.db.exception_handler import (
     PrismaDBExceptionHandler,
     call_with_db_reconnect_retry,
@@ -824,7 +830,6 @@ from litellm.proxy.management_endpoints.auto_router_endpoints import (
 from litellm.proxy.management_endpoints.budget_management_endpoints import (
     router as budget_management_router,
 )
-from litellm.proxy.management_endpoints.budget_scope_endpoints import router as budget_scope_router
 from litellm.proxy.management_endpoints.cache_settings_endpoints import (
     router as cache_settings_router,
 )
@@ -3263,6 +3268,7 @@ _ROUTE_MAX_REQUEST_SIZE_MB: Final[Mapping[tuple[str, str], float]] = MappingProx
     {
         ("POST", "/claude-code/plugins/upload"): 11,
         ("POST", "/skill-hub/skills/upload"): 11,
+        ("POST", "/skill-hub/skills/scan"): 11,
         ("PUT", "/skill-hub/skills/{name}/upload"): 11,
         ("PUT", "/skill-hub/submissions/{submission_id}/upload"): 11,
         ("POST", "/antigravity/code-assist/v1internal:{method}"): 16,
@@ -4124,7 +4130,7 @@ async def accounting_window_keys(
             **({"reset_at": counter.reset_at.isoformat()} if counter.reset_at is not None else {}),
         }
         for counter in customer_counters
-        if counter.window_start is not None and counter.entity_type != "scope"
+        if counter.window_start is not None
     )
 
 
@@ -5962,6 +5968,7 @@ class ProxyConfig:
     def __init__(self) -> None:
         self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
         self.config: Mapping[str, object] = MappingProxyType({})
+        self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: object = None
         self._last_websearch_interception_config: dict[str, object] | None = None
@@ -6566,7 +6573,12 @@ class ProxyConfig:
             litellm.default_redis_ttl = cache_params["default_redis_ttl"]
 
         cache_settings: Final[Mapping[str, object]] = cache_params
-        litellm.cache = Cache(**_CacheConstructorKwargs(**without(cache_settings, "default_redis_ttl")))
+        next_scope: Final = ExactCacheScope(cache_settings.get(EXACT_CACHE_SCOPE_PARAM, self.exact_cache_scope))
+        next_cache: Final = Cache(
+            **_CacheConstructorKwargs(**without(cache_settings, "default_redis_ttl", EXACT_CACHE_SCOPE_PARAM))
+        )
+        litellm.cache = next_cache
+        self.exact_cache_scope = next_scope
 
         resolved_usage_cache = redis_usage_cache
         cache_backend: Final = litellm.cache.cache if litellm.cache is not None else None
@@ -6934,7 +6946,9 @@ class ProxyConfig:
 
                     verbose_proxy_logger.debug("passed cache type=%s", cache_type)
 
-                    if (cache_type == "redis" or cache_type == "redis-semantic") and len(cache_params.keys()) == 0:
+                    if (cache_type == "redis" or cache_type == "redis-semantic") and not without(
+                        cache_params, EXACT_CACHE_SCOPE_PARAM
+                    ):
                         cache_host = get_secret("REDIS_HOST", None)
                         cache_port = get_secret("REDIS_PORT", None)
                         cache_password = None
@@ -9692,7 +9706,7 @@ class ProxyConfig:
                 guardrails_in_db: Final[list[Guardrail]] = await GuardrailRegistry.get_all_guardrails_from_db(
                     prisma_client=prisma_client
                 )
-                verbose_proxy_logger.debug("guardrails from the DB %s", str(guardrails_in_db))
+                verbose_proxy_logger.debug("Loaded %d guardrails from the DB", len(guardrails_in_db))
                 db_guardrail_ids: Final[set[str]] = set()
                 for guardrail in guardrails_in_db:
                     guardrail_id = guardrail.get("guardrail_id")
@@ -10922,6 +10936,7 @@ async def async_data_generator(
     )
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
     stream_started: bool = False  # rebind-ok: set once a ping or a hook-cleared chunk is sent, then errors go in-band
+    provider_answered = False  # rebind-ok: set once the provider's first chunk arrives
     try:
         error_message: str | None = None
         requested_model_from_client: Final = _get_client_requested_model_for_streaming(request_data=request_data)
@@ -10986,6 +11001,7 @@ async def async_data_generator(
                 yield ": ping\n\n"
                 continue
             chunk = item
+            provider_answered = True
             chunk_received_at = time.perf_counter()
             if needs_per_chunk_hook:
                 ### CALL HOOKS ### - modify outgoing data
@@ -11184,6 +11200,9 @@ async def async_data_generator(
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
             release_reservation_if_unbilled=client_disconnected
+            and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
+            left_before_provider_output=client_disconnected
+            and not provider_answered
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
         )
 
@@ -11765,8 +11784,14 @@ class ProxyStartupEvent:
         ### PROXY WORKER HEARTBEAT ###
         worker_heartbeat: Final = ProxyWorkerHeartbeat(prisma_client=prisma_client)
         await worker_heartbeat.beat()
+        await destructive_migration_runner.tick(prisma_client)
+
+        async def beat_then_migrate() -> None:
+            await worker_heartbeat.beat()
+            await destructive_migration_runner.tick(prisma_client)
+
         scheduler.add_job(
-            traced_background_job("worker_heartbeat", worker_heartbeat.beat),
+            traced_background_job("worker_heartbeat", beat_then_migrate),
             "interval",
             seconds=PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS,
             id="proxy_worker_heartbeat_job",
@@ -19860,12 +19885,14 @@ _get_model_group_info: Final = get_model_group_info
 async def model_group_info(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     model_group: str | None = None,
+    team_id: str | None = None,
 ):
     """
     Get information about all the deployments on litellm proxy, including config.yaml descriptions (except api key and api base)
 
     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
     - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+    - /model_group/info?team_id=team-1 returns the model groups that team can call, under the names the team calls them, including the team's own (BYOK) models. The caller must be a member of the team or a proxy admin
 
 
 
@@ -20019,6 +20046,8 @@ async def model_group_info(
 
     from litellm.proxy.utils import get_available_models_for_user
 
+    requested_team_id: Final = team_id or None
+
     # Get available models for the user
     is_proxy_admin: Final = user_api_key_dict.user_role in (
         LitellmUserRoles.PROXY_ADMIN,
@@ -20037,7 +20066,7 @@ async def model_group_info(
                 llm_router=llm_router,
             )
         )
-        if is_proxy_admin
+        if is_proxy_admin and requested_team_id is None
         else await get_available_models_for_user(
             user_api_key_dict=user_api_key_dict,
             llm_router=llm_router,
@@ -20045,17 +20074,18 @@ async def model_group_info(
             user_model=user_model,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
-            team_id=None,
+            team_id=requested_team_id,
             include_model_access_groups=False,
             only_model_access_groups=False,
             return_wildcard_routes=False,
             user_api_key_cache=user_api_key_cache,
         )
     )
+    effective_team_id: Final = requested_team_id or user_api_key_dict.team_id
     undiscoverable_group_names: Final = undiscoverable_model_names(
-        all_models_str, llm_router, user_api_key_dict, user_api_key_dict.team_id
+        all_models_str, llm_router, user_api_key_dict, effective_team_id
     )
-    caller_aliases: Final = await request_caller_aliases(user_api_key_dict)
+    caller_aliases: Final = await request_caller_aliases(user_api_key_dict, requested_team_id)
     requested_names: Final = (
         None
         if model_group is None
@@ -20103,7 +20133,9 @@ async def model_group_info(
                 tuple(name for name, _ in kept_entries if name not in blocked_names), internal_to_public
             ),
             caller_aliases,
-            _describable_model_groups(kept_entries, blocked_names, user_api_key_dict, None, verdict.kept_alias_targets),
+            _describable_model_groups(
+                kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
+            ),
         )
         if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
     )
@@ -20116,7 +20148,7 @@ async def model_group_info(
                     llm_router=llm_router,
                     all_models_str=lookup_ids,
                     model_group=None,
-                    team_id=user_api_key_dict.team_id,
+                    team_id=effective_team_id,
                 ),
                 strict=True,
             )
@@ -20871,6 +20903,11 @@ async def login_v3_exchange(request: Request):
         )
 
 
+def _invitation_has_expired(expires_at: datetime) -> bool:
+    expires_at_utc: Final = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=timezone.utc)
+    return expires_at_utc < litellm.utils.get_utc_datetime()
+
+
 @app.get("/onboarding/get_token", include_in_schema=False)
 async def onboarding(invite_link: str, request: Request):
     """
@@ -20903,10 +20940,7 @@ async def onboarding(invite_link: str, request: Request):
     if invite_obj is None:
         raise HTTPException(status_code=401, detail={"error": "Invitation link does not exist in db."})
     #### CHECK IF EXPIRED
-    # Extract the date part from both datetime objects
-    utc_now_date: Final = litellm.utils.get_utc_datetime().date()
-    expires_at_date: Final = invite_obj.expires_at.date()
-    if expires_at_date < utc_now_date:
+    if _invitation_has_expired(invite_obj.expires_at):
         raise HTTPException(status_code=401, detail={"error": "Invitation link has expired."})
 
     #### CHECK IF ALREADY USED
@@ -21036,17 +21070,15 @@ async def _generate_onboarding_ui_session_token(user_obj: _UserTableRow) -> str:
         request_type="key",
         actor=None,
         key_writer=None,
-        **{
-            "user_role": user_obj.user_role,
-            "duration": LITELLM_UI_SESSION_DURATION,
-            "key_max_budget": litellm.max_ui_session_budget,
-            "models": [],
-            "aliases": {},
-            "config": {},
-            "spend": 0,
-            "user_id": user_obj.user_id,
-            "team_id": UI_TEAM_ID,
-        },
+        user_role=user_obj.user_role,
+        duration=LITELLM_UI_SESSION_DURATION,
+        key_max_budget=litellm.max_ui_session_budget,
+        models=[],
+        aliases={},
+        config={},
+        spend=0,
+        user_id=user_obj.user_id,
+        team_id=UI_TEAM_ID,
     )
     key: Final = response["token"]
 
@@ -21102,10 +21134,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     if invite_obj is None:
         raise HTTPException(status_code=401, detail={"error": "Invitation link does not exist in db."})
     #### CHECK IF EXPIRED
-    # Extract the date part from both datetime objects
-    utc_now_date: Final = litellm.utils.get_utc_datetime().date()
-    expires_at_date: Final = invite_obj.expires_at.date()
-    if expires_at_date < utc_now_date:
+    if _invitation_has_expired(invite_obj.expires_at):
         raise HTTPException(status_code=401, detail={"error": "Invitation link has expired."})
 
     #### CHECK IF ALREADY USED
@@ -23739,6 +23768,7 @@ async def get_routes():
 
 
 app.include_router(router)
+app.include_router(chat_router, prefix=CHAT_PREFIX, dependencies=[Depends(require_new_chat_ui)])
 app.include_router(response_router)
 app.include_router(public_endpoints_router)
 app.include_router(public_v1_router)
@@ -23783,13 +23813,14 @@ app.include_router(wrapped_endpoints_router)
 app.include_router(reference_rates_endpoints_router)
 app.include_router(team_callback_router)
 app.include_router(budget_management_router)
-app.include_router(budget_scope_router)
 app.include_router(model_management_router)
 app.include_router(model_access_group_management_router)
 app.include_router(auto_router_management_router)
 app.include_router(tag_management_router)
 app.include_router(workflow_management_router)
 app.include_router(memory_router)
+app.include_router(artifacts_router)
+app.include_router(lens_collection_router)
 app.include_router(lens_privacy_router)
 app.include_router(lens_router)
 app.include_router(lens_pages_router)

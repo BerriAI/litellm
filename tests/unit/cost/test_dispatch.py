@@ -45,6 +45,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
 )
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
+from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.cost.chat.providers.fireworks_ai import get_base_model_for_pricing
 from litellm.cost.chat.providers.together_ai import get_model_params_and_category
@@ -184,6 +185,20 @@ def test_cost_per_token_duplicate_openai_prefix_matches_model_cost(monkeypatch):
     )
 
     assert prompt_usd + completion_usd > 0
+
+
+def test_a_str_enum_model_with_no_repeated_provider_prefix_is_looked_up_as_the_enum_itself():
+    from enum import Enum
+
+    from litellm.cost.dispatch import _without_repeated_provider_prefix
+
+    class Deployment(str, Enum):
+        SOL = "gpt-5.6-sol"
+        REPEATED = "azure_ai/azure_ai/gpt-5.6-sol"
+
+    assert _without_repeated_provider_prefix(Deployment.SOL, "azure_ai/") is Deployment.SOL
+    deduped: Final = _without_repeated_provider_prefix(Deployment.REPEATED, "azure_ai/")
+    assert (type(deduped), deduped) == (str, "azure_ai/gpt-5.6-sol")
 
 
 def test_cost_per_token_non_string_model_does_not_hang():
@@ -2870,16 +2885,30 @@ def test_vertex_semantic_ranker_rerank_completion_cost_is_nonzero(model: str, _l
 _PRICED_RERANKER: Final = "cohere/test-priced-reranker"
 _UNMAPPED_RERANKER: Final = "cohere/test-unmapped-reranker"
 _PER_QUERY_PRICE: Final = 0.001
+_TOKEN_PRICED_RERANKER: Final = "hosted_vllm/test-token-priced-reranker"
+_PER_TOKEN_PRICE: Final = 0.00005
 _SEARCH_UNITS: Final = 2
 _MAP_PRICED_RERANK_COST: Final = _SEARCH_UNITS * _PER_QUERY_PRICE
 
 
 @pytest.fixture
 def _priced_test_reranker(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(
-        litellm.model_cost,
-        _PRICED_RERANKER,
-        {"input_cost_per_query": _PER_QUERY_PRICE, "litellm_provider": "cohere", "mode": "rerank"},
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            _PRICED_RERANKER: {
+                "input_cost_per_query": _PER_QUERY_PRICE,
+                "litellm_provider": "cohere",
+                "mode": "rerank",
+            },
+            _TOKEN_PRICED_RERANKER: {
+                "input_cost_per_token": _PER_TOKEN_PRICE,
+                "litellm_provider": "hosted_vllm",
+                "mode": "rerank",
+            },
+        },
     )
     publish(litellm.model_cost)
     assert _UNMAPPED_RERANKER not in litellm.model_cost
@@ -2976,6 +3005,51 @@ def test_rerank_cost_applies_configured_discounts_and_margins_to_the_reported_co
     assert _rerank_cost(_provider_usage_rerank({"cost": 0.004, "vendor_detail": {"tier": "x"}})) == pytest.approx(
         expected
     )
+
+
+@pytest.mark.parametrize("call_type", ["rerank", "arerank"])
+@pytest.mark.parametrize(
+    ("meta", "billed_queries"),
+    [
+        ({"billed_units": {"search_units": 1}}, 1),
+        ({"billed_units": {"search_units": 7}}, 7),
+        ({"billed_units": {"search_units": 7, "total_tokens": 900}}, 7),
+        ({"billed_units": {"search_units": 0}}, 0),
+        ({"billed_units": {"total_tokens": 900}}, 0),
+        ({"billed_units": None}, 0),
+        ({}, 0),
+        (None, 0),
+    ],
+)
+def test_rerank_route_bills_a_per_query_reranker_for_the_search_units_the_response_states(
+    meta: dict[str, object] | None,
+    billed_queries: int,
+    call_type: Literal["rerank", "arerank"],
+    _priced_test_reranker: None,
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=RerankResponse(id="rerank-route", results=[], meta=meta),
+        model=_PRICED_RERANKER,
+        custom_llm_provider="cohere",
+        call_type=call_type,
+    )
+
+    assert cost == pytest.approx(billed_queries * _PER_QUERY_PRICE)
+
+
+def test_rerank_route_bills_reported_tokens_for_a_token_priced_reranker(_priced_test_reranker: None) -> None:
+    def _cost(total_tokens: int) -> float:
+        return completion_cost(
+            completion_response=RerankResponse(
+                id="rerank-route", results=[], meta={"billed_units": {"search_units": 3, "total_tokens": total_tokens}}
+            ),
+            model=_TOKEN_PRICED_RERANKER,
+            custom_llm_provider="hosted_vllm",
+            call_type="rerank",
+        )
+
+    assert _cost(42) == pytest.approx(42 * _PER_TOKEN_PRICE)
+    assert _cost(84) == pytest.approx(84 * _PER_TOKEN_PRICE)
 
 
 def test_rerank_cost_prefers_custom_deployment_pricing_over_the_reported_cost(_priced_test_reranker: None) -> None:
@@ -15143,6 +15217,15 @@ def test_a2a_and_mcp_calls_with_no_model_to_resolve_still_raise(call_type: str, 
         completion_cost(completion_response=response, model=None, call_type=call_type, litellm_logging_obj=logging_obj)
 
 
+@pytest.mark.parametrize("call_type", ["asend_message", "call_mcp_tool"])
+@pytest.mark.parametrize("completion", [("ok", "then"), b"ok", {"a": 1}, 5])
+def test_a2a_and_mcp_calls_count_the_completion_as_given_and_raise_on_an_unsupported_type(
+    call_type: str, completion: object
+) -> None:
+    with pytest.raises(UnboundLocalError, match="text_to_count"):
+        completion_cost(model="gpt-4o", call_type=call_type, completion=completion)  # pyright: ignore[reportArgumentType]  # an unsupported type is the case
+
+
 @pytest.mark.parametrize("call_type", ["send_message", "call_mcp_tool"])
 def test_anthropic_refusal_with_no_output_stays_unbilled_on_a2a_and_mcp_calls(call_type: str) -> None:
     refusal: Final = {
@@ -15191,6 +15274,89 @@ def test_call_type_without_a_route_is_still_priced_by_tokens() -> None:
 
     assert cost == completion_cost(completion_response=response, model="gpt-4o", call_type="completion")
     assert cost > 0
+
+
+def _search_response(**hidden_params: object) -> SearchResponse:
+    response: Final = SearchResponse(results=[SearchResult(title="t", url="https://example.com", snippet="s")])
+    response._hidden_params = dict(hidden_params)
+    return response
+
+
+@pytest.mark.parametrize("call_type", ["search", "asearch"])
+@pytest.mark.parametrize(
+    ("model", "provider", "response", "priced_as"),
+    [
+        ("perplexity/search", "perplexity", None, "perplexity/search"),
+        ("perplexity-search", "perplexity", None, "perplexity/search"),
+        ("perplexity/search", None, None, "perplexity/search"),
+        ("perplexity/search", None, _search_response(), "perplexity/search"),
+        ("search", "serper", _search_response(custom_llm_provider="perplexity"), "perplexity/search"),
+        ("search", None, _search_response(custom_llm_provider="serper"), "serper/search"),
+    ],
+)
+def test_search_call_is_priced_per_query_from_the_provider_search_entry(
+    _local_model_cost_map: None,
+    call_type: Literal["search", "asearch"],
+    model: str,
+    provider: str | None,
+    response: SearchResponse | None,
+    priced_as: str,
+) -> None:
+    logging_obj: Final = _agent_or_tool_logging(call_type)
+    per_query: Final = litellm.model_cost[priced_as]["input_cost_per_query"]
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model=model,
+        custom_llm_provider=provider,
+        call_type=call_type,
+        optional_params={"query": ["a", "b", "c"]},
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert per_query > 0
+    assert cost == pytest.approx(3 * per_query)
+    assert logging_obj.cost_breakdown["input_cost"] == pytest.approx(3 * per_query)
+    assert logging_obj.cost_breakdown["output_cost"] == 0.0
+    assert logging_obj.cost_breakdown["total_cost"] == pytest.approx(3 * per_query)
+
+
+def test_search_call_applies_the_provider_discount_to_the_query_price(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cost_discount_config", {"perplexity": 0.25})
+    per_query: Final = litellm.model_cost["perplexity/search"]["input_cost_per_query"]
+
+    cost: Final = completion_cost(
+        completion_response=_search_response(custom_llm_provider="perplexity"),
+        model="perplexity/search",
+        call_type="asearch",
+        optional_params={"query": "a"},
+    )
+
+    assert cost == pytest.approx(per_query * 0.75)
+
+
+@pytest.mark.parametrize("model", [None, "search-tool-with-no-price"])
+def test_search_call_with_no_priced_model_raises(_local_model_cost_map: None, model: str | None) -> None:
+    with pytest.raises(Exception, match=r"Model is None|isn't mapped"):
+        completion_cost(completion_response=None, model=model, call_type="asearch", optional_params={"query": "a"})
+
+
+def test_cache_hit_and_header_stated_cost_come_before_the_search_route(_local_model_cost_map: None) -> None:
+    response: Final = _search_response(additional_headers={"llm_provider-x-litellm-response-cost": "0.9"})
+
+    def cost(*, cache_hit: bool) -> float:
+        return completion_cost(
+            completion_response=response,
+            model="perplexity/search",
+            custom_llm_provider="perplexity",
+            call_type="asearch",
+            cache_hit=cache_hit,
+        )
+
+    assert cost(cache_hit=False) == 0.9
+    assert cost(cache_hit=True) == 0.0
 
 
 @pytest.mark.parametrize(

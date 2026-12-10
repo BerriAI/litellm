@@ -13,13 +13,16 @@ mod checks;
 mod claude_code;
 mod python_enforced;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use axum::{body::Body, extract::Request, http::request::Parts};
+use litellm_callbacks_prometheus::services::Services;
 use litellm_config::{Config, Environment};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
-use litellm_gateway_auth::{Auth, Authenticated, Preauthenticated};
-use litellm_gateway_auth_core::{Allowlists, Caller, Credential, Model, authz::ModelList};
+use litellm_gateway_auth::{Auth, Authenticated, Error as AuthError, Preauthenticated};
+use litellm_gateway_auth_core::{
+    Allowlists, AuthzDenial, Caller, Credential, Model, authz::ModelList,
+};
 use litellm_gateway_inference::{JsonObject, MAX_BODY_BYTES, routing};
 use litellm_router_core::{Router, registry::DeploymentFilter};
 use serde_json::Value;
@@ -28,7 +31,7 @@ use crate::{
     AppState, Gateway, McpServers, StoredConfig,
     callbacks::{budgets, parallel_request_limiter, registration},
     host::{self, RustHost, RustRows, auth::AuthStore},
-    middleware::{body_limit, request_allowlist, root_path},
+    middleware::{ModelRefused, body_limit, request_allowlist, root_path},
 };
 use checks::Fields;
 pub use checks::Reason;
@@ -75,6 +78,7 @@ type Deployed = (String, Result<LlmProviders, String>);
 /// It is only right about the Rust app built from the same config, so a new config needs both
 /// built again and replaced together.
 pub struct Admit {
+    unserved_exclusion: Option<&'static str>,
     config: Config,
     /// The variables only the environment holds, with the config's `environment_variables` in
     /// front of the process's.
@@ -103,9 +107,11 @@ pub struct Admit {
     mcp_servers: McpServers,
     /// Whether the Python proxy runs beside the gateway, enforcing what only it enforces.
     companion: Companion,
+    /// Where `prometheus_system` records how long authenticating each admitted caller took.
+    services: Option<Arc<Services>>,
 }
 
-/// Where the end user a body names is read from.
+/// Where the end user a body names and the customer app definition are read from.
 enum EndUsers {
     /// The store a virtual key is read from.
     Store(Arc<AuthStore>),
@@ -114,6 +120,21 @@ enum EndUsers {
     /// The proxy reads a database the gateway does not, so only the proxy knows what an end
     /// user's row holds.
     Unread,
+}
+
+/// The `LiteLLM_Config` row the proxy defines customer apps in.
+const CUSTOMER_APPS: &str = "customer_app_definition";
+
+enum EndUserError {
+    Forward(Reason),
+    Reject(AuthError),
+}
+
+fn rejected(mut parts: Parts, body: Body, error: AuthError) -> Request {
+    parts
+        .extensions
+        .insert(Preauthenticated::<RustRows>(Err(error)));
+    Request::from_parts(parts, body)
 }
 
 fn refuse(request: Parts, body: Body, reason: Reason) -> (Box<Request>, Reason) {
@@ -174,6 +195,7 @@ impl Admit {
             })
             .collect();
         Self {
+            unserved_exclusion: state.metrics.unserved_exclusion(&config.litellm_settings),
             environment: state.variables.clone(),
             stored,
             auth: state.auth(config),
@@ -193,8 +215,18 @@ impl Admit {
             inference: Some(state.inference.clone()),
             mcp_servers: state.mcp_servers.clone(),
             companion,
+            services: state.services.clone(),
             ..Self::with_defaults(config, state.inference.router.clone(), deployed)
         }
+    }
+
+    fn verified_reads(&self) -> bool {
+        self.companion == Companion::Python
+            && matches!(self.end_users, EndUsers::Store(_))
+            && self
+                .config
+                .general_settings
+                .allow_requests_on_db_unavailable
     }
 
     pub const fn companion(&self) -> Companion {
@@ -209,6 +241,7 @@ impl Admit {
     fn with_defaults(config: &Config, router: Router, deployed: Vec<Deployed>) -> Self {
         Self {
             router,
+            unserved_exclusion: None,
             allowlists: Allowlists::new(&config.general_settings),
             auth: host::auth::auth(config, None, false),
             end_users: EndUsers::NoDatabase,
@@ -221,6 +254,7 @@ impl Admit {
             inference: None,
             mcp_servers: McpServers::default(),
             companion: Companion::Alone,
+            services: None,
         }
     }
 
@@ -238,14 +272,24 @@ impl Admit {
 
     /// A caller whose model lists do not reach the model it asks for goes to Python, which
     /// answers the refusal itself. The Rust route asks the same question of the same router,
-    /// and the auth core answers both.
-    fn model_access(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
-        let model = fields.get("model")?.as_str()?;
-        let allowed = match &self.inference {
-            Some(inference) => routing::allows(inference, caller, model),
-            None => host::auth::layers(caller).all(|layer| layer.list() == ModelList::Every),
+    /// and the auth core answers both. The refusal names the list that refused when the router
+    /// judged it.
+    fn model_access(
+        &self,
+        caller: &Authenticated<RustRows>,
+        fields: &Fields,
+    ) -> Result<(), Option<AuthzDenial>> {
+        let Some(model) = fields.get("model").and_then(Value::as_str) else {
+            return Ok(());
         };
-        (!allowed).then(|| Reason::new(Refused::Credential, "models"))
+        match &self.inference {
+            Some(inference) => routing::model_denial(inference, caller, model)
+                .map_or(Ok(()), |denial| Err(Some(denial))),
+            None if host::auth::layers(caller).all(|layer| layer.list() == ModelList::Every) => {
+                Ok(())
+            }
+            None => Err(None),
+        }
     }
 
     /// A key whose model list names a model access group goes to Python, which checks the
@@ -266,12 +310,17 @@ impl Admit {
     /// model group the call can be served by, its fallbacks' too, with a deployment the route does
     /// not price the body at, such as one whose row has no search price for a body offering web
     /// search. One unpriced deployment anywhere in the group or its fallbacks sends the whole
-    /// call to Python on purpose, since that is the safe direction for budgets.
+    /// call to Python on purpose, since that is the safe direction for budgets. A deployment that
+    /// names a `base_model` sends every caller's call there when the route does not price it, since
+    /// Python prices such a call from rows the route does not find and writes its spend log row.
+    /// Beside Python, a body offering web search needs a price whoever calls, so a caller with no
+    /// budget also gets a spend log row for a search the route cannot price.
     fn unpriced_reason(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
-        if budgets::counters(caller, budgets::Settings::default()).is_empty() {
-            return None;
-        }
-        if let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
+        let supervised_search =
+            self.companion == Companion::Python && litellm_inference_messages::searches(fields);
+        let needs_price = supervised_search
+            || !budgets::counters(caller, budgets::Settings::default()).is_empty();
+        if needs_price && let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
             let over = format!("unpriced {}", <&str>::from(unpriced));
             return Some(Reason::new(Refused::Body, over));
         }
@@ -287,6 +336,9 @@ impl Admit {
                     ..DeploymentFilter::default()
                 })
             })
+            .filter(|deployment| {
+                needs_price || litellm_gateway_inference::base_model(deployment).is_some()
+            })
             .find(|deployment| !inference.prices(deployment, fields))
             .map(|deployment| {
                 let over = format!(
@@ -297,28 +349,54 @@ impl Admit {
             })
     }
 
-    /// The caller with the end user its body names. The request goes to Python when that end
-    /// user's row holds what the Rust app does not apply, when the row could not be read, or when
-    /// the proxy reads a database the gateway cannot sign in to. One whose record holds a column
-    /// nothing Rust reads yet goes over that column, and any other over `end_user`.
+    /// Once the proxy's database defines customer apps, Python checks every inference caller
+    /// against the app its key, team or project belongs to (`resolve_app_hierarchy`). The gateway
+    /// reads no app, so a request goes to Python while the definition names a resource type, or
+    /// when it cannot be read.
+    async fn customer_apps(&self) -> Option<Reason> {
+        let store = match &self.end_users {
+            EndUsers::Store(store) => store,
+            EndUsers::NoDatabase => return None,
+            EndUsers::Unread => return Some(Reason::new(Refused::Settings, CUSTOMER_APPS)),
+        };
+        match Box::pin(store.app_definition()).await {
+            Some(definition) if definition.resource_type.is_none() => None,
+            _ => Some(Reason::new(Refused::Settings, CUSTOMER_APPS)),
+        }
+    }
+
     async fn with_end_user(
         &self,
         caller: Authenticated<RustRows>,
         fields: &Fields,
-    ) -> Result<Authenticated<RustRows>, Reason> {
+    ) -> Result<Authenticated<RustRows>, EndUserError> {
         let Some(end_user_id) = checks::end_user_id(fields) else {
             return Ok(caller);
         };
         let store = match &self.end_users {
             EndUsers::Store(store) => Some(store.as_ref()),
             EndUsers::NoDatabase => None,
-            EndUsers::Unread => return Err(Reason::new(Refused::Body, "end_user")),
+            EndUsers::Unread => {
+                return Err(EndUserError::Forward(Reason::new(
+                    Refused::Body,
+                    "end_user",
+                )));
+            }
         };
-        let Ok(end_user) = Box::pin(host::auth::find_end_user(store, end_user_id)).await else {
-            return Err(Reason::new(Refused::Body, "end_user"));
+        let end_user = match Box::pin(host::auth::find_end_user(store, end_user_id)).await {
+            Ok(row) => row,
+            Err(litellm_gateway_auth_core::Error::DatabaseFault) if self.verified_reads() => {
+                return Err(EndUserError::Reject(AuthError::DatabaseFault));
+            }
+            Err(_) => {
+                return Err(EndUserError::Forward(Reason::new(
+                    Refused::Body,
+                    "end_user",
+                )));
+            }
         };
         if let Some(column) = host::auth::unserved_end_user(&end_user) {
-            return Err(Reason::new(Refused::Body, column));
+            return Err(EndUserError::Forward(Reason::new(Refused::Body, column)));
         }
         Ok(Authenticated::from(Caller {
             end_user: Some(end_user),
@@ -362,6 +440,7 @@ impl Admit {
         request: Request,
     ) -> Result<Request, (Box<Request>, Reason)> {
         let (mut parts, body) = request.into_parts();
+        let verified = self.verified_reads() && checks::is_messages(&parts);
         if self.is_scrape(&parts) {
             return match checks::SCRAPE.iter().find_map(|check| check(&self, &parts)) {
                 Some(reason) => Err(refuse(parts, body, reason)),
@@ -381,6 +460,7 @@ impl Admit {
         {
             return Ok(Request::from_parts(parts, body));
         }
+        let authenticating = Instant::now();
         let body_first = self.auth.reads_model(&parts);
         let (body, read_first) = match body_first {
             true => {
@@ -390,7 +470,19 @@ impl Admit {
             false => (body, None),
         };
         let model = read_first.as_ref().map_or(Model::Unread, model_from_body);
-        let authenticated = self.auth.authenticate_parts(&parts, model).await;
+        let authenticated = match self.auth.authenticate_parts(&parts, model).await {
+            Err(AuthError::KeyUnread) if verified => {
+                Ok(Authenticated::from(Caller::database_unavailable()))
+            }
+            authenticated => authenticated,
+        };
+        if verified
+            && let Err(error) = &authenticated
+            && (!body_first || matches!(error, AuthError::DatabaseFault))
+            && !matches!(error, AuthError::NeedsPython | AuthError::Unavailable(_))
+        {
+            return Ok(rejected(parts, body, error.clone()));
+        }
         if let Some(reason) = checks::CALLER
             .iter()
             .find_map(|check| check(&self, &parts, &authenticated))
@@ -428,9 +520,24 @@ impl Admit {
         if let Some(reason) = checks::model(&self, &fields, team_id) {
             return Err(refuse(parts, body, reason));
         }
+        if let Some(caller) = caller
+            && let Err(denial) = self.model_access(caller, &fields)
+        {
+            if !verified {
+                return Err(refuse(
+                    parts,
+                    body,
+                    Reason::new(Refused::Credential, "models"),
+                ));
+            }
+            let mut request = rejected(parts, body, AuthError::Forbidden(None));
+            if let Some(denial) = denial {
+                request.extensions_mut().insert(ModelRefused(denial));
+            }
+            return Ok(request);
+        }
         let over_its_caller = caller.and_then(|caller| {
-            self.model_access(caller, &fields)
-                .or_else(|| self.access_group_budget(caller))
+            self.access_group_budget(caller)
                 .or_else(|| self.unpriced_reason(caller, &fields))
                 .or_else(|| token_estimate(caller, parts.uri.path(), &mut fields))
         });
@@ -440,10 +547,16 @@ impl Admit {
         let authenticated = match authenticated {
             Ok(caller) => match self.with_end_user(caller, &fields).await {
                 Ok(caller) => Some(caller),
-                Err(reason) => return Err(refuse(parts, body, reason)),
+                Err(EndUserError::Reject(error)) => return Ok(rejected(parts, body, error)),
+                Err(EndUserError::Forward(reason)) => return Err(refuse(parts, body, reason)),
             },
             Err(_) => None,
         };
+        if authenticated.is_some()
+            && let Some(reason) = self.customer_apps().await
+        {
+            return Err(refuse(parts, body, reason));
+        }
         if let Some(owed) = authenticated
             .as_ref()
             .and_then(host::auth::caller_owed_sign_in)
@@ -453,7 +566,10 @@ impl Admit {
             return Err(refuse(parts, body, reason));
         }
         if let Some(caller) = authenticated {
-            parts.extensions.insert(Preauthenticated(caller));
+            if let Some(services) = &self.services {
+                crate::services::authenticated(services, &caller, authenticating.elapsed());
+            }
+            parts.extensions.insert(Preauthenticated(Ok(caller)));
         }
         parts.extensions.insert(JsonObject(fields));
         Ok(Request::from_parts(parts, body))
@@ -468,7 +584,9 @@ mod tests {
     use serde_json::{Map, json};
 
     use super::*;
-    use crate::host::auth::{AuthStore, keys};
+    use litellm_callbacks_prometheus::{exposition, store::Store};
+
+    use crate::host::auth::{AuthStore, jwt, keys};
 
     const CONFIG: &str = "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\n  - model_name: gpt\n    litellm_params:\n      model: openai/gpt-5.5\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n";
     const MASTER_KEY: (&str, &str) = ("authorization", "Bearer gateway-key");
@@ -582,7 +700,10 @@ mod tests {
     }
 
     /// The admit over a database storing the key as `stored` says, with that database.
-    async fn holding(stored: Stored) -> (Arc<Admit>, Option<keys::Held>) {
+    async fn holding(
+        stored: Stored,
+        services: Option<Arc<Services>>,
+    ) -> (Arc<Admit>, Option<keys::Held>) {
         let columns = match stored {
             Stored::Active => Some(json!({})),
             Stored::Revoked => Some(json!({"blocked": true})),
@@ -603,6 +724,7 @@ mod tests {
                 Some(Arc::new(AuthStore::new(keys::memory_cache(), database))),
                 false,
             ),
+            services,
             ..Admit::over(
                 &config,
                 vec![("claude".to_owned(), Ok(LlmProviders::Anthropic))],
@@ -631,7 +753,7 @@ mod tests {
         #[case] credential: (&str, &str),
         #[case] over: Option<&str>,
     ) {
-        let (admit, _held) = holding(stored).await;
+        let (admit, _held) = holding(stored, None).await;
 
         let refused = admit
             .admit(messages(&[credential], "claude"))
@@ -639,6 +761,167 @@ mod tests {
             .err()
             .map(|(_, reason)| (reason.why, reason.over));
         assert_eq!(refused, over.map(|over| (Refused::Credential, over.into())));
+    }
+
+    /// A metrics store with `prometheus_system`'s families registered, and the recorder into it.
+    fn recording() -> (Arc<Store>, Arc<Services>) {
+        let store = Arc::new(
+            litellm_callbacks_prometheus::families::default_store(
+                litellm_callbacks_prometheus::SeriesLimits::default(),
+                Box::new(litellm_callbacks_prometheus::ManualClock::default()),
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let services = Arc::new(Services::register(store.clone()).unwrap());
+        (store, services)
+    }
+
+    /// The `auth` requests counted and latencies observed, as `/metrics` writes them, or nothing
+    /// for a series never recorded.
+    fn auth_calls(store: &Store) -> (Option<String>, Option<String>) {
+        let text = exposition::render(
+            store,
+            &exposition::Scrape {
+                names: Vec::new(),
+                is_created_written: false,
+            },
+        );
+        let value = |series: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(&format!("{series}{{auth=\"auth\"}} ")))
+                .map(str::to_owned)
+        };
+        (
+            value("litellm_auth_total_requests_total"),
+            value("litellm_auth_latency_count"),
+        )
+    }
+
+    #[rstest]
+    #[case::a_virtual_key(Stored::Active, VIRTUAL_KEY, Some("2.0"))]
+    #[case::the_master_key(Stored::Active, MASTER_KEY, Some("2.0"))]
+    #[case::a_revoked_key(Stored::Revoked, VIRTUAL_KEY, None)]
+    #[case::an_unknown_key(Stored::Active, ("authorization", "Bearer sk-someone-else"), None)]
+    #[case::a_key_left_to_python(Stored::Unserved, VIRTUAL_KEY, None)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prometheus_system_records_auth_once_for_each_request_a_key_is_admitted_on(
+        #[case] stored: Stored,
+        #[case] credential: (&str, &str),
+        #[case] expected: Option<&str>,
+    ) {
+        let (store, services) = recording();
+        let (admit, _held) = holding(stored, Some(services)).await;
+
+        let _ = admit.clone().admit(messages(&[credential], "claude")).await;
+        let _ = admit.admit(messages(&[credential], "claude")).await;
+
+        let expected = expected.map(str::to_owned);
+        assert_eq!(auth_calls(&store), (expected.clone(), expected));
+    }
+
+    #[rstest]
+    #[case::acting_as_itself(json!({"scope": "litellm_proxy_admin"}), None)]
+    #[case::mapped_to_a_virtual_key(json!({"client_id": "svc-virtual"}), Some("1.0"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prometheus_system_records_auth_for_a_jwt_only_when_it_maps_to_a_virtual_key(
+        #[case] claims: Value,
+        #[case] expected: Option<&str>,
+    ) {
+        let jwks = jwt::serve_jwks().await;
+        let held = keys::Held::holding("sk-virtual", json!({})).await;
+        held.mapping("", "client_id", "svc-virtual", "sk-virtual")
+            .await;
+        let config = Config::from_yaml(&format!(
+            "{CONFIG}  enable_jwt_auth: true\n  litellm_jwtauth:\n    admin_allowed_routes: [/v1/messages]\n    virtual_key_claim_field: client_id\n"
+        ))
+        .unwrap();
+        let jwks_url = jwks.url.clone();
+        let environment =
+            move |name: &str| (name == "JWT_PUBLIC_KEY_URL").then(|| jwks_url.clone());
+        let (store, services) = recording();
+        let admit = Arc::new(Admit {
+            auth: host::auth::auth_over(
+                &config,
+                Some(Arc::new(AuthStore::new(
+                    keys::memory_cache(),
+                    held.database(),
+                ))),
+                false,
+                Some(Arc::new(host::auth::JwtIo::new(
+                    litellm_http::Client::for_test(),
+                ))),
+                true,
+                &environment,
+                None,
+            ),
+            services: Some(services),
+            ..Admit::over(
+                &config,
+                vec![("claude".to_owned(), Ok(LlmProviders::Anthropic))],
+            )
+        });
+        let token = jwt::issue(claims.as_object().unwrap(), 3600);
+        let bearer = format!("Bearer {token}");
+
+        let admitted = admit
+            .admit(messages(&[("authorization", &bearer)], "claude"))
+            .await;
+
+        let expected = expected.map(str::to_owned);
+        assert_eq!(
+            (admitted.is_ok(), auth_calls(&store)),
+            (true, (expected.clone(), expected))
+        );
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prometheus_system_records_auth_once_for_a_request_admit_and_its_route_both_serve() {
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_test", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+                "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 3, "output_tokens": 5}
+            })))
+            .mount(&upstream)
+            .await;
+        let served = format!(
+            "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_base: {}\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n",
+            upstream.uri()
+        );
+        let served = Config::from_yaml(&served).unwrap();
+        let (store, services) = recording();
+        let state = AppState {
+            services: Some(services),
+            ..AppState::build(&served, &Environment::default())
+                .await
+                .unwrap()
+        };
+        let admit = Arc::new(Admit::new(
+            &served,
+            &state,
+            StoredConfig::Unused,
+            Companion::Alone,
+        ));
+
+        let admitted = admit
+            .admit(messages(&[MASTER_KEY], "claude"))
+            .await
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(crate::router(state, &served), admitted)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (response.status(), auth_calls(&store)),
+            (
+                axum::http::StatusCode::OK,
+                (Some("1.0".to_owned()), Some("1.0".to_owned()))
+            )
+        );
     }
 
     fn messages(headers: &[(&str, &str)], model: &str) -> Request {
@@ -782,7 +1065,7 @@ mod tests {
         let caller = admitted.extensions().get::<Preauthenticated<RustRows>>();
         assert_eq!(
             caller.map(|caller| {
-                let end_user = caller.0.end_user.as_ref();
+                let end_user = caller.0.as_ref().ok()?.end_user.as_ref();
                 end_user.and_then(|end_user| end_user.end_user_id.as_deref())
             }),
             Some(end_user_id)
