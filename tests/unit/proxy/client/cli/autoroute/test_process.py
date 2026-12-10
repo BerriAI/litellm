@@ -1,4 +1,5 @@
 import os
+import signal
 import socket
 from typing import Optional
 from unittest.mock import patch
@@ -63,6 +64,67 @@ class TestLaunchProxy:
         args = mock_popen.call_args[0][0]
         assert "--host" in args
         assert args[args.index("--host") + 1] == "127.0.0.1"
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX-only process groups")
+    def test_starts_proxy_in_its_own_process_group(self, tmp_path):
+        """Without its own process group, `terminate` can only signal the master pid and the
+        workers it spawned keep answering on the port after `lite autoroute stop`."""
+        config_path = tmp_path / "config.yaml"
+        log_path = tmp_path / "proxy.log"
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(config_path, 12345, log_path)
+
+        kwargs = mock_popen.call_args.kwargs
+        assert kwargs["start_new_session"] is True
+
+
+class TestTerminate:
+    def _record_signals(self, monkeypatch, pgid):
+        killed = []
+        killed_group = []
+        monkeypatch.setattr(process_module.os, "kill", lambda p, sig: killed.append((p, sig)))
+        monkeypatch.setattr(process_module.os, "killpg", lambda p, sig: killed_group.append((p, sig)))
+        monkeypatch.setattr(process_module.os, "getpgid", lambda p: pgid)
+        return killed, killed_group
+
+    def test_signals_the_process_group_when_pid_leads_it(self, monkeypatch):
+        killed, killed_group = self._record_signals(monkeypatch, 4242)
+        running = iter([True, False, False])
+        monkeypatch.setattr(process_module, "is_running", lambda pid: next(running))
+
+        process_module.terminate(4242, grace_period=5.0)
+
+        assert killed_group == [(4242, signal.SIGTERM)]
+        assert killed == []
+
+    def test_escalates_to_sigkill_for_the_whole_group(self, monkeypatch):
+        killed, killed_group = self._record_signals(monkeypatch, 4242)
+        monkeypatch.setattr(process_module, "is_running", lambda pid: True)
+
+        process_module.terminate(4242, grace_period=0.01)
+
+        assert killed_group == [(4242, signal.SIGTERM), (4242, signal.SIGKILL)]
+        assert killed == []
+
+    def test_signals_only_the_pid_when_it_does_not_lead_a_group(self, monkeypatch):
+        killed, killed_group = self._record_signals(monkeypatch, 100)
+        running = iter([True, False, False])
+        monkeypatch.setattr(process_module, "is_running", lambda pid: next(running))
+
+        process_module.terminate(4242, grace_period=5.0)
+
+        assert killed == [(4242, signal.SIGTERM)]
+        assert killed_group == []
+
+    def test_does_nothing_when_the_process_is_already_gone(self, monkeypatch):
+        killed, killed_group = self._record_signals(monkeypatch, 4242)
+        monkeypatch.setattr(process_module, "is_running", lambda pid: False)
+
+        process_module.terminate(4242, grace_period=5.0)
+
+        assert killed == []
+        assert killed_group == []
 
 
 class TestPidRecordRoundTrip:

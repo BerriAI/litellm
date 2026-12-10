@@ -83,6 +83,7 @@ def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Po
             ],
             stdout=log_file,
             stderr=subprocess.STDOUT,
+            start_new_session=(os.name != "nt"),
         )
 
 
@@ -148,18 +149,37 @@ def is_running(pid: int) -> bool:
     return True
 
 
+def _signal_group_or_process(pid: int, sig: int) -> None:
+    """Signal the proxy's process group when pid leads it, else just the pid.
+
+    launch_proxy starts the proxy in its own session, so the recorded pid is
+    the group leader and signalling the group reaches the workers holding the
+    listening socket. A pid that is not a group leader (a stale pid record, or
+    a proxy started before this change) is signalled alone, so an unrelated
+    group is never touched. Windows has no killpg here, so it keeps the
+    single-pid signal.
+    """
+    if os.name == "nt":
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, sig)
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+
+
 def terminate(pid: int, grace_period: float = 5.0) -> None:
     """Terminate a process by pid, escalating from SIGTERM to SIGKILL if needed."""
     if not is_running(pid):
         return
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGTERM)
+    _signal_group_or_process(pid, signal.SIGTERM)
     deadline: Final = time.monotonic() + grace_period
     while time.monotonic() < deadline and is_running(pid):
         time.sleep(0.2)
     if is_running(pid):
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
+        _signal_group_or_process(pid, signal.SIGKILL)
 
 
 def stream_log(log_path: Path, stop_event: threading.Event) -> None:
