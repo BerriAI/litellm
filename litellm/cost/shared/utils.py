@@ -54,12 +54,9 @@ _TTL_PRICED_CACHE_WRITE_RATE_KEYS: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
-_IMAGE_TOKEN_RATE_KEYS: Final[tuple[str, ...]] = (
-    "input_cost_per_token",
-    "output_cost_per_token",
-    "input_cost_per_image_token",
-    "output_cost_per_image_token",
-)
+_IMAGE_INPUT_TOKEN_RATE_KEYS: Final[tuple[str, ...]] = ("input_cost_per_token", "input_cost_per_image_token")
+_IMAGE_OUTPUT_TOKEN_RATE_KEYS: Final[tuple[str, ...]] = ("output_cost_per_token", "output_cost_per_image_token")
+_IMAGE_TOKEN_RATE_KEYS: Final[tuple[str, ...]] = _IMAGE_INPUT_TOKEN_RATE_KEYS + _IMAGE_OUTPUT_TOKEN_RATE_KEYS
 
 
 # Pre-resolved service-tier cost-key suffixes (e.g. "_priority"). Used per
@@ -418,9 +415,18 @@ def prices_tokens(model_info: ModelInfo) -> bool:
     return any(model_info.get(key) is not None for key in _IMAGE_TOKEN_RATE_KEYS)
 
 
-def prices_tokens_above_zero(model_info: ModelInfo) -> bool:
-    """Whether the price table carries a positive token rate, so billing from usage can come to more than $0."""
-    return any((get_cost_per_unit(model_info, key, default_value=None) or 0.0) > 0 for key in _IMAGE_TOKEN_RATE_KEYS)
+def _prices_above_zero(model_info: ModelInfo, rate_keys: tuple[str, ...]) -> bool:
+    return any((get_cost_per_unit(model_info, key, default_value=None) or 0.0) > 0 for key in rate_keys)
+
+
+def prices_input_tokens_above_zero(model_info: ModelInfo) -> bool:
+    """Whether the price table carries a positive input token rate, so billing input usage comes to more than $0."""
+    return _prices_above_zero(model_info, _IMAGE_INPUT_TOKEN_RATE_KEYS)
+
+
+def prices_output_tokens_above_zero(model_info: ModelInfo) -> bool:
+    """Whether the price table carries a positive output token rate, so billing output usage comes to more than $0."""
+    return _prices_above_zero(model_info, _IMAGE_OUTPUT_TOKEN_RATE_KEYS)
 
 
 def flat_image_cost(model_info: ModelInfo | None, image_response: ImageResponse) -> float:

@@ -8,7 +8,12 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.cost.shared.constants import IMAGE_CALL_TYPES
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
-from litellm.cost.shared.utils import ImageTokenCostReporter, deployment_pricing, prices_tokens_above_zero
+from litellm.cost.shared.utils import (
+    ImageTokenCostReporter,
+    deployment_pricing,
+    prices_input_tokens_above_zero,
+    prices_output_tokens_above_zero,
+)
 from litellm.types.utils import CallTypes, ImageResponse, ModelInfo, Usage
 
 _IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
@@ -32,14 +37,16 @@ def _deployment_prices_image_from_usage(pricing: ModelInfo | None, image_respons
     bills_prompt_counts: Final = isinstance(usage, Usage) and (
         usage.completion_tokens_details is not None or getattr(usage, "input_tokens", None) is None
     )
-    billed_counts: Final = (
+    input_count, output_count = (
         ("prompt_tokens", "completion_tokens") if bills_prompt_counts else ("input_tokens", "output_tokens")
     )
     return (
         pricing is not None
-        and prices_tokens_above_zero(pricing)
         and usage is not None
-        and any(getattr(usage, count, None) for count in billed_counts)
+        and (
+            (bool(getattr(usage, input_count, None)) and prices_input_tokens_above_zero(pricing))
+            or (bool(getattr(usage, output_count, None)) and prices_output_tokens_above_zero(pricing))
+        )
     )
 
 
