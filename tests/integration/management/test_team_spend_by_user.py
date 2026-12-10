@@ -273,6 +273,19 @@ def test_spend_per_user_answers_while_the_spend_logs_table_is_locked(gateway: Ga
     assert rows == [pytest.approx(_seeded(team, member.user, member.email, 1))]
 
 
+def test_spend_per_user_counts_only_the_days_inside_the_requested_range(gateway: Gateway, scenario: Scenario) -> None:
+    team, _ = _team_with_rollup_rows(scenario, 0)
+    member: Final = _member(scenario, team)
+    insert_daily_rows(
+        tuple(
+            seeded_row(TEAM_SPEND, "team_id", team, member.stored_key, day)
+            for day in ("2026-02-02", "2026-02-03", "2026-02-04", "2026-02-05")
+        )
+    )
+    rows: Final = _reported(_spend_by_user(gateway, (team,), "2026-02-03", "2026-02-04"))
+    assert rows == [pytest.approx(_seeded(team, member.user, member.email, 2))]
+
+
 def test_cli_session_spend_is_reported_under_the_user_of_the_session(
     gateway: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
