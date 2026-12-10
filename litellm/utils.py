@@ -6494,7 +6494,9 @@ def get_optional_params(
             {
                 k: non_default_params[k]
                 for k in non_default_params
-                if k not in supported_params and k not in PROVIDER_UNVALIDATED_PARAMS and not (k == "n" and n == 1)
+                if (k not in supported_params or k in bridge_unsupported)
+                and k not in PROVIDER_UNVALIDATED_PARAMS
+                and not (k == "n" and n == 1)
             }
         )
 
@@ -6543,9 +6545,14 @@ def get_optional_params(
         fallback_config: Final = litellm.OpenAIConfig().config_for_openai_compatible_provider(model=model)
         supported_params = fallback_config.get_supported_openai_params(model=model)
 
-    if bridges_bedrock_to_responses:
-        supported_params = [param for param in supported_params if param not in ("functions", "function_call")]
+    supported_params = supported_params or []
     supported_params.extend(allowed_openai_param_names(allowed_openai_params))
+    # Runtime lists these but the Responses bridge cannot send them, so only an explicit opt-in passes the check.
+    bridge_unsupported: Final = (
+        frozenset(("functions", "function_call")).difference(allowed_openai_param_names(allowed_openai_params))
+        if bridges_bedrock_to_responses
+        else frozenset[str]()
+    )
 
     _check_valid_arg(
         supported_params=supported_params or [],
@@ -6748,7 +6755,7 @@ def get_optional_params(
                     passed_params=passed_params, optional_params=optional_params
                 )
             if bridged_reasoning_effort is not None:
-                optional_params = {**optional_params, "reasoning_effort": bridged_reasoning_effort}
+                optional_params["reasoning_effort"] = bridged_reasoning_effort
     elif custom_llm_provider == "cloudflare":
         optional_params = litellm.CloudflareChatConfig().map_openai_params(
             model=model,
