@@ -5,23 +5,27 @@ use axum::{
 use litellm_error::Source;
 use litellm_gateway_auth_core::{
     self as auth_core, AgentIdentityFailure, JwtDenial, KeyDenial, KeyFailure, NotACaller,
-    RbacDenial, TeamDenial, VerifyDenial,
+    PublicDenial, RbacDenial, TeamDenial, VerifyDenial,
 };
 
-#[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
+/// The exception the proxy raises for a refusal the core decided, which a server answering in
+/// the proxy's place renders. `None` for a refusal this server made alone.
+pub type Raised = Option<Box<PublicDenial>>;
+
+#[derive(Clone, Debug, thiserror::Error, strum::IntoStaticStr)]
 pub enum Error {
     #[error("missing or invalid bearer token")]
     #[strum(serialize = "invalid_token")]
-    InvalidToken,
+    InvalidToken(Raised),
     #[error("missing or invalid API key")]
     #[strum(serialize = "invalid_api_key")]
-    InvalidApiKey,
+    InvalidApiKey(Raised),
     #[error("credential has expired")]
     #[strum(serialize = "expired")]
-    Expired,
+    Expired(Raised),
     #[error("operation is not permitted")]
     #[strum(serialize = "forbidden")]
-    Forbidden,
+    Forbidden(Raised),
     /// The credential is held, with something this server does not serve.
     #[error("credential is not served by this server")]
     #[strum(serialize = "needs_python")]
@@ -29,6 +33,9 @@ pub enum Error {
     #[error("authentication service unavailable")]
     #[strum(serialize = "unavailable")]
     Unavailable(#[source] Source),
+    #[error("authentication database read failed")]
+    #[strum(serialize = "database_fault")]
+    DatabaseFault,
     #[error("gateway auth not configured")]
     #[strum(serialize = "unconfigured")]
     Unconfigured,
@@ -40,21 +47,43 @@ pub enum Error {
 impl Error {
     pub fn status(&self) -> StatusCode {
         match self {
-            Self::InvalidToken | Self::InvalidApiKey | Self::Expired => StatusCode::UNAUTHORIZED,
-            Self::Forbidden | Self::NeedsPython => StatusCode::FORBIDDEN,
+            Self::InvalidToken(_) | Self::InvalidApiKey(_) | Self::Expired(_) => {
+                StatusCode::UNAUTHORIZED
+            }
+            Self::Forbidden(_) | Self::NeedsPython => StatusCode::FORBIDDEN,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Unconfigured | Self::MissingIdentity => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::DatabaseFault | Self::Unconfigured | Self::MissingIdentity => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         }
     }
 
     pub fn is_denied(&self) -> bool {
         match self {
-            Self::InvalidToken
-            | Self::InvalidApiKey
-            | Self::Expired
-            | Self::Forbidden
+            Self::InvalidToken(_)
+            | Self::InvalidApiKey(_)
+            | Self::Expired(_)
+            | Self::Forbidden(_)
             | Self::NeedsPython => true,
-            Self::Unavailable(_) | Self::Unconfigured | Self::MissingIdentity => false,
+            Self::Unavailable(_)
+            | Self::DatabaseFault
+            | Self::Unconfigured
+            | Self::MissingIdentity => false,
+        }
+    }
+
+    /// The exception the proxy raises for this refusal, when the core decided it.
+    pub fn raised(&self) -> Option<&PublicDenial> {
+        match self {
+            Self::InvalidToken(raised)
+            | Self::InvalidApiKey(raised)
+            | Self::Expired(raised)
+            | Self::Forbidden(raised) => raised.as_deref(),
+            Self::NeedsPython
+            | Self::Unavailable(_)
+            | Self::DatabaseFault
+            | Self::Unconfigured
+            | Self::MissingIdentity => None,
         }
     }
 }
@@ -63,10 +92,14 @@ impl Error {
 /// the proxy's, which answers instead wherever one stands behind this server.
 impl From<auth_core::Error> for Error {
     fn from(error: auth_core::Error) -> Self {
+        let raised = error.public().map(Box::new);
         match error {
             auth_core::Error::NeedsPython => Self::NeedsPython,
-            auth_core::Error::HostFailed => Self::Unavailable(Source::new(error)),
-            auth_core::Error::Key(KeyDenial::Expired { .. }) => Self::Expired,
+            auth_core::Error::DatabaseFault => Self::DatabaseFault,
+            auth_core::Error::DatabaseUnavailable | auth_core::Error::HostFailed => {
+                Self::Unavailable(Source::new(error))
+            }
+            auth_core::Error::Key(KeyDenial::Expired { .. }) => Self::Expired(raised),
             auth_core::Error::Key(
                 KeyDenial::MasterKeyOnlyRoute { .. }
                 | KeyDenial::UserAuthDisabled
@@ -74,9 +107,9 @@ impl From<auth_core::Error> for Error {
             )
             | auth_core::Error::PremiumRequired(_)
             | auth_core::Error::BudgetExceeded(_)
-            | auth_core::Error::EndUserBudgetExceeded(_) => Self::Forbidden,
+            | auth_core::Error::EndUserBudgetExceeded(_) => Self::Forbidden(raised),
             auth_core::Error::Jwt(ref denial) => match denial {
-                JwtDenial::Verify(VerifyDenial::Expired) => Self::Expired,
+                JwtDenial::Verify(VerifyDenial::Expired) => Self::Expired(raised),
                 JwtDenial::Verify(VerifyDenial::Key(KeyFailure::Unreachable { .. }))
                 | JwtDenial::MappingRaceVanished { .. }
                 | JwtDenial::AgentIdentity(AgentIdentityFailure {
@@ -118,7 +151,7 @@ impl From<auth_core::Error> for Error {
                 | JwtDenial::AgentIdentity(AgentIdentityFailure {
                     policy_unavailable: false,
                     ..
-                }) => Self::Forbidden,
+                }) => Self::Forbidden(raised),
                 JwtDenial::Verify(
                     VerifyDenial::Malformed(_)
                     | VerifyDenial::Key(_)
@@ -136,7 +169,7 @@ impl From<auth_core::Error> for Error {
                 )
                 | JwtDenial::Claim(_)
                 | JwtDenial::UserNotFound { .. }
-                | JwtDenial::UserDeactivated { .. } => Self::InvalidToken,
+                | JwtDenial::UserDeactivated { .. } => Self::InvalidToken(raised),
             },
             auth_core::Error::Key(
                 KeyDenial::MissingKey
@@ -147,7 +180,7 @@ impl From<auth_core::Error> for Error {
                 | KeyDenial::NotFound { .. }
                 | KeyDenial::Blocked
                 | KeyDenial::NoToken,
-            ) => Self::InvalidToken,
+            ) => Self::InvalidToken(raised),
         }
     }
 }

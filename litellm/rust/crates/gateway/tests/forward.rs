@@ -682,3 +682,162 @@ async fn an_admitted_virtual_key_is_looked_up_once() {
     assert_eq!(held.key_reads(), 1);
     assert!(received.try_recv().is_err());
 }
+
+#[rstest]
+#[case::cold_key(false)]
+#[case::cached_key_with_unresolved_owner(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unresolved_caller_uses_the_companion_for_outage_handling(
+    #[case] cached_with_owner: bool,
+) {
+    let (python, mut forwarded) = python().await;
+    let provider = provider().await;
+    let token = ["sk", "unresolved"].join("-");
+    let cache = keys::memory_cache();
+    if cached_with_owner {
+        let hash = litellm_gateway_auth_core::Token::new(token.clone()).hash();
+        let object = litellm_redis_store::auth_cache::AuthObject::Key(hash.as_str().to_owned());
+        let entry = litellm_python_compat::json::from_json(
+            serde_json::json!({"token": hash.as_str(), "user_id": "owner"}),
+        );
+        cache.set(None, &object, entry, None).await.unwrap();
+    }
+    let store = AuthStore::new(cache, keys::unreachable());
+    let gateway = holding_keys(
+        python,
+        &serving(&provider, "  allow_requests_on_db_unavailable: true\n"),
+        Some(store),
+    )
+    .await;
+    let credential = format!("Bearer {token}");
+    let response = post_as(gateway, "/v1/messages", &credential).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[SERVED_BY_HEADER],
+        "python; reason=credential"
+    );
+    let request = forwarded.try_recv().unwrap();
+    assert_eq!(request.headers[header::AUTHORIZATION], credential);
+    assert_eq!(request.body.as_ref(), CLAUDE.as_bytes());
+    assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_verified_cached_key_reaches_the_provider_during_an_outage() {
+    let (python, mut forwarded) = python().await;
+    let provider = provider().await;
+    let token = ["sk", "cached"].join("-");
+    let hash = litellm_gateway_auth_core::Token::new(token.clone()).hash();
+    let cache = keys::memory_cache();
+    let object = litellm_redis_store::auth_cache::AuthObject::Key(hash.as_str().to_owned());
+    let entry = litellm_python_compat::json::from_json(
+        serde_json::json!({"token": hash.as_str(), "models": ["claude"]}),
+    );
+    cache.set(None, &object, entry, None).await.unwrap();
+    let no_apps =
+        litellm_python_compat::json::from_json(serde_json::json!({"resource_type": null}));
+    cache
+        .set(
+            None,
+            &litellm_redis_store::auth_cache::AuthObject::CustomerAppDefinition,
+            no_apps,
+            None,
+        )
+        .await
+        .unwrap();
+    let gateway = holding_keys(
+        python,
+        &serving(&provider, "  allow_requests_on_db_unavailable: true\n"),
+        Some(AuthStore::new(cache, keys::unreachable())),
+    )
+    .await;
+    let credential = format!("Bearer {token}");
+    let allowed = post_as(gateway, "/v1/messages", &credential).await;
+    let unresolved = post(gateway, "/v1/messages", &credential,
+        r#"{"model":"claude","max_tokens":8,"metadata":{"user_id":"uncached"},"messages":[{"role":"user","content":"hi"}]}"#).await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(allowed.headers()[SERVED_BY_HEADER], "rust");
+    assert_eq!(unresolved.status(), StatusCode::OK);
+    assert_eq!(
+        unresolved.headers()[SERVED_BY_HEADER],
+        "python; reason=body"
+    );
+    assert_eq!(forwarded.try_recv().unwrap().path, "/v1/messages");
+    assert!(forwarded.try_recv().is_err());
+    assert_eq!(provider.received_requests().await.unwrap().len(), 1);
+}
+
+/// The status, type, `litellm_error_type` and message opening Python's exception handler
+/// answers each refusal with.
+#[rstest]
+#[case::a_blocked_key(
+    serde_json::json!({"blocked": true}),
+    StatusCode::UNAUTHORIZED,
+    "authentication_error",
+    "auth_error",
+    "Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin."
+)]
+#[case::an_expired_key(
+    serde_json::json!({"expires": "2000-01-01T00:00:00+00:00"}),
+    StatusCode::UNAUTHORIZED,
+    "authentication_error",
+    "expired_key",
+    "Authentication Error - Expired Key. Key Expiry time "
+)]
+#[case::a_model_the_key_may_not_call(
+    serde_json::json!({"models": ["gpt"]}),
+    StatusCode::FORBIDDEN,
+    "permission_error",
+    "key_model_access_denied",
+    "The requested model 'claude' is not available for this API key, or the model name is invalid. \
+     Check the models available to you and try again."
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_messages_caller_refused_in_rust_gets_the_anthropic_error_envelope(
+    #[case] columns: serde_json::Value,
+    #[case] status: StatusCode,
+    #[case] error_type: &str,
+    #[case] litellm_error_type: &str,
+    #[case] message: &str,
+) {
+    let (python, mut forwarded) = python().await;
+    let provider = provider().await;
+    let token = ["sk", "refused"].join("-");
+    let hash = litellm_gateway_auth_core::Token::new(token.clone()).hash();
+    let cache = keys::memory_cache();
+    let object = litellm_redis_store::auth_cache::AuthObject::Key(hash.as_str().to_owned());
+    let mut row = columns;
+    row["token"] = serde_json::json!(hash.as_str());
+    let entry = litellm_python_compat::json::from_json(row);
+    cache.set(None, &object, entry, None).await.unwrap();
+    let gateway = holding_keys(
+        python,
+        &serving(&provider, "  allow_requests_on_db_unavailable: true\n"),
+        Some(AuthStore::new(cache, keys::unreachable())),
+    )
+    .await;
+
+    let response = post_as(gateway, "/v1/messages", &format!("Bearer {token}")).await;
+
+    assert_eq!(response.status(), status);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        (
+            &body["type"],
+            &body["error"]["type"],
+            &body["error"]["litellm_error_type"],
+        ),
+        (
+            &serde_json::json!("error"),
+            &serde_json::json!(error_type),
+            &serde_json::json!(litellm_error_type),
+        )
+    );
+    let said = body["error"]["message"].as_str().unwrap();
+    assert!(said.starts_with(message), "{said}");
+    assert!(forwarded.try_recv().is_err());
+    assert!(provider.received_requests().await.unwrap().is_empty());
+}

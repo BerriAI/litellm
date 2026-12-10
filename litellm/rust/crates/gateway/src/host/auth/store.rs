@@ -76,7 +76,7 @@ pub enum EndUserRead {
     /// No row, or a row that restricts nothing.
     NoRow,
     /// The database did not give the row.
-    Unread,
+    Unread(litellm_gateway_auth_core::Error),
 }
 
 impl AuthStore {
@@ -407,12 +407,12 @@ impl AuthStore {
         }
         let row = self.end_users.find_end_user(end_user_id);
         match self.bounded_db_lookup("end_user", row).await {
-            Some(Some(end_user)) => {
+            Ok(Some(end_user)) => {
                 self.write(&object, end_user.clone(), None).await;
                 EndUserRead::Row(Box::new(end_user))
             }
-            Some(None) => EndUserRead::NoRow,
-            None => EndUserRead::Unread,
+            Ok(None) => EndUserRead::NoRow,
+            Err(error) => EndUserRead::Unread(error),
         }
     }
 
@@ -425,7 +425,8 @@ impl AuthStore {
         }
         let definition = self
             .bounded_db_lookup("app_definition", self.apps.read())
-            .await?;
+            .await
+            .ok()?;
         self.write(&object, definition.clone(), None).await;
         Some(definition)
     }
@@ -452,7 +453,11 @@ impl AuthStore {
         };
         let limit = i64::try_from(RESTRICTED_IDS_MAX + 1).unwrap_or(i64::MAX);
         let listing = self.end_users.find_restricted_ids(limit);
-        match self.bounded_db_lookup("end_user_registry", listing).await {
+        match self
+            .bounded_db_lookup("end_user_registry", listing)
+            .await
+            .ok()
+        {
             Some(ids) if ids.len() > RESTRICTED_IDS_MAX => {
                 self.write(&object, RestrictedEndUsers::Overflow, None)
                     .await;
@@ -477,16 +482,16 @@ impl AuthStore {
         &self,
         lookup: &'static str,
         read: impl Future<Output = Result<T, Error>>,
-    ) -> Option<T> {
+    ) -> Result<T, litellm_gateway_auth_core::Error> {
         match tokio::time::timeout(self.lookup_deadline, read).await {
-            Ok(Ok(read)) => Some(read),
+            Ok(Ok(read)) => Ok(read),
             Ok(Err(error)) => {
                 tracing::warn!(
                     error = %litellm_error::Report::new(&error),
                     lookup,
                     "an auth object was not read from the database"
                 );
-                None
+                Err(super::database_failure(&error))
             }
             Err(_) => {
                 tracing::warn!(
@@ -494,7 +499,7 @@ impl AuthStore {
                     deadline = ?self.lookup_deadline,
                     "the database did not answer an auth read in time"
                 );
-                None
+                Err(litellm_gateway_auth_core::Error::DatabaseUnavailable)
             }
         }
     }
@@ -704,7 +709,7 @@ mod tests {
         match store.find_end_user(end_user_id).await {
             EndUserRead::Row(end_user) => Ok(Some(end_user.spend)),
             EndUserRead::NoRow => Ok(None),
-            EndUserRead::Unread => Err(()),
+            EndUserRead::Unread(_) => Err(()),
         }
     }
 

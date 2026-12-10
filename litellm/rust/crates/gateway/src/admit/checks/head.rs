@@ -23,10 +23,12 @@ const SERVED_PROXY_HEADERS: [&str; 3] = [CALL_ID, TEAM_HEADER, INCLUDE_COST_HEAD
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
 
-/// The Rust app serves `POST /v1/messages` and nothing else, and not even that when a setting
-/// Python reads only there is on.
+pub(crate) fn is_messages(request: &Parts) -> bool {
+    request.method == Method::POST && request.uri.path() == MESSAGES
+}
+
 pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
-    if request.method != Method::POST || request.uri.path() != MESSAGES {
+    if !is_messages(request) {
         return Some(Reason::new(Refused::Route, "unserved_route"));
     }
     messages_only(&admit.config).map(|over| Reason::new(Refused::Settings, over))
