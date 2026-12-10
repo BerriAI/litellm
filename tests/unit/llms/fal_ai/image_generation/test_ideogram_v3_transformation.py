@@ -4,6 +4,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from litellm.llms.fal_ai.image_generation import get_fal_ai_image_generation_config
 from litellm.llms.fal_ai.image_generation.ideogram_v3_transformation import FalAIIdeogramV3Config
 from litellm.types.utils import ImageResponse
 
@@ -69,3 +70,31 @@ def test_map_openai_params_translates_size_to_image_size(size: object, expected:
     )
 
     assert optional_params == {"image_size": expected, "num_images": 2}
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_url"),
+    [
+        ("ideogram/v4.5", "https://fal.run/ideogram/v4.5"),
+        ("ideogram/v4.5/edit", "https://fal.run/ideogram/v4.5/edit"),
+        ("ideogram/v4/instant", "https://fal.run/ideogram/v4/instant"),
+        ("fal-ai/ideogram/v2/turbo", "https://fal.run/fal-ai/ideogram/v2/turbo"),
+        ("fal-ai/ideogram/v3/edit", "https://fal.run/fal-ai/ideogram/v3/edit"),
+        ("fal-ai/ideogram/v3", "https://fal.run/fal-ai/ideogram/v3"),
+        ("ideogram/v3", "https://fal.run/fal-ai/ideogram/v3"),
+        ("fal-ai/ideogram", "https://fal.run/fal-ai/ideogram/v3"),
+    ],
+)
+def test_ideogram_models_post_to_the_endpoint_they_name(model: str, expected_url: str) -> None:
+    config = get_fal_ai_image_generation_config(model)
+
+    assert (
+        config.get_complete_url(
+            api_base=None,
+            api_key="test-key",
+            model=model,
+            optional_params={},
+            litellm_params={},
+        )
+        == expected_url
+    )

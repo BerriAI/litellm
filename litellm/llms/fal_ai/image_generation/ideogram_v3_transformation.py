@@ -35,6 +35,7 @@ class FalAIIdeogramV3Config(FalAIBaseConfig):
     """
 
     IMAGE_GENERATION_ENDPOINT: str = "fal-ai/ideogram/v3"
+    MODEL_FAMILY_ROOTS: tuple[str, ...] = ("fal-ai/ideogram/", "ideogram/")
 
     _OPENAI_SIZE_TO_IMAGE_SIZE = {
         "1024x1024": "square_hd",
