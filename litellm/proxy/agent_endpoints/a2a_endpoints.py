@@ -1005,7 +1005,9 @@ async def invoke_agent_a2a(
         )
 
         caller_identity: Final = _caller_identity_headers(user_api_key_dict)
-        processor: Final = ProxyBaseLLMRequestProcessing(data=body)
+        processor: Final = ProxyBaseLLMRequestProcessing(
+            data=guardrail_request_data_with_streaming(body, is_streaming=method == "message/stream")
+        )
         data, logging_obj = await processor.common_processing_pre_call_logic(
             request=request,
             general_settings=general_settings,

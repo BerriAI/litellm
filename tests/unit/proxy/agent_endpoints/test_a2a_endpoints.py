@@ -704,6 +704,23 @@ async def test_message_stream_hands_guardrails_request_data_marked_as_streaming(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "is_streaming"), [("message/send", False), ("message/stream", True)])
+async def test_pre_call_processing_sees_only_message_stream_as_streaming(method: str, is_streaming: bool):
+    pre_call_inputs: Final[list[dict[str, object]]] = []
+
+    async def capture_pre_call_input(data: dict[str, object], **kwargs: object) -> dict[str, object]:
+        pre_call_inputs.append(dict(data))
+        return await _add_proxy_data(data, **kwargs)
+
+    mock_request = _make_request_mock(method, _HELLO_MESSAGE_PARAMS)
+    user_api_key_dict = UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1")
+
+    _ = await _invoke_message_method(method, mock_request, user_api_key_dict, add_litellm_data=capture_pre_call_input)
+
+    assert [request_is_streaming(data) for data in pre_call_inputs] == [is_streaming]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["message/send", "message/stream"])
 async def test_message_methods_preserve_numeric_zero_request_id(method: str):
     mock_request = _make_request_mock(method, _HELLO_MESSAGE_PARAMS, request_id=0)
