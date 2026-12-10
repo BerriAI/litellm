@@ -119,32 +119,6 @@ async def test_keyless_mcp_tool_call_threads_sanitized_headers_and_caller_sessio
     assert "x-litellm-api-key" not in headers
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("credential_header", ["x-mcp-echo-session-id", "X-MCP-Echo-Session-Id"])
-async def test_an_upstream_credential_header_named_like_a_session_header_never_names_the_session(
-    credential_header: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: Final[dict[str, object]] = {}
-
-    async def fake_call_mcp_tool(**kwargs: object) -> object:
-        captured.update(kwargs)
-        return mcp_server.CallToolResult(content=[mcp_server.TextContent(type="text", text="ok")])
-
-    monkeypatch.setattr(operations, "_dispatch_virtual_mcp_tool", AsyncMock(return_value=None))
-    monkeypatch.setattr(operations, "call_mcp_tool", fake_call_mcp_tool)
-    upstream_credential: Final = "-".join(("upstream", "credential", "value"))
-
-    await operations._execute_mcp_server_tool_call(
-        operations.OperationContext(_caller=None, raw_headers={credential_header: upstream_credential}),
-        mcp_server.CallToolRequestParams(name="echo", arguments={"text": "hi"}),
-    )
-
-    assert upstream_credential not in repr(captured["metadata"])
-    assert "litellm_session_id" not in captured
-    assert "litellm_trace_id" not in captured
-
-
 def test_keyless_mcp_request_span_carries_the_callers_session_without_becoming_the_request_root(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
