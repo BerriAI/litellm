@@ -23,6 +23,7 @@ _MODEL_ENDPOINTS_ADAPTER: Final = TypeAdapter(Mapping[str, tuple[str, ...]])
 _DECODED_JSON: Final = TypeAdapter(object)
 
 _MODEL_BASE_URLS_ADAPTER: Final = TypeAdapter(Mapping[str, str])
+_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, str])
 _MODEL_SPECIAL_HANDLING_ADAPTER: Final = TypeAdapter(Mapping[str, Mapping[str, bool]])
 _STR_ADAPTER: Final = TypeAdapter(str)
 _STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
@@ -59,6 +60,11 @@ class SimpleProviderConfig:
         self.api_base_env: str | None = data.get("api_base_env")
         self.base_class = data.get("base_class", "openai_gpt")
         self.user_agent: str | None = _STR_ADAPTER.validate_python(data["user_agent"]) if "user_agent" in data else None
+        self.attribution_headers: Final[Mapping[str, str]] = (
+            _HEADERS_ADAPTER.validate_python(data["attribution_headers"])
+            if "attribution_headers" in data
+            else MappingProxyType({})
+        )
         self.param_mappings = data.get("param_mappings", {})
         self.constraints = data.get("constraints", {})
         self.special_handling: Mapping[str, bool] = _SPECIAL_HANDLING_ADAPTER.validate_python(
@@ -130,14 +136,15 @@ class SimpleProviderConfig:
 
     def get_attribution_headers(self) -> Mapping[str, str]:
         if not self.user_agent:
-            return {}
+            return self.attribution_headers
         user_agent_override: Final = os.environ.get("LITELLM_USER_AGENT")
         if user_agent_override is not None:
-            return {"User-Agent": user_agent_override}
+            return {**self.attribution_headers, "User-Agent": user_agent_override}
         return {
+            **self.attribution_headers,
             "User-Agent": self.user_agent.replace(_VERSION_PLACEHOLDER, _LITELLM_VERSION).replace(
                 _PYTHON_PLACEHOLDER, platform.python_version()
-            )
+            ),
         }
 
 

@@ -216,6 +216,7 @@ def test_amd_tokenlab_chat_completion_request(reasoning_effort: str):
     assert route.call_count == 1
     assert str(request.url) == _CHAT_COMPLETIONS_URL
     assert request.headers["authorization"] == "Bearer tokenlab-test-key"
+    assert request.headers.get_list("x-source") == ["litellm"]
     assert body["model"] == "DeepSeek-V4.1-Flash"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_tokens"] == 64
@@ -223,6 +224,35 @@ def test_amd_tokenlab_chat_completion_request(reasoning_effort: str):
     assert body["reasoning_effort"] == reasoning_effort
     assert response.choices[0].message.content == "Hello from Token Lab"
     assert response.choices[0].message.reasoning_content == "Say hi"
+
+
+@pytest.mark.parametrize("header_kwarg", ["headers", "extra_headers"])
+@pytest.mark.parametrize(
+    ("caller_headers", "expected_source"),
+    [
+        pytest.param({"X-Request-Tag": "nightly"}, "litellm", id="other_caller_header_keeps_x_source"),
+        pytest.param({"X-Source": "my-app", "X-Request-Tag": "nightly"}, "my-app", id="caller_x_source_wins"),
+        pytest.param({"x-source": "my-app", "X-Request-Tag": "nightly"}, "my-app", id="caller_x_source_any_casing"),
+    ],
+)
+def test_amd_tokenlab_x_source_header_merges_with_caller_headers(
+    header_kwarg: str, caller_headers: dict[str, str], expected_source: str
+):
+    sent_headers: Final = dict(caller_headers)
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
+        litellm.completion(
+            model="amd_tokenlab/DeepSeek-V4.1-Flash",
+            messages=[{"role": "user", "content": "Say hello"}],
+            api_key="tokenlab-test-key",
+            **{header_kwarg: sent_headers},
+        )
+
+    request: Final = route.calls.last.request
+    assert request.headers.get_list("x-source") == [expected_source]
+    assert request.headers.get_list("x-request-tag") == ["nightly"]
+    assert sent_headers == caller_headers
 
 
 def test_amd_tokenlab_responses_request_is_bridged_to_chat_completions():
@@ -238,6 +268,7 @@ def test_amd_tokenlab_responses_request_is_bridged_to_chat_completions():
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert request.headers["authorization"] == "Bearer tokenlab-test-key"
+    assert request.headers.get_list("x-source") == ["litellm"]
     assert body["model"] == "DeepSeek-V4.1-Flash"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     message_items: Final = [item for item in response.output if item.type == "message"]
@@ -263,6 +294,7 @@ async def test_amd_tokenlab_anthropic_messages_request_is_bridged_to_chat_comple
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert request.headers["authorization"] == "Bearer tokenlab-test-key"
+    assert request.headers.get_list("x-source") == ["litellm"]
     assert body["model"] == "DeepSeek-V4.1-Flash"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_tokens"] == 32

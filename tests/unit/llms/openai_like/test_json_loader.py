@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 
 import litellm
+from litellm._version import version as LITELLM_VERSION
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 CRUSOE_API_BASE = "https://api.inference.crusoecloud.com/v1"
@@ -73,6 +74,35 @@ def test_get_llm_provider_crusoe():
     model, provider, api_key, api_base = get_llm_provider("crusoe/meta-llama/Llama-3.3-70B-Instruct")
     assert model == "meta-llama/Llama-3.3-70B-Instruct"
     assert provider == "crusoe"
+
+
+@pytest.mark.parametrize(
+    ("user_agent_override", "expected_user_agent"),
+    [
+        pytest.param(None, f"litellm/{LITELLM_VERSION}", id="template"),
+        pytest.param("my-gateway/2.0", "my-gateway/2.0", id="env_override"),
+    ],
+)
+def test_json_provider_attribution_headers_are_sent_with_its_user_agent(
+    monkeypatch: pytest.MonkeyPatch, user_agent_override: str | None, expected_user_agent: str
+):
+    from litellm.llms.openai_like.json_loader import SimpleProviderConfig
+
+    if user_agent_override is None:
+        monkeypatch.delenv("LITELLM_USER_AGENT", raising=False)
+    else:
+        monkeypatch.setenv("LITELLM_USER_AGENT", user_agent_override)
+    config = SimpleProviderConfig(
+        "example",
+        {
+            "base_url": "https://example.invalid/v1",
+            "api_key_env": "EXAMPLE_API_KEY",
+            "user_agent": "litellm/{version}",
+            "attribution_headers": {"X-Source": "litellm"},
+        },
+    )
+
+    assert dict(config.get_attribution_headers()) == {"X-Source": "litellm", "User-Agent": expected_user_agent}
 
 
 @pytest.fixture(autouse=True)

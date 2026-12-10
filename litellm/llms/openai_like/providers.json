@@ -381,6 +381,9 @@
     "base_url": "https://api.tokenlab.amd.com/v1",
     "api_key_env": "AMD_TOKENLAB_API_KEY",
     "api_base_env": "AMD_TOKENLAB_API_BASE",
+    "attribution_headers": {
+      "X-Source": "litellm"
+    },
     "param_mappings": {
       "max_completion_tokens": "max_tokens"
     },

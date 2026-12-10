@@ -47,6 +47,13 @@ That's it! The provider will be automatically loaded and available.
     // replaces it, and a User-Agent the caller sets always wins
     "user_agent": "litellm/{version} Python/{python}",
 
+    // Optional: Fixed headers sent on chat requests so the provider can tell
+    // the traffic came through LiteLLM. A header the caller sets with the same
+    // name (any casing) always wins
+    "attribution_headers": {
+      "X-Source": "litellm"
+    },
+
     // Optional: Which base class to use (default: "openai_gpt")
     "base_class": "openai_gpt",  // or "openai_like"
     
