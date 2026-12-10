@@ -275,6 +275,7 @@ def _chat_cache_hit_caller_stream(
                         "role": "assistant",
                         "tool_calls": [{"index": index, **call} for index, call in enumerate(calls)],
                     },
+                    "finish_reason": None,
                 }
             ],
         },
@@ -320,7 +321,6 @@ def _chat_caller_stream_usage_event(event: dict[str, JsonValue], model: str) -> 
 def _chat_caller_stream_choice(choice: dict[str, JsonValue]) -> dict[str, JsonValue]:
     delta: Final = _json_object_value(choice["delta"])
     tool_calls: Final = JSON_MESSAGES.validate_python(delta["tool_calls"]) if "tool_calls" in delta else None
-    finish_reason: Final = choice.get("finish_reason")
     return {
         **{
             key: value
@@ -336,7 +336,7 @@ def _chat_caller_stream_choice(choice: dict[str, JsonValue]) -> dict[str, JsonVa
                 else {}
             ),
         },
-        **({"finish_reason": finish_reason} if finish_reason is not None else {}),
+        "finish_reason": choice.get("finish_reason"),
     }
 
 
@@ -353,7 +353,7 @@ def _normalize_chat_caller_stream(events: Sequence[JsonValue]) -> tuple[dict[str
     return tuple({**_json_object_value(event), "created": 1} for event in events)
 
 
-def _responses_caller_body(body: dict[str, JsonValue], model: str) -> dict[str, JsonValue]:
+def _responses_caller_body(body: dict[str, JsonValue], model: str, *, cache_hit: bool = False) -> dict[str, JsonValue]:
     usage: Final = _json_object_value(body["usage"])
     output: Final = JSON_MESSAGES.validate_python(body["output"])
     return {
@@ -380,7 +380,7 @@ def _responses_caller_body(body: dict[str, JsonValue], model: str) -> dict[str, 
         "usage": {
             "input_tokens_details": None,
             "output_tokens_details": None,
-            "cost": None,
+            "cost": None if cache_hit else 4.05e-06,
             **usage,
         },
     }
@@ -398,8 +398,8 @@ def _responses_stream_caller_body(body: dict[str, JsonValue], model: str) -> dic
     }
 
 
-def _responses_caller_response(reply: Reply, model: str) -> dict[str, JsonValue]:
-    return _responses_caller_body(_json_object(reply.body), model)
+def _responses_caller_response(reply: Reply, model: str, *, cache_hit: bool = False) -> dict[str, JsonValue]:
+    return _responses_caller_body(_json_object(reply.body), model, cache_hit=cache_hit)
 
 
 def _normalize_responses_caller_body(body: dict[str, JsonValue]) -> dict[str, JsonValue]:

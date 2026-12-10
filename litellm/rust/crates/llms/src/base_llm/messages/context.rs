@@ -1,4 +1,5 @@
-use litellm_core_utils::settings::{Lookup, ProcessEnvironment};
+use litellm_env::{Lookup, ProcessEnvironment};
+use litellm_llms_types::formats::messages::EffortLevel;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +28,7 @@ impl SupportedEffortTiers {
 pub struct MessagesShapeOptions {
     pub reasoning_auto_summary: bool,
     pub presanitized: bool,
+    pub drops_unsupported_params: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +39,8 @@ pub struct MessagesModelCapabilities {
     pub supports_adaptive_thinking: bool,
     #[serde(default)]
     pub thinking_always_on: bool,
+    #[serde(default)]
+    pub supports_between_tools_thinking: bool,
     #[serde(default)]
     pub thinking_on_by_default: bool,
     #[serde(default)]
@@ -50,7 +54,59 @@ pub struct MessagesModelCapabilities {
     #[serde(default)]
     pub supports_mid_conversation_system: bool,
     #[serde(default)]
+    pub supports_per_turn_effort: bool,
+    #[serde(default)]
     pub effort_tiers: SupportedEffortTiers,
+    #[serde(default)]
+    pub bedrock: BedrockCapabilities,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BedrockCapabilities {
+    /// Python's `is_adaptive_thinking_model(model, "bedrock")`, which the Invoke helpers read.
+    #[serde(default)]
+    pub supports_adaptive_thinking: bool,
+    /// Python's `model_supports_effort_param(model, "bedrock")`, which the Invoke helpers read.
+    #[serde(default)]
+    pub supports_effort_param: bool,
+    #[serde(default)]
+    pub output_config_effort_ceiling: Option<EffortLevel>,
+    #[serde(default)]
+    pub supports_output_config: bool,
+    #[serde(default)]
+    pub supports_prompt_cache_ttl: bool,
+    #[serde(default)]
+    pub supports_tool_search: bool,
+    #[serde(default)]
+    pub supports_per_turn_control: bool,
+    #[serde(default)]
+    pub supports_per_turn_effort: bool,
+    #[serde(default)]
+    pub supports_server_side_fallback: bool,
+    #[serde(default)]
+    pub native_output: NativeOutputSupport,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeOutputSupport {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub opt_in: bool,
+    #[serde(default)]
+    pub mapped: bool,
+    #[serde(default)]
+    pub replaces_unforceable_tool: bool,
+}
+
+impl NativeOutputSupport {
+    pub fn is_opt_in(self) -> bool {
+        !self.enabled && (self.opt_in || self.replaces_unforceable_tool)
+    }
+
+    pub fn retries(self) -> bool {
+        self.enabled || self.is_opt_in()
+    }
 }
 
 fn default_true() -> bool {
@@ -63,13 +119,16 @@ impl Default for MessagesModelCapabilities {
             supports_reasoning: false,
             supports_adaptive_thinking: false,
             thinking_always_on: false,
+            supports_between_tools_thinking: false,
             thinking_on_by_default: false,
             supports_legacy_thinking: false,
             supports_output_config: false,
             supports_sampling_params: true,
             supports_speed: false,
             supports_mid_conversation_system: false,
+            supports_per_turn_effort: false,
             effort_tiers: SupportedEffortTiers::default(),
+            bedrock: BedrockCapabilities::default(),
         }
     }
 }
@@ -82,6 +141,7 @@ pub struct ThinkingBudgets {
     pub high: u64,
     pub xhigh: u64,
     pub max: u64,
+    pub bedrock_min: u64,
 }
 
 impl Default for ThinkingBudgets {
@@ -93,6 +153,7 @@ impl Default for ThinkingBudgets {
             high: 4096,
             xhigh: 8192,
             max: 16384,
+            bedrock_min: 1024,
         }
     }
 }
@@ -101,7 +162,7 @@ impl ThinkingBudgets {
     pub fn from_lookup(env: &impl Lookup) -> Self {
         let defaults = Self::default();
         let tier = |name: &str, default: u64| {
-            env.parsed::<u64>(&format!("DEFAULT_REASONING_EFFORT_{name}_THINKING_BUDGET"))
+            env.get_parsed::<u64>(&format!("DEFAULT_REASONING_EFFORT_{name}_THINKING_BUDGET"))
                 .unwrap_or(default)
         };
         Self {
@@ -111,6 +172,9 @@ impl ThinkingBudgets {
             high: tier("HIGH", defaults.high),
             xhigh: tier("XHIGH", defaults.xhigh),
             max: tier("MAX", defaults.max),
+            bedrock_min: env
+                .get_parsed::<u64>("BEDROCK_MIN_THINKING_BUDGET_TOKENS")
+                .unwrap_or(defaults.bedrock_min),
         }
     }
 }
@@ -124,12 +188,19 @@ pub struct ThinkingContext {
     /// The provider accepts `display: "updates"` on thinking translated from the legacy shape
     /// (Python's `LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS`).
     pub keeps_display_updates: bool,
+    /// Python's Mantle and Vertex AI routes log why they drop `thinking: {"type": "disabled"}` on
+    /// a model that always thinks.
+    pub warns_dropped_disabled_thinking: bool,
+    pub keeps_clear_thinking_edits: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
     pub thinking: ThinkingContext,
     pub drop_params: bool,
     pub drops_unsupported_params: bool,
+    pub global_drop_params: bool,
+    pub claude_base_model: bool,
+    pub keeps_unsigned_thinking: bool,
 }
 impl MessagesTransformContext {
     pub fn new(capabilities: MessagesModelCapabilities, drop_params: bool) -> Self {
@@ -147,9 +218,37 @@ impl MessagesTransformContext {
                 budgets: ThinkingBudgets::from_lookup(env),
                 drop_params,
                 keeps_display_updates: false,
+                warns_dropped_disabled_thinking: false,
+                keeps_clear_thinking_edits: false,
             },
             drop_params,
             drops_unsupported_params: false,
+            global_drop_params: false,
+            claude_base_model: false,
+            keeps_unsigned_thinking: false,
+        }
+    }
+
+    /// The same context for a route that warns when it drops a disabled `thinking`.
+    #[must_use]
+    pub fn warning_dropped_disabled_thinking(&self) -> Self {
+        Self {
+            thinking: ThinkingContext {
+                warns_dropped_disabled_thinking: true,
+                ..self.thinking
+            },
+            ..*self
+        }
+    }
+
+    #[must_use]
+    pub fn keeping_clear_thinking_edits(&self) -> Self {
+        Self {
+            thinking: ThinkingContext {
+                keeps_clear_thinking_edits: true,
+                ..self.thinking
+            },
+            ..*self
         }
     }
 
