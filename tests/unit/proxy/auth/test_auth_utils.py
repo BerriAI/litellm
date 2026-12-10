@@ -4406,7 +4406,7 @@ def test_stored_oci_key_file_fallback_provenance_and_selected_target_policy(monk
             is_selected_oci_key_file_fallback_allowed(
                 target, policy=legacy_policy, general_settings={"allow_non_admin_oci_key_file": True}
             )
-            is True
+            is False
         )
 
         # Spoofed provenance key supplied by a non-admin on a legacy row is stripped.
@@ -4526,6 +4526,49 @@ def test_selected_fallback_is_judged_by_the_stored_target_it_ends_on(
     assert allowed is (approved or not stored_fallbacks_enforced)
     warned: Final = any("no proxy admin approval" in record.getMessage() for record in caplog.records)
     assert warned is (not approved and not stored_fallbacks_enforced), caplog.text
+
+
+@pytest.mark.parametrize(
+    ("stored_fallbacks_enforced", "approved", "allowed", "warned"),
+    [
+        pytest.param(True, False, False, False, id="enforce_refuses_unapproved_despite_opt_out"),
+        pytest.param(True, True, True, False, id="enforce_serves_approved_with_opt_out"),
+        pytest.param(False, False, True, False, id="report_serves_unapproved_with_opt_out_silently"),
+        pytest.param(False, True, True, False, id="report_serves_approved_with_opt_out"),
+    ],
+)
+def test_explicit_enforce_mode_outranks_the_non_admin_oci_key_file_opt_out_for_stored_targets(
+    stored_fallbacks_enforced: bool,
+    approved: bool,
+    allowed: bool,
+    warned: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.auth.auth_utils._STORED_OCI_KEY_FILE_FALLBACKS_ENFORCED", stored_fallbacks_enforced
+    )
+    from litellm.proxy.auth.auth_utils import (
+        authorize_oci_key_file_fallbacks,
+        is_selected_oci_key_file_fallback_allowed,
+        oci_fallback_target_digest,
+        unverified_oci_key_file_fallback_policy,
+    )
+
+    stored: Final = authorize_oci_key_file_fallbacks(
+        {"fallbacks": [{"oci-model": [_SHARED_PATH_APPROVED, _SHARED_PATH_UNVERIFIED]}]},
+        [oci_fallback_target_digest(_SHARED_PATH_APPROVED)],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        result: Final = is_selected_oci_key_file_fallback_allowed(
+            _SHARED_PATH_APPROVED if approved else _SHARED_PATH_UNVERIFIED,
+            policy=unverified_oci_key_file_fallback_policy(stored),
+            general_settings={"allow_non_admin_oci_key_file": True},
+        )
+
+    assert result is allowed
+    assert any("no proxy admin approval" in record.getMessage() for record in caplog.records) is warned, caplog.text
 
 
 @pytest.mark.parametrize(

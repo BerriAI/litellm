@@ -1290,13 +1290,14 @@ def is_selected_oci_key_file_fallback_allowed(
     oci_key_file: Final = target.get("oci_key_file")
     if not oci_key_file or not isinstance(policy, StoredOciKeyFileFallbackPolicy):
         return True
-    if non_admin_oci_key_file_allowed(general_settings):
-        return True
     unverified: Final = _unverified_selected_digests(target, oci_key_file, policy)
     if not unverified:
         return True
+    # An explicit enforce mode outranks allow_non_admin_oci_key_file for stored targets.
     if _STORED_OCI_KEY_FILE_FALLBACKS_ENFORCED:
         return False
+    if non_admin_oci_key_file_allowed(general_settings):
+        return True
     verbose_proxy_logger.warning(
         "Serving a stored fallback target that sets oci_key_file with no proxy admin approval (digest %s). "
         "Approve it with POST /router/settings/oci_key_file_fallbacks/authorize before setting %s=enforce.",
