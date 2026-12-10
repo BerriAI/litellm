@@ -3044,37 +3044,53 @@ def test_get_async_httpx_client_separates_cache_by_keepalive_timeout(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_get_async_httpx_client_separates_cache_by_shared_session_keepalive_timeout(monkeypatch):
-    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+async def test_create_aiohttp_transport_rejects_mismatched_fallback_shared_session(monkeypatch):
+    from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+    from litellm.proxy import proxy_server as proxy_server_module
 
-    cache = LLMClientCache()
-    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", cache)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
 
-    session_short = ClientSession(connector=TCPConnector(keepalive_timeout=3))
+    session_default = ClientSession(connector=TCPConnector(keepalive_timeout=float(AIOHTTP_KEEPALIVE_TIMEOUT)))
     session_long = ClientSession(connector=TCPConnector(keepalive_timeout=40))
+    orig_session = proxy_server_module.shared_aiohttp_session
+    orig_sessions = dict(proxy_server_module.shared_aiohttp_sessions)
     try:
-        client_short = get_async_httpx_client(
-            llm_provider="openai",
-            params={"ssl_verify": None},
-            shared_session=session_short,
-        )
-        client_long = get_async_httpx_client(
-            llm_provider="openai",
-            params={"ssl_verify": None},
-            shared_session=session_long,
-        )
-        assert client_short is not client_long
-        assert client_short.shared_session is session_short
-        assert client_long.shared_session is session_long
+        proxy_server_module.shared_aiohttp_session = session_default
+        proxy_server_module.shared_aiohttp_sessions.clear()
+        proxy_server_module.shared_aiohttp_sessions[float(AIOHTTP_KEEPALIVE_TIMEOUT)] = session_default
+        proxy_server_module.shared_aiohttp_sessions[40.0] = session_long
 
-        mismatched_transport = AsyncHTTPHandler.create_aiohttp_transport(
+        fallback_default_transport = AsyncHTTPHandler.create_aiohttp_transport(
+            shared_session=session_long,
+            keepalive_timeout=None,
+        )
+        assert fallback_default_transport.client is session_default
+
+        fallback_openai_client = BaseOpenAILLM._get_async_http_client(
+            shared_session=session_long,
+            keepalive_timeout=None,
+        )
+        assert fallback_openai_client is not None
+        assert fallback_openai_client._transport.client is session_default
+
+        fallback_long_transport = AsyncHTTPHandler.create_aiohttp_transport(
+            shared_session=session_default,
+            keepalive_timeout=40,
+        )
+        assert fallback_long_transport.client is session_long
+
+        unpooled_transport = AsyncHTTPHandler.create_aiohttp_transport(
             shared_session=session_long,
             keepalive_timeout=3,
         )
-        assert mismatched_transport.client is not session_long
+        assert unpooled_transport.client is not session_long
+        assert unpooled_transport.client is not session_default
     finally:
-        await session_short.close()
+        proxy_server_module.shared_aiohttp_session = orig_session
+        proxy_server_module.shared_aiohttp_sessions.clear()
+        proxy_server_module.shared_aiohttp_sessions.update(orig_sessions)
+        await session_default.close()
         await session_long.close()
 
 
@@ -3090,7 +3106,7 @@ def test_generic_litellm_params_keepalive_timeout_validation():
 
     for invalid in (-1, -0.5, True, False, float("nan"), float("inf")):
         with pytest.raises(ValidationError):
-            GenericLiteLLMParams(keepalive_timeout=invalid)  # type: ignore[arg-type]
+            GenericLiteLLMParams(keepalive_timeout=invalid)  # pyright: ignore[reportArgumentType]  # tests invalid input rejection
 
 
 def test_openai_client_cache_key_separates_keepalive_timeout():

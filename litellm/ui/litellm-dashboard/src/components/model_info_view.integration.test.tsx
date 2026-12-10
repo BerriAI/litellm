@@ -1877,7 +1877,7 @@ describe("ModelInfoView", () => {
       await user.type(screen.getByPlaceholderText("Enter max retries"), "4");
       await user.type(screen.getByPlaceholderText("Enter timeout"), "33");
       await user.type(screen.getByPlaceholderText("Enter stream timeout"), "44");
-      await user.type(screen.getByPlaceholderText("Enter upstream keep-alive timeout"), "5");
+      fireEvent.change(screen.getByPlaceholderText("Enter upstream keep-alive timeout"), { target: { value: "5" } });
 
       const payload = await save(user);
 

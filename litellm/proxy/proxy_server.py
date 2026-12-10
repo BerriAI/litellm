@@ -1717,7 +1717,6 @@ async def initialize_shared_aiohttp_session(keepalive_timeout: float | None = No
 
 
 async def close_shared_aiohttp_sessions() -> None:
-    global shared_aiohttp_session  # noqa: PLW0603  # clear global reference on shutdown
     unique_sessions: Final[dict[int, ClientSession]] = {
         id(session): session
         for session in (*shared_aiohttp_sessions.values(), shared_aiohttp_session)
@@ -1725,7 +1724,6 @@ async def close_shared_aiohttp_sessions() -> None:
     }
     sessions_to_close: Final[tuple[ClientSession, ...]] = tuple(unique_sessions.values())
     shared_aiohttp_sessions.clear()
-    shared_aiohttp_session = None  # rebind-ok: shutdown clears module-level shared session
     for session in sessions_to_close:
         try:
             await session.close()

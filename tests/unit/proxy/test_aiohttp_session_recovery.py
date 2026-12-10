@@ -247,7 +247,7 @@ async def test_per_deployment_keepalive_timeout_uses_separate_shared_sessions_an
     finally:
         tracked = list(proxy_server_module.shared_aiohttp_sessions.values())
         await proxy_server_module.close_shared_aiohttp_sessions()
-        assert proxy_server_module.shared_aiohttp_session is None
+        assert proxy_server_module.shared_aiohttp_session is None or proxy_server_module.shared_aiohttp_session.closed
         assert len(proxy_server_module.shared_aiohttp_sessions) == 0
         for session in tracked:
             assert session.closed
