@@ -88,9 +88,8 @@ class OrganizationAlertRetries:
         now: Final = time.time()
         redis: Final = self._cache.redis_cache
         if redis is None:
-            if self._cache.in_memory_cache.get_cache(crossing) is not None:
+            if self._cache.in_memory_cache.increment_cache(crossing, 1, ttl=ttl) != 1:
                 return
-            self._cache.in_memory_cache.set_cache(crossing, 1, ttl=ttl)
             for event in events:
                 self._local.setdefault(event.key, (now, event))
         else:
