@@ -1,0 +1,142 @@
+import json
+
+import pytest
+from mcp import types
+from mcp_usability.agent import TaskRun, ToolCall, answers
+from mcp_usability.catalogs import PLANETSCALE_INSIGHTS, STATSIG
+from mcp_usability.connections import ClientTool, client_tool_name, match_upstream
+from mcp_usability.score import agent_stats, components, efficiency, usability_score
+from mcp_usability.surface import flat_schema_share, name_stats
+from mcp_usability.tasks import TASKS
+from mcp_usability.upstream import call, mcp_tool
+
+
+def _client_tool(connection: str, mcp_name: str, server: str) -> ClientTool:
+    upstream = match_upstream(mcp_name, None)
+    assert upstream is not None and upstream[0] == server, mcp_name
+    return ClientTool(connection, client_tool_name(connection, mcp_name), mcp_name, mcp_tool(upstream[1]), upstream)
+
+
+def _run(arm: str, *, success: bool, calls: tuple[ToolCall, ...], tokens: int) -> TaskRun:
+    return TaskRun("t", arm, "m", "eager", success, calls, tokens, 1.0, "statsig/Get_Gate_Details_by_ID")
+
+
+def test_gateway_names_reproduce_the_reports_hash_collisions():
+    gateway = [
+        _client_tool("litellm", f"planetscale_insights-{tool.name}", "planetscale_insights")
+        for tool in PLANETSCALE_INSIGHTS.tools
+    ]
+    direct = [
+        _client_tool("planetscale_insights", tool.name, "planetscale_insights") for tool in PLANETSCALE_INSIGHTS.tools
+    ]
+
+    gateway_stats, direct_stats = name_stats(gateway), name_stats(direct)
+
+    collided = [
+        tool.visible_name
+        for tool in gateway
+        if tool.visible_name.startswith("mcp__litellm__planetscale_insights-planetscale_list_que_")
+    ]
+    assert len(collided) == 4 and all(len(name) == 64 for name in collided), collided
+    assert gateway_stats.truncated > direct_stats.truncated
+    assert gateway_stats.stem_collisions > direct_stats.stem_collisions
+    assert gateway_stats.score < direct_stats.score
+
+
+def test_prefix_mapping_picks_the_server_named_in_the_gateway_prefix():
+    assert match_upstream("pganalyze-list_alerts", None)[0] == "pganalyze"
+    assert match_upstream("resolve-list_alerts", None)[0] == "resolve"
+    assert match_upstream("planetscale_insights-planetscale_list_databases", None)[0] == "planetscale_insights"
+    assert match_upstream("list_databases", "pganalyze")[0] == "pganalyze"
+
+
+def test_wrapper_arguments_count_against_flat_schemas():
+    statsig = [_client_tool("statsig", tool.name, "statsig") for tool in STATSIG.tools]
+    planetscale = [_client_tool("ps", tool.name, "planetscale_insights") for tool in PLANETSCALE_INSIGHTS.tools]
+
+    assert flat_schema_share(statsig) == 0.0
+    assert flat_schema_share(planetscale) == 1.0
+
+
+def test_upstream_reports_where_arguments_are_invalid():
+    bad = call(STATSIG, "Get_Gate_Details_by_ID", {"id": "checkout_v2"})
+    good = call(STATSIG, "Get_Gate_Details_by_ID", {"pathParameters": {"id": "checkout_v2"}})
+
+    assert bad.is_error and "pathParameters" in bad.content[0].text
+    assert not good.is_error
+    assert good.structured_content == json.loads(good.content[0].text)
+    assert good.structured_content["rules"][0]["passPercentage"] == 37
+
+
+def test_wrong_entity_is_an_upstream_error_not_the_answer():
+    result = call(STATSIG, "Get_Gate_Details_by_ID", {"pathParameters": {"id": "checkout"}})
+
+    assert result.is_error
+    assert "37" not in result.content[0].text
+
+
+def test_first_call_metrics_only_credit_the_first_call():
+    right = ToolCall("a", "statsig/Get_Gate_Details_by_ID", True, False)
+    wrong = ToolCall("b", "statsig/List_Gates", False, True)
+
+    stats = agent_stats(
+        [
+            _run("litellm", success=True, calls=(wrong, right), tokens=200),
+            _run("litellm", success=True, calls=(right,), tokens=100),
+        ]
+    )
+
+    assert stats.first_tool_correct == 0.5
+    assert stats.first_args_valid == 0.5
+    assert stats.mean_retries == 0.5
+    assert stats.mean_tool_calls == 1.5
+
+
+def test_efficiency_is_relative_to_direct_and_capped():
+    call_ = ToolCall("a", "statsig/Get_Gate_Details_by_ID", True, False)
+    direct = agent_stats([_run("direct", success=True, calls=(call_,), tokens=1000)])
+    slower = agent_stats([_run("litellm", success=True, calls=(call_, call_), tokens=4000)])
+    faster = agent_stats([_run("litellm", success=True, calls=(call_,), tokens=500)])
+
+    assert efficiency(slower, direct) == pytest.approx(0.5 * 0.5 + 0.5 * 0.25)
+    assert efficiency(faster, direct) == 1.0
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    (
+        ({"task_success": 1, "first_tool_correct": 1, "first_args_valid": 1, "efficiency": 1, "surface": 1}, 100.0),
+        ({"task_success": 0, "first_tool_correct": 1, "first_args_valid": 1, "efficiency": 1, "surface": 1}, 70.0),
+        ({"task_success": 1, "first_tool_correct": 1, "first_args_valid": 1, "efficiency": 1, "surface": 0.5}, 87.5),
+        ({"surface": 0.5}, 50.0),
+    ),
+)
+def test_score_weights(parts, expected):
+    assert usability_score(parts) == expected
+
+
+def test_surface_only_score_without_agent_runs():
+    assert components(None, None, surface=type("S", (), {"score": 0.8})()) == {"surface": 0.8}
+
+
+def test_mcp_tool_keeps_annotations_and_output_schema():
+    tool = mcp_tool(next(spec for spec in STATSIG.tools if spec.name == "Get_Gate_Details_by_ID"))
+
+    assert isinstance(tool, types.Tool)
+    assert tool.annotations.read_only_hint is True
+    assert tool.output_schema is not None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    (
+        ("The worst p99 latency is 4,312 ms.", True),
+        ("The worst p99 latency is 4312ms.", True),
+        ("The worst p99 latency is 96 ms.", False),
+        ("The worst p99 latency is 14,312 ms.", False),
+    ),
+)
+def test_answer_matching_accepts_thousands_separators(text, expected):
+    task = next(task for task in TASKS if task.task_id == "planetscale_p99")
+
+    assert answers(task, text) is expected

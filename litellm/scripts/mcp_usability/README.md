@@ -1,0 +1,71 @@
+# Agent MCP Usability score
+
+This harness measures how well an agent can use MCP tools through the LiteLLM gateway, compared with connecting to
+the same MCP servers directly. It follows the evaluation suggested in the agent usability report from the MCP friction
+thread, and is meant to be rerun daily and against every PR that changes how the gateway exposes tools.
+
+## What runs
+
+`upstream.py` serves five real streamable-HTTP MCP servers modeled on the report's catalog: Statsig (50 tools, with
+`pathParameters`, `queryParameters`, and `body` wrappers), Datadog (20), pganalyze (25), PlanetScale Insights (30,
+every name repeating `planetscale_`), and Resolve (28). That is the report's 153 tools across five servers. Each
+server validates arguments against its own schema and returns a detailed error when they are wrong.
+
+`run.py` starts those servers and a LiteLLM proxy from the checkout under test (no database, master key auth), then
+measures two arms.
+
+The direct arm connects to each upstream server on its own, the way a user configures them one by one in Claude
+Code. The litellm arm connects to the gateway's aggregated `/mcp` endpoint, which is the setup the report describes.
+
+Tool names are what the model actually sees, `mcp__<connection>__<tool>`, cut to 64 characters with LiteLLM's own
+`truncate_tool_name`, which is where names like `..._planetscale_list_que_e4f445da` come from.
+
+## What it scores
+
+Each arm gets a score from 0 to 100, and the gap between the two arms is the cost of going through LiteLLM.
+
+| Part | Weight | Measured as |
+| --- | --- | --- |
+| Task success | 30 | the final answer contains a value only the right tool returns |
+| First tool correct | 20 | the first tool the agent calls is the right upstream tool |
+| First call schema-valid | 15 | the first call's arguments validate against the upstream schema |
+| Efficiency | 10 | tool calls and prompt tokens relative to the direct arm, capped at 1 |
+| Tool surface | 25 | names 40%, metadata fidelity 40%, focused endpoint 10%, flat schemas 10% |
+
+The agent parts come from 13 read-only tasks (reading a Statsig gate, finding a Datadog dashboard, inspecting a
+PlanetScale branch, and so on), each run with Claude Sonnet and Claude Haiku, in two client profiles. The `eager`
+profile loads every tool definition into the prompt. The `tool_search` profile defers them behind Anthropic's
+server-side tool search, which is how Claude Code handles large catalogs. The arm's score is the mean over the
+model and profile cells.
+
+The tool surface part is deterministic and needs no model calls.
+
+- Names score each visible tool name on three things equally: not truncated to a hash, no repeated product name,
+  and length (full marks at 32 characters or less, zero at 64).
+- Metadata fidelity checks, against the upstream servers, that the gateway keeps every tool, its description, input
+  schema, annotations, and output schema, every upstream server's instructions, structured content on a call, and
+  the upstream error text on an invalid call.
+- Focused endpoint checks that `/mcp/statsig` exposes exactly the Statsig tools.
+- Flat schemas is the share of tools whose arguments are not wrapped in `params`, `pathParameters`,
+  `queryParameters`, or `body`.
+
+## Running it
+
+```bash
+uv run --no-sync python litellm/scripts/mcp_usability/run.py --out /tmp/mcp-usability
+```
+
+This needs `ANTHROPIC_API_KEY` and costs a few dollars at the default 3 repetitions. Each run writes the full result,
+including every agent run's tool calls, to `result-<timestamp>.json` in `--out` and prints a summary.
+
+To score a PR, check it out in a worktree and point `--litellm-root` at it. The harness itself always runs from
+this checkout, so the measurement does not change with the code under test.
+
+```bash
+uv run --no-sync python litellm/scripts/mcp_usability/run.py --litellm-root ../litellm-pr-1234
+```
+
+`--skip-agent` scores only the tool surface, with no model calls, which is enough to see whether a naming, metadata,
+or focused-endpoint change moved the score.
+
+`baseline.json` holds the summary of the first full run on `main`.
