@@ -73761,6 +73761,7 @@
         "supports_audio_input": true,
         "tpm": 800000,
         "rpm": 2000,
+        "successor_model": "gemini/gemini-transcribe-1",
         "supports_function_calling": false
     },
     "gemini/gemini-3.5-transcribe-live": {
@@ -73784,6 +73785,7 @@
         "supports_audio_input": true,
         "tpm": 250000,
         "rpm": 10,
+        "successor_model": "gemini/gemini-transcribe-live-1",
         "supports_function_calling": false
     },
     "vertex_ai/gemini-3.5-transcribe-preview": {
@@ -76694,7 +76696,7 @@
         "source": "https://deepinfra.com/tencent/Hy4-preview"
     },
     "gemini/gemini-omni-1.1-flash": {
-        "deprecation_date": "2026-12-03",
+        "deprecation_date": "2026-12-10",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "input_cost_per_audio_token": 1.5e-06,
         "input_cost_per_token": 1.5e-06,
@@ -135024,15 +135026,15 @@
         "supports_vision": true
     },
     "gemini/gemini-transcribe-1": {
-        "input_cost_per_audio_token": 2e-06,
-        "input_cost_per_token": 2e-06,
+        "input_cost_per_audio_token": 1.25e-06,
+        "input_cost_per_token": 1.25e-06,
         "litellm_provider": "gemini",
         "max_input_tokens": 1048576,
         "max_output_tokens": 262144,
         "mode": "audio_transcription",
-        "output_cost_per_token": 1.2e-05,
-        "rpm": 2000,
-        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "output_cost_per_token": 7.5e-06,
+        "rpm": 150,
+        "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-transcribe-1",
         "supported_endpoints": [
             "/v1/audio/transcriptions"
         ],
@@ -135045,18 +135047,19 @@
         ],
         "supports_audio_input": true,
         "supports_function_calling": false,
-        "tpm": 800000
+        "supports_prompt_caching": false,
+        "tpm": 1000000
     },
     "gemini/gemini-transcribe-live-1": {
-        "input_cost_per_audio_token": 3.5e-06,
-        "input_cost_per_token": 3.5e-06,
+        "input_cost_per_audio_token": 2.5e-06,
+        "input_cost_per_token": 2.5e-06,
         "litellm_provider": "gemini",
         "max_input_tokens": 32768,
         "max_output_tokens": 8192,
         "mode": "audio_transcription",
-        "output_cost_per_token": 2.1e-05,
+        "output_cost_per_token": 1.5e-05,
         "rpm": 10,
-        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-transcribe-live-1",
         "supported_endpoints": [
             "/v1/realtime"
         ],
@@ -135068,6 +135071,7 @@
         ],
         "supports_audio_input": true,
         "supports_function_calling": false,
-        "tpm": 250000
+        "supports_prompt_caching": false,
+        "tpm": 200000
     }
 }
