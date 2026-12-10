@@ -42,23 +42,6 @@ class EntityTable(Table):
         )
 
 
-class BudgetTable(Table):
-    async def include(self, row: Record, include: Mapping[str, object] | None) -> Record:
-        if not include:
-            return row
-        database: Final = self.database
-        return row.model_copy(
-            update={
-                name: await table.find_many(where={"budget_id": row.model_dump()["budget_id"]})
-                for name, table in (
-                    ("organization", database.litellm_organizationtable),
-                    ("keys", database.litellm_verificationtoken),
-                )
-                if name in include
-            }
-        )
-
-
 class TeamMembershipTable(Table):
     def __init__(self, database: Database) -> None:
         super().__init__("user_id", database)
@@ -84,7 +67,6 @@ class TeamMembershipTable(Table):
 class BudgetRequestDatabase(Database):
     def __init__(self) -> None:
         super().__init__()
-        self.litellm_budgettable = BudgetTable("budget_id", self)
         self.litellm_organizationtable = EntityTable("organization_id", self)
         self.litellm_teamtable = EntityTable("team_id", self)
         self.litellm_teammembership = TeamMembershipTable(self)
@@ -348,6 +330,7 @@ def test_approving_higher_cap_preserves_linked_budget_reset_date() -> None:
     _entity(database, "key", "other", budget_id="linked")
     path: Final = _request_path(_file(http, "key", "target"))
     assert set(database.litellm_budgettable.rows) == {"linked"}
+    database.litellm_organizationtable.read_limit = 0
 
     approved: Final = http.post(f"{path}/approve")
     assert approved.status_code == 200, approved.text
@@ -356,6 +339,26 @@ def test_approving_higher_cap_preserves_linked_budget_reset_date() -> None:
     )
     budget: Final = database.litellm_budgettable.rows[budget_id].model_dump()
     assert (budget["max_budget"], budget["budget_duration"], budget["budget_reset_at"]) == (25, "30d", reset_at)
+
+
+class RelinkedKeyDatabase(BudgetRequestDatabase):
+    async def execute_raw(self, query: str, *args: object) -> int:
+        copied: Final = await super().execute_raw(query, *args)
+        await self.litellm_verificationtoken.update(where={"token": "target"}, data={"budget_id": "replacement"})
+        return copied
+
+
+def test_linked_key_approval_rolls_back_if_the_key_has_changed_budgets() -> None:
+    database: Final = RelinkedKeyDatabase()
+    http, _ = _endpoint_client(database)
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "linked", "max_budget": 10}))
+    _entity(database, "key", "target", budget_id="linked")
+    path: Final = _request_path(_file(http, "key", "target"))
+
+    approved: Final = http.post(f"{path}/approve")
+    assert approved.status_code == 409, approved.text
+    assert set(database.litellm_budgettable.rows) == {"linked"}
+    assert http.get(REQUESTS).json()["data"][0]["status"] == "pending_review"
 
 
 def test_cloned_budget_preserves_budget_reset_at() -> None:
@@ -456,6 +459,39 @@ def test_autorouter_assignment_only_adds_to_restricted_allowlists(entity_type: s
     target: Final = database.entity_table(entity_type).rows["target"].model_dump()
     assert target["models"] == ((*models, "efficient") if models == ("original-model",) else models)
     assert target["max_budget"] == 10
+
+
+@pytest.mark.parametrize("blocked", (True, False))
+def test_assign_autorouter_resolves_team_public_name_and_honors_pause_state(blocked: bool) -> None:
+    database: Final = BudgetRequestDatabase()
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_target_internal",
+                "model_info": {
+                    "team_id": "target",
+                    "team_public_model_name": "efficient",
+                    "db_model": True,
+                    "blocked": blocked,
+                },
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_default_model": "ordinary",
+                },
+            },
+            {"model_name": "ordinary", "litellm_params": {"model": "openai/example"}},
+        ]
+    )
+    http, _ = _endpoint_client(database, autorouter=llm_router)
+    _entity(database, "team", "target")
+    path: Final = _request_path(_file(http, "team", "target"))
+
+    assigned: Final = http.post(f"{path}/assign_autorouter", json={"autorouter_model": "efficient"})
+
+    assert assigned.status_code == (404 if blocked else 200), assigned.text
+    assert database.litellm_teamtable.rows["target"].model_dump()["models"] == (
+        ("original-model",) if blocked else ("original-model", "efficient")
+    )
 
 
 def _lens_client(app: FastAPI, transport: httpx.MockTransport) -> None:
