@@ -52544,6 +52544,8 @@ export interface components {
             classifier_input_tokens?: number;
             /** Classifier Input Truncated */
             classifier_input_truncated?: boolean;
+            /** Classifier Latency Ms */
+            classifier_latency_ms?: number;
             /** Classifier Max Quality Gap */
             classifier_max_quality_gap?: number;
             /** Classifier Model */

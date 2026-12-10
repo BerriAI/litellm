@@ -1,5 +1,5 @@
 import { RequestLogTimeZone } from "../request/RequestLogTimeZone";
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { GuardrailJumpLink, LogDetailContent } from "./LogDetailContent";
@@ -747,6 +747,39 @@ describe("LogDetailContent", () => {
     const descriptions = screen.getByText("Provider").parentElement as HTMLElement;
     expect(descriptions).toBeInTheDocument();
     expect(within(descriptions).getByText("-")).toBeInTheDocument();
+  });
+
+  it("switches Metrics Duration to total request time when Routing Timeline is selected", () => {
+    render(
+      <LogDetailContent
+        logEntry={createLogEntry({
+          request_id: "req-timeline-1",
+          request_duration_ms: 4120,
+          metadata: {
+            status: "success",
+            routing_decision: {
+              router_model_name: "auto-router",
+              router_type: "complexity",
+              cause: "llm_classifier",
+              classifier_model: "nimble-classifier",
+              classifier_latency_ms: 3080,
+              routed_model: "claude-haiku-5",
+              tier: "SIMPLE",
+            },
+          },
+        })}
+      />,
+    );
+
+    const durationItem = screen.getByText("Duration").parentElement as HTMLElement;
+    expect(durationItem).toHaveTextContent("4.120 s");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
+    expect(durationItem).toHaveTextContent("7.20 s");
+    expect(durationItem).toHaveTextContent("total");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Details" }));
+    expect(durationItem).toHaveTextContent("4.120 s");
   });
 });
 

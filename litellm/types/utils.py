@@ -3518,6 +3518,7 @@ class StandardLoggingRoutingDecision(TypedDict, total=False):
     escalation_keyword: str
     classifier_model: str
     classifier_cost: float
+    classifier_latency_ms: ReadOnly[float]
     classifier_failure_reason: ReadOnly[ClassifierFailureReason]
     classifier_error_type: ReadOnly[str]
     classifier_input_budget_tokens: ReadOnly[int]
@@ -3589,6 +3590,7 @@ DERIVED_ROUTING_DECISION_FIELDS: Final[frozenset[str]] = frozenset(
         "score",
         "classifier_model",
         "classifier_cost",
+        "classifier_latency_ms",
         "classifier_failure_reason",
         "classifier_error_type",
         "classifier_input_budget_tokens",

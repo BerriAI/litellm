@@ -1195,6 +1195,7 @@ class ClassificationOutcome(NamedTuple):
         "default_model_fallback",
     ]
     classifier_cost: float | None = None
+    classifier_latency_ms: float | None = None
     capability_forecast: CapabilityClassifierForecast | None = None
     llm_v2_forecast: LLMV2Decision | None = None
     jev_verdict: JevVerdict | None = None
@@ -1202,6 +1203,10 @@ class ClassificationOutcome(NamedTuple):
     classifier_failure_reason: ClassifierFailureReason | None = None
     classifier_error_type: str | None = None
     classifier_input_telemetry: StandardLoggingRoutingDecision | None = None
+
+
+def _elapsed_ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000, 2)
 
 
 def _with_classifier_failure(
@@ -1952,6 +1957,32 @@ class ComplexityRouter(CustomLogger):
             complex_reasoning=boundaries.get("complex_reasoning", 0.60),
         )
 
+    @staticmethod
+    def _classifier_decision_fields(
+        *,
+        classifier_model: str | None,
+        classifier_cost: float | None,
+        classifier_latency_ms: float | None,
+        classifier_failure_reason: ClassifierFailureReason | None,
+        classifier_error_type: str | None,
+    ) -> StandardLoggingRoutingDecision:
+        model: Final[StandardLoggingRoutingDecision] = (
+            {"classifier_model": classifier_model} if classifier_model is not None else {}
+        )
+        cost: Final[StandardLoggingRoutingDecision] = (
+            {"classifier_cost": classifier_cost} if classifier_cost is not None else {}
+        )
+        latency: Final[StandardLoggingRoutingDecision] = (
+            {"classifier_latency_ms": classifier_latency_ms} if classifier_latency_ms is not None else {}
+        )
+        failure: Final[StandardLoggingRoutingDecision] = (
+            {"classifier_failure_reason": classifier_failure_reason} if classifier_failure_reason is not None else {}
+        )
+        error: Final[StandardLoggingRoutingDecision] = (
+            {"classifier_error_type": classifier_error_type} if classifier_error_type is not None else {}
+        )
+        return {**model, **cost, **latency, **failure, **error}
+
     def _build_routing_decision(
         self,
         *,
@@ -1965,6 +1996,7 @@ class ComplexityRouter(CustomLogger):
         escalated: bool = False,
         classifier_model: str | None = None,
         classifier_cost: float | None = None,
+        classifier_latency_ms: float | None = None,
         classifier_failure_reason: ClassifierFailureReason | None = None,
         classifier_error_type: str | None = None,
         conversation_continuing: bool = True,
@@ -1979,20 +2011,19 @@ class ComplexityRouter(CustomLogger):
         `score` because the score is only interpretable against the boundaries that
         mapped it to a tier.
         """
-        failure: Final[StandardLoggingRoutingDecision] = (
-            {"classifier_failure_reason": classifier_failure_reason} if classifier_failure_reason is not None else {}
-        )
-        error: Final[StandardLoggingRoutingDecision] = (
-            {"classifier_error_type": classifier_error_type} if classifier_error_type is not None else {}
-        )
         decision: Final[StandardLoggingRoutingDecision] = {
             "router_model_name": self.model_name,
             "router_type": "complexity",
             "routed_model": routed_model,
             "cause": cause,
             "conversation_continuing": conversation_continuing,
-            **failure,
-            **error,
+            **self._classifier_decision_fields(
+                classifier_model=classifier_model,
+                classifier_cost=classifier_cost,
+                classifier_latency_ms=classifier_latency_ms,
+                classifier_failure_reason=classifier_failure_reason,
+                classifier_error_type=classifier_error_type,
+            ),
         }
         if (baseline := self.savings_baseline) is not None:
             decision["savings_baseline_model"] = baseline.model
@@ -2024,10 +2055,6 @@ class ComplexityRouter(CustomLogger):
             # that never happened. Every path reports both the same way.
             decision["escalation_keyword"] = escalation_keyword
             decision["escalated"] = escalated
-        if classifier_model is not None:
-            decision["classifier_model"] = classifier_model
-        if classifier_cost is not None:
-            decision["classifier_cost"] = classifier_cost
         if context_escalation_original_tier is not None:
             # The pair travels together: the flag says the gate moved the request off its
             # decided tier on prompt size, and the original tier names where the decision
@@ -2240,8 +2267,10 @@ class ComplexityRouter(CustomLogger):
                 failure_reason="circuit_open",
                 signal=_CLASSIFIER_CIRCUIT_OPEN_SIGNAL,
             )
+        started: Final = time.perf_counter()
         try:
             tier, classifier_cost, forecast = await self._classify_with_capability_llm(prompt, request_kwargs, messages)
+            latency_ms: Final = _elapsed_ms(started)
             if breaker is not None and permit is not None:
                 breaker.record_success(permit)
             return ClassificationOutcome(
@@ -2253,6 +2282,7 @@ class ComplexityRouter(CustomLogger):
                 ),
                 cause="capability_classifier",
                 classifier_cost=classifier_cost,
+                classifier_latency_ms=latency_ms,
                 capability_forecast=forecast,
             )
         except asyncio.CancelledError:
@@ -2266,7 +2296,7 @@ class ComplexityRouter(CustomLogger):
                 f"capability classifier failed ({type(e).__name__})",
                 failure_reason=_classifier_failure_reason(e),
                 error_type=type(e).__name__,
-            )
+            )._replace(classifier_latency_ms=_elapsed_ms(started))
 
     def _capability_classifier_failure_outcome(
         self,
@@ -2324,16 +2354,19 @@ class ComplexityRouter(CustomLogger):
                 failure_reason="circuit_open",
                 signal=_CLASSIFIER_CIRCUIT_OPEN_SIGNAL,
             )
+        started: Final = time.perf_counter()
         try:
             if self.config.classifier_type == "llm_v2":
                 v2_outcome: Final = await self._classify_with_llm_v2(prompt, system_prompt, request_kwargs, messages)
+                v2_latency_ms: Final = _elapsed_ms(started)
                 if breaker is not None and permit is not None:
                     if v2_outcome.cause == "llm_v2_fallback":
                         breaker.record_failure(permit, is_timeout=False)
                     else:
                         breaker.record_success(permit)
-                return v2_outcome
+                return v2_outcome._replace(classifier_latency_ms=v2_latency_ms)
             tier, classifier_cost = await self._classify_with_llm(prompt, system_prompt, request_kwargs, messages)
+            latency_ms: Final = _elapsed_ms(started)
             if breaker is not None and permit is not None:
                 breaker.record_success(permit)
             return ClassificationOutcome(
@@ -2342,6 +2375,7 @@ class ComplexityRouter(CustomLogger):
                 signals=(f"llm-classifier:{_tier_name(tier)}",),
                 cause="llm_classifier",
                 classifier_cost=classifier_cost,
+                classifier_latency_ms=latency_ms,
             )
         except asyncio.CancelledError:
             if breaker is not None and permit is not None:
@@ -2357,7 +2391,7 @@ class ComplexityRouter(CustomLogger):
                 scored,
                 failure_reason=_classifier_failure_reason(e),
                 error_type=type(e).__name__,
-            )
+            )._replace(classifier_latency_ms=_elapsed_ms(started))
 
     async def _jev_classifier_outcome(
         self,
@@ -2428,8 +2462,10 @@ class ComplexityRouter(CustomLogger):
                 failure_reason="circuit_open",
                 signal=_CLASSIFIER_CIRCUIT_OPEN_SIGNAL,
             )._replace(classifier_input_telemetry=budgeted.telemetry)
+        started: Final = time.perf_counter()
         try:
             response: Final = await asyncio.wait_for(client.evaluate(request, timeout_s, request_kwargs), timeout_s)
+            latency_ms: Final = _elapsed_ms(started)
             answer: Final = response.answers.get("tier")
             if answer is None:
                 raise ValueError("Jev response is missing the 'tier' answer")
@@ -2474,6 +2510,7 @@ class ComplexityRouter(CustomLogger):
                 ),
                 cause="jev_classifier",
                 classifier_cost=verdict.cost,
+                classifier_latency_ms=latency_ms,
                 jev_verdict=verdict,
                 classifier_input_telemetry=budgeted.telemetry,
             )
@@ -2490,7 +2527,10 @@ class ComplexityRouter(CustomLogger):
                 system_prompt,
                 failure_reason=_classifier_failure_reason(e),
                 error_type=type(e).__name__,
-            )._replace(classifier_input_telemetry=budgeted.telemetry)
+            )._replace(
+                classifier_input_telemetry=budgeted.telemetry,
+                classifier_latency_ms=_elapsed_ms(started),
+            )
 
     def _classifier_failure_outcome(
         self,
@@ -2567,6 +2607,7 @@ class ComplexityRouter(CustomLogger):
             )
         kwargs: Final = request_kwargs if request_kwargs is not None else EMPTY_MAPPING
         pools: Final = self._tier_pools()
+        started: Final = time.perf_counter()
         try:
             context: Final = RoutingContext(
                 raw_messages=raw_messages or (),
@@ -2580,6 +2621,7 @@ class ComplexityRouter(CustomLogger):
             verdict: Final = await asyncio.wait_for(
                 plugin.classify(context), timeout=self.config.classifier_plugin_timeout_ms / 1000
             )
+            latency_ms: Final = _elapsed_ms(started)
         except asyncio.TimeoutError as e:
             return self._classifier_failure_outcome(
                 f"classifier plugin timed out after {self.config.classifier_plugin_timeout_ms}ms",
@@ -2587,7 +2629,7 @@ class ComplexityRouter(CustomLogger):
                 system_prompt,
                 failure_reason="timeout",
                 error_type=type(e).__name__,
-            )
+            )._replace(classifier_latency_ms=_elapsed_ms(started))
         except Exception as e:  # noqa: BLE001 -- an operator hook can fail in arbitrary ways (network, bug); any failure must fall back rather than fail the request
             return self._classifier_failure_outcome(
                 f"classifier plugin failed ({e})",
@@ -2595,18 +2637,18 @@ class ComplexityRouter(CustomLogger):
                 system_prompt,
                 failure_reason=_classifier_failure_reason(e),
                 error_type=type(e).__name__,
-            )
+            )._replace(classifier_latency_ms=_elapsed_ms(started))
         if verdict is None:
             return self._classifier_failure_outcome(
                 "classifier plugin declined to classify", prompt, system_prompt, failure_reason="declined"
-            )
+            )._replace(classifier_latency_ms=latency_ms)
         if not isinstance(verdict, str):
             return self._classifier_failure_outcome(
                 f"classifier plugin returned a non-string verdict of type {type(verdict).__name__}",
                 prompt,
                 system_prompt,
                 failure_reason="invalid_response",
-            )
+            )._replace(classifier_latency_ms=latency_ms)
         tier: Final = self.config.resolve_classified_tier(verdict)
         if tier is None:
             return self._classifier_failure_outcome(
@@ -2614,7 +2656,7 @@ class ComplexityRouter(CustomLogger):
                 prompt,
                 system_prompt,
                 failure_reason="invalid_response",
-            )
+            )._replace(classifier_latency_ms=latency_ms)
         tier_key: Final = _tier_name(tier)
         if not pools.get(tier_key):
             return self._classifier_failure_outcome(
@@ -2622,12 +2664,13 @@ class ComplexityRouter(CustomLogger):
                 prompt,
                 system_prompt,
                 failure_reason="invalid_response",
-            )
+            )._replace(classifier_latency_ms=latency_ms)
         return ClassificationOutcome(
             tier=tier,
             score=None,
             signals=(f"classifier-plugin:{tier_key}",),
             cause="classifier_plugin",
+            classifier_latency_ms=latency_ms,
         )
 
     def _default_model_fallback_outcome(self) -> ClassificationOutcome:
@@ -5095,6 +5138,7 @@ class ComplexityRouter(CustomLogger):
                         conversation_continuing=conversation_continuing,
                         cause=outcome.cause,
                         signals=outcome.signals,
+                        classifier_latency_ms=outcome.classifier_latency_ms,
                         classifier_failure_reason=outcome.classifier_failure_reason,
                         classifier_error_type=outcome.classifier_error_type,
                         escalation_keyword=escalation_keyword,
@@ -5211,6 +5255,7 @@ class ComplexityRouter(CustomLogger):
             escalated=escalated,
             classifier_model=classifier_model,
             classifier_cost=outcome.classifier_cost,
+            classifier_latency_ms=outcome.classifier_latency_ms,
             classifier_failure_reason=outcome.classifier_failure_reason,
             classifier_error_type=outcome.classifier_error_type,
             tier_litellm_params=tier_litellm_params,

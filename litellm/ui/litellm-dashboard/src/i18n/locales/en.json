@@ -15353,6 +15353,7 @@
         "reasoningTokens": "Reasoning Tokens",
         "cost": "Cost",
         "duration": "Duration",
+        "totalSuffix": "total",
         "timeToFirstToken": "Time to First Token",
         "responseCache": "Response Cache",
         "responseCacheTooltip": "Whether this request was served from LiteLLM's response cache (e.g. Redis / in-memory), skipping the LLM provider call entirely. This is separate from provider prompt caching; a Miss here does not mean prompt caching failed.",
@@ -15400,6 +15401,20 @@
       },
       "routing": {
         "title": "Routing",
+        "tabs": {
+          "details": "Details",
+          "timeline": "Timeline"
+        },
+        "decisionTime": "Decision time",
+        "modelResponse": "Model response",
+        "timeline": {
+          "totalRequestTime": "Total request time",
+          "routingDecisionShare": "{{percent}}% of it was the routing decision",
+          "zeroSeconds": "0 s",
+          "decisionSegment": "Decision",
+          "responseSegment": "Response",
+          "barAriaLabel": "Total request time {{total}}: {{decision}} routing decision, {{response}} model response"
+        },
         "tier": "Tier",
         "requestType": "Request type",
         "decidedBy": "Decided by",

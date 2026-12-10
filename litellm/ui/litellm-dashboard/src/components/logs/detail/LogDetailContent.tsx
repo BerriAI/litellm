@@ -32,7 +32,8 @@ import { TruncatedValue } from "./TruncatedValue";
 import { CustomerSection } from "./CustomerSection";
 import { TokenFlow } from "./TokenFlow";
 import { JsonViewer } from "./JsonViewer";
-import { RoutingDecisionCard, type RoutingDecision } from "./RoutingDecisionCard";
+import { RoutingDecisionCard, type RoutingCardView, type RoutingDecision } from "./RoutingDecisionCard";
+import { formatRoutingDuration, resolveRoutingTiming } from "./routingTiming";
 import {
   formatData,
   checkHasMessages,
@@ -53,6 +54,8 @@ export interface LogDetailContentProps {
   isLoadingDetails?: boolean;
   accessToken?: string | null;
   userEmail?: string;
+  fallbackClassifierDurationMs?: number | null;
+  fallbackClassifierModel?: string;
 }
 
 /**
@@ -68,9 +71,27 @@ export function LogDetailContent({
   isLoadingDetails = false,
   accessToken,
   userEmail,
+  fallbackClassifierDurationMs,
+  fallbackClassifierModel,
 }: LogDetailContentProps) {
   const { t } = useTranslation();
+  const [routingViewState, setRoutingViewState] = useState<{ requestId: string; view: RoutingCardView }>({
+    requestId: logEntry.request_id,
+    view: "details",
+  });
+  const routingView: RoutingCardView =
+    routingViewState.requestId === logEntry.request_id ? routingViewState.view : "details";
+  const setRoutingView = (view: RoutingCardView) =>
+    setRoutingViewState({ requestId: logEntry.request_id, view });
+
   const metadata = logEntry.metadata || {};
+  const routingDecision = metadata?.routing_decision as RoutingDecision | undefined;
+  const routingTiming = resolveRoutingTiming({
+    decision: routingDecision,
+    modelDurationMs: logEntry.request_duration_ms,
+    fallbackClassifierDurationMs,
+  });
+  const showTotalDuration = routingView === "timeline" && routingTiming.totalDurationMs !== null;
   const podRouting = metadata.kubernetes_pod_routing;
   const hasError = metadata.status === "failure";
   const errorInfo = hasError ? metadata.error_information : null;
@@ -193,10 +214,21 @@ export function LogDetailContent({
       {isBatchCallType(logEntry.call_type) && <BatchResultsSection logEntry={logEntry} metadata={metadata} />}
 
       {/* Routing */}
-      <RoutingDecisionCard decision={metadata?.routing_decision as RoutingDecision | undefined} />
+      <RoutingDecisionCard
+        decision={routingDecision}
+        modelDurationMs={logEntry.request_duration_ms}
+        fallbackClassifierDurationMs={fallbackClassifierDurationMs}
+        fallbackClassifierModel={fallbackClassifierModel}
+        view={routingView}
+        onViewChange={setRoutingView}
+      />
 
       {/* Metrics */}
-      <MetricsSection logEntry={logEntry} metadata={metadata} />
+      <MetricsSection
+        logEntry={logEntry}
+        metadata={metadata}
+        totalDurationMs={showTotalDuration ? routingTiming.totalDurationMs : null}
+      />
 
       <CustomerSection metadata={metadata} endUser={logEntry.end_user} />
 
@@ -486,7 +518,15 @@ function BatchResultsSection({ logEntry, metadata }: { logEntry: LogEntry; metad
   );
 }
 
-function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: Record<string, any> }) {
+function MetricsSection({
+  logEntry,
+  metadata,
+  totalDurationMs,
+}: {
+  logEntry: LogEntry;
+  metadata: Record<string, any>;
+  totalDurationMs?: number | null;
+}) {
   const { t } = useTranslation();
   const zone = useRequestLogTimeZone();
   const formatTimestamp = (value: string) => moment(value).toISOString(zone === "local");
@@ -543,8 +583,17 @@ function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: 
               ${formatNumberWithCommas(logEntry.spend || 0, 8)}
             </DescriptionItem>
             <DescriptionItem label={t("logs.detail.metrics.duration")}>
-              {logEntry.request_duration_ms != null ? (logEntry.request_duration_ms / 1000).toFixed(3) : "-"}
-              {t("logs.detail.metrics.secondsSuffix")}
+              {totalDurationMs != null ? (
+                <span className="inline-flex items-baseline gap-1.5 tabular-nums">
+                  <span className="font-semibold text-foreground">{formatRoutingDuration(totalDurationMs)}</span>
+                  <span className="text-muted-foreground">{t("logs.detail.metrics.totalSuffix")}</span>
+                </span>
+              ) : (
+                <>
+                  {logEntry.request_duration_ms != null ? (logEntry.request_duration_ms / 1000).toFixed(3) : "-"}
+                  {t("logs.detail.metrics.secondsSuffix")}
+                </>
+              )}
             </DescriptionItem>
             {ttftMs != null && ttftMs > 0 && (
               <DescriptionItem label={t("logs.detail.metrics.timeToFirstToken")}>

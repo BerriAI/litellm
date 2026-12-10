@@ -13,6 +13,7 @@ import { DrawerHeader } from "./DrawerHeader";
 import { SidebarToggle } from "./SidebarToggle";
 import { useKeyboardNavigation } from "./useKeyboardNavigation";
 import { LogDetailContent, GuardrailJumpLink } from "./LogDetailContent";
+import { findSiblingClassifierLog } from "./routingTiming";
 import { sessionSpendLogsCall } from "../../networking";
 import { useQuery } from "@tanstack/react-query";
 import { getSpendString } from "@/utils/dataUtils";
@@ -263,6 +264,12 @@ export function LogDetailsDrawer({
     };
   }, [currentLog, detailsData]);
 
+  const siblingClassifier = useMemo(() => {
+    if (!enrichedLog) return null;
+    const candidates = sessionLogs.length > 0 ? sessionLogs : (allLogs ?? []);
+    return findSiblingClassifierLog(enrichedLog, candidates);
+  }, [enrichedLog, sessionLogs, allLogs]);
+
   const metadata = currentLog?.metadata || {};
 
   // Status display values
@@ -469,6 +476,8 @@ export function LogDetailsDrawer({
                 isLoadingDetails={isLoadingDetails}
                 accessToken={accessToken ?? null}
                 userEmail={logUser?.user_email || readMetaString(metadata, "user_api_key_user_email")}
+                fallbackClassifierDurationMs={siblingClassifier?.durationMs}
+                fallbackClassifierModel={siblingClassifier?.model}
               />
             </div>
           </div>
