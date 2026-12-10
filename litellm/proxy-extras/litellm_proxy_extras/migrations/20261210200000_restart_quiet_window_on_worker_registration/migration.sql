@@ -1,3 +1,5 @@
+SET LOCAL lock_timeout = '10s';
+
 CREATE OR REPLACE FUNCTION litellm_restart_quiet_window_on_worker_registration() RETURNS TRIGGER AS $$
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('litellm_proxy_worker_registration'));
