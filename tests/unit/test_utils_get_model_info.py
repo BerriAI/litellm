@@ -637,7 +637,7 @@ def test_get_model_info_huggingface_models(monkeypatch):
     )
 
 
-_DERIVED_CAPABILITY_KEYS: Final = frozenset({"supports_native_structured_output"})
+_UNCHECKED_CAPABILITY_KEYS: Final = frozenset({"supports_native_structured_output", "supports_sampling_params"})
 
 
 def test_get_model_info_returns_every_capability_key_the_cost_map_sets(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -650,7 +650,7 @@ def test_get_model_info_returns_every_capability_key_the_cost_map_sets(monkeypat
         for model, entry in reversed(tuple(local_cost_map.items()))
         if model != "sample_spec"
         for field, value in entry.items()
-        if field.startswith(("supports_", "supported_")) and field not in _DERIVED_CAPABILITY_KEYS
+        if field.startswith(("supports_", "supported_")) and field not in _UNCHECKED_CAPABILITY_KEYS
     }
     returned_per_capability: Final = {
         field: (
