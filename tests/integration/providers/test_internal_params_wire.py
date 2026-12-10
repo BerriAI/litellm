@@ -548,7 +548,7 @@ API_BASE_CHAT_PROVIDERS: Final = (
     "publicai", "qwen_ai_platform",
     "qwencloud", "reka", "resetdata", "sail", "sambanova", "scaleway", "scx-ai", "snowflake", "synthetic", "tencent",
     "tensormesh",
-    "text-completion-codestral", "text-completion-inception", "text-completion-openai", "together_ai", "v0",
+    "text-completion-codestral", "thegrid", "text-completion-inception", "text-completion-openai", "together_ai", "v0",
     "vercel_ai_gateway", "volcengine", "wandb", "xai", "xiaomi_mimo", "xinference", "zai",
 )  # fmt: skip
 CHAT_ROUTES: Final = MappingProxyType(
