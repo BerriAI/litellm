@@ -2359,10 +2359,22 @@ def test_deployment_day_creates_its_rows_while_the_older_nine_column_key_is_live
 class _KeyMismatchBatch(_FakeBatch):
     """Postgres under the nine column key: a seven column upsert is rejected, a create goes through."""
 
-    async def __aexit__(self, exc_type, exc, tb):
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
         if any(data is not None for _, data in self._queued):
             raise RuntimeError("there is no unique or exclusion constraint matching the ON CONFLICT specification")
         return False
+
+
+class _NineColumnKeyDatabase:
+    def __init__(self) -> None:
+        self.batches: Final = (_KeyMismatchBatch(MagicMock()), _KeyMismatchBatch(MagicMock()))
+        self._unused: Final = iter(self.batches)
+
+    def batch_(self) -> _KeyMismatchBatch:
+        return next(self._unused)
+
+    async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
+        return [{"present": 1}] if "pg_indexes" in sql else []
 
 
 @pytest.mark.asyncio
@@ -2371,15 +2383,11 @@ async def test_a_write_rejected_for_its_key_rechecks_the_live_key_and_lands_on_t
 ):
     from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 
-    async def find_the_wide_key(_client: object) -> tuple[()]:
-        monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", True)
-        return ()
-
     monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", False)
-    monkeypatch.setattr(destructive_migration_runner, "refresh", find_the_wide_key)
-    batches: Final = (_KeyMismatchBatch(MagicMock()), _KeyMismatchBatch(MagicMock()))
+    monkeypatch.setattr(destructive_migration_runner, "_finished", False)
+    monkeypatch.setattr(destructive_migration_runner, "_pending", ())
     prisma: Final = MagicMock()
-    prisma.db.batch_.side_effect = batches
+    prisma.db = _NineColumnKeyDatabase()
     charge: Final = ptu_rollup._PTUCharge(
         team_id="team_x", model_id="m1", model_name="gpt-4o-mini-ptu", flat_cost=240.0
     )
@@ -2389,5 +2397,5 @@ async def test_a_write_rejected_for_its_key_rechecks_the_live_key_and_lands_on_t
     )
 
     assert written is True
-    assert batches[0].created == []
-    assert tuple(row["team_id"] for row in batches[1].created) == ("team_x",)
+    assert prisma.db.batches[0].created == []
+    assert tuple(row["team_id"] for row in prisma.db.batches[1].created) == ("team_x",)
