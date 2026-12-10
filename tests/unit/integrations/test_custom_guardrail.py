@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import pickle
 import threading
+from collections.abc import Awaitable, Callable
 from itertools import chain
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
 from unittest.mock import AsyncMock
@@ -2772,6 +2773,46 @@ def _untimed(entries: list[dict[str, object]]) -> list[dict[str, object]]:
     ]
 
 
+class _TagMapEnforcer(CustomGuardrail):
+    """A second tag-map guardrail. Its apply_guardrail records with no event, its pre_call hook with one."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="tag-map-enforcer", event_hook=Mode(tags={"enforce": "pre_call"}, default="logging_only")
+        )
+
+    @log_guardrail_information
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        return inputs
+
+    @log_guardrail_information
+    async def async_pre_call_hook(self, data: dict, **kwargs):
+        return data
+
+
+def _checked_through_apply_guardrail(enforcer: _TagMapEnforcer, request_data: dict[str, object]) -> Awaitable[object]:
+    return enforcer.apply_guardrail(
+        inputs=GenericGuardrailAPIInputs(texts=["judge prompt"]), request_data=request_data, input_type="request"
+    )
+
+
+def _checked_through_pre_call_hook(enforcer: _TagMapEnforcer, request_data: dict[str, object]) -> Awaitable[object]:
+    return enforcer.async_pre_call_hook(data=request_data)
+
+
+class _TagMapObserverWithAGuardedCall(CustomGuardrail):
+    """Its scan makes a call of its own that another guardrail checks, like a judge whose model call is guarded."""
+
+    def __init__(self, guarded_call: Callable[[], Awaitable[object]]) -> None:
+        super().__init__(guardrail_name="observer-with-a-guarded-call", event_hook=Mode(tags={"audit": "logging_only"}))
+        self.guarded_call = guarded_call
+
+    @log_guardrail_information
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        await self.guarded_call()
+        return inputs
+
+
 class _NativeApplyGuardrail(_InheritedApplyGuardrail):
     use_native_lifecycle_hooks: ClassVar[bool] = True
 
@@ -3007,6 +3048,68 @@ class TestLoggingOnlyApplyGuardrail:
 
         assert [entry["guardrail_mode"] for entry in _guardrail_entries(request_data)] == [
             {"tags": {"enforce": "pre_call"}, "default": "logging_only"}
+        ]
+
+    @pytest.mark.parametrize(
+        ("check", "mode_outside_a_scan"),
+        (
+            pytest.param(
+                _checked_through_apply_guardrail,
+                {"tags": {"enforce": "pre_call"}, "default": "logging_only"},
+                id="no_event_passed",
+            ),
+            pytest.param(_checked_through_pre_call_hook, GuardrailEventHooks.pre_call, id="event_passed"),
+        ),
+    )
+    @pytest.mark.asyncio
+    async def test_another_tag_map_guardrail_recording_during_a_logging_scan_logs_its_own_mode(
+        self,
+        check: Callable[[_TagMapEnforcer, dict[str, object]], Awaitable[object]],
+        mode_outside_a_scan: GuardrailEventHooks | dict[str, object],
+    ) -> None:
+        enforcer: Final = _TagMapEnforcer()
+        guarded_request: Final[dict[str, object]] = {"model": "gpt-5.4-mini", "metadata": {}}
+        observer: Final = _TagMapObserverWithAGuardedCall(lambda: check(enforcer, guarded_request))
+        kwargs, response = _logged_call([{"role": "user", "content": "hello there"}])
+
+        out_kwargs, _ = await observer.async_logging_hook(kwargs, response, CallTypes.acompletion.value)
+
+        observed: Final = out_kwargs["standard_logging_object"]["guardrail_information"]
+        assert [(entry["guardrail_name"], entry["guardrail_mode"]) for entry in observed] == [
+            ("observer-with-a-guarded-call", "logging_only"),
+            ("observer-with-a-guarded-call", "logging_only"),
+        ]
+        assert [entry["guardrail_mode"] for entry in _guardrail_entries(guarded_request)] == [
+            mode_outside_a_scan,
+            mode_outside_a_scan,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_another_tag_map_guardrail_recording_in_a_task_a_logging_scan_spawned_logs_its_own_mode(
+        self,
+    ) -> None:
+        enforcer: Final = _TagMapEnforcer()
+        guarded_request: Final[dict[str, object]] = {"model": "gpt-5.4-mini", "metadata": {}}
+        scan_ended: Final = asyncio.Event()
+        spawned: Final[list[asyncio.Task[None]]] = []
+
+        async def check_once_the_scan_ended() -> None:
+            await scan_ended.wait()
+            await _checked_through_apply_guardrail(enforcer, guarded_request)
+
+        async def spawn_a_check() -> None:
+            spawned.append(asyncio.create_task(check_once_the_scan_ended()))
+
+        observer: Final = _TagMapObserverWithAGuardedCall(spawn_a_check)
+        kwargs, response = _logged_call([{"role": "user", "content": "hello there"}])
+
+        await observer.async_logging_hook(kwargs, response, CallTypes.acompletion.value)
+        scan_ended.set()
+        await asyncio.gather(*spawned)
+
+        assert [entry["guardrail_mode"] for entry in _guardrail_entries(guarded_request)] == [
+            {"tags": {"enforce": "pre_call"}, "default": "logging_only"},
+            {"tags": {"enforce": "pre_call"}, "default": "logging_only"},
         ]
 
     @pytest.mark.asyncio
