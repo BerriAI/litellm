@@ -17089,7 +17089,9 @@ async def _count_request_tokens(
             responses_request,
             completion_target,
         ),
-        count_policy.additional_drop_params,
+        # TODO: generateContent sends what additional_drop_params names, so a Google-format count keeps it until
+        # that inference route drops it too
+        frozenset() if contents is not None else count_policy.additional_drop_params,
     )
     count_tools: Final = None if "tools" in dropped_tools else _COUNT_TOOLS.validate_python(tools)
     capability_request: Final = request.model_copy(

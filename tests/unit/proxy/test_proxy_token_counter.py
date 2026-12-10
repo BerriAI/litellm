@@ -9645,6 +9645,50 @@ async def test_count_routes_leave_out_the_tools_additional_drop_params_drops(
 
 
 @pytest.mark.asyncio
+async def test_google_count_tokens_keeps_the_tools_generate_content_sends_despite_additional_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.google_endpoints.endpoints import google_count_tokens
+
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    body: Final[dict[str, JsonValue]] = {
+        "contents": [{"role": "user", "parts": [{"text": _TOOL_CHOICE_QUESTION}]}],
+        "tools": [
+            {
+                "functionDeclarations": [
+                    {"name": "get_weather", "description": "Get the weather for a city", "parameters": _CITY_SCHEMA}
+                ]
+            }
+        ],
+    }
+
+    async def count_dropping(dropped: str) -> int:
+        monkeypatch.setattr(
+            litellm.proxy.proxy_server,
+            "llm_router",
+            Router(
+                model_list=[
+                    {
+                        "model_name": "no-count-api",
+                        "litellm_params": {
+                            "model": f"groq/{_TOOL_CHOICE_MODEL}",
+                            "api_key": "sk-test",
+                            "additional_drop_params": [dropped],
+                        },
+                    }
+                ]
+            ),
+        )
+        response: Final = await google_count_tokens(
+            _json_request(body, "python-httpx/0.28.1"), "no-count-api", Response(), UserAPIKeyAuth()
+        )
+        assert isinstance(response, dict)
+        return response["totalTokens"]
+
+    assert await count_dropping("tools") == await count_dropping("temperature")
+
+
+@pytest.mark.asyncio
 async def test_utils_token_counter_counts_a_bare_prompt_with_a_tool_choice_like_the_prompt_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
