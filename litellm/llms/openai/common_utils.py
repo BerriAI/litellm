@@ -676,7 +676,7 @@ class BaseOpenAILLM:
         shared_session: Optional["ClientSession"] = None,
         keepalive_timeout: float | None = None,
     ) -> httpx.AsyncClient | None:
-        return cls._get_async_http_client(shared_session, keepalive_timeout=keepalive_timeout)
+        return cls._get_async_http_client(shared_session, keepalive_timeout)
 
     @staticmethod
     def _get_sync_http_client() -> httpx.Client | DefaultHttpxClient | None:
