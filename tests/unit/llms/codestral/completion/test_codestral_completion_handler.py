@@ -22,8 +22,8 @@ def _fim_stream_body(text: str) -> bytes:
 
 
 async def _fim_stream(sync_stream: bool, stream_options: dict[str, bool] | None) -> litellm.TextCompletionStreamWrapper:
-    if sync_stream:
-        response = litellm.text_completion(
+    response: Final = (
+        litellm.text_completion(
             model="text-completion-codestral/codestral-latest",
             prompt="def f(",
             stream=True,
@@ -31,8 +31,8 @@ async def _fim_stream(sync_stream: bool, stream_options: dict[str, bool] | None)
             api_key="codestral-key",
             max_retries=0,
         )
-    else:
-        response = await litellm.atext_completion(
+        if sync_stream
+        else await litellm.atext_completion(
             model="text-completion-codestral/codestral-latest",
             prompt="def f(",
             stream=True,
@@ -40,6 +40,7 @@ async def _fim_stream(sync_stream: bool, stream_options: dict[str, bool] | None)
             api_key="codestral-key",
             max_retries=0,
         )
+    )
     assert isinstance(response, litellm.TextCompletionStreamWrapper)
     return response
 
