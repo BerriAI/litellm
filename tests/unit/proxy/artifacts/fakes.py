@@ -2,6 +2,7 @@
 guarantees and the service relies on: a row cannot name a user or team that does not exist, deleting a user
 removes that user's artifacts and invites, and a read returns an artifact's page only when it asks for it."""
 
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
@@ -37,6 +38,18 @@ def s3_settings(**overrides: object) -> ArtifactSettings:
             **overrides,
         }
     )
+
+
+def ilike(value: object, pattern: str) -> bool:
+    """Postgres ``value ILIKE pattern``: ``_`` and ``%`` stand for other characters unless a backslash precedes them,
+    and NULL matches nothing."""
+    if not isinstance(value, str):
+        return False
+    regex = "".join(
+        re.escape(part[1:]) if part.startswith("\\") else {"_": ".", "%": ".*"}.get(part, re.escape(part))
+        for part in re.split(r"(\\.|_|%)", pattern)
+    )
+    return re.fullmatch(regex, value, re.IGNORECASE | re.DOTALL) is not None
 
 
 def _field_matches(value: object, condition: object) -> bool:
@@ -199,7 +212,8 @@ class FakeUISettings:
 
 class FakeTransaction:
     """A transaction on the same tables. Of the raw queries the service sends, the two that lock a row let the
-    other request land first, and the third says which of these users the inviter may invite."""
+    other request land first, one says which people a name could mean among those the inviter may invite, and
+    the last says which of these users the inviter may invite."""
 
     def __init__(self, artifacts: FakeArtifacts, users: dict[str, dict[str, object]]) -> None:
         self.litellm_artifacttable = artifacts
@@ -211,6 +225,21 @@ class FakeTransaction:
     async def __aexit__(self, *_: object) -> bool:
         return False
 
+    def _matching(self, pattern: str, inviter: str | None, name: str, asker: str, limit: int) -> list[dict]:
+        orgs = set(self.users.get(inviter or "", {}).get("orgs", ()))
+        matched = [
+            {
+                "user_id": user_id,
+                "user_email": user.get("user_email"),
+                "exact": name.casefold() in _handles(user_id, user),
+            }
+            for user_id, user in self.users.items()
+            if user_id != asker
+            and (ilike(user_id, pattern) or ilike(user.get("user_email"), pattern))
+            and (inviter is None or orgs & set(user.get("orgs", ())))
+        ]
+        return sorted(matched, key=lambda row: (not row["exact"], row["user_id"]))[:limit]
+
     async def query_raw(self, query: str, *parameters: object) -> list[dict[str, object]]:
         if "FOR NO KEY UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
@@ -219,6 +248,8 @@ class FakeTransaction:
             await self.litellm_artifacttable.land_the_other_request()
             row = self.litellm_artifacttable.rows.get(parameters[0])
             return [] if row is None else [{"storage_url": row.storage_url, "updated_at": row.updated_at}]
+        if "ILIKE" in query:
+            return self._matching(*parameters)
         user_ids, inviter = parameters
         orgs = set(self.users.get(inviter or "", {}).get("orgs", ()))
         return [
@@ -226,6 +257,10 @@ class FakeTransaction:
             for user_id in user_ids
             if user_id in self.users and (inviter is None or orgs & set(self.users[user_id].get("orgs", ())))
         ]
+
+
+def _handles(user_id: str, user: Mapping[str, object]) -> tuple[str, str]:
+    return user_id.casefold(), str(user.get("user_email") or "").casefold()
 
 
 def fake_prisma(users: Mapping[str, Mapping[str, object]] | None = None) -> SimpleNamespace:

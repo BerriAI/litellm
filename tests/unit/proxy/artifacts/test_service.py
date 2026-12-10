@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from itertools import product
 from types import SimpleNamespace
+from typing import Final
 
 import pytest
 from pydantic import ValidationError
@@ -21,6 +22,7 @@ from litellm.proxy.artifacts.service import (
 )
 from tests.unit.llms.base_llm.files.fake_s3 import fake_s3
 from tests.unit.proxy.artifacts.fakes import (
+    USERS,
     db_settings,
     delete_user,
     fake_prisma,
@@ -32,6 +34,7 @@ from tests.unit.proxy.artifacts.fakes import (
 OWNER = Viewer(user_id="owner", team_ids=frozenset({"team-a", "team-b"}), key_team_id="team-a")
 TEAMMATE = Viewer(user_id="mate", team_ids=frozenset({"team-a"}))
 OUTSIDER = Viewer(user_id="out")
+OWNER_WITHOUT_A_TEAM = Viewer(user_id="owner")
 GUEST = Viewer(user_id="guest")
 ADMIN = Viewer(user_id="root", is_admin=True)
 EVERY_VIEWER = (OWNER, TEAMMATE, OUTSIDER, GUEST, ADMIN, None)
@@ -789,3 +792,354 @@ async def test_revision_checks_accept_the_same_database_millisecond_with_differe
     )
     assert isinstance(shared, Artifact)
     assert datetime.fromisoformat(shared.updated_at) > revision
+
+
+PEOPLE: Final = {
+    **USERS,
+    "alex": {"user_email": "alex@example.com"},
+    "alexa": {"user_email": "alexa@example.com"},
+    "u-7": {"user_email": "Sam.Lee@Example.com"},
+    "no-email": {},
+}
+
+
+async def _share(
+    prisma: SimpleNamespace,
+    artifact_id: str,
+    viewer: Viewer = OWNER,
+    config: ArtifactSettings | None = None,
+    **change: object,
+) -> Artifact | Refused:
+    visibility = change.pop("visibility", None)
+    prepared = await service.prepare_sharing(
+        prisma,
+        config or db_settings(),
+        viewer,
+        artifact_id,
+        visibility=None if visibility is None else service.ArtifactVisibility(visibility),
+        **change,
+    )
+    return prepared if isinstance(prepared, Refused) else await prepared.save()
+
+
+def _invited_ids(prisma: SimpleNamespace, artifact_id: str) -> list[str]:
+    return sorted(share.user_id for share in prisma.db.litellm_artifacttable.rows[artifact_id].shares)
+
+
+@pytest.mark.asyncio
+async def test_adding_a_person_keeps_the_people_already_invited_and_leaves_the_page_and_its_id_alone():
+    prisma = fake_prisma()
+    published = await _publish(prisma, share_with=["guest"])
+
+    shared = await _share(prisma, published.artifact_id, add=["mate@example.com"])
+
+    assert [(person.user_id, person.user_email) for person in shared.shared_with] == [
+        ("guest", "Guest@Example.com"),
+        ("mate", "mate@example.com"),
+    ]
+    assert (shared.artifact_id, shared.visibility, stored_pages(prisma)) == (
+        published.artifact_id,
+        "private",
+        ["<p>v1</p>"],
+    )
+    assert [await _page(prisma, viewer, published.artifact_id) for viewer in (GUEST, TEAMMATE, OUTSIDER)] == [
+        "<p>v1</p>",
+        "<p>v1</p>",
+        None,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_person_closes_the_page_for_them_and_nobody_else():
+    prisma = fake_prisma()
+    published = await _publish(prisma, share_with=["guest", "mate"])
+
+    shared = await _share(prisma, published.artifact_id, remove=["GUEST@example"])
+
+    assert [person.user_id for person in shared.shared_with] == ["mate"]
+    assert [await _page(prisma, viewer, published.artifact_id) for viewer in (GUEST, TEAMMATE)] == [None, "<p>v1</p>"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "meant"),
+    [
+        ("alex", "alex"),
+        ("ALEXA@example.com", "alexa"),
+        ("u-7", "u-7"),
+        ("sam.lee", "u-7"),
+        ("lee@ex", "u-7"),
+        ("no-email", "no-email"),
+        ("  alexa  ", "alexa"),
+    ],
+)
+async def test_a_name_means_whoever_it_equals_or_else_the_one_person_it_is_part_of(name, meant):
+    prisma = fake_prisma(PEOPLE)
+    published = await _publish(prisma)
+
+    shared = await _share(prisma, published.artifact_id, add=[name.strip()])
+
+    assert [person.user_id for person in shared.shared_with] == [meant]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "why"),
+    [
+        (
+            ["ale"],
+            "'ale' matches several people: alex@example.com (user ID alex), alexa@example.com (user ID alexa). "
+            "Use one person's email address or user ID.",
+        ),
+        (["zed"], "'zed' matches nobody you can share with."),
+        (["owner"], "'owner' matches nobody you can share with."),
+        (["%"], "'%' matches nobody you can share with."),
+        (["a_ex"], "'a_ex' matches nobody you can share with."),
+        (["mate", "zed"], "'zed' matches nobody you can share with."),
+        (
+            ["zed", "@example.com"],
+            "'zed' matches nobody you can share with. '@example.com' matches several people: "
+            "alex@example.com (user ID alex), alexa@example.com (user ID alexa), Guest@Example.com (user ID guest), "
+            "mate@example.com (user ID mate), out@example.com (user ID out), and others. "
+            "Use one person's email address or user ID.",
+        ),
+    ],
+)
+async def test_a_name_that_is_not_exactly_one_person_changes_nothing_and_says_who_it_could_be(names, why):
+    prisma = fake_prisma(PEOPLE)
+    published = await _publish(prisma, share_with=["guest"])
+
+    refused = await _share(prisma, published.artifact_id, add=names, visibility="team")
+
+    assert _refusal(refused) == f"Nothing was changed. {why}"
+    row = prisma.db.litellm_artifacttable.rows[published.artifact_id]
+    assert (_invited_ids(prisma, published.artifact_id), row.visibility, row.updated_at) == (
+        ["guest"],
+        "private",
+        datetime.fromisoformat(published.updated_at),
+    )
+
+
+@pytest.mark.asyncio
+async def test_where_organizations_are_kept_apart_a_name_only_ever_means_someone_in_the_inviters_own():
+    users = {
+        "owner": {"orgs": ["org-1"], "user_email": "owner@example.com"},
+        "ann": {"orgs": ["org-1"], "user_email": "ann@example.com"},
+        "andy": {"orgs": ["org-2"], "user_email": "andy@example.com"},
+        "bob": {"orgs": ["org-2"], "user_email": "bob@example.com"},
+    }
+    prisma = fake_prisma(users)
+    published = await _publish(prisma, OWNER_WITHOUT_A_TEAM)
+    _keep_organizations_apart(prisma)
+
+    in_another_organization = await _share(prisma, published.artifact_id, OWNER_WITHOUT_A_TEAM, add=["bob"])
+    by_exact_email = await _share(prisma, published.artifact_id, OWNER_WITHOUT_A_TEAM, add=["bob@example.com"])
+    nobody_at_all = await _share(prisma, published.artifact_id, OWNER_WITHOUT_A_TEAM, add=["nobody"])
+    part_of_two_names = await _share(prisma, published.artifact_id, OWNER_WITHOUT_A_TEAM, add=["an"])
+
+    assert [_refusal(in_another_organization), _refusal(by_exact_email), _refusal(nobody_at_all)] == [
+        "Nothing was changed. 'bob' matches nobody you can share with.",
+        "Nothing was changed. 'bob@example.com' matches nobody you can share with.",
+        "Nothing was changed. 'nobody' matches nobody you can share with.",
+    ]
+    assert [person.user_id for person in part_of_two_names.shared_with] == ["ann"]
+
+
+@pytest.mark.asyncio
+async def test_where_organizations_mix_a_name_can_mean_anyone_on_the_gateway():
+    users = {"owner": {"orgs": ["org-1"]}, "bob": {"orgs": ["org-2"], "user_email": "bob@example.com"}}
+    prisma = fake_prisma(users)
+    published = await _publish(prisma, OWNER_WITHOUT_A_TEAM)
+
+    shared = await _share(prisma, published.artifact_id, OWNER_WITHOUT_A_TEAM, add=["bob"])
+
+    assert [person.user_id for person in shared.shared_with] == ["bob"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "why"),
+    [
+        (["out"], "'out' is not someone this page is shared with."),
+        (
+            ["@example.com"],
+            "'@example.com' matches several people: Guest@Example.com (user ID guest), mate@example.com (user ID mate). "
+            "Use one person's email address or user ID.",
+        ),
+    ],
+)
+async def test_removing_a_name_that_is_not_exactly_one_invited_person_changes_nothing(names, why):
+    prisma = fake_prisma()
+    published = await _publish(prisma, share_with=["guest", "mate"])
+
+    refused = await _share(prisma, published.artifact_id, remove=names, add=["out"])
+
+    assert _refusal(refused) == f"Nothing was changed. {why}"
+    assert _invited_ids(prisma, published.artifact_id) == ["guest", "mate"]
+
+
+@pytest.mark.asyncio
+async def test_a_person_cannot_be_added_and_removed_in_one_change_and_is_invited_once_however_often_named():
+    prisma = fake_prisma()
+    published = await _publish(prisma, share_with=["guest"])
+
+    both_ways = await _share(prisma, published.artifact_id, add=["mate"], remove=["guest", "mate@example.com"])
+    still_there = _invited_ids(prisma, published.artifact_id)
+    twice = await _share(prisma, published.artifact_id, add=["mate", "mate@example.com", "guest"])
+
+    assert (_refusal(both_ways), still_there) == (
+        "Nothing was changed. 'mate@example.com' is not someone this page is shared with.",
+        ["guest"],
+    )
+    assert [person.user_id for person in twice.shared_with] == ["guest", "mate"]
+
+
+@pytest.mark.asyncio
+async def test_swapping_one_invited_person_for_another_in_one_change():
+    prisma = fake_prisma()
+    published = await _publish(prisma, share_with=["guest"])
+
+    swapped = await _share(prisma, published.artifact_id, add=["mate"], remove=["guest"])
+    back_in_one_call = await _share(prisma, published.artifact_id, add=["guest"], remove=["guest"])
+
+    assert [person.user_id for person in swapped.shared_with] == ["mate"]
+    assert _refusal(back_in_one_call) == "Nothing was changed. 'guest' is not someone this page is shared with."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("viewer", [GUEST, TEAMMATE, OUTSIDER], ids=["invited", "on the team", "a stranger"])
+async def test_someone_who_can_only_open_a_page_cannot_share_it_onward(viewer):
+    prisma = fake_prisma()
+    published = await _publish(prisma, visibility="team", share_with=["guest"])
+
+    refused = await _share(prisma, published.artifact_id, viewer, add=["out"], visibility="everyone")
+
+    assert _refusal(refused) == "Artifact not found"
+    assert (_invited_ids(prisma, published.artifact_id), await _page(prisma, OUTSIDER, published.artifact_id)) == (
+        ["guest"],
+        None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_two_people_added_at_the_same_moment_are_both_invited():
+    prisma = fake_prisma()
+    published = await _publish(prisma)
+    first = await service.prepare_sharing(prisma, db_settings(), OWNER, published.artifact_id, add=["mate"])
+
+    async def the_other_change_lands() -> None:
+        await _share(prisma, published.artifact_id, add=["guest"])
+
+    prisma.db.litellm_artifacttable.before_write = the_other_change_lands
+    saved = await first.save()
+
+    assert sorted(person.user_id for person in saved.shared_with) == ["guest", "mate"]
+    assert _invited_ids(prisma, published.artifact_id) == ["guest", "mate"]
+
+
+@pytest.mark.asyncio
+async def test_a_person_removed_by_another_change_at_the_same_moment_stays_removed():
+    prisma = fake_prisma()
+    published = await _publish(prisma, share_with=["guest"])
+    adding = await service.prepare_sharing(prisma, db_settings(), OWNER, published.artifact_id, add=["mate"])
+
+    async def guest_is_removed() -> None:
+        await _share(prisma, published.artifact_id, remove=["guest"])
+
+    prisma.db.litellm_artifacttable.before_write = guest_is_removed
+    await adding.save()
+
+    assert _invited_ids(prisma, published.artifact_id) == ["mate"]
+
+
+@pytest.mark.asyncio
+async def test_an_artifact_holds_no_more_invites_than_the_limit_even_when_two_changes_race(monkeypatch):
+    monkeypatch.setattr(service, "MAX_SHARE_RECIPIENTS", 2)
+    prisma = fake_prisma()
+    published = await _publish(prisma, share_with=["guest"])
+    racing = await service.prepare_sharing(prisma, db_settings(), OWNER, published.artifact_id, add=["mate"])
+
+    async def the_last_place_is_taken() -> None:
+        await _share(prisma, published.artifact_id, add=["out"])
+
+    prisma.db.litellm_artifacttable.before_write = the_last_place_is_taken
+    lost_the_race = await racing.save()
+    over_the_limit = await _share(prisma, published.artifact_id, add=["mate"])
+    making_room = await _share(prisma, published.artifact_id, add=["mate"], remove=["out"])
+
+    assert [_refusal(lost_the_race), _refusal(over_the_limit)] == [service._TOO_MANY_RECIPIENTS.reason] * 2
+    assert [person.user_id for person in making_room.shared_with] == ["guest", "mate"]
+
+
+@pytest.mark.asyncio
+async def test_a_sharing_change_can_set_the_audience_under_the_rules_a_dashboard_save_follows():
+    prisma = fake_prisma()
+    published = await _publish(prisma)
+    personal = await _publish(prisma, OUTSIDER, title="personal")
+
+    to_team = await _share(prisma, published.artifact_id, visibility="team", add=["guest"])
+    no_team = await _share(prisma, personal.artifact_id, OUTSIDER, visibility="team")
+    no_public_links = await _share(prisma, published.artifact_id, visibility="public")
+    to_everyone = await _share(prisma, published.artifact_id, visibility="everyone")
+    _keep_organizations_apart(prisma)
+    closed = await _share(prisma, personal.artifact_id, OUTSIDER, visibility="everyone")
+    resent_unchanged = await _share(prisma, published.artifact_id, visibility="everyone", remove=["guest"])
+
+    assert (to_team.visibility, [person.user_id for person in to_team.shared_with]) == ("team", ["guest"])
+    assert [_refusal(no_team), _refusal(no_public_links)] == [
+        "Team sharing needs an artifact published with a key that belongs to a team",
+        "Public links are disabled on this gateway",
+    ]
+    assert (to_everyone.visibility, _refusal(closed).startswith("This gateway keeps its organizations separate")) == (
+        "everyone",
+        True,
+    )
+    assert (resent_unchanged.visibility, resent_unchanged.shared_with) == ("everyone", ())
+
+
+@pytest.mark.asyncio
+async def test_a_change_prepared_before_the_artifact_or_an_invited_user_was_deleted_is_refused_and_writes_nothing():
+    prisma = fake_prisma()
+    kept = await _publish(prisma, share_with=["guest"])
+    gone = await _publish(prisma, title="gone")
+    for_a_deleted_user = await service.prepare_sharing(prisma, db_settings(), OWNER, kept.artifact_id, add=["mate"])
+    for_a_deleted_page = await service.prepare_sharing(prisma, db_settings(), OWNER, gone.artifact_id, add=["out"])
+
+    delete_user(prisma, "mate")
+    await service.delete(prisma, db_settings(), OWNER, gone.artifact_id)
+
+    assert [_refusal(await for_a_deleted_user.save()), _refusal(await for_a_deleted_page.save())] == [
+        "The owner, the team or an invited user no longer exists. Check them and try again.",
+        "Artifact not found",
+    ]
+    assert _invited_ids(prisma, kept.artifact_id) == ["guest"]
+
+
+@pytest.mark.asyncio
+async def test_a_sharing_change_is_a_new_revision_so_a_dashboard_save_made_from_the_old_one_is_refused():
+    prisma = fake_prisma()
+    published = await _publish(prisma, share_with=["guest"])
+    prepared = await service.prepare_sharing(prisma, db_settings(), OWNER, published.artifact_id, add=["mate"])
+
+    changed = await prepared.save()
+    stale = await service.update_sharing(
+        prisma,
+        db_settings(),
+        OWNER,
+        published.artifact_id,
+        ArtifactSharingUpdate(share_with=("out",), expected_updated_at=datetime.fromisoformat(published.updated_at)),
+    )
+
+    assert prepared.artifact == changed
+    assert datetime.fromisoformat(changed.updated_at) > datetime.fromisoformat(published.updated_at)
+    assert (stale, _invited_ids(prisma, published.artifact_id)) == (service.STALE_ARTIFACT, ["guest", "mate"])
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_admin_can_change_the_sharing_of_someone_elses_artifact_by_name():
+    prisma = fake_prisma()
+    published = await _publish(prisma)
+
+    shared = await _share(prisma, published.artifact_id, ADMIN, add=["guest@example.com"])
+
+    assert ([person.user_id for person in shared.shared_with], shared.owner_user_id) == (["guest"], "owner")
