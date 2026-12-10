@@ -1287,8 +1287,8 @@ class PrismaManager:
     def _apply_memory_key_scope_indexes() -> None:
         """Create the partial unique indexes for `LiteLLM_MemoryTable.key` after `prisma db push`."""
         from litellm_proxy_extras.prisma_toolchain import (
-            prisma_command_timeout,
-            run_prisma,
+            prisma_command_timeout,  # pyright: ignore[reportUnknownVariableType]  # litellm-proxy-extras is an optional install
+            run_prisma,  # pyright: ignore[reportUnknownVariableType]  # litellm-proxy-extras is an optional install
         )
 
         migration: Final = (
