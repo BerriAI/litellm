@@ -29,3 +29,18 @@ def test_lite_keeps_an_sdk_that_was_already_imported(
     assert "LiteLLM Proxy CLI - Manage your LiteLLM proxy server" in capsys.readouterr().out
     assert sys.modules["litellm"] is litellm
     assert litellm.success_callback == ["kept"]
+
+
+def test_project_scripts_resolve_against_shipped_litellm_cli_package() -> None:
+    import importlib
+
+    pyproject: Final = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
+    assert "litellm_cli" in pyproject["tool"]["maturin"]["python-packages"]
+
+    scripts: Final = pyproject["project"]["scripts"]
+    assert scripts
+    for name, target in scripts.items():
+        module_name, _, attr = target.partition(":")
+        assert module_name == "litellm_cli.main", name
+        module = importlib.import_module(module_name)
+        assert callable(getattr(module, attr)), target
