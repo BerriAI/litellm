@@ -18996,6 +18996,13 @@ def test_integration_names_stay_importable_from_litellm_logging(name: str, modul
     assert getattr(logging_module, name) is getattr(importlib.import_module(module_name), name)
 
 
+@pytest.mark.parametrize("name", sorted(litellm_logging._LAZY_INTEGRATION_MODULES))
+def test_every_integration_loaded_on_first_use_imports_and_defines_its_name(name: str) -> None:
+    module: Final = importlib.import_module(litellm_logging._LAZY_INTEGRATION_MODULES[name])
+
+    assert getattr(litellm_logging, name) is getattr(module, name)
+
+
 def test_litellm_logging_still_rejects_unknown_attributes() -> None:
     from litellm.litellm_core_utils import litellm_logging as logging_module
 
