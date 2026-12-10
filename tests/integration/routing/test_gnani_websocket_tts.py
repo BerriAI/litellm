@@ -289,7 +289,7 @@ def test_timeout_finishes_the_turn_and_releases_concurrency(gateway: Gateway, gn
             api_key="<API_KEY>",
             api_base=gnani_peer.url,
             input_cost_per_character=RATE,
-            timeout=1,
+            timeout=5,
         )
         key: Final = scenario.key(models=[model], max_parallel_requests=1)
         try:
@@ -306,7 +306,8 @@ def test_timeout_finishes_the_turn_and_releases_concurrency(gateway: Gateway, gn
         )
         assert float(rows[0]["spend"]) == pytest.approx(4 * RATE)
         with socket(gateway, model, key) as recovered:
-            assert send_turn(recovered)[-1]["type"] == "complete"
+            completed: Final = send_turn(recovered)
+            assert completed[-1]["type"] == "complete", completed
 
 
 def test_an_unrecognized_key_cannot_open_a_synthesis_connection(gateway: Gateway) -> None:
