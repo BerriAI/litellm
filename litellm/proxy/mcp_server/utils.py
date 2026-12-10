@@ -1079,6 +1079,16 @@ def upstream_credential_headers(header_names: Iterable[str]) -> frozenset[str]:
     )
 
 
+def mcp_headers_without_upstream_credentials(raw_headers: Mapping[str, str] | None) -> Mapping[str, str]:
+    """The MCP request's client headers minus those that carry an upstream MCP credential, for
+    reading the caller's session and trace controls: a credential header named like a session
+    header must never be recorded as the session."""
+    if not raw_headers:
+        return {}
+    excluded: Final = upstream_credential_headers(raw_headers.keys())
+    return {name: value for name, value in raw_headers.items() if name.lower() not in excluded}
+
+
 def build_synthetic_mcp_request(
     *,
     path: str,

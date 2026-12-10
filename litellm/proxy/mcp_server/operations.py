@@ -176,6 +176,7 @@ from litellm.proxy.mcp_server.utils import (
     iter_known_server_prefixes,
     logging_safe_mcp_headers,
     match_known_tool_name,
+    mcp_headers_without_upstream_credentials,
     normalize_server_name,
     split_server_prefix_from_name,
     strip_known_server_prefix,
@@ -1457,10 +1458,11 @@ async def _get_tools_from_mcp_servers(
         # This is intentionally minimal: only async_success_handler / post_call_failure_hook
         rules_obj: Final = Rules()
         list_tools_call_id: Final = str(uuid.uuid4())
-        caller_session_id: Final = get_session_id_from_headers(raw_headers)
+        context_headers: Final = mcp_headers_without_upstream_credentials(raw_headers)
+        caller_session_id: Final = get_session_id_from_headers(context_headers)
         effective_litellm_trace_id: Final = (
             litellm_trace_id
-            or get_chain_id_from_headers(raw_headers)
+            or get_chain_id_from_headers(dict(context_headers))
             or (list_tools_call_id if caller_session_id else None)
         )
         spend_logs_metadata: Final[dict[str, object]] = {
@@ -4065,8 +4067,9 @@ async def _execute_mcp_server_tool_call(
             return virtual_tool_result
 
         body_data: Final = {"name": params.name, "arguments": params.arguments}
-        chain_id: Final = get_chain_id_from_headers(raw_headers)
-        caller_session_id: Final = get_session_id_from_headers(raw_headers)
+        context_headers: Final = mcp_headers_without_upstream_credentials(raw_headers)
+        chain_id: Final = get_chain_id_from_headers(dict(context_headers))
+        caller_session_id: Final = get_session_id_from_headers(context_headers)
         if chain_id:
             body_data["litellm_trace_id"] = chain_id
             body_data["litellm_session_id"] = chain_id

@@ -104,6 +104,7 @@ from litellm.proxy.mcp_server.utils import (
     LITELLM_MCP_SERVER_NAME,
     LITELLM_MCP_SERVER_VERSION,
     asgi_scope_fields,
+    mcp_headers_without_upstream_credentials,
     merge_mcp_headers,
     string_field,
 )
@@ -403,7 +404,7 @@ def _otel_publish_transport_span_on_scope(
         span: Final = request_root_span()
     except ImportError:
         return
-    stamp_caller_trace_controls_on_request_span(raw_headers)
+    stamp_caller_trace_controls_on_request_span(mcp_headers_without_upstream_credentials(raw_headers))
     if span is not None:
         scope[_MCP_TRANSPORT_SPAN_SCOPE_KEY] = span
 
