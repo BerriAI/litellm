@@ -3,7 +3,7 @@ import json
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain, groupby
+from itertools import chain, groupby, repeat
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -948,11 +948,12 @@ def _numbered(item: _StreamItem, number: int | None) -> _StreamItem:
 def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamItem], ...]:
     """The items with each delta and stop right after the start of its block, each beside the position of its block.
 
-    A delta or stop sorts after the block at the list position its ``index`` names, as both Anthropic SDKs apply it,
-    while the input it streams is of the block started at that ``index``. A stream that starts an index twice gets
-    its blocks numbered in the order they start, and there a delta is of the block that last started at its ``index``
-    before it and the n-th stop at an ``index`` stops the n-th block started there, unless the stream sends an event
-    at an index no block started at, which shows it numbers blocks by list position.
+    A delta or stop is of the block at the list position its ``index`` names, as both Anthropic SDKs apply it. In a
+    stream that starts an index twice, a delta is of the block that last started at its ``index`` before it and the
+    n-th stop at an ``index`` stops the n-th block started there, unless the stream sends an event at an index no
+    block started at, which shows it numbers blocks by list position. When every delta and stop is of a block started
+    before it, the blocks are numbered in the order they start. Otherwise every item keeps its ``index``, and the
+    block beside it is the first one started at that ``index``.
     """
     starts: Final = tuple(position for position, item in enumerate(items) if _event_type(item) == "content_block_start")
     starts_by_index: Final = _positions_by_block(items, "content_block_start")
@@ -985,15 +986,20 @@ def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamIte
         ((_block_order_key(block_start, position, item), item) for position, item in enumerate(items)),
         key=lambda keyed: keyed[0],
     )
-    if not restarts_an_index:
-        return tuple((started_at_its_index(position, item), item) for (_, _, position), item in ordered)
     block_numbers: Final = MappingProxyType({start: number for number, start in enumerate(starts)})
-    return tuple((block, _numbered(item, block_numbers.get(block))) for (block, _, _), item in ordered)
+    if all(block in block_numbers for (block, _, _), item in ordered if _event_type(item) in _BLOCK_EVENT_TYPES):
+        return tuple((block, _numbered(item, block_numbers.get(block))) for (block, _, _), item in ordered)
+    return tuple((started_at_its_index(position, item), item) for (_, _, position), item in ordered)
 
 
 def _with_every_block_stopped(events: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
     """The events plus a stop for each unstopped block, since assembly records a hosted call only at its stop."""
-    return (*events, *({"type": "content_block_stop", "index": index} for index in _unfinished_blocks(events)))
+    stops: Final = _positions_by_block(events, "content_block_stop")
+    unstopped: Final = chain.from_iterable(
+        repeat(index, len(index_starts) - len(stops.get(index, ())))
+        for index, index_starts in _positions_by_block(events, "content_block_start").items()
+    )
+    return (*events, *({"type": "content_block_stop", "index": index} for index in unstopped))
 
 
 def _as_the_sdks_apply(item: _StreamItem) -> _StreamItem:
@@ -1025,10 +1031,10 @@ def anthropic_sse_frames_as_read(all_chunks: Sequence[object]) -> tuple[bytes, .
     """The stream as assembly reads it, one ``event:`` and one ``data:`` line a frame, each block's events together.
 
     Every field the upstream sent stays except a ``__json_buf`` the TypeScript SDK would read as tool input, and a
-    frame no client applies, like an unknown event or ``[DONE]``, stays as sent. A stream that starts an index twice
-    gets its blocks numbered 0, 1, 2 and so on in the order they start. A stream an upstream ``error`` event ended
-    keeps what assembly reads through the failure and then ends with that error, as ``anthropic_sse_error_events``
-    gives it.
+    frame no client applies, like an unknown event or ``[DONE]``, stays as sent. When every delta and stop is of a
+    block started before it, the blocks are numbered 0, 1, 2 and so on in the order they start. A stream an upstream
+    ``error`` event ended keeps what assembly reads through the failure and then ends with that error, as
+    ``anthropic_sse_error_events`` gives it.
     """
     sse_stream: Final = _joined_sse_stream(all_chunks)
     if sse_stream is None:
