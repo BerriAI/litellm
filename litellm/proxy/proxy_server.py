@@ -1728,7 +1728,7 @@ async def close_shared_aiohttp_sessions() -> None:
         try:
             await session.close()
             verbose_proxy_logger.info("SESSION REUSE: Closed shared aiohttp session (ID: %s)", id(session))
-        except (OSError, RuntimeError) as e:
+        except Exception as e:
             verbose_proxy_logger.error("Error closing shared aiohttp session: %s", e)
 
 
