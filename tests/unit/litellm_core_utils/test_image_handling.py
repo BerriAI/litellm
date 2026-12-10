@@ -1012,6 +1012,22 @@ async def test_a_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_
     assert peak < 5 * limit
 
 
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize(
+    ("encoding", "compress"),
+    (("gzip", gzip.compress), ("deflate", zlib.compress), ("deflate", _raw_deflate)),
+)
+async def test_a_download_with_a_byte_limit_decodes_a_compressed_body_sent_one_byte_at_a_time(
+    monkeypatch, mode, encoding, compress
+):
+    body: Final = compress(PNG_BODY)
+    url, _ = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (body[i : i + 1] for i in range(len(body))))
+
+    assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
 def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(monkeypatch):
     dripping: Final = Response(200, content=_drip(PNG_BODY, 0.05), headers={"content-type": "image/png"})
     links, _ = _serve_png_links(monkeypatch, dripping, f"http://img.example/{uuid.uuid4()}.png")
