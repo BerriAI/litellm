@@ -6,6 +6,7 @@ from typing import Final
 
 import httpx
 import pytest
+import time_machine
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
@@ -576,11 +577,54 @@ def test_approval_rechecks_the_inherited_team_member_cap() -> None:
     assert http.get(REQUESTS).json()["data"][0]["status"] == "pending_review"
 
 
+@time_machine.travel(datetime(2026, 12, 10, tzinfo=timezone.utc))
+def test_team_member_requests_use_base_cap_without_rollover_or_temporary_increases() -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    asyncio.run(
+        database.litellm_budgettable.create(
+            data={
+                "budget_id": "member-budget",
+                "max_budget": 10,
+                "rollover_max_budget": 100,
+                "budget_duration": "30d",
+                "temp_budget_increase": 20,
+                "temp_budget_expiry": datetime(2027, 1, 1, tzinfo=timezone.utc),
+            }
+        )
+    )
+    asyncio.run(
+        database.litellm_teammembership.create(
+            data={
+                "user_id": "member",
+                "team_id": "target",
+                "budget_id": "member-budget",
+                "rollover_credit": 30,
+                "spend": 9,
+            }
+        )
+    )
+
+    submitted: Final = _file(http, "team_member", "target:member")
+    path: Final = _request_path(submitted)
+    assert submitted.json()["current_max_budget"] == 10
+    assert http.get(REQUESTS).json()["data"][0]["current_max_budget"] == 10
+    approved: Final = http.post(f"{path}/approve")
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["current_max_budget"] == 25
+
+
 def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pytest.MonkeyPatch) -> None:
     database: Final = BudgetRequestDatabase()
     http, app = _endpoint_client(database)
     _entity(database, "team", "team-1")
-    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "default", "max_budget": 100}))
+    policy: Final = {
+        "budget_duration": "30d",
+        "budget_reset_at": datetime(2027, 1, 1, tzinfo=timezone.utc),
+        "rpm_limit": 60,
+        "tpm_limit": 5000,
+    }
+    asyncio.run(database.litellm_budgettable.create(data={"budget_id": "default", "max_budget": 100, **policy}))
     asyncio.run(
         database.litellm_teamtable.update(
             where={"team_id": "team-1"}, data={"metadata": {"team_member_budget_id": "default"}}
@@ -604,7 +648,9 @@ def test_team_member_budget_increase_approve_and_lens_insights(monkeypatch: pyte
     assert (approved.json()["current_max_budget"], approved.json()["current_spend"]) == (175.0, 90.0)
     membership_row: Final = database.litellm_teammembership.rows["member-1"].model_dump()
     linked_budget_id: Final = _STRING.validate_python(membership_row["budget_id"])
-    assert database.litellm_budgettable.rows[linked_budget_id].model_dump()["max_budget"] == 175.0
+    dedicated: Final = database.litellm_budgettable.rows[linked_budget_id].model_dump()
+    assert dedicated["max_budget"] == 175.0
+    assert {field: dedicated[field] for field in policy} == policy
     assert database.litellm_budgettable.rows["default"].model_dump()["max_budget"] == 100.0
 
     monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example")

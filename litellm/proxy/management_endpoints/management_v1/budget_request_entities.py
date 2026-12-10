@@ -1,6 +1,5 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
 from itertools import chain
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from uuid import uuid4
@@ -8,15 +7,11 @@ from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-from litellm.models.budget import LiteLLM_BudgetTable
-from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import resolve_effective_team_member_budget
 from litellm.proxy.db.db_span import db_span
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.prisma_protocols import TableActions, TransactionDatabase
 from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.utils import get_utc_datetime
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
@@ -47,7 +42,6 @@ class EntityRow(BaseModel):
     team_alias: str | None = None
     organization_id: str | None = None
     metadata: Mapping[str, object] | None = None
-    rollover_credit: float | None = None
 
 
 class _TeamMembershipRepository(PrismaTableRepository[object]):
@@ -149,12 +143,14 @@ class Entity:
                 await db.query_first(
                     'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id = $1 FOR UPDATE', linked_id
                 )
-        figures: Final = await _current_budget_figures(db, ((self, row),))
-        require_budget_increase(figures[self][0], maximum)
+        caps: Final = await _load_base_caps(db, ((self, row),))
+        current, source_id = caps[self]
+        require_budget_increase(current, maximum)
         if self.type == "organization" and linked_id is None:
             raise HTTPException(409, "Organization does not have a linked budget")
-        if linked_id is not None:
-            budget_id: Final = await _copy_budget(db, linked_id, maximum, actor)
+        copy_id: Final = linked_id if linked_id is not None else source_id
+        if copy_id is not None:
+            budget_id: Final = await _copy_budget(db, copy_id, maximum, actor)
             await _update_entity(table, self._budget_update_where(where, row), {"budget_id": budget_id})
         elif self.type == "team_member":
             created_id: Final = str(uuid4())
@@ -182,13 +178,13 @@ def _cap_budget_id(entity_type: EntityType, row: EntityRow) -> str | None:
     return None
 
 
-async def _load_budgets(db: "PrismaTransaction", budget_ids: frozenset[str]) -> Mapping[str, LiteLLM_BudgetTable]:
+async def _load_budget_caps(db: "PrismaTransaction", budget_ids: frozenset[str]) -> Mapping[str, float | None]:
     if not budget_ids:
         return {}
     rows: Final = await db.litellm_budgettable.find_many(
         where={"budget_id": {"in": sorted(budget_ids)}}  # bounded-ok: callers bound requests to page_size <= 200
     )
-    return {budget.budget_id: LiteLLM_BudgetTable.model_validate(budget, from_attributes=True) for budget in rows}
+    return {budget.budget_id: budget.max_budget for budget in rows}
 
 
 async def _load_entity_rows(
@@ -229,22 +225,23 @@ async def load_current_budget_figures(
     )
     batches: Final = tuple([await _load_entity_rows(db, entity_type, ids) for entity_type, ids in groups if ids])
     rows: Final = tuple(chain.from_iterable((*batches, await _load_membership_rows(db, entities))))
-    return await _current_budget_figures(db, rows)
+    caps: Final = await _load_base_caps(db, rows)
+    return {entity: (caps[entity][0], row.spend) for entity, row in rows}
 
 
-async def _current_budget_figures(
+async def _load_base_caps(
     db: "PrismaTransaction", rows: tuple[tuple[Entity, EntityRow], ...]
-) -> Mapping[Entity, tuple[float | None, float]]:
+) -> Mapping[Entity, tuple[float | None, str | None]]:
     linked_ids: Final = frozenset(
         budget_id for entity, row in rows if (budget_id := _cap_budget_id(entity.type, row)) is not None
     )
-    linked: Final = await _load_budgets(db, linked_ids)
+    linked: Final = await _load_budget_caps(db, linked_ids)
     inherited_team_ids: Final = frozenset(
         row.team_id
         for entity, row in rows
         if entity.type == "team_member"
         and row.team_id is not None
-        and (row.budget_id is None or row.budget_id not in linked or linked[row.budget_id].max_budget is None)
+        and (row.budget_id is None or linked.get(row.budget_id) is None)
     )
     teams: Final = await _load_entity_rows(db, "team", inherited_team_ids) if inherited_team_ids else ()
     default_ids: Final = {
@@ -252,39 +249,23 @@ async def _current_budget_figures(
         for entity, team in teams
         if isinstance(default_id := (team.metadata or {}).get("team_member_budget_id"), str)
     }
-    budgets: Final = {**linked, **await _load_budgets(db, frozenset(default_ids.values()) - linked_ids)}
-    now: Final = get_utc_datetime()
-    return {
-        entity: (_effective_cap(entity.type, row, budgets, default_ids.get(row.team_id or ""), now), row.spend)
-        for entity, row in rows
-    }
+    budgets: Final = {**linked, **await _load_budget_caps(db, frozenset(default_ids.values()) - linked_ids)}
+    return {entity: _base_cap(entity.type, row, budgets, default_ids.get(row.team_id or "")) for entity, row in rows}
 
 
-def _effective_cap(
+def _base_cap(
     entity_type: EntityType,
     row: EntityRow,
-    budgets: Mapping[str, LiteLLM_BudgetTable],
+    budgets: Mapping[str, float | None],
     default_id: str | None,
-    now: datetime,
-) -> float | None:
+) -> tuple[float | None, str | None]:
     budget_id: Final = _cap_budget_id(entity_type, row)
     budget: Final = budgets.get(budget_id) if budget_id is not None else None
-    if entity_type == "organization":
-        return budget.max_budget if budget is not None else None
-    if entity_type != "team_member":
-        return row.max_budget if budget_id is None else budget.max_budget if budget is not None else None
-    membership: Final = LiteLLM_TeamMembership(
-        user_id=row.user_id or "",
-        team_id=row.team_id or "",
-        rollover_credit=row.rollover_credit,
-        litellm_budget_table=budget,
-    )
-    return resolve_effective_team_member_budget(
-        member_budget=budget,
-        team_default_budget=budgets.get(default_id) if default_id is not None else None,
-        now=now,
-        membership=membership,
-    )
+    if entity_type == "team_member" and budget is None and default_id is not None:
+        return budgets.get(default_id), default_id if default_id in budgets else None
+    if entity_type in ("organization", "team_member") or budget_id is not None:
+        return budget, budget_id
+    return row.max_budget, None
 
 
 async def _update_entity(table: TableActions[object], where: Mapping[str, object], data: Mapping[str, object]) -> None:
