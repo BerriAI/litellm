@@ -2021,6 +2021,20 @@ def test_needs_parameters_json_schema(parameters: Mapping[str, JsonValue], expec
     assert needs_parameters_json_schema(parameters) is expected
 
 
+@pytest.mark.parametrize("items", [True, False])
+def test_parameters_json_schema_for_preserves_boolean_items(items: bool) -> None:
+    schema: Final = {"type": "object", "properties": {"values": {"type": "array", "items": items}}}
+    assert parameters_json_schema_for(schema) == schema
+
+
+def test_parameters_json_schema_for_ignores_boolean_items_in_default() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"value": {"type": "object", "default": {"items": False}}},
+    }
+    assert parameters_json_schema_for(schema) is None
+
+
 def _missing_root_ref(size: int) -> Mapping[str, JsonValue]:
     return {"$ref": "#/$defs/" + "m" * size, "$defs": {f"d{i}": {} for i in range(size // 16)}}
 
