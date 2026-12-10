@@ -9,6 +9,8 @@ const FORM_PARAMS = new Set([
   "max_retries",
   "timeout",
   "stream_timeout",
+  "weight",
+  "order",
   "model",
   "input_cost_per_token",
   "output_cost_per_token",
@@ -35,3 +37,21 @@ export const parseModelExtraParams = (value: string | undefined): Record<string,
     return null;
   }
 };
+
+type RoutingParam = "weight" | "order";
+type RoutingParamValue = string | number | null | undefined;
+
+const numericRoutingParam = (value: unknown): number | null =>
+  value === undefined || value === null || value === "" ? null : Number(value);
+
+// Only changed routing params are sent, so an untouched save never clears a stored value.
+// A changed-but-empty value sends null, which the backend treats as an explicit clear.
+export const changedRoutingParams = (
+  values: Partial<Record<RoutingParam, RoutingParamValue>>,
+  stored: Record<string, unknown>,
+): Partial<Record<RoutingParam, number | null>> =>
+  Object.fromEntries(
+    (["weight", "order"] as const)
+      .filter((key) => numericRoutingParam(values[key]) !== numericRoutingParam(stored[key]))
+      .map((key) => [key, numericRoutingParam(values[key])]),
+  );
