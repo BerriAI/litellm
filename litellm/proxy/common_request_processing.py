@@ -439,6 +439,25 @@ def _deferred_stream_logging_is_armed(request_data: dict) -> bool:
     )
 
 
+async def _release_parked_dispatch(
+    parked: tuple[object, ...], log_success: Callable[[object, object], Awaitable[None]]
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    match parked:
+        case (BilledRoundsDispatch() as billed,):
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=billed.dispatch)
+        case (logging_coroutine,) if asyncio.iscoroutine(logging_coroutine):
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=logging_coroutine)
+        case (assembled_response, cache_hit):
+            await log_success(assembled_response, cache_hit)
+        case _:
+            verbose_proxy_logger.error(
+                "Deferred stream logging dropped: unexpected stored args shape %s",
+                tuple(type(arg).__name__ for arg in parked),
+            )
+
+
 def _assembled_model_came_from_a_later_chunk(chunks: Sequence[object], assembled_model: object) -> bool:
     """Report whether stream_chunk_builder picked a model the first chunk did not carry.
 
@@ -4069,7 +4088,10 @@ class ProxyBaseLLMRequestProcessing:
         - CustomStreamWrapper (chat completions) stores
           (assembled_response, cache_hit); the closure also runs
           non-apply_guardrail post-call hooks via
-          _run_deferred_stream_guardrails.
+          _run_deferred_stream_guardrails. A chat stream bridged to the
+          Responses API that a client leaves or a hook fails before the
+          wrapper finishes holds only its inner Responses stream's dispatch,
+          which the closure enqueues as the native one does.
         - Every other anthropic_messages/aresponses stream gets a closure
           that dispatches on the stored args shape, because the arming site
           cannot tell the producers apart: native iterators store a single
@@ -4101,7 +4123,7 @@ class ProxyBaseLLMRequestProcessing:
             _captured_user_api_key_dict: Final = user_api_key_dict
             _captured_logging_obj: Final = logging_obj
 
-            async def _on_deferred_stream_complete(assembled_response: object, cache_hit: object) -> None:
+            async def _run_guardrails_then_log(assembled_response: object, cache_hit: object) -> None:
                 await ProxyBaseLLMRequestProcessing._run_deferred_stream_guardrails(
                     captured_data=_captured_data,
                     captured_user_api_key_dict=_captured_user_api_key_dict,
@@ -4110,35 +4132,28 @@ class ProxyBaseLLMRequestProcessing:
                     cache_hit=cache_hit,
                 )
 
+            async def _on_deferred_stream_complete(*parked: object) -> None:
+                await _release_parked_dispatch(parked, _run_guardrails_then_log)
+
             logging_obj._on_deferred_stream_complete = _on_deferred_stream_complete
             return
 
         if route_type not in ("anthropic_messages", "aresponses") or not self._is_streaming_response(response):
             return
 
-        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-
         _captured_native_logging_obj: Final = logging_obj
 
+        async def _log_success(assembled_response: object, cache_hit: object) -> None:
+            await _as_success_dispatcher(_captured_native_logging_obj).dispatch_success_handlers(
+                assembled_response,
+                cache_hit=cache_hit,
+                start_time=None,
+                end_time=None,
+                prefer_async_handlers=True,
+            )
+
         async def _on_deferred_native_stream_complete(*args: object) -> None:
-            match args:
-                case (BilledRoundsDispatch() as billed,):
-                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=billed.dispatch)
-                case (logging_coroutine,) if asyncio.iscoroutine(logging_coroutine):
-                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=logging_coroutine)
-                case (assembled_response, cache_hit):
-                    await _as_success_dispatcher(_captured_native_logging_obj).dispatch_success_handlers(
-                        assembled_response,
-                        cache_hit=cache_hit,
-                        start_time=None,
-                        end_time=None,
-                        prefer_async_handlers=True,
-                    )
-                case _:
-                    verbose_proxy_logger.error(
-                        "Deferred stream logging dropped: unexpected stored args shape %s",
-                        tuple(type(arg).__name__ for arg in args),
-                    )
+            await _release_parked_dispatch(args, _log_success)
 
         logging_obj._on_deferred_stream_complete = _on_deferred_native_stream_complete
 

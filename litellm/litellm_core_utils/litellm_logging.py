@@ -4823,10 +4823,11 @@ class Logging(LiteLLMLoggingBaseClass):
             (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent),
         ):
             ## return unified Usage object
-            if isinstance(result.response.usage, ResponseAPIUsage):
-                set_response_cost_in_hidden_params(result.response, result.response.usage.cost)
+            reported_usage: Final = ResponseAPILoggingUtils.billable_usage(result.response.usage)
+            if reported_usage is not None:
+                set_response_cost_in_hidden_params(result.response, reported_usage.cost)
                 transformed_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
-                    result.response.usage
+                    reported_usage
                 )
                 # Set as dict instead of Usage object so model_dump() serializes it correctly
                 setattr(

@@ -389,6 +389,43 @@ class TestResponseAPILoggingUtils:
         assert result.completion_tokens == 25
         assert result.total_tokens == 40  # 15 + 25
 
+    @pytest.mark.parametrize(
+        ("usage", "billed"),
+        [
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": None, "cost": 0.0042}, (12, 0, 12, 0, 0.0042)),
+            ({"input_tokens": None, "output_tokens": 30, "total_tokens": 30, "cost": 0.0042}, (0, 30, 30, 0, 0.0042)),
+            (
+                {
+                    "input_tokens": 12,
+                    "input_tokens_details": {"cached_tokens": None},
+                    "output_tokens": 30,
+                    "total_tokens": 42,
+                    "cost": 0.0042,
+                },
+                (12, 30, 42, 0, 0.0042),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "input_token_details": {"cached_tokens": 4},
+                    "input_tokens_details": None,
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "cost": 0.0042,
+                },
+                (12, 0, 12, 4, 0.0042),
+            ),
+        ],
+        ids=["null_output_and_total", "null_input", "null_cached_tokens", "null_output_with_realtime_details"],
+    )
+    def test_null_token_counts_read_as_zero_and_keep_every_reported_count_and_cost(
+        self, usage: dict[str, object], billed: tuple[object, ...]
+    ) -> None:
+        result: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+
+        cached: Final = 0 if result.prompt_tokens_details is None else result.prompt_tokens_details.cached_tokens
+        assert (result.prompt_tokens, result.completion_tokens, result.total_tokens, cached, result.cost) == billed
+
     def test_transform_response_api_usage_with_image_tokens(self):
         """Test transformation handles image_tokens from image generation responses.
 

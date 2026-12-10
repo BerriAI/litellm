@@ -489,6 +489,17 @@ class TestResponseCompletedUsage:
             "cache_read_input_tokens": 4004,
         }
 
+    def test_response_completed_with_null_output_tokens_reports_the_input_tokens(self):
+        response = SimpleNamespace(
+            status="completed",
+            output=[],
+            usage={"input_tokens": 12, "output_tokens": None, "total_tokens": None},
+        )
+        chunks = _process_all([{"type": "response.completed", "response": response}])
+        message_delta = next(c for c in chunks if c["type"] == "message_delta")
+        assert (message_delta["usage"]["input_tokens"], message_delta["usage"]["output_tokens"]) == (12, 0)
+        assert chunks[-1]["type"] == "message_stop"
+
 
 class TestRefusalStreamEvents:
     def test_refusal_event_sequence_emits_refusal_text_and_stop_details(self):

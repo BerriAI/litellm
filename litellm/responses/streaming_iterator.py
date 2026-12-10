@@ -614,8 +614,10 @@ class BaseResponsesAPIStreamingIterator:
         response: Final[object] = getattr(logging_response, "response", None)
         if not isinstance(response, ResponsesAPIResponse):
             return logging_coroutine
-        if isinstance(response.usage, ResponseAPIUsage):
-            set_response_cost_in_hidden_params(response, response.usage.cost)
+        reported_usage: Final = ResponseAPILoggingUtils.billable_usage(response.usage)
+        served_call_type: Final[object] = getattr(self.logging_obj, "call_type", None)
+        if served_call_type == CallTypes.aresponses.value and reported_usage is not None:
+            set_response_cost_in_hidden_params(response, reported_usage.cost)
         cost: Final = (
             0.0 if self._completed_response_cache_hit else self.logging_obj.response_cost_calculator(result=response)
         )
@@ -727,7 +729,9 @@ class BaseResponsesAPIStreamingIterator:
     def _record_failed_response_usage(self, response_obj: ResponsesAPIResponse | None) -> None:
         if response_obj is None or self.logging_obj is None:
             return
-        usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response_obj, "usage", None))
+        usage_obj: Final[ResponseAPIUsage | None] = ResponseAPILoggingUtils.billable_usage(
+            getattr(response_obj, "usage", None)
+        )
         if usage_obj is None:
             return
         try:
@@ -1114,7 +1118,7 @@ class BaseResponsesAPIStreamingIterator:
         if not self._failed_while_read_on():
             return None
         failed: Final[object] = getattr(self.completed_response, "response", None)
-        return _usage_as_model(getattr(failed, "usage", None))
+        return ResponseAPILoggingUtils.billable_usage(getattr(failed, "usage", None))
 
     def _note_yielded_event(self, event: ResponsesAPIStreamingResponse) -> None:
         self._yielded_first_chunk = True
@@ -1961,11 +1965,11 @@ def _usage_as_model(usage: object) -> ResponseAPIUsage | None:
         return None
 
 
-def _billable_chat_usage(usage: Mapping[str, object] | ResponseAPIUsage | None) -> Usage:
+def _billable_chat_usage(usage: Mapping[str, object] | ResponseAPIUsage | Usage | None) -> Usage:
     try:
         return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
     except ValidationError:
-        return Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(None)
 
 
 _CLIENT_RUN_TOOL_CALL_ITEM_TYPES: Final = frozenset(

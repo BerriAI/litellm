@@ -573,7 +573,7 @@ def _native_stream_ending_with_usage(usage: Mapping[str, object]) -> list[bytes]
 
 async def _serve_behind_end_of_stream_guardrail(
     usage: Mapping[str, object], rejection: HTTPException | None
-) -> tuple[tuple[str, ...], Exception | None]:
+) -> tuple[tuple[ResponsesAPIStreamingResponse, ...], Exception | None]:
     logging_obj: Final = _real_logging_obj()
     logging_obj.update_environment_variables(
         model="gpt-4o-mini",
@@ -598,30 +598,35 @@ async def _serve_behind_end_of_stream_guardrail(
         if rejection is not None:
             raise rejection
 
-    async def event_types_then_error():
+    async def events_then_error():
         try:
             async for event in proxy_logging.async_post_call_streaming_iterator_hook(guarded_stream(), user, data):
-                yield event.type
+                yield event
         except Exception as error:
             yield error
 
-    outcomes: Final = tuple([outcome async for outcome in event_types_then_error()])
-    served_types: Final = tuple(outcome for outcome in outcomes if isinstance(outcome, str))
+    outcomes: Final = tuple([outcome async for outcome in events_then_error()])
+    served: Final = tuple(outcome for outcome in outcomes if not isinstance(outcome, Exception))
     error: Final = next((outcome for outcome in outcomes if isinstance(outcome, Exception)), None)
     if error is not None and error is rejection:
         await proxy_logging.post_call_failure_hook(data, error, user, route="aresponses")
-    return served_types, error
+    return served, error
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "usage, billed_tokens",
     [
-        pytest.param({"input_tokens": 12, "output_tokens": None, "total_tokens": None}, (0, 0, 0), id="malformed"),
+        pytest.param(
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": None},
+            (12, 0, 12),
+            id="null_output_and_total",
+        ),
         pytest.param({"input_tokens": 12, "output_tokens": 6, "total_tokens": None}, (12, 6, 18), id="null-total"),
         pytest.param(
             {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18}, (12, 6, 18), id="chat-shaped"
         ),
+        pytest.param({"input_tokens": 12, "output_tokens": "many", "total_tokens": None}, (0, 0, 0), id="unparseable"),
     ],
 )
 async def test_guardrail_rejected_native_stream_serves_the_reply_and_bills_the_tokens_its_usage_holds(
@@ -629,10 +634,12 @@ async def test_guardrail_rejected_native_stream_serves_the_reply_and_bills_the_t
 ) -> None:
     recorder: Final = _record_native_stream_spend(monkeypatch)
 
-    served: Final = await _serve_behind_end_of_stream_guardrail(usage, _END_OF_STREAM_REJECTION)
+    served, error = await _serve_behind_end_of_stream_guardrail(usage, _END_OF_STREAM_REJECTION)
     await asyncio.sleep(0)
 
-    assert served == (("response.output_text.delta", "response.completed"), _END_OF_STREAM_REJECTION)
+    assert tuple(event.type for event in served) == ("response.output_text.delta", "response.completed")
+    assert getattr(getattr(served[-1], "response", None), "usage", None) == usage
+    assert error is _END_OF_STREAM_REJECTION
     assert recorder.successes == ()
     assert len(recorder.failures) == 1
     row: Final = recorder.failures[0]
@@ -641,18 +648,18 @@ async def test_guardrail_rejected_native_stream_serves_the_reply_and_bills_the_t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "usage, bills_reported_cost",
+    "usage",
     [
+        pytest.param({"input_tokens": 12, "output_tokens": 6, "total_tokens": 18, "cost": 0.12345}, id="validated"),
+        pytest.param({"input_tokens": 12, "output_tokens": 6, "total_tokens": None, "cost": 0.12345}, id="null_total"),
         pytest.param(
-            {"input_tokens": 12, "output_tokens": 6, "total_tokens": 18, "cost": 0.12345}, True, id="validated"
-        ),
-        pytest.param(
-            {"input_tokens": 12, "output_tokens": 6, "total_tokens": None, "cost": 0.12345}, False, id="raw-dict"
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": None, "cost": 0.12345},
+            id="null_output_and_total",
         ),
     ],
 )
-async def test_guardrail_rejected_native_stream_bills_the_cost_its_success_row_bills(
-    monkeypatch, usage: Mapping[str, object], bills_reported_cost: bool
+async def test_guardrail_rejected_native_stream_bills_the_reported_cost_its_success_row_bills(
+    monkeypatch, usage: Mapping[str, object]
 ) -> None:
     recorder: Final = _record_native_stream_spend(monkeypatch)
 
@@ -663,8 +670,8 @@ async def test_guardrail_rejected_native_stream_bills_the_cost_its_success_row_b
     assert rejected[1] is _END_OF_STREAM_REJECTION
     assert passed[1] is None
     assert len(recorder.failures) == 1
-    assert (recorder.successes[0]["response_cost"] == pytest.approx(0.12345)) is bills_reported_cost
-    assert recorder.failures[0]["response_cost"] == pytest.approx(recorder.successes[0]["response_cost"])
+    assert recorder.successes[0]["response_cost"] == pytest.approx(0.12345)
+    assert recorder.failures[0]["response_cost"] == pytest.approx(0.12345)
 
 
 class _SyncOnlyRecordingLogger(CustomLogger):

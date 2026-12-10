@@ -489,7 +489,7 @@ def test_maybe_raise_for_error_event_null_error_obj():
     assert "Response API in-stream error" in str(exc_info.value)
 
 
-def _make_failed_chunk(error: dict, usage: ResponseAPIUsage | None = None) -> Mock:
+def _make_failed_chunk(error: dict, usage: ResponseAPIUsage | dict[str, object] | None = None) -> Mock:
     mock_response_obj = Mock()
     mock_response_obj.error = error
     mock_response_obj.usage = usage
@@ -572,6 +572,24 @@ def test_handle_logging_failed_response_records_usage_and_cost():
     assert combined_usage.total_tokens == 15
     assert iterator.logging_obj.model_call_details["response_cost"] == 0.0042
     iterator.logging_obj.response_cost_calculator.assert_called_once_with(result=chunk.response)
+
+
+def test_handle_logging_failed_response_with_null_output_tokens_records_its_input_tokens():
+    iterator = _make_iterator()
+    chunk = _make_failed_chunk(
+        {"type": "server_error", "code": "server_error", "message": "boom"},
+        usage={"input_tokens": 10, "output_tokens": None, "total_tokens": None},
+    )
+    iterator.completed_response = chunk
+    iterator.logging_obj.response_cost_calculator.return_value = 0.0042
+    with (
+        patch.object(import_module("litellm.responses.streaming_iterator"), "run_async_function"),
+        patch.object(import_module("litellm.responses.streaming_iterator"), "executor"),
+    ):
+        iterator._handle_logging_failed_response()
+    combined_usage = iterator.logging_obj.model_call_details["combined_usage_object"]
+    assert (combined_usage.prompt_tokens, combined_usage.completion_tokens, combined_usage.total_tokens) == (10, 0, 10)
+    assert iterator.logging_obj.model_call_details["response_cost"] == 0.0042
 
 
 def test_handle_logging_failed_response_without_usage_skips_recording():

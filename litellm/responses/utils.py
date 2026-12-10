@@ -4,12 +4,12 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from functools import reduce
 from typing import Any, Final, Optional, TypeVar, Union, cast, get_type_hints, overload
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeIs  # noqa: TID251  # narrows untyped wire payloads without a runtime conversion
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names
+from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value, is_nested_path
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.types.llms.openai import (
@@ -40,6 +40,38 @@ def _apply_nested_drop_params(params: dict[str, object], additional_drop_params:
 def _output_token_detail(details: object, field: str) -> int | None:
     value: Final = getattr(details, field, None)
     return value if isinstance(value, int) else None
+
+
+_RESPONSES_TOKEN_COUNTS: Final = ("input_tokens", "output_tokens")
+_TOKEN_DETAILS_FIELDS_BY_REALTIME_ALIAS: Final = (
+    ("input_tokens_details", "input_token_details"),
+    ("output_tokens_details", "output_token_details"),
+)
+
+
+def _without_null_counts(details: object) -> object:
+    fields: Final = as_str_mapping(details)
+    return details if fields is None else {key: value for key, value in fields.items() if value is not None}
+
+
+def _token_details(usage: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        field: _without_null_counts(usage.get(alias) if usage.get(field) is None and alias in usage else usage[field])
+        for field, alias in _TOKEN_DETAILS_FIELDS_BY_REALTIME_ALIAS
+        if field in usage or alias in usage
+    }
+
+
+def _derived_total_tokens(counts: Mapping[str, object]) -> Mapping[str, object]:
+    input_tokens: Final = counts.get("input_tokens")
+    output_tokens: Final = counts.get("output_tokens")
+    if (
+        counts.get("total_tokens") is not None
+        or not isinstance(input_tokens, int)
+        or not isinstance(output_tokens, int)
+    ):
+        return {}
+    return {"total_tokens": input_tokens + output_tokens}
 
 
 def _is_object_sequence(value: object) -> TypeIs[Sequence[object]]:  # guard-ok: a list is a Sequence of anything
@@ -1223,6 +1255,27 @@ class ResponseAPILoggingUtils:
     _is_response_api_usage = is_response_api_usage
 
     @staticmethod
+    def usage_with_null_counts_as_zero(usage: Mapping[str, object]) -> ResponseAPIUsage:
+        counts: Final = {
+            **usage,
+            **_token_details(usage),
+            **{key: 0 for key in _RESPONSES_TOKEN_COUNTS if key in usage and usage[key] is None},
+        }
+        return ResponseAPIUsage.model_validate({**counts, **_derived_total_tokens(counts)})
+
+    @staticmethod
+    def billable_usage(usage: object) -> ResponseAPIUsage | None:
+        if isinstance(usage, ResponseAPIUsage):
+            return usage
+        fields: Final = as_str_mapping(usage)
+        if fields is None:
+            return None
+        try:
+            return ResponseAPILoggingUtils.usage_with_null_counts_as_zero(fields)
+        except ValidationError:
+            return None
+
+    @staticmethod
     def transform_response_api_usage_to_chat_usage(
         usage_input: Mapping[str, object] | ResponseAPIUsage | Usage | None,
     ) -> Usage:
@@ -1247,22 +1300,11 @@ class ResponseAPILoggingUtils:
             return usage_input
         if isinstance(usage_input, dict) and not ResponseAPILoggingUtils.is_response_api_usage(usage_input):
             return Usage(**usage_input)
-        response_api_usage: ResponseAPIUsage
-        if isinstance(usage_input, dict):
-            usage_input = dict(usage_input)  # shallow copy; avoid mutating caller
-            # Realtime *_token_details → *_tokens_details when unset.
-            if usage_input.get("input_tokens_details") is None and "input_token_details" in usage_input:
-                usage_input["input_tokens_details"] = usage_input["input_token_details"]
-            if usage_input.get("output_tokens_details") is None and "output_token_details" in usage_input:
-                usage_input["output_tokens_details"] = usage_input["output_token_details"]
-            if usage_input.get("total_tokens") is None:
-                input_tokens: Final = usage_input.get("input_tokens")
-                output_tokens: Final = usage_input.get("output_tokens")
-                if isinstance(input_tokens, int) and isinstance(output_tokens, int):
-                    usage_input["total_tokens"] = input_tokens + output_tokens
-            response_api_usage = ResponseAPIUsage(**usage_input)
-        else:
-            response_api_usage = usage_input
+        response_api_usage: Final = (
+            usage_input
+            if isinstance(usage_input, ResponseAPIUsage)
+            else ResponseAPILoggingUtils.usage_with_null_counts_as_zero(usage_input)
+        )
         prompt_tokens: Final[int] = response_api_usage.input_tokens or 0
         completion_tokens: Final[int] = response_api_usage.output_tokens or 0
         prompt_tokens_details: PromptTokensDetailsWrapper | None = None

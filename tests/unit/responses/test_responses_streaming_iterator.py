@@ -554,8 +554,9 @@ async def test_a_provider_failure_while_draining_a_cut_stream_logs_no_failure_si
 class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
     headers: dict[str, str] = {}
 
-    def __init__(self) -> None:
+    def __init__(self, usage: dict[str, int | None]) -> None:
         self.released: Final = asyncio.Event()
+        self.usage: Final = usage
 
     async def aiter_bytes(self) -> AsyncIterator[bytes]:
         yield f"data: {json.dumps(_CREATED_WITH_PRIORITY_TIER)}\n\n".encode()
@@ -567,7 +568,7 @@ class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
                 **_CREATED_RESPONSE_WITH_PRIORITY_TIER,
                 "status": "failed",
                 "error": {"code": "server_error", "message": "The model had an internal error"},
-                "usage": {"input_tokens": 400, "output_tokens": 9, "total_tokens": 409},
+                "usage": self.usage,
             },
         }
         yield f"data: {json.dumps(failed)}\n\n".encode()
@@ -577,10 +578,20 @@ class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "billed_counts"),
+    (
+        ({"input_tokens": 400, "output_tokens": 9, "total_tokens": 409}, (400, 9, 409)),
+        ({"input_tokens": 400, "output_tokens": None, "total_tokens": None}, (400, 0, 400)),
+    ),
+    ids=("reported", "null_output_tokens"),
+)
 async def test_a_response_the_provider_fails_while_draining_is_billable_with_the_usage_that_event_reports(
     monkeypatch: pytest.MonkeyPatch,
+    usage: dict[str, int | None],
+    billed_counts: tuple[int, int, int],
 ) -> None:
-    upstream: Final = _UpstreamWhoseProviderFailsTheResponseOnceReleased()
+    upstream: Final = _UpstreamWhoseProviderFailsTheResponseOnceReleased(usage)
     iterator, recorder = _recorded_stream(monkeypatch, upstream)
     iterator.outlive_consumer_until_settled()
 
@@ -594,7 +605,7 @@ async def test_a_response_the_provider_fails_while_draining_is_billable_with_the
     assert (recorder.success_payloads, recorder.failure_payloads) == ((), ())
     assert incomplete_event is not None, "no failure log bills a response that failed after its client left"
     billed: Final = incomplete_event.response.usage
-    assert (billed.input_tokens, billed.output_tokens, billed.total_tokens) == (400, 9, 409)
+    assert (billed.input_tokens, billed.output_tokens, billed.total_tokens) == billed_counts
 
 
 class _UpstreamThatFailsOnceReleasedAfterRelayingText:
