@@ -351,6 +351,10 @@ def _deployment_supports_cache_control_ttl(model_info: object) -> bool:
     return isinstance(model_info, dict) and model_info.get("cache_control_ttl") is True
 
 
+def _deployment_declines_safeguards(model_info: object) -> bool:
+    return (as_str_mapping(model_info) or {}).get("supports_safeguards") is False
+
+
 def _native_messages_config(
     model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
 ) -> BaseAnthropicMessagesConfig | None:
@@ -361,7 +365,10 @@ def _native_messages_config(
         OpenAILikeAnthropicMessagesConfig,
     )
 
-    return OpenAILikeAnthropicMessagesConfig(cache_control_ttl=_deployment_supports_cache_control_ttl(model_info))
+    return OpenAILikeAnthropicMessagesConfig(
+        cache_control_ttl=_deployment_supports_cache_control_ttl(model_info),
+        safeguards=not _deployment_declines_safeguards(model_info),
+    )
 
 
 async def _proxy_classifies(model: str, safeguards: object, native_config: BaseAnthropicMessagesConfig | None) -> bool:

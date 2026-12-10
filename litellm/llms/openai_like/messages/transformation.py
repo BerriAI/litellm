@@ -27,13 +27,17 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
     Anthropic->OpenAI translation would otherwise drop are preserved. The one
     exception is ``cache_control``, whose Anthropic-only extensions (``ttl``)
     are stripped unless the deployment opts in with
-    ``model_info.cache_control_ttl: true``. Response parsing and streaming are
-    inherited from the native Anthropic config.
+    ``model_info.cache_control_ttl: true``. A deployment whose host answers 400
+    to the ``safeguards`` body field declines it with
+    ``model_info.supports_safeguards: false``, so the field and its beta are
+    dropped and the proxy's classifier answers when one is configured. Response
+    parsing and streaming are inherited from the native Anthropic config.
     """
 
-    def __init__(self, cache_control_ttl: bool = False) -> None:
+    def __init__(self, cache_control_ttl: bool = False, safeguards: bool = True) -> None:
         super().__init__()
         self._cache_control_ttl: Final = cache_control_ttl
+        self._safeguards: Final = safeguards
 
     def is_native_messages_route(self) -> bool:
         return False
@@ -79,6 +83,9 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
 
     def supports_cache_control_ttl(self) -> bool:
         return self._cache_control_ttl
+
+    def supports_safeguards(self) -> bool:
+        return self._safeguards and super().supports_safeguards()
 
     def transform_anthropic_messages_request(
         self,
