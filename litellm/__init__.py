@@ -2611,7 +2611,7 @@ def __getattr__(name: str) -> Any:
 
 # LITELLM_DISABLE_LAZY_LOADING resolves every lazy attribute of `litellm` and `litellm.utils` at `import litellm`, so
 # HTTP recorders such as VCR start after the tokenizer and clients are ready (#18659), and a process that forks workers
-# after import shares those modules with them. It also loads the vendor logging integrations. Provider cost modules still load on the first cost calculation that
+# after import shares those modules with them. Provider cost modules still load on the first cost calculation that
 # needs them
 if os.getenv("LITELLM_DISABLE_LAZY_LOADING", "").lower() in ("1", "true", "yes", "on"):
     _register_async_client_cleanup_once()
