@@ -143,3 +143,27 @@ def test_kwargs_funnel_and_its_importers_load_first_in_fresh_process(module: str
     the funnel and all_litellm_params must not turn that into a cycle."""
     result = run_child_interpreter(f"import {module}", timeout=120)
     assert result.returncode == 0, result.stderr
+
+
+def test_import_litellm_loads_no_vendor_logging_integration_until_its_callback_is_built():
+    result: Final = run_child_interpreter(
+        "import json, sys, litellm\n"
+        "from litellm.litellm_core_utils import litellm_logging\n"
+        "vendor_modules = set(litellm_logging._LAZY_INTEGRATION_MODULES.values())\n"
+        "loaded_at_import = sorted(vendor_modules & set(sys.modules))\n"
+        "litellm_logging._init_custom_logger_compatible_class(\n"
+        "    logging_integration='openmeter', internal_usage_cache=None, llm_router=None\n"
+        ")\n"
+        "print(json.dumps({\n"
+        "    'vendor_modules': len(vendor_modules),\n"
+        "    'loaded_at_import': loaded_at_import,\n"
+        "    'loaded_after_first_use': sorted(vendor_modules & set(sys.modules)),\n"
+        "}))\n",
+        env={**os.environ, "OPENMETER_API_KEY": "<OPENMETER_KEY>"},
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    loaded: Final = json.loads(result.stdout.splitlines()[-1])
+    assert loaded["vendor_modules"] > 0
+    assert loaded["loaded_at_import"] == []
+    assert loaded["loaded_after_first_use"] == ["litellm.integrations.openmeter"]
