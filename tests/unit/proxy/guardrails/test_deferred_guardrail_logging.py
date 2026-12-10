@@ -17,7 +17,7 @@ Streaming: CSW.__anext__ stores args on logging_obj at stream end.
 import asyncio
 import json
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from datetime import datetime
 from typing import Any, Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -31,7 +31,7 @@ from fastapi import HTTPException
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.types.utils import StandardLoggingPayload
+from litellm.types.utils import ModelResponseStream, StandardLoggingPayload
 from litellm.utils import _dispatch_success_logging
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -77,11 +77,13 @@ class _RecordingLogger(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.standard_logging_object: StandardLoggingPayload | None = None
+        self.success_calls: int = 0
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         self.standard_logging_object = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        self.success_calls += 1
 
 
 class PostCallGuardrail(CustomGuardrail):
@@ -440,37 +442,58 @@ def _responses_sse_stream(usage: Mapping[str, object]) -> httpx.Response:
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("usage", "billed_tokens"),
-    [
-        ({"input_tokens": 12, "output_tokens": 6, "total_tokens": 18}, (12, 6)),
-        ({"input_tokens": 12, "output_tokens": None, "total_tokens": None}, (12, 0)),
-    ],
-    ids=["reported_usage", "null_output_tokens"],
-)
-async def test_guarded_chat_stream_bridged_to_the_responses_api_bills_its_usage_when_the_client_leaves_at_the_finish(
-    usage: Mapping[str, object],
-    billed_tokens: tuple[int, int],
-    respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
-):
+class _AuditOnlyGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="audit-only", default_on=True, event_hook=GuardrailEventHooks.post_call)
+        self.audited: tuple[object, ...] = ()
+
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> object:
+        self.audited = (*self.audited, response)
+        return response
+
+
+class _FinishChunkBlocker(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="finish-blocker", default_on=True, event_hook=GuardrailEventHooks.post_call)
+
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        response: AsyncIterator[ModelResponseStream],
+        request_data: dict[str, object],
+    ) -> AsyncGenerator[object, None]:
+        async for chunk in response:
+            if chunk.choices and chunk.choices[0].finish_reason is not None:
+                raise ValueError("blocked at the finish chunk")
+            yield chunk
+
+
+async def _read_guarded_bridged_chat_stream(
+    ending: str, usage: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> tuple[_AuditOnlyGuardrail, _RecordingLogger]:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     litellm.in_memory_llm_clients_cache.flush_cache()
     respx_mock.post("https://api.openai.com/v1/responses").mock(return_value=_responses_sse_stream(usage))
+    audit: Final = _AuditOnlyGuardrail()
+    monkeypatch.setattr(
+        litellm, "callbacks", [audit, _FinishChunkBlocker()] if ending == "blocked_at_finish" else [audit]
+    )
     recorder: Final = _RecordingLogger()
     logging_obj: Final = Logging(
         model="openai/responses/gpt-4o-mini",
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
         call_type="acompletion",
-        start_time=datetime.now(),
-        litellm_call_id="guarded-bridged-chat-left-at-finish",
-        function_id="guarded-bridged-chat-left-at-finish",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=f"guarded-bridged-chat-{ending}",
+        function_id=f"guarded-bridged-chat-{ending}",
         dynamic_async_success_callbacks=[recorder],
     )
-    request_data: Final = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth()
     response: Final = await litellm.acompletion(
         model="openai/responses/gpt-4o-mini",
         messages=[{"role": "user", "content": "hi"}],
@@ -479,20 +502,51 @@ async def test_guarded_chat_stream_bridged_to_the_responses_api_bills_its_usage_
         litellm_logging_obj=logging_obj,
     )
     ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
-        response, "acompletion", UserAPIKeyAuth(), logging_obj
+        response, "acompletion", user_api_key_dict, logging_obj
     )
-
-    async for chunk in response:
-        if chunk.choices and chunk.choices[0].finish_reason is not None:
-            break
+    stream: Final = ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+        response, user_api_key_dict, request_data
+    )
+    try:
+        async for chunk in stream:
+            if ending == "left_at_finish" and chunk.choices and chunk.choices[0].finish_reason is not None:
+                break
+    except ValueError:
+        assert ending == "blocked_at_finish"
+    await stream.aclose()
     ProxyLogging.fire_deferred_stream_logging(request_data)
-    await _wait_until(lambda: recorder.standard_logging_object is not None)
+    await _wait_until(lambda: recorder.standard_logging_object is not None and len(audit.audited) > 0)
+    return audit, recorder
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["full_read", "left_at_finish", "blocked_at_finish"])
+@pytest.mark.parametrize(
+    ("usage", "billed"),
+    [
+        ({"input_tokens": 12, "output_tokens": 6, "total_tokens": 18, "cost": 0.0042}, (12, 6, 18, 0.0042)),
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30, "cost": 0.0042}, (12, 18, 30, 0.0042)),
+    ],
+    ids=["reported_usage", "null_output_tokens"],
+)
+async def test_guarded_chat_stream_bridged_to_the_responses_api_runs_its_post_call_hooks_once_however_it_ends(
+    ending: str,
+    usage: Mapping[str, object],
+    billed: tuple[int, int, int, float],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    audit, recorder = await _read_guarded_bridged_chat_stream(ending, usage, respx_mock, monkeypatch)
+
+    assert len(audit.audited) == 1
+    assert recorder.success_calls == 1
     assert recorder.standard_logging_object is not None
     assert (
         recorder.standard_logging_object["prompt_tokens"],
         recorder.standard_logging_object["completion_tokens"],
-    ) == billed_tokens
+        recorder.standard_logging_object["total_tokens"],
+        recorder.standard_logging_object["response_cost"],
+    ) == pytest.approx(billed)
 
 
 async def _bridged_messages_stream_cost(guard: Literal["off", "allows", "blocks"], call_id: str) -> object:
@@ -502,7 +556,7 @@ async def _bridged_messages_stream_cost(guard: Literal["off", "allows", "blocks"
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
         call_type="anthropic_messages",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id=call_id,
         function_id=call_id,
         dynamic_async_success_callbacks=[recorder],
@@ -537,7 +591,7 @@ async def _bridged_messages_stream_cost(guard: Literal["off", "allows", "blocks"
 @pytest.mark.asyncio
 async def test_guarded_messages_stream_bridged_to_the_responses_api_bills_what_it_bills_unguarded(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-):
+) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     litellm.in_memory_llm_clients_cache.flush_cache()

@@ -52,7 +52,11 @@ from litellm.responses.sse_output_recovery import (
     record_output_item_chunk,
     record_output_text_chunk,
 )
-from litellm.responses.utils import ResponsesAPIRequestUtils, normalize_responses_api_stream_options
+from litellm.responses.utils import (
+    FillsMissingUsageCounts,
+    ResponsesAPIRequestUtils,
+    normalize_responses_api_stream_options,
+)
 from litellm.types.llms.openai import (
     ChatCompletionAnnotation,
     ChatCompletionReasoningItem,
@@ -2216,6 +2220,9 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         streams_reasoning_signatures: bool = False,
     ):
         super().__init__(streaming_response, sync_stream, json_mode)
+        self._usage_counts_filler: Final = (
+            streaming_response if isinstance(streaming_response, FillsMissingUsageCounts) else None
+        )
         self._streams_reasoning_signatures: Final = streams_reasoning_signatures
         self._chat_completion_id: str | None = None
         self._served_service_tier: str | None = None
@@ -2538,38 +2545,51 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             ModelResponseStream: OpenAI-formatted streaming chunk
         """
         verbose_logger.debug("Chat provider: transform_streaming_response called with chunk: %s", chunk)
-        self._remember_served_service_tier(chunk)
+        event: Final = self._with_missing_usage_counts_filled(chunk)
+        self._remember_served_service_tier(event)
         reasoning_chunk: Final = (
-            _reasoning_done_stream_chunk(chunk, self._summary_streamed_outputs)
+            _reasoning_done_stream_chunk(event, self._summary_streamed_outputs)
             if self._streams_reasoning_signatures
             else None
         )
-        output_index: Final = _stream_output_index(chunk) or 0
+        output_index: Final = _stream_output_index(event) or 0
         unstreamed_tool_arguments: Final = (
-            _complete_tool_arguments(chunk)
+            _complete_tool_arguments(event)
             if output_index in self._tool_call_index_map and output_index not in self._tool_arguments_streamed_outputs
             else None
         )
         translated: Final = (
             self._empty_content_chunk()
-            if self._is_text_delta_after_structured_answer(chunk)
+            if self._is_text_delta_after_structured_answer(event)
             else reasoning_chunk
             if reasoning_chunk is not None
             else _tool_arguments_stream_chunk(unstreamed_tool_arguments, self._tool_call_index_map[output_index])
             if unstreamed_tool_arguments
             else OpenAiResponsesToChatCompletionStreamIterator.translate_responses_chunk_to_openai_stream(
-                chunk,
+                event,
                 tool_call_index_map=self._tool_call_index_map,
                 reasoning_summary_streamed=bool(self._summary_streamed_outputs),
             )
         )
-        if unstreamed_tool_arguments or _starts_streaming_tool_arguments(chunk):
+        if unstreamed_tool_arguments or _starts_streaming_tool_arguments(event):
             self._tool_arguments_streamed_outputs = self._tool_arguments_streamed_outputs | {output_index}
-        if self._structured_output and _is_message_item_done(chunk):
+        if self._structured_output and _is_message_item_done(event):
             self._first_message_item_done = True
-        if _responses_event_type(chunk) == "response.reasoning_summary_text.delta" and chunk.get("delta"):
-            self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(chunk)}
+        if _responses_event_type(event) == "response.reasoning_summary_text.delta" and event.get("delta"):
+            self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
         return self._with_served_service_tier(self._with_stream_scoped_id(translated))
+
+    def _with_missing_usage_counts_filled(
+        self,
+        event: dict[str, object],  # mutable-ok: transform_streaming_response receives each chunk as a dict
+    ) -> dict[str, object]:  # mutable-ok: translate_responses_chunk_to_openai_stream takes the event as a dict
+        response: Final = as_str_mapping(event.get("response"))
+        if response is None or self._usage_counts_filler is None:
+            return event
+        filled: Final = self._usage_counts_filler.usage_with_missing_counts_filled(response.get("usage"))
+        if filled is None:
+            return event
+        return {**event, "response": {**response, "usage": filled}}
 
     def _is_text_delta_after_structured_answer(self, chunk: Mapping[str, object]) -> bool:
         """Under a structured response_format the first message item is the whole answer, so

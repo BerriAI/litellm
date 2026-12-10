@@ -8,7 +8,7 @@ import functools
 import importlib
 import json
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import suppress
 from datetime import datetime
 from types import SimpleNamespace
@@ -592,13 +592,13 @@ async def _serve_behind_end_of_stream_guardrail(
     )
     ProxyBaseLLMRequestProcessing(data=data)._arm_deferred_stream_dispatch(iterator, "aresponses", user, logging_obj)
 
-    async def guarded_stream():
+    async def guarded_stream() -> AsyncIterator[ResponsesAPIStreamingResponse]:
         async for event in iterator:
             yield event
         if rejection is not None:
             raise rejection
 
-    async def events_then_error():
+    async def events_then_error() -> AsyncIterator[ResponsesAPIStreamingResponse | Exception]:
         try:
             async for event in proxy_logging.async_post_call_streaming_iterator_hook(guarded_stream(), user, data):
                 yield event
@@ -619,31 +619,73 @@ async def _serve_behind_end_of_stream_guardrail(
     [
         pytest.param(
             {"input_tokens": 12, "output_tokens": None, "total_tokens": None},
-            (12, 0, 12),
+            lambda estimated_output: (12, estimated_output, 12 + estimated_output),
             id="null_output_and_total",
         ),
-        pytest.param({"input_tokens": 12, "output_tokens": 6, "total_tokens": None}, (12, 6, 18), id="null-total"),
         pytest.param(
-            {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18}, (12, 6, 18), id="chat-shaped"
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": 30},
+            lambda estimated_output: (12, 18, 30),
+            id="null_output_with_total",
         ),
-        pytest.param({"input_tokens": 12, "output_tokens": "many", "total_tokens": None}, (0, 0, 0), id="unparseable"),
+        pytest.param(
+            {"input_tokens": 12, "output_tokens": 6, "total_tokens": None},
+            lambda estimated_output: (12, 6, 18),
+            id="null_total",
+        ),
+        pytest.param(
+            {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+            lambda estimated_output: (12, 6, 18),
+            id="chat_shaped",
+        ),
+        pytest.param(
+            {"input_tokens": 12, "output_tokens": "many", "total_tokens": None},
+            lambda estimated_output: (12, estimated_output, 12 + estimated_output),
+            id="unparseable_output",
+        ),
     ],
 )
-async def test_guardrail_rejected_native_stream_serves_the_reply_and_bills_the_tokens_its_usage_holds(
-    monkeypatch, usage: Mapping[str, object], billed_tokens: tuple[int, int, int]
+async def test_guarded_native_stream_serves_its_usage_as_sent_and_bills_missing_counts_filled(
+    monkeypatch: pytest.MonkeyPatch,
+    usage: Mapping[str, object],
+    billed_tokens: Callable[[int], tuple[int, int, int]],
 ) -> None:
     recorder: Final = _record_native_stream_spend(monkeypatch)
+    expected: Final = billed_tokens(litellm.token_counter(model="gpt-4o-mini", text="hi", count_response_tokens=True))
 
-    served, error = await _serve_behind_end_of_stream_guardrail(usage, _END_OF_STREAM_REJECTION)
-    await asyncio.sleep(0)
+    unguarded_logging_obj: Final = _real_logging_obj()
+    unguarded_logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        user="",
+        optional_params={},
+        litellm_params={"aresponses": True},
+        custom_llm_provider="openai",
+    )
+    unguarded: Final = _make_iterator(
+        sse_events=_native_stream_ending_with_usage(usage),
+        logging_obj=unguarded_logging_obj,
+        config=OpenAIResponsesAPIConfig(),
+    )
 
-    assert tuple(event.type for event in served) == ("response.output_text.delta", "response.completed")
-    assert getattr(getattr(served[-1], "response", None), "usage", None) == usage
-    assert error is _END_OF_STREAM_REJECTION
-    assert recorder.successes == ()
+    unguarded_served: Final = tuple([event async for event in unguarded])
+    await _wait_until(lambda: len(recorder.successes) == 1)
+    rejected_served, rejected_error = await _serve_behind_end_of_stream_guardrail(usage, _END_OF_STREAM_REJECTION)
+    passed_served, passed_error = await _serve_behind_end_of_stream_guardrail(usage, None)
+    await _wait_until(lambda: len(recorder.successes) == 2)
+
+    assert tuple(event.type for event in rejected_served) == ("response.output_text.delta", "response.completed")
+    assert all(
+        getattr(getattr(served[-1], "response", None), "usage", None) == usage
+        for served in (unguarded_served, rejected_served, passed_served)
+    )
+    assert rejected_error is _END_OF_STREAM_REJECTION
+    assert passed_error is None
     assert len(recorder.failures) == 1
-    row: Final = recorder.failures[0]
-    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == billed_tokens
+    assert len(recorder.successes) == 2
+    failure_row: Final = recorder.failures[0]
+    assert (failure_row["prompt_tokens"], failure_row["completion_tokens"], failure_row["total_tokens"]) == expected
+    for success_row in recorder.successes:
+        assert isinstance(success_row, Mapping)
+        assert (success_row["prompt_tokens"], success_row["completion_tokens"], success_row["total_tokens"]) == expected
 
 
 @pytest.mark.asyncio
@@ -659,7 +701,7 @@ async def test_guardrail_rejected_native_stream_serves_the_reply_and_bills_the_t
     ],
 )
 async def test_guardrail_rejected_native_stream_bills_the_reported_cost_its_success_row_bills(
-    monkeypatch, usage: Mapping[str, object]
+    monkeypatch: pytest.MonkeyPatch, usage: Mapping[str, object]
 ) -> None:
     recorder: Final = _record_native_stream_spend(monkeypatch)
 
@@ -670,7 +712,9 @@ async def test_guardrail_rejected_native_stream_bills_the_reported_cost_its_succ
     assert rejected[1] is _END_OF_STREAM_REJECTION
     assert passed[1] is None
     assert len(recorder.failures) == 1
-    assert recorder.successes[0]["response_cost"] == pytest.approx(0.12345)
+    success_row: Final = recorder.successes[0]
+    assert isinstance(success_row, Mapping)
+    assert success_row["response_cost"] == pytest.approx(0.12345)
     assert recorder.failures[0]["response_cost"] == pytest.approx(0.12345)
 
 

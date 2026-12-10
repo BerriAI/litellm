@@ -9864,32 +9864,6 @@ def test_get_assembled_streaming_response_bills_a_provider_reported_usage_cost()
     assert logging_obj.response_cost_calculator(result=assembled) == 0.0042
 
 
-def test_get_assembled_streaming_response_bills_the_reported_cost_and_input_tokens_of_null_output_tokens():
-    logging_obj: Final = _responses_stream_logging_obj()
-    now: Final = datetime.datetime.now()
-    response: Final = ResponsesAPIResponse.model_construct(
-        id="resp-null-output",
-        created_at=1,
-        object="response",
-        status="completed",
-        model="codex-mini-latest",
-        output=[],
-        usage={"input_tokens": 12, "output_tokens": None, "total_tokens": None, "cost": 0.0042},
-    )
-
-    assembled: Final = logging_obj._get_assembled_streaming_response(
-        result=ResponseCompletedEvent(type="response.completed", response=response),
-        start_time=now,
-        end_time=now,
-        is_async=True,
-        streaming_chunks=[],
-    )
-
-    assert logging_obj.response_cost_calculator(result=assembled) == 0.0042
-    usage: Final = assembled.usage
-    assert (usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]) == (12, 0, 12)
-
-
 
 
 def test_response_cost_calculator_prices_terminal_responses_event_from_its_response():

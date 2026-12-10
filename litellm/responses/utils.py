@@ -1,8 +1,19 @@
 import base64
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from functools import reduce
-from typing import Any, Final, Optional, TypeVar, Union, cast, get_type_hints, overload
+from functools import cache, reduce
+from typing import (
+    Any,
+    Final,
+    Optional,
+    Protocol,
+    TypeVar,
+    Union,
+    cast,
+    get_type_hints,
+    overload,
+    runtime_checkable,
+)
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeIs  # noqa: TID251  # narrows untyped wire payloads without a runtime conversion
@@ -42,11 +53,11 @@ def _output_token_detail(details: object, field: str) -> int | None:
     return value if isinstance(value, int) else None
 
 
-_RESPONSES_TOKEN_COUNTS: Final = ("input_tokens", "output_tokens")
 _TOKEN_DETAILS_FIELDS_BY_REALTIME_ALIAS: Final = (
     ("input_tokens_details", "input_token_details"),
     ("output_tokens_details", "output_token_details"),
 )
+_TOKEN_COUNT: Final = TypeAdapter(int)
 
 
 def _without_null_counts(details: object) -> object:
@@ -62,16 +73,24 @@ def _token_details(usage: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
-def _derived_total_tokens(counts: Mapping[str, object]) -> Mapping[str, object]:
-    input_tokens: Final = counts.get("input_tokens")
-    output_tokens: Final = counts.get("output_tokens")
-    if (
-        counts.get("total_tokens") is not None
-        or not isinstance(input_tokens, int)
-        or not isinstance(output_tokens, int)
-    ):
-        return {}
-    return {"total_tokens": input_tokens + output_tokens}
+def _token_count(value: object) -> int | None:
+    try:
+        return _TOKEN_COUNT.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _filled_count(reported: int | None, total: int | None, other: int | None, estimated: Callable[[], int]) -> int:
+    if reported is not None:
+        return reported
+    if total is not None and other is not None and total >= other:
+        return total - other
+    return estimated()
+
+
+@runtime_checkable
+class FillsMissingUsageCounts(Protocol):
+    def usage_with_missing_counts_filled(self, usage: object) -> ResponseAPIUsage | None: ...
 
 
 def _is_object_sequence(value: object) -> TypeIs[Sequence[object]]:  # guard-ok: a list is a Sequence of anything
@@ -1255,25 +1274,31 @@ class ResponseAPILoggingUtils:
     _is_response_api_usage = is_response_api_usage
 
     @staticmethod
-    def usage_with_null_counts_as_zero(usage: Mapping[str, object]) -> ResponseAPIUsage:
-        counts: Final = {
-            **usage,
-            **_token_details(usage),
-            **{key: 0 for key in _RESPONSES_TOKEN_COUNTS if key in usage and usage[key] is None},
-        }
-        return ResponseAPIUsage.model_validate({**counts, **_derived_total_tokens(counts)})
-
-    @staticmethod
-    def billable_usage(usage: object) -> ResponseAPIUsage | None:
-        if isinstance(usage, ResponseAPIUsage):
-            return usage
+    def usage_with_missing_counts_filled(
+        usage: object, estimate: Callable[[], ResponseAPIUsage]
+    ) -> ResponseAPIUsage | None:
         fields: Final = as_str_mapping(usage)
-        if fields is None:
+        if fields is None or not ResponseAPILoggingUtils.is_response_api_usage(fields):
             return None
+        estimated: Final = cache(estimate)
+        reported_input: Final = _token_count(fields.get("input_tokens"))
+        reported_output: Final = _token_count(fields.get("output_tokens"))
+        reported_total: Final = _token_count(fields.get("total_tokens"))
+        input_tokens: Final = _filled_count(
+            reported_input, reported_total, reported_output, lambda: estimated().input_tokens
+        )
+        output_tokens: Final = _filled_count(
+            reported_output, reported_total, reported_input, lambda: estimated().output_tokens
+        )
+        counts: Final = {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens if reported_total is None else reported_total,
+        }
         try:
-            return ResponseAPILoggingUtils.usage_with_null_counts_as_zero(fields)
+            return ResponseAPIUsage.model_validate({**fields, **_token_details(fields), **counts})
         except ValidationError:
-            return None
+            return ResponseAPIUsage.model_validate(counts)
 
     @staticmethod
     def transform_response_api_usage_to_chat_usage(
@@ -1300,11 +1325,22 @@ class ResponseAPILoggingUtils:
             return usage_input
         if isinstance(usage_input, dict) and not ResponseAPILoggingUtils.is_response_api_usage(usage_input):
             return Usage(**usage_input)
-        response_api_usage: Final = (
-            usage_input
-            if isinstance(usage_input, ResponseAPIUsage)
-            else ResponseAPILoggingUtils.usage_with_null_counts_as_zero(usage_input)
-        )
+        response_api_usage: ResponseAPIUsage
+        if isinstance(usage_input, dict):
+            usage_input = dict(usage_input)  # shallow copy; avoid mutating caller
+            # Realtime *_token_details → *_tokens_details when unset.
+            if usage_input.get("input_tokens_details") is None and "input_token_details" in usage_input:
+                usage_input["input_tokens_details"] = usage_input["input_token_details"]
+            if usage_input.get("output_tokens_details") is None and "output_token_details" in usage_input:
+                usage_input["output_tokens_details"] = usage_input["output_token_details"]
+            if usage_input.get("total_tokens") is None:
+                input_tokens: Final = usage_input.get("input_tokens")
+                output_tokens: Final = usage_input.get("output_tokens")
+                if isinstance(input_tokens, int) and isinstance(output_tokens, int):
+                    usage_input["total_tokens"] = input_tokens + output_tokens
+            response_api_usage = ResponseAPIUsage(**usage_input)
+        else:
+            response_api_usage = usage_input
         prompt_tokens: Final[int] = response_api_usage.input_tokens or 0
         completion_tokens: Final[int] = response_api_usage.output_tokens or 0
         prompt_tokens_details: PromptTokensDetailsWrapper | None = None
