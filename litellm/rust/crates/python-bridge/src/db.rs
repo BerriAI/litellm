@@ -139,14 +139,24 @@ pub(crate) fn quaint_url(
     Ok(unpinned.pin(sslcerts).to_string())
 }
 
-/// The url libpq, and so psycopg, connects with for the url quaint connects with. Text the pool cannot read
-/// is returned as written, so psycopg reports what is wrong.
+/// The url libpq, and so psycopg, connects with, verifying what quaint and the Rust pool verify. A url that
+/// verifies only if the server offers TLS asks the server first, as the pool does. A keyword connection string
+/// and a url the pool refuses by name are returned as written, so psycopg reports what is wrong. Other text
+/// raises with a message that carries none of it, since libpq echoes a url it cannot parse, password included.
 #[pyfunction]
-pub(crate) fn libpq_url(url: &str) -> String {
-    litellm_db_resolve::DatabaseUrl::parse(Setting::DatabaseUrl, url).map_or_else(
-        |_| url.to_owned(),
-        |parsed| litellm_db_resolve::libpq::connect_options(&parsed).to_string(),
-    )
+pub(crate) fn libpq_url(py: Python<'_>, url: &str) -> PyResult<String> {
+    let parsed = match litellm_db_resolve::DatabaseUrl::parse(Setting::DatabaseUrl, url) {
+        Ok(parsed) => parsed,
+        Err(error @ litellm_db_resolve::Error::Url { .. })
+            if litellm_db_resolve::libpq::is_url(url) =>
+        {
+            return Err(PyValueError::new_err(error.to_string()));
+        }
+        Err(_) => return Ok(url.to_owned()),
+    };
+    let runtime = litellm_host_python::runtime_handle()?;
+    let settled = py.detach(|| runtime.block_on(litellm_db_resolve::settle(&parsed)));
+    Ok(litellm_db_resolve::libpq::connect_options(&parsed, settled).to_string())
 }
 
 /// The in-container PgBouncer's ini, and the loopback URLs the proxy connects to it with.

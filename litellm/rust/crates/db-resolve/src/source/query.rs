@@ -69,6 +69,14 @@ pub(crate) enum Class {
 }
 
 impl Key {
+    /// Whether the key says which server to trust and how hard, which every writer spells its own way.
+    pub(crate) const fn names_server_trust(self) -> bool {
+        matches!(
+            self,
+            Self::Sslmode | Self::Sslaccept | Self::Sslcert | Self::Sslrootcert
+        )
+    }
+
     pub(crate) const fn class(self) -> Class {
         match self {
             Self::Host => Class::Server,
