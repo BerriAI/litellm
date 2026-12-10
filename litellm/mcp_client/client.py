@@ -297,6 +297,11 @@ class _MCPResponseStream(httpx2.AsyncByteStream):
             raise
 
 
+def _notify_tool_dispatch(callback: Callable[[], None] | None) -> None:
+    if callback is not None:
+        callback()
+
+
 _ABANDONED_STDIO_SESSIONS: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: keeps teardown tasks referenced
 
 
@@ -1271,6 +1276,8 @@ class MCPClient:
         raise_on_error: bool = False,
         allow_input_required: bool = False,
         persistent_session: "PersistentMCPSession | None" = None,
+        *,
+        on_tool_dispatch: Callable[[], None] | None = None,
     ) -> MCPCallToolResult | InputRequiredResult:
         """
         Call an MCP Tool.
@@ -1320,6 +1327,7 @@ class MCPClient:
             async def request(
                 responses: InputResponses | None, state: str | None
             ) -> MCPCallToolResult | InputRequiredResult:
+                _notify_tool_dispatch(on_tool_dispatch)
                 return await session.call_tool(
                     name=call_tool_request_params.name,
                     arguments=call_tool_request_params.arguments,
