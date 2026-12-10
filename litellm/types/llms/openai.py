@@ -1330,6 +1330,7 @@ OpenAIImageGenerationOptionalParams = Literal[
     "n",
     "output_compression",
     "output_format",
+    "partial_images",
     "quality",
     "response_format",
     "size",
