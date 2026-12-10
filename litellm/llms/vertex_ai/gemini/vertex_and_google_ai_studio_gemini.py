@@ -4438,7 +4438,7 @@ class VertexLLM(VertexBase):
             completion_stream=None,
             make_call=open_with_fresh_cache,
             model=model,
-            custom_llm_provider="vertex_ai_beta",
+            custom_llm_provider="gemini" if custom_llm_provider == "gemini" else "vertex_ai_beta",
             logging_obj=logging_obj,
         )
         return streaming_response
@@ -4749,7 +4749,7 @@ class VertexLLM(VertexBase):
                 completion_stream=None,
                 make_call=open_with_fresh_cache,
                 model=model,
-                custom_llm_provider="vertex_ai_beta",
+                custom_llm_provider="gemini" if custom_llm_provider == "gemini" else "vertex_ai_beta",
                 logging_obj=logging_obj,
             )
 

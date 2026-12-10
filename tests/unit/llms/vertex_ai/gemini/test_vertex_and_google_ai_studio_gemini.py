@@ -14875,3 +14875,38 @@ def test_gemini_tools_measure_the_enum_budget_in_utf8_bytes(const: str, pinned: 
     assert declarations[0]["parameters"]["properties"]["source"] == (
         {"type": "string", "enum": [const]} if pinned else {"type": "string"}
     )
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.parametrize("sync", [True, False])
+async def test_gemini_stream_error_names_gemini_as_the_provider(respx_mock: respx.MockRouter, sync: bool) -> None:
+    respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*:streamGenerateContent.*").mock(
+        return_value=httpx.Response(
+            402,
+            json={
+                "error": {
+                    "code": 402,
+                    "message": "Your prepayment credits are depleted.",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+        )
+    )
+    kwargs: Final = {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+        "api_key": "test-api-key",
+        "num_retries": 0,
+    }
+
+    with pytest.raises(litellm.PaymentRequiredError) as excinfo:
+        if sync:
+            for _ in litellm.completion(**kwargs):
+                pass
+        else:
+            async for _ in await litellm.acompletion(**kwargs):
+                pass
+
+    assert excinfo.value.llm_provider == "gemini"
+    assert "Vertex_ai_beta" not in str(excinfo.value)
