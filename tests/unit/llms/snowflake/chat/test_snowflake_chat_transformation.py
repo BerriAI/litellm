@@ -973,6 +973,39 @@ class TestSnowflakeChatCompletion:
         assert sent_body is not None
         assert {name: sent_body.get(name) for name in params} == params
 
+    def test_openai_model_registered_without_capability_flags_follows_its_openai_name(self):
+        litellm.register_model(
+            {
+                "snowflake/openai-gpt-5.2": {
+                    "litellm_provider": "snowflake",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.000001,
+                    "output_cost_per_token": 0.000002,
+                }
+            }
+        )
+        sent_bodies: Final[list[dict[str, object] | None]] = []
+
+        def cortex_answers(request: httpx.Request) -> httpx.Response:
+            sent_bodies.append(loads_json_object(request.content.decode()))
+            return httpx.Response(200, json=_chat_response())
+
+        completion(
+            model="snowflake/openai-gpt-5.2",
+            messages=self.messages,
+            api_key="fake-jwt",
+            account_id="FAKE-ACCOUNT",
+            api_base=FAKE_API_BASE,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(cortex_answers))),
+            response_format={"type": "json_object"},
+            reasoning_effort={"effort": "low", "summary": "auto"},
+        )
+
+        assert len(sent_bodies) == 1
+        sent_body: Final = sent_bodies[0]
+        assert sent_body is not None
+        assert (sent_body.get("response_format"), sent_body.get("reasoning_effort")) == ({"type": "json_object"}, "low")
+
     @pytest.mark.parametrize(
         ("model", "param"),
         [
@@ -1068,7 +1101,9 @@ class TestSnowflakeChatCompletion:
 
         def snowflake_sends_usage_only_when_asked(request: httpx.Request) -> httpx.Response:
             sent_body: Final = loads_json_object(request.content.decode())
-            asked_for_usage: Final = sent_body is not None and sent_body.get("stream_options") == {"include_usage": True}
+            asked_for_usage: Final = sent_body is not None and sent_body.get("stream_options") == {
+                "include_usage": True
+            }
             events: Final = (*content_events, usage_event) if asked_for_usage else content_events
             sse_body: Final = "".join(f"data: {event}\n\n" for event in events) + "data: [DONE]\n\n"
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body.encode())

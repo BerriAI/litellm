@@ -129,28 +129,33 @@ def is_snowflake_claude_model(model: str) -> bool:
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
 
 
-def _cost_map_allows(row: Mapping[str, object], param: str) -> bool:
-    is_reasoning_model: Final = row.get("supports_reasoning") is True
-    if param == "reasoning_effort":
-        return is_reasoning_model
-    if param == "response_format":
-        return row.get("supports_response_schema") is True
-    if param == "parallel_tool_calls":
-        return row.get("supports_function_calling") is True
-    return not (is_reasoning_model and param in _PARAMS_OPENAI_REASONING_MODELS_REJECT)
+def _declared(row: Mapping[str, object], flag: str) -> bool | None:
+    value: Final = row.get(flag)
+    return value if isinstance(value, bool) else None
 
 
 def _openai_only_params(model: str) -> tuple[str, ...]:
     name: Final = model.lower().removeprefix("snowflake/")
     if not name.startswith(_OPENAI_MODEL_PREFIX):
         return ()
-    row: Final = as_str_mapping(published().get(f"snowflake/{name}"))
-    if row is not None:
-        return tuple(param for param in _CORTEX_OPENAI_ONLY_PARAMS if _cost_map_allows(row, param))
+    row: Final = as_str_mapping(published().get(f"snowflake/{name}")) or {}
     accepted_by_openai: Final = frozenset(
         litellm.OpenAIConfig().get_supported_openai_params(name.removeprefix(_OPENAI_MODEL_PREFIX))
     )
-    return tuple(param for param in _CORTEX_OPENAI_ONLY_PARAMS if param in accepted_by_openai)
+    is_reasoning_model: Final = _declared(row, "supports_reasoning")
+    declared_by_param: Final = {
+        "reasoning_effort": is_reasoning_model,
+        "response_format": _declared(row, "supports_response_schema"),
+        "parallel_tool_calls": _declared(row, "supports_function_calling"),
+        **dict.fromkeys(
+            _PARAMS_OPENAI_REASONING_MODELS_REJECT, None if is_reasoning_model is None else not is_reasoning_model
+        ),
+    }
+    return tuple(
+        param
+        for param in _CORTEX_OPENAI_ONLY_PARAMS
+        if (param in accepted_by_openai if declared_by_param[param] is None else declared_by_param[param])
+    )
 
 
 def _convert_image_url_to_anthropic(block: Mapping[str, object]) -> object:
@@ -518,12 +523,14 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         max_tokens: Final = optional_params.pop("max_tokens", None)
         max_completion_tokens: Final = optional_params.pop("max_completion_tokens", None)
         resolved_max: Final = max_completion_tokens or max_tokens
+        reasoning_effort: Final = as_str_mapping(optional_params.get("reasoning_effort"))
 
         body: Final[dict[str, object]] = {
             "model": model.removeprefix("snowflake/"),
             "messages": messages,
             "stream": stream,
             **optional_params,
+            **({} if reasoning_effort is None else {"reasoning_effort": reasoning_effort.get("effort")}),
             **extra_body,
         }
 
