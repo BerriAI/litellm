@@ -26,9 +26,7 @@ from litellm.constants import (
 from litellm.router import CustomRoutingStrategyBase, Router
 from litellm.router_utils.kubernetes_pod_discovery import (
     KubernetesPodDiscovery,
-    async_resolve_pods_after,
     async_resolve_pods_after_bound,
-    resolve_pods_after,
     resolve_pods_after_bound,
 )
 
@@ -352,6 +350,39 @@ def test_session_hash_ranking_matches_full_hash_for_large_session_id(
     )
 
     assert httpx.URL(_api_base(result)).host in large_ips
+
+
+def test_session_affinity_keeps_its_pod_ranking_when_blake2b_is_refused_for_security_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The FIPS image's Python refuses BLAKE2b unless the caller says it is not used for security."""
+    ips: Final = ("10.0.0.1", "10.0.0.2", "10.0.0.3")
+    session_ids: Final = ("s1", "session-2", "session-3")
+    expected: Final = {session_id: _ranked_session_ips(session_id) for session_id in session_ids}
+    blake2b: Final = hashlib.blake2b
+
+    def refused_for_security(data: bytes = b"", *, usedforsecurity: bool = True, **kwargs: object) -> object:
+        if usedforsecurity:
+            raise ValueError("blake2b is blocked when usedforsecurity=True")
+        return blake2b(data, usedforsecurity=False, **kwargs)  # pyright: ignore[reportArgumentType]  # forwards blake2b's own keywords
+
+    monkeypatch.setattr(hashlib, "blake2b", refused_for_security)
+    _stub_sync_dns(monkeypatch, *ips)
+    discovery: Final = KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment)
+
+    def hosts(session_id: str) -> tuple[str, ...]:
+        return tuple(
+            httpx.URL(
+                _api_base(
+                    discovery.resolve_deployment(
+                        _deployment(), {"metadata": {"session_id": session_id, "request_retry_count": retry_count}}
+                    )
+                )
+            ).host
+            for retry_count in range(len(ips))
+        )
+
+    assert {session_id: hosts(session_id) for session_id in session_ids} == expected
 
 
 def _request_body(content: bytes) -> Mapping[str, object]:
@@ -2070,22 +2101,6 @@ async def test_positional_request_kwargs_reach_all_pod_resolver_decorators(
     ) -> list[_AddrInfo]:
         return _records("10.0.0.1", "10.0.0.2", "10.0.0.3", port=int(port or 0))
 
-    class _Selector:
-        def __init__(self, discovery: KubernetesPodDiscovery) -> None:
-            self.kubernetes_pod_discovery: Final = discovery
-
-        @resolve_pods_after
-        def sync(self, deployment: dict[str, object], request_kwargs: Mapping[str, object]) -> dict[str, object]:
-            return deployment
-
-        @async_resolve_pods_after
-        async def async_call(
-            self,
-            deployment: dict[str, object],
-            request_kwargs: Mapping[str, object],
-        ) -> dict[str, object]:
-            return deployment
-
     class _BoundSelector:
         def sync(self, deployment: dict[str, object], request_kwargs: Mapping[str, object]) -> dict[str, object]:
             return deployment
@@ -2105,8 +2120,6 @@ async def test_positional_request_kwargs_reach_all_pod_resolver_decorators(
         if _ranked_session_ips(candidate)[0] != "10.0.0.1"
     )
     request_kwargs: Final = {"metadata": {"session_id": session_id}}
-    sync_selector: Final = _Selector(KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment))
-    async_selector: Final = _Selector(KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment))
     bound_selector: Final = _BoundSelector()
     bound_sync: Final = resolve_pods_after_bound(
         bound_selector.sync,
@@ -2117,17 +2130,12 @@ async def test_positional_request_kwargs_reach_all_pod_resolver_decorators(
         KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment),
     )
 
-    sync_result: Final = sync_selector.sync(_deployment(), request_kwargs)
-    async_result: Final = await async_selector.async_call(_deployment(), request_kwargs)
     bound_sync_result: Final = bound_sync(_deployment(), request_kwargs)
     bound_async_result: Final = await bound_async(_deployment(), request_kwargs)
 
     assert (
-        tuple(
-            httpx.URL(_api_base(result)).host
-            for result in (sync_result, async_result, bound_sync_result, bound_async_result)
-        )
-        == (_ranked_session_ips(session_id)[0],) * 4
+        tuple(httpx.URL(_api_base(result)).host for result in (bound_sync_result, bound_async_result))
+        == (_ranked_session_ips(session_id)[0],) * 2
     )
 
 

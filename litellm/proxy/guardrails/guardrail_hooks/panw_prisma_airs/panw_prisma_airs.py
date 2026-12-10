@@ -10,7 +10,7 @@ import itertools
 import json
 import os
 import re
-from collections.abc import AsyncIterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Iterable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias
@@ -24,11 +24,18 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.caching import DualCache
+from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.core_helpers import decoded_json_object
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    decoded_json_object,
+    is_undecodable_json_object,
+    joined,
+    json_contains,
+)
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     tool_calls_with_server_tool_calls,
@@ -39,6 +46,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    message_slot_texts,
     role_out_of_guardrail_scope,
 )
 from litellm.llms.custom_httpx.http_handler import (
@@ -145,6 +153,7 @@ class _ResponsesInputItem(LiteLLMBaseModel):
 _ResponsesInput: TypeAlias = str | tuple[_ResponsesInputItem, ...] | None
 _RESPONSES_INPUT: Final[TypeAdapter[_ResponsesInput]] = TypeAdapter(_ResponsesInput)
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)
+_DECODED_JSON: Final = TypeAdapter(object)
 _NO_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
 
 
@@ -165,7 +174,7 @@ def _mcp_tool_input(mcp_arguments: object) -> str | None:
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.proxy.guardrails.guardrail_hooks.panw_prisma_airs import PanwPrismaAirsGuardrailConfigModel
 
 
 def _parse_bool_setting(name: str, value: object) -> bool:
@@ -320,10 +329,18 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         if super().should_run_guardrail(data, event_type):
             return True
         compat: Final = self._MCP_COMPAT_MAP.get(event_type)
-        if compat is not None:
-            if super().should_run_guardrail(data, compat):
-                return True
-        return False
+        if compat is None:
+            return False
+        if self._attached_to_mcp_server(data, event_type):
+            return self._runs_on_event(data, compat)
+        return super().should_run_guardrail(data, compat)
+
+    def runs_on_mcp_events(self, events: Iterable[GuardrailEventHooks]) -> bool:
+        return any(
+            self._event_hook_is_event_type(event)
+            or (event in self._MCP_COMPAT_MAP and self._event_hook_is_event_type(self._MCP_COMPAT_MAP[event]))
+            for event in events
+        )
 
     def _extract_text_from_messages(self, messages: Sequence[Mapping[str, object]]) -> str:
         """Extract text content from messages array."""
@@ -347,14 +364,14 @@ class PanwPrismaAirsHandler(CustomGuardrail):
 
         return ""
 
-    def _extract_text_from_content_list(self, content_list: list[dict[str, Any]]) -> str:
+    def _extract_text_from_content_list(self, content_list: Sequence[object]) -> str:
         """Extract text from content list format."""
         text_parts: Final = [
             part.get("text", "")
-            for part in content_list
+            for part in map(as_str_mapping, content_list)
             if isinstance(part, dict) and part.get("type") == "text" and part.get("text")
         ]
-        return " ".join(text_parts) if text_parts else ""
+        return joined(" ", text_parts) if text_parts else ""
 
     def _extract_response_text(self, response: ModelResponse) -> str:
         """
@@ -363,7 +380,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         Returns concatenated text for scanning.
         """
         try:
-            text_parts: Final = []
+            text_parts: Final[list[str]] = []
 
             if hasattr(response, "choices") and response.choices:
                 for choice in response.choices:
@@ -394,7 +411,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         metadata: Mapping[str, object] | None = None,
         call_id: object = None,
         tool_event: _AirsToolEvent | None = None,
-    ) -> dict[str, object]:
+    ) -> Mapping[str, object]:
         """Call PANW Prisma AIRS API to scan content or a tool_event."""
 
         if tool_event is None and not content.strip():
@@ -506,30 +523,32 @@ class PanwPrismaAirsHandler(CustomGuardrail):
             )
             response.raise_for_status()
 
-            result: Final[dict[str, object]] = response.json()
+            result: Final = _DECODED_JSON.validate_python(response.json())
 
             # Validate response format
-            if "action" not in result:
+            if not json_contains(result, "action"):
                 verbose_proxy_logger.error("PANW Prisma AIRS: Invalid API response format: %s", result)
                 return {"action": "block", "category": "api_error"}
 
+            body: Final = decoded_json_object(result)
+
             # Check for profile-related errors from PANW API
-            if result.get("action") == "block" and "error" in result:
-                error_msg: Final = str(result.get("error", "")).lower()
+            if body.get("action") == "block" and "error" in body:
+                error_msg: Final = str(body.get("error", "")).lower()
                 if "profile" in error_msg and (
                     "not found" in error_msg or "required" in error_msg or "invalid" in error_msg
                 ):
                     verbose_proxy_logger.error(
                         "PANW Prisma AIRS: Profile configuration error. Ensure your API key has a linked profile in Strata Cloud Manager, or provide 'profile_name' or 'profile_id' in config/metadata. PANW API response: %s",
-                        result,
+                        body,
                     )
 
             verbose_proxy_logger.debug(
                 "PANW Prisma AIRS: Scan result - Action: %s, Category: %s",
-                result.get("action"),
-                result.get("category", "unknown"),
+                body.get("action"),
+                body.get("category", "unknown"),
             )
-            return result
+            return body
 
         except httpx.HTTPStatusError as e:
             status: Final = e.response.status_code
@@ -649,7 +668,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         return None
 
     @staticmethod
-    def _mask_content_list(content_list: list, masked_text: str) -> list:
+    def _mask_content_list(content_list: Sequence[object], masked_text: str) -> list:
         """Replace text parts in a content list, preserving non-text parts (images, etc.)."""
         new_content: Final = []
         for part in content_list:
@@ -661,7 +680,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
 
     @staticmethod
     def _apply_mcp_masking(
-        request_data: dict,
+        request_data: dict[str, object],
         original_args: object,
         masked_text: str,
         *,
@@ -839,7 +858,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
 
     def _handle_api_error_with_logging(
         self,
-        scan_result: dict[str, object],
+        scan_result: Mapping[str, object],
         data: dict[str, object],
         start_time: datetime,
         event_type: GuardrailEventHooks,
@@ -958,9 +977,14 @@ class PanwPrismaAirsHandler(CustomGuardrail):
             line = line.strip()
             if not line.startswith("data: "):
                 continue
+            if is_undecodable_json_object(line[6:]):
+                raise GuardrailRaisedException(
+                    message="PANW Prisma AIRS could not read an event in the upstream stream, so it cannot scan the response",
+                    should_wrap_with_default_message=False,
+                )
             try:
                 data = _DECODED_ARGUMENTS.validate_python(json.loads(line[6:]))
-            except (json.JSONDecodeError, ValueError):
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(data, dict):
                 continue
@@ -974,7 +998,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
     def _extract_text_from_streaming_events(chunks: Sequence[object]) -> str:
         """Extract text from /v1/responses streaming events (object or dict)."""
 
-        def _attr(c, key):
+        def _attr(c: object, key: str) -> object:
             val = getattr(c, key, None)
             if val is None and isinstance(c, dict):
                 val = c.get(key)
@@ -1003,7 +1027,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                         parts.append(text)
         return "".join(parts)
 
-    async def _scan_raw_streaming_text(self, text: str, request_data: dict, start_time: datetime) -> None:
+    async def _scan_raw_streaming_text(self, text: str, request_data: dict[str, object], start_time: datetime) -> None:
         """Scan text from non-ModelResponse streaming chunks. Raises HTTPException(400) on block.
 
         Note: response masking is not supported on raw streaming paths
@@ -1361,9 +1385,9 @@ class PanwPrismaAirsHandler(CustomGuardrail):
     async def _scan_and_process_streaming_response(
         self,
         assembled_model_response: ModelResponse,
-        request_data: dict,
+        request_data: dict[str, object],
         start_time: datetime,
-    ) -> tuple[bool, ModelResponse, dict[str, object]]:
+    ) -> tuple[bool, ModelResponse, Mapping[str, object]]:
         """
         Scan assembled streaming response and apply masking if needed.
         Returns (content_was_modified, response, scan_result).
@@ -1427,7 +1451,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         user_api_key_dict: UserAPIKeyAuth,
         response: AsyncIterable[object],
         request_data: dict[str, object],
-    ):
+    ) -> AsyncGenerator[object, None]:
         """
         Process streaming response chunks and scan the assembled response.
         """
@@ -1547,11 +1571,11 @@ class PanwPrismaAirsHandler(CustomGuardrail):
 
     async def _scan_tool_calls_for_guardrail(
         self,
-        tool_calls: list,
+        tool_calls: Sequence[ToolCallLike],
         is_response: bool,
         metadata: Mapping[str, object],
         call_id: object,
-        request_data: dict,
+        request_data: dict[str, object],
         start_time: datetime,
     ) -> None:
         """Scan tool calls with allow/block/mask treatment (in-place modification).
@@ -1695,12 +1719,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
     @staticmethod
     def _message_texts(message: AllMessageValues) -> tuple[str, ...]:
         """Text entries the framework flattens out of one structured message."""
-        content: Final = message.get("content")
-        if isinstance(content, str):
-            return (content,)
-        if not isinstance(content, list):
-            return ()
-        return tuple(text for item in content if isinstance(item, dict) and isinstance(text := item.get("text"), str))
+        return message_slot_texts(message)
 
     @classmethod
     def _text_source_message_indices(
@@ -1813,6 +1832,9 @@ class PanwPrismaAirsHandler(CustomGuardrail):
 
     def supports_scan_only_tool_results(self) -> bool:
         return False
+
+    def supports_scan_tool_descriptions_as_text(self) -> bool:
+        return True
 
     def supports_structured_messages(self) -> bool:
         return False
@@ -2080,7 +2102,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         return inputs
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> "type[PanwPrismaAirsGuardrailConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.panw_prisma_airs import (
             PanwPrismaAirsGuardrailConfigModel,
         )

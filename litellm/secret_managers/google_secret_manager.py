@@ -1,8 +1,14 @@
+import asyncio
 import base64
+import hashlib
 import os
-from collections.abc import Mapping
-from typing import Final
+import re
+from collections.abc import Mapping, Sequence
+from threading import Lock
+from typing import Final, Protocol, TypeAlias
+from weakref import WeakValueDictionary
 
+import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
@@ -10,15 +16,39 @@ from litellm._logging import verbose_logger
 from litellm.caching.caching import InMemoryCache
 from litellm.constants import SECRET_MANAGER_REFRESH_INTERVAL
 from litellm.integrations.gcs_bucket.gcs_bucket_base import GCSBucketBase
+from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
+from litellm.secret_managers.base_secret_manager import BaseSecretManager
 from litellm.types.proxy.common_proxy_errors import CommonProxyErrors
 from litellm.types.secret_managers.main import KeyManagementSystem
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _BASE64_TEXT: Final = TypeAdapter(str, config=ConfigDict(strict=True, hide_input_in_errors=True))
+_INVALID_SECRET_ID_CHAR: Final = re.compile(r"[^A-Za-z0-9_-]")
+_MAX_SECRET_ID_LENGTH: Final = 255
+_SecretMutationResponse: TypeAlias = dict[str, object]
 
 
-class GoogleSecretManager(GCSBucketBase):
+def _google_secret_id(secret_name: str) -> str:
+    suffix: Final = "-" + hashlib.sha256(secret_name.encode("utf-8")).hexdigest()[:16]
+    prefix: Final = _INVALID_SECRET_ID_CHAR.sub("-", secret_name)[: _MAX_SECRET_ID_LENGTH - len(suffix)]
+    return prefix + suffix
+
+
+class _SecretCache(Protocol):
+    @property
+    def cache_dict(self) -> Mapping[str, object]: ...
+
+    def set_cache(self, key: str, value: object) -> None: ...
+
+    def evict_element_if_expired(self, key: str) -> bool: ...
+
+
+class _SecretReadEpoch:
+    pass
+
+
+class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
     def __init__(
         self,
         refresh_interval: int | None = SECRET_MANAGER_REFRESH_INTERVAL,
@@ -47,6 +77,8 @@ class GoogleSecretManager(GCSBucketBase):
         _refresh_interval = os.environ.get("GOOGLE_SECRET_MANAGER_REFRESH_INTERVAL", refresh_interval)
         _refresh_interval = int(_refresh_interval) if _refresh_interval else refresh_interval
         self.cache = InMemoryCache(default_ttl=_refresh_interval)  # store in memory for 1 day
+        self._read_epochs = WeakValueDictionary[str, _SecretReadEpoch]()
+        self._cache_lock = Lock()
 
         _always_read_secret_manager: Final = os.environ.get(
             "GOOGLE_SECRET_MANAGER_ALWAYS_READ_SECRET_MANAGER",
@@ -67,6 +99,7 @@ class GoogleSecretManager(GCSBucketBase):
         Returns:
             str: The secret value if successful, None otherwise.
         """
+        epoch: Final = self._secret_read_epoch(secret_name)
         if self.always_read_secret_manager is not True:
             cached_secret: Final = self.cache.get_cache(secret_name)
             if cached_secret is not None:
@@ -83,7 +116,7 @@ class GoogleSecretManager(GCSBucketBase):
 
         if response.status_code != 200:
             verbose_logger.error("Google Secret Manager retrieval error: %s", str(response.text))
-            self.cache.set_cache(secret_name, None)  # Cache that the secret was not found
+            self._cache_secret_if_current(secret_name, epoch, None)  # Cache that the secret was not found
             raise ValueError(f"secret {secret_name} not found in Google Secret Manager. Error: {response.text}")
 
         verbose_logger.debug(
@@ -100,8 +133,178 @@ class GoogleSecretManager(GCSBucketBase):
             _decoded_value: Final = base64.b64decode(_BASE64_TEXT.validate_python(_base64_encoded_value)).decode(
                 "utf-8"
             )
-            self.cache.set_cache(secret_name, _decoded_value)  # Cache the retrieved secret
+            self._cache_secret_if_current(secret_name, epoch, _decoded_value)  # Cache the retrieved secret
             return _decoded_value
 
-        self.cache.set_cache(secret_name, None)  # Cache that the secret was not found
+        self._cache_secret_if_current(secret_name, epoch, None)  # Cache that the secret was not found
         raise ValueError(f"secret {secret_name} not found in Google Secret Manager")
+
+    @property
+    def _secrets_url(self) -> str:
+        return f"https://secretmanager.googleapis.com/v1/projects/{self.PROJECT_ID}/secrets"
+
+    @property
+    def _secret_cache(self) -> _SecretCache:
+        return require_attributes(self.cache, _SecretCache, "cache_dict", "set_cache", "evict_element_if_expired")
+
+    def _read_cached_secret(self, secret_id: str) -> tuple[bool, str | None]:
+        cache: Final = self._secret_cache
+        if self.always_read_secret_manager or cache.evict_element_if_expired(secret_id):
+            return False, None
+        cached_value: Final = cache.cache_dict.get(secret_id)
+        return secret_id in cache.cache_dict, cached_value if isinstance(cached_value, str) else None
+
+    def _secret_read_epoch(self, secret_id: str) -> _SecretReadEpoch:
+        with self._cache_lock:
+            epoch: Final = self._read_epochs.get(secret_id)
+            if epoch is not None:
+                return epoch
+            new_epoch: Final = _SecretReadEpoch()
+            self._read_epochs[secret_id] = new_epoch
+            return new_epoch
+
+    def _cache_secret_if_current(self, secret_id: str, epoch: _SecretReadEpoch, value: str | None) -> None:
+        with self._cache_lock:
+            if self._read_epochs.get(secret_id) is epoch:
+                self._secret_cache.set_cache(secret_id, value)
+
+    def _invalidate_secret_cache(self, secret_id: str) -> None:
+        with self._cache_lock:
+            self._read_epochs.pop(secret_id, None)
+            self.cache.delete_cache(secret_id)
+
+    def _read_secret_response(self, secret_id: str, epoch: _SecretReadEpoch, response: httpx.Response) -> str | None:
+        if response.status_code == 404:
+            self._cache_secret_if_current(secret_id, epoch, None)
+            return None
+        response.raise_for_status()
+        secret: Final = _JSON_OBJECT.validate_python(response.json())
+        data: Final = _JSON_OBJECT.validate_python(secret.get("payload", {})).get("data")
+        value: Final = (
+            base64.b64decode(_BASE64_TEXT.validate_python(data)).decode("utf-8") if data is not None else None
+        )
+        self._cache_secret_if_current(secret_id, epoch, value)
+        return value
+
+    def sync_read_secret(
+        self,
+        secret_name: str,
+        optional_params: Mapping[str, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
+        secret_id: Final = _google_secret_id(secret_name)
+        epoch: Final = self._secret_read_epoch(secret_id)
+        cached, value = self._read_cached_secret(secret_id)
+        if cached:
+            return value
+        response: Final = self.sync_httpx_client.get(
+            url=f"{self._secrets_url}/{secret_id}/versions/latest:access",
+            headers=self.sync_construct_request_headers(),
+            timeout=timeout,
+        )
+        return self._read_secret_response(secret_id, epoch, response)
+
+    async def async_read_secret(
+        self,
+        secret_name: str,
+        optional_params: Mapping[object, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
+        secret_id: Final = _google_secret_id(secret_name)
+        epoch: Final = self._secret_read_epoch(secret_id)
+        cached, value = self._read_cached_secret(secret_id)
+        if cached:
+            return value
+        headers: Final = await asyncio.to_thread(self.sync_construct_request_headers)
+        response: Final = await self.async_httpx_client.get(
+            url=f"{self._secrets_url}/{secret_id}/versions/latest:access", headers=headers, timeout=timeout
+        )
+        return self._read_secret_response(secret_id, epoch, response)
+
+    async def _add_secret_version(
+        self,
+        secret_id: str,
+        secret_value: str,
+        headers: Mapping[str, str],
+        timeout: float | httpx.Timeout | None,
+    ) -> _SecretMutationResponse:
+        data: Final = base64.b64encode(secret_value.encode("utf-8")).decode("ascii")
+        response: Final = await self.async_httpx_client.post(
+            url=f"{self._secrets_url}/{secret_id}:addVersion",
+            headers=headers,
+            json={"payload": {"data": data}},
+            timeout=timeout,
+        )
+        self._invalidate_secret_cache(secret_id)
+        return dict(_JSON_OBJECT.validate_python(response.json()))
+
+    async def async_write_secret(
+        self,
+        secret_name: str,
+        secret_value: str,
+        description: str | None = None,
+        optional_params: Mapping[object, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        tags: Mapping[str, object] | Sequence[object] | None = None,
+    ) -> _SecretMutationResponse:
+        secret_id: Final = _google_secret_id(secret_name)
+        headers: Final = await asyncio.to_thread(self.sync_construct_request_headers)
+        try:
+            await self.async_httpx_client.post(
+                url=self._secrets_url,
+                params={"secretId": secret_id},
+                json={"replication": {"automatic": {}}},
+                headers=headers,
+                timeout=timeout,
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 409:
+                raise
+        return await self._add_secret_version(secret_id, secret_value, headers, timeout)
+
+    async def async_delete_secret(
+        self,
+        secret_name: str,
+        recovery_window_in_days: int | None = 7,
+        optional_params: Mapping[object, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> Mapping[str, object]:
+        secret_id: Final = _google_secret_id(secret_name)
+        headers: Final = await asyncio.to_thread(self.sync_construct_request_headers)
+        try:
+            response: Final = await self.async_httpx_client.delete(
+                url=f"{self._secrets_url}/{secret_id}", headers=headers, timeout=timeout
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            self._invalidate_secret_cache(secret_id)
+            return {}
+        self._invalidate_secret_cache(secret_id)
+        return _JSON_OBJECT.validate_python(response.json()) if response.content else {}
+
+    async def async_rotate_secret(
+        self,
+        current_secret_name: str,
+        new_secret_name: str,
+        new_secret_value: str,
+        optional_params: Mapping[object, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> _SecretMutationResponse:
+        current_secret_id: Final = _google_secret_id(current_secret_name)
+        new_secret_id: Final = _google_secret_id(new_secret_name)
+        if current_secret_id == new_secret_id:
+            headers: Final = await asyncio.to_thread(self.sync_construct_request_headers)
+            try:
+                return await self._add_secret_version(new_secret_id, new_secret_value, headers, timeout)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 404:
+                    raise
+            return await self.async_write_secret(
+                new_secret_name, new_secret_value, optional_params=optional_params, timeout=timeout
+            )
+        result: Final = await self.async_write_secret(
+            new_secret_name, new_secret_value, optional_params=optional_params, timeout=timeout
+        )
+        await self.async_delete_secret(current_secret_name, optional_params=optional_params, timeout=timeout)
+        return result
