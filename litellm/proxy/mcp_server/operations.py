@@ -1458,7 +1458,11 @@ async def _get_tools_from_mcp_servers(
         rules_obj: Final = Rules()
         list_tools_call_id: Final = str(uuid.uuid4())
         caller_session_id: Final = get_session_id_from_headers(raw_headers)
-        effective_litellm_trace_id: Final = litellm_trace_id or get_chain_id_from_headers(raw_headers)
+        effective_litellm_trace_id: Final = (
+            litellm_trace_id
+            or get_chain_id_from_headers(raw_headers)
+            or (list_tools_call_id if caller_session_id else None)
+        )
         spend_logs_metadata: Final[dict[str, object]] = {
             "mcp_operation": "list_tools",
         }
