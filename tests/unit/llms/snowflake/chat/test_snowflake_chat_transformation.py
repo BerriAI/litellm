@@ -973,6 +973,59 @@ class TestSnowflakeChatCompletion:
         assert sent_body is not None
         assert {name: sent_body.get(name) for name in params} == params
 
+    @pytest.mark.parametrize(
+        ("reasoning_effort", "drop_params", "sent"),
+        [
+            ({"effort": "high", "summary": "detailed"}, False, {"reasoning_effort": "high"}),
+            ({"summary": "detailed"}, False, {}),
+            ("xhigh", True, {}),
+        ],
+    )
+    def test_reasoning_effort_reaches_cortex_only_as_a_tier_it_documents(
+        self, reasoning_effort: object, drop_params: bool, sent: dict[str, object]
+    ):
+        sent_bodies: Final[list[dict[str, object] | None]] = []
+
+        def cortex_answers(request: httpx.Request) -> httpx.Response:
+            sent_bodies.append(loads_json_object(request.content.decode()))
+            return httpx.Response(200, json=_chat_response())
+
+        completion(
+            model="snowflake/openai-gpt-5",
+            messages=self.messages,
+            api_key="fake-jwt",
+            account_id="FAKE-ACCOUNT",
+            api_base=FAKE_API_BASE,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(cortex_answers))),
+            reasoning_effort=reasoning_effort,
+            drop_params=drop_params,
+        )
+
+        assert len(sent_bodies) == 1
+        sent_body: Final = sent_bodies[0]
+        assert sent_body is not None
+        assert {name: value for name, value in sent_body.items() if name == "reasoning_effort"} == sent
+
+    def test_reasoning_effort_tier_cortex_does_not_document_is_rejected_before_any_request(self):
+        requests_seen: Final[list[httpx.Request]] = []
+
+        def cortex_answers(request: httpx.Request) -> httpx.Response:
+            requests_seen.append(request)
+            return httpx.Response(200, json=_chat_response())
+
+        with pytest.raises(litellm.UnsupportedParamsError):
+            completion(
+                model="snowflake/openai-gpt-5",
+                messages=self.messages,
+                api_key="fake-jwt",
+                account_id="FAKE-ACCOUNT",
+                api_base=FAKE_API_BASE,
+                client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(cortex_answers))),
+                reasoning_effort="xhigh",
+            )
+
+        assert requests_seen == []
+
     def test_openai_model_registered_without_capability_flags_follows_its_openai_name(self):
         litellm.register_model(
             {

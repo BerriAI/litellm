@@ -77,6 +77,8 @@ _CORTEX_OPENAI_ONLY_PARAMS: Final = (
     "stop",
 )
 
+_CORTEX_REASONING_EFFORTS: Final = frozenset({"none", "minimal", "low", "medium", "high"})
+
 _PARAMS_OPENAI_REASONING_MODELS_REJECT: Final = frozenset(
     {"frequency_penalty", "logit_bias", "presence_penalty", "stop"}
 )
@@ -306,6 +308,31 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
             params.append("stream_options")
         return [*params, *_openai_only_params(model)]
 
+    def map_openai_params(
+        self,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],  # mutable-ok: BaseConfig signature
+        model: str,
+        drop_params: bool,
+    ) -> dict[str, object]:  # mutable-ok: BaseConfig signature
+        mapped: Final = super().map_openai_params(non_default_params, optional_params, model, drop_params)
+        if "reasoning_effort" not in mapped:
+            return mapped
+        requested: Final = mapped.pop("reasoning_effort")
+        effort_object: Final = as_str_mapping(requested)
+        effort: Final = requested if effort_object is None else effort_object.get("effort")
+        if effort in _CORTEX_REASONING_EFFORTS:
+            return {**mapped, "reasoning_effort": effort}
+        if effort is None or litellm.drop_params or drop_params:
+            return mapped
+        raise litellm.UnsupportedParamsError(
+            message=(
+                f"reasoning_effort={effort!r} is not supported for snowflake/{model.removeprefix('snowflake/')}. "
+                "To drop unsupported params set `litellm.drop_params = True`"
+            ),
+            status_code=400,
+        )
+
     def get_complete_url(
         self,
         api_base: str | None,
@@ -523,14 +550,12 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         max_tokens: Final = optional_params.pop("max_tokens", None)
         max_completion_tokens: Final = optional_params.pop("max_completion_tokens", None)
         resolved_max: Final = max_completion_tokens or max_tokens
-        reasoning_effort: Final = as_str_mapping(optional_params.get("reasoning_effort"))
 
         body: Final[dict[str, object]] = {
             "model": model.removeprefix("snowflake/"),
             "messages": messages,
             "stream": stream,
             **optional_params,
-            **({} if reasoning_effort is None else {"reasoning_effort": reasoning_effort.get("effort")}),
             **extra_body,
         }
 
