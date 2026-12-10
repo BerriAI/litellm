@@ -545,6 +545,61 @@ func TestResourceLiteLLMModelUpdateWritesRoutingOnlyWhenItChanges(t *testing.T) 
 	}
 }
 
+func TestResourceLiteLLMModelUpdateSendsNullForRemovedParams(t *testing.T) {
+	var update struct {
+		Params map[string]json.RawMessage `json:"litellm_params"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/model/update" {
+			if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+				t.Errorf("decode model update: %v", err)
+			}
+		}
+		_, _ = w.Write([]byte(modelInfoBody("")))
+	}))
+	defer srv.Close()
+
+	res := resourceLiteLLMModel()
+	base := map[string]any{"model_name": "sonnet-4-5-anthropic", "custom_llm_provider": "anthropic", "base_model": "claude-sonnet-4-5"}
+	applied := maps.Clone(base)
+	applied["thinking_enabled"] = true
+	applied["reasoning_effort"] = "high"
+	applied["additional_litellm_params"] = map[string]any{"guardrails": `["pii-mask"]`, "request_timeout": "600"}
+	planned := maps.Clone(base)
+	planned["additional_litellm_params"] = map[string]any{"request_timeout": "600"}
+
+	created, err := res.Diff(context.Background(), nil, terraform.NewResourceConfigRaw(applied), nil)
+	if err != nil {
+		t.Fatalf("plan model create: %v", err)
+	}
+	d, err := schema.InternalMap(res.Schema).Data(nil, created)
+	if err != nil {
+		t.Fatalf("prepare model create: %v", err)
+	}
+	d.SetId("model-123")
+	state := d.State()
+	diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(planned), nil)
+	if err != nil {
+		t.Fatalf("plan model update: %v", err)
+	}
+	d, err = schema.InternalMap(res.Schema).Data(state, diff)
+	if err != nil {
+		t.Fatalf("prepare model update: %v", err)
+	}
+	if err := resourceLiteLLMModelUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update model: %v", err)
+	}
+
+	got := map[string]string{}
+	for _, key := range []string{"thinking", "reasoning_effort", "guardrails", "request_timeout"} {
+		got[key] = string(update.Params[key])
+	}
+	want := map[string]string{"thinking": "null", "reasoning_effort": "null", "guardrails": "null", "request_timeout": "600"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("litellm_params = %v, want %v", got, want)
+	}
+}
+
 func TestResourceLiteLLMModelRefreshAndUpdateWithRoutingOverride(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

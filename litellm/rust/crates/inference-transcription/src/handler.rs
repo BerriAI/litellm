@@ -27,6 +27,7 @@ pub(super) async fn execute(
     let forwarded = string_headers("audio transcription", call.extra_headers)?;
     let validated = config.validate_environment(
         forwarded,
+        call.api_key,
         provider.model,
         &call.optional_params,
         &env_lookup,

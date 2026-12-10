@@ -1280,6 +1280,10 @@ async def _raise_if_initialize_grants_no_mcp_servers(
             user_api_key_auth=user_api_key_auth,
             client_ip=client_ip,
         )
+    from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
+
+    if await artifact_tool_definitions(user_api_key_auth):
+        return
     no_servers_denial: Final[_McpDeniedDetail] = {
         "error": (
             "The key has no MCP servers granted, or none of its granted servers is loaded and allowed for "
@@ -2249,7 +2253,7 @@ async def _list_tools_before_first_call(
     oauth2_headers: dict[str, str] | None,
     raw_headers: dict[str, str] | None,
     client_ip: str | None = None,
-) -> None:
+) -> ServerOutcome | None:
     """List ``server`` with the caller's own credentials when it does not yet expose ``tool_name`` here.
 
     The startup fill skips a server whose upstream wants the caller's token, and mcp 2 no
@@ -2259,12 +2263,12 @@ async def _list_tools_before_first_call(
     from masking each other.
     """
     if server is None or global_mcp_server_manager.server_exposes_tool(server, tool_name):
-        return
+        return None
     if not _admits(allowed_mcp_servers, server):
-        return
+        return None
     await verify_profile_token(server, user_api_key_auth)
     try:
-        await _get_tools_from_mcp_servers(
+        listing: Final = await _get_tools_from_mcp_servers(
             user_api_key_auth=user_api_key_auth,
             mcp_auth_header=mcp_auth_header,
             mcp_servers=[server.server_id],
@@ -2280,6 +2284,8 @@ async def _list_tools_before_first_call(
         raise
     except Exception as e:  # noqa: BLE001  # best effort: resolution below answers as it did before
         verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
+        return None
+    return listing.outcomes.get(_aggregate_server_key(server))
 
 
 async def execute_mcp_tool(
@@ -2416,7 +2422,7 @@ async def _execute_mcp_tool(
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
     )
-    await _list_tools_before_first_call(
+    first_call_outcome: Final = await _list_tools_before_first_call(
         server=first_call_target,
         tool_name=first_call_tool_name,
         allowed_mcp_servers=allowed_mcp_servers,
@@ -2688,6 +2694,19 @@ async def _execute_mcp_tool(
         # unknown tool name into a misleading 503.
         registered_local_tool: Final = global_mcp_tool_registry.get_tool(original_tool_name)
         if registered_local_tool is None:
+            if (
+                first_call_target is not None
+                and isinstance(first_call_outcome, ServerListFault)
+                and first_call_outcome.tag in ("auth_required", "forbidden")
+            ):
+                refusal_status: Final = 401 if first_call_outcome.tag == "auth_required" else 403
+                raise HTTPException(
+                    status_code=refusal_status,
+                    detail=(
+                        f"MCP server '{_aggregate_server_key(first_call_target)}' requires authorization before "
+                        f"tool '{name}' can be called (upstream HTTP {first_call_outcome.status_code or refusal_status})"
+                    ),
+                )
             raise HTTPException(status_code=404, detail=f"Tool '{original_tool_name}' not found")
 
         # `mcp_server` is None here because the tool name is not in the
@@ -3108,15 +3127,32 @@ async def _fire_mcp_tool_call_logging(
     stripped before the dict is handed to ``post_call_failure_hook``
     callbacks.
     """
-    from litellm.proxy.proxy_server import proxy_logging_obj
+    checked: Final = await _apply_mcp_result_callbacks(logging_obj, result, start_time, end_time)
+    return await _log_mcp_tool_result(logging_obj, checked, start_time, end_time, user_api_key_auth, request_data)
 
+
+async def _apply_mcp_result_callbacks(
+    logging_obj: LiteLLMLoggingObj, result: CallToolResult, start_time: datetime, end_time: datetime
+) -> CallToolResult:
     logging_obj.post_call(original_response=result)
-    result = await logging_obj.async_post_mcp_tool_call_hook(
+    return await logging_obj.async_post_mcp_tool_call_hook(
         kwargs=logging_obj.model_call_details,
         response_obj=result,
         start_time=start_time,
         end_time=end_time,
     )
+
+
+async def _log_mcp_tool_result(
+    logging_obj: LiteLLMLoggingObj,
+    result: CallToolResult,
+    start_time: datetime,
+    end_time: datetime,
+    user_api_key_auth: UserAPIKeyAuth | None,
+    request_data: Mapping[str, object] | None,
+) -> CallToolResult:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
     logging_obj.call_type = CallTypes.call_mcp_tool.value
     error_message: Final = extract_mcp_tool_result_error_message(result)
     if error_message is None:
@@ -3143,6 +3179,129 @@ async def _fire_mcp_tool_call_logging(
             route="/mcp/call_tool",
         )
     return result
+
+
+@dataclass(frozen=True)
+class GatewayNativeToolRun:
+    result: CallToolResult
+    commit: Callable[[], Awaitable[CallToolResult | None]] | None = None
+
+
+async def call_gateway_native_tool(
+    name: str,
+    arguments: Mapping[str, object],
+    logged_arguments: Mapping[str, object],
+    run: Callable[[Mapping[str, object]], Awaitable[GatewayNativeToolRun]],
+    server_name: str,
+    user_api_key_auth: UserAPIKeyAuth,
+    raw_headers: Mapping[str, str] | None,
+    client_ip: str | None,
+) -> CallToolResult:
+    """Run a tool the gateway implements itself through what an upstream tool call goes through: a log entry
+    opened before anything runs, the ``pre_mcp_call`` and ``during_mcp_call`` guardrails over the real
+    arguments, the tool, the ``post_mcp_call`` guardrails over its result, and the success or failure logging
+    that writes the spend log and gives the caller's parallel-request slot back. The slot is taken by the
+    pre-call hook against this log entry, so a call that skipped the logging would hold it until it expired.
+
+    ``logged_arguments`` is what the log entry and logging callbacks record, for a tool whose arguments are too
+    large to keep. ``run`` gets the arguments as the guardrails left them. Its optional commit runs only after both output checks approve.
+    """
+    from litellm.proxy.litellm_pre_call_utils import (
+        add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped legacy request setup
+    )
+    from litellm.proxy.mcp_server.mcp_server_manager import (
+        _record_mcp_guardrail_evaluations,  # pyright: ignore[reportPrivateUsage]  # the record every managed tool call's guardrail pass leaves on its log entry
+    )
+    from litellm.proxy.proxy_server import proxy_config, proxy_logging_obj
+
+    start_time: Final = datetime.now()  # noqa: DTZ005  # logging pipeline uses naive datetimes
+    called: Final = {"name": name, "arguments": dict(logged_arguments), "litellm_call_id": str(uuid.uuid4())}
+    logging_obj, _ = function_setup(
+        original_function=CallTypes.call_mcp_tool.value,
+        rules_obj=Rules(),
+        start_time=start_time,
+        **await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request setup
+            data=dict(called),
+            request=build_synthetic_mcp_request(path="/mcp/tools/call", raw_headers=raw_headers, client_ip=client_ip),
+            user_api_key_dict=user_api_key_auth,
+            proxy_config=proxy_config,
+        ),
+    )
+    request_data: Final = {**called, "litellm_logging_obj": logging_obj}
+    logging_obj.model = f"MCP: {name}"
+    logging_obj.model_call_details["model"] = f"MCP: {name}"
+    logging_obj.model_call_details["mcp_tool_call_metadata"] = StandardLoggingMCPToolCall(
+        name=name,
+        arguments=dict(logged_arguments),
+        mcp_server_name=server_name,
+        namespaced_tool_name=f"{server_name}/{name}",
+        mcp_session_id=_mcp_session_id_from_headers(dict(raw_headers) if raw_headers is not None else None),
+    )
+    hook_kwargs: Final = {
+        "name": name,
+        "arguments": dict(arguments),
+        "server_name": server_name,
+        "user_api_key_auth": user_api_key_auth,
+        "user_api_key_user_id": user_api_key_auth.user_id,
+        "user_api_key_team_id": user_api_key_auth.team_id,
+        "user_api_key_end_user_id": user_api_key_auth.end_user_id,
+        "user_api_key_hash": getattr(user_api_key_auth, "api_key_hash", None),
+        "headers": logging_safe_mcp_headers(raw_headers),
+    }
+    mcp_request: Final = proxy_logging_obj.create_mcp_request_object_from_kwargs(hook_kwargs)  # pyright: ignore[reportUnknownMemberType]  # ProxyLogging takes a bare dict
+    pre_call_data: Final = {
+        **proxy_logging_obj.convert_mcp_to_llm_format(mcp_request, hook_kwargs),
+        "litellm_logging_obj": logging_obj,
+        MCP_SERVER_GUARDRAILS_KEY: list[str](),
+    }
+    try:
+        await _enforce_mcp_server_rate_limit(
+            user_api_key_auth, MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http)
+        )
+        try:
+            modified: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # ProxyLogging returns a bare dict
+                user_api_key_dict=user_api_key_auth,
+                data=pre_call_data,
+                call_type=CallTypes.call_mcp_tool.value,
+            )
+        finally:
+            _record_mcp_guardrail_evaluations(pre_call_data, logging_obj)
+        guarded_arguments: Final = (
+            TypeAdapter(Mapping[str, object]).validate_python(
+                proxy_logging_obj.convert_mcp_hook_response_to_kwargs(modified, hook_kwargs)["arguments"]  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # ProxyLogging returns a bare dict
+            )
+            if modified
+            else arguments
+        )
+        _ = await global_mcp_server_manager._create_during_hook_task(  # pyright: ignore[reportPrivateUsage]  # the during-call guardrail pass every managed tool call runs
+            name=name,
+            arguments=dict(guarded_arguments),
+            server_name_from_prefix=server_name,
+            user_api_key_auth=user_api_key_auth,
+            proxy_logging_obj=proxy_logging_obj,
+            start_time=start_time,
+            server_guardrails=(),
+            litellm_logging_obj=logging_obj,
+        )
+        ran: Final = await run(guarded_arguments)
+        result: Final = await _run_post_mcp_call_guardrails(
+            result=ran.result,
+            litellm_logging_obj=logging_obj,
+            original_auth=user_api_key_auth,
+            guardrail_auth=None,
+            request_data=request_data,
+            server_guardrails=(),
+        )
+        end_time: Final = datetime.now()  # noqa: DTZ005  # logging pipeline uses naive datetimes
+        accepted: Final = not result.is_error
+        checked: Final = await _apply_mcp_result_callbacks(logging_obj, result, start_time, end_time)
+        refused: Final = await ran.commit() if ran.commit is not None and accepted and not checked.is_error else None
+    except Exception as error:
+        await fire_mcp_tool_call_failure_logging(logging_obj, error, start_time, user_api_key_auth, request_data)
+        raise
+    return await _log_mcp_tool_result(
+        logging_obj, refused or checked, start_time, end_time, user_api_key_auth, request_data
+    )
 
 
 async def log_mcp_sdk_rejection(
@@ -3770,6 +3929,7 @@ async def _execute_handle_list_tools(
         )
         from mcp.types import Tool
 
+        from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
         from litellm.proxy.mcp_server.tool_search import (
             get_mcp_proxy_tool_definitions,
             get_virtual_tool_definitions,
@@ -3786,7 +3946,12 @@ async def _execute_handle_list_tools(
         ):
             if params.cursor is not None:
                 raise MCPError(code=INVALID_PARAMS, message="Invalid pagination cursor; start a fresh listing")
-            return ListToolsResult(tools=[Tool.model_validate(d) for d in get_virtual_tool_definitions()])
+            return ListToolsResult(
+                tools=[
+                    *(await artifact_tool_definitions(user_api_key_auth, mcp_servers)),
+                    *(Tool.model_validate(d) for d in get_virtual_tool_definitions()),
+                ]
+            )
 
         from litellm.proxy.mcp_server.catalog import list_gateway_catalog
         from litellm.proxy.mcp_server.server_resolution import MCPServerTargetCatalog
@@ -3797,7 +3962,12 @@ async def _execute_handle_list_tools(
         )
         result: Final = await catalog.list(context, ListToolsRequest(params=params))
         assert isinstance(result, ListToolsResult)
-        return result
+        native: Final = await artifact_tool_definitions(user_api_key_auth, mcp_servers)
+        if not native:
+            return result
+        names: Final = frozenset(tool.name for tool in native)
+        upstream: Final = (tool for tool in result.tools if tool.name not in names)
+        return result.model_copy(update={"tools": [*(native if params.cursor is None else ()), *upstream]})
     except MCPError:
         raise
     except HTTPException as e:
@@ -3857,6 +4027,20 @@ async def _execute_mcp_server_tool_call(
     try:
         # Inside this try so virtual-tool errors convert to isError
         # CallToolResult instead of raising out of the protocol handler.
+        if not context.mcp_proxy_mode:
+            from litellm.proxy.mcp_server.artifact_tools import dispatch_artifact_tool
+
+            artifact_tool_result: Final = await dispatch_artifact_tool(
+                params.name,
+                params.arguments,
+                user_api_key_auth,
+                scoped_to=mcp_servers,
+                raw_headers=raw_headers,
+                client_ip=_client_ip,
+            )
+            if artifact_tool_result is not None:
+                return artifact_tool_result
+
         virtual_tool_result: Final = await _dispatch_virtual_mcp_tool(
             name=params.name,
             arguments=params.arguments,

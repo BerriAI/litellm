@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import jwt
 import pytest
 from botocore.credentials import Credentials
 from fastapi import Request
@@ -74,7 +76,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     resolve_tenant_otel_destinations,
 )
 from litellm.proxy.pricing_currency import ReferenceRateLookup
-from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
 from litellm.types.caching import LiteLLMCacheType
 from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES, PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
@@ -6712,6 +6714,25 @@ def test_forwarded_anthropic_oauth_token_follows_chats_forwarding_rule(
     assert forwarded_anthropic_oauth_token(Headers(headers)) == expected_token
 
 
+def test_forwarded_anthropic_oauth_token_uses_configured_proxy_auth_header() -> None:
+    subscription: Final = "-".join(("sk", "ant", "oat", "caller"))
+    headers: Final = Headers({"authorization": f"Bearer {subscription}", "x-iap-assertion": "assertion"})
+
+    assert forwarded_anthropic_oauth_token(headers, "X-Iap-Assertion", iap_authenticated=True) == subscription
+
+
+@pytest.mark.parametrize("header_name", ["Authorization", "X-Api-Key"])
+def test_configured_proxy_auth_header_is_removed_even_when_it_looks_like_a_provider_credential(
+    header_name: str,
+) -> None:
+    subscription: Final = "-".join(("sk", "ant", "oat", "caller"))
+    headers: Final = Headers({header_name: f"Bearer {subscription}", "anthropic-version": "2023-06-01"})
+
+    assert clean_headers(headers, litellm_key_header_name=header_name, forward_llm_provider_auth_headers=True) == {
+        "anthropic-version": "2023-06-01"
+    }
+
+
 def test_clean_headers_strips_x_api_key_when_byok_enabled_but_x_api_key_was_auth_header():
     """
     Anti-replay regression: even when forward_llm_provider_auth_headers=True,
@@ -8417,6 +8438,375 @@ def test_redact_credential_headers_classifies_each_header(header, expected_redac
 
     assert redacted[header] == ("***REDACTED***" if expected_redacted else "secret-value")
     assert headers[header] == "secret-value"
+
+
+def test_configured_proxy_header_is_stripped_and_redacted(monkeypatch):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import litellm_auth_header_name, redact_credential_headers
+
+    configured = "X-Iap-Assertion"
+    monkeypatch.setattr(proxy_server, "general_settings", {"litellm_key_header_name": configured})
+    assertion = uuid.uuid4().hex
+    auth = f"Bearer {uuid.uuid4().hex}"
+    headers = Headers({configured: assertion, "X-Pass-X-Iap-Assertion": assertion, "Authorization": auth})
+    selected = litellm_auth_header_name(headers, configured)
+
+    assert selected == configured.lower()
+    assert clean_headers(headers, configured, True, selected, iap_authenticated=True) == {"authorization": auth}
+    assert redact_credential_headers(dict(headers)) == dict.fromkeys(headers, "***REDACTED***")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["", "Bearer "], ids=["bare", "bearer"])
+async def test_iap_provider_forwarding_removes_proxy_credentials(prefix: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_credential: Final = "-".join(("sk", "ant", "oat", uuid.uuid4().hex))
+    provider_credential: Final = uuid.uuid4().hex
+    assertion: Final = jwt.encode({"sub": "iap-user"}, os.urandom(32), algorithm="HS256")
+    monkeypatch.setattr(proxy_server, "master_key", proxy_credential)
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/messages",
+            "headers": [
+                (b"x-iap-assertion", assertion.encode()),
+                (b"authorization", f"{prefix}{proxy_credential}".encode()),
+                (b"x-api-key", f"{prefix}{proxy_credential}".encode()),
+                (b"x-provider-control", provider_credential.encode()),
+            ],
+        }
+    )
+    request.state.iap_authenticated = True
+
+    result: Final = await add_litellm_data_to_request(
+        data={"model": "claude-sonnet-5", "messages": [{"role": "user", "content": "hello"}]},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_id="iap-user"),
+        proxy_config=MagicMock(),
+        general_settings={
+            "enable_jwt_auth": True,
+            "litellm_key_header_name": "x-iap-assertion",
+            "forward_llm_provider_auth_headers": True,
+            "forward_client_headers_to_llm_api": True,
+        },
+    )
+
+    assert result["headers"] == {"x-provider-control": provider_credential}
+    assert "api_key" not in result
+    assert "provider_specific_header" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["api-key", "x-goog-api-key", "ocp-apim-subscription-key"])
+async def test_iap_provider_auth_headers_drop_litellm_virtual_keys(
+    header: str, rust_auth_stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import hash_token
+
+    key: Final = "-".join(("sk", uuid.uuid4().hex))
+    token_hash: Final = hash_token(key)
+    rust_auth_stores.key.rows[token_hash] = {"token": token_hash}
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    assertion: Final = jwt.encode({"sub": "caller"}, os.urandom(32), algorithm="HS256")
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [
+                (b"x-iap-assertion", assertion.encode()),
+                (header.encode(), key.encode()),
+                (b"x-safe", b"value"),
+            ],
+        }
+    )
+    request.state.iap_authenticated = True
+    result: Final = await add_litellm_data_to_request(
+        data={"model": "test-model", "messages": []},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+        proxy_config=MagicMock(),
+        general_settings={
+            "enable_jwt_auth": True,
+            "litellm_key_header_name": "x-iap-assertion",
+            "forward_llm_provider_auth_headers": True,
+            "forward_client_headers_to_llm_api": True,
+        },
+    )
+    assert result["headers"] == {"x-safe": "value"}
+    assert header not in result["proxy_server_request"]["headers"]
+    assert rust_auth_stores.key.lookups == [(token_hash, False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["anthropic", "chatgpt"])
+async def test_iap_subscription_headers_block_proxy_credentials_without_forwarding_flag(
+    provider: str, rust_auth_stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import hash_token
+
+    key: Final = (
+        "-".join(("sk", "ant", "oat", uuid.uuid4().hex))
+        if provider == "anthropic"
+        else _fake_chatgpt_oauth_token("test-account")
+    )
+    if provider == "anthropic":
+        token_hash: Final = hash_token(key)
+        rust_auth_stores.key.rows[token_hash] = {"token": token_hash}
+        monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    else:
+        monkeypatch.setattr(proxy_server, "master_key", key)
+    assertion: Final = jwt.encode({"sub": "caller"}, os.urandom(32), algorithm="HS256")
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"x-iap-assertion", assertion.encode()), (b"authorization", f"Bearer {key}".encode())],
+        }
+    )
+    request.state.iap_authenticated = True
+    settings: Final = {"litellm_key_header_name": "x-iap-assertion"}
+
+    result: Final = await add_litellm_data_to_request(
+        data={"model": "test-model", "messages": []},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+        proxy_config=MagicMock(),
+        general_settings=settings,
+    )
+
+    assert "provider_specific_header" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_iap", [False, True])
+async def test_subscription_token_selection_rejects_master_key_only_with_iap(
+    with_iap: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import forwarded_request_anthropic_oauth_token
+
+    key: Final = "-".join(("sk", "ant", "oat", uuid.uuid4().hex))
+    monkeypatch.setattr(proxy_server, "master_key", key)
+    request: Final = Request(
+        {
+            "type": "http",
+            "headers": [(b"x-litellm-api-key", b"separate-credential"), (b"authorization", f"Bearer {key}".encode())],
+        }
+    )
+    request.state.iap_authenticated = with_iap
+
+    assert await forwarded_request_anthropic_oauth_token(request, {"litellm_key_header_name": "x-litellm-api-key"}) == (
+        None if with_iap else key
+    )
+
+
+@pytest.mark.asyncio
+async def test_iap_body_provider_key_cannot_be_the_gateway_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+
+    key: Final = uuid.uuid4().hex
+    monkeypatch.setattr(proxy_server, "master_key", key)
+    request: Final = Request({"type": "http", "method": "POST", "headers": []})
+    request.state.iap_authenticated = True
+    with pytest.raises(HTTPException) as error:
+        await add_litellm_data_to_request(
+            data={"model": "test-model", "api_key": key},
+            request=request,
+            user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+            proxy_config=MagicMock(),
+            general_settings={},
+        )
+    assert error.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup_fault", [True, False], ids=["lookup-fault", "confirmed-miss"])
+async def test_iap_provider_key_is_forwarded_only_after_confirmed_miss(
+    lookup_fault: bool, rust_auth_stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import hash_token
+    from tests.unit.proxy.rust_auth_stores import native_database_failure
+
+    key: Final = "-".join(("sk", "ant", uuid.uuid4().hex))
+    token_hash: Final = hash_token(key)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    if lookup_fault:
+        rust_auth_stores.key.rows[token_hash] = native_database_failure("unreachable")
+
+    assertion: Final = jwt.encode({"sub": "caller"}, os.urandom(32), algorithm="HS256")
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"x-iap-assertion", assertion.encode()), (b"x-api-key", key.encode())],
+        }
+    )
+    request.state.iap_authenticated = True
+    result: Final = await add_litellm_data_to_request(
+        data={"model": "claude", "messages": []},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+        proxy_config=MagicMock(),
+        general_settings={
+            "enable_jwt_auth": True,
+            "litellm_key_header_name": "x-iap-assertion",
+            "forward_llm_provider_auth_headers": True,
+        },
+    )
+    assert rust_auth_stores.key.lookups == [(token_hash, False)]
+    assert result.get("api_key") == (None if lookup_fault else key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "from_body,database_configured",
+    [
+        pytest.param(False, False, id="header-no-database"),
+        pytest.param(True, False, id="body-no-database"),
+        pytest.param(False, True, id="header-database-unavailable-at-startup"),
+    ],
+)
+async def test_iap_provider_key_with_no_database_client(
+    from_body: bool, database_configured: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", database_configured)
+    key: Final = "-".join(("sk", "ant", uuid.uuid4().hex))
+    assertion: Final = jwt.encode({"sub": "caller"}, os.urandom(32), algorithm="HS256")
+    headers: Final = [(b"x-iap-assertion", assertion.encode())]
+    if not from_body:
+        headers.append((b"x-api-key", key.encode()))
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": headers}
+    )
+    request.state.iap_authenticated = True
+    data: Final = {"model": "claude", "api_key": key} if from_body else {"model": "claude"}
+
+    result: Final = await add_litellm_data_to_request(
+        data=data,
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+        proxy_config=MagicMock(),
+        general_settings={
+            "enable_jwt_auth": True,
+            "litellm_key_header_name": "x-iap-assertion",
+            "forward_llm_provider_auth_headers": True,
+        },
+    )
+
+    assert result.get("api_key") == (None if database_configured else key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_shaped", [False, True], ids=["opaque", "subscription-shaped"])
+async def test_non_iap_custom_proxy_key_does_not_enable_provider_authorization(provider_shaped: bool) -> None:
+    caller_key: Final = "-".join(("sk", "ant", "oat", uuid.uuid4().hex)) if provider_shaped else uuid.uuid4().hex
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/messages",
+            "headers": [
+                (b"x-proxy-key", f"Bearer {uuid.uuid4().hex}".encode()),
+                (b"authorization", f"Bearer {caller_key}".encode()),
+                (b"x-safe", b"value"),
+            ],
+        }
+    )
+    result: Final = await add_litellm_data_to_request(
+        data={"model": "claude", "messages": []},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+        proxy_config=MagicMock(),
+        general_settings={
+            "enable_jwt_auth": True,
+            "litellm_key_header_name": "x-proxy-key",
+            "forward_llm_provider_auth_headers": True,
+            "forward_client_headers_to_llm_api": True,
+        },
+    )
+    assert result["headers"] == {"x-safe": "value"}
+    assert "provider_specific_header" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_iap", [False, True], ids=["token-exchange", "iap"])
+async def test_configured_authorization_is_private_and_preserves_legacy_copilot_exchange(
+    with_iap: bool, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm._logging import verbose_proxy_logger
+    from litellm.llms.microsoft_365_copilot.common_utils import extract_caller_assertion
+
+    assertion: Final = jwt.encode({"sub": "caller"}, os.urandom(32), algorithm="HS256")
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"authorization", f"Bearer {assertion}".encode()), (b"x-safe", b"value")],
+        }
+    )
+    request.state.iap_authenticated = with_iap
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
+        result: Final = await add_litellm_data_to_request(
+            data={"model": "copilot", "messages": []},
+            request=request,
+            user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+            proxy_config=MagicMock(),
+            general_settings={
+                "enable_jwt_auth": True,
+                "litellm_key_header_name": "Authorization",
+                "forward_llm_provider_auth_headers": True,
+                "forward_client_headers_to_llm_api": True,
+            },
+        )
+    assert extract_caller_assertion(result["secret_fields"]) == assertion
+    assert result["headers"] == {"x-safe": "value"}
+    assert "authorization" not in result["proxy_server_request"]["headers"]
+    assert "secret_fields" not in result["proxy_server_request"]["body"]
+    assert "Raw Headers: RedactedDict(REDACTED)" in caplog.text
+    assert assertion not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_mcp_pre_call_preserves_legacy_provider_header_selection() -> None:
+    assertion: Final = jwt.encode({"sub": "caller"}, os.urandom(32), algorithm="HS256")
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp-rest/tools/call",
+            "headers": [
+                (b"x-iap-assertion", f"Bearer {assertion}".encode()),
+                (b"x-api-key", uuid.uuid4().hex.encode()),
+            ],
+        }
+    )
+    result: Final = await add_litellm_data_to_request(
+        data={"name": "tool", "arguments": {}},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+        proxy_config=MagicMock(),
+        general_settings={
+            "enable_jwt_auth": True,
+            "litellm_key_header_name": "x-iap-assertion",
+            "forward_llm_provider_auth_headers": True,
+        },
+    )
+    assert "api_key" not in result
 
 
 @pytest.mark.asyncio
@@ -10858,6 +11248,33 @@ async def test_client_supplied_omit_marker_never_reaches_the_spend_log(
         updated[metadata_key]["session_id"]
         if general_settings.get("missing_session_id") == "generate"
         else "per-call-random-trace-id"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("general_settings", [{}, {"missing_session_id": "generate"}])
+@pytest.mark.parametrize("path, metadata_key", [("/v1/chat/completions", "metadata"), ("/v1/messages", "litellm_metadata")])
+async def test_client_supplied_generated_session_marker_keeps_its_session_out_of_totals(
+    path: str, metadata_key: str, general_settings: dict[str, str]
+):
+    updated = await add_litellm_data_to_request(
+        data={
+            "model": "gpt-4o",
+            "messages": [],
+            "litellm_session_id": "caller-session",
+            metadata_key: {"session_id": "caller-session", SESSION_ID_GENERATED_METADATA_KEY: True},
+        },
+        request=_request_for(path),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings=general_settings,
+    )
+
+    assert (
+        caller_session_for_accounting(
+            {"litellm_params": {"litellm_session_id": updated["litellm_session_id"], "metadata": updated[metadata_key]}}
+        )
+        is None
     )
 
 

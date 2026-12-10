@@ -4173,23 +4173,23 @@ class MCPServerManager:
         """
         from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
         from litellm.proxy.proxy_server import mcp_state_cache, prisma_client, user_api_key_cache
+        from litellm.repositories.strict_cache_refill import strict_cache_refill
 
         if not toolset_ids or prisma_client is None:
             return {}
 
+        strict_refill: Final = requires_fresh_policy or strict_cache_refill()
         cache_key: Final = "toolset_perms:" + ",".join(sorted(toolset_ids))
         cached: Final = (
             None
-            if requires_fresh_policy
+            if strict_refill
             else _TOOLSET_PERMISSIONS.validate_python(await mcp_state_cache.async_get_cache(key=cache_key))
         )
         if cached is not None:
             return cached
 
         try:
-            toolsets: Final = await list_mcp_toolsets(
-                prisma_client, toolset_ids=toolset_ids, use_writer=requires_fresh_policy
-            )
+            toolsets: Final = await list_mcp_toolsets(prisma_client, toolset_ids=toolset_ids, use_writer=strict_refill)
             tool_permissions: Final[dict[str, list[str]]] = {}
             for toolset in toolsets:
                 for tool in toolset.tools:
@@ -4203,7 +4203,7 @@ class MCPServerManager:
             )
             return tool_permissions
         except Exception as e:
-            if requires_fresh_policy:
+            if strict_refill:
                 raise
             verbose_logger.warning("Failed to resolve toolset permissions: %s", e)
             return {}
