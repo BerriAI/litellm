@@ -44,13 +44,15 @@ from .process import (
 from .wizard import run_configure_wizard
 
 _GENERATED_CONFIG_ADAPTER: Final = TypeAdapter(dict[str, JsonValue])
-_STOP_SIGNALS: Final = tuple(
-    getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT") if hasattr(signal, name)
-)
+_STOP_SIGNALS: Final = (signal.SIGINT, signal.SIGTERM)
+_TERMINAL_STOP_SIGNALS: Final = tuple(getattr(signal, name) for name in ("SIGHUP", "SIGQUIT") if hasattr(signal, name))
 
 
 def _on_stop_signals(handler: Callable[[int, FrameType | None], None]) -> None:
+    """Hangup and quit stay ignored when the caller ignores them, as a start under nohup does."""
     for stop_signal in _STOP_SIGNALS:
+        signal.signal(stop_signal, handler)
+    for stop_signal in _TERMINAL_STOP_SIGNALS:
         if signal.getsignal(stop_signal) is not signal.SIG_IGN:
             signal.signal(stop_signal, handler)
 

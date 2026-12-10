@@ -44,7 +44,7 @@ def _patch_paths(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _restore_signal_handlers():
-    stop_signals = commands_module._STOP_SIGNALS
+    stop_signals = (*commands_module._STOP_SIGNALS, *commands_module._TERMINAL_STOP_SIGNALS)
     saved = [signal.getsignal(stop_signal) for stop_signal in stop_signals]
     yield
     for stop_signal, handler in zip(stop_signals, saved):
@@ -278,7 +278,9 @@ class TestStartCommand:
         assert json.loads(claude_settings_path.read_text()) == original_settings
 
     @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="SIGHUP is POSIX only")
-    def test_a_hangup_ignored_before_start_stays_ignored(self, monkeypatch, tmp_path):
+    def test_start_keeps_an_inherited_ignored_hangup_and_still_stops_on_an_inherited_ignored_interrupt(
+        self, monkeypatch, tmp_path
+    ):
         config_path, _log_path, _settings_path, _backup_path, _pid_record_path = _patch_paths(monkeypatch, tmp_path)
         config_path.write_text(yaml.safe_dump({"model_list": []}))
         survived_the_hangup = []
@@ -288,15 +290,19 @@ class TestStartCommand:
             survived_the_hangup.append(True)
             signal.raise_signal(signal.SIGINT)
 
+        terminate_calls = []
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
         monkeypatch.setattr(commands_module, "poll_liveliness", _hang_up_then_interrupt)
         monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
+        monkeypatch.setattr(commands_module, "install_statusline_script", lambda: pytest.fail("startup went on"))
 
         self.runner.invoke(start)
 
         assert survived_the_hangup == [True]
+        assert terminate_calls == [555]
         assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
 
     def test_interrupted_startup_reports_a_backup_it_cannot_restore(self, monkeypatch, tmp_path):
