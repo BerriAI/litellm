@@ -5,6 +5,7 @@ import {
   STACKED_USAGE_PALETTE,
   StackedUsageChart,
   StackedUsageComparisonSummary,
+  StackedUsageComparisonTooltip,
   StackedUsageTooltipRow,
 } from "./StackedUsageChart";
 
@@ -118,5 +119,92 @@ describe("StackedUsageComparisonSummary", () => {
 
     expect(screen.getByText("$87.50")).toBeInTheDocument();
     expect(screen.getByText("-$12.50")).toBeInTheDocument();
+  });
+});
+
+describe("StackedUsageComparisonTooltip", () => {
+  const comparison = {
+    dataKey: "__delta",
+    counterfactualLabel: "Without routing",
+    actualLabel: "Spent",
+    savedLabel: "Saved",
+    savingsFor: (x: string) => (x === "2026-10-01" ? 30 : undefined),
+  };
+
+  it("returns null when inactive or payload is empty", () => {
+    const { container: inactive } = render(
+      <StackedUsageComparisonTooltip
+        active={false}
+        payload={[{ dataKey: "s0", value: 10, payload: { date: "2026-10-01" } }]}
+        xKey="date"
+        xLabel={(d) => d}
+        series={["s0"]}
+        format={usd}
+        comparison={comparison}
+      />,
+    );
+    expect(inactive).toBeEmptyDOMElement();
+
+    const { container: empty } = render(
+      <StackedUsageComparisonTooltip
+        active
+        payload={[]}
+        xKey="date"
+        xLabel={(d) => d}
+        series={["s0"]}
+        format={usd}
+        comparison={comparison}
+      />,
+    );
+    expect(empty).toBeEmptyDOMElement();
+  });
+
+  it("filters out the comparison delta bar, maps series labels, and looks up bucket totals and savings", () => {
+    render(
+      <StackedUsageComparisonTooltip
+        active
+        payload={[
+          { dataKey: "s0", value: 40, color: "#ec4899", payload: { date: "2026-10-01" } },
+          { dataKey: "s1", value: 0, color: "#a855f7", payload: { date: "2026-10-01" } },
+          { dataKey: "__delta", value: 30, color: "transparent", payload: { date: "2026-10-01" } },
+        ]}
+        xKey="date"
+        xLabel={(d) => (d === "2026-10-01" ? "Oct 1" : d)}
+        series={["s0", "s1"]}
+        labels={["claude-haiku-4-5", "gpt-5"]}
+        format={usd}
+        totalFor={(d) => (d === "2026-10-01" ? 40 : undefined)}
+        comparison={comparison}
+      />,
+    );
+
+    expect(screen.getByText("Oct 1")).toBeInTheDocument();
+    expect(screen.getByText("claude-haiku-4-5")).toBeInTheDocument();
+    expect(screen.queryByText("gpt-5")).not.toBeInTheDocument();
+    expect(screen.queryByText("__delta")).not.toBeInTheDocument();
+    expect(screen.getByText("Spent")).toBeInTheDocument();
+    expect(screen.getByText("Without routing")).toBeInTheDocument();
+    expect(screen.getByText("$70.00")).toBeInTheDocument();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+    expect(screen.getByText("$30.00")).toBeInTheDocument();
+  });
+
+  it("omits the comparison summary when bucket total or savings lookup returns undefined", () => {
+    render(
+      <StackedUsageComparisonTooltip
+        active
+        payload={[{ dataKey: "s0", value: 25, color: "#ec4899", payload: { date: "2026-10-02" } }]}
+        xKey="date"
+        xLabel={(d) => d}
+        series={["s0"]}
+        labels={["claude-haiku-4-5"]}
+        format={usd}
+        totalFor={() => 25}
+        comparison={comparison}
+      />,
+    );
+
+    expect(screen.getByText("claude-haiku-4-5")).toBeInTheDocument();
+    expect(screen.queryByText("Without routing")).not.toBeInTheDocument();
   });
 });

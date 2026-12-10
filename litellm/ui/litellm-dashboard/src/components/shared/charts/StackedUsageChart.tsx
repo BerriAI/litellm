@@ -157,6 +157,73 @@ export function StackedUsageTooltipRow({
   );
 }
 
+export interface StackedUsageTooltipPayloadEntry {
+  dataKey?: unknown;
+  value?: unknown;
+  color?: string;
+  payload?: Record<string, unknown>;
+}
+
+export function StackedUsageComparisonTooltip({
+  active,
+  payload,
+  xKey,
+  xLabel,
+  series,
+  labels,
+  format,
+  totalFor,
+  comparison,
+}: {
+  active?: boolean;
+  payload?: ReadonlyArray<StackedUsageTooltipPayloadEntry>;
+  xKey: string;
+  xLabel: (value: string) => string;
+  series: readonly string[];
+  labels?: readonly string[];
+  format: (value: number) => string;
+  totalFor?: (xValue: string) => number | undefined;
+  comparison: StackedUsageComparison;
+}) {
+  if (!active || !payload?.length) return null;
+  const xValue = String(payload[0]?.payload?.[xKey] ?? "");
+  const actual = totalFor?.(xValue);
+  const savings = comparison.savingsFor(xValue);
+  const modelRows = payload.filter((item) => String(item.dataKey) !== comparison.dataKey);
+  const nameOf = (index: number) => labels?.[index] ?? series[index];
+
+  return (
+    <div className="grid min-w-52 items-start gap-1.5 rounded-lg border border-border/50 bg-background px-2.5 py-1.5 text-xs shadow-xl">
+      <div className="font-medium">{xLabel(xValue)}</div>
+      <div className="grid gap-1.5">
+        {modelRows.map((item) => {
+          const key = String(item.dataKey ?? "");
+          const idx = series.indexOf(key);
+          return (
+            <StackedUsageTooltipRow
+              key={key}
+              value={Number(item.value ?? 0)}
+              name={idx >= 0 ? nameOf(idx) : key}
+              color={item.color}
+              format={format}
+            />
+          );
+        })}
+      </div>
+      {actual !== undefined && savings !== undefined && (
+        <StackedUsageComparisonSummary
+          actual={actual}
+          savings={savings}
+          actualLabel={comparison.actualLabel}
+          counterfactualLabel={comparison.counterfactualLabel}
+          savedLabel={comparison.savedLabel}
+          format={format}
+        />
+      )}
+    </div>
+  );
+}
+
 /** Daily usage stacked by series, with a tooltip listing each series and the bucket total. */
 export function StackedUsageChart({
   data,
@@ -185,48 +252,21 @@ export function StackedUsageChart({
 
   const renderComparisonTooltip = (tooltipProps: {
     active?: boolean;
-    payload?: ReadonlyArray<{
-      dataKey?: unknown;
-      value?: unknown;
-      color?: string;
-      payload?: Record<string, unknown>;
-    }>;
+    payload?: ReadonlyArray<StackedUsageTooltipPayloadEntry>;
   }) => {
-    if (!comparison || !tooltipProps.active || !tooltipProps.payload?.length) return null;
-    const xValue = String(tooltipProps.payload[0]?.payload?.[xKey] ?? "");
-    const actual = totalFor?.(xValue);
-    const savings = comparison.savingsFor(xValue);
-    const modelRows = tooltipProps.payload.filter((item) => String(item.dataKey) !== comparison.dataKey);
-
+    if (!comparison) return null;
     return (
-      <div className="grid min-w-52 items-start gap-1.5 rounded-lg border border-border/50 bg-background px-2.5 py-1.5 text-xs shadow-xl">
-        <div className="font-medium">{xLabel(xValue)}</div>
-        <div className="grid gap-1.5">
-          {modelRows.map((item) => {
-            const key = String(item.dataKey ?? "");
-            const idx = series.indexOf(key);
-            return (
-              <StackedUsageTooltipRow
-                key={key}
-                value={Number(item.value ?? 0)}
-                name={idx >= 0 ? nameOf(idx) : key}
-                color={item.color}
-                format={format}
-              />
-            );
-          })}
-        </div>
-        {actual !== undefined && savings !== undefined && (
-          <StackedUsageComparisonSummary
-            actual={actual}
-            savings={savings}
-            actualLabel={comparison.actualLabel}
-            counterfactualLabel={comparison.counterfactualLabel}
-            savedLabel={comparison.savedLabel}
-            format={format}
-          />
-        )}
-      </div>
+      <StackedUsageComparisonTooltip
+        active={tooltipProps.active}
+        payload={tooltipProps.payload}
+        xKey={xKey}
+        xLabel={xLabel}
+        series={series}
+        labels={labels}
+        format={format}
+        totalFor={totalFor}
+        comparison={comparison}
+      />
     );
   };
 
