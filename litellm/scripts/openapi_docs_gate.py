@@ -149,6 +149,20 @@ def base_counts(ref: str, repo_root: Path = REPO_ROOT, checker: Path = CHECKER) 
     worktree: Final = parent / "wt"
     try:
         _run(["git", "worktree", "add", "--detach", str(worktree), ref], cwd=repo_root)
+        # PR #50075 imported a moved module. Repair only that historical source in the
+        # disposable base tree so counts include routes added since the move.
+        policy: Final = worktree / "litellm/proxy/mcp_server/policy_freshness.py"
+        if (
+            policy.is_file()
+            and not (worktree / "litellm/proxy/common_utils/strict_cache_refill.py").exists()
+            and sha256_of(policy) == "bd5ab119350d05981432ddbf31518ff93781e34cd9ec85b232026a88c6ee4fbc"
+        ):
+            policy.write_text(
+                policy.read_text().replace(
+                    "from litellm.proxy.common_utils.strict_cache_refill import",
+                    "from litellm.repositories.strict_cache_refill import",
+                )
+            )
         (worktree / "litellm/scripts").mkdir(parents=True, exist_ok=True)
         base_checker: Final = worktree / "litellm/scripts" / "check_openapi_docs.py"
         shutil.copy(checker, base_checker)
