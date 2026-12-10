@@ -484,7 +484,10 @@ def _seal(prefix: str, payload: BaseModel) -> str:
     whose strict models forbid unknown keys. This holds for every sealed artifact and every
     future optional claim by construction; it requires each optional field to default to
     ``None`` so reopening restores exactly what was sealed."""
-    return prefix + encrypt_value_helper(payload.model_dump_json(exclude_none=True))
+    serialized: Final = payload.model_dump_json(exclude_none=True)
+    if prefix == GATEWAY_AUTH_CODE_PREFIX:
+        return encrypt_bearer_token(serialized, prefix=prefix)
+    return prefix + encrypt_value_helper(serialized)
 
 
 _SealedModelT = TypeVar("_SealedModelT", bound=BaseModel)
@@ -495,7 +498,11 @@ def _open_sealed(value: str, prefix: str, model: type[_SealedModelT], debug_key:
     or does not validate returns ``None`` for the caller to map onto an OAuth error."""
     if not value.startswith(prefix):
         return None
-    decrypted: Final = decrypt_value_helper(value[len(prefix) :], debug_key, return_original_value=False)
+    decrypted: Final = (
+        decrypt_bearer_token(value, prefix=prefix)
+        if prefix == GATEWAY_AUTH_CODE_PREFIX
+        else decrypt_value_helper(value[len(prefix) :], debug_key, return_original_value=False)
+    )
     if not isinstance(decrypted, str):
         return None
     try:
