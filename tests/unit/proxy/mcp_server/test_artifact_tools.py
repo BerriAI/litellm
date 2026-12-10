@@ -594,8 +594,10 @@ async def test_cisco_output_block_keeps_the_approved_revision(prisma, monkeypatc
 
 @pytest.mark.asyncio
 async def test_native_rate_limit_refuses_the_call_before_storage(prisma, monkeypatch):
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID, ARTIFACTS_MCP_NAME
+
     async def at_limit(key, server):
-        assert (key, server.name) == (OWNER_KEY, "litellm_artifacts")
+        assert (key, server.name, server.server_id) == (OWNER_KEY, ARTIFACTS_MCP_NAME, ARTIFACTS_MCP_ID)
         raise HTTPException(status_code=429, detail="rate limit reached")
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "enforce_mcp_server_rate_limits", at_limit)
@@ -734,17 +736,19 @@ async def test_builtin_artifacts_server_excluded_from_allowed_servers_without_us
 
 
 @pytest.mark.asyncio
-async def test_builtin_artifacts_enforces_per_tool_permissions_for_list_only_toolset(prisma):
+async def test_builtin_artifacts_enforces_per_tool_permissions_for_list_only_toolset(prisma, monkeypatch):
     from litellm.proxy._types import LiteLLM_ObjectPermissionTable
     from litellm.proxy.mcp_server.artifact_tools import (
         ARTIFACT_SERVER_NAME,
         ARTIFACTS_MCP_ID,
+        ARTIFACTS_MCP_NAME,
         DELETE_ARTIFACT_TOOL_NAME,
         LIST_ARTIFACTS_TOOL_NAME,
         PUBLISH_ARTIFACT_TOOL_NAME,
         builtin_artifact_tools_for_caller,
         dispatch_artifact_tool,
     )
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
     list_only_key = UserAPIKeyAuth(
         user_id="owner",
@@ -787,6 +791,32 @@ async def test_builtin_artifacts_enforces_per_tool_permissions_for_list_only_too
     assert delete_result is not None
     assert delete_result.is_error is True
 
+    untargeted_denied = await dispatch_artifact_tool(
+        PUBLISH_ARTIFACT_TOOL_NAME,
+        {"title": "blocked", "html": "<h1>nope</h1>"},
+        list_only_key,
+    )
+    assert untargeted_denied is not None
+    assert untargeted_denied.is_error is True
+
+    prefixed_list = f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}"
+    prefixed_result = await dispatch_artifact_tool(
+        prefixed_list,
+        {"litellm_tool_target": ARTIFACT_SERVER_NAME},
+        list_only_key,
+    )
+    assert prefixed_result is not None
+    assert not prefixed_result.is_error
+
+    async def fake_prefixed_allowed_tools(server_id, user_api_key_auth):
+        if server_id == ARTIFACTS_MCP_ID and user_api_key_auth.api_key == "k-list-only":
+            return [prefixed_list]
+        return None
+
+    monkeypatch.setattr(MCPRequestHandler, "get_allowed_tools_for_server", staticmethod(fake_prefixed_allowed_tools))
+    listed_from_prefixed = await builtin_artifact_tools_for_caller(list_only_key)
+    assert [tool.name for tool in listed_from_prefixed] == [LIST_ARTIFACTS_TOOL_NAME]
+
 
 @pytest.mark.asyncio
 async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(prisma, monkeypatch):
@@ -815,6 +845,7 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
 
     assert global_mcp_server_manager.guardrails_for_tool_call(ARTIFACTS_MCP_ID, LIST_ARTIFACTS_TOOL_NAME) == ()
     assert global_mcp_server_manager.guardrails_for_tool_call(ARTIFACTS_MCP_NAME, LIST_ARTIFACTS_TOOL_NAME) == ()
+    assert global_mcp_server_manager.server_exposes_tool(server, f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}") is True
 
     caller = UserAPIKeyAuth(user_id="owner", api_key="k-owner")
     page = await global_mcp_server_manager.get_tools_page(server, user_api_key_auth=caller)

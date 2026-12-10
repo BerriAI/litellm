@@ -3196,6 +3196,8 @@ async def call_gateway_native_tool(
     user_api_key_auth: UserAPIKeyAuth,
     raw_headers: Mapping[str, str] | None,
     client_ip: str | None,
+    *,
+    rate_limit_server: MCPServer | None = None,
 ) -> CallToolResult:
     """Run a tool the gateway implements itself through what an upstream tool call goes through: a log entry
     opened before anything runs, the ``pre_mcp_call`` and ``during_mcp_call`` guardrails over the real
@@ -3256,7 +3258,10 @@ async def call_gateway_native_tool(
     }
     try:
         await _enforce_mcp_server_rate_limit(
-            user_api_key_auth, MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http)
+            user_api_key_auth,
+            rate_limit_server
+            if rate_limit_server is not None
+            else MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http),
         )
         try:
             modified: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # ProxyLogging returns a bare dict

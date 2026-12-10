@@ -170,25 +170,42 @@ def configured_artifacts_server() -> BuiltinArtifactsServer | None:
     )
 
 
+def _resolve_artifact_tool_name(name: str, builtin: BuiltinArtifactsServer | None = None) -> str | None:
+    if name in ARTIFACT_TOOL_NAMES:
+        return name
+    server: Final = builtin if builtin is not None else configured_artifacts_server()
+    if server is None:
+        return None
+    from litellm.proxy.mcp_server.utils import match_known_tool_name
+
+    return next(
+        (bare for bare in ARTIFACT_TOOL_NAMES if match_known_tool_name(bare, server, (name,)) is not None),
+        None,
+    )
+
+
 async def builtin_artifact_tools_for_caller(
     user_api_key_auth: UserAPIKeyAuth | None,
 ) -> tuple[Tool, ...]:
     """Tool definitions exposed by the built-in artifacts MCP server. When called without a caller
     (e.g., dashboard tool preview), returns all artifact tools; when called by an MCP client,
     requires caller access and applies any per-tool restrictions."""
-    if artifact_settings() is None:
+    builtin: Final = configured_artifacts_server()
+    if builtin is None:
         return ()
     if user_api_key_auth is None:
         return _ARTIFACT_TOOLS
     if not await caller_may_use_artifacts(user_api_key_auth):
         return ()
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.utils import match_known_tool_name
 
     allowed_tools: Final = await MCPRequestHandler.get_allowed_tools_for_server(ARTIFACTS_MCP_ID, user_api_key_auth)
     if allowed_tools is None:
         return _ARTIFACT_TOOLS
-    allowed_set: Final = frozenset(allowed_tools)
-    return tuple(tool for tool in _ARTIFACT_TOOLS if tool.name in allowed_set)
+    return tuple(
+        tool for tool in _ARTIFACT_TOOLS if match_known_tool_name(tool.name, builtin, allowed_tools) is not None
+    )
 
 
 def _scope_includes_artifacts(
@@ -320,11 +337,17 @@ async def _run(
 async def _caller_may_use_artifact_tool(
     user_api_key_auth: UserAPIKeyAuth,
     tool_name: str,
+    builtin: BuiltinArtifactsServer | None,
 ) -> bool:
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.mcp_server.utils import match_known_tool_name
 
     allowed_tools: Final = await MCPRequestHandler.get_allowed_tools_for_server(ARTIFACTS_MCP_ID, user_api_key_auth)
-    return allowed_tools is None or tool_name in allowed_tools
+    if allowed_tools is None:
+        return True
+    if builtin is not None:
+        return match_known_tool_name(tool_name, builtin, allowed_tools) is not None
+    return tool_name in allowed_tools
 
 
 async def dispatch_artifact_tool(
@@ -338,7 +361,9 @@ async def dispatch_artifact_tool(
 ) -> CallToolResult | None:
     """A native definition carries its destination even after the feature is disabled. An upstream tool can
     have the same display name, so the name alone cannot identify the intended destination."""
-    if name not in ARTIFACT_TOOL_NAMES:
+    builtin: Final = configured_artifacts_server()
+    bare_name: Final = _resolve_artifact_tool_name(name, builtin)
+    if bare_name is None:
         return None
     given: Final = arguments or {}
     targeted: Final = given.get(_TARGET) == ARTIFACT_SERVER_NAME
@@ -349,11 +374,12 @@ async def dispatch_artifact_tool(
         or not await caller_may_use_artifacts(user_api_key_auth, scoped_to)
     ):
         return _result("Gateway artifact tools are unavailable for this request", is_error=True) if targeted else None
-    if not await _caller_may_use_artifact_tool(user_api_key_auth, name):
-        return _result("Gateway artifact tools are unavailable for this request", is_error=True) if targeted else None
+    if not await _caller_may_use_artifact_tool(user_api_key_auth, bare_name, builtin):
+        return _result("Gateway artifact tools are unavailable for this request", is_error=True)
     if not targeted:
         return _result(
-            f"Use tools/list for the current {name} arguments. Expected {_TARGET}={ARTIFACT_SERVER_NAME}", is_error=True
+            f"Use tools/list for the current {bare_name} arguments. Expected {_TARGET}={ARTIFACT_SERVER_NAME}",
+            is_error=True,
         )
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun, call_gateway_native_tool
     from litellm.proxy.proxy_server import prisma_client
@@ -362,9 +388,9 @@ async def dispatch_artifact_tool(
         return _result("Artifacts need a connected database", is_error=True)
     payload: Final = {key: value for key, value in given.items() if key != _TARGET}
     try:
-        _ = _parsed(name, payload)
+        _ = _parsed(bare_name, payload)
     except ValidationError as error:
-        return _invalid(name, error)
+        return _invalid(bare_name, error)
     caller: Final = await service.viewer_for(prisma_client, user_api_key_auth)
     if caller is None or not caller.has_user_row:
         return _result(service.NO_USER, is_error=True)
@@ -372,12 +398,12 @@ async def dispatch_artifact_tool(
 
     async def run(guarded_arguments: Mapping[str, object]) -> GatewayNativeToolRun:
         try:
-            return await _run(_parsed(name, guarded_arguments), prisma_client, settings, viewer)
+            return await _run(_parsed(bare_name, guarded_arguments), prisma_client, settings, viewer)
         except ValidationError as error:
-            return GatewayNativeToolRun(_invalid(name, error))
+            return GatewayNativeToolRun(_invalid(bare_name, error))
 
     return await call_gateway_native_tool(
-        name=name,
+        name=bare_name,
         arguments=payload,
         logged_arguments=_logged(payload),
         run=run,
@@ -385,4 +411,5 @@ async def dispatch_artifact_tool(
         user_api_key_auth=user_api_key_auth,
         raw_headers=raw_headers,
         client_ip=client_ip,
+        rate_limit_server=builtin,
     )

@@ -3435,7 +3435,7 @@ class MCPServerManager:
 
     def server_exposes_tool(self, server: MCPServer, tool_name: str) -> bool:
         if isinstance(server, BuiltinArtifactsServer):
-            return tool_name in ARTIFACT_TOOL_NAMES
+            return any(match_known_tool_name(bare, server, (tool_name,)) is not None for bare in ARTIFACT_TOOL_NAMES)
         owned: Final = self.owned_mapping_values(server)
         mapped_owners: Final = (
             self.tool_name_to_mcp_server_name_mapping.get(spelling)
