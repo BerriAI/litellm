@@ -645,7 +645,7 @@ def _with_refreshing_password(merged: Mapping[str, object], configured_password:
     names_a_secret: Final = isinstance(configured_password, str) and configured_password.startswith(
         _SECRET_REFERENCE_PREFIX
     )
-    if password is None and not names_a_secret:
+    if password is None and (url_password or not names_a_secret):
         return merged
     secret_name: Final = _refreshed_secret_name(configured_password)
     if secret_name is None:
@@ -686,7 +686,10 @@ def merge_redis_kwargs(
         fallback("service_name", get_secret, "REDIS_SERVICE_NAME"),
     )
     if layered.get("credential_provider") is not None:
-        return {**layered, **{k: v for k, v in targets if v is not None}}
+        return {
+            **{k: v for k, v in layered.items() if k != "username"},
+            **{k: v for k, v in targets if v is not None},
+        }
 
     identities: Final = dict(
         (

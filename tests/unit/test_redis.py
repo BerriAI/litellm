@@ -3672,6 +3672,35 @@ def test_password_refresh_is_armed_for_a_named_secret_that_has_no_value_yet(
         assert provider.get_credentials() == ("created-later",)
 
 
+def test_password_refresh_keeps_the_url_password_when_the_named_secret_has_no_value(clean_redis_environment):
+    url = "redis://cache-user:" + "-".join(("url", "held", "value")) + "@redis-host:6379"
+
+    redis_kwargs = merge_redis_kwargs(
+        {"url": url, "password": "os.environ/CACHE_PASSWORD_NOT_CREATED_YET", "password_refresh": True}
+    )
+
+    assert redis_kwargs["url"] == url
+    assert "credential_provider" not in redis_kwargs
+
+
+def test_a_username_next_to_a_callers_credential_provider_is_not_handed_to_the_redis_stores(clean_redis_environment):
+    """redis-py drops a username given beside a credential provider. The native stores read these merged settings,
+    and they would otherwise send that username to the Sentinel monitors."""
+    provider = _StubCredentialProvider()
+
+    redis_kwargs = merge_redis_kwargs(
+        {
+            "sentinel_nodes": [["sentinel-a", 26379]],
+            "service_name": "primary",
+            "username": "cache-user",
+            "credential_provider": provider,
+        }
+    )
+
+    assert redis_kwargs["credential_provider"] is provider
+    assert "username" not in redis_kwargs
+
+
 def test_password_refresh_leaves_a_redis_without_any_password_unauthenticated(clean_redis_environment):
     redis_kwargs = _get_redis_client_logic(host="redis-host", port=6379, password_refresh=True)
 
