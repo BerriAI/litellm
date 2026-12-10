@@ -141,28 +141,29 @@ def clear_pid_record(path: Path | None = None) -> None:
 
 def _leads_proxy_session(pid: int) -> bool:
     """launch_proxy makes the proxy a session leader, which a reused pid leading a shell job is not."""
+    if os.name == "nt":
+        return False
     try:
         return os.getsid(pid) == pid
     except ProcessLookupError:
         return True
 
 
-def _signal_proxy(pid: int, sig: int) -> None:
+def _signal_proxy(pid: int, sig: int, *, whole_group: bool) -> None:
     """Signal the process group pid leads, so the proxy's workers get it even after the proxy itself died.
 
-    A pid that leads no session or group (Windows, or a proxy recorded before launch_proxy started
-    its own session) is signalled alone.
+    A pid that leads no group (a proxy recorded before launch_proxy started its own session) is signalled alone.
     """
-    if os.name != "nt" and _leads_proxy_session(pid):
+    if whole_group:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(pid, sig)
             return
     os.kill(pid, sig)
 
 
-def is_running(pid: int) -> bool:
+def _responds(pid: int, *, whole_group: bool) -> bool:
     try:
-        _signal_proxy(pid, 0)
+        _signal_proxy(pid, 0, whole_group=whole_group)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -170,17 +171,22 @@ def is_running(pid: int) -> bool:
     return True
 
 
+def is_running(pid: int) -> bool:
+    return _responds(pid, whole_group=_leads_proxy_session(pid))
+
+
 def terminate(pid: int, grace_period: float = 5.0) -> None:
     """Terminate a process and its workers by pid, escalating from SIGTERM to SIGKILL if needed."""
-    if not is_running(pid):
+    whole_group: Final = _leads_proxy_session(pid)
+    if not _responds(pid, whole_group=whole_group):
         return
     with contextlib.suppress(ProcessLookupError):
-        _signal_proxy(pid, signal.SIGTERM)
+        _signal_proxy(pid, signal.SIGTERM, whole_group=whole_group)
         deadline: Final = time.monotonic() + grace_period
-        while time.monotonic() < deadline and is_running(pid):
+        while time.monotonic() < deadline and _responds(pid, whole_group=whole_group):
             time.sleep(0.2)
-        if is_running(pid):
-            _signal_proxy(pid, signal.SIGKILL)
+        if _responds(pid, whole_group=whole_group):
+            _signal_proxy(pid, signal.SIGKILL, whole_group=whole_group)
 
 
 def stream_log(log_path: Path, stop_event: threading.Event) -> None:

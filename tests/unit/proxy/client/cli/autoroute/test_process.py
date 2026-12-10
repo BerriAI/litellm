@@ -111,6 +111,30 @@ def test_terminate_signals_the_group_only_for_a_proxy_leading_its_own_session(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_terminate_leaves_the_rest_of_another_sessions_job_alone_after_its_leader_dies(monkeypatch):
+    job_leader_pid = 4242
+    sent: list[tuple[str, int]] = []
+
+    def _session_of(pid: int) -> int:
+        if ("pid", signal.SIGTERM) in sent:
+            raise ProcessLookupError
+        return pid - 1
+
+    def _kill(_pid: int, sig: int) -> None:
+        if ("pid", signal.SIGTERM) in sent:
+            raise ProcessLookupError
+        sent.append(("pid", sig))
+
+    monkeypatch.setattr(process_module.os, "getsid", _session_of)
+    monkeypatch.setattr(process_module.os, "killpg", lambda _pgid, sig: sent.append(("group", sig)))
+    monkeypatch.setattr(process_module.os, "kill", _kill)
+
+    terminate(job_leader_pid, grace_period=5)
+
+    assert [signalled for signalled in sent if signalled[1] != 0] == [("pid", signal.SIGTERM)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
 def test_terminate_does_not_escalate_once_the_proxy_has_stopped(monkeypatch):
     sent: list[int] = []
 
