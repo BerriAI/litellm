@@ -7933,18 +7933,6 @@ def get_provider_info(model: str, custom_llm_provider: str | None) -> ProviderSp
     return json_provider.provider_info if json_provider is not None and json_provider.provider_info else None
 
 
-def _is_potential_model_name_in_model_cost(
-    potential_model_names: PotentialModelNamesAndCustomLLMProvider,
-) -> bool:
-    """
-    Check if the potential model name is in the model cost (case-insensitive).
-    """
-    return any(
-        get_model_cost_key(str(potential_model_name)) is not None
-        for potential_model_name in potential_model_names.values()
-    )
-
-
 _ABOVE_THRESHOLD_COST_KEY: Final = ABOVE_THRESHOLD_COST_KEY_PATTERN
 
 
