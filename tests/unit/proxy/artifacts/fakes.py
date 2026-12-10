@@ -2,6 +2,7 @@
 guarantees and the service relies on: a row cannot name a user or team that does not exist, deleting a user
 removes that user's artifacts and invites, and a read returns an artifact's page only when it asks for it."""
 
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
@@ -39,13 +40,29 @@ def s3_settings(**overrides: object) -> ArtifactSettings:
     )
 
 
+def _ilike(value: object, pattern: str) -> bool:
+    """Postgres ``ILIKE '%pattern%'``: ``_`` and ``%`` stand for other characters unless a backslash precedes them,
+    and NULL matches nothing."""
+    if not isinstance(value, str):
+        return False
+    regex = "".join(
+        re.escape(part[1:]) if part.startswith("\\") else {"_": ".", "%": ".*"}.get(part, re.escape(part))
+        for part in re.split(r"(\\.|_|%)", pattern)
+    )
+    return re.search(regex, value, re.IGNORECASE | re.DOTALL) is not None
+
+
 def _field_matches(value: object, condition: object) -> bool:
     if not isinstance(condition, Mapping):
         return value == condition
     if "in" in condition:
         return value in condition["in"]
+    if "not" in condition:
+        return value != condition["not"]
+    if "is" in condition:
+        return matches(value, condition["is"])
     if "contains" in condition and condition.get("mode") == "insensitive":
-        return condition["contains"].casefold() in value.casefold()
+        return _ilike(value, condition["contains"])
     if "some" in condition:
         return any(matches(item, condition["some"]) for item in value)
     raise AssertionError(f"unsupported filter {condition}")
@@ -103,6 +120,9 @@ class FakeArtifacts:
         assert len(pages) <= 1, "an artifact has one page row at most"
         return pages
 
+    def _owner(self, row: SimpleNamespace) -> SimpleNamespace:
+        return SimpleNamespace(user_id=row.user_id, user_email=self.users[row.user_id].get("user_email"))
+
     def _read(self, row: SimpleNamespace | None, include: Mapping[str, object] | None) -> SimpleNamespace | None:
         """A relation that was not included comes back as None, as from Prisma."""
         if row is None:
@@ -113,7 +133,8 @@ class FakeArtifacts:
             landing, self.before_page_read = self.before_page_read, None
             landing()
             row = self.rows.get(row.artifact_id, row)
-        return SimpleNamespace(**{**vars(row), "pages": row.pages if with_page else None})
+        owner = self._owner(row) if "owner" in (include or {}) else None
+        return SimpleNamespace(**{**vars(row), "pages": row.pages if with_page else None, "owner": owner})
 
     def _checked(self, row: SimpleNamespace) -> SimpleNamespace:
         if self.fail_next_write:
@@ -143,7 +164,11 @@ class FakeArtifacts:
         take: int | None = None,
         skip: int | None = None,
     ) -> list[SimpleNamespace]:
-        found = [self._read(row, include) for row in self.rows.values() if matches(row, where)][skip or 0 :]
+        found = [
+            self._read(row, include)
+            for row in self.rows.values()
+            if matches(SimpleNamespace(**vars(row), owner=self._owner(row)), where)
+        ][skip or 0 :]
         return found if take is None else found[:take]
 
     async def count(self, where: Mapping[str, object] | None = None) -> int:

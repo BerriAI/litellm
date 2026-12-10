@@ -50,6 +50,7 @@ MAX_SHARE_RECIPIENTS: Final = 100
 # Never text/html: a bucket that became reachable from a browser must not serve a page there.
 _STORED_CONTENT_TYPE: Final = "application/octet-stream"
 _WITH_SHARES: Final = {"shares": {"include": {"user": True}}}
+_WITH_OWNER: Final = {"owner": True}
 _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
@@ -152,6 +153,27 @@ class ArtifactPage(BaseModel):
 
     artifacts: tuple[Artifact, ...]
     has_more: bool
+
+
+class SharedArtifact(BaseModel):
+    """A page someone else owns that the viewer can open."""
+
+    model_config = ConfigDict(frozen=True)
+
+    artifact_id: str
+    title: str
+    owner_user_id: str
+    owner_email: str | None
+    updated_at: str | None
+
+
+class SharedArtifactPage(BaseModel):
+    """``next_offset`` is where the next page starts, and None after the last one."""
+
+    model_config = ConfigDict(frozen=True)
+
+    artifacts: tuple[SharedArtifact, ...]
+    next_offset: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,16 +644,26 @@ def _visibility_change(
     return None if existing is not None and existing.visibility == requested.value else requested
 
 
-async def _page_of(
-    prisma_client: "PrismaClient", where: Mapping[str, object] | None, viewer: Viewer, offset: int
-) -> ArtifactPage:
-    rows: Final = await _table(prisma_client).find_many(
+async def _newest(
+    prisma_client: "PrismaClient",
+    where: Mapping[str, object] | None,
+    offset: int,
+    include: Mapping[str, object] = _WITH_SHARES,
+) -> "Sequence[prisma_models.LiteLLM_ArtifactTable]":
+    """One page of matching artifacts and one more, which says whether another page follows."""
+    return await _table(prisma_client).find_many(
         where=where,
-        include=_WITH_SHARES,
+        include=include,
         order=[{"updated_at": "desc"}, {"artifact_id": "asc"}],
         skip=max(offset, 0),
         take=MAX_LISTED_ARTIFACTS + 1,
     )
+
+
+async def _page_of(
+    prisma_client: "PrismaClient", where: Mapping[str, object] | None, viewer: Viewer, offset: int
+) -> ArtifactPage:
+    rows: Final = await _newest(prisma_client, where, offset)
     return ArtifactPage(
         artifacts=tuple(_as_artifact(row, viewer) for row in rows[:MAX_LISTED_ARTIFACTS]),
         has_more=len(rows) > MAX_LISTED_ARTIFACTS,
@@ -651,6 +683,47 @@ async def list_visible(
         {**(visible or {}), "title": {"contains": escape_like(title), "mode": "insensitive"}} if title else visible
     )
     return await _page_of(prisma_client, where, viewer, offset)
+
+
+def _containing(text: str) -> Mapping[str, str]:
+    return {"contains": escape_like(text), "mode": "insensitive"}
+
+
+async def list_shared(
+    prisma_client: "PrismaClient",
+    viewer: Viewer,
+    sharing: Sharing,
+    *,
+    offset: int = 0,
+    title: str = "",
+    owner: str = "",
+) -> SharedArtifactPage:
+    """Pages other people own that the viewer can open, newest first. ``owner`` is part of an owner's email or
+    user id. It only narrows the pages the viewer can already open, so it cannot be used to look up other users."""
+    where: Final = {
+        **(_listed_for(viewer, sharing) or {}),
+        "user_id": {"not": viewer.user_id},
+        **({"title": _containing(title)} if title else {}),
+        **(
+            {"owner": {"is": {"OR": [{"user_id": _containing(owner)}, {"user_email": _containing(owner)}]}}}
+            if owner
+            else {}
+        ),
+    }
+    rows: Final = await _newest(prisma_client, where, offset, _WITH_OWNER)
+    return SharedArtifactPage(
+        artifacts=tuple(
+            SharedArtifact(
+                artifact_id=row.artifact_id,
+                title=row.title,
+                owner_user_id=row.user_id,
+                owner_email=row.owner.user_email if row.owner else None,
+                updated_at=row.updated_at.isoformat() if row.updated_at else None,
+            )
+            for row in rows[:MAX_LISTED_ARTIFACTS]
+        ),
+        next_offset=max(offset, 0) + MAX_LISTED_ARTIFACTS if len(rows) > MAX_LISTED_ARTIFACTS else None,
+    )
 
 
 async def _visible_page(
