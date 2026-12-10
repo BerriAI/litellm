@@ -1,9 +1,8 @@
 from collections.abc import Mapping
-from datetime import datetime, timedelta, timezone
-from typing import Final
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from threading import Event
-
+from typing import Final
 
 import pytest
 import time_machine
@@ -11,9 +10,8 @@ import time_machine
 import litellm
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.shared.utils import generic_cost_per_token
-from litellm.litellm_core_utils.model_cost_table import VersionCached
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
-from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish, write
+from litellm.litellm_core_utils.model_cost_table import VersionCached, changed_in_place, publish, write
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
