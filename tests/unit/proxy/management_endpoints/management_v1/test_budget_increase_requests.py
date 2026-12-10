@@ -718,6 +718,12 @@ def test_oss_quota_enforces_ten_all_time_requests_and_enterprise_is_unlimited(
     assert blocked.status_code == 402, blocked.text
 
     monkeypatch.setenv("LITELLM_LICENSE", "test-enterprise-license")
+    blocked_with_license: Final = _file(http, "user", "u-11")
+    assert blocked_with_license.status_code == 402, blocked_with_license.text
+    assert http.get(f"{REQUESTS}/quota").json()["is_enterprise"] is False
+
+    monkeypatch.delenv("LITELLM_LICENSE", raising=False)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
     quota_ent: Final = http.get(f"{REQUESTS}/quota")
     assert quota_ent.status_code == 200, quota_ent.text
     assert quota_ent.json()["is_enterprise"] is True

@@ -1,4 +1,3 @@
-import os
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import (
@@ -16,7 +15,6 @@ import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, TypeAdapter
 
-from litellm._logging import verbose_proxy_logger
 from litellm.integrations.lens.proxy.adapter import Identity, delegated_identity
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -128,14 +126,9 @@ class _CallerBudgetMetadata(BaseModel):
 
 
 def is_enterprise_budget_approval_license() -> bool:
-    try:
-        from litellm.proxy.proxy_server import premium_user
+    from litellm.proxy.proxy_server import premium_user
 
-        if bool(premium_user):
-            return True
-    except (ImportError, AttributeError):
-        verbose_proxy_logger.debug("proxy_server.premium_user unavailable; falling back to LITELLM_LICENSE")
-    return bool((os.getenv("LITELLM_LICENSE") or "").strip())
+    return premium_user
 
 
 async def _quota(store: CustomerHierarchyStore, *, is_enterprise: bool | None = None) -> BudgetIncreaseQuota:
