@@ -285,7 +285,7 @@ def _superseded_guardrail_entry(
     return bool(settings_names[index]) and settings_names[index] <= frozenset[str]().union(*settings_names[:index])
 
 
-def _request_is_streaming(data: object, event_type: GuardrailEventHooks | None = None) -> bool:
+def request_is_streaming(data: object, event_type: GuardrailEventHooks | None = None) -> bool:
     if event_type in _REALTIME_STREAMING_HOOKS:
         return True
     if not isinstance(data, Mapping):
@@ -1496,7 +1496,7 @@ class CustomGuardrail(CustomLogger):
         )
         if scope == "both":
             return True
-        is_streaming: Final = _request_is_streaming(data, event_type)
+        is_streaming: Final = request_is_streaming(data, event_type)
         if scope == "streaming":
             return is_streaming
         return not is_streaming

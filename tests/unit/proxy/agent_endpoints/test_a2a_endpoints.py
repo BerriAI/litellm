@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
 import litellm
+from litellm.integrations.custom_guardrail import request_is_streaming
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
@@ -54,6 +55,7 @@ class CapturedAgentCall:
     request_id: object
     agent_extra_headers: dict[str, str] | None
     agent_name: object
+    request_data: object = None
 
 
 @pytest.mark.asyncio
@@ -687,7 +689,18 @@ async def _invoke_message_method(
         request_id=request_id,
         agent_extra_headers=kwargs.get("agent_extra_headers"),
         agent_name=kwargs.get("agent_name"),
+        request_data=kwargs.get("request_data"),
     )
+
+
+@pytest.mark.asyncio
+async def test_message_stream_hands_guardrails_request_data_marked_as_streaming():
+    mock_request = _make_request_mock("message/stream", _HELLO_MESSAGE_PARAMS)
+    user_api_key_dict = UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1")
+
+    captured = await _invoke_message_method("message/stream", mock_request, user_api_key_dict)
+
+    assert request_is_streaming(captured.request_data) is True
 
 
 @pytest.mark.asyncio

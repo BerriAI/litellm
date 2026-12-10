@@ -14,7 +14,7 @@ import pytest
 from litellm.integrations.custom_guardrail import (
     DEFAULT_ADVISORY_MESSAGE,
     CustomGuardrail,
-    _request_is_streaming,
+    request_is_streaming,
     guardrail_request_data_with_streaming,
     log_guardrail_information,
     without_server_streaming_classification,
@@ -716,10 +716,10 @@ class TestCustomGuardrailStreamScope:
     def test_streaming_classification_is_json_serializable_without_spoofing(self):
         d: Final = guardrail_request_data_with_streaming({}, is_streaming=True)
         serialized: Final = json.dumps(d)
-        assert _request_is_streaming(d) is True
+        assert request_is_streaming(d) is True
 
         round_tripped: Final = json.loads(serialized)
-        assert _request_is_streaming(round_tripped) is False
+        assert request_is_streaming(round_tripped) is False
         assert round_tripped["litellm_server_streaming_classification"] == "litellm-server-streaming"
         assert isinstance(round_tripped["litellm_server_streaming_classification"], str)
         assert "litellm_server_streaming_classification" not in without_server_streaming_classification(round_tripped)

@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, require_get
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
@@ -1150,7 +1151,7 @@ async def invoke_agent_a2a(
                 agent_extra_headers=agent_extra_headers,
                 agent_name=str(agent_name),
                 user_api_key_dict=user_api_key_auth_for_call,
-                request_data=data,
+                request_data=guardrail_request_data_with_streaming(data, is_streaming=True),
                 proxy_logging_obj=proxy_logging_obj,
                 served_version=served_version,
             )

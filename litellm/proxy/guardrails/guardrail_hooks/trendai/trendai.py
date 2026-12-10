@@ -20,6 +20,7 @@ from litellm.exceptions import GuardrailRaisedException, Timeout
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # legacy decorator has an untyped signature
+    request_is_streaming,
 )
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # legacy client factory has an untyped params map
@@ -138,6 +139,7 @@ class TrendAIGuardrail(CustomGuardrail):
         self.response_content_chunk_size_bytes: int = response_content_chunk_size_bytes
         self.request_content_chunk_size_bytes: int = request_content_chunk_size_bytes
         self.streaming_buffer_until_moderated: bool = streaming_buffer_until_moderated
+        self.streaming_scan_in_background: bool = True
         self.async_handler: _AsyncHTTPClient = async_handler or get_async_httpx_client(
             llm_provider=httpxSpecialProvider.GuardrailCallback,
             params={"follow_redirects": False},
@@ -259,7 +261,7 @@ class TrendAIGuardrail(CustomGuardrail):
             self._record_scan(verdict, request_data, started_at, event_type=None, redacted=has_redaction)
             self._enforce(verdict)
             return inputs
-        if request_data.get("stream") is True:
+        if request_is_streaming(request_data):
             self._raise_unmaskable_stream(request_data, started_at)
         redacted_texts: Final = self._apply_redaction(units, scans, verdict, request_data, started_at)
         redacted_inputs: Final[GenericGuardrailAPIInputs] = {

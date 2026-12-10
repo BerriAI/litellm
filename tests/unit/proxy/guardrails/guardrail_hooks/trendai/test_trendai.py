@@ -13,6 +13,7 @@ import pytest
 
 import litellm
 from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.bedrock.passthrough.guardrail_translation.handler import BedrockPassthroughGuardrailHandler
 from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
@@ -61,6 +62,7 @@ def _guardrail(
     async_handler: httpx.AsyncClient | None = None,
     api_base: str = "https://guard.example.com/v3.0/aiSecurity",
     event_hook: GuardrailEventHooks = GuardrailEventHooks.pre_call,
+    streaming_buffer_until_moderated: bool = True,
 ) -> TrendAIGuardrail:
     return TrendAIGuardrail(
         api_key="test-key",
@@ -74,6 +76,7 @@ def _guardrail(
         async_handler=async_handler,
         guardrail_name="trendai",
         event_hook=event_hook,
+        streaming_buffer_until_moderated=streaming_buffer_until_moderated,
     )
 
 
@@ -1559,6 +1562,59 @@ async def test_streamed_response_that_needs_masking_is_blocked_instead_of_sent_r
     (record,) = _guardrail_records(request_data)
     assert record["guardrail_status"] == "guardrail_intervened"
     assert record["guardrail_response"]["action"] == "block"
+
+
+@pytest.mark.asyncio
+async def test_response_on_a_stream_the_endpoint_marked_is_blocked_when_masking_is_needed() -> None:
+    respond, scanned = _engine(redact={"a@b.com": "[EMAIL]"})
+    request_data: Final = guardrail_request_data_with_streaming({"metadata": {}}, is_streaming=True)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        guardrail: Final = _guardrail(async_handler=client, event_hook=GuardrailEventHooks.post_call)
+        with pytest.raises(GuardrailRaisedException, match="cannot be masked") as raised:
+            await guardrail.apply_guardrail(
+                inputs={"texts": ["mail a@b.com"]}, request_data=request_data, input_type="response"
+            )
+
+    assert raised.value.status_code == 400
+    assert scanned == ["mail a@b.com"]
+
+
+@pytest.mark.asyncio
+async def test_unbuffered_stream_keeps_flowing_while_a_scan_is_in_flight() -> None:
+    released: Final = asyncio.Event()
+    scanned: Final[list[str]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        scanned.append(json.loads(request.content)["choices"][0]["message"]["content"])
+        await released.wait()
+        return httpx.Response(200, json={"action": "allow"})
+
+    fragments: Final = ("a", "b", "c", "d", "e", "f")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        callback: Final = _guardrail(
+            async_handler=client,
+            event_hook=GuardrailEventHooks.post_call,
+            streaming_buffer_until_moderated=False,
+        )
+        async with aclosing(
+            UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+                response=_streaming_response(fragments),
+                request_data={"metadata": {"guardrails": ["trendai"]}},
+                guardrail_to_apply=callback,
+            )
+        ) as stream:
+            fallback_release: Final = asyncio.get_running_loop().call_later(5, released.set)
+            sent: Final = tuple([ModelResponseStream.model_validate(await anext(stream)) for _ in fragments])
+            flowed_while_scanning: Final = not released.is_set()
+            released.set()
+            fallback_release.cancel()
+            rest: Final = tuple([ModelResponseStream.model_validate(item) async for item in stream])
+
+    assert flowed_while_scanning
+    contents: Final = (chunk.choices[0].delta.content or "" for chunk in (*sent, *rest))
+    assert "".join(contents) == "".join(fragments)
+    assert scanned == ["abcde", "abcdef"]
 
 
 def _logged_call(user_text: str, assistant_text: str) -> tuple[dict[str, object], ModelResponse]:
