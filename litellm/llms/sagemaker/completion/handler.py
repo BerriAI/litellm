@@ -393,8 +393,6 @@ class SagemakerLLM(BaseAWSLLM):
             decoder: Final = AWSEventStreamDecoder(model="")
             completion_stream: Final = decoder.aiter_bytes(response.aiter_bytes(), response_headers=response.headers)
 
-            return completion_stream
-
         except httpx.HTTPStatusError as err:
             error_code: Final = err.response.status_code
             raise SagemakerError(status_code=error_code, message=err.response.text)
@@ -402,6 +400,8 @@ class SagemakerLLM(BaseAWSLLM):
             raise SagemakerError(status_code=408, message="Timeout error occurred.")
         except Exception as e:
             raise SagemakerError(status_code=500, message=str(e))
+        else:
+            return completion_stream
 
     async def async_streaming(
         self,
