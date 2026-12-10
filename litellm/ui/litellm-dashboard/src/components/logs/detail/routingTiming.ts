@@ -203,9 +203,6 @@ export function findSiblingClassifierDurationMs(
   const nonClassifiers = sessionLogs.filter(
     (row) => row.metadata?.internal_call_origin !== AUTOROUTER_CLASSIFIER_ORIGIN,
   );
-  if (classifiers.length === 1 && nonClassifiers.length === 1) {
-    return getLogDurationMs(classifiers[0]) ?? undefined;
-  }
 
   const currentStartMs = parseTimestamp(currentLog.startTime);
   if (!Number.isFinite(currentStartMs)) return undefined;

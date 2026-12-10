@@ -112,6 +112,33 @@ describe("findSiblingClassifierDurationMs", () => {
     expect(findSiblingClassifierDurationMs(classifier, [main, classifier])).toBeUndefined();
   });
 
+  it("enforces timing guards even when a session has only one classifier and one request", () => {
+    const main = {
+      request_id: "req-main",
+      startTime: "2026-12-10T14:26:51.300Z",
+      endTime: "2026-12-10T14:26:57.261Z",
+      request_duration_ms: 5961,
+      metadata: {},
+    };
+    const laterClassifier = {
+      request_id: "req-clf-later",
+      startTime: "2026-12-10T14:26:52.000Z",
+      endTime: "2026-12-10T14:26:52.283Z",
+      request_duration_ms: 283,
+      metadata: { internal_call_origin: AUTOROUTER_CLASSIFIER_ORIGIN },
+    };
+    const staleClassifier = {
+      request_id: "req-clf-stale",
+      startTime: "2026-12-10T14:25:00.000Z",
+      endTime: "2026-12-10T14:25:00.283Z",
+      request_duration_ms: 283,
+      metadata: { internal_call_origin: AUTOROUTER_CLASSIFIER_ORIGIN },
+    };
+
+    expect(findSiblingClassifierDurationMs(main, [main, laterClassifier])).toBeUndefined();
+    expect(findSiblingClassifierDurationMs(main, [main, staleClassifier])).toBeUndefined();
+  });
+
   it("picks the closest preceding classifier call in a multi-turn session", () => {
     const clf1 = {
       request_id: "clf-1",
