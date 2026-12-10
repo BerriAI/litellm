@@ -305,12 +305,9 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = (props) => {
       if (!accessToken) return;
 
       const selected = toModeArray(values.mode);
-      const changedModes =
-        editableModes?.length &&
-        storedModes &&
-        (selected.some((mode) => !storedModes.includes(mode)) || storedModes.some((mode) => !selected.includes(mode)))
-          ? selected
-          : undefined;
+      const original = new Set(storedModes);
+      const sameModes = original.size === new Set(selected).size && selected.every((mode) => original.has(mode));
+      const changedModes = editableModes?.length && !sameModes ? selected : undefined;
       const unsupported = changedModes?.filter((mode) => !editableModes?.includes(mode));
       if (changedModes?.length === 0 || unsupported?.length) {
         form.setError("mode", {

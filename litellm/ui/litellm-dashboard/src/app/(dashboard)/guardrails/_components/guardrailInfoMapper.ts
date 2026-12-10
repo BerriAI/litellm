@@ -101,8 +101,9 @@ export const buildGuardrailUpdatePayload = ({
   if (scopeEdits.length) {
     const edits = Object.fromEntries(scopeEdits);
     const retained = [...new Set([...toModeArray(storedMode), ...modes])];
+    const hasPerModeScope = storedScope !== null && typeof storedScope === "object" && !Array.isArray(storedScope);
     updateData.litellm_params.stream_scope =
-      changedModes && storedScope && typeof storedScope === "object" && !Array.isArray(storedScope)
+      changedModes && hasPerModeScope
         ? { ...storedScope, ...edits }
         : streamScopeForUpdate(
             retained,
