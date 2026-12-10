@@ -1499,6 +1499,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                         "cache_read_input_token_cost": {"type": "number"},
                         "explicit_cache_read_input_token_cost": {"type": "number"},
                         "cache_creation_input_token_cost": {"type": "number"},
+                        "cache_creation_input_token_cost_above_12hr": {"type": "number"},
                         "output_cost_per_reasoning_token": {"type": "number"},
                         "max_results_range": {
                             "type": "array",
