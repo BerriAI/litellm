@@ -32,7 +32,11 @@ export const useAllWorkspaces = (service: WorkspacesService, enabled: boolean) =
 
 export const useWorkspaceActions = (service: WorkspacesService) => {
   const queryClient = useQueryClient();
-  const refresh = () => queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+  const refresh = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: ME_KEY }),
+      queryClient.invalidateQueries({ queryKey: LIST_KEY }),
+    ]);
   return {
     start: useMutation({ mutationFn: (teamId?: string) => service.start(teamId), onSuccess: refresh }),
     stop: useMutation({ mutationFn: () => service.stop(), onSuccess: refresh }),
