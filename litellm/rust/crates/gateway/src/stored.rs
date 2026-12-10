@@ -64,6 +64,8 @@ pub enum StoredConfig {
     /// It is off and the UI settings could not be read or layered in, so the Rust app runs the
     /// file alone and serves nothing. No stored model is ever loaded for it.
     UiSettingsUnread,
+    /// A transient database outage prevented the first policy read.
+    Unavailable,
 }
 
 /// Whether `objects` holds an `object` the proxy loads beside the stored config into something a
@@ -220,7 +222,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
 /// With it off nothing stored but the UI settings is ever layered in, and they are not read again.
 fn reads_again(stored: StoredConfig) -> bool {
     match stored {
-        StoredConfig::Loaded(_) | StoredConfig::Unread => true,
+        StoredConfig::Loaded(_) | StoredConfig::Unread | StoredConfig::Unavailable => true,
         StoredConfig::Unused | StoredConfig::UiSettingsUnread => false,
     }
 }
@@ -241,13 +243,13 @@ pub(crate) async fn load_stored_config(
     let switched_on = file.general_settings.store_model_in_db;
     let readable_key = key.as_ref().ok().and_then(Option::as_ref);
     let ui_settings = match rows.find_ui_settings().await {
-        Ok(column) => Some(column.map(|column| UiSettings::from_json(column.get()))),
+        Ok(column) => Ok(column.map(|column| UiSettings::from_json(column.get()))),
         Err(error) => {
             tracing::warn!(
                 error = %Report::new(&error),
                 "could not read the UI settings the proxy stores in its database"
             );
-            None
+            Err(error)
         }
     };
     let settings = match rows.find_settings().await {
@@ -257,14 +259,13 @@ pub(crate) async fn load_stored_config(
                 error = %Report::new(&error),
                 "could not read the settings the proxy stores in its database, so whether store_model_in_db is on is unknown and python answers every request"
             );
-            return (without_stored(file, true), None);
+            return (unread_database(file, true, &error), None);
         }
     };
     let on = store_model_in_db(switched_on, environment, &settings);
     let ui_settings = match (on, ui_settings) {
-        (_, Some(ui_settings)) => ui_settings,
-        (true, None) => return (without_stored(file, true), None),
-        (false, None) => return (ui_settings_unread(file), None),
+        (_, Ok(ui_settings)) => ui_settings,
+        (_, Err(error)) => return (unread_database(file, on, &error), None),
     };
     if !on {
         return (
@@ -293,7 +294,7 @@ pub(crate) async fn load_stored_config(
                 error = %Report::new(&error),
                 "could not read the models the proxy stores in its database, so python answers every request until a later read loads them"
             );
-            return (without_stored(file, true), None);
+            return (unread_database(file, true, &error), None);
         }
     };
     match build(document, &fetched, secrets).await {
@@ -354,6 +355,21 @@ pub(crate) async fn ui_settings_only(
         ..SettingsRows::default()
     };
     document.overlay(&rows).0.resolve(secrets()).await
+}
+
+fn unread_database(file: Config, on: bool, error: &litellm_db::Error) -> Loaded {
+    if file.general_settings.allow_requests_on_db_unavailable && error.is_unavailable() {
+        return Loaded {
+            config: file,
+            stored: StoredConfig::Unavailable,
+            source: None,
+        };
+    }
+    if on {
+        without_stored(file, true)
+    } else {
+        ui_settings_unread(file)
+    }
 }
 
 /// `file` alone, for a proxy that reads no stored config but whose UI settings could not be read
