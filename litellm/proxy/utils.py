@@ -2065,16 +2065,17 @@ def _stamp_deployment_attribution(
     if dispatched:
         return attribution
     litellm_params[PROXY_REJECTED_BEFORE_ROUTING_KEY] = True
-    if "model_info" not in attribution:
+    if "model_group" not in attribution:
         return attribution
     if litellm_params.get("metadata") is None:
         litellm_params["metadata"] = {}
     metadata: Final = litellm_params["metadata"]
     if not isinstance(metadata, dict):
         return attribution
-    metadata.setdefault("model_info", attribution["model_info"])
+    if "model_info" in attribution:
+        metadata.setdefault("model_info", attribution["model_info"])
     routing: Final = MappingProxyType(
-        {"deployment": attribution["deployment"], **({"model_group": model_group} if model_group else {})}
+        {key: attribution[key] for key in ("deployment", "model_group") if key in attribution}
     )
     metadata.update(routing)
     litellm_metadata: Final = litellm_params.get("litellm_metadata")
@@ -2086,7 +2087,8 @@ def _stamp_deployment_attribution(
 def _deployment_attribution_for_model_group(model_group: object, team_id: str | None) -> Mapping[str, object]:
     """Provider fields the router would have stamped had it reached a deployment:
     ``custom_llm_provider`` when every deployment in the group resolves to the same
-    provider, plus ``model_info`` and ``deployment`` when the group has exactly one.
+    provider, ``model_group`` whenever the group has a deployment, plus ``model_info`` and
+    ``deployment`` when the group has exactly one.
     ``team_id`` picks the key's team deployments over a global group of the same public name."""
     if not isinstance(model_group, str) or model_name_holds_a_newline(model_group):
         return _EMPTY_LIFT
@@ -2126,6 +2128,7 @@ def _deployment_attribution_for_model_group(model_group: object, team_id: str | 
     )
     return MappingProxyType(
         {
+            "model_group": model_group,
             **({"custom_llm_provider": shared_provider} if shared_provider is not None else {}),
             **(
                 {
@@ -11392,6 +11395,8 @@ async def get_available_models_for_user(
         List of model names available to the user
     """
     from litellm.proxy.auth.auth_checks import (
+        personal_key_owner_model_access_applies,
+        personal_key_owner_visible_models,
         personal_key_team_model_access_applies,
         personal_key_team_visible_models,
     )
@@ -11463,9 +11468,7 @@ async def get_available_models_for_user(
     )
 
     key_model_names: Final = cast("list[str]", user_api_key_dict.models)  # cast-ok: key models are a string array
-    key_model_check_skipped: Final = (
-        bool(user_api_key_dict.config) or SpecialModelNames.all_team_models.value in key_model_names
-    )
+    key_model_check_skipped: Final = SpecialModelNames.all_team_models.value in key_model_names
     granted_key_models: Final = (
         (
             *key_models,
@@ -11496,10 +11499,29 @@ async def get_available_models_for_user(
             team_id=effective_team_id,
         )
     )
+    owner_filtered_models: Final = (
+        list(
+            await personal_key_owner_visible_models(
+                models=complete_models,
+                user_api_key_dict=user_api_key_dict,
+                llm_router=llm_router,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+            )
+        )
+        if personal_key_owner_model_access_applies(
+            user_api_key_dict=user_api_key_dict,
+            requested_team_object=requested_team_object,
+            key_models=key_models,
+            team_models=team_models,
+        )
+        else complete_models
+    )
     all_models: Final = (
         list(
             await personal_key_team_visible_models(
-                models=complete_models,
+                models=owner_filtered_models,
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
                 prisma_client=prisma_client,
@@ -11511,7 +11533,7 @@ async def get_available_models_for_user(
             )
         )
         if personal_key_team_model_access_applies(user_api_key_dict)
-        else complete_models
+        else owner_filtered_models
     )
 
     agent_visible: Final = await _agent_access_group_visible_models(

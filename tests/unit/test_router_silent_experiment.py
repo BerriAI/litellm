@@ -971,6 +971,54 @@ async def test_generic_silent_model_mirrors_once_across_retries(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("respx_provider_transport")
 @pytest.mark.parametrize("surface", ["responses", "messages"])
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_a_caller_sent_silent_experiment_flag_does_not_turn_off_generic_mirroring(
+    respx_mock: respx.MockRouter, surface: str, metadata_field: str
+) -> None:
+    shadow_seen: Final = asyncio.Event()
+
+    def shadow_response(request: httpx.Request) -> httpx.Response:
+        shadow_seen.set()
+        return httpx.Response(200, json=_generic_shadow_reply(surface, "shadow"))
+
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    base_suffix: Final = "/v1" if surface == "responses" else ""
+    primary: Final = respx_mock.post(f"https://primary.example.test{path}").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply(surface, "primary"))
+    )
+    shadow: Final = respx_mock.post(f"https://shadow.example.test{path}").mock(side_effect=shadow_response)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest",
+                    "api_base": f"https://{group}.example.test{base_suffix}",
+                    "api_key": "<API_KEY>",
+                    **silent_model,
+                },
+            }
+            for group, silent_model in (("primary", {"silent_model": "shadow"}), ("shadow", {}))
+        ],
+        num_retries=0,
+    )
+    caller_flag: Final = {metadata_field: {"is_silent_experiment": True}}
+
+    if surface == "responses":
+        response: Final = await router.aresponses(model="primary", input="hello", **caller_flag)
+    else:
+        response: Final = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, **caller_flag
+        )
+    await asyncio.wait_for(shadow_seen.wait(), timeout=15)
+
+    assert "primary" in str(response)
+    assert (primary.call_count, shadow.call_count) == (1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
 async def test_generic_silent_model_mirrors_once_across_fallbacks(respx_mock: respx.MockRouter, surface: str) -> None:
     shadow_seen: Final = asyncio.Event()
 

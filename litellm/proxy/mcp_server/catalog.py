@@ -26,6 +26,7 @@ from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
+from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
 
 if TYPE_CHECKING:
@@ -630,6 +631,15 @@ def catalog_operation(
     return decorate
 
 
+def validated_listing_scope(function: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    @wraps(function)
+    async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: preserves ParamSpec
+        async with validated_listing():
+            return await function(*args, **kwargs)
+
+    return wrapped
+
+
 def global_manager() -> MCPServerManager:
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
@@ -638,6 +648,14 @@ def global_manager() -> MCPServerManager:
 
 def public_catalog_operation(function: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
     return catalog_operation(global_manager)(function)
+
+
+def _page_has_failure(result: PaginatedResult, outcomes_key: str) -> bool:
+    raw: Final = (result.meta or {}).get(outcomes_key)
+    if not isinstance(raw, Mapping):
+        return False
+    outcomes: Final = _OUTCOME_VALUES.validate_python(raw)
+    return any(isinstance(value, dict) and value.get("tag") != "ok" for value in outcomes.values())
 
 
 async def paginate_catalog(
@@ -655,6 +673,7 @@ async def paginate_catalog(
     from pydantic import ValidationError
 
     from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES
+    from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
     from litellm.proxy.mcp_server.outbound_credentials.result import Error
     from litellm.proxy.mcp_server.state_tokens import open_state, seal_state
 
@@ -687,6 +706,18 @@ async def paginate_catalog(
         if position.complete:
             return position, None
         result: Final = await fetch(position.server_id, position.cursor)
+        if _page_has_failure(result, SERVER_OUTCOMES_META_KEY):
+            return (
+                _UpstreamPosition(
+                    server_id=position.server_id,
+                    cursor=None,
+                    complete=True,
+                    failed=True,
+                    revision=position.revision,
+                    seen=position.seen,
+                ),
+                result,
+            )
         revision: Final = (result.meta or {}).get("revision")
         available_revision: Final = revision if isinstance(revision, (str, int)) else None
         if position.revision is not None and position.revision != available_revision:
@@ -720,7 +751,6 @@ async def paginate_catalog(
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-    from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
 
     elapsed: Final = time.monotonic() - started
     pages: Final = tuple(
@@ -741,6 +771,12 @@ async def paginate_catalog(
             "failures": failures,
         }
     )
+    if (
+        cursor is not None
+        and following_state.positions
+        and all(position.failed for position in following_state.positions)
+    ):
+        raise MCPError(code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing")
     next_cursor: str | None = None
     if any(not position.complete for position in following_state.positions):
         sealed: Final = seal_state(
@@ -794,6 +830,7 @@ class _UpstreamPosition(BaseModel):
     server_id: str
     cursor: str | None = None
     complete: bool = False
+    failed: bool = False
     revision: str | int | None = None
     seen: tuple[str, ...] = ()
 
@@ -873,18 +910,23 @@ async def prepare_tool_listing_headers(
     return server_auth_header, extra_headers, catalog_auth_header
 
 
-def challenge_rejected_credential(server: MCPServer, outcome: ServerOutcome, listed: Sequence[MCPServer]) -> None:
-    """Answer a listing of this one server with the gateway's 401 when the caller can fix the rejection."""
+def challenge_rejected_credential(
+    server: MCPServer,
+    outcome: ServerOutcome,
+    listed: Sequence[MCPServer],
+    error: BaseException | None = None,
+) -> None:
+    """Answer a listing of this one server with the gateway's 401/403 when the caller can fix the rejection."""
+    from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
     from litellm.proxy.mcp_server.legacy_callbacks import get_listing_scope_response
 
     scope_response: Final = get_listing_scope_response()
-    if (
-        scope_response is not None
-        and len(listed) == 1
-        and outcome.tag == "auth_required"
-        and server.reauthorizes_in_client
-    ):
+    if scope_response is None or len(listed) != 1:
+        return
+    if outcome.tag == "auth_required" and server.reauthorizes_in_client:
         scope_response.deny_reauth()
+    elif isinstance(error, MCPUpstreamAuthError) and outcome.tag == "forbidden":
+        scope_response.deny(error)
 
 
 async def get_filtered_server_tools(
@@ -1012,7 +1054,7 @@ async def get_filtered_server_tools(
         # Absorbed so peers keep their tools; a raise here would reach the client as a JSON-RPC error, not a 401
         verbose_logger.debug("MCP list_tools: omitting %s; it needs upstream auth", server.name)
         outcome: Final = classify_list_exception(e)
-        challenge_rejected_credential(server, outcome, allowed_mcp_servers)
+        challenge_rejected_credential(server, outcome, allowed_mcp_servers, e)
         return ListToolsResult(tools=[]), outcome
     except Exception as e:
         verbose_logger.exception("Error getting tools from server %s: %s", server.name, e)
@@ -1108,11 +1150,6 @@ async def aggregate_gateway_tools(
                 listing_updates=listing_updates,
                 use_tool_list_cache=use_tool_list_cache,
             )
-            if cursor is not None and outcome.tag != "ok":
-                from mcp.shared.exceptions import MCPError
-                from mcp.types import INVALID_PARAMS
-
-                raise MCPError(code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing")
             return result.model_copy(
                 update={
                     "meta": {
@@ -1134,12 +1171,13 @@ async def aggregate_gateway_tools(
         )
         if params.cursor is None and servers and len(rejections) == len(servers):
             raise rejections[0]
+        outcomes: Final = TypeAdapter(dict[str, ServerOutcome]).validate_python(
+            (result.meta or {}).get(SERVER_OUTCOMES_META_KEY, {})
+        )
         listing_updates.close()
         return AggregateToolListing(
             tools=result.tools,
-            outcomes=TypeAdapter(dict[str, ServerOutcome]).validate_python(
-                (result.meta or {}).get(SERVER_OUTCOMES_META_KEY, {})
-            ),
+            outcomes=outcomes,
             next_cursor=result.next_cursor,
             ttl_ms=result.ttl_ms,
         )
@@ -1194,6 +1232,7 @@ async def list_gateway_tools(
     )
 
 
+@validated_listing_scope
 async def list_gateway_catalog(
     context: OperationContext, request: CatalogListRequest, *, log_list_tools_to_spendlogs: bool = True
 ) -> CatalogListResult:
@@ -1245,8 +1284,6 @@ async def list_gateway_catalog(
 
         async def fetch(server_id: str, cursor: str | None) -> CatalogListResult:
             server: Final = servers[server_id]
-            from mcp.shared.exceptions import MCPError
-            from mcp.types import INVALID_PARAMS
 
             from litellm.proxy.mcp_server.faults.list_outcomes import (
                 SERVER_OUTCOMES_META_KEY,
@@ -1291,18 +1328,14 @@ async def list_gateway_catalog(
                     None,
                     {SERVER_OUTCOMES_META_KEY: {_aggregate_server_key(server): token_outcome.model_dump(mode="json")}},
                 )
-            except Exception as error:
-                outcome: Final = classify_list_exception(error)
-                challenge_rejected_credential(server, outcome, allowed)
-                if cursor is not None:
-                    raise MCPError(
-                        code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing"
-                    ) from error
+            except Exception as exc:  # noqa: BLE001  # isolate upstream failure into per-server outcome
+                outcome: Final = classify_list_exception(exc)
+                challenge_rejected_credential(server, outcome, allowed, exc)
                 return combine_optional_catalog(
                     request,
                     (),
                     None,
-                    {"litellm.ai/server_outcomes": {_aggregate_server_key(server): outcome.model_dump(mode="json")}},
+                    {SERVER_OUTCOMES_META_KEY: {_aggregate_server_key(server): outcome.model_dump(mode="json")}},
                 )
 
         pages, next_cursor, outcomes = await paginate_catalog(
@@ -1325,9 +1358,10 @@ async def list_gateway_catalog(
         )
         from litellm.proxy.mcp_server.operations import unusable_profile_list_outcomes
 
+        page_outcomes: Final = TypeAdapter(dict[str, ServerOutcome]).validate_python(outcomes)
         left_out_outcomes: Final = unusable_profile_list_outcomes(resolutions.left_out)
         typed_outcomes: Final = {
-            **TypeAdapter(dict[str, ServerOutcome]).validate_python(outcomes),
+            **page_outcomes,
             **left_out_outcomes,
         }
         return combine_optional_catalog(

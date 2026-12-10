@@ -651,6 +651,9 @@ _QUOTED_CONTENT: Final = (
     b"private-template-input",
     b"private-search-query",
     b"private-search-result",
+    b"private-routing-keyword",
+    b"private-routing-crux",
+    b"private-routing-signal",
 )
 
 
@@ -658,12 +661,11 @@ _QUOTED_CONTENT: Final = (
 @pytest.mark.parametrize(
     ("saved", "keeps_content"),
     (
-        (CollectionSettings(), True),
         (CollectionSettings(mode="everyone", message_content=True), True),
         (CollectionSettings(mode="everyone", message_content=False), False),
         (CollectionSettings(mode="everyone"), False),
     ),
-    ids=("no-saved-default", "capture-on", "capture-off", "capture-never-set"),
+    ids=("capture-on", "capture-off", "capture-never-set"),
 )
 async def test_request_records_leave_out_quoted_conversation_content_while_message_capture_is_off(
     saved: CollectionSettings,
@@ -709,6 +711,12 @@ async def test_request_records_leave_out_quoted_conversation_content_while_messa
                                 "vector_store_search_response": {"data": ["private-search-result"]},
                             }
                         ],
+                        "routing_decision": {
+                            "routed_model": "routed-model-name",
+                            "matched_keyword": "private-routing-keyword",
+                            "classifier_crux": "private-routing-crux",
+                            "signals": ["private-routing-signal"],
+                        },
                     },
                 },
             },
@@ -721,4 +729,121 @@ async def test_request_records_leave_out_quoted_conversation_content_while_messa
     body: Final = b"".join(sent)
     assert exporter.rows_written == 1
     assert b"ticket-search" in body and b"handbook-store" in body and b"support-reply" in body
+    assert b"routed-model-name" in body
     assert tuple(text in body for text in _QUOTED_CONTENT) == (keeps_content,) * len(_QUOTED_CONTENT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lens_settings", "capture_env", "keeps_content"),
+    (
+        ({"turn_off_message_logging": True}, None, False),
+        ({"message_logging": False}, None, False),
+        ({}, "false", False),
+        ({}, "NO_CONTENT", False),
+        ({}, "SPAN_ONLY", True),
+        ({}, None, True),
+    ),
+    ids=(
+        "lens-setting-off",
+        "lens-message-logging-off",
+        "environment-false",
+        "environment-no-content",
+        "environment-on",
+        "nothing-set",
+    ),
+)
+async def test_a_gateway_with_no_database_leaves_quoted_content_out_of_request_records_when_its_config_turns_capture_off(
+    lens_settings: dict[str, object],
+    capture_env: str | None,
+    keeps_content: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection", None, raising=False)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    monkeypatch.setattr(litellm, "callback_settings", {"lens": lens_settings})
+    if capture_env is None:
+        monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    else:
+        monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", capture_env)
+    sent: Final[list[bytes]] = []
+
+    def accept(export_request: httpx.Request) -> httpx.Response:
+        sent.append(export_request.content)
+        return httpx.Response(204)
+
+    at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client)
+        exporter.start()
+        await exporter.async_log_success_event(
+            {
+                "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")}},
+                "standard_logging_object": {
+                    "id": "record-without-a-database",
+                    "call_type": "acompletion",
+                    "metadata": {
+                        "routing_decision": {
+                            "routed_model": "routed-model-name",
+                            "matched_keyword": "private-routing-keyword",
+                        }
+                    },
+                },
+            },
+            None,
+            at,
+            at,
+        )
+        await exporter.aclose()
+
+    body: Final = b"".join(sent)
+    assert (exporter.rows_written, b"routed-model-name" in body, b"private-routing-keyword" in body) == (
+        1,
+        True,
+        keeps_content,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved", "rows"),
+    (
+        (CollectionSettings(), 0),
+        (CollectionSettings(message_content=True), 0),
+        (CollectionSettings(mode="everyone"), 1),
+        (None, 1),
+    ),
+    ids=("no-saved-default", "capture-saved-without-a-default", "default-saved", "no-database-to-save-one"),
+)
+async def test_a_gateway_that_can_save_a_collection_default_sends_no_request_record_before_one_is_saved(
+    saved: CollectionSettings | None,
+    rows: int,
+    lens_collection: Callable[..., CollectionState],
+) -> None:
+    if saved is not None:
+        lens_collection(saved)
+    sent: Final[list[bytes]] = []
+
+    def accept(export_request: httpx.Request) -> httpx.Response:
+        sent.append(export_request.content)
+        return httpx.Response(204)
+
+    at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client)
+        exporter.start()
+        await exporter.async_log_success_event(
+            {
+                "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")}},
+                "standard_logging_object": {"id": "request-before-a-default", "call_type": "acompletion"},
+            },
+            None,
+            at,
+            at,
+        )
+        await exporter.aclose()
+
+    assert (exporter.rows_written, b"request-before-a-default" in b"".join(sent)) == (rows, rows == 1)

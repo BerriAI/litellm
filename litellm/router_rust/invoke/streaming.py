@@ -1230,6 +1230,10 @@ class _SyncChatStream(FallbackAwareStreamWrapper):
     def __next__(self) -> object:  # pyright: ignore[reportIncompatibleMethodOverride]  # yields what the stream yields
         return next(self._sync_generator)
 
+    def close(self) -> None:
+        super().close()
+        self._source_stream.close()
+
 
 def _chat_has_output(model_response: CustomStreamWrapper) -> bool:
     return bool(getattr(model_response, "response_uptil_now", "")) or _stream_chunks_have_generated_content(
@@ -2281,6 +2285,10 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         self._hidden_params = {**prepared[0], "additional_headers": prepared[1]}
         self.fallback_headers_adopted = True
         return prepared
+
+    def record_relayed_reasoning(self, reasoning: str) -> None:
+        if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+            self._billing_source.record_relayed_reasoning(reasoning)
 
     def hold_primary_partial(self) -> None:
         self._primary_partial = _held_partial(self._source_iterator)

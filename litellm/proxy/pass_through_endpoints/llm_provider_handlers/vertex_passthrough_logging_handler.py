@@ -388,10 +388,13 @@ class VertexPassthroughLoggingHandler:
     ) -> PassThroughEndpointLoggingTypedDict:
         vertex_location: Final = _record_vertex_location(logging_obj, url_route)
         if DISCOVERY_RANK_URL.match(url_route):
-            if request_body is None or not isinstance(rank_model := request_body.get("model"), str):
+            if request_body is None:
+                return {"result": None, "kwargs": kwargs}
+            rank_model: Final = request_body.get("model") or VertexAIRerankConfig.DEFAULT_MODEL
+            if not isinstance(rank_model, str):
                 return {"result": None, "kwargs": kwargs}
             cost: Final = sum(rerank_cost(rank_model, "vertex_ai", VertexAIRerankConfig.billed_units(request_body)))
-            billing: Final = {"response_cost": cost, "custom_llm_provider": "vertex_ai"}
+            billing: Final = {"response_cost": cost, "custom_llm_provider": "vertex_ai", "model": rank_model}
             logging_obj.model_call_details.update(billing)
             return {"result": None, "kwargs": {**kwargs, **billing}}
         if VertexPassthroughLoggingHandler.is_interactions_route(url_route):
