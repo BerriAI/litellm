@@ -35,6 +35,13 @@ export interface GitCredential {
   updatedAt: number;
 }
 
+export interface WorkspaceMachine {
+  name: string;
+  state: "running" | "stopped";
+  created_at: number;
+  last_active_at: number;
+}
+
 export interface WorkspaceMe {
   user: { id: string; email?: string | null; admin: boolean };
   teams: WorkspaceTeam[];
@@ -42,6 +49,7 @@ export interface WorkspaceMe {
   ready: boolean;
   usage?: WorkspaceUsage;
   git: { credentials: GitCredential[]; github: boolean };
+  machines?: WorkspaceMachine[];
 }
 
 export interface AdminWorkspace extends Workspace {
@@ -88,6 +96,7 @@ export interface WorkspacesService {
   stop(): Promise<void>;
   saveGitToken(input: { host: string; username?: string; token: string }): Promise<void>;
   removeGitCredential(host: string): Promise<void>;
+  deleteMachine(name: string): Promise<void>;
   githubStart(): Promise<GithubDeviceFlow>;
   githubPoll(deviceCode: string): Promise<{ status: string }>;
   list(): Promise<AdminWorkspace[]>;
@@ -136,6 +145,9 @@ export const createWorkspacesService = (
     },
     removeGitCredential: async (host) => {
       await call("DELETE", `/git/${encodeURIComponent(host)}`);
+    },
+    deleteMachine: async (name) => {
+      await call("DELETE", `/machines/${encodeURIComponent(name)}`);
     },
     githubStart: () => call<GithubDeviceFlow>("POST", "/git/github/start", {}),
     githubPoll: (deviceCode) => call<{ status: string }>("POST", "/git/github/poll", { device_code: deviceCode }),

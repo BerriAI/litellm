@@ -22535,6 +22535,16 @@
       "usage": "Usage",
       "sessionCosts": "Session costs",
       "repositoryAccess": "Repository access",
+      "machines": {
+        "title": "Machines",
+        "none": "None yet. The agent starts one when it needs it.",
+        "delete": "Delete machine {{name}}",
+        "confirmDelete": "Delete disk",
+        "state": {
+          "running": "Running",
+          "stopped": "Stopped"
+        }
+      },
       "stop": "Stop",
       "budgetReached": "Budget reached. New model calls will fail until your LiteLLM admin raises the budget or it resets."
     },

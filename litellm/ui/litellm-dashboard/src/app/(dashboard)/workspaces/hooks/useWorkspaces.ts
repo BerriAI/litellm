@@ -48,6 +48,7 @@ export const useWorkspaceActions = (service: WorkspacesService) => {
       mutationFn: (host: string) => service.removeGitCredential(host),
       onSuccess: refresh,
     }),
+    deleteMachine: useMutation({ mutationFn: (name: string) => service.deleteMachine(name), onSuccess: refresh }),
     act: useMutation({
       mutationFn: (input: { id: string; action: "stop" | "release" | "delete" }) => service.act(input.id, input.action),
       onSuccess: refresh,

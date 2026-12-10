@@ -160,3 +160,24 @@ it("lets an admin release a removed user's retained workspace", async () => {
   expect(screen.getByText("Stopped, files kept")).toBeInTheDocument();
   expect(serviceCalls("/_ws/api/workspaces/cd34/release")).toHaveLength(1);
 });
+
+it("deletes a machine's disk from the edge panel only after a second, explicit click", async () => {
+  const running = me({
+    workspace: { id: "ab12", user_id: "dev-1", state: "running", created_at: 0 },
+    ready: true,
+    machines: [{ name: "build", state: "stopped", created_at: 0, last_active_at: 0 }],
+  });
+  serve({
+    "GET proxy:/workspaces/ticket": ticket,
+    "GET /_ws/api/me": () => json(running),
+    "DELETE /_ws/api/machines/build": () => json({ machines: [] }),
+  });
+
+  view();
+  await userEvent.click(await screen.findByRole("button", { name: "Show workspace details" }));
+  await userEvent.click(screen.getByRole("button", { name: "Delete machine build" }));
+  expect(serviceCalls("/_ws/api/machines/build")).toHaveLength(0);
+  await userEvent.click(screen.getByRole("button", { name: "Delete disk" }));
+
+  expect(serviceCalls("/_ws/api/machines/build")).toHaveLength(1);
+});

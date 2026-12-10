@@ -1,11 +1,11 @@
 "use client";
 
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, buttonVariants } from "@/components/ui/button";
-import type { Workspace, WorkspaceUsage } from "@/lib/http/workspacesService";
+import type { Workspace, WorkspaceMachine, WorkspaceUsage } from "@/lib/http/workspacesService";
 import { productNames } from "@/i18n/untranslated/productNames";
 import { cn } from "@/lib/cva.config";
 import { uiHref } from "@/utils/uiHref";
@@ -44,9 +44,63 @@ function Spend({ label, spend, budget }: { label: string; spend: number | undefi
   );
 }
 
+function Machines({
+  machines,
+  deleting,
+  onDelete,
+}: {
+  machines: WorkspaceMachine[];
+  deleting: boolean;
+  onDelete: (name: string) => void;
+}) {
+  const { t } = useTranslation();
+  const [confirming, setConfirming] = useState<string | null>(null);
+  return (
+    <div className="flex flex-col gap-1 border-t border-border pt-3 text-sm">
+      <span className="text-muted-foreground">{t("workspaces.panel.machines.title")}</span>
+      {machines.length === 0 && <span className="text-muted-foreground">{t("workspaces.panel.machines.none")}</span>}
+      <ul className="flex flex-col">
+        {machines.map((machine) => (
+          <li key={machine.name} className="flex items-center justify-between gap-2">
+            <span className="truncate font-medium">{machine.name}</span>
+            {confirming === machine.name ? (
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={deleting}
+                onClick={() => {
+                  setConfirming(null);
+                  onDelete(machine.name);
+                }}
+              >
+                {t("workspaces.panel.machines.confirmDelete")}
+              </Button>
+            ) : (
+              <span className="flex items-center gap-1">
+                <span className="text-muted-foreground">{t(`workspaces.panel.machines.state.${machine.state}`)}</span>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={t("workspaces.panel.machines.delete", { name: machine.name })}
+                  onClick={() => setConfirming(machine.name)}
+                >
+                  <Trash2 className="size-4" aria-hidden />
+                </Button>
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 interface WorkspacePanelProps {
   workspace: Workspace;
   usage: WorkspaceUsage | undefined;
+  machines: WorkspaceMachine[] | undefined;
+  deletingMachine: boolean;
+  onDeleteMachine: (name: string) => void;
   stopping: boolean;
   onStop: () => void;
   onRepositoryAccess: () => void;
@@ -56,6 +110,9 @@ interface WorkspacePanelProps {
 export function WorkspacePanel({
   workspace,
   usage,
+  machines,
+  deletingMachine,
+  onDeleteMachine,
   stopping,
   onStop,
   onRepositoryAccess,
@@ -114,6 +171,7 @@ export function WorkspacePanel({
       )}
       <Spend label={t("workspaces.panel.workspaceSpend")} spend={usage?.spend} budget={usage?.budget} />
       <Spend label={t("workspaces.panel.teamSpend")} spend={usage?.teamSpend} budget={usage?.teamBudget} />
+      {machines && <Machines machines={machines} deleting={deletingMachine} onDelete={onDeleteMachine} />}
       <div className="-mx-2 flex flex-col border-t border-border pt-2">
         <Link className={link} href={uiHref("usage")}>
           {t("workspaces.panel.usage")}

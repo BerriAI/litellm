@@ -151,6 +151,9 @@ export default function WorkspacesView() {
               <WorkspacePanel
                 workspace={workspace}
                 usage={usage}
+                machines={me.data.machines}
+                deletingMachine={actions.deleteMachine.isPending}
+                onDeleteMachine={(name) => actions.deleteMachine.mutate(name)}
                 stopping={actions.stop.isPending}
                 onStop={() => actions.stop.mutate()}
                 onRepositoryAccess={openRepositories}

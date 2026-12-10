@@ -22398,6 +22398,16 @@
       "usage": "用量",
       "sessionCosts": "会话费用",
       "repositoryAccess": "仓库访问",
+      "machines": {
+        "title": "机器",
+        "none": "暂无。智能体会在需要时启动。",
+        "delete": "删除机器 {{name}}",
+        "confirmDelete": "删除磁盘",
+        "state": {
+          "running": "运行中",
+          "stopped": "已停止"
+        }
+      },
       "stop": "停止",
       "budgetReached": "预算已用尽。在 LiteLLM 管理员提高预算或预算重置之前，新的模型调用将失败。"
     },
