@@ -128,34 +128,6 @@ def test_public_readiness_reports_stalled_database_lookups(gateway: Gateway, tmp
                     config=config,
                     workers=1,
                 ) as candidate:
-                    expected_request_status = 400 if allow_unavailable else 503
-                    unknown_model_message = (
-                        "/chat/completions: Invalid model name passed in model=unconfigured-stalled-readiness-model. "
-                        "Call `/v1/models` to view available models for your key."
-                    )
-                    expected_request_body = (
-                        {
-                            "error": {
-                                "message": unknown_model_message,
-                                "type": "invalid_request_error",
-                                "param": None,
-                                "code": "400",
-                                "provider_specific_fields": {"error": unknown_model_message},
-                            }
-                        }
-                        if allow_unavailable
-                        else {
-                            "error": {
-                                "message": (
-                                    "Service Unavailable, the authentication database is temporarily unreachable. "
-                                    "Please retry shortly."
-                                ),
-                                "type": "no_db_connection",
-                                "param": None,
-                                "code": "503",
-                            }
-                        }
-                    )
                     with ThreadPoolExecutor(max_workers=1) as executor:
                         pending = executor.submit(
                             candidate.request,
@@ -196,8 +168,18 @@ def test_public_readiness_reports_stalled_database_lookups(gateway: Gateway, tmp
 
                         rejected = pending.result(timeout=60)
                         assert (rejected.status_code, JSON_OBJECT.validate_json(rejected.content)) == (
-                            expected_request_status,
-                            expected_request_body,
+                            503,
+                            {
+                                "error": {
+                                    "message": (
+                                        "Service Unavailable, the authentication database is temporarily unreachable. "
+                                        "Please retry shortly."
+                                    ),
+                                    "type": "no_db_connection",
+                                    "param": None,
+                                    "code": "503",
+                                }
+                            },
                         ), rejected.text
 
 
