@@ -283,19 +283,20 @@ def _only(files: Sequence[str], check: Check) -> tuple[str, ...]:
     return tuple(f for f in files if check.in_scope(f))
 
 
-def run_checks(scope: Scope, changed: Mapping[str, frozenset[int]], base_root: Path) -> tuple[Breach, ...]:
-    return tuple(
-        breach
-        for check in CHECKS
-        if _only(scope.head, check)
-        for breach in breaches(
-            check.name,
-            check.run(REPO_ROOT, _only(scope.head, check)),
-            check.run(base_root, _only(scope.base, check)) if _only(scope.base, check) else (),
-            changed,
-            scope.added,
-        )
+def _check_breaches(
+    check: Check, scope: Scope, changed: Mapping[str, frozenset[int]], base_root: Path
+) -> tuple[Breach, ...]:
+    head: Final = _only(scope.head, check)
+    base: Final = _only(scope.base, check)
+    if not head:
+        return ()
+    return breaches(
+        check.name, check.run(REPO_ROOT, head), check.run(base_root, base) if base else (), changed, scope.added
     )
+
+
+def run_checks(scope: Scope, changed: Mapping[str, frozenset[int]], base_root: Path) -> tuple[Breach, ...]:
+    return tuple(chain.from_iterable(_check_breaches(check, scope, changed, base_root) for check in CHECKS))
 
 
 def exit_code(found: Sequence[Breach], reformat: Sequence[str]) -> int:
