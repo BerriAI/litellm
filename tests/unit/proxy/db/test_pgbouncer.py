@@ -299,7 +299,7 @@ def _fake_pooler(
     like PgBouncer loading its credentials.
     """
     script: Final = directory / "fake-pgbouncer"
-    quoted_python = shlex.quote(sys.executable).replace("\\", "'\\\\'")
+    quoted_python: Final = shlex.quote(sys.executable).replace("\\", "'\\\\'")
     script.write_text(
         textwrap.dedent(
             f"""\

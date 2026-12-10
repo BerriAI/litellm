@@ -25,7 +25,7 @@ def _run(root: Path, *argv: str) -> subprocess.CompletedProcess[str]:
 
 def _fake_litellm(tmp_path: Path, script: str) -> Path:
     path: Final = tmp_path / "fake-litellm"
-    quoted_python = shlex.quote(sys.executable).replace("\\", "'\\\\'")
+    quoted_python: Final = shlex.quote(sys.executable).replace("\\", "'\\\\'")
     path.write_text(
         f"#!/bin/sh\n'''exec' {quoted_python} \"$0\" \"$@\"\n' '''\n" + textwrap.dedent(script)
     )

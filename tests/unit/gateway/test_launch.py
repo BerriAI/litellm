@@ -66,7 +66,7 @@ def _free_port() -> int:
 
 def _fake_pooler(tmp_path: Path) -> Path:
     script: Final = tmp_path / "fake-pgbouncer"
-    quoted_python = shlex.quote(sys.executable).replace("\\", "'\\\\'")
+    quoted_python: Final = shlex.quote(sys.executable).replace("\\", "'\\\\'")
     script.write_text(
         textwrap.dedent(
             f"""\

@@ -158,7 +158,7 @@ def _scripts(directory: Path) -> Path:
     (directory / "serve.py").write_text(SERVE)
     (directory / "supervise.py").write_text(SUPERVISE)
     gateway: Final = directory / "litellm-gateway"
-    quoted_python = shlex.quote(sys.executable).replace("\\", "'\\\\'")
+    quoted_python: Final = shlex.quote(sys.executable).replace("\\", "'\\\\'")
     gateway.write_text(f"#!/bin/sh\n'''exec' {quoted_python} \"$0\" \"$@\"\n' '''\n{GATEWAY}")
     gateway.chmod(0o755)
     return directory
