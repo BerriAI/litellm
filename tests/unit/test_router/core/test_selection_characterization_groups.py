@@ -72,6 +72,25 @@ async def test_a_member_called_by_name_uses_its_groups_strategy(make_core: MakeC
 
 
 @pytest.mark.asyncio
+async def test_each_group_sharing_a_member_uses_its_own_strategy(make_core: MakeCore) -> None:
+    core: Final = make_core(
+        model_list=[deployment("m1", "a"), deployment("m1", "b"), deployment("m2", "c")],
+        routing_groups=[_group("busy", ["m1"], "least-busy"), _group("spread", ["m1", "m2"], "simple-shuffle")],
+    )
+    assert await picked_ids(core, "busy", times=SPREAD_PICKS, messages=MESSAGES) == {"a"}
+    assert await picked_ids(core, "spread", times=SPREAD_PICKS, messages=MESSAGES) == {"a", "b", "c"}
+
+
+@pytest.mark.asyncio
+async def test_a_member_of_several_groups_called_by_name_uses_the_top_level_strategy(make_core: MakeCore) -> None:
+    core: Final = make_core(
+        model_list=[deployment("m1", "a"), deployment("m1", "b"), deployment("m2", "c")],
+        routing_groups=[_group("busy", ["m1"], "least-busy"), _group("also-busy", ["m1", "m2"], "least-busy")],
+    )
+    assert await picked_ids(core, "m1", times=SPREAD_PICKS, messages=MESSAGES) == {"a", "b"}
+
+
+@pytest.mark.asyncio
 async def test_models_outside_every_group_keep_the_top_level_strategy(make_core: MakeCore) -> None:
     core: Final = make_core(
         model_list=[deployment("m1", "a"), deployment("free", "x"), deployment("free", "y")],
@@ -142,14 +161,10 @@ async def test_routing_groups_applied_at_runtime_become_callable(make_core: Make
             "routing_groups: 'default' is reserved for the implicit fallback group.",
         ),
         ([_group("", ["m1"], "least-busy")], "routing_groups: group_name must be non-empty."),
-        (
-            [_group("x", ["m1"], "least-busy"), _group("y", ["m1"], "simple-shuffle")],
-            "routing_groups: model_name 'm1' appears in 'x' and 'y'. Each model may belong to at most one group.",
-        ),
         ([_group("x", ["m1"], "nope")], "Invalid routing_strategy: 'nope'."),
         ([_priority("m1", {"m2": 1})], "Priority routing group names must not shadow a model or alias"),
     ],
-    ids=["duplicate", "reserved-default", "empty-name", "overlap", "bad-strategy", "priority-shadow"],
+    ids=["duplicate", "reserved-default", "empty-name", "bad-strategy", "priority-shadow"],
 )
 def test_invalid_routing_groups_are_rejected_at_construction(
     make_core: MakeCore, groups: list[dict[str, object]], message: str
