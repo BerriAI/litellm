@@ -297,6 +297,38 @@ def test_an_upstream_credential_header_named_like_a_session_header_never_reaches
     assert _sessions(called_spans, _is_transport, _is_tool_call) == [None, None]
 
 
+@on_langfuse
+@pytest.mark.parametrize("header", ["x-litellm-session-id", "x-claude-code-session-id"])
+def test_a_session_header_the_server_forwards_upstream_still_names_the_session(
+    traced_proxy: tuple[Gateway, str], audit_sinks: SpanSinks, header: str
+) -> None:
+    proxy, _ = traced_proxy
+    session: Final = _session()
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    with scripted_peer(echo_tool("echo")) as peer, proxy.scenario() as scenario:
+        server_id: Final = register_mcp(scenario, peer, alias, extra_headers=[header])
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        caller: Final = McpCaller(proxy, key, "mcp", alias, headers={header: session})
+        listing, listing_trace = _traced(caller)
+        assert listing.list_tools().error is None
+        calling, calling_trace = _traced(caller)
+        outcome: Final = calling.call(f"{alias}-echo", {"note": "hi"})
+        assert outcome.error is None, outcome.raw
+        listed_spans: Final = _settled(audit_sinks.operator, listing_trace, _is_transport, _is_tool_listing)
+        called_spans: Final = _settled(audit_sinks.operator, calling_trace, _is_transport, _is_tool_call)
+        spend_logs: Final = eventually(
+            lambda: proxy.request("GET", "/spend/logs", params={"api_key": key}).json(),
+            lambda rows: {"list_mcp_tools", "call_mcp_tool"} <= {row["call_type"] for row in rows},
+            seconds=60,
+        )
+
+    assert _sessions(listed_spans, _is_transport, _is_tool_listing) == [session, session]
+    assert _sessions(called_spans, _is_transport, _is_tool_call) == [session, session]
+    assert {row["session_id"] for row in spend_logs if row["call_type"] in ("list_mcp_tools", "call_mcp_tool")} == {
+        session
+    }
+
+
 @on_a_collector
 def test_a_collector_gets_no_langfuse_fields_on_mcp_spans(
     traced_proxy: tuple[Gateway, str], audit_sinks: SpanSinks
