@@ -152,7 +152,11 @@ _SERVED: Final = ModelResponse(model="gpt-4o-mini", usage=Usage(prompt_tokens=10
 
 
 def _openai_attempt(
-    limiter: RouterBudgetLimiting, *, stream: bool, call_id: str, request_params: Mapping[str, object] = MappingProxyType({})
+    limiter: RouterBudgetLimiting,
+    *,
+    stream: bool,
+    call_id: str,
+    request_params: Mapping[str, object] = MappingProxyType({}),
 ) -> LitellmLogging:
     logging_obj: Final = LitellmLogging(
         model="gpt-4o-mini",
@@ -834,7 +838,9 @@ async def test_batch_charge_is_shared_across_workers_and_requires_redis_confirma
 
 _IMAGE_USAGE: Final = {"promptTokenCount": 9, "candidatesTokenCount": 7, "totalTokenCount": 16}
 _SERVED_IMAGE: Final = {
-    "candidates": [{"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}],
+    "candidates": [
+        {"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}
+    ],
     "usageMetadata": _IMAGE_USAGE,
 }
 _BILLED_REFUSAL: Final = {
@@ -880,7 +886,9 @@ async def _billed_image_request(
     )
     with respx.mock(assert_all_called=False) as upstream:
         for group, answer in zip(_IMAGE_GROUPS, answers, strict=False):
-            upstream.post(url__startswith=f"https://{group}.invalid/").mock(side_effect=partial(_upstream_answer, answer))
+            upstream.post(url__startswith=f"https://{group}.invalid/").mock(
+                side_effect=partial(_upstream_answer, answer)
+            )
         try:
             await router.aimage_generation(**request, litellm_logging_obj=logging_obj)
         except litellm.ContentPolicyViolationError:
@@ -933,7 +941,9 @@ async def test_billed_image_refusals_count_toward_router_budgets_once_each(disab
 
 
 @pytest.mark.asyncio
-async def test_each_refusal_before_a_served_fallback_counts_once_toward_router_budgets(disable_budget_sync, monkeypatch):
+async def test_each_refusal_before_a_served_fallback_counts_once_toward_router_budgets(
+    disable_budget_sync, monkeypatch
+):
     router, served, limiter = _budgeted_image_router(monkeypatch, deployments=3)
 
     served_alone: Final = await _billed_image_request(router, served, "served", (_SERVED_IMAGE,) * 3)
@@ -972,3 +982,184 @@ async def test_a_request_cannot_change_its_router_budget_charge_by_naming_a_bill
 
     assert honest is not None and honest > 0
     assert await limiter._get_current_provider_spend("gemini") == pytest.approx(2 * honest)
+
+
+def _fake_redis_cache(host: str):
+    from fakeredis import FakeRedis as FakeSyncRedis, FakeServer
+    from fakeredis.aioredis import FakeRedis
+
+    from litellm.caching.redis_cache import RedisCache
+
+    server: Final = FakeServer()
+    client: Final = FakeRedis(server=server)
+    sync_client: Final = FakeSyncRedis(server=server)
+    redis_cache: Final = RedisCache(host=host, connection_pool=sync_client.connection_pool)
+    litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
+    return server, client, redis_cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "spend_key", "provider_config", "model_list", "tag_config", "request_kwargs"),
+    [
+        (
+            "provider",
+            "provider_spend:openai:30m",
+            {"openai": BudgetConfig(budget_duration="30m", max_budget=3.5)},
+            None,
+            None,
+            None,
+        ),
+        (
+            "deployment",
+            "deployment_spend:deployment-1:30m",
+            None,
+            [
+                {
+                    "model_name": "shared-gpt",
+                    "litellm_params": {"model": "openai/gpt-4o", "max_budget": 3.5, "budget_duration": "30m"},
+                    "model_info": {"id": "deployment-1"},
+                }
+            ],
+            None,
+            None,
+        ),
+        (
+            "tag",
+            "tag_spend:release:30m",
+            None,
+            None,
+            {"release": BudgetConfig(budget_duration="30m", max_budget=3.5)},
+            {"metadata": {"tags": ["release"]}},
+        ),
+    ],
+    ids=["provider", "deployment", "tag"],
+)
+async def test_redis_sync_evicts_expired_in_memory_spend_and_unblocks_deployments(
+    disable_budget_sync: None,
+    scope: str,
+    spend_key: str,
+    provider_config: dict[str, BudgetConfig] | None,
+    model_list: list[dict[str, object]] | None,
+    tag_config: dict[str, BudgetConfig] | None,
+    request_kwargs: dict[str, object] | None,
+) -> None:
+    """When a Redis budget window key expires, the periodic sync must evict the stale in-memory entry without touching sibling keys or Redis."""
+    _, client, redis_cache = _fake_redis_cache(f"router-budget-expire-{scope}")
+    sibling_key: Final = "provider_spend:anthropic:30m"
+    merged_provider_config: Final = {
+        **(provider_config or {}),
+        "anthropic": BudgetConfig(budget_duration="30m", max_budget=10.0),
+    }
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(redis_cache=redis_cache),
+        provider_budget_config=merged_provider_config,
+        model_list=model_list,
+    )
+    limiter.tag_budget_config = tag_config
+
+    await client.set(spend_key, "4.2")
+    await client.set(sibling_key, "1.0")
+    await limiter._sync_in_memory_spend_with_redis()
+    assert await limiter.dual_cache.in_memory_cache.async_get_cache(key=spend_key) == 4.2
+
+    deployment: Final[dict[str, object]] = {
+        "model_name": "shared-gpt",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"id": "deployment-1"},
+    }
+    with pytest.raises(ValueError, match="crossed budget"):
+        await limiter.async_filter_deployments(
+            model="shared-gpt",
+            healthy_deployments=[deployment],
+            messages=[],
+            request_kwargs=request_kwargs,
+        )
+
+    await client.delete(spend_key)
+    await limiter._sync_in_memory_spend_with_redis()
+
+    assert await limiter.dual_cache.in_memory_cache.async_get_cache(key=spend_key) is None
+    assert await limiter.dual_cache.in_memory_cache.async_get_cache(key=sibling_key) == 1.0
+    assert float(await client.get(sibling_key)) == 1.0
+
+    filtered: Final = await limiter.async_filter_deployments(
+        model="shared-gpt",
+        healthy_deployments=[deployment],
+        messages=[],
+        request_kwargs=request_kwargs,
+    )
+    assert filtered == [deployment]
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_redis_sync_preserves_in_memory_spend_when_redis_batch_get_fails(disable_budget_sync: None) -> None:
+    """A transient Redis batch-get error returns `{}` and must not wipe active in-memory budget spend."""
+    server, client, redis_cache = _fake_redis_cache("router-budget-outage")
+    spend_key: Final = "provider_spend:openai:30m"
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(redis_cache=redis_cache),
+        provider_budget_config={"openai": BudgetConfig(budget_duration="30m", max_budget=3.5)},
+    )
+    await limiter.dual_cache.in_memory_cache.async_set_cache(key=spend_key, value=4.2)
+
+    server.connected = False
+    await limiter._sync_in_memory_spend_with_redis()
+
+    assert await limiter.dual_cache.in_memory_cache.async_get_cache(key=spend_key) == 4.2
+    deployment: Final[dict[str, object]] = {
+        "model_name": "shared-gpt",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"id": "deployment-1"},
+    }
+    with pytest.raises(ValueError, match="crossed budget"):
+        await limiter.async_filter_deployments(
+            model="shared-gpt",
+            healthy_deployments=[deployment],
+            messages=[],
+        )
+    server.connected = True
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_redis_sync_skips_batch_get_when_no_budget_keys_configured(disable_budget_sync: None) -> None:
+    server, client, redis_cache = _fake_redis_cache("router-budget-empty")
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(redis_cache=redis_cache),
+        provider_budget_config={},
+    )
+    server.connected = False
+    await limiter._sync_in_memory_spend_with_redis()
+    assert limiter.provider_budget_config == {}
+    server.connected = True
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_new_budget_window_replaces_stale_in_memory_ttl(disable_budget_sync: None) -> None:
+    now: Final = [1000.0]
+    in_memory_cache: Final = InMemoryCache(clock=lambda: now[0])
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(in_memory_cache=in_memory_cache),
+        provider_budget_config={"openai": BudgetConfig(budget_duration="5m", max_budget=3.5)},
+        clock=lambda: now[0],
+    )
+    spend_key: Final = "provider_spend:openai:5m"
+    start_time_key: Final = "provider_budget_start_time:openai"
+    await in_memory_cache.async_set_cache(key=spend_key, value=4.0)
+    await in_memory_cache.async_set_cache(key=start_time_key, value=1000.0)
+    assert in_memory_cache.ttl_dict[spend_key] == 1600.0
+
+    now[0] = 1350.0
+    await limiter._increment_spend_for_key(
+        budget_config=BudgetConfig(budget_duration="5m", max_budget=3.5),
+        spend_key=spend_key,
+        start_time_key=start_time_key,
+        response_cost=0.25,
+    )
+
+    assert await in_memory_cache.async_get_cache(spend_key) == 0.25
+    assert in_memory_cache.ttl_dict[spend_key] == 1650.0
+    assert in_memory_cache.ttl_dict[start_time_key] == 1650.0
