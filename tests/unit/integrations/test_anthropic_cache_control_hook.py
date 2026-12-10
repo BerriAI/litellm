@@ -6172,6 +6172,16 @@ _TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "l
         pytest.param(
             "anthropic/claude-sonnet-4-6",
             False,
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "plan", "signature": "signed"}, _BLANK_ONE_HOUR_BLOCK],
+            },
+            {"type": "ephemeral"},
+            id="anthropic-blank-assistant-block-mark-beside-signed-thinking-does-not-order",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-4-6",
+            False,
             {"role": "assistant", "content": "three", "tool_calls": [_TOOL_CALL], "cache_control": _ONE_HOUR},
             _ONE_HOUR,
             id="anthropic-assistant-tool-call-string-mark-orders",
@@ -6182,6 +6192,77 @@ _TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "l
             {"role": "function", "name": "lookup", "content": "three", "cache_control": _ONE_HOUR},
             _ONE_HOUR,
             id="anthropic-function-message-mark-orders",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "search_result",
+                        "source": "https://example.com",
+                        "title": "found",
+                        "content": [{"type": "text", "text": "three"}],
+                        "cache_control": _ONE_HOUR,
+                    }
+                ],
+            },
+            {"type": "ephemeral"},
+            id="converse-search-result-mark-does-not-order",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "document",
+                        "source": {"type": "text", "media_type": "text/plain", "data": "three"},
+                        "cache_control": _ONE_HOUR,
+                    }
+                ],
+            },
+            {"type": "ephemeral"},
+            id="converse-text-document-mark-does-not-order",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "document",
+                        "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"},
+                        "cache_control": _ONE_HOUR,
+                    }
+                ],
+            },
+            _ONE_HOUR,
+            id="converse-base64-document-mark-orders",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {"role": "assistant", "content": [{"type": "output_text", "text": " ", "cache_control": _ONE_HOUR}]},
+            {"type": "ephemeral"},
+            id="converse-blank-assistant-output-text-mark-does-not-order",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {"role": "assistant", "content": [{"type": "output_text", "text": "three", "cache_control": _ONE_HOUR}]},
+            _ONE_HOUR,
+            id="converse-assistant-output-text-mark-orders",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {"role": "function", "name": "lookup", "content": [_ONE_HOUR_BLOCK], "cache_control": _ONE_HOUR},
+            {"type": "ephemeral"},
+            id="converse-function-message-and-block-marks-do-not-order",
         ),
         pytest.param(
             _CONVERSE_SONNET,
@@ -6208,8 +6289,8 @@ _TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "l
             _CONVERSE_SONNET,
             True,
             {"role": "user", "content": [{"type": "text", "text": "three"}, _BLANK_ONE_HOUR_BLOCK]},
-            _ONE_HOUR,
-            id="converse-blank-user-block-mark-under-modify-params-orders",
+            {"type": "ephemeral"},
+            id="converse-blank-user-block-mark-under-modify-params-does-not-order",
         ),
         pytest.param(
             _CONVERSE_SONNET,

@@ -882,30 +882,30 @@ def _block_has_one_hour_cache_control(block: object) -> bool:
 def _blank_text_mark_reaches_provider(message: AllMessageValues, text: str, in_block: bool, converse: bool) -> bool:
     """Whether the provider request keeps a client mark on empty or whitespace-only text.
 
-    Every chat transformation drops one from an assistant turn that calls tools and from an
-    empty system text. Bedrock Converse also drops one from any other assistant turn, keeps a
+    Every chat transformation drops one from an assistant turn that carries a tool call or
+    another kept block, and from an empty system text. Bedrock Converse also drops one from any other assistant turn, keeps a
     whitespace system text only for certain under ``modify_params``, and for a user turn keeps
-    a block only when ``modify_params`` rewrites it and a whitespace string only when it does not.
+    a whitespace string without ``modify_params``; a blank user block is kept under
+    ``modify_params`` on chat completions but dropped on ``/v1/messages``, so it never counts.
     """
     import litellm
+    from litellm.litellm_core_utils.prompt_templates.factory import carries_non_text_content
 
     role: Final = string_field(message, "role")
     if role == "tool":
         return True
     if role == "assistant":
-        return not converse and not _attribute_or_key(message, "tool_calls")
+        return not converse and not carries_non_text_content(message)
     if role in ("system", "developer"):
         return text != "" and (not converse or bool(litellm.modify_params))
     if role != "user" or not converse:
         return role in ("user", "function")
-    return bool(litellm.modify_params) if in_block else text != "" and not litellm.modify_params
+    return not in_block and text != "" and not litellm.modify_params
 
 
 def _text_mark_reaches_provider(message: AllMessageValues, text: object, in_block: bool, converse: bool) -> bool:
     if not isinstance(text, str):
         return not in_block and string_field(message, "role") == "tool"
-    if string_field(message, "role") == "function" and converse:
-        return False
     return bool(text.strip()) or _blank_text_mark_reaches_provider(message, text, in_block, converse)
 
 
@@ -915,11 +915,22 @@ def _own_mark_reaches_provider(message: AllMessageValues, content: object, conve
     return isinstance(content, list) or _text_mark_reaches_provider(message, content, False, converse)
 
 
-def _converse_block(block: object) -> object:
-    """Bedrock Converse sends a tool result's own mark, never one nested in its content."""
-    if _attribute_or_key(block, "type") != "tool_result":
-        return block
-    return {"cache_control": _attribute_or_key(block, "cache_control")}
+_TEXT_BLOCK_TYPES: Final = frozenset({"text", "input_text", "output_text"})
+_CONVERSE_MARKED_BLOCK_TYPES: Final = frozenset({"image", "image_url", "file"})
+
+
+def _converse_blocks(block: object) -> tuple[object, ...]:
+    """The part of a non-text block whose mark Bedrock Converse is known to send.
+
+    A tool result sends its own mark, never one nested in its content. A document sends one
+    only as base64, and a search result, tool use or thinking block sends none.
+    """
+    block_type: Final = _attribute_or_key(block, "type")
+    if block_type == "tool_result":
+        return ({"cache_control": _attribute_or_key(block, "cache_control")},)
+    if block_type == "document":
+        return (block,) if _attribute_or_key(_attribute_or_key(block, "source"), "type") == "base64" else ()
+    return (block,) if block_type in _CONVERSE_MARKED_BLOCK_TYPES else ()
 
 
 def _client_marked_blocks(message: AllMessageValues, converse: bool) -> Iterator[object]:
@@ -927,14 +938,17 @@ def _client_marked_blocks(message: AllMessageValues, converse: bool) -> Iterator
 
     Only these order an injected point's TTL. Counting a mark the provider never receives
     changes what a request that already worked is billed, so a mark is left out unless the
-    provider transformation is known to send it; a developer message's own mark never is.
+    provider transformation is known to send it; a developer message's own mark never is,
+    and Bedrock Converse sends nothing of a function message.
     """
+    if converse and string_field(message, "role") == "function":
+        return
     content: Final = _attribute_or_key(message, "content")
     if _own_mark_reaches_provider(message, content, converse):
         yield message
     for block in _as_object_list(content) or ():
-        if _attribute_or_key(block, "type") != "text":
-            yield _converse_block(block) if converse else block
+        if _attribute_or_key(block, "type") not in _TEXT_BLOCK_TYPES:
+            yield from _converse_blocks(block) if converse else (block,)
         elif _text_mark_reaches_provider(message, _attribute_or_key(block, "text"), True, converse):
             yield block
 
