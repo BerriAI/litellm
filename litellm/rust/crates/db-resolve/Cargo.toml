@@ -13,7 +13,6 @@ litellm-python-compat.workspace = true
 litellm-secret-value.workspace = true
 litellm-secrets.workspace = true
 percent-encoding.workspace = true
-shlex = "2.0.1"
 strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "time"] }

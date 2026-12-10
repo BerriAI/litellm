@@ -7,9 +7,9 @@ use std::fmt;
 
 use crate::{
     Error,
-    endpoint::{Rule, fold, setting},
+    endpoint::Rule,
     render,
-    source::{Authority, DatabaseUrl, Key, Query, SslModeText},
+    source::{Authority, DatabaseUrl, Key, Options, Query, SslModeText},
     tls::{Requested, Roots, SslAccept, Tls, Verify},
 };
 
@@ -42,18 +42,10 @@ impl Overlay {
 /// left alone rather than overridden.
 fn with_session_timeouts(query: Query, timeouts: &[(&'static str, i64)]) -> Query {
     let pinned = query.get(Key::Options).unwrap_or_default().to_owned();
-    let named: Vec<String> = shlex::split(&pinned)
-        .map(|tokens| {
-            fold(&tokens)
-                .iter()
-                .filter_map(|token| setting(token))
-                .map(|(name, _)| name)
-                .collect()
-        })
-        .unwrap_or_default();
+    let Options { settings, .. } = Options::read(&pinned);
     let added: Vec<String> = timeouts
         .iter()
-        .filter(|(name, _)| !named.iter().any(|set| set == name))
+        .filter(|(name, _)| !settings.iter().any(|(set, _)| set == name))
         .map(|(name, milliseconds)| format!("-c {name}={milliseconds}"))
         .collect();
     if added.is_empty() {

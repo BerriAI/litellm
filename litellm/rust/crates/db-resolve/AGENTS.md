@@ -49,7 +49,7 @@ When readers disagree, an operator's url is accepted only when every program tha
 | --- | --- | --- |
 | `IAM_TOKEN_DB_AUTH`, `AZURE_POSTGRESQL_AUTH` | Mints a token and refreshes it | `Error::TokenAuth`, since nothing in Rust mints one yet. The gateway logs it and runs without a pool |
 | `sslidentity`, `sslpassword` | Read in Python and passed as `Overlay::client_identity`, PEM | The gateway passes none, so they are ignored with a warning and no client certificate is sent |
-| Configured statement, lock and idle-in-transaction timeouts | Appended to the `options` text unless a regex finds the setting there | Added unless the parsed `options` already set it, so a quoted setting still wins and an unreadable `options` still gets the timeouts |
+| Configured statement, lock and idle-in-transaction timeouts | Appended to the `options` text unless a regex finds the setting there | Added unless `options`, read as the Postgres server reads it, already sets it |
 | `DATABASE_DISABLE_PREPARED_STATEMENTS` with `pgbouncer=false` on the URL | The URL wins | Statements stay unnamed |
 | `database_extra_connection_params`, `DATABASE_MAX_IDLE_CONNECTION_LIFETIME` | Read | Not read |
 | A replica `connection_limit` that is not a positive integer | Left for Prisma to judge | `Error::Invalid` |
