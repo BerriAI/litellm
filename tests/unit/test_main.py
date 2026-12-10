@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 import urllib.parse
@@ -13101,12 +13102,12 @@ async def test_mantle_responses_missing_dependency_is_not_retried(monkeypatch, m
     ],
     ids=["completion", "responses"],
 )
-def test_sync_retries_without_tenacity_raise_the_provider_error(monkeypatch, call):
-    import sys
-
+def test_sync_retries_without_tenacity_raise_the_provider_error(
+    monkeypatch: pytest.MonkeyPatch, call: Callable[..., object]
+) -> None:
     monkeypatch.setattr(litellm, "num_retries", None)
     monkeypatch.setitem(sys.modules, "tenacity", None)
-    arguments = dict(
+    arguments: Final = dict(
         model="openai/test-model",
         api_key="test-key",
         api_base="https://openai-test.invalid/v1",
