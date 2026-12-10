@@ -4051,7 +4051,7 @@ async def _execute_mcp_server_tool_call(
 
     verbose_logger.debug("MCP mcp_server_tool_call - User API Key Auth from context: %s", user_api_key_auth)
 
-    callback_headers: Final = active_callback_response_headers()
+    callback_headers: Final = active_callback_response_headers() or MCPCallbackResponseHeaders()
     try:
         # Inside this try so virtual-tool errors convert to isError
         # CallToolResult instead of raising out of the protocol handler.
@@ -4083,8 +4083,7 @@ async def _execute_mcp_server_tool_call(
             incoming_bearer_token=context.incoming_bearer_token,
         )
         if virtual_tool_result is not None:
-            if callback_headers is not None:
-                callback_headers.response = virtual_tool_result
+            callback_headers.response = virtual_tool_result
             return virtual_tool_result
 
         # Create a body date for logging
@@ -4127,8 +4126,7 @@ async def _execute_mcp_server_tool_call(
         else:
             data = body_data
 
-        if callback_headers is not None:
-            callback_headers.data = data
+        callback_headers.data = data
         response: Final = await call_mcp_tool(
             user_api_key_auth=user_api_key_auth,
             mcp_auth_header=mcp_auth_header,
@@ -4204,8 +4202,7 @@ async def _execute_mcp_server_tool_call(
             is_error=True,
         )
 
-    if callback_headers is not None:
-        callback_headers.response = response
+    callback_headers.response = response
     return response
 
 
