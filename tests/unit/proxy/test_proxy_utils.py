@@ -4693,6 +4693,84 @@ async def test_chat_stream_a_callback_rejects_after_its_last_chunk_answers_befor
 
 
 @pytest.mark.asyncio
+async def test_chat_stream_a_callback_rejects_after_its_last_chunk_writes_its_failure_row_beside_its_billed_success_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    success_log_started: Final = asyncio.Event()
+    success_log_released: Final = asyncio.Event()
+    SpendRow: TypeAlias = tuple[str, str, str, str, int, int, float]
+
+    def spend_row(response_cost: float, kwargs: dict, response_obj: object, start: datetime, end: datetime) -> SpendRow:
+        payload: Final = get_logging_payload(kwargs=kwargs, response_obj=response_obj, start_time=start, end_time=end)
+        return (
+            payload["status"],
+            payload["request_id"],
+            payload["call_type"],
+            payload["model_group"],
+            payload["prompt_tokens"],
+            payload["completion_tokens"],
+            response_cost,
+        )
+
+    class RejectingAfterTheLastChunk(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+            raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
+
+    class SpendLogWriter:
+        def __init__(self) -> None:
+            self.rows: Final[list[SpendRow]] = []
+
+        async def update_database(
+            self,
+            response_cost: float,
+            kwargs: dict,
+            completion_response: object,
+            start_time: datetime,
+            end_time: datetime,
+            **_: object,
+        ) -> bool:
+            self.rows.append(spend_row(response_cost, kwargs, completion_response, start_time, end_time))
+            return True
+
+    writer: Final = SpendLogWriter()
+
+    class HeldSuccessRow(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict, response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            success_log_started.set()
+            await success_log_released.wait()
+            writer.rows.append(spend_row(kwargs["response_cost"], kwargs, response_obj, start_time, end_time))
+
+    relayed: Final = await _priced_chat_stream(
+        monkeypatch,
+        _PricedChatProvider(),
+        [RejectingAfterTheLastChunk(), HeldSuccessRow(), ProxyDBLogger(spend_writer=lambda: writer)],
+        drained_on_disconnect=False,
+    )
+    client: Final = asyncio.ensure_future(_read_all(relayed))
+    try:
+        await asyncio.wait_for(success_log_started.wait(), timeout=10)
+        await asyncio.wait_for(client, timeout=5)
+    finally:
+        success_log_released.set()
+    await _eventually(lambda: len(writer.rows) == 2)
+
+    rows: Final = {row[0]: row for row in writer.rows}
+    assert rows["success"][1] != rows["failure"][1]
+    assert rows["success"][4:6] == (40, 300)
+    assert rows["success"][6] > 0
+    assert rows["failure"][4:] == (0, 0, 0.0)
+
+
+@pytest.mark.asyncio
 async def test_drained_chat_stream_blocked_partway_logs_only_its_failure_when_the_client_disconnects_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4964,12 +5042,19 @@ async def _openai_responses_stream_that_holds_after_its_text() -> AsyncIterator[
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response_cache_on", [pytest.param(False, id="no-response-cache"), pytest.param(True, id="response-cache")]
+)
 async def test_refused_messages_stream_bridged_to_the_responses_api_bills_its_prompt_on_the_failure_row(
     monkeypatch: pytest.MonkeyPatch,
+    response_cache_on: bool,
 ) -> None:
     import httpx
 
     from litellm.caching.caching import DualCache
+    from litellm.caching.caching_handler import LLMCachingHandler
+    from litellm.llms.anthropic.messages.native import handler
+    from litellm.llms.anthropic.messages.native.response_cache import AnthropicMessagesStreamCacheWriter
     from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
     from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
     from litellm.proxy.utils import ProxyLogging
@@ -5012,9 +5097,21 @@ async def test_refused_messages_stream_bridged_to_the_responses_api_bills_its_pr
         request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
         custom_llm_provider="openai",
     )
-    served: Final = AnthropicResponsesStreamWrapper(
+    provider_sse: Final = AnthropicResponsesStreamWrapper(
         responses_stream=responses_stream, model="gpt-4o-mini", litellm_logging_obj=logging_obj
     ).async_anthropic_sse_wrapper()
+    served: Final = (
+        AnthropicMessagesStreamCacheWriter(
+            stream=provider_sse,
+            caching_handler=LLMCachingHandler(
+                original_function=handler.anthropic_messages,
+                request_kwargs={"model": "gpt-4o-mini"},
+                start_time=datetime(2026, 1, 1),
+            ),
+        )
+        if response_cache_on
+        else provider_sse
+    )
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     user_api_key_dict: Final = UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages")
     request_data: Final = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}

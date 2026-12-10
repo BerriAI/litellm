@@ -2224,7 +2224,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self.record_call_credential(api_key, headers)
         self.model_call_details["litellm_params"]["api_base"] = self._get_masked_api_base(api_base)
 
-    def _pre_call(self, input: object, api_key: object, model: object = None, additional_args={}):
+    def _pre_call(
+        self, input: object, api_key: object, model: object = None, additional_args: Mapping[str, object] = {}
+    ):
         """
         Common helper function across the sync + async pre-call function
         """
@@ -5799,6 +5801,12 @@ class Logging(LiteLLMLoggingBaseClass):
 
         except Exception as e:
             verbose_logger.debug("Error in _handle_callback_failure: %s", e)
+
+    def record_call_input(self, input: object, api_key: object) -> None:
+        self._pre_call(input=input, api_key=api_key)
+
+    def build_failure_payload(self, exception: Exception, traceback_exception: str) -> None:
+        self._failure_handler_helper_fn(exception, traceback_exception, estimate_prompt_tokens=False)
 
     def _failure_handler_helper_fn(
         self,

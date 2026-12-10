@@ -2024,6 +2024,11 @@ def _usage_the_success_left_unbilled(logging_obj: Logging) -> tuple[Usage, float
 _EMPTY_LIFT: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+def _proxy_only_failure_traceback(original_exception: Exception | None) -> str:
+    include_traceback: Final = litellm.log_client_error_tracebacks or not is_expected_client_error(original_exception)
+    return traceback.format_exc() if include_traceback else ""
+
+
 def _is_refused_stream(litellm_logging_obj: object) -> bool:
     return isinstance(litellm_logging_obj, Logging) and (
         litellm_logging_obj.stream_success_refused or litellm_logging_obj.stream_success_claimed
@@ -4994,6 +4999,10 @@ class ProxyLogging:
                         )
                     )
                 )
+                request_data["litellm_logging_obj"] = (  # rebind-ok: the failure row reads this copy, popped below
+                    logging_obj.attempt_scoped_copy()
+                )
+                await log_failure(request_data=request_data, deliver=False)
             else:
                 await log_failure(request_data=request_data)
 
@@ -5119,6 +5128,8 @@ class ProxyLogging:
         error_type: ProxyErrorTypes | None = None,
         dispatched_call_type: str | None = None,
         logging_safe_proxy_server_request: Mapping[str, object] | None = None,
+        *,
+        deliver: bool = True,
     ) -> None:
         """
         Handle logging for proxy only errors by calling `litellm_logging_obj.async_failure_handler`
@@ -5225,7 +5236,7 @@ class ProxyLogging:
                 **{key: value for key, value in logged_fields.items() if key in _PROMPT_FIELDS},
             )
 
-            input: list | str | dict = ""
+            input: list[object] | str | dict[str, object] = ""
             body_shape_call_type: str | None = None
             if "messages" in request_data and isinstance(request_data["messages"], list):
                 input = request_data["messages"]
@@ -5261,10 +5272,14 @@ class ProxyLogging:
                 if isinstance(litellm_logging_obj, Logging)
                 else None
             )
-            litellm_logging_obj.pre_call(
-                input=input if responses_text is None else responses_text,
-                api_key="",
-            )
+            logged_input: Final = input if responses_text is None else responses_text
+            if not deliver:
+                if isinstance(litellm_logging_obj, Logging) and original_exception is not None:
+                    await ProxyLogging._build_proxy_only_failure_payload(
+                        litellm_logging_obj, logged_input, original_exception
+                    )
+                return
+            litellm_logging_obj.pre_call(input=logged_input, api_key="")
             if isinstance(litellm_logging_obj, Logging) and _is_refused_stream(litellm_logging_obj):
                 await litellm_logging_obj.mask_refused_stream_failure_log()
 
@@ -5274,6 +5289,15 @@ class ProxyLogging:
             )
 
     @staticmethod
+    async def _build_proxy_only_failure_payload(
+        litellm_logging_obj: Logging, logged_input: object, original_exception: Exception
+    ) -> None:
+        litellm_logging_obj.record_call_input(logged_input, api_key="")
+        if _is_refused_stream(litellm_logging_obj):
+            await litellm_logging_obj.mask_refused_stream_failure_log()
+        litellm_logging_obj.build_failure_payload(original_exception, _proxy_only_failure_traceback(original_exception))
+
+    @staticmethod
     async def _dispatch_proxy_only_failure_handlers(
         litellm_logging_obj: Logging,
         original_exception: Exception | None,
@@ -5281,10 +5305,7 @@ class ProxyLogging:
         """Runs the async failure handler plus the threaded sync handler. Expected
         client (4xx) errors skip traceback formatting unless
         litellm.log_client_error_tracebacks is set."""
-        include_traceback: Final = litellm.log_client_error_tracebacks or not is_expected_client_error(
-            original_exception
-        )
-        traceback_str: Final = traceback.format_exc() if include_traceback else ""
+        traceback_str: Final = _proxy_only_failure_traceback(original_exception)
         await litellm_logging_obj.async_failure_handler(
             exception=original_exception,
             traceback_exception=traceback_str,
