@@ -36,20 +36,6 @@ pub(super) fn caller(
             .then(|| Reason::new(Refused::Settings, "enforce_scope_based_access"))
     };
     match authentication {
-        Ok(caller)
-            if admit.verified_reads()
-                && !matches!(
-                    caller.credential,
-                    Credential::MasterKey
-                        | Credential::DatabaseUnavailable
-                        | Credential::Key {
-                            via: Via::OwnToken,
-                            ..
-                        }
-                ) =>
-        {
-            Some(Reason::new(Refused::Credential, "jwt"))
-        }
         Ok(caller) => {
             let key_team = || {
                 let project = caller.affiliation.project.as_ref();
