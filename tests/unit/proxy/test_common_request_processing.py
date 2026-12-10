@@ -58,7 +58,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.total_deadline import current_total_deadline
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, MaskedHTTPStatusError
 from litellm.llms.vertex_ai.gemini.long_decode import AsyncStreamResume
 from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErrorTypes, ProxyException
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
@@ -97,6 +97,7 @@ from litellm.proxy.common_request_processing import (
     ttft_keepalive_interval,
 )
 from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
+from litellm.proxy.common_utils.openai_error_payload import ProxyHeadersHTTPException
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.sse_keepalive import ANTHROPIC_PING_SSE_CHUNK
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -185,6 +186,31 @@ async def test_failed_router_request_releases_body_without_cyclic_gc() -> None:
     finally:
         gc.enable()
         router.reset()
+
+
+@pytest.mark.asyncio
+async def test_a_raw_provider_error_reads_its_body_by_the_declared_charset() -> None:
+    body: Final = '{"error":{"code":429,"message":"Café quota"}}'
+    request: Final = httpx.Request("POST", "https://example.com/v1/models")
+    response: Final = httpx.Response(
+        429,
+        request=request,
+        content=body.encode("utf-8"),
+        headers={"content-type": "application/json; charset=utf-32-le"},
+    )
+    error: Final = MaskedHTTPStatusError(
+        httpx.HTTPStatusError(message="Too many requests", request=request, response=response), text=body
+    )
+
+    with pytest.raises(ProxyHeadersHTTPException) as raised:
+        await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
+            e=error,
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+
+    assert raised.value.status_code == 429
+    assert raised.value.detail == {"error": body}
 
 
 def test_attach_guardrail_information_copies_recorded_entries_onto_model_response():

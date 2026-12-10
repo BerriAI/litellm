@@ -874,6 +874,13 @@ def mask_echoed_credentials(text: str, credentials: Iterable[str]) -> str:
     return functools.reduce(lambda masked, secret: masked.replace(secret, "[REDACTED_API_KEY]"), secrets, text)
 
 
+def _without_credential_values(headers: httpx.Headers) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (name, "[REDACTED_API_KEY]" if name.lower() in _CREDENTIAL_HEADERS else value)
+        for name, value in headers.items()
+    )
+
+
 def _request_credentials(request: httpx.Request) -> tuple[str, ...]:
     query_values: Final = tuple(
         value for name, value in request.url.params.multi_items() if name.lower() in _CREDENTIAL_QUERY_PARAMS
@@ -974,7 +981,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         masked_request: Final = httpx.Request(
             method=original_error.request.method,
             url=masked_url,
-            headers=original_error.request.headers,
+            headers=_without_credential_values(original_error.request.headers),
             content=request_content,
         )
 

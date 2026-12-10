@@ -104,6 +104,29 @@ class TestMaskedHTTPStatusError:
         # The attached request must be the masked one, not the original.
         assert "KEY_X" not in str(req.url)
 
+    def test_the_masked_error_request_hides_credential_headers(self):
+        request: Final = httpx.Request(
+            "POST",
+            "https://example.com/v1/models",
+            headers={
+                "x-goog-api-key": "AIzaSyRawSecret0123456789",
+                "Authorization": "Bearer sk-raw-secret-0123",
+                "x-api-key": "sk-ant-raw-secret",
+                "api-key": "azure-raw-secret-0123",
+                "anthropic-beta": "tools-2024",
+            },
+        )
+        response: Final = httpx.Response(402, request=request, content=b"billing")
+        masked: Final = MaskedHTTPStatusError(
+            httpx.HTTPStatusError(message="Payment required", request=request, response=response)
+        )
+
+        for headers in (masked.request.headers, masked.response.request.headers):
+            assert headers["anthropic-beta"] == "tools-2024"
+            assert {
+                name: headers[name] for name in ("x-goog-api-key", "authorization", "x-api-key", "api-key")
+            } == dict.fromkeys(("x-goog-api-key", "authorization", "x-api-key", "api-key"), "[REDACTED_API_KEY]")
+
     def test_handles_streaming_request_content(self):
         """MaskedHTTPStatusError must not crash when request body is streamed."""
         streaming_request = httpx.Request(

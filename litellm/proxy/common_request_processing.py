@@ -153,6 +153,7 @@ from litellm.litellm_core_utils.streaming_handler import (
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
+from litellm.llms.custom_httpx.http_handler import decode_error_body
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
@@ -5934,7 +5935,7 @@ class ProxyBaseLLMRequestProcessing:
             # This matches the original behavior before the refactor in commit 511d435f6f
             http_status_error: Final[httpx.HTTPStatusError] = failure
             error_body: Final = await http_status_error.response.aread()
-            error_text: Final = error_body.decode("utf-8")
+            error_text: Final = decode_error_body(error_body, http_status_error.response)
 
             raise ProxyHeadersHTTPException(
                 status_code=http_status_error.response.status_code,
