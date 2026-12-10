@@ -12,7 +12,9 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 
 from litellm.integrations.lens.proxy.adapter import Identity, delegated_identity
+from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import resolve_effective_team_member_budget
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.management_v1.budget_request_insights import lens_http_client
@@ -94,16 +96,16 @@ class BudgetRequestDatabase(Database):
         return {"locked": True}
 
     async def execute_raw(self, _query: str, *args: object) -> int:
-        source, target, maximum, actor, from_team_default = args
+        source, target, maximum, actor, from_team_default, for_team_member = args
         budget: Final = self.litellm_budgettable.rows[_STRING.validate_python(source)]
-        fields: Final = {"temp_budget_increase": None, "temp_budget_expiry": None, "rollover_max_budget": None}
         await self.litellm_budgettable.create(
             data={
                 **budget.model_dump(),
                 "budget_id": target,
                 "max_budget": maximum,
                 "updated_by": actor,
-                **(fields if from_team_default is True else {}),
+                **({"temp_budget_increase": None, "temp_budget_expiry": None} if for_team_member is True else {}),
+                **({"rollover_max_budget": None} if from_team_default is True else {}),
             }
         )
         return 1
@@ -597,6 +599,39 @@ def test_team_member_requests_use_base_cap_without_rollover_or_temporary_increas
     approved: Final = http.post(f"{path}/approve")
     assert approved.status_code == 200, approved.text
     assert approved.json()["current_max_budget"] == 25
+
+
+@pytest.mark.parametrize("approved_cap", (25, None), ids=("finite", "unlimited"))
+@time_machine.travel(datetime(2026, 12, 10, tzinfo=timezone.utc))
+def test_member_approval_supersedes_an_active_temporary_grant(approved_cap: float | None) -> None:
+    database: Final = BudgetRequestDatabase()
+    http, _ = _endpoint_client(database)
+    _entity(database, "team", "target")
+    asyncio.run(
+        database.litellm_budgettable.create(
+            data={
+                "budget_id": "member-budget",
+                "max_budget": 10,
+                "temp_budget_increase": 20,
+                "temp_budget_expiry": datetime(2027, 1, 1, tzinfo=timezone.utc),
+            }
+        )
+    )
+    asyncio.run(
+        database.litellm_teammembership.create(
+            data={"user_id": "member", "team_id": "target", "budget_id": "member-budget", "spend": 0}
+        )
+    )
+    path: Final = _request_path(_file(http, "team_member", "target:member"))
+
+    approved: Final = http.post(f"{path}/approve", json={"new_max_budget": approved_cap})
+
+    assert approved.status_code == 200, approved.text
+    membership: Final = database.litellm_teammembership.rows["member"].model_dump()
+    budget_id: Final = _STRING.validate_python(membership["budget_id"])
+    budget: Final = LiteLLM_BudgetTable.model_validate(database.litellm_budgettable.rows[budget_id].model_dump())
+    assert resolve_effective_team_member_budget(budget, None, datetime.now(tz=timezone.utc)) == approved_cap
+    assert (budget.temp_budget_increase, budget.temp_budget_expiry) == (None, None)
 
 
 @pytest.mark.parametrize(

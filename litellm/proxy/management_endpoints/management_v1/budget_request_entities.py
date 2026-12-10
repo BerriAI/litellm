@@ -156,7 +156,14 @@ class Entity:
             raise HTTPException(409, "Organization does not have a linked budget")
         copy_id: Final = linked_id if linked_id is not None else source_id
         if copy_id is not None:
-            budget_id: Final = await _copy_budget(db, copy_id, maximum, actor, from_team_default=linked_id is None)
+            budget_id: Final = await _copy_budget(
+                db,
+                copy_id,
+                maximum,
+                actor,
+                from_team_default=linked_id is None,
+                for_team_member=self.type == "team_member",
+            )
             await _update_entity(table, self._budget_update_where(where, row), {"budget_id": budget_id})
         elif self.type == "team_member":
             created_id: Final = str(uuid4())
@@ -311,7 +318,13 @@ def require_budget_increase(current: float | None, requested: float | None) -> N
 
 
 async def _copy_budget(
-    db: "PrismaTransaction", budget_id: str, maximum: float | None, actor: str, *, from_team_default: bool = False
+    db: "PrismaTransaction",
+    budget_id: str,
+    maximum: float | None,
+    actor: str,
+    *,
+    from_team_default: bool = False,
+    for_team_member: bool = False,
 ) -> str:
     dedicated_id: Final = str(uuid4())
     async with db_span("create", "LiteLLM_BudgetTable"):
@@ -322,8 +335,8 @@ async def _copy_budget(
                 'budget_id', $2::text, 'max_budget', $3::double precision,
                 'created_by', $4::text, 'updated_by', $4::text,
                 'created_at', CURRENT_TIMESTAMP, 'updated_at', CURRENT_TIMESTAMP,
-                'temp_budget_increase', CASE WHEN $5::boolean THEN NULL ELSE b.temp_budget_increase END,
-                'temp_budget_expiry', CASE WHEN $5::boolean THEN NULL ELSE b.temp_budget_expiry END,
+                'temp_budget_increase', CASE WHEN $6::boolean THEN NULL ELSE b.temp_budget_increase END,
+                'temp_budget_expiry', CASE WHEN $6::boolean THEN NULL ELSE b.temp_budget_expiry END,
                 'rollover_max_budget', CASE WHEN $5::boolean THEN NULL ELSE b.rollover_max_budget END
             ))).*
             FROM "LiteLLM_BudgetTable" b WHERE budget_id = $1
@@ -333,6 +346,7 @@ async def _copy_budget(
             maximum,
             actor,
             from_team_default,
+            for_team_member,
         )
     if copied != 1:
         raise HTTPException(404, "Linked budget not found")
