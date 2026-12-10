@@ -706,9 +706,15 @@ class _ProxyDBLogger(CustomLogger):
     def _mark_local_cost_tracked(kwargs: ObjectMapping) -> None:
         litellm_params: Final = kwargs.get("litellm_params")
         if isinstance(litellm_params, Mapping):
-            metadata: Final = litellm_params.get("metadata")
+            litellm_params_map: Final[Mapping[object, object]] = cast(
+                Mapping[object, object], litellm_params
+            )  # cast-ok: isinstance(Mapping) leaves key/value types unknown
+            metadata: Final = litellm_params_map.get("metadata")
             if isinstance(metadata, dict):
-                metadata["_litellm_cost_tracked_in_process"] = True
+                metadata_dict: Final[dict[object, object]] = cast(
+                    dict[object, object], metadata
+                )  # cast-ok: isinstance(dict) leaves key/value types unknown
+                metadata_dict["_litellm_cost_tracked_in_process"] = True
 
     async def async_log_success_event(
         self, kwargs: ObjectMapping, response_obj: object, start_time: datetime, end_time: datetime

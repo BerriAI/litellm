@@ -220,7 +220,9 @@ def get_reserved_counter_keys(budget_reservation: dict | None) -> set:
 
 
 _MAX_FOLLOW_ON_COUNTER_CACHE: Final = 4096
-_FOLLOW_ON_COUNTERS: Final[dict[str, tuple[_BudgetCounter, ...]]] = {}  # mutable-ok: bounded per-reservation counter lookup
+_FOLLOW_ON_COUNTERS: Final[
+    dict[str, tuple[_BudgetCounter, ...]]
+] = {}  # mutable-ok: bounded per-reservation counter lookup
 
 
 def _remember_follow_on_counters(reservation: Mapping[str, object], counters: tuple[_BudgetCounter, ...]) -> None:
