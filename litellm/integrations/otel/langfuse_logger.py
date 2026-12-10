@@ -100,7 +100,7 @@ class LangfuseOpenTelemetryV2(OpenTelemetryV2):
         return True
 
     def _stamp_mcp_transport_trace_controls(self, kwargs: Mapping[str, object]) -> None:
-        transport: Final = mcp_message_transport_span() or request_root_span()
+        transport: Final = mcp_message_transport_span()
         if transport is not None and transport.is_recording():
             self._stamp_trace_attributes(transport, LangfuseMapper.trace_attributes(caller_trace_controls(kwargs)))
 

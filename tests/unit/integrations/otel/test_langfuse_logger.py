@@ -1116,6 +1116,22 @@ def test_mcp_tool_call_and_list_tools_stamp_session_on_client_and_transport_span
     assert [dict(s.attributes or {}).get("session.id") for s in server_spans] == ["sess-123", "lf-list-sess"]
 
 
+def test_mcp_tool_call_inside_a_model_request_leaves_that_requests_session_alone() -> None:
+    logger, exporter = _logger()
+    tracer: Final = logger.tracer_provider.get_tracer("server")
+    with tracer.start_as_current_span("POST /v1/responses", kind=SpanKind.SERVER) as root:
+        root.set_attribute("session.id", "session-of-the-model-request")
+        set_request_root_span(root)
+        kwargs: Final[dict[str, object]] = {
+            "standard_logging_object": _mcp_tool_logging_payload(call_id="mcp_in_model_request"),
+            "litellm_params": {"metadata": {"headers": {}, "session_id": "session-from-a-header"}},
+        }
+        asyncio.run(logger.async_log_success_event(kwargs, None, None, None))
+
+    server_span: Final = next(s for s in exporter.get_finished_spans() if s.kind is SpanKind.SERVER)
+    assert dict(server_span.attributes or {})["session.id"] == "session-of-the-model-request"
+
+
 def test_mcp_tool_call_without_caller_session_omits_session_id_on_all_spans() -> None:
     logger, exporter = _logger()
     transport: Final = logger.tracer_provider.get_tracer("server").start_span(
