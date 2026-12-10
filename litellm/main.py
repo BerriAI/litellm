@@ -4829,7 +4829,9 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         if ctx.kwargs.get("additional_drop_params") is not None
         else None
     )
-    bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)
+    bedrock_route: Final = bedrock_route_for_request(
+        model, ctx.request_params, additional_drop_params, deployment_model_info(ctx.litellm_params)
+    )
     price_region: Final = bedrock_price_region(
         bedrock_route, model, bedrock_served_endpoint(bedrock_route, api_base, ctx.optional_params), ctx.optional_params
     )
@@ -6661,7 +6663,7 @@ def completion(
             )
 
         validated_model_info: Final = (
-            _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, dict) else None
+            _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, Mapping) else None
         )
         optional_params = optional_params_for_model_info(validated_model_info, reasoning_drop_warnings)
         fakes_stream: Final = partial(

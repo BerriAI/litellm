@@ -60,7 +60,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
 )
-from litellm.proxy.common_utils.strict_cache_refill import strict_cache_refill
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
     USER_NO_MCP_PERMISSION_SENTINEL,
@@ -95,6 +94,7 @@ from litellm.proxy.mcp_server.utils import (
     strip_known_server_prefix,
 )
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import (
     AgentsRepository,
     MCPServerRepository,

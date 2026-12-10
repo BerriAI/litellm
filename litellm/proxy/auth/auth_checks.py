@@ -126,7 +126,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
-from litellm.proxy.common_utils.strict_cache_refill import strict_cache_refill
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
@@ -175,6 +174,7 @@ from litellm.repositories.object_permission_repository import ObjectPermissionRe
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import DatabaseClient, RowT_co
 from litellm.repositories.project_repository import ProjectRepository
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import (
     ManagedVectorStoresRepository,
 )
@@ -485,7 +485,7 @@ def _typed_json_loads(fn: _JsonLoadsObj) -> _JsonLoadsObj:
 _safe_json_loads_obj: Final = _typed_json_loads(safe_json_loads)
 
 
-last_db_access_time: Final = LimitedSizeOrderedDict(max_size=100)
+last_db_access_time: Final = LimitedSizeOrderedDict(max_size=1000)
 db_cache_expiry: Final = DEFAULT_IN_MEMORY_TTL  # refresh every 5s
 email_in_use_checked_at: Final = LimitedSizeOrderedDict(max_size=1000)
 
@@ -3113,11 +3113,18 @@ def _user_db_access_key(user_id: str) -> str:
 
 
 def forget_missing_user(user_id: str) -> None:
-    last_db_access_time.pop(_user_db_access_key(user_id), None)
+    _forget_db_access(key=_user_db_access_key(user_id), last_db_access_time=last_db_access_time)
+
+
+def _forget_db_access(key: str, last_db_access_time: LimitedSizeOrderedDict) -> None:
+    last_db_access_time.pop(key, None)
 
 
 def _update_last_db_access_time(key: str, value: object | None, last_db_access_time: LimitedSizeOrderedDict):
-    last_db_access_time[key] = (value, time.time())
+    if value is not None:
+        _forget_db_access(key=key, last_db_access_time=last_db_access_time)
+        return
+    last_db_access_time[key] = (None, time.time())
 
 
 ROLE_BASED_PERMISSIONS_ADAPTER: Final[TypeAdapter[list[RoleBasedPermissions]]] = TypeAdapter(list[RoleBasedPermissions])
