@@ -308,16 +308,34 @@ def _rows_with_rules_set(installed: RustInstalled) -> dict[str, dict[str, object
     return installed.rows
 
 
-def _install_local_model_cost_map() -> RustInstalled:
+def _packaged_model_cost_map() -> bytes | None:
+    """The packaged backup file, or ``None`` in an install that ships without it."""
+    try:
+        return GetModelCostMap.read_local_model_cost_map_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _local_model_cost_map() -> RustInstalled | RustRejected:
     """Installs the packaged backup file, so the map that is served without a fetch is the file on disk. An untouched
-    file has the bytes of the map compiled into the core, and installs that copy without a parse of its own. A changed
-    file is parsed, and raises ``ValueError`` when it is rejected: the compiled map is never installed in its place."""
-    body: Final = GetModelCostMap.read_local_model_cost_map_bytes()
-    if body == bundled_model_cost_map():
+    file has the bytes of the map compiled into the core and installs that copy without a parse of its own, and so does
+    an install that ships without the file. A changed file is parsed, and one the core rejects installs nothing: the
+    compiled map never takes its place."""
+    body: Final = _packaged_model_cost_map()
+    if body is None or body == bundled_model_cost_map():
         return model_cost_inputs.install_bundled()
-    match model_cost_inputs.install(body):
-        case RustRejected(reason=reason):
-            raise ValueError(f"the packaged model cost map was rejected: {reason}")
+    return model_cost_inputs.install(body)
+
+
+def _packaged_file_rejected(rejected: RustRejected) -> str:
+    return f"the packaged model cost map was rejected: {rejected.reason}"
+
+
+def _install_local_model_cost_map() -> RustInstalled:
+    """The local map for a load that can only raise: ``ValueError`` when the core rejects the packaged file."""
+    match _local_model_cost_map():
+        case RustRejected() as rejected:
+            raise ValueError(_packaged_file_rejected(rejected))
         case installed:
             return installed
 
@@ -377,17 +395,27 @@ async def refetch_model_cost_map(
     """
     Re-fetch the model cost map for a runtime reload, retrying transient HTTP
     errors (429/5xx/transport) with Retry-After-aware backoff, and install it.
+    When the remote map is off, install the packaged backup without a fetch.
 
-    Unlike ``get_model_cost_map`` this never falls back to the packaged backup:
-    on failure it returns ``ModelCostMapReloadUnavailable`` and the map already
+    Unlike ``get_model_cost_map`` a failed fetch never falls back to the
+    packaged backup: on any failure, a packaged backup the core rejects
+    included, it returns ``ModelCostMapReloadUnavailable`` and the map already
     installed stays.
     """
     _warn_ignored_fetch_hooks(sleep, rng, client)
 
     source: Final = _remote(url, use_http_settings=True)
     if source is None:
-        _mark_rows_with_rules_set("local", None, True, None, datetime.now(timezone.utc))
-        return ModelCostMapReloaded(model_count=_install(_install_local_model_cost_map()))
+        match _local_model_cost_map():
+            case RustRejected() as rejected:
+                reason: Final = _packaged_file_rejected(rejected)
+                verbose_logger.warning(
+                    "LiteLLM: model cost map reload failed: %s. Keeping the currently loaded map.", reason
+                )
+                return ModelCostMapReloadUnavailable(reason=reason)
+            case installed:
+                _mark_rows_with_rules_set("local", None, True, None, datetime.now(timezone.utc))
+                return ModelCostMapReloaded(model_count=_install(installed))
 
     refreshed: Final = await model_cost_inputs.refresh(source, fetch_policy(timeout, max_attempts))
     if isinstance(refreshed, CostMapKept):
@@ -516,23 +544,27 @@ def get_model_cost_map(
        (429/5xx/transport) with Retry-After-aware backoff in a background
        thread, validates integrity, and falls back to the local backup on any
        failure.
+
+    A local backup the core rejects raises ``ValueError``.
     """
     _warn_ignored_fetch_hooks(sleep, rng, client)
     started: Final = datetime.now(timezone.utc)
     source: Final = None if _is_cli_process() else _remote(url, use_http_settings=False)
     if source is None:
+        forced: Final = _install_local_model_cost_map()
         _mark_rows_with_rules_set("local", None, True, None, started)
-        return _rows_with_rules_set(_install_local_model_cost_map())
+        return _rows_with_rules_set(forced)
 
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)
     refreshed: Final = _refreshed(_BootRefresh(source, timeout, 1, started, _Installs.count))
     if isinstance(refreshed, CostMapRefreshed):
         _mark_rows_with_rules_set("remote", source.shown_url, False, None, started)
         return _rows_with_rules_set(model_cost_inputs.install_refreshed(refreshed))
+    fallback: Final = _install_local_model_cost_map()
     retries: Final = fetch_policy(timeout, max_attempts).max_attempts - 1
     if isinstance(refreshed, CostMapKept) and refreshed.retryable and retries > 0:
         _start_refresh(source, timeout, retries, started)
-    return _rows_with_rules_set(_install_local_model_cost_map())
+    return _rows_with_rules_set(fallback)
 
 
 def load_model_cost_map_for_import(url: str) -> dict:  # mutable-ok: live model_cost
