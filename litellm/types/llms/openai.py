@@ -89,25 +89,19 @@ from .base import CachedTokensDetails
 
 if TYPE_CHECKING:
     from openai.lib.streaming._assistants import (
-        AssistantEventHandler as AssistantEventHandler,
+        AssistantEventHandler,
+        AssistantStreamManager,
+        AsyncAssistantEventHandler,
+        AsyncAssistantStreamManager,
     )
-    from openai.lib.streaming._assistants import (
-        AssistantStreamManager as AssistantStreamManager,
-    )
-    from openai.lib.streaming._assistants import (
-        AsyncAssistantEventHandler as AsyncAssistantEventHandler,
-    )
-    from openai.lib.streaming._assistants import (
-        AsyncAssistantStreamManager as AsyncAssistantStreamManager,
-    )
-    from openai.types.beta.assistant import Assistant as Assistant
-    from openai.types.beta.assistant_tool_param import AssistantToolParam as AssistantToolParam
+    from openai.types.beta.assistant import Assistant
+    from openai.types.beta.assistant_tool_param import AssistantToolParam
     from openai.types.beta.thread_create_params import (
         Message as OpenAICreateThreadParamsMessage,
     )
     from openai.types.beta.threads.message import Message as OpenAIMessage
-    from openai.types.beta.threads.message_content import MessageContent as MessageContent
-    from openai.types.beta.threads.run import Run as Run
+    from openai.types.beta.threads.message_content import MessageContent
+    from openai.types.beta.threads.run import Run
 
     from litellm.types.utils import Usage
 
