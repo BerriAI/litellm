@@ -14620,6 +14620,36 @@ async def test_a_gemini_stream_rejection_with_a_wrong_charset_label_is_read_as_u
     assert raised.value.litellm_response_headers["retry-after"] == "7"
 
 
+async def _complete_gemini(is_async: bool, upstream: Callable[[httpx.Request], httpx.Response]) -> None:
+    messages: Final = [{"role": "user", "content": "hi"}]
+    transport: Final = httpx.MockTransport(upstream)
+    if is_async:
+        await litellm.acompletion(
+            model="gemini/gemini-3.8-flash",
+            messages=messages,
+            api_key="fake-gemini-key",
+            client=AsyncHTTPHandler(transport=transport),
+        )
+        return
+    litellm.completion(
+        model="gemini/gemini-3.8-flash",
+        messages=messages,
+        api_key="fake-gemini-key",
+        client=HTTPHandler(client=httpx.Client(transport=transport)),
+    )
+
+
+@pytest.mark.parametrize("is_async", [pytest.param(True, id="async"), pytest.param(False, id="sync")])
+async def test_a_non_streamed_gemini_rejection_labeled_utf_32_is_mapped_from_its_text(is_async: bool) -> None:
+    body: Final = json.dumps(
+        {"error": {"code": 429, "message": "Ressource épuisée (quota).", "status": "RESOURCE_EXHAUSTED"}},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await _complete_gemini(is_async, _rejecting(429, body, "utf-32"))
+    assert body.decode() in str(raised.value), str(raised.value)
+
+
 async def test_a_gemini_stream_rejection_with_an_unread_body_is_mapped_from_the_upstream_text() -> None:
     body: Final = json.dumps(
         {

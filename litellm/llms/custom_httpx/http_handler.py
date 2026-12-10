@@ -660,10 +660,10 @@ _KEY_PARAM_VALUE: Final = re.compile(
     r"""
     (key=[ \t]*)
     (?:
-        '[^'"\\\n]*'
-      | \\"[^"\\\n]*\\"
-      | "(?![ \t]*[,:}\]])[^"\\\n]*"
-      | (?:'|\\")?[^&\s"'\\<>#]*
+        '[^'"\\\n]+'
+      | \\"[^"\\\n]+\\"
+      | "(?![ \t]*[,:}\]])[^"\\\n]+"
+      | (?:'|\\")?[^&\s"'\\<>#]+
     )
     """,
     re.VERBOSE,
@@ -872,8 +872,15 @@ def _encode_as_declared(text: str, body: bytes, response: httpx.Response) -> byt
         return None
 
 
+def _text_httpx_reads(response: httpx.Response) -> str | None:
+    try:
+        return response.text
+    except (httpx.HTTPError, httpx.StreamError, UnicodeError, TypeError, AssertionError):
+        return None
+
+
 def _rebuilt_body(masked_text: str | None, body: bytes, response: httpx.Response) -> bytes | None:
-    if masked_text is None or masked_text == decode_error_body(body, response):
+    if masked_text is None or masked_text == _text_httpx_reads(response):
         return None
     as_declared: Final = _encode_as_declared(masked_text, body, response)
     return masked_text.encode("utf-8") if as_declared is None else as_declared

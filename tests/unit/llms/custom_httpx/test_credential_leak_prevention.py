@@ -427,7 +427,7 @@ class TestStreamErrorBodyIsText:
         ("content", "content_type"),
         [
             ('{"error":{"code":429,"message":"Café quota"}}'.encode("latin-1"), "application/json; charset=iso-8859-1; profile=x"),
-            ('{"error":{"code":429,"message":"Café quota"}}'.encode("utf-8"), "application/json; charset=utf-32"),
+            ('{"error":{"code":429,"message":"Café quota"}}'.encode("utf-8"), "application/json; charset=x-unknown"),
             (b'{"error":{"code":429,"message":"Caf\xe9 quota"}}', "application/json; charset=utf-8"),
         ],
     )
@@ -445,6 +445,28 @@ class TestStreamErrorBodyIsText:
         assert err.response.headers["content-type"] == content_type
         assert err.response.headers["content-length"] == str(len(content))
         assert json.loads(err.text)["error"]["code"] == 429
+
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize("charset", ["utf-32", "utf-32-le", "base64"])
+    def test_a_body_its_declared_charset_misreads_is_rebuilt_as_utf8_with_nothing_to_mask(
+        self, stream: bool, charset: str
+    ):
+        body: Final = '{"error":{"code":429,"message":"Café quota"}}'
+        request: Final = httpx.Request("POST", "https://example.com/v1/models")
+        response: Final = httpx.Response(
+            503,
+            request=request,
+            content=body.encode("utf-8"),
+            headers={"content-type": f"application/json; charset={charset}; profile=x"},
+        )
+        orig: Final = httpx.HTTPStatusError(message="Server error", request=request, response=response)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=stream)
+
+        err: Final = exc_info.value
+        assert err.response.headers["content-type"] == "application/json; profile=x; charset=utf-8"
+        assert err.response.text == body
+        assert err.text == body
 
     def test_rebuilt_response_keeps_a_utf8_content_type_as_sent(self):
         request: Final = httpx.Request("POST", "https://example.com/v1/models")
@@ -504,15 +526,16 @@ class TestEchoedKeyMasking:
             '{"error": {"message": "missing key="\t, "code": 429}}',
             '{"error": {"message": "missing key=" }, "code": 429}',
             '{"error": {"details": ["missing key=" ], "code": 429}}',
+            '{"error": {"message": "empty key=\\"\\" or key=\'\'", "code": 429}}',
         ],
     )
-    def test_a_key_closing_a_json_string_leaves_the_next_field_parseable(self, stream: bool, body: str):
+    def test_an_empty_key_value_is_left_as_sent(self, stream: bool, body: str):
         orig: Final = _make_httpx_status_error(status_code=503, body=body)
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
             _raise_masked_sync_error(orig, stream=stream)
 
-        expected: Final = json.loads(body.replace("key=", "key=[REDACTED_API_KEY]"))
-        assert json.loads(exc_info.value.response.text) == expected
+        assert exc_info.value.text == body
+        assert json.loads(exc_info.value.response.text) == json.loads(body)
 
 
 class TestEchoedRequestCredentialMasking:
