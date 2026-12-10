@@ -4,6 +4,7 @@ Test guardrail load balancing through the Router and ProxyLogging.
 
 from collections.abc import AsyncIterator, Mapping
 from contextlib import nullcontext
+from logging import DEBUG, Handler, LogRecord
 from queue import SimpleQueue
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,6 +15,7 @@ from mcp.types import CallToolResult, TextContent
 
 import litellm
 from litellm import Router
+from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -27,6 +29,7 @@ from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
 from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor
 from litellm.proxy.utils import ProxyLogging
+from litellm.router_api import ChangeSet
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.guardrails import GuardrailEventHooks, GuardrailStreamScope
 from litellm.types.utils import CallTypesLiteral, ModelResponseStream
@@ -1169,3 +1172,117 @@ async def test_result_hooks_run_one_balanced_copy_per_request(hook, monkeypatch)
             )
         assert sum(cb.calls for cb in copies) == index + 1
     assert all(cb.calls > 0 for cb in copies)
+
+
+class _LoggedMessages(Handler):
+    def __init__(self) -> None:
+        super().__init__(DEBUG)
+        self.messages: list[str] = []
+
+    def emit(self, record: LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def _pool(name: str, copies: tuple[CustomGuardrail, ...], mode: str, weights: tuple[int, ...] = ()) -> list[dict]:
+    return [
+        {
+            "guardrail_name": name,
+            "id": f"{name}-{index}",
+            "callback": cb,
+            "litellm_params": {"guardrail": "custom", "mode": mode, **({"weight": weights[index]} if weights else {})},
+        }
+        for index, cb in enumerate(copies)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_stream_sends_every_chunk_to_the_one_copy_it_picked(monkeypatch: pytest.MonkeyPatch) -> None:
+    copies: Final = tuple(
+        MockGuardrail("chunk-lb", f"g{index}", event_hook=GuardrailEventHooks.post_call, default_on=True)
+        for index in range(2)
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        Router(model_list=[], guardrail_list=_pool("chunk-lb", copies, "post_call")),
+    )
+    monkeypatch.setattr(litellm, "callbacks", list(copies))
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    chunk: Final = litellm.ModelResponse(choices=[{"message": {"content": "hi", "role": "assistant"}}])
+    selections: Final = _LoggedMessages()
+    level: Final = verbose_proxy_logger.level
+    verbose_proxy_logger.setLevel(DEBUG)
+    verbose_proxy_logger.addHandler(selections)
+    try:
+        for stream_index in range(20):
+            before: Final = tuple(cb.calls for cb in copies)
+            data: Final = {"messages": [{"role": "user", "content": "hi"}], "stream": True}
+            for _ in range(30):
+                await proxy_logging.async_post_call_streaming_hook(
+                    user_api_key_dict=UserAPIKeyAuth(), data=data, response=chunk
+                )
+            assert sorted(cb.calls - calls for cb, calls in zip(copies, before)) == [0, 30]
+            assert (
+                sum("Selected guardrail deployment" in message for message in selections.messages) == stream_index + 1
+            )
+    finally:
+        verbose_proxy_logger.removeHandler(selections)
+        verbose_proxy_logger.setLevel(level)
+    assert all(cb.calls > 0 for cb in copies)
+
+
+@pytest.mark.asyncio
+async def test_a_stream_runs_one_copy_when_the_pool_mixes_chunk_and_finished_response_guardrails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunk_copy: Final = MockGuardrail("relay-lb", "chunks", event_hook=GuardrailEventHooks.post_call, default_on=True)
+    finished_copy: Final = LegacyPostCallGuardrail(fail=False)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        Router(model_list=[], guardrail_list=_pool("relay-lb", (chunk_copy, finished_copy), "post_call")),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [finished_copy, chunk_copy])
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    auth: Final = UserAPIKeyAuth(request_route="/v1/chat/completions")
+    for index in range(20):
+        data: Final = {"messages": [{"role": "user", "content": "hi"}], "stream": True}
+        streamed: Final = [
+            _chunk_text(chunk)
+            async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=auth, request_data=data, response=_output_chunks()
+            )
+        ]
+        await ProxyBaseLLMRequestProcessing._run_deferred_stream_guardrails(
+            captured_data=data,
+            captured_user_api_key_dict=auth,
+            captured_logging_obj=MagicMock(),
+            assembled_response=litellm.ModelResponse(choices=[{"message": {"content": "raw", "role": "assistant"}}]),
+            cache_hit=False,
+        )
+        assert streamed == ["raw"]
+        assert (chunk_copy.calls, finished_copy.calls) == (index + 1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_guardrail_list_steers_the_next_pick(monkeypatch: pytest.MonkeyPatch) -> None:
+    copies: Final = tuple(
+        MockGuardrail("reload-lb", f"g{index}", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        for index in range(2)
+    )
+    router: Final = Router(model_list=[], guardrail_list=_pool("reload-lb", copies, "pre_call", (0, 1)))
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    monkeypatch.setattr(litellm, "callbacks", list(copies))
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+
+    async def calls_per_copy() -> tuple[int, ...]:
+        before: Final = tuple(cb.calls for cb in copies)
+        for _ in range(20):
+            await proxy_logging.pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                data={"messages": [{"role": "user", "content": "hi"}]},
+                call_type="completion",
+            )
+        return tuple(cb.calls - calls for cb, calls in zip(copies, before))
+
+    assert await calls_per_copy() == (0, 20)
+    _ = router.apply(ChangeSet(assign={"guardrail_list": _pool("reload-lb", copies, "pre_call", (1, 0))}))
+    assert await calls_per_copy() == (20, 0)

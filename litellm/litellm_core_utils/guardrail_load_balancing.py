@@ -1,0 +1,29 @@
+import sys
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+
+@dataclass(slots=True)
+class GuardrailPicks:
+    positions: dict[str, int] = field(default_factory=dict)  # mutable-ok: set once per shared name
+
+    def remember(self, name: str, position: int) -> None:
+        self.positions[name] = position
+
+
+def proxy_load_balanced_callbacks(
+    callbacks: Iterable[object],
+    eligible: Callable[["CustomGuardrail"], bool],
+    picks: GuardrailPicks,
+    *,
+    eligible_only: bool = False,
+) -> tuple[object, ...]:
+    if "litellm.proxy.proxy_server" not in sys.modules:
+        return tuple(callbacks)
+    from litellm.proxy.utils import load_balanced_callbacks
+
+    return load_balanced_callbacks(tuple(callbacks), eligible, eligible_only=eligible_only, picks=picks)

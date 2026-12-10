@@ -244,6 +244,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     deferred_stream_guardrail_eligible,
     hook_fields,
     load_balanced_callbacks,
+    request_guardrail_picks,
     routes_through_apply_guardrail,
     run_hook_subscribers,
 )
@@ -5757,6 +5758,7 @@ class ProxyBaseLLMRequestProcessing:
                     load_balanced_callbacks(
                         tuple(litellm.callbacks),
                         lambda cb: deferred_stream_guardrail_eligible(cb, guardrail_data, stream_gated),
+                        picks=request_guardrail_picks(captured_data),
                     ),
                     parallel=False,
                 ),

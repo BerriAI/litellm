@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
     without,
 )
+from litellm.litellm_core_utils.guardrail_load_balancing import GuardrailPicks
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.realtime.transcription_protocol import (
     SESSION_UPDATE_EVENT_TYPES,
@@ -75,6 +76,7 @@ from .realtime_guardrails import (
     realtime_guardrail_verdict,
     realtime_runner_guardrail,
     realtime_screening_guardrails,
+    realtime_session_callbacks,
     rewritten_item,
 )
 from .realtime_turn_limits import (
@@ -535,6 +537,7 @@ class RealTimeStreaming:
     ):
         self.websocket: _ClientWebSocket = websocket
         self._listens_only: Final = listens_only
+        self._guardrail_picks: Final = GuardrailPicks()
         self._clock: Final = clock
         self._joined_at: Final = clock()
         self._call_closed_at: float | None = None
@@ -1846,7 +1849,11 @@ class RealTimeStreaming:
 
     def _guardrail_callbacks(self) -> Sequence[object]:
         """A session that only listens to a call it does not carry cannot hold back or replace a turn, so it screens nothing."""
-        return () if self._listens_only else litellm.callbacks
+        return (
+            ()
+            if self._listens_only
+            else realtime_session_callbacks(litellm.callbacks, self.request_data, self._guardrail_picks)
+        )
 
     def _has_realtime_guardrails_for_event_hooks(
         self,

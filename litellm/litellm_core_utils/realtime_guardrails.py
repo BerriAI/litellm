@@ -7,6 +7,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import ModifyResponseException
+from litellm.litellm_core_utils.guardrail_load_balancing import GuardrailPicks, proxy_load_balanced_callbacks
 
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -235,6 +236,24 @@ def _in_role_scope(guardrail: "CustomGuardrail", role: str) -> bool:
         skip_system_message=effective_skip_system_message_for_guardrail(guardrail),
         skip_tool_message=effective_skip_tool_message_for_guardrail(guardrail),
         scan_only_tool_results=effective_scan_only_tool_results_for_guardrail(guardrail),
+    )
+
+
+def realtime_session_callbacks(
+    callbacks: Iterable[object], request_data: Mapping[str, object], picks: GuardrailPicks
+) -> tuple[object, ...]:
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    check_data: Final = {**request_data, "stream": True}
+    session_hooks: Final = (
+        GuardrailEventHooks.realtime_input_transcription,
+        GuardrailEventHooks.pre_call,
+        GuardrailEventHooks.post_call,
+    )
+    return proxy_load_balanced_callbacks(
+        callbacks,
+        lambda callback: any(callback.should_run_guardrail(data=check_data, event_type=hook) for hook in session_hooks),
+        picks,
     )
 
 

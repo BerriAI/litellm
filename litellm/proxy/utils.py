@@ -33,7 +33,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
-from functools import partial, reduce
+from functools import lru_cache, partial, reduce
 from itertools import accumulate, chain, takewhile
 from operator import attrgetter
 from types import MappingProxyType
@@ -220,6 +220,7 @@ from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.guardrail_load_balancing import GuardrailPicks
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
     Logging,
@@ -1103,12 +1104,40 @@ def _pool_members(pool: _GuardrailPool) -> Iterator[tuple[int, _GuardrailPool]]:
         yield from ((id(member), pool) for member in _deployment_callbacks(deployment))
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _SameGuardrailList:
+    entries: Sequence["GuardrailTypedDict"]
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _SameGuardrailList) and other.entries is self.entries
+
+    def __hash__(self) -> int:
+        return id(self.entries)
+
+
+_GUARDRAIL_PICKS_KEY: Final = "_litellm_guardrail_picks"
+
+
+def request_guardrail_picks(data: dict[str, object]) -> GuardrailPicks:  # mutable-ok: the live proxy request dict
+    existing: Final = data.get(_GUARDRAIL_PICKS_KEY)
+    if isinstance(existing, GuardrailPicks):
+        return existing
+    picks: Final = GuardrailPicks()
+    data[_GUARDRAIL_PICKS_KEY] = picks  # rebind-ok: hooks of one request share state only through its dict
+    return picks
+
+
 def _guardrail_pools() -> Mapping[int, _GuardrailPool]:
     from litellm.proxy.proxy_server import llm_router
 
     if llm_router is None or not llm_router.settings().is_set("guardrail_list"):
         return MappingProxyType({})
-    guardrail_list: Final = llm_router.settings().guardrail_list
+    return _pools_of(_SameGuardrailList(llm_router.settings().guardrail_list))
+
+
+@lru_cache(maxsize=1)
+def _pools_of(same_list: _SameGuardrailList) -> Mapping[int, _GuardrailPool]:
+    guardrail_list: Final = same_list.entries
     name_counts: Final = Counter(entry["guardrail_name"] for entry in guardrail_list)
     pooled: Final = tuple(
         entry
@@ -1122,12 +1151,22 @@ def _guardrail_pools() -> Mapping[int, _GuardrailPool]:
     return MappingProxyType(dict(chain.from_iterable(_pool_members(pool) for pool in pools)))
 
 
+def _remembered_deployment(pool: _GuardrailPool, picks: GuardrailPicks | None) -> "GuardrailTypedDict | None":
+    position: Final = None if picks is None else picks.positions.get(pool.name)
+    if position is None or position >= len(pool.deployments):
+        return None
+    return pool.deployments[position]
+
+
 def _pick_guardrail_deployment(
-    pool: _GuardrailPool, eligible: Callable[[CustomGuardrail], bool]
+    pool: _GuardrailPool, eligible: Callable[[CustomGuardrail], bool], picks: GuardrailPicks | None = None
 ) -> tuple[CustomGuardrail, ...]:
     from litellm.proxy.proxy_server import llm_router
     from litellm.router_strategy.simple_shuffle import simple_shuffle
 
+    remembered: Final = _remembered_deployment(pool, picks)
+    if remembered is not None:
+        return _deployment_callbacks(remembered)
     candidates: Final = tuple(
         entry for entry in pool.deployments if any(eligible(member) for member in _deployment_callbacks(entry))
     )
@@ -1140,23 +1179,44 @@ def _pick_guardrail_deployment(
         model=pool.name,
         request_kwargs=None,
     )
+    verbose_proxy_logger.debug(
+        "Selected guardrail deployment: %s/%s (%s)",
+        deployment["litellm_params"]["guardrail"],
+        pool.name,
+        deployment.get("id"),
+    )
+    position: Final = next((index for index, entry in enumerate(pool.deployments) if entry is deployment), None)
+    if picks is not None and position is not None:
+        picks.remember(pool.name, position)
     return _deployment_callbacks(deployment)
 
 
 @overload
 def load_balanced_callbacks(
-    callbacks: Sequence[CustomLogger], eligible: Callable[[CustomGuardrail], bool], *, eligible_only: bool = False
+    callbacks: Sequence[CustomLogger],
+    eligible: Callable[[CustomGuardrail], bool],
+    *,
+    eligible_only: bool = False,
+    picks: GuardrailPicks | None = None,
 ) -> tuple[CustomLogger, ...]: ...
 
 
 @overload
 def load_balanced_callbacks(
-    callbacks: Sequence[object], eligible: Callable[[CustomGuardrail], bool], *, eligible_only: bool = False
+    callbacks: Sequence[object],
+    eligible: Callable[[CustomGuardrail], bool],
+    *,
+    eligible_only: bool = False,
+    picks: GuardrailPicks | None = None,
 ) -> tuple[object, ...]: ...
 
 
 def load_balanced_callbacks(
-    callbacks: Sequence[object], eligible: Callable[[CustomGuardrail], bool], *, eligible_only: bool = False
+    callbacks: Sequence[object],
+    eligible: Callable[[CustomGuardrail], bool],
+    *,
+    eligible_only: bool = False,
+    picks: GuardrailPicks | None = None,
 ) -> tuple[object, ...]:
     pools: Final = _guardrail_pools()
     if not pools:
@@ -1169,7 +1229,9 @@ def load_balanced_callbacks(
         if any(pools.get(id(previous)) is pool for previous in callbacks[:index]):
             return ()
         return tuple(
-            member for member in _pick_guardrail_deployment(pool, eligible) if not eligible_only or eligible(member)
+            member
+            for member in _pick_guardrail_deployment(pool, eligible, picks)
+            if not eligible_only or eligible(member)
         )
 
     return tuple(chain.from_iterable(selected(index, callback) for index, callback in enumerate(callbacks)))
@@ -5908,6 +5970,7 @@ class ProxyLogging:
             for callback in load_balanced_callbacks(
                 tuple(litellm.callbacks),
                 lambda cb: _post_call_guardrail_eligible(cb, _cached_guardrail_data, pipeline_gated),
+                picks=request_guardrail_picks(data),
             ):
                 try:
                     _callback: CustomLogger | None = None
@@ -5977,6 +6040,7 @@ class ProxyLogging:
 
         from litellm.proxy.proxy_server import llm_router
 
+        picks: Final = request_guardrail_picks(request_data)
         # Merge model-level guardrails before checking which guardrails to run
         request_data = check_and_merge_model_level_guardrails(data=request_data, llm_router=llm_router)
 
@@ -5991,6 +6055,7 @@ class ProxyLogging:
                 _iterator_callback_kind(cb, caps.iterator_overrides) is not None
                 and _post_call_guardrail_eligible(cb, eligibility_data, pipeline_gated_names)
             ),
+            picks=picks,
         )
 
         selected_iterator_overrides: Final = tuple(

@@ -901,6 +901,35 @@ async def test_a_masking_guardrail_rewrites_the_chunk_that_enters_the_prompt(
 
 
 @pytest.mark.asyncio
+async def test_a_balanced_pool_scans_a_requests_context_with_one_copy(
+    registry_with: RegisterStores,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry_with("vs-one", "vs-two")
+    copies: Final = (ScanningGuardrail(guardrail_name="scan-pool"), ScanningGuardrail(guardrail_name="scan-pool"))
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        litellm.Router(
+            model_list=[],
+            guardrail_list=[
+                {"guardrail_name": "scan-pool", "callback": member, "litellm_params": {"guardrail": "custom"}}
+                for member in copies
+            ],
+        ),
+    )
+    monkeypatch.setattr(litellm, "callbacks", list(copies))
+    for _ in range(20):
+        before: Final = tuple(len(member.seen_messages) for member in copies)
+        await _run_hook(
+            VectorStorePreCallHook(proxy_runtime=FakeProxyRuntime(router=RecordingRouter())),
+            ["vs-one", "vs-two"],
+            FakeLoggingObj({}),
+        )
+        assert sorted(len(member.seen_messages) - seen for member, seen in zip(copies, before)) == [0, 2]
+    assert all(member.seen_messages for member in copies)
+
+
+@pytest.mark.asyncio
 async def test_every_stores_chunk_is_scanned_on_its_own_and_kept_in_order(
     registry_with: RegisterStores,
     monkeypatch: pytest.MonkeyPatch,
