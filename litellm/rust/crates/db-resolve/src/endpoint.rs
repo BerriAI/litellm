@@ -92,8 +92,12 @@ impl<'a> Tls<'a> {
     }
 }
 
+pub(crate) fn over_a_socket(location: &Location) -> bool {
+    location.query.get(Key::Host).is_some()
+}
+
 pub(crate) fn needs_tls_probe(location: &Location) -> bool {
-    Tls::read(&location.query).needs_probe() && location.query.get(Key::Host).is_none()
+    Tls::read(&location.query).needs_probe()
 }
 
 pub(crate) fn endpoint(

@@ -600,6 +600,25 @@ fn budgeted_endpoint() -> ConnectOptions {
         ..budgeted_endpoint()
     }
 )]
+#[case::strict_tls_under_prefer_on_a_socket_is_off_like_postgres(
+    "postgresql://u@/proxy?host=/run/postgresql&sslaccept=strict&sslcert=/certs/root.pem",
+    ConnectOptions {
+        host: "localhost".to_owned(),
+        socket: Some(PathBuf::from("/run/postgresql")),
+        ssl_mode: SslMode::Disable,
+        ..budgeted_endpoint()
+    }
+)]
+#[case::required_tls_on_a_socket_stays_required(
+    "postgresql://u@/proxy?host=/run/postgresql&sslmode=require&sslaccept=strict&sslcert=/certs/root.pem",
+    ConnectOptions {
+        host: "localhost".to_owned(),
+        socket: Some(PathBuf::from("/run/postgresql")),
+        ssl_mode: SslMode::VerifyFull,
+        ssl_root_cert: Some(PathBuf::from("/certs/root.pem")),
+        ..budgeted_endpoint()
+    }
+)]
 #[tokio::test]
 async fn a_final_url_is_read_under_what_the_host_sets(
     #[case] url: &str,

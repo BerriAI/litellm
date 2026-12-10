@@ -100,7 +100,13 @@ async fn resolve_endpoint(
     location: &Location,
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
-    let tls_offered = !endpoint::needs_tls_probe(location)
-        || probe::server_offers_tls(&location.host, location.port).await;
+    let tls_offered = match (
+        endpoint::over_a_socket(location),
+        endpoint::needs_tls_probe(location),
+    ) {
+        (true, _) => false,
+        (false, true) => probe::server_offers_tls(&location.host, location.port).await,
+        (false, false) => true,
+    };
     endpoint::endpoint(location, overlay, tls_offered)
 }
