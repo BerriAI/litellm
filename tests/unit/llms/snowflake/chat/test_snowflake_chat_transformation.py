@@ -940,33 +940,35 @@ class TestSnowflakeChatCompletion:
                 {
                     "response_format": {"type": "json_object"},
                     "stop": ["END"],
-                    "n": 2,
                     "frequency_penalty": 0.5,
                     "presence_penalty": 0.5,
-                    "logprobs": True,
-                    "top_logprobs": 2,
                     "logit_bias": {"50256": -100},
                     "parallel_tool_calls": False,
                 },
             ),
-            (
-                "snowflake/openai-gpt-5",
-                {"response_format": {"type": "json_object"}, "reasoning_effort": "low", "n": 2},
-            ),
+            ("snowflake/openai-gpt-5", {"response_format": {"type": "json_object"}, "reasoning_effort": "low"}),
         ],
     )
     def test_openai_model_forwards_the_params_cortex_supports_for_it(self, model: str, params: dict[str, object]):
-        with patch.object(HTTPHandler, "post", return_value=_make_mock_response(_chat_response())) as mock_post:
-            completion(
-                model=model,
-                messages=self.messages,
-                api_key="fake-jwt",
-                account_id="FAKE-ACCOUNT",
-                api_base=FAKE_API_BASE,
-                **params,
-            )
+        sent_bodies: Final[list[dict[str, object] | None]] = []
 
-        sent_body: Final = loads_json_object(mock_post.call_args.kwargs["data"])
+        def cortex_answers(request: httpx.Request) -> httpx.Response:
+            sent_bodies.append(loads_json_object(request.content.decode()))
+            return httpx.Response(200, json=_chat_response())
+
+        completion(
+            model=model,
+            messages=self.messages,
+            api_key="fake-jwt",
+            account_id="FAKE-ACCOUNT",
+            api_base=FAKE_API_BASE,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(cortex_answers))),
+            **params,
+        )
+
+        assert len(sent_bodies) == 1
+        sent_body: Final = sent_bodies[0]
+        assert sent_body is not None
         assert {name: sent_body.get(name) for name in params} == params
 
     @pytest.mark.parametrize(
@@ -978,18 +980,25 @@ class TestSnowflakeChatCompletion:
             ("snowflake/openai-gpt-4.1", {"reasoning_effort": "low"}),
         ],
     )
-    def test_param_the_model_does_not_honor_is_still_rejected(self, model: str, param: dict[str, object]):
-        with patch.object(HTTPHandler, "post", return_value=_make_mock_response(_chat_response())) as mock_post:
-            with pytest.raises(litellm.UnsupportedParamsError):
-                completion(
-                    model=model,
-                    messages=self.messages,
-                    api_key="fake-jwt",
-                    account_id="FAKE-ACCOUNT",
-                    api_base=FAKE_API_BASE,
-                    **param,
-                )
-        mock_post.assert_not_called()
+    def test_param_the_model_does_not_honor_is_rejected_before_any_request(self, model: str, param: dict[str, object]):
+        requests_seen: Final[list[httpx.Request]] = []
+
+        def cortex_answers(request: httpx.Request) -> httpx.Response:
+            requests_seen.append(request)
+            return httpx.Response(200, json=_chat_response())
+
+        with pytest.raises(litellm.UnsupportedParamsError):
+            completion(
+                model=model,
+                messages=self.messages,
+                api_key="fake-jwt",
+                account_id="FAKE-ACCOUNT",
+                api_base=FAKE_API_BASE,
+                client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(cortex_answers))),
+                **param,
+            )
+
+        assert requests_seen == []
 
     @pytest.mark.parametrize("sync_mode", [True, False])
     def test_chat_completion_snowflake_stream(self, sync_mode):

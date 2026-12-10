@@ -69,14 +69,11 @@ _OPENAI_MODEL_PREFIX: Final = "openai-"
 _CORTEX_OPENAI_ONLY_PARAMS: Final = (
     "frequency_penalty",
     "logit_bias",
-    "logprobs",
-    "n",
     "parallel_tool_calls",
     "presence_penalty",
     "reasoning_effort",
     "response_format",
     "stop",
-    "top_logprobs",
 )
 
 
