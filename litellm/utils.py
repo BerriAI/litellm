@@ -5169,10 +5169,13 @@ def _bedrock_route_for_request(
     passed_params: Mapping[str, object],
     additional_drop_params: Sequence[str] | None,
     model_info: Mapping[str, object] | None,
+    bridges_to_responses_api: bool,
 ) -> BedrockRoute:
     from litellm.llms.bedrock.common_utils import bedrock_route_for_request
 
-    return bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
+    return bedrock_route_for_request(
+        model, passed_params, additional_drop_params, model_info, bridges_to_responses_api=bridges_to_responses_api
+    )
 
 
 def _get_non_default_params(
@@ -6429,6 +6432,7 @@ def get_optional_params(
     prompt_cache_key: str | None = None,
     base_model: str | None = None,
     model_info: Mapping[str, object] | None = None,
+    bridges_to_responses_api: bool = False,
     _litellm_reasoning_drop_logger: WarningLogger = verbose_logger,
     **kwargs: object,
 ):
@@ -6441,6 +6445,7 @@ def get_optional_params(
     # OpenAI param.
     passed_params.pop("base_model", None)
     passed_params.pop("model_info", None)
+    passed_params.pop("bridges_to_responses_api", None)
     passed_params.pop("_litellm_reasoning_drop_logger", None)
     provider_config: BaseConfig | None = None
     if custom_llm_provider is not None and custom_llm_provider in [provider.value for provider in LlmProviders]:
@@ -6511,7 +6516,7 @@ def get_optional_params(
                 )
 
     bedrock_route: Final = (
-        _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
+        _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info, bridges_to_responses_api)
         if custom_llm_provider == "bedrock"
         else None
     )

@@ -6667,21 +6667,13 @@ def completion(
             return get_optional_params(
                 **mapping_args,
                 model_info=deployment_info,
+                bridges_to_responses_api=bridges_to_responses_api,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 **mapping_special_params,
             )
 
-        # The `responses/` prefix is stripped from the model id, so param mapping is told the bridge is used;
-        # `bedrock_route_for_request` returns chat_completions for it, and dispatch never sees this flag.
-        validated_model_info: Final = _MODEL_INFO_ADAPTER.validate_python(
-            {
-                **(model_info if isinstance(model_info, Mapping) else {}),
-                **(
-                    {"bridges_to_responses_api": True}
-                    if bridges_to_responses_api and custom_llm_provider == "bedrock"
-                    else {}
-                ),
-            }
+        validated_model_info: Final = (
+            _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, Mapping) else None
         )
         optional_params = optional_params_for_model_info(validated_model_info, reasoning_drop_warnings)
         fakes_stream: Final = partial(
