@@ -6538,7 +6538,7 @@ def get_optional_params(
         supported_params = fallback_config.get_supported_openai_params(model=model)
 
     bridge_unsupported: Final = ("functions", "function_call") if bridges_bedrock_to_responses else ()
-    supported_params = [param for param in supported_params or [] if param not in bridge_unsupported]
+    supported_params = list(set(supported_params) - set(bridge_unsupported))
     supported_params.extend(allowed_openai_param_names(allowed_openai_params))
 
     _check_valid_arg(
