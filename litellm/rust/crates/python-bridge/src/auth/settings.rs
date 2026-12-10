@@ -94,7 +94,7 @@ fn general_settings(
 #[pyclass(
     frozen,
     name = "RustAuthSettings",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct AuthSettings(pub(crate) Settings);
 
@@ -108,6 +108,8 @@ struct Facts {
     premium: bool,
     #[pyo3(attribute)]
     has_db: bool,
+    #[pyo3(attribute)]
+    db_configured: bool,
     #[pyo3(attribute)]
     ui_login: bool,
     #[pyo3(attribute)]
@@ -130,6 +132,7 @@ impl AuthSettings {
             master_key: facts.master_key.map(MasterKey::new),
             premium: facts.premium,
             has_db: facts.has_db,
+            db_configured: facts.db_configured,
             ui_login: facts.ui_login,
             proxy_budget: facts.proxy_budget,
             metrics_require_auth: facts.metrics_require_auth,

@@ -211,7 +211,7 @@ const eslintConfig = [
   },
   {
     files: ["src/**/*.tsx"],
-    ignores: ["src/components/ui/**"],
+    ignores: ["src/components/ui/**", "src/components/ai-elements/**"],
     rules: {
       "local/filename-pascal-case": "error",
     },
@@ -307,6 +307,19 @@ const eslintConfig = [
       "jest-dom/prefer-to-have-style": "error",
       "jest-dom/prefer-to-have-text-content": "error",
     },
+  },
+  {
+    files: ["src/components/ui/**/*.{ts,tsx}"],
+    ignores: ["src/**/*.test.{ts,tsx}"],
+    rules: { "local/no-large-inline-object-arg": "off" },
+  },
+  {
+    files: ["src/components/ui/sidebar.tsx"],
+    rules: { "local/no-ad-hoc-z-index": "off" },
+  },
+  {
+    files: ["src/hooks/use-mobile.ts"],
+    rules: { "react-hooks/set-state-in-effect": "off" },
   },
 ];
 

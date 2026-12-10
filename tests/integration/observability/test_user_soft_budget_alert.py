@@ -1157,7 +1157,7 @@ def test_user_soft_budget_webhook_event_and_email_name_the_user_and_budget(maili
         assert "<b>Current Spend:</b> $1.0" in mails[0], mails
 
 
-def test_key_soft_budget_still_sends_the_generic_and_the_api_key_email(mailing: MailingProxy) -> None:
+def test_key_soft_budget_still_sends_only_the_api_key_email(mailing: MailingProxy) -> None:
     gateway: Final = mailing.gateway
     email: Final = f"owner-{uuid.uuid4().hex}@integration.test"
     with gateway.scenario() as scenario:
@@ -1169,15 +1169,12 @@ def test_key_soft_budget_still_sends_the_generic_and_the_api_key_email(mailing: 
 
         mails: Final = held(
             lambda: mail_to(mailing.mailbox, email),
-            lambda found: len(found) == 2,
+            lambda found: len(found) == 1,
             holding=QUIET_SECONDS,
             seconds=ALERT_SECONDS,
         )
-        assert sorted("generic" if mail == "Alert from LiteLLM Server" else "soft budget" for mail in mails) == [
-            "generic",
-            "soft budget",
-        ], mails
-        assert any("Your LiteLLM API key has crossed its <b>soft budget limit of $0.5</b>" in mail for mail in mails)
+        assert len(mails) == 1, mails
+        assert "Your LiteLLM API key has crossed its <b>soft budget limit of $0.5</b>" in mails[0], mails
 
 
 def test_key_soft_budget_of_an_owner_without_an_email_reaches_the_webhook_once(mailing: MailingProxy) -> None:

@@ -19,19 +19,27 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import SpanKind  # noqa: E402
 
 import litellm  # noqa: E402
+from litellm.constants import REDACTED_BY_LITELLM  # noqa: E402
 from litellm.caching.dual_cache import DualCache  # noqa: E402
 from litellm.integrations.otel.logger import OpenTelemetryV2, build_otel_v2_logger  # noqa: E402
-from litellm.integrations.otel.model.config import OpenTelemetryV2Config, is_otel_v2_enabled  # noqa: E402
+from litellm.integrations.otel.model.config import (  # noqa: E402
+    ExporterOwner,
+    ExporterSpec,
+    OpenTelemetryV2Config,
+    is_otel_v2_enabled,
+)
 from litellm.integrations.otel.model.destination import OtelDestination  # noqa: E402
 from litellm.integrations.otel.model.spans import LITELLM_PROXY_REQUEST_SPAN_NAME, SpanRole  # noqa: E402
 from litellm.integrations.otel.plumbing import context as otel_context  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.context import set_request_root_span  # noqa: E402
-from litellm.litellm_core_utils.litellm_logging import _maybe_construct_otel_v2  # noqa: E402
+from litellm.litellm_core_utils import litellm_logging  # noqa: E402
+from litellm.litellm_core_utils.litellm_logging import Logging, _maybe_construct_otel_v2  # noqa: E402
 from litellm.proxy._types import UserAPIKeyAuth  # noqa: E402
 from litellm.proxy.utils import ProxyLogging  # noqa: E402
 from litellm.types.llms.openai import (  # noqa: E402
     ResponseCompletedEvent,
+    ResponseIncompleteEvent,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
 )
@@ -61,11 +69,16 @@ def _reset_request_root_span():
     otel_context._request_root_span.set(None)
 
 
-def _logger(*, capture: str = "span_only", mappers: Sequence[str] = ("genai", "langfuse")):
+def _logger(
+    *,
+    capture: str = "span_only",
+    mappers: Sequence[str] = ("genai", "langfuse"),
+    settings: Mapping[str, object] | None = None,
+):
     cfg = OpenTelemetryV2Config(exporter="in_memory", mapper_names=list(mappers), capture_message_content=capture)
     exporter = InMemorySpanExporter()
     tracer_provider = providers.build_tracer_provider(cfg, exporter=exporter)
-    return build_otel_v2_logger(config=cfg, tracer_provider=tracer_provider), exporter
+    return build_otel_v2_logger(config=cfg, tracer_provider=tracer_provider, settings=settings or {}), exporter
 
 
 def _start_root(logger: OpenTelemetryV2, parent_context: Context | None = None):
@@ -163,6 +176,25 @@ def test_chat_request_stamps_root_observation_input_and_output():
     assert [(turn["role"], turn["content"]) for turn in output] == [("assistant", "pong")]
 
 
+@pytest.mark.parametrize(
+    ("excluded", "kept", "dropped"),
+    [(["messages"], OUTPUT_ATTR, INPUT_ATTR), (["response"], INPUT_ATTR, OUTPUT_ATTR)],
+    ids=["messages", "response"],
+)
+def test_root_observation_leaves_out_logging_fields_the_admin_excluded(
+    monkeypatch: pytest.MonkeyPatch, excluded: list[str], kept: str, dropped: str
+) -> None:
+    monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", excluded)
+    logger, exporter = _logger()
+    response: Final = ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))])
+
+    _run_request(logger, CHAT_DATA, "acompletion", response)
+
+    attrs: Final = _root_attrs(exporter)
+    assert dropped not in attrs
+    assert kept in attrs
+
+
 def test_content_on_destination_stamps_langfuse_root_io_when_global_capture_is_off() -> None:
     logger, exporter = _logger(capture="no_content")
     destination: Final = OtelDestination(
@@ -224,12 +256,17 @@ def test_chat_stream_relays_chunks_untouched_and_stamps_assembled_output():
     assert [(turn["role"], turn["content"]) for turn in output] == [("assistant", "pong")]
 
 
-def test_responses_stream_stamps_output_from_the_completed_event():
+@pytest.mark.parametrize(
+    ("terminal_event_class", "terminal_event_type"),
+    [
+        (ResponseCompletedEvent, ResponsesAPIStreamEvents.RESPONSE_COMPLETED),
+        (ResponseIncompleteEvent, ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE),
+    ],
+)
+def test_responses_stream_stamps_output_from_the_terminal_event(terminal_event_class, terminal_event_type):
     logger, exporter = _logger()
-    completed = ResponseCompletedEvent(
-        type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED, response=_responses_api_response()
-    )
-    chunks = ({"type": "response.created"}, {"type": "response.output_text.delta", "delta": "pong"}, completed)
+    terminal_event = terminal_event_class(type=terminal_event_type, response=_responses_api_response())
+    chunks = ({"type": "response.created"}, {"type": "response.output_text.delta", "delta": "pong"}, terminal_event)
 
     relayed = _run_stream(logger, {"model": "gpt-5.4-mini", "input": "ping"}, chunks)
 
@@ -335,6 +372,153 @@ def test_unrenderable_output_never_raises_into_the_request():
     assert INPUT_ATTR not in attrs and OUTPUT_ATTR not in attrs
 
 
+def _chat_data(litellm_params: Mapping[str, object]) -> dict[str, object]:
+    logging_obj: Final = Logging(
+        model="gpt-5.4-mini",
+        messages=CHAT_DATA["messages"],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="chat-data",
+        function_id="fn",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params=dict(litellm_params), optional_params={}, model="gpt-5.4-mini"
+    )
+    return {**CHAT_DATA, "litellm_logging_obj": logging_obj}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("global_redaction", "callback_settings"),
+    [
+        (True, {}),
+        (False, {"message_logging": False}),
+        (False, {"turn_off_message_logging": True}),
+    ],
+)
+def test_turn_off_message_logging_keeps_the_prompt_and_reply_off_the_root_observation(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, global_redaction: bool, callback_settings: Mapping[str, bool]
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", global_redaction)
+    logger, exporter = _logger(settings=callback_settings)
+    chunks: Final = (_chat_chunk("po"), _chat_chunk("ng"), _chat_chunk(None, finish_reason="stop"))
+
+    if stream:
+        relayed: Final = _run_stream(logger, CHAT_DATA, chunks)
+        assert [id(chunk) for chunk in relayed] == [id(chunk) for chunk in chunks]
+    else:
+        _run_request(
+            logger,
+            CHAT_DATA,
+            "acompletion",
+            ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
+        )
+
+    attrs: Final = _root_attrs(exporter)
+    assert INPUT_ATTR not in attrs and OUTPUT_ATTR not in attrs
+
+
+@pytest.mark.parametrize(
+    ("global_redaction", "headers", "stamped"),
+    [
+        (False, {"x-litellm-enable-message-redaction": "true"}, False),
+        (True, {"litellm-disable-message-redaction": "true"}, True),
+    ],
+)
+def test_the_request_redaction_headers_decide_the_root_observation_content(
+    monkeypatch: pytest.MonkeyPatch, global_redaction: bool, headers: Mapping[str, str], stamped: bool
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", global_redaction)
+    logger, exporter = _logger()
+
+    _run_request(
+        logger,
+        _chat_data({"metadata": {"headers": dict(headers)}}),
+        "acompletion",
+        ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
+    )
+
+    attrs: Final = _root_attrs(exporter)
+    assert (INPUT_ATTR in attrs, OUTPUT_ATTR in attrs) == (stamped, stamped)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("litellm_params", "masked"),
+    [
+        pytest.param({"metadata": {"mask_input": True}}, (True, False), id="body-input"),
+        pytest.param({"metadata": {"mask_output": True}}, (False, True), id="body-output"),
+        pytest.param(
+            {"proxy_server_request": {"headers": {"langfuse_mask_input": "true", "langfuse_mask_output": "true"}}},
+            (True, True),
+            id="headers",
+        ),
+        pytest.param(
+            {
+                "metadata": {"mask_input": True, "mask_output": True},
+                "proxy_server_request": {"headers": {"langfuse_mask_input": "false", "langfuse_mask_output": "False"}},
+            },
+            (True, True),
+            id="false-headers-cannot-unmask-body",
+        ),
+    ],
+)
+def test_mask_flags_redact_the_root_observation_input_and_output(
+    litellm_params: Mapping[str, object], masked: tuple[bool, bool], stream: bool
+) -> None:
+    logger, exporter = _logger()
+    data: Final = _chat_data(litellm_params)
+
+    if stream:
+        _run_stream(logger, data, (_chat_chunk("po"), _chat_chunk("ng"), _chat_chunk(None, finish_reason="stop")))
+    else:
+        _run_request(
+            logger,
+            data,
+            "acompletion",
+            ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
+        )
+
+    attrs: Final = _root_attrs(exporter)
+    assert (attrs[INPUT_ATTR] == REDACTED_BY_LITELLM, attrs[OUTPUT_ATTR] == REDACTED_BY_LITELLM) == masked
+    assert ("ping" in attrs[INPUT_ATTR], "pong" in attrs[OUTPUT_ATTR]) == (not masked[0], not masked[1])
+
+
+@pytest.mark.parametrize(
+    ("settings", "stamped"),
+    [
+        pytest.param({}, True, id="that_logger_logs_message_content"),
+        pytest.param({"message_logging": False}, False, id="that_logger_has_message_logging_off"),
+        pytest.param({"turn_off_message_logging": True}, False, id="that_logger_turned_message_logging_off"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_root_another_logger_started_gets_root_observation_io_only_when_that_logger_logs_message_content(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, settings: Mapping[str, object], stamped: bool
+) -> None:
+    logger, langfuse_exporter = _logger()
+    other_vendor, other_exporter = _logger(mappers=("genai",), settings=settings)
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [other_vendor, logger])
+    root: Final = _start_root(other_vendor)
+
+    if stream:
+        asyncio.run(_relay(logger, (_chat_chunk("pong"), _chat_chunk(None, finish_reason="stop")), dict(CHAT_DATA)))
+    else:
+        asyncio.run(
+            logger.async_post_call_success_hook(
+                data=dict(CHAT_DATA),
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))]),
+            )
+        )
+    root.end()
+
+    attrs: Final = _root_attrs(other_exporter)
+    assert (INPUT_ATTR in attrs, OUTPUT_ATTR in attrs) == (stamped, stamped)
+    assert not langfuse_exporter.get_finished_spans()
+
+
 def _inbound_traceparent() -> Context:
     caller: Final = trace.SpanContext(
         trace_id=0x4BF92F3577B34DA6A3CE929D0E0E4736,
@@ -379,6 +563,49 @@ def _run_named_request(
         span for span in exporter.get_finished_spans() if span.name != LITELLM_PROXY_REQUEST_SPAN_NAME
     )
     return _root_attrs(exporter), dict(generation.attributes or {})
+
+
+def _langfuse_and_collector_logger() -> tuple[OpenTelemetryV2, InMemorySpanExporter, InMemorySpanExporter]:
+    exporters: Final = {}
+    providers.register_exporter_factory(
+        "langfuse_masked_view", lambda spec: exporters.setdefault(spec.owner, InMemorySpanExporter())
+    )
+    cfg: Final = OpenTelemetryV2Config(
+        exporters=[
+            ExporterSpec(
+                kind="langfuse_masked_view",
+                endpoint="http://langfuse.local",
+                owner=ExporterOwner.LANGFUSE_OTEL,
+                use_simple_processor=True,
+            ),
+            ExporterSpec(kind="langfuse_masked_view", endpoint="http://collector.local", use_simple_processor=True),
+        ],
+        mapper_names=["genai", "langfuse"],
+        capture_message_content="span_only",
+    )
+    return build_otel_v2_logger(config=cfg), exporters[ExporterOwner.LANGFUSE_OTEL], exporters[None]
+
+
+def _sent_text(attributes: Mapping[str, object]) -> str:
+    return " ".join(str(value) for value in attributes.values())
+
+
+@pytest.mark.parametrize(
+    ("mask", "hidden", "shown"),
+    [("mask_input", "ping", "pong"), ("mask_output", "pong", "ping")],
+    ids=["input", "output"],
+)
+def test_langfuse_gets_no_raw_copy_of_a_masked_generation_input_or_output(mask: str, hidden: str, shown: str) -> None:
+    logger, langfuse, collector = _langfuse_and_collector_logger()
+
+    _, to_langfuse = _run_named_request(logger, langfuse, {"metadata": {mask: True}})
+    to_collector: Final = next(
+        span.attributes or {} for span in collector.get_finished_spans() if span.name != LITELLM_PROXY_REQUEST_SPAN_NAME
+    )
+
+    assert hidden not in _sent_text(to_langfuse)
+    assert shown in _sent_text(to_langfuse)
+    assert hidden in _sent_text(to_collector)
 
 
 @pytest.mark.parametrize("capture", ["span_only", "no_content"])

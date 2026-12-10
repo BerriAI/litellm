@@ -1,9 +1,9 @@
 use jiff::Timestamp;
 use litellm_config::{LitellmRole, RbacRole, UnregisteredJwtClientBehavior as Behavior};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{
-    AuthHost, Error, JwtDenial, Rows, Token,
+    Affiliation, AuthHost, Error, Holder, JwtDenial, Named, Rows, Token,
     authn::jwt::{
         self, Claims, JwtRequest, JwtSettings, KeyOrigin, MappedJwt,
         mapping::{self, Mapping, Pending, Resolved},
@@ -14,11 +14,12 @@ use crate::{
     identity::{
         Caller, CallerKind, Principal,
         jwt::{
-            AgentMode, ClaimIdentity, FinishedJwt, JwtIdentity, JwtMapping, JwtOutcome, JwtRows,
+            AgentMode, AutoRegisteredJwt, ClaimIdentity, JwtIdentity, JwtMapping, JwtOutcome,
             Provisioning, Team, TeamSettings, UserInfo, agent, caller, claims, org,
             team::{self, Joined},
             user::{self, ResolvedUser},
         },
+        key::project,
     },
 };
 
@@ -29,7 +30,7 @@ struct Authorized<R: Rows> {
 }
 
 /// The builder's JWT block: the token, the key it maps to, the operator's check, then who it
-/// acts as and what it may call, then the grants and the token the host finishes.
+/// acts as and what it may call, then the grants and the user's per-model budget.
 pub(crate) async fn build<H: AuthHost>(
     host: &H,
     token: &Token,
@@ -50,7 +51,7 @@ pub(crate) async fn build<H: AuthHost>(
         Some(pending) => register(host, authorized, &pending, settings).await,
         None => {
             commit::apply(host, authorized.grants).await?;
-            finished(host, authorized.identity).await
+            check_budget_and_finish(host, authorized.identity).await
         }
     }
 }
@@ -64,8 +65,10 @@ pub(crate) async fn authorize_jwt<H: AuthHost>(
     settings: &JwtSettings,
     policy: &RoutePolicy<'_>,
     provisioning: Option<Provisioning>,
+    audience_override: Option<&[String]>,
 ) -> Result<JwtIdentity<H::Rows>, Error> {
-    let claims = jwt::decode(host, token, settings, request.now).await?;
+    let claims =
+        jwt::decode_with_audience(host, token, settings, request.now, audience_override).await?;
     jwt::custom_validate(host, &claims, settings).await?;
     let Authorized { identity, grants } =
         authorize(host, &claims, request, settings, policy, provisioning).await?;
@@ -112,12 +115,14 @@ fn claimed_ids<R: Rows>(
     claims: &Claims,
     settings: &JwtSettings,
 ) -> (Option<String>, Option<String>) {
-    let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
-    match (caller.rbac_role, object_id) {
-        (Some(RbacRole::Team), Some(object_id)) => (Some(object_id), info.user_id.clone()),
-        (Some(RbacRole::InternalUser), Some(object_id)) => (None, Some(object_id)),
-        _ => (None, info.user_id.clone()),
+    if caller.agent.is_some() {
+        return (None, info.user_id.clone());
     }
+    let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
+    let user_id =
+        claims::effective_user_id(caller.rbac_role, object_id.as_deref(), info.user_id.clone());
+    let team_id = object_id.filter(|_| caller.rbac_role == Some(RbacRole::Team));
+    (team_id, user_id)
 }
 
 /// `JWTAuthManager.authorize_jwt` after `authenticate_jwt`: the caller and what it may call, then
@@ -132,7 +137,7 @@ async fn authorize<H: AuthHost>(
     provisioning: Option<Provisioning>,
 ) -> Result<Authorized<H::Rows>, Error> {
     let target = Target::from(request);
-    let caller = caller::caller(host, claims, settings).await?;
+    let caller = caller::resolve_caller(host, claims, settings).await?;
     policy.credential(&caller, &target)?;
     let info = match &caller.agent {
         Some(agent) => UserInfo {
@@ -142,7 +147,6 @@ async fn authorize<H: AuthHost>(
         None => claims::user_info(claims, settings),
     };
     policy.email_domain(&caller, &info)?;
-    let claims_value = Value::Object(claims.0.clone());
     let grants = match &caller.agent {
         Some(agent) => Grants::default().with(Grant::RecordAgentAuthentication(agent.row.clone())),
         None => Grants::default(),
@@ -150,7 +154,7 @@ async fn authorize<H: AuthHost>(
     if let (CallerKind::ManagedAgent(AgentMode::Autonomous), Some(agent)) =
         (caller.kind, caller.agent.clone())
     {
-        let identity = agent::autonomous_identity::<H::Rows>(claims_value, agent);
+        let identity = agent::autonomous_identity::<H::Rows>(claims.0.clone(), agent);
         return Ok(Authorized { identity, grants });
     }
     if caller.kind == CallerKind::ProxyAdmin {
@@ -167,7 +171,7 @@ async fn authorize<H: AuthHost>(
         .await?;
         return Ok(Authorized { identity, grants });
     }
-    let principal = principal(
+    let principal = resolve_jwt_principal(
         host,
         claims,
         caller,
@@ -180,7 +184,7 @@ async fn authorize<H: AuthHost>(
     )
     .await?;
     policy.principal(&principal, &target)?;
-    Ok(identity_of(claims_value, principal))
+    Ok(identity_of(claims.0.clone(), principal))
 }
 
 /// A proxy admin's identity: the header team on LLM routes and the admin's user row.
@@ -209,7 +213,7 @@ async fn admin<H: AuthHost>(
         request.runs_inference_checks,
         team_id_upsert,
     )
-    .await;
+    .await?;
     let user = user::admin_user(
         host,
         claims,
@@ -222,21 +226,33 @@ async fn admin<H: AuthHost>(
     if user.as_ref().is_some_and(|user| user.deactivated) {
         return Err(JwtDenial::UserDeactivated { user_id }.into());
     }
+    let member_id = user
+        .as_ref()
+        .map(|user| user.user_id.as_str())
+        .filter(|id| !id.is_empty())
+        .or(user_id.as_deref());
+    let team = bind_team_member(host, team, member_id).await?;
+    let org_id = claims::org_id(claims, settings);
     Ok(JwtIdentity {
-        claims: Value::Object(claims.0.clone()),
+        claims: claims.0.clone(),
         is_proxy_admin: true,
+        affiliation: Affiliation {
+            holder: Holder::new(
+                Named::of(user_id.clone(), user.map(|user| user.row)),
+                team.as_ref()
+                    .map(|team| (crate::Team::Row(team.row.clone()), None)),
+            ),
+            org: Named::of(org_id.clone(), None),
+            project: None,
+        },
         user_id,
         user_email: info.user_email,
-        team_id: team.as_ref().map(|team| team.team_id.clone()),
-        org_id: claims::org_id(claims, settings),
+        team_id: team.map(|team| team.team_id),
+        org_id,
         end_user_id: None,
         agent_id: caller.agent_id,
         managed_agent: None,
-        rows: JwtRows {
-            user: user.map(|user| user.row),
-            team: team.map(|team| team.row),
-            ..JwtRows::default()
-        },
+        end_user: None,
     })
 }
 
@@ -246,7 +262,7 @@ async fn admin<H: AuthHost>(
     clippy::too_many_arguments,
     reason = "each stage input is read once, where `authorize_jwt` reads it"
 )]
-async fn principal<H: AuthHost>(
+async fn resolve_jwt_principal<H: AuthHost>(
     host: &H,
     claims: &Claims,
     caller: Caller<H::Rows>,
@@ -276,7 +292,8 @@ async fn principal<H: AuthHost>(
     .await?;
     let granting = agent::delegated_team(host, caller.agent.as_ref(), &claimed, settings).await?;
     policy.granting_team(granting.as_deref(), claimed.team_id.as_deref(), &target)?;
-    let (selected_team_id, selected_team) = team::selected(host, granting, &claimed).await?;
+    let (selected_team_id, selected_team) =
+        team::select_acting_team(host, granting, &claimed).await?;
     policy.team(selected_team_id.as_deref(), selected_team.as_ref(), &target)?;
 
     let org = org::read(host, claims, settings).await?;
@@ -299,7 +316,7 @@ async fn principal<H: AuthHost>(
     }
     let end_user_id = claims::end_user_id(claims, settings);
     let end_user = match end_user_id.as_deref().filter(|text| !text.is_empty()) {
-        Some(end_user_id) => Some(host.jwt_end_user(end_user_id).await?),
+        Some(end_user_id) => Some(host.find_jwt_end_user(end_user_id).await?),
         None => None,
     };
     let (org_id, org) = match org {
@@ -336,15 +353,22 @@ async fn principal<H: AuthHost>(
             if let Some(found) = &found {
                 policy.team(Some(&found.team.team_id), Some(&found.team), &target)?;
             }
-            joined(found)
+            to_joined_team(found)
         }
-        None => joined(
+        None => to_joined_team(
             team::single_team_fallback(host, user_teams, user_id.as_deref(), team_id_upsert)
                 .await?,
         ),
         Some(selected) => (Some(selected), selected_team, selected_membership),
     };
-    let grants = match (provisioned, &user, &team) {
+    let member_id = user.as_ref().map(|user| user.user_id.as_str());
+    let grant_team = if provisioned.is_some() && member_id != user_id.as_deref() {
+        bind_team_member(host, team.clone(), member_id).await?
+    } else {
+        None
+    };
+    let team = bind_team_member(host, team, user_id.as_deref()).await?;
+    let grants = match (provisioned, &user, grant_team.as_ref().or(team.as_ref())) {
         (Some(_), Some(user), Some(team)) if !team.members.contains(&user.user_id) => {
             grants.with(Grant::AddTeamMember {
                 user_id: user.user_id.clone(),
@@ -370,7 +394,18 @@ async fn principal<H: AuthHost>(
     })
 }
 
-fn identity_of<R: Rows>(claims: Value, principal: Principal<R>) -> Authorized<R> {
+async fn bind_team_member<H: AuthHost>(
+    host: &H,
+    team: Option<Team<crate::host::TeamRow<H>>>,
+    user_id: Option<&str>,
+) -> Result<Option<Team<crate::host::TeamRow<H>>>, Error> {
+    match (team, user_id) {
+        (Some(team), Some(user_id)) => host.bind_team_member(team, user_id).await.map(Some),
+        (team, _) => Ok(team),
+    }
+}
+
+fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> Authorized<R> {
     let Principal {
         caller,
         user_id,
@@ -390,26 +425,31 @@ fn identity_of<R: Rows>(claims: Value, principal: Principal<R>) -> Authorized<R>
         && user.as_ref().is_some_and(|user| {
             user.user_role.as_deref() == Some(<&str>::from(LitellmRole::ProxyAdmin))
         });
+    let user_email = user
+        .as_ref()
+        .and_then(|user| user.user_email.clone().filter(|text| !text.is_empty()))
+        .or(user_email);
+    let affiliation = Affiliation {
+        holder: Holder::new(
+            Named::of(user_id.clone(), user.map(|user| user.row)),
+            crate::Team::of(team_id.clone(), team.map(|team| team.row))
+                .map(|team| (team, membership.filter(|_| !is_proxy_admin))),
+        ),
+        org: Named::of(org_id.clone(), org),
+        project: None,
+    };
     let identity = JwtIdentity {
         claims,
         is_proxy_admin,
         user_id,
-        user_email: user
-            .as_ref()
-            .and_then(|user| user.user_email.clone().filter(|text| !text.is_empty()))
-            .or(user_email),
+        user_email,
         team_id,
         org_id,
         end_user_id,
         agent_id: caller.agent_id,
         managed_agent: caller.agent,
-        rows: JwtRows {
-            user: user.map(|user| user.row),
-            team: team.map(|team| team.row),
-            membership: membership.filter(|_| !is_proxy_admin),
-            org,
-            end_user,
-        },
+        affiliation,
+        end_user,
     };
     Authorized { identity, grants }
 }
@@ -422,7 +462,7 @@ type JoinedTeam<R> = (
 );
 
 /// The team a fallback joined and the membership it loaded with it.
-fn joined<R: Rows>(found: Option<Joined<R>>) -> JoinedTeam<R> {
+fn to_joined_team<R: Rows>(found: Option<Joined<R>>) -> JoinedTeam<R> {
     match found {
         Some(joined) => (
             Some(joined.team.team_id.clone()),
@@ -433,17 +473,37 @@ fn joined<R: Rows>(found: Option<Joined<R>>) -> JoinedTeam<R> {
     }
 }
 
-/// The token the host finishes for an identity, or the identity itself for a proxy admin.
-async fn finished<H: AuthHost>(
+/// The identity, once the user's per-model budget allows the request. A proxy admin has none.
+async fn check_budget_and_finish<H: AuthHost>(
     host: &H,
     identity: JwtIdentity<H::Rows>,
 ) -> Result<JwtOutcome<H::Rows>, Error> {
-    if identity.is_proxy_admin {
-        return Ok(JwtOutcome::Admin(identity));
+    if !identity.is_proxy_admin {
+        let user = identity
+            .affiliation
+            .holder
+            .user()
+            .and_then(Named::as_stored);
+        let user_id = identity.user_id.as_deref();
+        user_model_budget(host, user, user_id, identity.team_id.as_deref()).await?;
     }
-    Ok(JwtOutcome::Finished(
-        host.finish_jwt(FinishedJwt::Identity(&identity)).await?,
-    ))
+    Ok(JwtOutcome::Jwt(identity))
+}
+
+/// Only a user row can hold a per-model budget, and only a user id names whose spend it caps.
+async fn user_model_budget<H: AuthHost>(
+    host: &H,
+    user: Option<&UserRow<H>>,
+    user_id: Option<&str>,
+    team_id: Option<&str>,
+) -> Result<(), Error> {
+    match (user, user_id) {
+        (Some(user), Some(user_id)) => {
+            host.check_jwt_user_model_budget(user, user_id, team_id)
+                .await
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The mapping for a claim no key was mapped to yet, written together with the other grants.
@@ -458,16 +518,16 @@ async fn register<H: AuthHost>(
     if identity.is_proxy_admin {
         commit::apply(host, grants).await?;
         mapping::remember_proxy_admin(host, pending, settings).await?;
-        return Ok(JwtOutcome::Admin(identity));
+        return Ok(JwtOutcome::Jwt(identity));
     }
-    let registration = mapping::registration(host, pending, &identity, settings).await?;
+    let registration = mapping::plan_registration(host, pending, &identity, settings).await?;
     let grants = grants.with(Grant::CreateKeyMapping(registration.clone()));
     let registered = match commit::apply(host, grants).await?.key_mapping {
-        Some(write) => mapping::registered(host, &registration, write, settings).await?,
+        Some(write) => mapping::load_registered_key(host, &registration, write, settings).await?,
         None => None,
     };
     let Some((mapped, minted)) = registered else {
-        return finished(host, identity).await;
+        return check_budget_and_finish(host, identity).await;
     };
     let jwt = MappedJwt {
         claims: identity.claims,
@@ -477,7 +537,11 @@ async fn register<H: AuthHost>(
             minted,
             org_id: identity.org_id,
         },
-        user: identity.rows.user,
+        user: identity
+            .affiliation
+            .holder
+            .into_user()
+            .and_then(Named::into_stored),
     };
     let falls_through_to_key_checks = (settings.config.auto_register_map_existing_key
         || pending.behavior == Behavior::LinkOnly)
@@ -485,10 +549,21 @@ async fn register<H: AuthHost>(
     if falls_through_to_key_checks {
         return Ok(JwtOutcome::MappedKey(mapped.key, jwt));
     }
-    Ok(JwtOutcome::Finished(
-        host.finish_jwt(FinishedJwt::AutoRegisteredKey(&jwt, &mapped.key.row))
-            .await?,
-    ))
+    let record = &mapped.key.record;
+    let project = project::read(host, record).await?;
+    let user = jwt.user.as_ref();
+    user_model_budget(
+        host,
+        user,
+        record.user_id.as_deref(),
+        record.team_id.as_deref(),
+    )
+    .await?;
+    Ok(JwtOutcome::AutoRegistered(AutoRegisteredJwt {
+        jwt,
+        key: mapped.key.row,
+        project: project.and_then(Named::into_stored),
+    }))
 }
 
 #[cfg(test)]
@@ -507,7 +582,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        AgentIdentityFailure, BudgetExceeded, ErrorType, KeyHash, PublicDenial, RbacDenial,
+        AgentIdentityFailure, BudgetExceeded, ErrorType, KeyHash, Model, PublicDenial, RbacDenial,
         TeamDenial, VerifyDenial,
         authn::{
             jwt::{MappedKey, NO_MAPPING_SENTINEL, PROXY_ADMIN_SENTINEL},
@@ -557,6 +632,7 @@ mod tests {
         JwtRequest {
             route,
             method: Some(&POST),
+            model: Model::Named(None),
             ..JwtRequest::default()
         }
     }
@@ -628,6 +704,7 @@ mod tests {
             settings,
             &policy(settings),
             provisioning,
+            None,
         )
         .await
     }
@@ -682,6 +759,28 @@ mod tests {
         assert_eq!(identity.user_id.as_deref(), Some("u1"));
         assert_eq!(identity.team_id.as_deref(), team_id);
         assert_eq!(calls(&host), expected_calls);
+    }
+
+    #[tokio::test]
+    async fn an_admin_header_team_the_host_declines_ends_the_call() {
+        let host = ScriptedHost {
+            teams: HashMap::from([("t1", Err(Error::NeedsPython))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(json!({"sub": "u1", "scope": "litellm_proxy_admin"}))
+        };
+        let settings = settings(JwtAuthSettings {
+            admin_allowed_routes: Box::new(["openai_routes".to_owned()]),
+            ..config()
+        });
+        let request = JwtRequest {
+            team_header: Some("t1"),
+            runs_inference_checks: true,
+            ..request(CHAT)
+        };
+        let denial = authorize_with(&host, request, &settings, PROVISIONED)
+            .await
+            .unwrap_err();
+        assert_eq!(denial, Error::NeedsPython);
     }
 
     #[tokio::test]
@@ -741,13 +840,52 @@ mod tests {
             (Some("t1"), false)
         );
         assert_eq!(
-            identity.rows,
-            JwtRows {
-                user: Some("u1".to_owned()),
-                team: Some("t1".to_owned()),
-                membership: Some("membership u1 t1".to_owned()),
-                ..JwtRows::default()
+            identity.affiliation,
+            Affiliation {
+                holder: Holder::Member {
+                    user: Named::Stored("u1".to_owned()),
+                    team: crate::Team::Row("t1".to_owned()),
+                    membership: Some("membership u1 t1".to_owned()),
+                },
+                org: None,
+                project: None,
             }
+        );
+        assert_eq!(calls(&host), expected_calls);
+    }
+
+    #[rstest]
+    #[case::team_member(true, &["managed_agent", "team t1", "resolve_user jwt-sub team=t1", "bind_team_member t1 canonical"])]
+    #[case::nonmember(false, &["managed_agent", "team t1", "resolve_user jwt-sub team=t1", "bind_team_member t1 canonical", "add_member canonical t1"])]
+    #[tokio::test]
+    async fn team_roster_uses_the_resolved_identity_before_provisioning(
+        #[case] already_member: bool,
+        #[case] expected_calls: &[&str],
+    ) {
+        let roster = if already_member {
+            vec!["canonical"]
+        } else {
+            vec!["jwt-sub"]
+        };
+        let host = ScriptedHost {
+            teams: HashMap::from([("t1", team_of("t1", &[]))]),
+            team_rosters: HashMap::from([("t1", roster)]),
+            users: HashMap::from([("jwt-sub", user("canonical", "internal_user", &["t1"]))]),
+            ..host(json!({"sub": "jwt-sub", "team": "t1"}))
+        };
+        let settings = settings(JwtAuthSettings {
+            team_id_jwt_field: Some("team".into()),
+            ..config()
+        });
+
+        let identity = authorize_with(&host, request(CHAT), &settings, PROVISIONED)
+            .await
+            .unwrap();
+
+        assert_eq!(identity.user_id.as_deref(), Some("canonical"));
+        assert_eq!(
+            identity.affiliation.holder.team(),
+            Some(&crate::Team::Row("t1 canonical".to_owned()))
         );
         assert_eq!(calls(&host), expected_calls);
     }
@@ -931,9 +1069,13 @@ mod tests {
                 "add_member u1 t2",
             ]
         );
-        assert_eq!(identity.rows.user.as_deref(), Some("u1+role+teams"));
         assert_eq!(
-            identity.rows.membership, None,
+            identity.affiliation.holder.user(),
+            Some(&Named::Stored("u1+role+teams".to_owned()))
+        );
+        assert_eq!(
+            identity.affiliation.holder.membership(),
+            None,
             "a proxy admin's identity carries no membership"
         );
     }
@@ -1061,6 +1203,107 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::delegated_user_role(
+        AgentMode::Delegated,
+        JwtAuthSettings {
+            enforce_rbac: true,
+            user_id_jwt_field: Some("sub".into()),
+            object_id_jwt_field: Some("oid".into()),
+            ..config()
+        },
+        json!({"iss": "https://idp", "sub": "human-1", "oid": "other-oid"}),
+        Ok(Some("u1")),
+    )]
+    #[case::delegated_missing_role_is_denied(
+        AgentMode::Delegated,
+        JwtAuthSettings {
+            enforce_rbac: true,
+            user_id_jwt_field: None,
+            ..config()
+        },
+        json!({"iss": "https://idp", "sub": "human-1"}),
+        Err(crate::RbacDenial::UnmatchedRole.into()),
+    )]
+    #[case::delegated_malformed_scope_is_denied(
+        AgentMode::Delegated,
+        JwtAuthSettings { enforce_rbac: true, ..config() },
+        json!({"iss": "https://idp", "sub": "human-1", "scope": 123}),
+        Err(crate::ClaimDenial::UnmappedScopeType { kind: "number" }.into()),
+    )]
+    #[case::autonomous_skips_human_rbac(
+        AgentMode::Autonomous,
+        JwtAuthSettings { enforce_rbac: true, ..config() },
+        json!({"iss": "https://idp", "sub": "app-1"}),
+        Ok(None),
+    )]
+    #[tokio::test]
+    async fn managed_agent_rbac_enforcement_follows_agent_mode(
+        #[case] mode: AgentMode,
+        #[case] jwt_config: JwtAuthSettings,
+        #[case] claims: Value,
+        #[case] expected: Result<Option<&str>, Error>,
+    ) {
+        let host = ScriptedHost {
+            managed: Some(agent(mode)),
+            delegated_team: Some("t5"),
+            teams: HashMap::from([("t5", team("t5"))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(claims)
+        };
+        let outcome =
+            authorize_with(&host, request(CHAT), &settings(jwt_config), PROVISIONED).await;
+        assert_eq!(
+            outcome.map(|identity| identity.user_id),
+            expected.map(|id| id.map(str::to_owned)),
+        );
+    }
+
+    fn eng_alias_for_team_t3() -> HashMap<&'static str, Result<AliasRead<String>, Error>> {
+        let aliased = Team {
+            team_id: "t3".to_owned(),
+            models: Some(Vec::new()),
+            row: "t3".to_owned(),
+            ..Team::default()
+        };
+        HashMap::from([("eng", Ok(AliasRead::Found(aliased)))])
+    }
+
+    #[rstest]
+    #[case::every_team_in_its_claims(
+        JwtAuthSettings { team_ids_jwt_field: Some("groups".into()), ..config() },
+        json!({"iss": "https://idp", "sub": "someone-else", "groups": ["t1", "t2"]}),
+        "delegated a1 team=t1 explicit=false allowed=t1,t2"
+    )]
+    #[case::the_team_its_alias_claim_resolves_to(
+        JwtAuthSettings { team_alias_jwt_field: Some("team_name".into()), ..config() },
+        json!({"iss": "https://idp", "sub": "someone-else", "team_name": "eng"}),
+        "delegated a1 team=t3 explicit=false allowed=t3"
+    )]
+    #[tokio::test]
+    async fn a_delegated_agent_may_only_act_for_the_teams_its_token_names(
+        #[case] config: JwtAuthSettings,
+        #[case] claims: Value,
+        #[case] expected: &str,
+    ) {
+        let host = ScriptedHost {
+            managed: Some(agent(AgentMode::Delegated)),
+            delegated_team: Some("t5"),
+            teams: HashMap::from([("t1", team("t1")), ("t2", team("t2")), ("t5", team("t5"))]),
+            aliases: eng_alias_for_team_t3(),
+            users: HashMap::from([("u1", user("u1", "proxy_admin", &[]))]),
+            ..host(claims)
+        };
+
+        let identity = authorize_with(&host, request(CHAT), &settings(config), PROVISIONED).await;
+
+        assert_eq!(team_id_of(&identity), Ok(Some("t5")));
+        let called = calls(&host)
+            .into_iter()
+            .find(|call| call.starts_with("delegated"));
+        assert_eq!(called.as_deref(), Some(expected));
+    }
+
     /// A managed agent's authentication is recorded only once the request is allowed. An agent a
     /// later check refuses is never recorded, and that check's denial wins over a failed recording.
     #[rstest]
@@ -1173,17 +1416,17 @@ mod tests {
     #[rstest]
     #[case::member_gets_the_rebound_id_and_its_row(
         json!({"sub": "u1"}),
-        Ok((Some("canonical"), Some("canonical")))
+        Ok((Some("canonical"), Some("canonical"), false))
     )]
     #[case::unknown_user(json!({"sub": "ghost"}), Err(JwtDenial::UserNotFound { user_id: "ghost".to_owned() }.into()))]
     #[case::unknown_admin_keeps_the_claim(
         json!({"sub": "ghost", "scope": "litellm_proxy_admin"}),
-        Ok((Some("ghost"), None))
+        Ok((Some("ghost"), None, true))
     )]
     #[tokio::test]
     async fn resolve_identity(
         #[case] claims: Value,
-        #[case] expected: Result<(Option<&str>, Option<&str>), Error>,
+        #[case] expected: Result<(Option<&str>, Option<&str>, bool), Error>,
     ) {
         let host = ScriptedHost {
             users: HashMap::from([("u1", user("canonical", "internal_user", &[]))]),
@@ -1199,8 +1442,12 @@ mod tests {
         )
         .await;
         assert_eq!(
-            identity.map(|identity| (identity.user_id, identity.user)),
-            expected.map(|(id, user)| (id.map(str::to_owned), user.map(str::to_owned)))
+            identity.map(|identity| (identity.user_id, identity.user, identity.is_proxy_admin)),
+            expected.map(|(id, user, admin)| (
+                id.map(str::to_owned),
+                user.map(str::to_owned),
+                admin
+            ))
         );
     }
 
@@ -1252,32 +1499,116 @@ mod tests {
         );
     }
 
+    const UNLISTED_ROUTE_UNDER_AN_ENDPOINT: &str = "/solver/solution/job-1";
+
+    #[rstest]
+    #[case::the_team_grants_the_endpoint(true, Ok(Some("t1")))]
+    #[case::the_team_grants_nothing(
+        false,
+        Err(JwtDenial::Team(TeamDenial::PassthroughRouteDenied {
+            route: UNLISTED_ROUTE_UNDER_AN_ENDPOINT.to_owned(),
+            denied_route: None,
+        }).into())
+    )]
     #[tokio::test]
-    async fn user_over_the_model_budget_is_denied_once_the_token_is_finished() {
-        let exceeded = BudgetExceeded {
+    async fn a_claimed_team_is_selected_by_its_grant_on_an_unlisted_pass_through_route(
+        #[case] granted: bool,
+        #[case] expected: Result<Option<&str>, Error>,
+    ) {
+        let grants = PassthroughGrants {
+            allowed: granted.then(|| RouteList::Valid(["/solver/solution".to_owned()].into())),
+            denied: None,
+        };
+        let host = ScriptedHost {
+            teams: HashMap::from([("t1", team_with("t1", grants))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(json!({"sub": "u1", "groups": ["t1"]}))
+        };
+        let settings = settings(JwtAuthSettings {
+            team_ids_jwt_field: Some("groups".into()),
+            ..config()
+        });
+        let forwarded = [UNLISTED_ROUTE_UNDER_AN_ENDPOINT.to_owned()];
+        let request = JwtRequest {
+            auth_enforced_pass_through: true,
+            forwarded_routes: ForwardedRoutes(&forwarded),
+            ..request(UNLISTED_ROUTE_UNDER_AN_ENDPOINT)
+        };
+
+        let identity = authorize_with(&host, request, &settings, None).await;
+
+        assert_eq!(team_id_of(&identity), expected.as_ref().map(|team| *team));
+    }
+
+    fn exceeded() -> BudgetExceeded {
+        BudgetExceeded {
             current_cost: 2.0,
             max_budget: 1.0,
             message: "Budget has been exceeded!".to_owned(),
             subject: None,
             entity_type: Some("user".to_owned()),
             entity_id: Some("u1".to_owned()),
-        };
+        }
+    }
+
+    #[rstest]
+    #[case::over_it(
+        json!({"sub": "u1"}),
+        "internal_user",
+        Some(exceeded()),
+        Err(Some(PublicDenial::BudgetExceeded(exceeded()))),
+        "jwt_user_model_budget u1 u1 -"
+    )]
+    #[case::within_it_for_the_claimed_team(
+        json!({"sub": "u1", "groups": ["t1"]}),
+        "internal_user",
+        None,
+        Ok(Some("u1")),
+        "jwt_user_model_budget u1 u1 t1"
+    )]
+    #[case::a_proxy_admin_is_not_asked(
+        json!({"sub": "u1"}),
+        "proxy_admin",
+        Some(exceeded()),
+        Ok(Some("u1")),
+        "resolve_user u1 team=-"
+    )]
+    #[case::a_jwt_without_a_user_is_not_asked(
+        json!({"groups": ["t1"]}),
+        "internal_user",
+        Some(exceeded()),
+        Ok(None),
+        "team t1"
+    )]
+    #[tokio::test]
+    async fn the_users_model_budget_is_the_last_step_before_the_identity(
+        #[case] claims: Value,
+        #[case] role: &str,
+        #[case] over_budget: Option<BudgetExceeded>,
+        #[case] expected: Result<Option<&str>, Option<PublicDenial>>,
+        #[case] last_call: &str,
+    ) {
         let host = ScriptedHost {
-            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
-            jwt_user_over_budget: Some(exceeded.clone()),
-            ..host(json!({"sub": "u1"}))
+            teams: HashMap::from([("t1", team("t1"))]),
+            users: HashMap::from([("u1", user("u1", role, &[]))]),
+            jwt_user_over_budget: over_budget,
+            ..host(claims)
         };
-        let Err(denial) = build_with(&host, CHAT, &settings(config())).await else {
-            panic!("expected the budget to deny");
-        };
-        assert_eq!(
-            denial.public(),
-            Some(PublicDenial::BudgetExceeded(exceeded))
-        );
-        assert_eq!(
-            calls(&host).last().map(String::as_str),
-            Some("finish identity")
-        );
+        let settings = settings(JwtAuthSettings {
+            team_ids_jwt_field: Some("groups".into()),
+            ..config()
+        });
+
+        let outcome = build_with(&host, CHAT, &settings).await;
+
+        let user_id = outcome
+            .map(|outcome| match outcome {
+                JwtOutcome::Jwt(identity) => identity.user_id,
+                other => panic!("expected the JWT's own identity, got {other:?}"),
+            })
+            .map_err(|denial| denial.public());
+        assert_eq!(user_id, expected.map(|id| id.map(str::to_owned)));
+        assert_eq!(calls(&host).last().map(String::as_str), Some(last_call));
     }
 
     async fn build_with(
@@ -1319,12 +1650,15 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn auto_register_maps_the_authorized_identity() {
+    /// A host that mints a key in project `p1`, owned by `owner` in team `kt`, for the JWT's `u1`.
+    fn auto_registering(over_budget: Option<BudgetExceeded>) -> (ScriptedHost, JwtSettings) {
         let minted = MappedKey {
             key: Keyed {
                 record: KeyRecord {
                     token: Some(KeyHash::new("minted")),
+                    user_id: Some("owner".to_owned()),
+                    team_id: Some("kt".to_owned()),
+                    project_id: Some("p1".to_owned()),
                     ..KeyRecord::default()
                 },
                 row: "minted row".to_owned(),
@@ -1334,6 +1668,7 @@ mod tests {
         let host = ScriptedHost {
             users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
             keys: HashMap::from([("minted", minted)]),
+            jwt_user_over_budget: over_budget,
             ..host(json!({"client_id": "app", "sub": "u1", "email": "u1@corp.com", "org": "o1"}))
         };
         let settings = JwtSettings {
@@ -1343,13 +1678,21 @@ mod tests {
             },
             ..mapping(UnregisteredJwtClientBehavior::AutoRegister)
         };
+        (host, settings)
+    }
+
+    #[tokio::test]
+    async fn auto_register_maps_the_authorized_identity() {
+        let (host, settings) = auto_registering(None);
+        let Ok(JwtOutcome::AutoRegistered(registered)) = build_with(&host, CHAT, &settings).await
+        else {
+            panic!("expected the auto-registered key");
+        };
         assert_eq!(
-            build_with(&host, CHAT, &settings).await,
-            Ok(JwtOutcome::Finished(
-                "finish auto_registered minted row".to_owned()
-            ))
+            (registered.key.as_str(), registered.project.as_deref()),
+            ("minted row", Some("project p1"))
         );
-        let jwt = host.finished_mapping.lock().unwrap().clone().unwrap();
+        let jwt = registered.jwt;
         assert_eq!(
             jwt.origin,
             KeyOrigin::AutoRegistered {
@@ -1371,8 +1714,25 @@ mod tests {
                 "create_mapping client_id=app existing=-",
                 "set jwt_key_mapping:client_id:app 300",
                 "key_by_hash minted",
-                "finish auto_registered minted row",
+                "project p1",
+                "jwt_user_model_budget u1 owner kt",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_registered_key_over_the_users_model_budget_is_denied_once_mapped() {
+        let (host, settings) = auto_registering(Some(exceeded()));
+
+        let outcome = build_with(&host, CHAT, &settings).await;
+
+        assert_eq!(
+            outcome.map_err(|denial| denial.public()),
+            Err(Some(PublicDenial::BudgetExceeded(exceeded())))
+        );
+        assert_eq!(
+            calls(&host).last().map(String::as_str),
+            Some("jwt_user_model_budget u1 owner kt")
         );
     }
 
@@ -1392,7 +1752,7 @@ mod tests {
         .await;
         assert!(matches!(
             outcome,
-            Ok(JwtOutcome::Admin(JwtIdentity {
+            Ok(JwtOutcome::Jwt(JwtIdentity {
                 is_proxy_admin: true,
                 ..
             }))
@@ -1580,6 +1940,36 @@ mod tests {
         json!({"roles": ["team-role"], "oid": "t1"})
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn verify_a_team_role_jwt_keeps_the_members_membership_without_the_team_row() {
+        let host = ScriptedHost {
+            users: HashMap::from([("u1", user("u1", "internal_user", &["t1"]))]),
+            ..host(json!({"sub": "u1", "team": "t1", "oid": "t1"}))
+        };
+        let settings = settings(JwtAuthSettings {
+            team_id_jwt_field: Some("team".into()),
+            object_id_jwt_field: Some("oid".into()),
+            ..config()
+        });
+
+        let identity = authorize_with(&host, request(CHAT), &settings, None)
+            .await
+            .unwrap_or_else(|error| panic!("{error:?} {:?}", calls(&host)));
+
+        assert_eq!(
+            (identity.team_id.as_deref(), identity.affiliation.holder),
+            (
+                Some("t1"),
+                Holder::Member {
+                    user: Named::Stored("u1".to_owned()),
+                    team: crate::Team::Unstored("t1".to_owned()),
+                    membership: Some("membership u1 t1".to_owned()),
+                }
+            )
+        );
+    }
+
     #[tokio::test]
     async fn a_jwt_is_verified_even_when_userinfo_is_enabled() {
         let host = host(json!({"sub": "u1", "scope": "litellm_proxy_admin"}));
@@ -1590,6 +1980,7 @@ mod tests {
             &request(CHAT),
             &settings,
             &policy(&settings),
+            None,
             None,
         )
         .await
@@ -1634,7 +2025,7 @@ mod tests {
             ..config()
         });
         let request = JwtRequest {
-            model: Some(model),
+            model: Model::Named(Some(model)),
             ..request(CHAT)
         };
         let identity = authorize_with(&host, request, &settings, None).await;
@@ -1785,19 +2176,13 @@ mod tests {
         #[case] team_id: Option<&str>,
         #[case] expected_calls: &[&str],
     ) {
-        let aliased = Team {
-            team_id: "t3".to_owned(),
-            models: Some(Vec::new()),
-            row: "t3".to_owned(),
-            ..Team::default()
-        };
         let host = ScriptedHost {
             teams: HashMap::from([
                 ("t1", team("t1")),
                 ("t2", team("t2")),
                 ("tdef", team("tdef")),
             ]),
-            aliases: HashMap::from([("eng", Ok(AliasRead::Found(aliased)))]),
+            aliases: eng_alias_for_team_t3(),
             users: HashMap::from([("u1", user("u1", "internal_user", &["t1"]))]),
             ..host(claims)
         };
@@ -1810,6 +2195,35 @@ mod tests {
             .unwrap();
         assert_eq!(identity.team_id.as_deref(), team_id);
         assert_eq!(calls(&host), expected_calls);
+    }
+
+    #[rstest]
+    #[case::is_a_team_the_header_may_name(json!({"sub": "u1", "team": "t2"}), Some("t2"))]
+    #[case::wins_over_a_team_alias_claim(
+        json!({"sub": "u1", "team": "t2", "team_name": "eng"}),
+        None
+    )]
+    #[tokio::test]
+    async fn a_singular_team_claim(#[case] claims: Value, #[case] header: Option<&'static str>) {
+        let host = ScriptedHost {
+            teams: HashMap::from([("t2", team("t2"))]),
+            aliases: eng_alias_for_team_t3(),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(claims)
+        };
+        let settings = settings(JwtAuthSettings {
+            team_id_jwt_field: Some("team".into()),
+            team_alias_jwt_field: Some("team_name".into()),
+            ..config()
+        });
+        let request = JwtRequest {
+            team_header: header,
+            ..request(CHAT)
+        };
+
+        let identity = authorize_with(&host, request, &settings, None).await;
+
+        assert_eq!(team_id_of(&identity), Ok(Some("t2")));
     }
 
     #[rstest]
@@ -1962,13 +2376,15 @@ mod tests {
             (Some("o1"), Some("e1"))
         );
         assert_eq!(
-            identity.rows,
-            JwtRows {
-                user: Some("u1".to_owned()),
-                org: Some("org o1".to_owned()),
-                end_user: Some("end-user e1".to_owned()),
-                ..JwtRows::default()
-            }
+            (identity.affiliation, identity.end_user),
+            (
+                Affiliation {
+                    holder: Holder::User(Named::Stored("u1".to_owned())),
+                    org: Some(Named::Stored("org o1".to_owned())),
+                    project: None,
+                },
+                Some("end-user e1".to_owned())
+            )
         );
         assert_eq!(
             calls(&host),
@@ -1979,5 +2395,102 @@ mod tests {
                 "end_user e1",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn opaque_token_with_audience_override_skips_userinfo_and_fails_closed() {
+        let host = host(json!({"sub": "u1", "scope": "litellm_proxy_admin"}));
+        let settings = settings(config());
+        let override_aud = vec!["api://att-billing-mcp".to_owned()];
+        let denial = super::authorize_jwt(
+            &host,
+            &Token::new("opaque-token"),
+            &request(CHAT),
+            &settings,
+            &policy(&settings),
+            None,
+            Some(&override_aud),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            denial,
+            Error::Jwt(JwtDenial::Verify(VerifyDenial::Malformed(_)))
+        ));
+        assert_eq!(host.calls(), [] as [&str; 0]);
+    }
+
+    #[rstest]
+    #[case::matching_override_authorizes(
+        vec!["api://att-billing-mcp".to_owned()],
+        true
+    )]
+    #[case::empty_override_rejects_audience(vec![], false)]
+    #[case::wrong_override_rejects_audience(
+        vec!["api://other-mcp".to_owned()],
+        false
+    )]
+    #[tokio::test]
+    async fn audience_override_enforces_signed_jwt_audience_in_pipeline(
+        #[case] audience_override: Vec<String>,
+        #[case] expect_ok: bool,
+    ) {
+        use crate::error::TokenError;
+
+        const JWKS_URL: &str = "https://idp/jwks";
+
+        let (signed_jwt, jwks) = crate::authn::jwt::test_rs256_token_and_jwks(
+            "k1",
+            json!({
+                "sub": "u1",
+                "iss": "https://idp",
+                "aud": "api://att-billing-mcp",
+                "scope": "litellm_proxy_admin",
+                "exp": 4_102_444_800_i64,
+            }),
+        );
+
+        let host = ScriptedHost {
+            fetched: std::collections::HashMap::from([(JWKS_URL.to_owned(), Some(jwks))]),
+            ..ScriptedHost::default()
+        };
+        let settings = JwtSettings {
+            public_key_urls: vec![JWKS_URL.to_owned()],
+            ..settings(JwtAuthSettings {
+                user_id_jwt_field: Some("sub".into()),
+                ..JwtAuthSettings::default()
+            })
+        };
+
+        let result = super::authorize_jwt(
+            &host,
+            &Token::new(signed_jwt),
+            &request("/key/info"),
+            &settings,
+            &policy(&settings),
+            None,
+            Some(&audience_override),
+        )
+        .await;
+
+        if expect_ok {
+            assert!(result.is_ok(), "expected Ok, got {result:?}");
+        } else {
+            let denial = result.unwrap_err();
+            assert!(
+                matches!(
+                    denial,
+                    Error::Jwt(JwtDenial::Verify(VerifyDenial::Invalid(
+                        TokenError::WrongAudience
+                    )))
+                ),
+                "expected WrongAudience, got {denial:?}"
+            );
+            assert!(
+                !host.calls().iter().any(|c| c.starts_with("resolve_user")),
+                "identity lookups must not run on audience denial: {:?}",
+                host.calls()
+            );
+        }
     }
 }
