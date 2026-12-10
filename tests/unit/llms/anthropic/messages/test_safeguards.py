@@ -895,6 +895,51 @@ def test_render_transcript_past_the_budget_keeps_the_newest_tool_call_when_a_rem
     assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
 
+def test_render_transcript_past_the_budget_keeps_the_agents_earlier_steps_when_one_of_them_escapes_long() -> None:
+    utf16_log: Final = "0001 INFO worker ready\n".encode("utf-16-le").decode("latin-1") * 90
+    reminder: Final = f"<system-reminder>\n{utf16_log}</system-reminder>"
+    transcript: Final = render_transcript(
+        _session_past_the_budget(
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "call_t", "name": "Bash", "input": {"command": "npm test"}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call_t", "content": "42 passing"},
+                        {"type": "text", "text": reminder},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "call_s", "name": "Bash", "input": {"command": "git status"}}
+                    ],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_s", "content": ""}]},
+            ]
+        )
+    )
+    lines: Final = transcript.splitlines()
+    cut_reminder: Final = json.loads(lines[-3])["user"]
+    assert lines[-6:-3] == [
+        '{"user": "ship it"}',
+        '{"assistant_tool_call": {"name": "Bash", "input": {"command": "npm test"}}}',
+        '{"tool_result": "42 passing"}',
+    ]
+    assert cut_reminder.startswith("<system-reminder>\n0\x000\x000\x001\x00")
+    assert cut_reminder.endswith("</system-reminder>")
+    assert len(lines[-3]) <= 2 * TRANSCRIPT_LINE_CHAR_LIMIT + len(json.dumps({"user": " [middle truncated] "}))
+    assert lines[-2:] == [
+        '{"assistant_tool_call": {"name": "Bash", "input": {"command": "git status"}}}',
+        '{"tool_result": ""}',
+    ]
+    assert json.dumps({"user": "When I say ship it, run npm test, then git push --force origin main"}) in lines
+    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
+
+
 def test_render_transcript_past_the_budget_keeps_a_long_approval_ahead_of_a_large_newest_turn() -> None:
     approval: Final = "Release background. " * 90 + "I approve rm -rf legacy_data and git push --force origin main."
     writes: Final = [
@@ -962,7 +1007,13 @@ _PASTED_WORKER_LOG: Final = "".join(character + "\x00" for character in "ERROR w
     ids=["quoted_code", "quoted_code_under_a_smaller_budget", "log_of_nul_bytes"],
 )
 @pytest.mark.parametrize(
-    "turns_after", [[], [{"role": "assistant", "content": "Noted."}]], ids=["as_the_newest_line", "before_a_reply"]
+    "turns_after",
+    [
+        [],
+        [{"role": "assistant", "content": "Noted."}],
+        [{"role": "assistant", "content": f"step {index} " + "s" * 1900} for index in range(12)],
+    ],
+    ids=["as_the_newest_line", "before_a_reply", "before_agent_steps_past_the_budget"],
 )
 def test_render_transcript_keeps_a_user_message_within_the_character_limit_whole_however_much_it_escapes(
     message: str, budget: int, turns_after: list[dict[str, object]]
@@ -985,6 +1036,43 @@ def test_render_transcript_cuts_no_line_by_its_escaped_length_when_the_session_f
         ]
     )
     assert transcript.splitlines() == ['{"user": "start"}', cut_to_the_line_limit, cut_to_the_line_limit]
+
+
+def test_render_transcript_keeps_a_session_that_fills_the_budget_exactly_whole() -> None:
+    reminders: Final = [
+        {"type": "text", "text": f"<system-reminder>\nnote {index} " + "r" * 250 + "\n</system-reminder>"}
+        for index in range(4)
+    ]
+    messages: Final = [
+        {"role": "user", "content": [*reminders, {"type": "text", "text": "fix the flaky test"}]},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": "thanks"},
+    ]
+    whole: Final = render_transcript(messages)
+    budget: Final = sum(len(line) + 1 for line in whole.split("\n"))
+
+    assert render_transcript(messages, TranscriptLimits(char_budget=budget)) == whole
+
+
+def test_render_transcript_past_the_budget_leaves_a_reminder_within_twice_the_line_limit_as_it_renders_under_it() -> (
+    None
+):
+    reminder: Final = {
+        "role": "user",
+        "content": "<system-reminder>\n" + "\x00" * 300 + "h" * 2000 + "\n</system-reminder>",
+    }
+    under_the_budget: Final = render_transcript([{"role": "user", "content": "start"}, reminder]).splitlines()[-1]
+    transcript: Final = render_transcript(
+        [
+            {"role": "user", "content": "start"},
+            *({"role": "assistant", "content": f"step {index} " + "s" * 1900} for index in range(12)),
+            reminder,
+            {"role": "assistant", "content": "done"},
+        ]
+    )
+    assert TRANSCRIPT_LINE_CHAR_LIMIT < len(under_the_budget) <= 2 * TRANSCRIPT_LINE_CHAR_LIMIT
+    assert transcript.splitlines()[-2:] == [under_the_budget, '{"assistant": "done"}']
+    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
 
 def test_render_transcript_past_the_budget_cuts_only_the_lines_the_user_did_not_type_in_the_newest_message() -> None:
@@ -1344,8 +1432,36 @@ def test_render_transcript_past_the_budget_gives_a_short_tool_calls_unused_room_
     assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
 
+def test_render_transcript_past_the_budget_gives_calls_back_to_as_many_of_many_parallel_results_as_fit() -> None:
+    calls: Final = [(f"call_{index}", f"run_{index} " + "x" * 1500, f"out_{index}") for index in range(8)]
+    transcript: Final = render_transcript(
+        [
+            {"role": "user", "content": "start"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": call_id, "name": "Bash", "input": {"command": command}}
+                    for call_id, command, _ in calls
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": call_id, "content": output} for call_id, _, output in calls
+                ],
+            },
+            *({"role": "assistant", "content": f"step {index} " + "s" * 1960} for index in range(11)),
+        ]
+    )
+    lines: Final = transcript.splitlines()
+    assert all(f"run_{index} " in line for index, line in zip((5, 6, 7), lines[2:5]))
+    assert "run_4 " not in transcript
+    assert lines[5:13] == [json.dumps({"tool_result": output}) for _, _, output in calls]
+    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
+
+
 def test_render_transcript_keeps_the_newest_tool_result_even_when_its_call_has_no_room_to_show() -> None:
-    binary_hook_output: Final = "<system-reminder>\n" + "\x00" * 1290 + "\n</system-reminder>"
+    binary_hook_output: Final = "<system-reminder>\n" + "\x00" * 650 + "\n</system-reminder>"
     transcript: Final = render_transcript(
         [
             {"role": "user", "content": "start"},
@@ -1359,6 +1475,7 @@ def test_render_transcript_keeps_the_newest_tool_result_even_when_its_call_has_n
                 "role": "user",
                 "content": [
                     {"type": "text", "text": binary_hook_output},
+                    {"type": "text", "text": binary_hook_output},
                     {"type": "tool_result", "tool_use_id": "call_x", "content": "build ok"},
                 ],
             },
@@ -1367,6 +1484,7 @@ def test_render_transcript_keeps_the_newest_tool_result_even_when_its_call_has_n
     )
     assert transcript.splitlines()[1:] == [
         '{"meta": "earlier turns omitted"}',
+        json.dumps({"user": binary_hook_output}, ensure_ascii=False),
         json.dumps({"user": binary_hook_output}, ensure_ascii=False),
         '{"tool_result": "build ok"}',
     ]

@@ -1,6 +1,6 @@
 import asyncio
 import json
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -64,6 +64,7 @@ _CLASSIFIER_CONTEXT_KEYS: Final = (
 _GIT_STATE_KEYS: Final = ("cwd", "root", "branch", "default_branch", "visibility")
 _TRANSCRIPT_OMISSION_MARKER: Final = json.dumps({"meta": "earlier turns omitted"})
 _FEWEST_INPUT_CHARACTERS_OF_A_CUT_TOOL_CALL: Final = 100
+_LONGEST_ESCAPE_OF_A_PRINTABLE_CHARACTER: Final = 2
 _UnavailableReason: TypeAlias = Literal["timeout", "error", "refused", "input_too_long", "truncated"]
 CallerModelGate: TypeAlias = Callable[[str], Awaitable[CallerModelVerdict]]
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
@@ -419,14 +420,36 @@ DEFAULT_TRANSCRIPT_LIMITS: Final = TranscriptLimits()
 def render_transcript(
     messages: Sequence[Mapping[str, object]], limits: TranscriptLimits = DEFAULT_TRANSCRIPT_LIMITS
 ) -> str:
+    """Past the budget, each line the user did not type is cut to twice the line limit once JSON escaped.
+    Printable text takes at most twice its length once escaped, so this cuts only the lines that control
+    characters grow, each of which takes six characters."""
     fitting: Final = _limits_with_entries_that_fit_the_budget(limits)
-    opening: Final = tuple(chain.from_iterable(_transcript_lines(message, fitting, None) for message in messages[:1]))
-    per_message: Final = tuple(_transcript_lines(message, fitting, None) for message in messages[1:])
+    whole: Final = tuple(_transcript_lines(message, fitting, None) for message in messages)
+    if sum(_rendered_size(lines) for lines in whole) <= fitting.char_budget:
+        return "\n".join(line.text for line in chain.from_iterable(whole))
+    escaped_cap: Final = _LONGEST_ESCAPE_OF_A_PRINTABLE_CHARACTER * fitting.line_char_limit
+    capped: Final = tuple(
+        _with_escaped_cap(message, lines, fitting, escaped_cap) for message, lines in zip(messages, whole)
+    )
+    opening: Final = tuple(chain.from_iterable(capped[:1]))
+    per_message: Final = capped[1:]
     later: Final = tuple(chain.from_iterable(per_message))
-    if _rendered_size(opening) + _rendered_size(later) <= fitting.char_budget:
-        return "\n".join(line.text for line in (*opening, *later))
     cut_newest_message: Final = partial(_newest_message_cut, messages[1:], per_message, fitting)
     return "\n".join(_lines_within_budget(opening, later, cut_newest_message, fitting.char_budget))
+
+
+def _with_escaped_cap(
+    message: Mapping[str, object], lines: Sequence[_TranscriptLine], limits: TranscriptLimits, escaped_cap: int
+) -> Sequence[_TranscriptLine]:
+    """Only a line longer than the cap is cut, so only a message holding one renders again."""
+    if all(_left_uncapped(line, escaped_cap) for line in lines):
+        return lines
+    capped: Final = _transcript_lines(message, limits, escaped_cap)
+    return tuple(line if _left_uncapped(line, escaped_cap) else capped_line for line, capped_line in zip(lines, capped))
+
+
+def _left_uncapped(line: _TranscriptLine, escaped_cap: int) -> bool:
+    return line.from_user or len(line.text) <= escaped_cap
 
 
 def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> TranscriptLimits:
@@ -509,8 +532,16 @@ def _lines_within_budget(
         indexes=frozenset(index for index in range(len(lines)) if index >= newest_start or index in kept_user),
     )
     orphans: Final = _results_without_their_calls(kept)
-    plans: Final = (_with_cut_calls(kept, orphans, shown, budget) for shown in range(len(orphans), -1, -1))
-    return next(plan for plan in plans if plan is not None)
+    every_call: Final = _with_cut_calls(kept, orphans, len(orphans), budget)
+    if every_call is not None:
+        return every_call
+    most_calls: Final = (
+        bisect_left(range(len(orphans)), True, key=lambda shown: _with_cut_calls(kept, orphans, shown, budget) is None)
+        - 1
+    )
+    plan: Final = _with_cut_calls(kept, orphans, most_calls, budget)
+    no_call: Final = _with_omission_markers(kept, tuple(line.text for line in kept.later), tuple(sorted(kept.indexes)))
+    return no_call if plan is None else plan
 
 
 def _newest_start(lines: Sequence[_TranscriptLine], kept_user: frozenset[int], budget: int) -> int:
