@@ -46,6 +46,7 @@ import MCPSemanticFilterSettings from "@/components/Settings/AdminSettings/MCPSe
 import MCPToolSearchSettings from "@/components/Settings/AdminSettings/MCPToolSearchSettings/MCPToolSearchSettings";
 import MCPNetworkSettings from "./MCPNetworkSettings";
 import MCPDiscovery from "./mcp_discovery";
+import { ConnectArtifactsMcp } from "@/components/mcp_tools/ConnectArtifactsMcp";
 import { ByokCredentialModal } from "@/components/mcp_tools/ByokCredentialModal";
 import { uiHref } from "@/utils/uiHref";
 import { cn } from "@/lib/cva.config";
@@ -411,6 +412,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           </PageHeaderTitle>
           <PageHeaderDescription>{t("mcpServers.servers.header.subtitle")}</PageHeaderDescription>
           <PageHeaderControls className="flex-wrap">
+            <ConnectArtifactsMcp />
             <Link href={uiHref("connect")} className={cn(buttonVariants({ variant: "outline" }), "shrink-0")}>
               <Plug />
               {t("mcpServers.servers.header.myConnections")}

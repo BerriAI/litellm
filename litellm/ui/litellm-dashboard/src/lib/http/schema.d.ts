@@ -55119,6 +55119,11 @@ export interface components {
         UiDiscoveryEndpoints: {
             /** Admin Ui Disabled */
             admin_ui_disabled: boolean;
+            /**
+             * Artifacts Enabled
+             * @default false
+             */
+            artifacts_enabled: boolean;
             /** Auto Redirect To Sso */
             auto_redirect_to_sso: boolean;
             /**

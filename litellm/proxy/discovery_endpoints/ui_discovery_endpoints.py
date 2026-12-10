@@ -4,6 +4,7 @@ from typing import Final
 
 from fastapi import APIRouter, Request, Response
 
+from litellm.proxy.artifacts.service import load_artifact_settings
 from litellm.proxy.auth.user_api_key_auth import has_iap_jwt
 from litellm.proxy.common_utils.claude_code_marketplace_auth import marketplace_auth_required
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
@@ -60,6 +61,7 @@ async def get_ui_config(request: Request, response: Response) -> UiDiscoveryEndp
         is_control_plane=is_control_plane,
         workers=proxy_config.worker_registry if is_control_plane else [],
         mcp_stdio_enabled=is_mcp_stdio_enabled(),
+        artifacts_enabled=load_artifact_settings(settings) is not None,
         use_si_terminology=use_si_terminology,
         claude_code_marketplace_auth_required=marketplace_auth_required(),
     )

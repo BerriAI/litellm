@@ -553,3 +553,23 @@ def test_ui_config_reports_whether_the_marketplace_requires_a_key_as_the_marketp
 
     assert response.status_code == 200
     assert response.json()["claude_code_marketplace_auth_required"] is expected
+
+
+@pytest.mark.parametrize(
+    ("settings", "enabled"),
+    [
+        ({}, False),
+        ({"artifacts_enabled": True}, True),
+        ({"artifacts_enabled": True, "artifact_settings": "invalid"}, False),
+    ],
+)
+def test_artifact_connection_uses_the_effective_gateway_settings(
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, object], enabled: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    app: Final = FastAPI()
+    app.include_router(router)
+    response: Final = TestClient(app).get("/.well-known/litellm-ui-config")
+    assert response.json()["artifacts_enabled"] is enabled

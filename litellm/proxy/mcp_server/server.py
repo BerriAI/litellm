@@ -2688,6 +2688,16 @@ if MCP_AVAILABLE:
                 oauth2_headers,
                 raw_headers,
             ) = await extract_mcp_auth_context(scope, path)
+            if (
+                path.rstrip("/") == "/mcp"
+                and StarletteRequest(scope).query_params.get("tools") == "artifacts"
+                and not _mcp_proxy_mode.get()
+            ):
+                from litellm.proxy.mcp_server.artifact_transport import serve_artifacts
+
+                reject_disallowed_mcp_client(StarletteRequest(scope).headers, user_api_key_auth)
+                await serve_artifacts(scope, receive, send, user_api_key_auth, mcp_servers, raw_headers)
+                return
             admit_mcp_request(scope, user_api_key_auth, mcp_servers)
             body: Final = await peek.body() if peek is not None else b""
             initialize_envelope: Final = _initialize_envelope(body)

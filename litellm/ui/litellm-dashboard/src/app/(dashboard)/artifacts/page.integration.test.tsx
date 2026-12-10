@@ -67,6 +67,7 @@ const respond = async (request: Request): Promise<Response> => {
     path: `${url.pathname}${url.search}`,
     body: text ? JSON.parse(text) : undefined,
   });
+  if (url.pathname === "/.well-known/litellm-ui-config") return json({ artifacts_enabled: !artifactsOff });
   if (url.pathname === "/user/filter/ui") {
     if (userSearchRefusal) return json({ detail: { error: userSearchRefusal } }, 403);
     const search = (url.searchParams.get("search") ?? "").toLowerCase();
@@ -118,6 +119,15 @@ describe("Artifacts page", () => {
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
   });
 
+  it("shows the Artifacts MCP endpoint before a client is connected", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Connect Artifacts MCP" }));
+    const connection = within(screen.getByRole("dialog", { name: "Connect Artifacts MCP" }));
+    expect(connection.getByText(`${window.location.origin}/mcp?tools=artifacts`)).toBeInTheDocument();
+    expect(connection.getByText("litellm_publish_artifact")).toBeInTheDocument();
+  });
+
   it("says artifacts are off when the gateway has none configured, after asking once", async () => {
     artifactsOff = true;
 
@@ -130,7 +140,8 @@ describe("Artifacts page", () => {
     );
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list"]);
+    expect(requests("GET").filter((request) => request.path === "/artifact/list")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Connect Artifacts MCP" })).not.toBeInTheDocument();
   });
 
   it("finds a title on an unloaded page without requiring Load more", async () => {
@@ -256,7 +267,11 @@ describe("Artifacts page", () => {
 
     expect(await screen.findByText("Older plan")).toBeInTheDocument();
     expect(screen.getByText("Roadmap")).toBeInTheDocument();
-    expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list", "/artifact/list?offset=2"]);
+    expect(
+      requests("GET")
+        .map((request) => request.path)
+        .filter((path) => path.startsWith("/artifact/list")),
+    ).toEqual(["/artifact/list", "/artifact/list?offset=2"]);
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
   });
 });

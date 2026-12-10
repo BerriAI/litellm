@@ -6,6 +6,7 @@ import { FileCode2 } from "lucide-react";
 import React, { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { ConnectArtifactsMcp } from "@/components/mcp_tools/ConnectArtifactsMcp";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
 import {
   Artifact,
@@ -98,7 +99,7 @@ export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
   return (
     <>
       <PageContent>
-        <PageHeader>
+        <PageHeader aside={enabled ? <ConnectArtifactsMcp /> : undefined}>
           <PageHeaderTitle>
             <FileCode2 />
             {t("artifacts.view.title")}

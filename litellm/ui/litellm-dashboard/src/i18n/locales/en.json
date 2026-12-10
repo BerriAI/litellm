@@ -1983,6 +1983,13 @@
       "title": "Artifacts",
       "intro": "Pages your agents published through the gateway. You see your own artifacts and the ones shared with you (admins see all).",
       "quickStart": "Artifacts quick start",
+      "connect": {
+        "title": "Connect Artifacts MCP",
+        "instructions": "Add this URL to your MCP client as a Streamable HTTP server. Use your LiteLLM virtual key as the bearer token.",
+        "serverUrl": "Server URL",
+        "copy": "Copy server URL",
+        "firstArtifact": "After connecting, open the tool list in your client to see what your key can use. To publish your first artifact, ask your agent to create a private HTML page and give you the link."
+      },
       "loadMore": "Load more",
       "toasts": {
         "shared": "Updated sharing for {{name}}",

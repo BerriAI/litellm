@@ -1949,6 +1949,13 @@
       "title": "制品",
       "intro": "你的智能体通过网关发布的页面。你可以看到自己的制品以及与你共享的制品（管理员可查看全部）。",
       "quickStart": "制品快速入门",
+      "connect": {
+        "title": "连接制品 MCP",
+        "instructions": "在 MCP 客户端中将此地址添加为可流式传输的 HTTP 服务器，并使用你的 LiteLLM 虚拟密钥作为 Bearer 令牌。",
+        "serverUrl": "服务器地址",
+        "copy": "复制服务器地址",
+        "firstArtifact": "连接后，打开客户端的工具列表，查看你的密钥可使用的工具。要发布第一个制品，请让智能体创建一个私有 HTML 页面并返回链接。"
+      },
       "loadMore": "加载更多",
       "toasts": {
         "shared": "已更新 {{name}} 的共享设置",
