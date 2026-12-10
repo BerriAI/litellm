@@ -40,6 +40,7 @@ impl PythonCaller {
         self.stream_boundary(Suspension::StreamChunk(chunk)).await
     }
 
+    #[cfg(unix)]
     /// Hands the caller the socket the rest of the stream is written to, and waits until the
     /// caller has read it to its end or closed it.
     pub(crate) async fn pipe_stream(&self, socket: Py<PyAny>) -> PythonResult {

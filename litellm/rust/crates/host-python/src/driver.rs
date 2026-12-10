@@ -20,14 +20,18 @@ use litellm_host::{
 };
 
 use std::ops::ControlFlow;
+#[cfg(unix)]
 use std::os::fd::IntoRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
 use crate::PythonHostCalls;
 use crate::caller::{PythonCaller, PythonResult, Yielded};
 use crate::handle::{Execution, ExecutionBody, ExecutionStep, StepTypes};
 use crate::hooks::{HookStep, PythonCallEvent, PythonCallHooks};
-use crate::rust::{PipeOutput, RustMachine, RustPoll};
+#[cfg(unix)]
+use crate::rust::PipeOutput;
+use crate::rust::{RustMachine, RustPoll};
 use crate::{Error, InvokeError, PythonBinding};
 
 type ProtocolOf<H> = <H as PythonBinding>::Protocol;
@@ -115,11 +119,13 @@ enum Setup<E> {
 
 /// The chunks a pipe wrote, handed to the stream hooks once: when the caller resumes the call
 /// at the pipe's end, or when the call is dropped mid-pipe so abandoned-stream usage counts them.
+#[cfg(unix)]
 struct PipedChunks<H: PythonBinding, L: PythonCallHooks> {
     parts: SharedParts<H, L>,
     output: PipeOutput<ChunkOf<H>>,
 }
 
+#[cfg(unix)]
 impl<H: PythonBinding, L: PythonCallHooks> PipedChunks<H, L> {
     /// Whether the reader went away before the pipe ended.
     fn observe(&self) -> PyResult<bool> {
@@ -136,6 +142,7 @@ impl<H: PythonBinding, L: PythonCallHooks> PipedChunks<H, L> {
     }
 }
 
+#[cfg(unix)]
 impl<H: PythonBinding, L: PythonCallHooks> Drop for PipedChunks<H, L> {
     fn drop(&mut self) {
         if let Err(error) = self.observe() {
@@ -394,6 +401,7 @@ where
             HostRequest::Stream(StreamDelivery::Chunk(chunk, reply)) => {
                 let flow = self.deliver_chunk(chunk).await?;
                 reply.send(flow);
+                #[cfg(unix)]
                 if flow.is_continue() && self.pipes() {
                     self.pipe().await?;
                 }
@@ -426,10 +434,12 @@ where
         Ok(flow)
     }
 
+    #[cfg(unix)]
     fn pipes(&self) -> bool {
         self.rust.asynchronous() && !self.detached && self.parts().binding.chunk_bytes().is_some()
     }
 
+    #[cfg(unix)]
     /// Lets the Rust runtime write the chunks that follow to a socket the caller reads, so the
     /// call resumes once per stretch of chunks instead of once per chunk. The stream hooks see
     /// the written chunks when the caller resumes the call at the stretch's end.
@@ -467,6 +477,7 @@ where
         interrupted.map_or(Ok(()), |error| Err(InvokeError::Python(error)))
     }
 
+    #[cfg(unix)]
     /// The caller stopped reading the socket. A cancellation of a stream with no detached drain
     /// interrupts the call; anything else detaches it and lets the machine finish.
     fn end_pipe_early(&mut self, error: PyErr) -> Option<PyErr> {

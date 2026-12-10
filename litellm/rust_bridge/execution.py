@@ -56,7 +56,7 @@ def _headers(head: object) -> Mapping[str, object]:
 
 
 _PIPE_READ_SIZE: Final = 1 << 18
-_FRAME_ENDS: Final = (b"\n\n", b"\r\n\r\n")
+_FRAME_ENDS: Final = (b"\n\n", b"\r\n\r\n", b"\r\r")
 
 
 def _whole_frames_end(buffered: bytes) -> int:
