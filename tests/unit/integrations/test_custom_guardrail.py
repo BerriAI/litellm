@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from litellm.caching import DualCache
 from litellm.integrations.custom_guardrail import (
     DEFAULT_ADVISORY_MESSAGE,
     CustomGuardrail,
@@ -24,6 +25,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import CallTypes, UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks, LoggingOnlyScope, Mode
 from litellm.types.utils import (
+    CallTypesLiteral,
     Choices,
     GenericGuardrailAPIInputs,
     GuardrailTracingDetail,
@@ -2774,19 +2776,29 @@ def _untimed(entries: list[dict[str, object]]) -> list[dict[str, object]]:
 
 
 class _TagMapEnforcer(CustomGuardrail):
-    """A second tag-map guardrail. Its apply_guardrail records with no event, its pre_call hook with one."""
-
     def __init__(self) -> None:
         super().__init__(
             guardrail_name="tag-map-enforcer", event_hook=Mode(tags={"enforce": "pre_call"}, default="logging_only")
         )
 
     @log_guardrail_information
-    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: "LiteLLMLoggingObj | None" = None,
+    ) -> GenericGuardrailAPIInputs:
         return inputs
 
     @log_guardrail_information
-    async def async_pre_call_hook(self, data: dict, **kwargs):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: CallTypesLiteral,
+    ) -> dict[str, object]:
         return data
 
 
@@ -2797,18 +2809,24 @@ def _checked_through_apply_guardrail(enforcer: _TagMapEnforcer, request_data: di
 
 
 def _checked_through_pre_call_hook(enforcer: _TagMapEnforcer, request_data: dict[str, object]) -> Awaitable[object]:
-    return enforcer.async_pre_call_hook(data=request_data)
+    return enforcer.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=request_data, call_type="acompletion"
+    )
 
 
 class _TagMapObserverWithAGuardedCall(CustomGuardrail):
-    """Its scan makes a call of its own that another guardrail checks, like a judge whose model call is guarded."""
-
     def __init__(self, guarded_call: Callable[[], Awaitable[object]]) -> None:
         super().__init__(guardrail_name="observer-with-a-guarded-call", event_hook=Mode(tags={"audit": "logging_only"}))
         self.guarded_call = guarded_call
 
     @log_guardrail_information
-    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: "LiteLLMLoggingObj | None" = None,
+    ) -> GenericGuardrailAPIInputs:
         await self.guarded_call()
         return inputs
 
