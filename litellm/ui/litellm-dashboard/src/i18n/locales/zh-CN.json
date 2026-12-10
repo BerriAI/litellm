@@ -1,4 +1,120 @@
 {
+  "conversationChat": {
+    "messages": "对话消息",
+    "emptyThread": "发送消息以开始对话。",
+    "you": "你",
+    "assistant": "助手",
+    "readOnly": "此智能体已不可用。你仍可查看此对话。",
+    "message": "消息",
+    "writeMessage": "输入消息",
+    "agent": "A2A 智能体",
+    "turnModel": "本轮使用的模型",
+    "tools": "工具",
+    "toolRunning": "运行中",
+    "toolDone": "已完成",
+    "toolFailed": "失败",
+    "scrollToBottom": "滚动到最新消息",
+    "toolsUsed": "已使用 {{count}} 个工具",
+    "stop": "停止",
+    "send": "发送",
+    "saved": "已保存的对话",
+    "new": "新建对话",
+    "loadMore": "加载更多",
+    "title": "对话标题",
+    "save": "保存",
+    "cancel": "取消",
+    "rename": "重命名",
+    "delete": "删除",
+    "deleteTitle": "删除此对话？",
+    "deleteDescription": "此操作会永久删除已保存的消息。",
+    "welcome": "有什么可以帮你？",
+    "chooseBackend": "请选择模型或 A2A 智能体以开始对话。对话开始后无法切换智能体。",
+    "renewalPrompt": "起草续约沟通内容",
+    "meetingPrompt": "准备客户会议",
+    "nextStepsPrompt": "总结后续步骤",
+    "draft": "消息草稿",
+    "draftPlaceholder": "输入问题或选择提示",
+    "backend": "对话后端",
+    "noBackends": "没有可用的模型或智能体",
+    "models": "模型",
+    "agents": "A2A 智能体",
+    "start": "开始对话"
+  },
+  "lensCollection": {
+    "messageContent": "包含提示与回复",
+    "headline": "了解 Token 都用在了哪里",
+    "copy": "了解公司在代码审查和客户支持等任务上的花费。使用真实请求测试更便宜的模型并构建防护规则。",
+    "askAdmin": "请联系网关管理员连接 Lens。",
+    "check": "检查连接",
+    "unreachable": "无法连接到 Lens。请检查部署并重试。",
+    "default": "网关默认设置",
+    "rule": "收集规则",
+    "find": "查找组织、团队、用户或密钥",
+    "previous": "上一页",
+    "next": "下一页",
+    "noMatch": "没有匹配项。",
+    "noRules": "没有例外，所有请求均使用网关默认设置。",
+    "chooseScope": "添加规则",
+    "contentLocked": "此选项由部署配置管理。",
+    "contentHelp": "启用后，有权查看跟踪记录的人员可以阅读消息。此设置适用于网关收集的内容，不适用于应用自行上传的遥测数据。",
+    "contentNeedsDefault": "请先在“跟踪收集”中选择网关默认设置，然后再更改此选项。",
+    "yourCollection": "你的收集设置",
+    "scopes": {
+      "organization": "组织",
+      "team": "团队",
+      "user": "用户",
+      "key": "虚拟密钥"
+    },
+    "choices": {
+      "inherit": "继承",
+      "on": "开启",
+      "off": "关闭"
+    },
+    "modes": {
+      "selected": "仅选定范围",
+      "everyone": "所有人",
+      "paused": "已暂停"
+    },
+    "reasons": {
+      "unconfigured": "网关尚未设置收集范围",
+      "gateway": "网关默认",
+      "key": "密钥规则",
+      "user": "用户规则",
+      "team": "团队规则",
+      "organization": "组织规则",
+      "paused": "网关已暂停",
+      "excluded": "管理员已排除",
+      "optedOut": "用户已退出"
+    },
+    "ruleFor": "{{name}}的收集规则",
+    "rules": "收集规则",
+    "ruleHelp": "为组织、团队、用户或密钥设置例外。",
+    "name": "名称",
+    "scope": "范围",
+    "effective": "收集中",
+    "search": "按名称搜索",
+    "dataPrivacy": "数据与隐私",
+    "optOutHelp": "用户可在账户菜单或 Lens 中退出收集。已保存的退出设置始终生效。",
+    "settings": "Lens 设置",
+    "collectionTab": "跟踪收集",
+    "privacyTab": "隐私",
+    "setupDefaultHelp": "已从 Lens 排除的密钥和团队会保持关闭。你可以在下方查看。默认包含提示词和回复，可在“隐私”中关闭。",
+    "defaultHelp": "选择哪些网关请求会显示在 Lens 中。",
+    "modeHelp": {
+      "selected": "仅收集已启用范围的请求。",
+      "everyone": "默认收集整个网关的请求。",
+      "paused": "停止收集所有新请求。"
+    },
+    "yourKeys": "你的虚拟密钥",
+    "connectedShort": "已连接",
+    "manageHelp": "管理网关发送到 Lens 的请求。",
+    "memberHelp": "管理 Lens 如何收集你的网关请求。",
+    "yourApps": "你的应用",
+    "inheritRule": "使用继承设置",
+    "keyInherits": "Lens 收集遵循网关的 Lens 设置。",
+    "override": "为此资源设置 Lens 收集",
+    "formPaused": "此网关的 Lens 收集已暂停。"
+  },
   "lensControls": {
     "title": "Lens",
     "tracing": "追踪",
@@ -1828,6 +1944,93 @@
       }
     }
   },
+  "artifacts": {
+    "view": {
+      "title": "制品",
+      "intro": "你的智能体通过网关发布的页面。你可以看到自己的制品以及与你共享的制品（管理员可查看全部）。",
+      "loadMore": "加载更多",
+      "toasts": {
+        "shared": "已更新 {{name}} 的共享设置",
+        "shareFailed": "无法更新共享设置：{{error}}",
+        "deleted": "已删除 {{name}}",
+        "deleteFailed": "删除失败：{{error}}",
+        "linkCopied": "链接已复制"
+      },
+      "deleteModal": {
+        "title": "删除制品",
+        "message": "页面及其链接将失效。此操作无法撤销。",
+        "infoTitle": "制品",
+        "fields": {
+          "title": "标题",
+          "artifactId": "制品 ID",
+          "owner": "所有者"
+        }
+      },
+      "off": {
+        "title": "此网关未开启制品",
+        "description": "网关管理员在代理配置的 general_settings 下将 artifacts_enabled 设为 true 即可开启。"
+      },
+      "loadFailed": "无法加载制品"
+    },
+    "visibility": {
+      "private": "私有",
+      "team": "团队",
+      "everyone": "此网关上的所有人",
+      "public": "公开链接"
+    },
+    "visibilityHelp": {
+      "private": "只有你和你邀请的人可以打开。",
+      "team": "制品所属团队的成员可以打开。",
+      "everyone": "此网关的每位已登录用户都可以打开它，不限团队或组织。",
+      "public": "任何拥有链接的人无需登录即可打开。"
+    },
+    "table": {
+      "empty": {
+        "titleFiltered": "没有匹配的制品",
+        "title": "暂无制品",
+        "descriptionFiltered": "没有制品标题符合此搜索。",
+        "description": "使用 litellm_publish_artifact MCP 工具发布的页面将显示在这里。"
+      },
+      "loading": "正在加载制品…",
+      "searchPlaceholder": "搜索标题…",
+      "actions": {
+        "open": "打开 {{name}} 的操作",
+        "view": "打开",
+        "copyLink": "复制链接",
+        "share": "共享",
+        "delete": "删除"
+      },
+      "columns": {
+        "title": "标题",
+        "visibility": "可见性",
+        "owner": "所有者",
+        "updated": "更新时间",
+        "actions": "操作"
+      }
+    },
+    "viewer": {
+      "loading": "正在加载制品…",
+      "notice": "此页面由用户 {{owner}} 通过此网关发布，并非网关本身提供。切勿在此页面输入密码或 API 密钥。",
+      "frameTitle": "制品：{{title}}",
+      "missingTitle": "无法打开此制品",
+      "missingBody": "它不存在，或尚未与你共享。",
+      "missingId": "此链接中没有制品。",
+      "back": "前往制品"
+    },
+    "shareDialog": {
+      "title": "共享 {{name}}",
+      "description": "选择谁可以打开此制品。更改将在下一次请求时生效。",
+      "visibility": "可见性",
+      "invite": "邀请成员",
+      "invitePlaceholder": "按邮箱或用户 ID 搜索",
+      "inviteHelp": "无论可见性如何都可以打开此制品的网关用户。移除所有人即可撤销全部邀请。",
+      "inviteEmpty": "没有匹配的用户",
+      "inviteLoading": "正在加载用户…",
+      "inviteClear": "移除所有邀请",
+      "cancel": "取消",
+      "save": "保存"
+    }
+  },
   "memory": {
     "page": {
       "title": "记忆"
@@ -2130,6 +2333,7 @@
       "saving": "正在保存…"
     },
     "scanning": {
+      "referenceHint": "要在发布前扫描此技能，请上传 ZIP 文件，或从 GitHub 或 skills.sh 导入副本。",
       "title": "安全扫描",
       "scan": "扫描威胁",
       "running": "正在扫描…",
@@ -2476,6 +2680,8 @@
         "prompts": "提示词",
         "noPrompts": "未设置提示词",
         "allowedRoutes": "允许的路由",
+        "allowedIps": "允许的 IP",
+        "allIpsAllowed": "允许所有 IP",
         "allRoutesAllowed": "允许所有路由",
         "allowedPassThroughRoutes": "允许的透传路由",
         "noPassThroughRoutes": "未指定透传路由",
@@ -2546,6 +2752,8 @@
         "modelsPlaceholder": "选择模型",
         "keyType": "密钥类型",
         "allowedRoutes": "允许的路由",
+        "allowedIps": "允许的 IP",
+        "allowedIpsPlaceholder": "输入以逗号分隔的 IP 或 CIDR。留空则允许所有 IP",
         "allowedRoutesHint": "密钥允许访问的路由列表，用英文逗号分隔。支持具体路由（如 /chat/completions）或路由模式（如 llm_api_routes、management_routes、/keys/*）。留空允许所有路由。",
         "allowedRoutesPlaceholder": "输入允许的路由，以逗号分隔。特殊值包括 llm_api_routes 和 management_routes，例如 llm_api_routes, /chat/completions, /keys/*。留空表示允许所有路由",
         "maxBudget": "预算上限（USD）",
@@ -5789,6 +5997,11 @@
           "label": "启用聊天页面（页面将刷新）",
           "description": "启用后，在 UI 侧边栏显示聊天页面，用户可与 LLM 对话，并通过 OAuth 连接自己的 MCP 服务器凭据。"
         },
+        "enableNewChat": {
+          "ariaLabel": "使用新版聊天",
+          "label": "使用新版聊天",
+          "description": "工作区切换器中的聊天将打开新版独立聊天页面，对话保存在网关上。关闭时打开现有聊天页面。"
+        },
         "enableMoyai": {
           "ariaLabel": "启用 Moyai",
           "label": "[BETA] 启用 Moyai",
@@ -5831,7 +6044,7 @@
       "selectedCount_other": "已选择 {{count}} 个页面",
       "notSet": "未设置（所有页面可见）",
       "defaultHint": "默认向内部用户显示所有有权访问的页面。选择指定页面可进一步限制可见范围。",
-      "adminOnlyNote": "这里只列出内部用户有权访问的页面。管理员专用页面无法通过此设置向内部用户开放。",
+      "adminOnlyNote": "这里只列出此设置可以为非管理员用户显示或隐藏的页面。“组织”和“内部用户”页面只会对组织管理员显示。其他管理员专用页面无法通过此设置开放。",
       "configure": "配置页面可见性",
       "save": "保存页面可见性设置",
       "reset": "恢复默认（所有页面）"
@@ -8785,6 +8998,7 @@
         "agents": "智能体",
         "workflowRuns": "工作流运行记录",
         "memory": "记忆",
+        "artifacts": "制品",
         "mcpServers": "MCP 服务器",
         "skills": "技能中心",
         "guardrails": "护栏",
@@ -8813,6 +9027,7 @@
         "routerSettings": "路由设置",
         "loggingAndAlerts": "日志与告警",
         "adminSettings": "管理设置",
+        "lensSettings": "Lens 设置",
         "costTracking": "成本追踪",
         "uiTheme": "UI 主题",
         "telemetry": "遥测",
@@ -8830,6 +9045,7 @@
       "workflows": "跟踪和查看持久化工作流的运行历史",
       "mcpServers": "配置 Model Context Protocol（MCP）服务器",
       "memory": "查看和管理 /v1/memory 中存储的智能体记忆",
+      "artifacts": "浏览和共享你的智能体通过网关发布的页面",
       "guardrails": "配置内容审核和安全护栏",
       "policies": "制定访问控制和使用策略",
       "searchTools": "配置 RAG 搜索和检索工具",
@@ -8840,6 +9056,7 @@
       "costOptimization": "跟踪并配置节省成本的功能：提示词压缩、缓存和自动路由",
       "logs": "查看请求和响应日志",
       "lens": "查看智能体活动，结合证据分析行为模式",
+      "lensSettings": "选择哪些请求会出现在 Lens 中以及包含哪些内容",
       "guardrailsMonitor": "监控护栏性能并查看日志",
       "users": "管理内部用户账户和权限",
       "teams": "创建和管理用于访问控制的团队",
@@ -16027,10 +16244,6 @@
       "view": "查看用户记录"
     },
     "clientPanel": {
-      "allAITools": "所有 AI 工具",
-      "toolMemberFilter": "正在显示 {{team}} 中 {{member}} 的 {{tool}} 用量",
-      "toolTeamFilter": "正在显示 {{team}} 中的 {{tool}} 用量",
-      "clearFilters": "清除筛选条件",
       "tokenBreakdown": {
         "unavailable": "暂无数据",
         "cacheReads": "缓存读取",
@@ -16231,8 +16444,6 @@
         "claudeUnspecified": "无法识别客户端",
         "codex": "OpenAI 编程智能体",
         "opencode": "开源终端编程智能体",
-        "antigravity": "Google 的智能体开发平台",
-        "geminiCli": "Google 的终端编程智能体",
         "cursor": "AI 代码编辑器",
         "copilot": "GitHub 编程助手",
         "hermes": "开源智能体",
@@ -17770,51 +17981,6 @@
         "allowAccess": "允许访问"
       },
       "empty": "无可用权限"
-    },
-    "aiToolBudgets": {
-      "sharedLimit": "共享限额",
-      "remove": "移除",
-      "removeFor": "移除 {{tool}} 共享限额",
-      "title": "各 AI 工具的限额",
-      "column": "AI 工具",
-      "viewDetails": "查看 AI 工具支出和限额",
-      "setLimits": "设置限额",
-      "addLimit": "添加限额",
-      "emptyDescription": "为 {{tool1}}、{{tool2}} 或 {{tool3}} 等 AI 工具设置支出限额。",
-      "description": "为每个工具设置支出限额和可选的重置周期。",
-      "teamDescription": "设置团队共享的工具限额和成员默认限额。",
-      "resetPeriod": "重置周期",
-      "lifetime": "从不",
-      "period1d": "每天",
-      "period7d": "每周",
-      "period30d": "每月",
-      "resetsAt": "重置时间：{{date}}",
-      "teamDefault": "团队默认值",
-      "override": "成员自定义限额",
-      "memberDefaultLimit": "每位成员的默认限额（美元）",
-      "memberDefaultSummary": "每位成员默认限额 {{limit}}",
-      "balance": "{{spend}} / {{limit}}",
-      "withoutLimit": "已支出 {{spend}} · 无限制",
-      "atLimit": "已达限额",
-      "nearLimit": "接近限额",
-      "limit": "限额（美元）",
-      "limitFor": "{{tool}} 的限额（美元）",
-      "unlimited": "无限额",
-      "set": "设置限额",
-      "setFor": "设置 {{tool}} 的限额",
-      "edit": "编辑限额",
-      "editFor": "编辑 {{tool}} 的限额",
-      "cancel": "取消",
-      "save": "保存",
-      "saveFor": "保存 {{tool}} 的限额",
-      "saved": "已保存 AI 工具预算",
-      "saveError": "无法保存 AI 工具预算。请重试。",
-      "moreTools": "无支出或限额的工具",
-      "allToolsUsage": "查看所有 AI 工具的用量",
-      "viewUsage": "查看用量",
-      "clientUsage": "查看 {{tool}} 的用量",
-      "loadError": "无法加载 AI 工具预算。",
-      "loading": "正在加载 AI 工具预算…"
     },
     "memberTab": {
       "budgetSource": {

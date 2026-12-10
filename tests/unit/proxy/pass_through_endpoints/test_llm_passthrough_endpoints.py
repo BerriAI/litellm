@@ -26,7 +26,8 @@ from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outco
 pytestmark: Final = pytest.mark.usefixtures("drained_logging_worker")
 
 
-def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_key(monkeypatch):
+@pytest.mark.asyncio
+async def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_key(monkeypatch):
     monkeypatch.setitem(proxy_server.general_settings, "enable_oauth2_auth", True)
     token = uuid4().hex
     request = Request(
@@ -34,7 +35,38 @@ def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_
     )
     auth = UserAPIKeyAuth(api_key=hash_token(token))
 
-    assert caller_headers_without_litellm_secrets(request, auth, frozenset()) == {"x-api-key": "provider-key"}
+    assert await caller_headers_without_litellm_secrets(request, auth, frozenset()) == {"x-api-key": "provider-key"}
+
+
+@pytest.mark.asyncio
+async def test_iap_native_passthrough_drops_a_separate_litellm_key(
+    rust_auth_stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key: Final = "-".join(("sk", uuid4().hex))
+    token_hash: Final = hash_token(key)
+    rust_auth_stores.key.rows[token_hash] = {"token": token_hash}
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    request: Final = Request(
+        {"type": "http", "headers": [(b"authorization", f"Bearer {key}".encode()), (b"x-api-key", b"provider-key")]}
+    )
+    request.state.iap_authenticated = True
+    auth: Final = UserAPIKeyAuth(user_id="iap-user")
+
+    assert await caller_headers_without_litellm_secrets(request, auth, frozenset()) == {"x-api-key": "provider-key"}
+
+
+@pytest.mark.asyncio
+async def test_iap_bedrock_drops_litellm_key_from_passthrough_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _bedrock_pass_through_headers
+
+    key: Final = uuid4().hex
+    monkeypatch.setattr(proxy_server, "master_key", key)
+    request: Final = Request(
+        {"type": "http", "headers": [(b"x-pass-custom-provider-key", key.encode()), (b"x-pass-name", "José".encode())]}
+    )
+    request.state.iap_authenticated = True
+
+    assert await _bedrock_pass_through_headers(request) == {"x-pass-name": "José"}
 
 
 @pytest.fixture
@@ -1557,6 +1589,7 @@ async def _create_batch_through_azure_model_group(
     caller: UserAPIKeyAuth,
     monkeypatch: pytest.MonkeyPatch,
     input_file_id: str = _TEAM_A_BATCH_INPUT_FILE,
+    model_group: str = "azgroup",
 ) -> tuple[object, _RecordingAzureRouter]:
     """What ``caller`` gets back, and what the router relayed, creating a batch on the ``azgroup`` model group"""
     from fastapi import Request, Response
@@ -1579,7 +1612,7 @@ async def _create_batch_through_azure_model_group(
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: hook)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(
-        llm_passthrough_endpoints, "is_azure_router_model_group", lambda llm_router, part: part == "azgroup"
+        llm_passthrough_endpoints, "is_azure_router_model_group", lambda llm_router, part: part == model_group
     )
     monkeypatch.setattr(llm_passthrough_endpoints, "foreign_azure_deployment", lambda *args: None)
     body: Final = json.dumps(
@@ -1615,7 +1648,24 @@ async def _create_batch_through_azure_model_group(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "endpoint",
-    ["azgroup/openai/batches", "openai/deployments/azgroup/batches", "azgroup/openai/%62atches"],
+    [
+        "azgroup/openai/batches",
+        "openai/deployments/azgroup/batches",
+        "azgroup/openai/%62atches",
+        "azgroup/openai/batches/x%2F../..",
+        "openai/deployments/azgroup/batches/x%2F../..",
+        "azgroup/openai/batches/x%252F../..",
+        "azgroup/openai/%62atches/a%2Fb/..",
+        "openai/deployments/azgroup/%62atches/a%2Fb/..",
+        "/azgroup/openai/%62atches/a%2Fb/..",
+        "/azgroup/openai/v1/batches//..",
+        "azgroup/openai/batches/x/y/../..",
+        "azgroup/openai/batches%2F/%2E.",
+        "openai/deployments/azgroup/batches%2F/%2E.",
+        "azgroup/batches%252F/%252E.",
+        "/batches/azgroup/..",
+        "/batches/openai/deployments/azgroup/../../..",
+    ],
 )
 async def test_azure_model_group_batch_create_refuses_an_input_file_another_team_uploaded(
     endpoint: str, monkeypatch: pytest.MonkeyPatch
@@ -1631,6 +1681,50 @@ async def test_azure_model_group_batch_create_refuses_an_input_file_another_team
 
     assert refused.value.status_code == 403
     assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+
+
+_SEGMENT_ENCODED_TOO_MANY_TIMES: Final = f"%{'25' * 9}41"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        f"azgroup/openai/{_SEGMENT_ENCODED_TOO_MANY_TIMES}/../batches",
+        f"openai/deployments/azgroup/{_SEGMENT_ENCODED_TOO_MANY_TIMES}/../batches",
+    ],
+)
+async def test_azure_model_group_batch_create_rejects_a_path_encoded_too_many_times(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+
+    with pytest.raises(HTTPException) as rejected:
+        await _create_batch_through_azure_model_group(
+            endpoint, UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"), monkeypatch
+        )
+
+    assert rejected.value.status_code == 400
+    assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["/azgroup:prod/chat/completions", "/azgroup:prod/openai/batches"])
+async def test_azure_model_group_relays_a_double_slash_path_whose_first_segment_has_a_colon(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    response, router = await _create_batch_through_azure_model_group(
+        endpoint,
+        UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"),
+        monkeypatch,
+        input_file_id="file-notTracked",
+        model_group="azgroup:prod",
+    )
+
+    assert response.status_code == 200
+    assert len(router.relayed) == 1
 
 
 @pytest.mark.asyncio
