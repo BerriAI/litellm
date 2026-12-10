@@ -2910,8 +2910,15 @@ def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str)
         assert isinstance(slo, Mapping)
         assert slo["recovered_provider_errors"] == expected_recovered
         assert SECRET in str(details["recovered_provider_errors"])
+    elif mode == "perform_redaction_opted_out_hook":
+        perform_redaction(details, None, redact_streaming_responses=False)
+        assert SECRET in str(details["retried_request_body"])
+        assert details["recovered_provider_errors"] == recovered
+        slo_shared: Final = details["standard_logging_object"]
+        assert isinstance(slo_shared, Mapping)
+        assert slo_shared["recovered_provider_errors"] == recovered
     else:
-        perform_redaction(details, None, redact_streaming_responses=(mode == "perform_redaction"))
+        perform_redaction(details, None, redact_streaming_responses=True)
         assert details["retried_request_body"] == REDACTED_BY_LITELLM
         assert SECRET not in str(details["retried_request_body"])
         assert details["recovered_provider_errors"] == expected_recovered

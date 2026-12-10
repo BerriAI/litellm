@@ -5660,11 +5660,15 @@ class Logging(LiteLLMLoggingBaseClass):
                 prepared.result = redact_message_input_output_from_custom_logger(
                     result=prepared.result, litellm_logging_obj=self, custom_logger=callback
                 )
-                self.model_call_details, prepared.result = await callback.async_logging_hook(
-                    kwargs=self.model_call_details,
+                hook_kwargs: Final = redacted_model_call_details_for_custom_logger(self.model_call_details, callback)
+                hook_outcome: Final = await callback.async_logging_hook(
+                    kwargs=hook_kwargs,
                     result=prepared.result,
                     call_type=self.call_type,
                 )
+                prepared.result = hook_outcome[1]
+                if hook_kwargs is self.model_call_details:
+                    self.model_call_details = hook_outcome[0]
         except Exception:  # noqa: BLE001  # one failing hook must not skip later callbacks (slot release)
             verbose_logger.error(
                 "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in async_logging_hook %s",

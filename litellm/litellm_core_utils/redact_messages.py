@@ -963,7 +963,7 @@ def _redact_standard_logging_object(
     recovered_errors: Final = _redacted_recovered_provider_errors(
         standard_logging_object.get("recovered_provider_errors"), redacted_str
     )
-    if recovered_errors is not None:
+    if recovered_errors is not None and redact_shared_fields:
         standard_logging_object["recovered_provider_errors"] = recovered_errors
 
     response: Final = standard_logging_object.get("response")
@@ -1104,24 +1104,14 @@ def perform_redaction(
         model_call_details.get("recovered_provider_errors"), REDACTED_BY_LITELLM
     )
     optional_params: Final = _as_mapping(model_call_details.get("optional_params"))
-    model_call_details.update(
-        {
-            **(
-                {"retried_request_body": REDACTED_BY_LITELLM}
-                if model_call_details.get("retried_request_body") is not None
-                else {}
-            ),
-            **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
-            **(
-                {
-                    **_request_field_redactions(model_call_details),
-                    **({"optional_params": _with_redacted_request_fields(optional_params)} if optional_params else {}),
-                }
-                if redact_streaming_responses
-                else {}
-            ),
-        }
-    )
+    if redact_streaming_responses:
+        model_call_details.update(
+            {
+                **_request_field_redactions(model_call_details),
+                **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
+                **({"optional_params": _with_redacted_request_fields(optional_params)} if optional_params else {}),
+            }
+        )
     model_call_details.pop(SERVED_OUTPUT_TEXTS_KEY, None)
     standard_logging_object: Final = model_call_details.get("standard_logging_object")
     if isinstance(standard_logging_object, Mapping):
