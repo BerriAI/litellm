@@ -132,4 +132,4 @@ def test_a_replayed_history_is_measured_once_however_many_turns_replay_it() -> N
     assert conversation is not None
     assert (conversation.calls, len(conversation.messages), opening.serialized) == (5, 9, 1)
     whole: Final = len(json.dumps(conversation.messages, default=str)) + len(conversation.final)
-    assert conversation.size == whole
+    assert conversation.size == whole + len("conv")

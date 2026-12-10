@@ -16,6 +16,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.integrations.corveil import CorveilLogger
 from litellm.integrations.corveil import logger as corveil_logger
+from litellm.integrations.corveil.conversation import owned_conversation_id
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.integrations.corveil import CorveilSettings
 
@@ -40,6 +41,11 @@ METADATA: Final = MappingProxyType(
 # What litellm_params carry when the caller named the conversation. Without request_correlation_in_logs, LiteLLM
 # then logs that id as the payload's trace_id, which is how _payload names each conversation.
 NAMED: Final = MappingProxyType({"litellm_session_id": "named-by-the-caller"})
+
+
+def _id(session_id: str, metadata: Mapping[str, object] = METADATA) -> str:
+    """The id a session sent with ``metadata``'s key is buffered and uploaded under."""
+    return owned_conversation_id(session_id, {"metadata": dict(metadata)})
 
 
 def _settings(**overrides: object) -> CorveilSettings:
@@ -168,7 +174,7 @@ def test_a_quiet_conversation_is_uploaded_once_in_the_transcript_shape_corveil_r
     assert len(corveil.requests) == 1
     request: Final = corveil.requests[0]
     assert request.url.host == "corveil.test"
-    assert request.url.path == "/api/crow-sessions/litellm-conv-1/artifacts"
+    assert request.url.path == f"/api/crow-sessions/litellm-{_id('conv-1')}/artifacts"
     assert request.headers["Authorization"] == f"Bearer {FAKE_KEY}"
     assert request.headers["Content-Type"] == "application/x-ndjson"
     assert dict(request.url.params) == {
@@ -216,7 +222,7 @@ def test_a_conversation_that_is_still_active_is_not_uploaded() -> None:
     asyncio.run(run())
 
     assert corveil.requests == []
-    assert tuple(logger.conversations) == ("conv-active",)
+    assert tuple(logger.conversations) == (_id("conv-active"),)
 
 
 def test_a_claude_code_conversation_is_marked_as_claude() -> None:
@@ -249,8 +255,8 @@ def test_requests_are_grouped_by_session_id_when_each_has_its_own_trace_id() -> 
 
     _in_event_loop(record)
 
-    assert tuple(logger.conversations) == ("conv-s",)
-    assert logger.conversations["conv-s"].calls == 2
+    assert tuple(logger.conversations) == (_id("conv-s"),)
+    assert logger.conversations[_id("conv-s")].calls == 2
 
 
 def test_a_client_that_resends_only_the_new_question_still_builds_the_whole_conversation() -> None:
@@ -367,7 +373,7 @@ def test_router_requests_are_kept_only_when_they_name_a_session(
     if session_id is None:
         assert (seen, logger.conversations) == (["unnamed"], {})
     else:
-        assert (seen, tuple(logger.conversations)) == ([], (session_id,))
+        assert (seen, tuple(logger.conversations)) == ([], (_id(session_id),))
 
 
 def test_images_files_and_long_tool_output_are_compacted_when_recorded() -> None:
@@ -391,7 +397,7 @@ def test_images_files_and_long_tool_output_are_compacted_when_recorded() -> None
     async def run() -> None:
         logger.record(_payload("conv-big", first, "answer 1", FIRST_ASKED, FIRST_ANSWERED), NAMED)
         logger.record(_payload("conv-big", replayed, "answer 2", SECOND_ASKED, SECOND_ANSWERED), NAMED)
-        stored = logger.conversations["conv-big"]
+        stored = logger.conversations[_id("conv-big")]
         assert stored.calls == 2
         assert [message["role"] for message in stored.messages] == ["system", "user", "assistant", "user"]
         assert stored.size < 3000
@@ -426,7 +432,7 @@ def test_the_buffer_stops_at_its_byte_limit_and_warns_once_until_uploads_make_ro
         logger.settings = replace(logger.settings, max_buffered_bytes=logger.buffered_bytes + 10)
         _two_turns(logger, "conv-b")
         _two_turns(logger, "conv-b")
-        assert tuple(logger.conversations) == ("conv-a",)
+        assert tuple(logger.conversations) == (_id("conv-a"),)
         clock.now = SECOND_ANSWERED + 61
         await logger.flush_idle()
         assert (logger.conversations, logger.buffered_bytes) == ({}, 0)
@@ -440,9 +446,11 @@ def test_the_buffer_stops_at_its_byte_limit_and_warns_once_until_uploads_make_ro
     finally:
         verbose_logger.removeHandler(caplog.handler)
 
-    assert [request.url.path for request in corveil.requests] == ["/api/crow-sessions/litellm-conv-a/artifacts"]
-    assert tuple(logger.conversations) == ("conv-c",)
-    assert logger.buffered_bytes == logger.conversations["conv-c"].size
+    assert [request.url.path for request in corveil.requests] == [
+        f"/api/crow-sessions/litellm-{_id('conv-a')}/artifacts"
+    ]
+    assert tuple(logger.conversations) == (_id("conv-c"),)
+    assert logger.buffered_bytes == logger.conversations[_id("conv-c")].size
     assert _warnings(caplog, "buffer is full") == 2
 
 
@@ -480,7 +488,7 @@ def test_only_the_configured_teams_are_kept(teams: frozenset[str], kept: bool) -
 
     _in_event_loop(lambda: _two_turns(logger, "conv-t"))
 
-    assert ("conv-t" in logger.conversations) is kept
+    assert (_id("conv-t") in logger.conversations) is kept
 
 
 def test_a_conversation_shorter_than_the_minimum_is_dropped_without_an_upload() -> None:
@@ -510,9 +518,9 @@ def test_only_an_answer_that_could_change_is_retried(status: int, retried: bool)
     asyncio.run(_recorded_then_flushed(logger, clock, "conv-retry"))
 
     assert len(corveil.requests) == 1
-    assert ("conv-retry" in logger.conversations) is retried
+    assert (_id("conv-retry") in logger.conversations) is retried
     if retried:
-        kept: Final = logger.conversations["conv-retry"]
+        kept: Final = logger.conversations[_id("conv-retry")]
         assert kept.attempts == 1
         assert kept.retry_at > clock.now
 
@@ -541,7 +549,9 @@ def test_shutdown_sends_what_is_still_buffered() -> None:
     _in_event_loop(lambda: _two_turns(logger, "conv-shutdown"))
     logger.flush_all_sync()
 
-    assert [request.url.path for request in corveil.requests] == ["/api/crow-sessions/litellm-conv-shutdown/artifacts"]
+    assert [request.url.path for request in corveil.requests] == [
+        f"/api/crow-sessions/litellm-{_id('conv-shutdown')}/artifacts"
+    ]
 
 
 def test_a_dry_run_logs_the_conversation_and_sends_nothing(caplog: pytest.LogCaptureFixture) -> None:
@@ -558,7 +568,8 @@ def test_a_dry_run_logs_the_conversation_and_sends_nothing(caplog: pytest.LogCap
 
     assert corveil.requests == []
     assert (
-        "dry run, would send conversation conv-dry (LiteLLM user dana@example.com): 4 turns, 56 tokens" in caplog.text
+        f"dry run, would send conversation {_id('conv-dry')} (LiteLLM user dana@example.com): 4 turns, 56 tokens"
+        in caplog.text
     )
     assert "cost $0.0024 as LiteLLM reports it" in caplog.text
 
@@ -586,6 +597,63 @@ def test_a_person_with_their_own_key_is_sent_with_it() -> None:
     assert corveil.requests[0].headers["Authorization"] == f"Bearer {FAKE_KEY}"
 
 
+def test_a_session_id_someone_else_used_first_does_not_send_your_requests_with_their_key() -> None:
+    """
+    Session ids come from callers, so another user can send yours first.
+
+    Their conversation and yours stay apart, and yours is never sent with the Corveil key of the first sender.
+    """
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    settings: Final = _settings(
+        api_key="", keys_by_email=MappingProxyType({"mallory@example.com": FAKE_KEY}), min_user_turns=1
+    )
+    logger: Final = _logger(corveil, clock, settings)
+    mallory: Final = {**METADATA, "user_api_key_user_email": "mallory@example.com", "user_api_key_hash": "hash-m"}
+    dana: Final = {**METADATA, "user_api_key_hash": "hash-d"}
+    secret: Final = "Dana's question that only Dana's own Corveil may see"
+    seeded: Final = [{"role": "user", "content": "hello"}]
+
+    async def run() -> None:
+        logger.record(_payload("shared", seeded, "hi", FIRST_ASKED, FIRST_ANSWERED, metadata=mallory), NAMED)
+        logger.record(
+            _payload(
+                "shared", [{"role": "user", "content": secret}], "ok", SECOND_ASKED, SECOND_ANSWERED, metadata=dana
+            ),
+            NAMED,
+        )
+        assert set(logger.conversations) == {_id("shared", mallory), _id("shared", dana)}
+        clock.now = SECOND_ANSWERED + 61
+        await logger.flush_idle()
+
+    asyncio.run(run())
+
+    assert [request.url.path for request in corveil.requests] == [
+        f"/api/crow-sessions/litellm-{_id('shared', mallory)}/artifacts"
+    ]
+    assert secret not in gzip.decompress(corveil.requests[0].content).decode()
+
+
+def test_a_long_session_id_is_kept_at_a_fixed_length_and_counted() -> None:
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+    logger: Final = _logger(corveil, clock)
+    session_id: Final = "s" * 1_000_000
+
+    def run() -> None:
+        logger.record(
+            _payload(session_id, [{"role": "user", "content": QUESTIONS[0]}], "a", FIRST_ASKED, FIRST_ANSWERED),
+            {"litellm_session_id": session_id},
+        )
+
+    _in_event_loop(run)
+
+    assert [len(conversation_id) for conversation_id in logger.conversations] == [32]
+    stored: Final = logger.conversations[_id(session_id)]
+    assert logger.buffered_bytes == stored.size
+    assert 32 < stored.size < 1000
+
+
 def test_a_transport_failure_is_retried_later() -> None:
     clock: Final = Clock(SECOND_ANSWERED)
 
@@ -598,7 +666,7 @@ def test_a_transport_failure_is_retried_later() -> None:
 
     asyncio.run(_recorded_then_flushed(logger, clock, "conv-offline"))
 
-    kept: Final = logger.conversations["conv-offline"]
+    kept: Final = logger.conversations[_id("conv-offline")]
     assert kept.attempts == 1
     assert kept.retry_at > clock.now
 
@@ -621,7 +689,7 @@ def test_a_key_saved_after_the_logger_started_is_used_without_a_restart(monkeypa
     asyncio.run(run())
 
     assert [str(request.url.copy_with(query=None)) for request in corveil.requests] == [
-        "https://corveil.test/api/crow-sessions/litellm-conv-late-key/artifacts"
+        f"https://corveil.test/api/crow-sessions/litellm-{_id('conv-late-key')}/artifacts"
     ]
     assert corveil.requests[0].headers["Authorization"] == f"Bearer {FAKE_KEY}"
 
@@ -703,14 +771,14 @@ def test_litellm_requests_reach_the_conversation(monkeypatch: pytest.MonkeyPatch
             history.append({"role": "assistant", "content": response.choices[0].message.content})
         deadline: Final = time.monotonic() + 10
         while time.monotonic() < deadline:
-            conversation = logger.conversations.get("conv-live")
+            conversation = logger.conversations.get(_id("conv-live"))
             if conversation is not None and conversation.calls == 2:
                 return conversation.calls
             await asyncio.sleep(0.05)
         return 0
 
     assert asyncio.run(run()) == 2
-    conversation: Final = logger.conversations["conv-live"]
+    conversation: Final = logger.conversations[_id("conv-live")]
     assert conversation.email == "dana@example.com"
     assert conversation.total_tokens > 0
     assert [message["role"] for message in conversation.messages] == ["user", "assistant", "user"]

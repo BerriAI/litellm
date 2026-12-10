@@ -1,5 +1,6 @@
 """Turn LiteLLM's standard logging payloads into Corveil conversations."""
 
+import hashlib
 import json
 import math
 from collections.abc import Iterator, Mapping, Sequence
@@ -136,6 +137,31 @@ def caller_conversation_id(payload: Mapping[str, object], litellm_params: Mappin
     return _text(payload.get("session_id")) or _text(payload.get("trace_id"))
 
 
+def owned_conversation_id(session_id: str, payload: Mapping[str, object]) -> str:
+    """
+    The id a caller's session is buffered and uploaded under, scoped to whoever sent it.
+
+    Callers choose session ids, so two people can send the same one. Scoping it to the virtual key that
+    authenticated the request (or, without one, its user) keeps one person from adding requests to another's
+    conversation, which would otherwise send them under the first sender's Corveil key. Hashing also gives
+    every id the same length, however long the session id is.
+    """
+    metadata: Final = fields(payload.get("metadata"))
+    owner: Final = next(
+        (
+            owner
+            for owner in (
+                _text(metadata.get("user_api_key_hash")),
+                _text(metadata.get("user_api_key_user_id")),
+                _text(metadata.get("user_api_key_user_email")).lower(),
+            )
+            if owner
+        ),
+        "",
+    )
+    return hashlib.sha256(f"{owner}\0{session_id}".encode()).hexdigest()[:32]
+
+
 def _compacted_block(block: object, max_chars: int) -> object:
     """Cut long tool output and replace files and images with a placeholder, since neither belongs in a transcript."""
     block_fields: Final = fields(block)
@@ -229,6 +255,7 @@ def _started_conversation(request: LoggedRequest, now: float) -> Conversation:
         total_tokens=0,
         cost=None,
         last_seen=now,
+        size=len(request.conversation_id),
     )
 
 

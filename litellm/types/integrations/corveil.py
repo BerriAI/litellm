@@ -53,8 +53,8 @@ class Conversation:
 
     ``times`` holds one timestamp per entry of ``messages``. ``final`` is the latest answer, which no
     request has replayed yet, so it is not in ``messages``. ``cost`` stays ``None`` until some request
-    reports a cost LiteLLM actually knows. ``size`` is about how many bytes it holds, which the logger counts
-    against ``CORVEIL_MAX_BUFFERED_BYTES``.
+    reports a cost LiteLLM actually knows. ``size`` is about how many bytes it and its id hold, which the
+    logger counts against ``CORVEIL_MAX_BUFFERED_BYTES``.
     """
 
     messages: tuple[object, ...]

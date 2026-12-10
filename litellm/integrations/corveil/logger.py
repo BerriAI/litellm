@@ -1,10 +1,10 @@
 """
 Corveil logging integration.
 
-Groups the requests of each conversation by the session id the caller gave, and uploads every conversation
-once to Corveil after it has been quiet for ``CORVEIL_SESSION_IDLE_SECONDS``. A request that names no session
-is not sent. Requests still go straight to the providers, this only reads a copy of each log after the
-response is sent.
+Groups the requests of each conversation by the session id the caller gave, scoped to the key that sent them,
+and uploads every conversation once to Corveil after it has been quiet for ``CORVEIL_SESSION_IDLE_SECONDS``.
+A request that names no session is not sent. Requests still go straight to the providers, this only reads
+a copy of each log after the response is sent.
 """
 
 import asyncio
@@ -19,7 +19,13 @@ from typing import Final
 import httpx
 
 from litellm._logging import verbose_logger
-from litellm.integrations.corveil.conversation import caller_conversation_id, conversation_after, fields, logged_request
+from litellm.integrations.corveil.conversation import (
+    caller_conversation_id,
+    conversation_after,
+    fields,
+    logged_request,
+    owned_conversation_id,
+)
 from litellm.integrations.corveil.upload import (
     build_upload,
     corveil_settings_from_env,
@@ -124,10 +130,11 @@ class CorveilLogger(CustomLogger):
 
     def record(self, payload: Mapping[str, object], litellm_params: Mapping[str, object]) -> None:
         """Add one request to its conversation, unless it names none or the buffer is full."""
-        conversation_id: Final = caller_conversation_id(payload, litellm_params)
-        if not conversation_id:
+        session_id: Final = caller_conversation_id(payload, litellm_params)
+        if not session_id:
             self._warn_unnamed_once()
             return
+        conversation_id: Final = owned_conversation_id(session_id, payload)
         now: Final = self.clock()
         request: Final = logged_request(payload, conversation_id, now, self.settings.max_tool_result_chars)
         if request is None or not self._team_included(request):
