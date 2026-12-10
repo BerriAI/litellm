@@ -477,9 +477,9 @@ def _metadata_string_from_sources(
     if params is None:
         return None
     for key in ("litellm_metadata", "metadata"):
-        nested = as_str_mapping(params.get(key))
+        nested: Mapping[str, object] | None = as_str_mapping(params.get(key))
         if nested is not None:
-            nested_candidate = nested.get(field)
+            nested_candidate: object = nested.get(field)
             if isinstance(nested_candidate, str) and nested_candidate:
                 return nested_candidate
     return None

@@ -6102,22 +6102,22 @@ def test_get_spend_logs_id_stays_unique_when_client_reuses_x_litellm_call_id() -
     from litellm.constants import SPEND_LOG_REQUEST_ID_METADATA_KEY
     from litellm.proxy.spend_tracking.spend_tracking_utils import make_server_spend_log_request_id
 
-    shared_call_id = "client-reused-id"
-    server_id_1 = make_server_spend_log_request_id()
-    server_id_2 = make_server_spend_log_request_id()
-    first_kwargs = {
+    shared_call_id: Final = "client-reused-id"
+    server_id_1: Final = make_server_spend_log_request_id()
+    server_id_2: Final = make_server_spend_log_request_id()
+    first_kwargs: Final = {
         "litellm_call_id": shared_call_id,
         "standard_logging_object": {"id": shared_call_id},
         "litellm_params": {"metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: server_id_1}},
     }
-    second_kwargs = {
+    second_kwargs: Final = {
         "litellm_call_id": shared_call_id,
         "standard_logging_object": {"id": shared_call_id},
         "litellm_params": {"metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: server_id_2}},
     }
 
-    first_id = get_spend_logs_id("aembedding", {}, first_kwargs)
-    second_id = get_spend_logs_id("aembedding", {}, second_kwargs)
+    first_id: Final = get_spend_logs_id("aembedding", {}, first_kwargs)
+    second_id: Final = get_spend_logs_id("aembedding", {}, second_kwargs)
 
     assert first_id == server_id_1
     assert second_id == server_id_2
@@ -6129,14 +6129,14 @@ def test_get_spend_logs_id_preserves_attempt_suffix_for_billed_retries_with_clie
     from litellm.constants import SPEND_LOG_REQUEST_ID_METADATA_KEY
     from litellm.proxy.spend_tracking.spend_tracking_utils import make_server_spend_log_request_id
 
-    shared_call_id = "client-reused-id"
-    server_id = make_server_spend_log_request_id()
-    parent_kwargs = {
+    shared_call_id: Final = "client-reused-id"
+    server_id: Final = make_server_spend_log_request_id()
+    parent_kwargs: Final = {
         "litellm_call_id": shared_call_id,
         "standard_logging_object": {"id": shared_call_id},
         "litellm_params": {"metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: server_id}},
     }
-    attempt_1_kwargs = {
+    attempt_1_kwargs: Final = {
         "litellm_call_id": f"{shared_call_id}-attempt-1",
         "parent_request_id": shared_call_id,
         "standard_logging_object": {"id": f"{shared_call_id}-attempt-1"},
@@ -6147,7 +6147,7 @@ def test_get_spend_logs_id_preserves_attempt_suffix_for_billed_retries_with_clie
             }
         },
     }
-    attempt_2_kwargs = {
+    attempt_2_kwargs: Final = {
         "litellm_call_id": f"{shared_call_id}-attempt-2",
         "parent_request_id": shared_call_id,
         "standard_logging_object": {"id": f"{shared_call_id}-attempt-2"},
@@ -6159,9 +6159,9 @@ def test_get_spend_logs_id_preserves_attempt_suffix_for_billed_retries_with_clie
         },
     }
 
-    parent_id = get_spend_logs_id("aembedding", {}, parent_kwargs)
-    attempt_1_id = get_spend_logs_id("aembedding", {}, attempt_1_kwargs)
-    attempt_2_id = get_spend_logs_id("aembedding", {}, attempt_2_kwargs)
+    parent_id: Final = get_spend_logs_id("aembedding", {}, parent_kwargs)
+    attempt_1_id: Final = get_spend_logs_id("aembedding", {}, attempt_1_kwargs)
+    attempt_2_id: Final = get_spend_logs_id("aembedding", {}, attempt_2_kwargs)
 
     assert parent_id == server_id
     assert attempt_1_id == f"{server_id}-attempt-1"
@@ -6173,7 +6173,7 @@ def test_get_spend_logs_id_preserves_upstream_response_id_with_client_call_id() 
     from litellm.constants import SPEND_LOG_REQUEST_ID_METADATA_KEY
     from litellm.proxy.spend_tracking.spend_tracking_utils import make_server_spend_log_request_id
 
-    kwargs = {
+    kwargs: Final = {
         "litellm_call_id": "client-reused-id",
         "standard_logging_object": {"id": "chatcmpl-upstream-1"},
         "litellm_params": {"metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: make_server_spend_log_request_id()}},
@@ -6185,7 +6185,7 @@ def test_get_spend_logs_id_preserves_upstream_response_id_with_client_call_id() 
 
 def test_get_spend_logs_id_keeps_server_generated_call_id_when_no_client_header() -> None:
     """Without a client-supplied x-litellm-call-id, SpendLogs request_id continues to use litellm_call_id."""
-    kwargs = {"litellm_call_id": "server-call-id-1", "standard_logging_object": {"id": "server-call-id-1"}}
+    kwargs: Final = {"litellm_call_id": "server-call-id-1", "standard_logging_object": {"id": "server-call-id-1"}}
     assert get_spend_logs_id("aembedding", {}, kwargs) == "server-call-id-1"
 
 
@@ -6195,42 +6195,42 @@ async def test_add_litellm_data_to_request_stamps_unique_spend_log_id_and_strips
     from starlette.requests import Request
     from litellm.constants import SPEND_LOG_REQUEST_ID_METADATA_KEY
 
-    shared_call_id = "client-reused-id"
-    spoofed_id = "spoofed-spend-log-id"
-    request_scope = {
+    shared_call_id: Final = "client-reused-id"
+    spoofed_id: Final = "spoofed-spend-log-id"
+    request_scope: Final = {
         "type": "http",
         "method": "POST",
         "path": "/v1/embeddings",
         "headers": [(b"x-litellm-call-id", shared_call_id.encode())],
         "query_string": b"",
     }
-    first_data: dict[str, object] = {
+    first_data: Final[dict[str, object]] = {  # mutable-ok: request payload mutated by add_litellm_data_to_request
         "model": "text-embedding-3-small",
         "metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: spoofed_id},
     }
-    second_data: dict[str, object] = {
+    second_data: Final[dict[str, object]] = {  # mutable-ok: request payload mutated by add_litellm_data_to_request
         "model": "text-embedding-3-small",
         "metadata": {SPEND_LOG_REQUEST_ID_METADATA_KEY: spoofed_id},
     }
     from litellm.proxy.proxy_server import ProxyConfig
 
-    auth = UserAPIKeyAuth(api_key="test-fake-key", user_id="user-1")
-    proxy_config = ProxyConfig()
+    auth: Final = UserAPIKeyAuth(api_key="test-fake-key", user_id="user-1")
+    proxy_config: Final = ProxyConfig()
 
-    first_out = await add_litellm_data_to_request(
+    first_out: Final = await add_litellm_data_to_request(
         data=first_data,
         request=Request(request_scope),
         user_api_key_dict=auth,
         proxy_config=proxy_config,
     )
-    second_out = await add_litellm_data_to_request(
+    second_out: Final = await add_litellm_data_to_request(
         data=second_data,
         request=Request(request_scope),
         user_api_key_dict=auth,
         proxy_config=proxy_config,
     )
 
-    first_id = get_spend_logs_id(
+    first_id: Final = get_spend_logs_id(
         "aembedding",
         {},
         {
@@ -6239,7 +6239,7 @@ async def test_add_litellm_data_to_request_stamps_unique_spend_log_id_and_strips
             "litellm_params": {"metadata": first_out["metadata"]},
         },
     )
-    second_id = get_spend_logs_id(
+    second_id: Final = get_spend_logs_id(
         "aembedding",
         {},
         {

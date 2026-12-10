@@ -241,7 +241,7 @@ def _proxy_stamped_request_fields(
     server_spend_id: Final = proxy_metadata.get(SPEND_LOG_REQUEST_ID_METADATA_KEY)
     if is_server_spend_log_request_id(server_spend_id):
         fields[SPEND_LOG_REQUEST_ID_METADATA_KEY] = server_spend_id
-        client_call_id = proxy_metadata.get(SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY)
+        client_call_id: Final = proxy_metadata.get(SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY)
         if isinstance(client_call_id, str) and client_call_id:
             fields[SPEND_LOG_CLIENT_CALL_ID_METADATA_KEY] = client_call_id
     return fields
