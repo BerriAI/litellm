@@ -1080,12 +1080,15 @@ def upstream_credential_headers(header_names: Iterable[str]) -> frozenset[str]:
 
 
 def mcp_headers_without_upstream_credentials(raw_headers: Mapping[str, str] | None) -> Mapping[str, str]:
-    """The MCP request's client headers minus those that carry an upstream MCP credential, for
-    reading the caller's session and trace controls: a credential header named like a session
-    header must never be recorded as the session."""
+    """The MCP request's client headers minus the client side auth header and the per-server
+    ``x-mcp-{alias}-{header}`` family, for reading the caller's session and trace controls: a
+    credential header named like a session header must never be recorded as the session. A
+    header a server forwards upstream via ``extra_headers`` stays readable, so a forwarded
+    session header still names the session."""
     if not raw_headers:
         return {}
-    excluded: Final = upstream_credential_headers(raw_headers.keys())
+    forwarded_upstream: Final = _forwarded_upstream_header_names()
+    excluded: Final = upstream_credential_headers(raw_headers.keys()) - forwarded_upstream
     return {name: value for name, value in raw_headers.items() if name.lower() not in excluded}
 
 
