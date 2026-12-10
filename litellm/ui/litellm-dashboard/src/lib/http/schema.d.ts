@@ -6166,6 +6166,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/focus/dry-run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Focus Dry Run
+         * @description Return the FOCUS rows an export of [start_time_utc, end_time_utc) would upload, without uploading them. Totals
+         *     cover every row in the window and ``limit`` caps the rows returned. The window is widened to whole buckets the
+         *     same way /focus/export widens it, and defaults to the last closed scheduler window. Only proxy admins can call
+         *     it.
+         */
+        post: operations["focus_dry_run_focus_dry_run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/focus/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Focus Export
+         * @description Export [start_time_utc, end_time_utc) to the configured destination, one file per scheduled window, e.g. to
+         *     backfill history. The range is widened to whole buckets and stops before the bucket still in progress, so
+         *     re-running a range overwrites the same files. On the default daily_spend source the range selects daily rollups
+         *     by their last update time rather than by usage date. Each window reports the rows it uploaded; a window without
+         *     usage writes no file, so an earlier file for that window stays until it is removed. Only proxy admins can call
+         *     it.
+         */
+        post: operations["focus_export_focus_export_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/gateway/daily/activity": {
         parameters: {
             query?: never;
@@ -37041,6 +37089,109 @@ export interface components {
             allowed_domains?: string[] | null;
         } & {
             [key: string]: unknown;
+        };
+        /** FocusDryRunRequest */
+        FocusDryRunRequest: {
+            /**
+             * End Time Utc
+             * @description Exclusive end of the preview window in UTC; a value without an offset is read as UTC
+             */
+            end_time_utc?: string | null;
+            /**
+             * Limit
+             * @description Maximum number of FOCUS rows to return; totals cover all rows
+             * @default 500
+             */
+            limit: number;
+            /**
+             * Start Time Utc
+             * @description Inclusive start of the preview window in UTC; a value without an offset is read as UTC. Leave both bounds out to preview the last closed scheduler window
+             */
+            start_time_utc?: string | null;
+        };
+        /** FocusDryRunResponse */
+        FocusDryRunResponse: {
+            /** Data Granularity */
+            data_granularity: string;
+            /** Returned Rows */
+            returned_rows: number;
+            /** Rows */
+            rows: {
+                [key: string]: string | number | boolean | null;
+            }[];
+            /** Source */
+            source: string;
+            /** Total Billed Cost */
+            total_billed_cost: number;
+            /** Total Effective Cost */
+            total_effective_cost: number;
+            /** Total List Cost */
+            total_list_cost: number;
+            /** Total Rows */
+            total_rows: number;
+            window: components["schemas"]["FocusExportWindow"] | null;
+        };
+        /** FocusExportRequest */
+        FocusExportRequest: {
+            /**
+             * End Time Utc
+             * Format: date-time
+             * @description Exclusive end of the export range in UTC; a value without an offset is read as UTC
+             */
+            end_time_utc: string;
+            /**
+             * Start Time Utc
+             * Format: date-time
+             * @description Inclusive start of the export range in UTC; a value without an offset is read as UTC
+             */
+            start_time_utc: string;
+        };
+        /** FocusExportResponse */
+        FocusExportResponse: {
+            /** Data Granularity */
+            data_granularity: string;
+            /** Source */
+            source: string;
+            /** Total Rows */
+            total_rows: number;
+            /** Windows */
+            windows: components["schemas"]["FocusExportedWindow"][];
+        };
+        /** FocusExportWindow */
+        FocusExportWindow: {
+            /**
+             * End Time Utc
+             * Format: date-time
+             */
+            end_time_utc: string;
+            /**
+             * Start Time Utc
+             * Format: date-time
+             */
+            start_time_utc: string;
+        };
+        /** FocusExportedWindow */
+        FocusExportedWindow: {
+            /**
+             * End Time Utc
+             * Format: date-time
+             */
+            end_time_utc: string;
+            /**
+             * Rows
+             * @description FOCUS rows uploaded for this window
+             */
+            rows: number;
+            /**
+             * Start Time Utc
+             * Format: date-time
+             */
+            start_time_utc: string;
+            /**
+             * Uploaded
+             * @description Whether a file was written. A window without usage writes nothing and leaves any earlier file for that window in place
+             */
+            uploaded: boolean;
         };
         /** FunctionCall */
         FunctionCall: {
@@ -68627,6 +68778,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    focus_dry_run_focus_dry_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FocusDryRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FocusDryRunResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    focus_export_focus_export_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FocusExportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FocusExportResponse"];
                 };
             };
             /** @description Validation Error */

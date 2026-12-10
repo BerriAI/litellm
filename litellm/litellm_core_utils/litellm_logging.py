@@ -7566,11 +7566,12 @@ def build_custom_logger_compatible_class(
         return cloudzero_logger
     elif logging_integration == "focus":
         from litellm.integrations.focus.focus_logger import FocusLogger
+        from litellm.integrations.focus.settings import proxy_focus_export_settings
 
         for callback in _in_memory_loggers:
             if type(callback) is FocusLogger:  # exact match; exclude subclasses like VantageLogger
                 return callback
-        focus_logger: Final = FocusLogger()
+        focus_logger: Final = FocusLogger(settings=proxy_focus_export_settings())
         _in_memory_loggers.append(focus_logger)
         return focus_logger
     elif logging_integration == "mavvrik":

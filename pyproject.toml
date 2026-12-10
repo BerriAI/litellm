@@ -291,6 +291,7 @@ proxy-dev = [
     "backports-zstd==1.8.0; python_version < '3.14'",
     "httptools>=0.7.1,<0.8",
     "semver>=3.0.4,<4",
+    "polars==1.38.1",
 ]
 ci = [
     "psutil==7.2.2",
