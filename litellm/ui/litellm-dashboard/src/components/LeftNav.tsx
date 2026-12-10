@@ -33,6 +33,7 @@ import {
 import {
   Activity,
   Aperture,
+  SquareTerminal,
   BarChart3,
   Bell,
   Blocks,
@@ -97,7 +98,9 @@ import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApp
 import { useLensService } from "@/components/lens/LensProductLink";
 import type { MenuVisibilityContext } from "@/components/menuVisibilityContext";
 
-export type { MenuVisibilityContext };
+import type { MenuGroup, MenuItem } from "@/components/leftNavTypes";
+
+export type { MenuGroup, MenuItem, MenuVisibilityContext };
 import BetaBadge from "./BetaBadge";
 import SidebarAccountMenu from "./SidebarAccountMenu/SidebarAccountMenu";
 import SidebarUsageCard from "./SidebarUsageCard";
@@ -111,24 +114,6 @@ interface SidebarProps {
   allowAgentsForTeamAdmins?: boolean;
   disableVectorStoresForInternalUsers?: boolean;
   allowVectorStoresForTeamAdmins?: boolean;
-}
-
-export interface MenuItem {
-  key: string;
-  page: string;
-  route?: string;
-  label: React.ReactNode;
-  untranslatedLabel?: string;
-  roles?: string[];
-  children?: MenuItem[];
-  icon?: React.ReactNode;
-  external_url?: string;
-}
-
-export interface MenuGroup {
-  groupLabel: string;
-  items: MenuItem[];
-  roles?: string[];
 }
 
 const adminPageVisibility = (item: MenuItem, context: MenuVisibilityContext, isAdmin: boolean): boolean | null => {
@@ -377,6 +362,17 @@ const menuGroups: MenuGroup[] = [
         label: "shell.nav.items.costOptimization",
       },
       { key: "logs", page: "logs", label: "shell.nav.items.logs", icon: <Activity {...ICON} /> },
+      {
+        key: "workspaces",
+        page: "workspaces",
+        label: (
+          <span className="flex items-center gap-2">
+            {productNames.workspaces} <BetaBadge />
+          </span>
+        ),
+        untranslatedLabel: productNames.workspaces,
+        icon: <SquareTerminal {...ICON} />,
+      },
       {
         key: "lens",
         page: "lens",
