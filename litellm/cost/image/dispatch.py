@@ -36,6 +36,29 @@ def _deployment_prices_image_from_usage(pricing: ModelInfo | None, image_respons
     )
 
 
+def _openai_image_cost_from_usage(
+    model: str,
+    image_response: ImageResponse,
+    custom_llm_provider: str,
+    pricing: ModelInfo | None,
+    report_token_cost: ImageTokenCostReporter | None,
+) -> float | None:
+    from litellm.cost.image.providers.openai import cost_calculator as openai_gpt_image_cost_calculator
+
+    bill_usage: Final = partial(
+        openai_gpt_image_cost_calculator,
+        model=model,
+        image_response=image_response,
+        custom_llm_provider=custom_llm_provider,
+        model_info=pricing,
+    )
+    if "gpt-image" in model.lower() or (
+        _deployment_prices_image_from_usage(pricing, image_response) and bill_usage() > 0
+    ):
+        return bill_usage(report_token_cost=report_token_cost)
+    return None
+
+
 _IMAGE_SIZE_PATTERN: Final = re.compile(r"\d+(?:x|-x-|\*)\d+")
 
 
@@ -272,18 +295,11 @@ class CostCalculatorUtils:
             custom_llm_provider == litellm.LlmProviders.OPENAI.value
             or custom_llm_provider == litellm.LlmProviders.AZURE.value
         ):
-            if "gpt-image" in model.lower() or _deployment_prices_image_from_usage(pricing, completion_response):
-                from litellm.cost.image.providers.openai import (
-                    cost_calculator as openai_gpt_image_cost_calculator,
-                )
-
-                return openai_gpt_image_cost_calculator(
-                    model=model,
-                    image_response=completion_response,
-                    custom_llm_provider=custom_llm_provider,
-                    model_info=pricing,
-                    report_token_cost=report_token_cost,
-                )
+            usage_cost: Final = _openai_image_cost_from_usage(
+                model, completion_response, custom_llm_provider, pricing, report_token_cost
+            )
+            if usage_cost is not None:
+                return usage_cost
             return default_image_cost_calculator(
                 model=model,
                 quality=resolved_quality,

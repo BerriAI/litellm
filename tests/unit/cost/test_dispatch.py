@@ -2455,6 +2455,33 @@ def test_image_deployment_with_token_and_pixel_prices_bills_pixels_when_usage_is
     assert cost == pytest.approx(1024 * 1024 * input_cost_per_pixel)
 
 
+def test_token_priced_azure_dall_e_3_deployment_with_all_zero_usage_bills_its_cost_map_image_price(
+    _local_model_cost_map: None,
+) -> None:
+    zero_usage: Final = ImageUsage(
+        input_tokens=0,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=0, image_tokens=0),
+        output_tokens=0,
+        total_tokens=0,
+    )
+
+    def dall_e_3_cost(deployment_model_info: dict[str, float]) -> float:
+        return completion_cost(
+            completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=zero_usage),
+            model="azure/dall-e-3",
+            custom_llm_provider="azure",
+            call_type="image_generation",
+            size="1024x1024",
+            custom_pricing=True,
+            litellm_logging_obj=SimpleNamespace(litellm_params={"metadata": {"model_info": deployment_model_info}}),
+        )
+
+    cost_map_price: Final = dall_e_3_cost({})
+
+    assert cost_map_price > 0
+    assert dall_e_3_cost({"input_cost_per_token": 5e-6, "output_cost_per_token": 3e-5}) == pytest.approx(cost_map_price)
+
+
 @pytest.mark.parametrize("provider", ["openai", "azure"])
 def test_image_deployment_with_token_and_per_image_prices_bills_per_image_when_only_total_tokens_is_set(
     _local_model_cost_map: None, provider: str
