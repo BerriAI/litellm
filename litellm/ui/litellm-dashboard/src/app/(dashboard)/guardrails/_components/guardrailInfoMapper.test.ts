@@ -10,7 +10,7 @@ function edit(mode: unknown, changes: GuardrailFormValues, params: Record<string
     guardrail_info: null,
     litellm_params: { guardrail: "bedrock", mode, ...params },
   };
-  return buildGuardrailUpdatePayload({
+  const update: Parameters<typeof buildGuardrailUpdatePayload>[0] = {
     guardrailData,
     dirtyFields: {},
     values: { ...guardrailInfoToFormValues(guardrailData), ...changes },
@@ -21,7 +21,8 @@ function edit(mode: unknown, changes: GuardrailFormValues, params: Record<string
     toolPermissionConfig: { rules: [], default_action: "deny", on_disallowed_action: "block" },
     toolPermissionDirty: false,
     guardrailProviderSpecificParams: null,
-  });
+  };
+  return buildGuardrailUpdatePayload(update);
 }
 
 describe("editing guardrail modes", () => {
