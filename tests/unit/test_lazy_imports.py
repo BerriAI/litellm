@@ -143,3 +143,14 @@ def test_kwargs_funnel_and_its_importers_load_first_in_fresh_process(module: str
     the funnel and all_litellm_params must not turn that into a cycle."""
     result = run_child_interpreter(f"import {module}", timeout=120)
     assert result.returncode == 0, result.stderr
+
+
+def test_import_litellm_does_not_load_packages_needed_only_by_optional_features():
+    deferred: Final = ["requests", "jinja2", "yaml", "importlib_metadata"]
+    result: Final = run_child_interpreter(
+        f"import json, sys, litellm\nprint(json.dumps([name for name in {deferred!r} if name in sys.modules]))\n",
+        env={**os.environ, "PYDANTIC_DISABLE_PLUGINS": "__all__"},
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == []
