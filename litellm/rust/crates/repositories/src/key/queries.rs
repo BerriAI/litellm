@@ -47,6 +47,7 @@ pub struct KeyView {
     pub allowed_ips: Option<Vec<String>>,
     pub key_type: Option<String>,
     pub access_group_ids: Option<Vec<String>>,
+    pub disallowed_models: Option<Vec<String>>,
     pub model_spend: RawJson,
     pub model_max_budget: RawJson,
     pub budget_fallbacks: RawJson,

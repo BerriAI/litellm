@@ -29,6 +29,7 @@ SELECT v.token,
        v.allowed_ips,
        v.key_type,
        v.access_group_ids,
+       v.disallowed_models,
        v.model_spend AS "model_spend: RawJson",
        CASE WHEN v.model_max_budget = '{}'::jsonb
             THEN COALESCE(b.model_max_budget, v.model_max_budget)
