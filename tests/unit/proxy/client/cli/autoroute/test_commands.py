@@ -243,8 +243,11 @@ class TestStartCommand:
         assert json.loads(claude_settings_path.read_text()) == original_settings
 
     @pytest.mark.parametrize("interrupted_step", ["poll_liveliness", "write_claude_settings"])
+    @pytest.mark.parametrize(
+        "stop_signal", [getattr(signal, name) for name in ("SIGHUP", "SIGQUIT", "SIGINT") if hasattr(signal, name)]
+    )
     def test_interrupting_startup_stops_the_proxy_and_leaves_claude_settings_as_they_were(
-        self, monkeypatch, tmp_path, interrupted_step
+        self, monkeypatch, tmp_path, interrupted_step, stop_signal
     ):
         config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
         config_path.write_text(yaml.safe_dump({"model_list": []}))
@@ -256,7 +259,7 @@ class TestStartCommand:
         def _hang_up_after_the_step(*args, **kwargs):
             if interrupted_step != "poll_liveliness":
                 step_itself(*args, **kwargs)
-            signal.raise_signal(signal.SIGHUP if hasattr(signal, "SIGHUP") else signal.SIGINT)
+            signal.raise_signal(stop_signal)
 
         monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
         monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)

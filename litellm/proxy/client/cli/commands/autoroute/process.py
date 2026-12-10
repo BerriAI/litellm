@@ -139,9 +139,22 @@ def clear_pid_record(path: Path | None = None) -> None:
     resolved_path.unlink(missing_ok=True)
 
 
+def _signal_proxy(pid: int, sig: int) -> None:
+    """Signal the process group pid leads, so the proxy's workers get it even after the proxy itself died.
+
+    A pid that leads no group (Windows, or a proxy recorded before launch_proxy started its own
+    session) is signalled alone.
+    """
+    if os.name != "nt":
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, sig)
+            return
+    os.kill(pid, sig)
+
+
 def is_running(pid: int) -> bool:
     try:
-        os.kill(pid, 0)
+        _signal_proxy(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -149,29 +162,16 @@ def is_running(pid: int) -> bool:
     return True
 
 
-def _signal_process_tree(pid: int, sig: int) -> None:
-    """Signal the process group led by pid, so workers the proxy spawned die with it.
-
-    A pid that leads no group of its own (a proxy recorded before launch_proxy started
-    its own session) is signalled alone, never the caller's group it would share.
-    """
-    with contextlib.suppress(ProcessLookupError):
-        if os.name != "nt" and os.getpgid(pid) == pid:
-            os.killpg(pid, sig)
-        else:
-            os.kill(pid, sig)
-
-
 def terminate(pid: int, grace_period: float = 5.0) -> None:
     """Terminate a process and its workers by pid, escalating from SIGTERM to SIGKILL if needed."""
     if not is_running(pid):
         return
-    _signal_process_tree(pid, signal.SIGTERM)
-    deadline: Final = time.monotonic() + grace_period
-    while time.monotonic() < deadline and is_running(pid):
-        time.sleep(0.2)
-    if is_running(pid):
-        _signal_process_tree(pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError):
+        _signal_proxy(pid, signal.SIGTERM)
+        deadline: Final = time.monotonic() + grace_period
+        while time.monotonic() < deadline and is_running(pid):
+            time.sleep(0.2)
+        _signal_proxy(pid, signal.SIGKILL)
 
 
 def stream_log(log_path: Path, stop_event: threading.Event) -> None:

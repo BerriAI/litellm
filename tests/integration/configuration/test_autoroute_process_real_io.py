@@ -1,4 +1,6 @@
 import sys
+from collections.abc import Iterator
+from contextlib import suppress
 
 import psutil
 import pytest
@@ -9,8 +11,15 @@ from tests._process_helpers import process_is_gone
 from tests.integration._support.process import stop_processes
 
 
+def _still_alive(pids: list[int]) -> Iterator[psutil.Process]:
+    for pid in pids:
+        with suppress(psutil.NoSuchProcess):
+            yield psutil.Process(pid)
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="process groups are POSIX only")
-def test_terminate_stops_a_worker_that_outlives_the_launched_proxy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("proxy_already_dead", [False, True], ids=["proxy_ignoring_sigterm", "proxy_already_dead"])
+def test_terminate_stops_a_worker_that_outlives_the_launched_proxy(tmp_path, monkeypatch, proxy_already_dead):
     worker_pid_path = tmp_path / "worker.pid"
     ready_path = tmp_path / "ready"
     fake_python = tmp_path / "fake_python"
@@ -27,10 +36,13 @@ def test_terminate_stops_a_worker_that_outlives_the_launched_proxy(tmp_path, mon
             assert proxy.poll() is None, "fake proxy exited before starting its worker"
         worker_pid = int(ready_path.read_text())
         started.append(worker_pid)
+        if proxy_already_dead:
+            stop_processes(_still_alive([proxy.pid]), grace_seconds=0)
+            proxy.wait()
 
         terminate(proxy.pid, grace_period=0.4)
 
         assert process_is_gone(worker_pid, within_seconds=10), "worker survived terminate() of its proxy"
         assert process_is_gone(proxy.pid, within_seconds=10)
     finally:
-        stop_processes((psutil.Process(pid) for pid in started if psutil.pid_exists(pid)), grace_seconds=1)
+        stop_processes(_still_alive(started), grace_seconds=1)

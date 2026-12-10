@@ -69,21 +69,28 @@ class TestLaunchProxy:
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
 @pytest.mark.parametrize(
-    ("leads_own_group", "expected_target"),
+    ("leads_a_group", "expected_target"),
     [(True, "group"), (False, "pid")],
     ids=["launched_proxy_and_its_workers", "pid_sharing_the_callers_group"],
 )
-def test_terminate_signals_the_proxy_group_only_when_the_proxy_leads_it(monkeypatch, leads_own_group, expected_target):
+def test_terminate_signals_the_proxy_group_only_when_the_proxy_leads_one(monkeypatch, leads_a_group, expected_target):
     proxy_pid = 4242
     sent: list[tuple[str, int, int]] = []
-    monkeypatch.setattr(process_module, "is_running", lambda _pid: True)
-    monkeypatch.setattr(process_module.os, "getpgid", lambda pid: pid if leads_own_group else pid - 1)
-    monkeypatch.setattr(process_module.os, "killpg", lambda pgid, sig: sent.append(("group", pgid, sig)))
+
+    def _killpg(pgid: int, sig: int) -> None:
+        if not leads_a_group:
+            raise ProcessLookupError
+        sent.append(("group", pgid, sig))
+
+    monkeypatch.setattr(process_module.os, "killpg", _killpg)
     monkeypatch.setattr(process_module.os, "kill", lambda pid, sig: sent.append(("pid", pid, sig)))
 
     terminate(proxy_pid, grace_period=0)
 
-    assert sent == [(expected_target, proxy_pid, signal.SIGTERM), (expected_target, proxy_pid, signal.SIGKILL)]
+    assert [signalled for signalled in sent if signalled[2] != 0] == [
+        (expected_target, proxy_pid, signal.SIGTERM),
+        (expected_target, proxy_pid, signal.SIGKILL),
+    ]
 
 
 class TestPidRecordRoundTrip:
