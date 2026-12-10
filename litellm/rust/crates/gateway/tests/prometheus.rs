@@ -946,3 +946,99 @@ async fn a_call_its_provider_fails_is_counted_by_the_stream_it_sent_when_the_con
     assert_eq!(total.len(), 1, "{text}");
     assert!(total[0].contains(expected), "{expected} in {text}");
 }
+
+#[rstest]
+#[case::known_tier(Some("flex"), "service_tier=\"flex\"")]
+#[case::uppercase_tier(Some("Priority"), "service_tier=\"priority\"")]
+#[case::unknown_tier(Some("attacker-tier"), "service_tier=\"None\"")]
+#[case::not_sent(None, "service_tier=\"None\"")]
+#[tokio::test]
+async fn a_pre_attempt_refused_call_labels_bounded_service_tier(
+    #[case] service_tier: Option<&str>,
+    #[case] expected: &str,
+) {
+    let upstream = MockServer::start().await;
+    let app = app(&stream_labelled(&upstream, "false")).await;
+    let mut body = json!({
+        "model": "no-such-model",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    if let Some(tier) = service_tier {
+        body["service_tier"] = json!(tier);
+    }
+    let request = Request::post("/v1/messages")
+        .header("authorization", format!("Bearer {MASTER_KEY}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+
+    assert_eq!(answered(&app, request).await, 400);
+    let (_, _, scraped_body) = scrape(&app, scraped("/metrics/")).await;
+    let text = String::from_utf8(scraped_body).unwrap();
+
+    let failed = samples(&text, "litellm_proxy_failed_requests_metric_total");
+    assert_eq!(failed.len(), 1, "{text}");
+    assert!(failed[0].contains(expected), "{expected} in {text}");
+}
+
+async fn holding_an_over_budget_key(config: &Config) -> AppState {
+    let cache = keys::memory_cache();
+    let hash = Token::new(LIMITED_KEY).hash().to_string();
+    let entry = json!({
+        "token": hash,
+        "max_budget": 10.0,
+        "spend": 12.5,
+    });
+    cache
+        .set_local(
+            &AuthObject::Key(hash),
+            litellm_python_compat::json::loads(&entry.to_string()).unwrap(),
+            None,
+        )
+        .unwrap();
+    AppState {
+        auth_store: Some(Arc::new(AuthStore::new(cache, keys::unreachable()))),
+        ..state(config).await
+    }
+}
+
+#[rstest]
+#[case::known_tier(Some("flex"), "service_tier=\"flex\"")]
+#[case::uppercase_tier(Some("Standard_Only"), "service_tier=\"standard_only\"")]
+#[case::unknown_tier(Some("attacker-tier"), "service_tier=\"None\"")]
+#[case::not_sent(None, "service_tier=\"None\"")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_rejected_call_labels_bounded_service_tier(
+    #[case] service_tier: Option<&str>,
+    #[case] expected: &str,
+) {
+    let upstream = MockServer::start().await;
+    let config = configured(
+        &upstream,
+        "[prometheus]",
+        "  disable_budget_reservation: true\n",
+    );
+    let app = litellm_gateway::router(holding_an_over_budget_key(&config).await, &config);
+    let mut body = json!({
+        "model": "claude",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    if let Some(tier) = service_tier {
+        body["service_tier"] = json!(tier);
+    }
+    let request = Request::post("/v1/messages")
+        .header("authorization", format!("Bearer {LIMITED_KEY}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+
+    assert_eq!(answered(&app, request).await, 422);
+    let (_, _, scraped_body) = scrape(&app, scraped("/metrics/")).await;
+    let text = String::from_utf8(scraped_body).unwrap();
+
+    let failed = samples(&text, "litellm_proxy_failed_requests_metric_total");
+    assert_eq!(failed.len(), 1, "{text}");
+    assert!(failed[0].contains(expected), "{expected} in {text}");
+}

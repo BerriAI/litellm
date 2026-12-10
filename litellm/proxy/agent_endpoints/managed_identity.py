@@ -28,6 +28,7 @@ class IdentityFields(TypedDict, total=False):
     client_id: ReadOnly[str]
     issuer: ReadOnly[str]
     service_principal_id: ReadOnly[str | None]
+    workload_principal_id: ReadOnly[str | None]
     required_roles: ReadOnly[tuple[str, ...]]
     required_scopes: ReadOnly[tuple[str, ...]]
     active: ReadOnly[bool]
@@ -57,7 +58,7 @@ class IdentityHistoryEntry(IdentityHistoryKey):
 
 
 class IdentityHistoryWrite(TypedDict):
-    create: ReadOnly[IdentityHistoryEntry]
+    create: ReadOnly[tuple[IdentityHistoryEntry, ...]]
 
 
 class ManagedWriteFields(TypedDict, total=False):
@@ -78,8 +79,6 @@ def _configuration_failure(
     enabling_without_binding: bool,
 ) -> AgentIdentityFailure | None:
     provider: Final = identity.provider if identity is not None else None
-    if provider == "okta" and mode != "autonomous":
-        return AgentIdentityFailure(message="Okta agent identities support autonomous mode only")
     service_principal: Final = (
         identity.service_principal_id if isinstance(identity, (EntraIdentityConfig, AgentIdentityBinding)) else None
     )
@@ -179,11 +178,18 @@ def _identity_write(
         unchanged: Final[ManagedWriteFields] = {}
         return unchanged
     entra: Final = identity if isinstance(identity, EntraIdentityConfig) else None
+    okta: Final = identity if isinstance(identity, OktaIdentityConfig) else None
+    client_ids: Final = (
+        tuple(dict.fromkeys((identity.client_id, okta.workload_principal_id)))
+        if okta is not None and okta.workload_principal_id is not None
+        else (identity.client_id,)
+    )
     binding: Final[IdentityFields] = {
         "provider": identity.provider,
         "tenant_id": tenant,
         "client_id": identity.client_id,
         "service_principal_id": entra.service_principal_id if entra else None,
+        "workload_principal_id": okta.workload_principal_id if okta else None,
         "required_roles": entra.required_roles if entra else (),
         "required_scopes": identity.required_scopes,
         "issuer": identity.issuer,
@@ -193,12 +199,12 @@ def _identity_write(
     }
     result: Final[ManagedWriteFields] = {
         "retired_identities": {
-            "create": {
-                "provider": identity.provider,
-                "issuer": identity.issuer,
-                "tenant_id": tenant,
-                "client_id": identity.client_id,
-            }
+            "create": tuple(
+                IdentityHistoryEntry(
+                    provider=identity.provider, issuer=identity.issuer, tenant_id=tenant, client_id=client
+                )
+                for client in client_ids
+            )
         },
         "identity_managed": True,
         "identity": {"upsert": {"create": binding, "update": binding}} if existing else {"create": binding},
