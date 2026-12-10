@@ -3333,6 +3333,65 @@ def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
             [
                 {
                     "role": "model",
+                    "parts": [
+                        _weather_call("w.1", "get_weather", "Paris"),
+                        _weather_call("w.1", "get_weather", "Rome"),
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("w:1", "get_weather", 18), _weather_result("w:1", "get_weather", 24)],
+                },
+            ],
+            [("w-1", '{"temp_c": 18}'), ("w-1_2", '{"temp_c": 24}')],
+            id="cleaned_id_shared_by_two_calls_answers_each_once",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+                        {"functionCall": {"name": "get_weather", "args": {"city": "Rome"}}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        _weather_result("call_get_weather", "get_weather", 18),
+                        _weather_result("call_get_weather", "get_weather", 24),
+                    ],
+                },
+            ],
+            [("call_get_weather", '{"temp_c": 18}'), ("call_get_weather_2", '{"temp_c": 24}')],
+            id="default_id_on_replies_to_calls_with_no_id_answers_each_once",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        _weather_call("w.1", "get_time", "Tokyo"),
+                        _weather_call("w.1", "get_weather", "Paris"),
+                        _weather_call("w:1", "get_weather", "Rome"),
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"name": "get_time", "response": {"temp_c": 9}}},
+                        _weather_result("w.1", "get_weather", 18),
+                        _weather_result("w.1", "get_weather", 24),
+                    ],
+                },
+            ],
+            [("w-1", '{"temp_c": 9}'), ("w-1_2", '{"temp_c": 18}'), ("w-1_3", '{"temp_c": 24}')],
+            id="cleaned_id_skips_a_waiting_call_of_another_function",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
                     "parts": [_weather_call("a", "get_weather", "Paris"), _weather_call("b", "get_time", "Rome")],
                 },
                 {

@@ -442,6 +442,7 @@ class _PendingToolCalls:
         self._first_call_by_explicit_id: Final = dict[tuple[str, str], str]()
         self._call_by_explicit_id: Final = dict[tuple[str, str], str]()
         self._default_id_by_call: Final = dict[str, str]()
+        self._portable_id_by_call: Final = dict[str, str]()
         self._first_call_by_function: Final = dict[str, str]()
         self._functions_called_this_turn: Final = set[str]()
         self._taken_ids: Final = set[str]()
@@ -459,6 +460,7 @@ class _PendingToolCalls:
         self._default_id_by_call[_unsigned_tool_call_id(call_id)] = default_id
         self.take(call_id)
         self._queues[default_id, None].append(call_id)
+        self._portable_id_by_call[call_id] = portable_tool_call_id(explicit_id or default_id)
         if default_id not in self._functions_called_this_turn:
             self._functions_called_this_turn.add(default_id)
             self._first_call_by_function[default_id] = call_id
@@ -496,6 +498,18 @@ class _PendingToolCalls:
                 return claimed
         return None
 
+    def _claim_waiting(self, default_id: str, portable_id: str) -> str | None:
+        waiting: Final = next(
+            (
+                call_id
+                for call_id in self._unmatched
+                if self._portable_id_by_call.get(call_id) == portable_id
+                and self._called_function(call_id) == default_id
+            ),
+            None,
+        )
+        return None if waiting is None else self._claim(waiting, default_id)
+
     def match_exact_id(self, response: _GenAIFunctionResponse) -> str | None:
         client_id: Final = _client_id(response.get("id"))
         if client_id is None:
@@ -524,7 +538,8 @@ class _PendingToolCalls:
         if client_id is None:
             return None
         default_id: Final = _default_tool_call_id(response.get("name"))
-        claimed: Final = self._claim(portable_tool_call_id(client_id), default_id)
+        portable_id: Final = portable_tool_call_id(client_id)
+        claimed: Final = self._claim(portable_id, default_id) or self._claim_waiting(default_id, portable_id)
         if claimed is None:
             return self._first_call_by_explicit_id.get((default_id, client_id))
         self._first_call_by_explicit_id.setdefault((default_id, client_id), claimed)
