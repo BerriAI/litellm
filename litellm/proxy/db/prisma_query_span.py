@@ -5,9 +5,9 @@ engine. When neither ``@log_db_metrics`` nor ``db_span`` encloses the call, the
 engine names the event itself from the GraphQL payload Prisma built: the root
 field (``findUniqueLiteLLM_VerificationToken``, ``createOneLiteLLM_SpendLogs``)
 carries the method and the model, and for ``queryRaw``/``executeRaw`` the leading
-SQL keyword gives the verb and the first ``schema.prisma`` relation the statement
+SQL keyword gives the verb and the first known relation the statement
 names gives the table. Only bounded names ever leave this module: relations
-declared in the schema, the spend views, ``pg_catalog`` for catalog probes and
+in the SQL allowlist, ``pg_catalog`` for catalog probes and
 the setting a ``SET`` statement targets. No SQL text or values.
 """
 
@@ -22,7 +22,7 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
-from litellm.integrations.otel.model.spans import PG_CATALOG, PRISMA_RELATIONS
+from litellm.integrations.otel.model.spans import PG_CATALOG, PRISMA_RELATIONS, RAW_SQL_RELATIONS
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +47,7 @@ _CATALOG: Final = re.compile(r"\bpg_\w+|\bto_regclass\b|\binformation_schema\b|\
 _PROBE: Final = re.compile(r"(?:\\[nrt]|\s)*SELECT\s+\d+\s*;?(?:\\[nrt]|\s)*$", re.IGNORECASE)
 _CTE_WRITE: Final = re.compile(r"\b(UPDATE|INSERT|DELETE)\s+(?:INTO\s+|FROM\s+)?(?:\\?\")", re.IGNORECASE)
 _RELATION: Final = re.compile(
-    r"\b(?:" + "|".join(sorted(map(re.escape, PRISMA_RELATIONS), key=len, reverse=True)) + r")\b"
+    r"\b(?:" + "|".join(sorted(map(re.escape, RAW_SQL_RELATIONS), key=len, reverse=True)) + r")\b"
 )
 _MODEL_ACTIONS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
     {
@@ -85,7 +85,7 @@ _VERB_BY_KEYWORD: Final[Mapping[str, str]] = MappingProxyType(
 
 
 def sql_relation(sql: str) -> str | None:
-    """The first schema relation (model or spend view) the statement names, ``pg_catalog``
+    """The first allowlisted relation the statement names, ``pg_catalog``
     for a statement that only reads the system catalog, else ``None``."""
     relation: Final = _RELATION.search(sql)
     if relation is not None:

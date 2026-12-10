@@ -394,6 +394,10 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
     )
 )
 PRISMA_RELATIONS: Final[frozenset[str]] = _PRISMA_MODELS | _PRISMA_VIEWS
+CHANGE_REQUEST_RELATIONS: Final[frozenset[str]] = frozenset(
+    ("LiteLLM_ChangeRequest", "LiteLLM_ChangeRequestRevision", "LiteLLM_ChangeRequestOutbox")
+)
+RAW_SQL_RELATIONS: Final[frozenset[str]] = PRISMA_RELATIONS | CHANGE_REQUEST_RELATIONS
 _TABLE_NAME_METADATA_KEY: Final = "table_name"
 
 _PRISMA_MODEL_BY_TABLE_NAME: Final[Mapping[str, str]] = MappingProxyType(
@@ -520,13 +524,12 @@ _SETTING_NAME: Final = re.compile(r"[a-z_][a-z0-9_.]*")
 def _postgres_table_from_metadata(data: "ServiceSpanData", verb: str) -> str | None:
     """The relation named by the event's ``table_name`` metadata, or ``None``.
 
-    Only the short ``PrismaClient`` literals, the relations declared in ``schema.prisma``
-    (plus the spend views), ``pg_catalog`` and, for a ``set`` verb, a Postgres setting name
-    resolve, so a free-form string can never become a span-name cardinality."""
+    Only the short ``PrismaClient`` literals, known SQL relations, ``pg_catalog`` and, for a
+    ``set`` verb, a Postgres setting name resolve, so a free-form relation cannot name a span."""
     table_name: Final = data.event_metadata.get(_TABLE_NAME_METADATA_KEY)
     if not isinstance(table_name, str):
         return None
-    if table_name in PRISMA_RELATIONS or table_name == PG_CATALOG:
+    if table_name in RAW_SQL_RELATIONS or table_name == PG_CATALOG:
         return table_name
     if verb == "set":
         return table_name if _SETTING_NAME.fullmatch(table_name) else None
