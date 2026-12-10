@@ -563,23 +563,22 @@ async def test_retries_whose_batch_expired_go_one_at_a_time_instead_of_splitting
 
 @pytest.mark.asyncio
 async def test_a_team_whose_batch_expires_after_a_split_uses_up_the_split_time_of_the_teams_after_it() -> None:
-    ledger: Final = _TeamLedger(None, _lock_timeout(), "a-1", "a-2", "a-3", "b-1", retried=8)
-    database: Final = _SlowDatabase(lock_timeout_across_teams=True)
+    ledger: Final = _TeamLedger("c", _lock_timeout(), "a-1", "a-2", "a-3", "b-1", "c-1", retried=8)
+    database: Final = _SlowDatabase()
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
 
-    result: Final = await repository.apply_pending(database.apply, retry_batch_size=4, lock_group=_team_of)
+    result: Final = await repository.apply_pending(database.apply, retry_batch_size=5, lock_group=_team_of)
 
-    assert database.batches == (4, 3, 1, 1)
-    assert (result.applied, result.failed, result.deferred) == (2, 0, 2)
-    assert ledger.pending == {"a-3", "b-1"}
-    assert (ledger.deferred, ledger.attempts) == (frozenset(), {})
+    assert database.batches == (5, 3, 1, 1)
+    assert (result.applied, result.failed, result.deferred) == (2, 0, 3)
+    assert ledger.pending == {"a-3", "b-1", "c-1"}
+    assert (ledger.deferred, ledger.attempts) == ({"c-1"}, {})
 
 
 class _SlowDatabase:
     """Every batch of more than one delivery outlives the 60 s transaction timeout, and each single takes 3 s."""
 
-    def __init__(self, *, lock_timeout_across_teams: bool = False) -> None:
-        self.lock_timeout_across_teams = lock_timeout_across_teams
+    def __init__(self) -> None:
         self.now = 0.0
         self.batches: tuple[int, ...] = ()
 
@@ -590,28 +589,39 @@ class _SlowDatabase:
         self, transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]
     ) -> tuple[str, ...]:
         self.batches = (*self.batches, len(deliveries))
-        if self.lock_timeout_across_teams and len(_teams(deliveries)) > 1:
-            raise _lock_timeout()
+        applied: Final = await _lock_teams(transaction, deliveries)
         if len(deliveries) > 1:
             self.now += 60
             raise TransactionExpiredError("Transaction already closed: the timeout was 60000 ms")
         self.now += 3
-        return await _lock_teams(transaction, deliveries)
+        return applied
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("seconds_per_wait", "waits", "deferred", "applied"),
+    ("names", "seconds_per_wait", "waits", "deferred", "applied"),
     [
-        (1.0, 6, {"alpha-hot-1", "alpha-hot-2", "beta-hot-1"}, {"alpha-cold-1"}),
-        (5.0, 2, {"alpha-hot-1", "alpha-hot-2", "alpha-cold-1"}, set()),
+        (
+            ("alpha-hot-1", "alpha-hot-2", "alpha-cold-1", "beta-hot-1", "beta-hot-2", "gamma-cold-1"),
+            1.0,
+            5,
+            {"alpha-hot-1", "alpha-hot-2", "beta-hot-1", "beta-hot-2"},
+            {"alpha-cold-1", "gamma-cold-1"},
+        ),
+        (
+            ("alpha-hot-1", "alpha-hot-2", "alpha-cold-1", "beta-hot-1", "beta-hot-2", "gamma-cold-1"),
+            5.0,
+            2,
+            {"alpha-hot-1"},
+            set(),
+        ),
+        (("alpha-cold-1", "alpha-hot-1", "gamma-cold-1"), 5.0, 2, {"alpha-hot-1"}, {"alpha-cold-1"}),
     ],
-    ids=["one-second-lock-timeout", "five-second-lock-timeout"],
+    ids=["one-second-lock-timeout", "five-second-lock-timeout", "free-key-before-locked-key-on-one-team"],
 )
-async def test_a_team_split_stops_waiting_on_locked_key_rows_at_its_deadline_and_backs_off_a_team_left_no_time(
-    seconds_per_wait: float, waits: int, deferred: set[str], applied: set[str]
+async def test_retries_that_hit_a_locked_key_row_go_one_at_a_time_and_bill_the_free_rows_reached_in_time(
+    names: tuple[str, ...], seconds_per_wait: float, waits: int, deferred: set[str], applied: set[str]
 ) -> None:
-    names: Final = ("alpha-hot-1", "alpha-hot-2", "alpha-cold-1", "beta-hot-1", "beta-hot-2", "gamma-cold-1")
     ledger: Final = _TeamLedger(None, _lock_timeout(), *names, retried=8)
     database: Final = _LockedKeyRows(seconds_per_wait, "alpha-hot", "beta-hot")
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
@@ -623,12 +633,49 @@ async def test_a_team_split_stops_waiting_on_locked_key_rows_at_its_deadline_and
     assert (ledger.deferred, ledger.attempts) == (deferred, {})
 
 
-class _LockedKeyRows:
-    """Each batch that charges a locked key waits ``seconds_per_wait`` on its row and times out."""
+@pytest.mark.asyncio
+async def test_a_team_whose_batch_fails_midway_through_a_split_retries_its_rows_only_until_the_split_deadline() -> None:
+    names: Final = ("b-busy-1", "a-bad-1", "a-hot-1", "a-hot-2", "a-hot-3", "c-cold-1")
+    ledger: Final = _TeamLedger("c", _lock_timeout(), *names, retried=8)
+    database: Final = _LockedKeyRows(2.0, "a-hot", busy_keys=frozenset({"b-busy"}), poisoned_keys=frozenset({"a-bad"}))
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
 
-    def __init__(self, seconds_per_wait: float, *locked_keys: str) -> None:
+    await repository.apply_pending(database.apply, retry_batch_size=len(names), lock_group=_team_of)
+
+    assert len(database.waits) == 3
+    assert ledger.pending == set(names) - {"b-busy-1"}
+    assert (ledger.deferred, ledger.attempts) == ({"a-hot-1", "a-hot-2", "c-cold-1"}, {"a-bad-1": 1})
+
+
+@pytest.mark.asyncio
+async def test_a_team_left_no_time_in_a_team_lock_split_backs_off_whole_so_the_next_flush_starts_past_it() -> None:
+    names: Final = ("alpha-hot-1", "alpha-cold-1", "c-cold-1", "gamma-cold-1")
+    ledger: Final = _TeamLedger("c", _lock_timeout(), *names, retried=8)
+    database: Final = _LockedKeyRows(5.0, "alpha-hot")
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
+
+    await repository.apply_pending(database.apply, retry_batch_size=len(names), lock_group=_team_of)
+
+    assert len(database.waits) == 1
+    assert ledger.pending == set(names)
+    assert (ledger.deferred, ledger.attempts) == ({"alpha-hot-1", "alpha-cold-1", "c-cold-1"}, {})
+
+
+class _LockedKeyRows:
+    """Each batch that charges a locked key waits ``seconds_per_wait`` on its row and times out, while one that charges
+    a busy key waits as long and then applies. A batch holding a poisoned key fails before it charges any key."""
+
+    def __init__(
+        self,
+        seconds_per_wait: float,
+        *locked_keys: str,
+        busy_keys: frozenset[str] = frozenset(),
+        poisoned_keys: frozenset[str] = frozenset(),
+    ) -> None:
         self.seconds_per_wait = seconds_per_wait
         self.locked_keys = frozenset(locked_keys)
+        self.busy_keys = busy_keys
+        self.poisoned_keys = poisoned_keys
         self.waits: tuple[tuple[str, ...], ...] = ()
 
     def clock(self) -> float:
@@ -637,11 +684,15 @@ class _LockedKeyRows:
     async def apply(
         self, transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]
     ) -> tuple[str, ...]:
-        delivery_ids: Final = tuple(str(delivery.row["request_id"]) for delivery in deliveries)
-        if any(delivery_id.rsplit("-", 1)[0] in self.locked_keys for delivery_id in delivery_ids):
-            self.waits = (*self.waits, delivery_ids)
+        applied: Final = await _lock_teams(transaction, deliveries)
+        keys: Final = frozenset(delivery_id.rsplit("-", 1)[0] for delivery_id in applied)
+        if keys & self.poisoned_keys:
+            raise ValueError("poisoned delivery")
+        if keys & (self.locked_keys | self.busy_keys):
+            self.waits = (*self.waits, applied)
+        if keys & self.locked_keys:
             raise _lock_timeout()
-        return await _lock_teams(transaction, deliveries)
+        return applied
 
 
 @pytest.mark.asyncio

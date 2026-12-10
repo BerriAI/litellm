@@ -567,13 +567,7 @@ def _new(connection: psycopg.Connection[tuple[object, ...]], names: Sequence[str
             _retried,
             ("cold-a-1", "hot-b-2", "hot-a-3"),
             _KEY_B_ROW,
-            [
-                ("cold-a-1", "hot-a-3", "hot-b-2"),
-                ("cold-a-1",),
-                ("hot-a-3", "hot-b-2"),
-                ("hot-a-3",),
-                ("hot-b-2",),
-            ],
+            [("cold-a-1", "hot-a-3", "hot-b-2"), ("cold-a-1",), ("hot-a-3",), ("hot-b-2",)],
             [
                 ("cold-a-1", "applied", 1, None),
                 ("hot-a-3", "applied", 1, None),
@@ -675,12 +669,12 @@ async def test_a_locked_key_row_still_lets_the_teams_other_retries_apply_while_a
 @pytest.mark.parametrize(
     ("seconds_per_wait", "waits", "backed_off", "applied"),
     [
-        (1.0, 6, ("alpha-a-1", "alpha-a-2", "alpha-a-3", *(f"beta-b-{n}" for n in range(5, 10))), ("alpha-c-4",)),
-        (5.0, 2, ("alpha-a-1", "alpha-a-2", "alpha-a-3", "alpha-c-4"), ()),
+        (1.0, 6, ("alpha-a-1", "alpha-a-2", "alpha-a-3", "beta-b-5", "beta-b-6"), ("alpha-c-4",)),
+        (5.0, 2, ("alpha-a-1",), ()),
     ],
     ids=["one-second-lock-timeout", "five-second-lock-timeout"],
 )
-async def test_a_retry_batch_split_by_team_waits_on_locks_until_the_split_deadline_then_backs_off_a_team_with_no_time(
+async def test_a_retry_batch_that_hits_locked_key_rows_goes_one_at_a_time_and_stops_waiting_at_the_deadline(
     delivery_database: psycopg.Connection[tuple[object, ...]],
     delivery_client: Prisma,
     seconds_per_wait: float,
@@ -713,7 +707,7 @@ async def test_a_retry_batch_split_by_team_waits_on_locks_until_the_split_deadli
         locker.execute("SELECT key FROM key_totals WHERE key IN ('a', 'b') FOR UPDATE")
         await repository.apply_pending(charge, batch_size=10, retry_batch_size=10, lock_group=_team)
 
-    assert lock_waits.qsize() == waits, "no team's one-at-a-time pass waits on a lock past the split's deadline"
+    assert lock_waits.qsize() == waits, "the one-at-a-time pass waits on no lock past its deadline"
     assert delivery_database.execute(
         """SELECT delivery_id, state::text, attempts, last_error, next_attempt_at > (NOW() AT TIME ZONE 'UTC')
         FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id"""
@@ -726,7 +720,7 @@ async def test_a_retry_batch_split_by_team_waits_on_locks_until_the_split_deadli
             name in backed_off,
         )
         for name in names
-    ], "a team that waited with no time left backs off so the next flush reaches the teams after it"
+    ], "rows that waited back off, and rows the pass never reached stay due for the next flush"
     assert delivery_database.execute("SELECT key, spend FROM key_totals ORDER BY key").fetchall() == [
         ("a", 0.0),
         ("b", 0.0),
