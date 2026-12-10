@@ -102,7 +102,11 @@ from litellm.proxy.auth.auth_utils import (  # noqa: F401  # legacy module expor
 )
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.jwt import ClaimReading
-from litellm.proxy.auth.microsoft_sso_credentials import microsoft_sso_credential, require_microsoft_sso_credential
+from litellm.proxy.auth.microsoft_sso_credentials import (
+    microsoft_sso_credential,
+    microsoft_sso_sign_in_ready,
+    require_microsoft_sso_credential,
+)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.team_grants import TeamModelAliasTable
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -3299,8 +3303,15 @@ async def sso_readiness():
     elif configured_provider == "microsoft":
         credential: Final = microsoft_sso_credential()
         microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-        if isinstance(credential, str):
-            missing_vars.append(credential)
+        unusable_credential: Final = (
+            credential
+            if isinstance(credential, str)
+            else "AZURE_FEDERATED_TOKEN_FILE"
+            if credential.assertion_provider is not None and not microsoft_sso_sign_in_ready()
+            else None
+        )
+        if unusable_credential is not None:
+            missing_vars.append(unusable_credential)
         if microsoft_tenant is None:
             missing_vars.append("MICROSOFT_TENANT")
 

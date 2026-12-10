@@ -10318,6 +10318,39 @@ async def test_empty_microsoft_auth_method_or_secret_keeps_secret_based_sign_in(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("token", "usable"), [("", False), (" \n\t", False), ("workload.jwt", True)])
+async def test_sso_readiness_agrees_with_sign_in_gate_on_projected_token_content(
+    token: str, usable: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+    from litellm.proxy.management_endpoints.ui_sso import sso_readiness
+
+    token_file: Final = tmp_path / "projected"
+    token_file.write_text(token)
+    for name in ("GOOGLE_CLIENT_ID", "GENERIC_CLIENT_ID", "MICROSOFT_CLIENT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-cid")
+    monkeypatch.setenv("MICROSOFT_TENANT", "tenant")
+    monkeypatch.setenv("MICROSOFT_CLIENT_AUTH_METHOD", "projected_token")
+    monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(token_file))
+
+    assert is_sso_provider_fully_configured() is usable
+    if usable:
+        assert (await sso_readiness())["status"] == "healthy"
+        return
+    with pytest.raises(HTTPException) as unhealthy:
+        await sso_readiness()
+    assert unhealthy.value.status_code == 503
+    assert unhealthy.value.detail == {
+        "status": "unhealthy",
+        "sso_configured": True,
+        "provider": "microsoft",
+        "missing_environment_variables": ["AZURE_FEDERATED_TOKEN_FILE"],
+        "message": "Microsoft SSO is configured but missing required environment variables: AZURE_FEDERATED_TOKEN_FILE",
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "client_id_kwarg, environment, upstream_redirect",
     [
