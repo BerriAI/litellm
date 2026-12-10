@@ -272,6 +272,7 @@ _GZIP_OR_ZLIB_WINDOW_BITS: Final = zlib.MAX_WBITS | 32
 _RAW_DEFLATE_WINDOW_BITS: Final = -zlib.MAX_WBITS
 _COMPRESSION_HEADER_SIZE: Final = 2
 _RFC_9659_ZSTD_WINDOW_LOG_MAX: Final = 23
+_MAX_ZSTD_FRAMES: Final = 1024
 
 
 def _bare_media_type(media_type: str) -> str:
@@ -358,6 +359,9 @@ class _Decompressor(Protocol):
     @property
     def eof(self) -> bool: ...
 
+    @property
+    def unused_data(self) -> bytes: ...
+
     def decompress(self, data: bytes, /, max_length: int) -> bytes: ...
 
 
@@ -423,6 +427,30 @@ def _brotli_decoders() -> Callable[[bytes], Callable[[bytes, int], bytes]] | Non
     return _brotli_layer(brotli)
 
 
+@dataclass(slots=True)
+class _ZstdFrames:
+    start: Callable[[], _Decompressor]
+    invalid: type[Exception]
+    frame: _Decompressor
+    frames: int = 1
+
+    def _start_next_frame(self) -> None:
+        if self.frames >= _MAX_ZSTD_FRAMES:
+            raise litellm.ImageFetchError(f"Error: The zstd media body has more than {_MAX_ZSTD_FRAMES} frames")
+        self.frames += 1
+        self.frame = self.start()
+
+    def __call__(self, chunk: bytes, limit: int) -> bytes:
+        decoded: Final = bytearray()
+        pending = chunk  # rebind-ok: the bytes after one frame ends start the next frame
+        while pending and len(decoded) < limit:
+            if self.frame.eof:
+                self._start_next_frame()
+            decoded.extend(_decompress_within(self.frame, self.invalid, pending, limit - len(decoded)))
+            pending = self.frame.unused_data if self.frame.eof else b""
+        return bytes(decoded)
+
+
 def _zstd_decoders() -> Callable[[bytes], Callable[[bytes, int], bytes]] | None:
     try:
         if sys.version_info >= (3, 14):
@@ -431,11 +459,10 @@ def _zstd_decoders() -> Callable[[bytes], Callable[[bytes, int], bytes]] | None:
             from backports.zstd import DecompressionParameter, ZstdDecompressor, ZstdError
     except ImportError:
         return None
-    return lambda _first_chunk: partial(
-        _decompress_within,
-        ZstdDecompressor(options={DecompressionParameter.window_log_max: _RFC_9659_ZSTD_WINDOW_LOG_MAX}),
-        ZstdError,
+    start: Final = partial(
+        ZstdDecompressor, options={DecompressionParameter.window_log_max: _RFC_9659_ZSTD_WINDOW_LOG_MAX}
     )
+    return lambda _first_chunk: _ZstdFrames(start, ZstdError, start())
 
 
 _LAYER_DECODERS: Final = MappingProxyType(

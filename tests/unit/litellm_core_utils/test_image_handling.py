@@ -1141,7 +1141,7 @@ async def test_a_download_with_a_byte_limit_decodes_a_compressed_body_sent_one_b
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
-@pytest.mark.parametrize(("encoding", "compress"), (("gzip", gzip.compress), ("br", _brotli), ("zstd", _zstd)))
+@pytest.mark.parametrize(("encoding", "compress"), (("gzip", gzip.compress), ("br", _brotli)))
 async def test_a_download_with_a_byte_limit_ignores_bytes_sent_after_its_compressed_body_ends(
     monkeypatch, mode, encoding, compress
 ):
@@ -1156,6 +1156,50 @@ async def test_a_download_with_a_byte_limit_ignores_bytes_sent_after_its_compres
     assert await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY)) == (
         f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
     )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_decodes_every_frame_of_a_zstd_body(monkeypatch, mode):
+    first_frame: Final = _zstd(PNG_BODY[:20])
+    body: Final = first_frame + _zstd(PNG_BODY[20:40]) + _zstd(PNG_BODY[40:])
+    _serve_chunks(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": "zstd"},
+        body[: len(first_frame) + 3],
+        body[len(first_frame) + 3 :],
+    )
+
+    assert await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_decodes_a_zstd_body_of_1024_frames(monkeypatch, mode):
+    _serve_chunks(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": "zstd"},
+        _zstd(b"") * 1023 + _zstd(PNG_BODY),
+    )
+
+    assert await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_refuses_a_zstd_body_of_more_than_1024_frames(monkeypatch, mode):
+    _serve_chunks(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": "zstd"},
+        _zstd(b"") * 1024 + _zstd(PNG_BODY),
+    )
+
+    with pytest.raises(litellm.ImageFetchError, match="more than 1024 frames"):
+        await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY))
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
