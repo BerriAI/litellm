@@ -172,6 +172,7 @@ def test_messages_uses_the_outage_fallback_for_an_issued_key_on_its_first_reques
         first: Final = client.post("/v1/messages", json=body, headers={"Authorization": f"Bearer {cold_key}"})
         assert relay.tripped.is_set()
         assert first.status_code == 200, first.text
+        assert first.headers["x-litellm-gateway"] == "rust"
         assert first.json()["content"][0]["text"] == "ok"
         assert len(provider.drain()) == 1
         fallback_rows: Final = eventually(

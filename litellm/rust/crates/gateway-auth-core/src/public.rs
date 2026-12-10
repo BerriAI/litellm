@@ -110,6 +110,7 @@ impl Error {
                 PublicDenial::BudgetExceeded(exceeded.clone())
             }
             Self::DatabaseUnavailable
+            | Self::KeyUnread
             | Self::DatabaseFault
             | Self::HostFailed
             | Self::NeedsPython => return None,

@@ -41,6 +41,7 @@ pub(super) fn caller(
                 && !matches!(
                     caller.credential,
                     Credential::MasterKey
+                        | Credential::DatabaseUnavailable
                         | Credential::Key {
                             via: Via::OwnToken,
                             ..
@@ -66,7 +67,7 @@ pub(super) fn caller(
                     .map(|over| Reason::new(Refused::Credential, over))
             };
             match &caller.credential {
-                Credential::MasterKey => team_header(),
+                Credential::MasterKey | Credential::DatabaseUnavailable => team_header(),
                 Credential::Key {
                     via: Via::OwnToken, ..
                 } => team_header().or_else(key_team),

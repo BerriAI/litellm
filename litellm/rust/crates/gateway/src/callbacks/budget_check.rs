@@ -148,7 +148,9 @@ fn entities(identity: &Authenticated<RustRows>, counter: &SpendCounter) -> Vec<E
         } => {
             let key = match &identity.credential {
                 Credential::Key { key, .. } => Some(key),
-                Credential::MasterKey | Credential::Jwt { .. } => None,
+                Credential::MasterKey
+                | Credential::DatabaseUnavailable
+                | Credential::Jwt { .. } => None,
             };
             vec![Entity::Key {
                 token,
