@@ -187,7 +187,7 @@ class _FakeBatch:
     def upsert(self, where, data):
         self._queued.append((where, data))
 
-    def create(self, data):
+    def create(self, data: dict[str, object]) -> None:
         self.created.append(data)
 
     def delete_many(self, where):
@@ -2328,13 +2328,15 @@ async def test_a_shared_deployment_with_a_closed_window_is_reported_lapsed_once(
     alert.assert_awaited_once()
 
 
-def test_deployment_day_creates_its_rows_while_the_older_nine_column_key_is_live(monkeypatch):
+def test_deployment_day_creates_its_rows_while_the_older_nine_column_key_is_live(monkeypatch: pytest.MonkeyPatch):
     """The seven column upsert has no matching constraint under the nine column key, so the day is deleted and created."""
     from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 
     monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", True)
-    batch = _FakeBatch(MagicMock())
-    charge = ptu_rollup._PTUCharge(team_id="team_x", model_id="m1", model_name="gpt-4o-mini-ptu", flat_cost=240.0)
+    batch: Final = _FakeBatch(MagicMock())
+    charge: Final = ptu_rollup._PTUCharge(
+        team_id="team_x", model_id="m1", model_name="gpt-4o-mini-ptu", flat_cost=240.0
+    )
 
     ptu_rollup._queue_deployment_day(batch, ptu_rollup._DeploymentDay(date_str="2026-12-01", charges=(charge,)))
 

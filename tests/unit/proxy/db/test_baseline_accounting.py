@@ -1,3 +1,5 @@
+from typing import Final
+
 import pytest
 
 from litellm.proxy.db import baseline_accounting
@@ -45,10 +47,10 @@ async def test_team_savings_adjustment_names_the_unique_key_that_is_live(
     monkeypatch: pytest.MonkeyPatch, wide_key: bool
 ):
     monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", wide_key)
-    db = _RecordingDatabase()
+    db: Final = _RecordingDatabase()
 
     await baseline_accounting._publish(db, (_team_savings_change(),))
 
     (team_upsert,) = (statement for statement in db.statements if '"LiteLLM_DailyTeamSpend"' in statement)
-    conflict_target = team_upsert.split("ON CONFLICT", 1)[1].split(")", 1)[0]
+    conflict_target: Final = team_upsert.split("ON CONFLICT", 1)[1].split(")", 1)[0]
     assert all((f'"{column}"' in conflict_target) is wide_key for column in WIDE_TEAM_SPEND_KEY_COLUMNS)
