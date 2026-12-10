@@ -1,4 +1,6 @@
+import importlib.util
 import json
+import sys
 from typing import Final
 
 import pytest
@@ -769,3 +771,18 @@ def test_require_key_mcp_access_defined_is_a_validated_bool_setting() -> None:
     assert parsed.require_key_mcp_access_defined is True
     with pytest.raises(ValidationError):
         ConfigGeneralSettings.model_validate({"require_key_mcp_access_defined": "not-a-bool"})
+
+
+def test_key_request_types_load_and_validate_allowed_ips_without_fastapi(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.types.proxy.management_endpoints import key_requests
+
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    spec: Final = importlib.util.spec_from_file_location("key_requests_without_fastapi", key_requests.__file__)
+    assert spec is not None and spec.loader is not None
+    sdk_only: Final = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sdk_only)
+
+    assert sdk_only.KeyRequestBase(allowed_ips=["192.0.2.0/24", "2001:db8::1"]).allowed_ips == [
+        "192.0.2.0/24",
+        "2001:db8::1",
+    ]
