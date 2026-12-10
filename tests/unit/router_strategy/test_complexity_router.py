@@ -16293,11 +16293,18 @@ class TestHealthFallbackDispatch:
         assert decision["cause"] == rewrite
         assert result.model == ("fallback" if rewrite == "health_default_fallback" else "peer")
         expected: Final = {
-            field: value for field, value in original.routing_decision.items() if field.startswith("classifier_")
+            field: value
+            for field, value in original.routing_decision.items()
+            if field.startswith("classifier_") and field != "classifier_latency_ms"
         }
         assert expected["classifier_p_solve" if classifier == "capability" else "classifier_efficient_p_solve"] == 0.0
         assert ("classifier_calibration_version" in expected) is calibrated
-        assert {field: value for field, value in decision.items() if field.startswith("classifier_")} == expected
+        assert {
+            field: value
+            for field, value in decision.items()
+            if field.startswith("classifier_") and field != "classifier_latency_ms"
+        } == expected
+        assert "classifier_latency_ms" in decision
         if rewrite == "health_default_fallback":
             assert "tier" not in decision and "tier_label" not in decision
         else:
