@@ -2410,6 +2410,63 @@ async def _core_outcome(
             raise ValueError(f"no credential path for auth plan {path!r}")
 
 
+_KNOWN_USER_ROLES: Final = frozenset(role.value for role in LitellmUserRoles)
+
+
+async def _oauth2_proxy_internal_user_role(
+    user_id: str,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    parent_otel_span: Span | None,
+    proxy_logging_obj: ProxyLogging,
+) -> LitellmUserRoles | None:
+    try:
+        user: Final = await get_user_object(
+            user_id=user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # not-found, plain and driver errors all leave the role unknown
+        return None
+    if user is None or user.user_id != user_id:
+        return None
+    if user.user_role is not None and user.user_role not in _KNOWN_USER_ROLES:
+        return None
+    role: Final = get_user_role(user_obj=user)
+    return role if role is not None and role.is_internal_user_role else None
+
+
+async def _authenticate_oauth2_proxy(
+    request: Request,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    parent_otel_span: Span | None,
+    proxy_logging_obj: ProxyLogging,
+) -> UserAPIKeyAuth:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    oauth2_proxy_auth: Final = await handle_oauth2_proxy_request(request=request)
+    if (
+        oauth2_proxy_auth.user_id is None
+        or prisma_client is None
+        or general_settings_view().get("oauth2_proxy_resolve_user_role") is False
+    ):
+        return oauth2_proxy_auth
+    oauth2_proxy_role: Final = await _oauth2_proxy_internal_user_role(
+        user_id=oauth2_proxy_auth.user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    if oauth2_proxy_role is None:
+        return oauth2_proxy_auth
+    return oauth2_proxy_auth.model_copy(update={"user_role": oauth2_proxy_role})
+
+
 async def user_api_key_auth_builder(
     request: Request,
     api_key: str,
@@ -2508,7 +2565,13 @@ async def user_api_key_auth_builder(
                     return await Oauth2Handler.check_oauth2_token(token=api_key)
             case RustPlan.OAuth2Proxy:
                 with refusals_fail_authentication():
-                    return await handle_oauth2_proxy_request(request=request)
+                    return await _authenticate_oauth2_proxy(
+                        request=request,
+                        prisma_client=rust_host.prisma_client,
+                        user_api_key_cache=rust_host.user_api_key_cache,
+                        parent_otel_span=parent_otel_span,
+                        proxy_logging_obj=rust_host.proxy_logging_obj,
+                    )
             case RustPlan.PassThroughOpen:
                 return UserAPIKeyAuth()
             case RustPlan() as admitted_plan:
