@@ -6160,12 +6160,10 @@ class ProxyBaseLLMRequestProcessing:
                         request_data, response
                     )
                 stream_refused: Final = logging_obj is not None and logging_obj.stream_success_refused
-                if (
-                    success_event_owns_slot_release
-                    and proxy_logging_obj is not None
-                    and user_api_key_dict is not None
-                    and _disconnect_billing_logs_under_another_call(request_data, response)
-                ):
+                slot_is_still_held: Final = success_event_owns_slot_release and (
+                    _disconnect_billing_logs_under_another_call(request_data, response)
+                )
+                if slot_is_still_held and proxy_logging_obj is not None and user_api_key_dict is not None:
                     await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
                 if (
                     not success_event_owns_slot_release
