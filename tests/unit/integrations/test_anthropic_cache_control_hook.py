@@ -6660,3 +6660,33 @@ def test_messages_route_one_hour_point_ignores_a_short_mark_on_a_billing_header_
     )
 
     assert messages[-1]["content"] == [{"type": "text", "text": "two", "cache_control": placed}]
+
+
+@pytest.mark.parametrize("role", ["developer", "tool"])
+def test_converse_messages_route_system_point_ignores_a_mark_on_an_entry_the_adapter_drops(role: str) -> None:
+    _, system, _ = AnthropicCacheControlHook.apply_to_anthropic_messages_request(
+        messages=[
+            {"role": role, "content": [{"type": "text", "text": "Be brief.", "cache_control": _ONE_HOUR}]},
+            {"role": "user", "content": "two"},
+        ],
+        system=[{"type": "text", "text": "one"}],
+        injection_points=[{"location": "message", "role": "system"}],
+        model=_CONVERSE_SONNET,
+    )
+
+    assert system == [{"type": "text", "text": "one", "cache_control": _DEFAULT_TTL}]
+
+
+@pytest.mark.parametrize("role", ["developer", "tool"])
+def test_converse_messages_route_one_hour_point_ignores_a_short_mark_on_an_entry_the_adapter_drops(role: str) -> None:
+    messages, _, _ = AnthropicCacheControlHook.apply_to_anthropic_messages_request(
+        messages=[
+            {"role": role, "content": [{"type": "text", "text": "Be brief.", "cache_control": _DEFAULT_TTL}]},
+            {"role": "user", "content": "two"},
+        ],
+        system=[{"type": "text", "text": "one"}],
+        injection_points=[{"location": "message", "index": -1, "control": _ONE_HOUR}],
+        model=_CONVERSE_SONNET,
+    )
+
+    assert messages[-1]["content"] == [{"type": "text", "text": "two", "cache_control": _ONE_HOUR}]

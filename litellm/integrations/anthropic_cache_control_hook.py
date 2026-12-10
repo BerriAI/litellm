@@ -918,8 +918,17 @@ def _own_mark_reaches_provider(message: AllMessageValues, content: object, conve
 
 
 MarkRoute = Literal[
-    "messages", "messages_stripped", "chat", "chat_stripped", "responses", "responses_stripped", "converse"
+    "messages",
+    "messages_stripped",
+    "messages_converse",
+    "chat",
+    "chat_stripped",
+    "responses",
+    "responses_stripped",
+    "converse",
 ]
+_CONVERSE_ROUTES: Final = frozenset({"converse", "messages_converse"})
+_ADAPTED_MESSAGES_ROLES: Final = frozenset({"system", "user", "assistant"})
 _RESPONSES_ROUTES: Final = frozenset({"responses", "responses_stripped"})
 _BILLING_STRIPPED_ROUTES: Final = frozenset({"messages_stripped", "chat_stripped", "responses_stripped"})
 _MESSAGES_ROUTES: Final = frozenset({"messages", "messages_stripped"})
@@ -976,7 +985,7 @@ def _chat_blocks(block: object, role: str | None, responses: bool, leading: bool
 
 
 def _non_text_blocks(block: object, role: str | None, route: MarkRoute, leading: bool) -> tuple[object, ...]:
-    if route == "converse":
+    if route in _CONVERSE_ROUTES:
         return _converse_blocks(block, role in ("system", "developer"))
     return (block,) if route in _MESSAGES_ROUTES else _chat_blocks(block, role, route in _RESPONSES_ROUTES, leading)
 
@@ -1003,12 +1012,15 @@ def _client_marked_blocks(message: AllMessageValues, route: MarkRoute, leading: 
     Only these order an injected point's TTL. Counting a mark the provider never receives
     changes what a request that already worked is billed, so a mark is left out unless the
     provider transformation is known to send it; a developer message's own mark never is,
-    Bedrock Converse sends nothing of a function message, and a ``*_stripped`` route sends
-    no leading system text that opens with the billing header.
+    Bedrock Converse sends nothing of a function message, a ``/v1/messages`` body adapted
+    for Converse keeps only its system, user and assistant entries, and a ``*_stripped``
+    route sends no leading system text that opens with the billing header.
     """
-    converse: Final = route == "converse"
+    converse: Final = route in _CONVERSE_ROUTES
     role: Final = string_field(message, "role")
     if converse and role == "function":
+        return
+    if route == "messages_converse" and role not in _ADAPTED_MESSAGES_ROLES:
         return
     strips_billing: Final = leading and route in _BILLING_STRIPPED_ROUTES and role in ("system", "developer")
     content: Final = _attribute_or_key(message, "content")
@@ -1225,7 +1237,7 @@ def _messages_mark_route(model: str | None, provider: str | None) -> MarkRoute:
     if model is None:
         return "messages"
     if _uses_bedrock_converse(model, provider):
-        return "converse"
+        return "messages_converse"
     served: Final = provider or _served_provider_for_model(model)
     if served not in LlmProviders._value2member_map_:
         return "messages"
@@ -2006,7 +2018,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 processed_messages[i] = {**msg, "content": [{"type": "text", "text": content}]}
 
         messages_route: Final = _messages_mark_route(model, provider)
-        converse: Final = messages_route == "converse"
+        converse: Final = messages_route == "messages_converse"
         injected_messages: Final = AnthropicCacheControlHook._apply_message_injections(
             points=message_points,
             messages=cast(list[AllMessageValues], processed_messages),
