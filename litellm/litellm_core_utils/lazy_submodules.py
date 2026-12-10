@@ -1,5 +1,6 @@
 import importlib
 import sys
+from itertools import chain
 from types import ModuleType
 
 from typing_extensions import override
@@ -25,11 +26,18 @@ def _is_plain_package(module: ModuleType) -> bool:
     return type(module) is ModuleType and hasattr(module, "__path__")
 
 
+def _plain_child_packages(package: ModuleType) -> tuple[ModuleType, ...]:
+    return tuple(
+        child
+        for name in tuple(vars(package))
+        if (child := sys.modules.get(f"{package.__name__}.{name}")) is not None and _is_plain_package(child)
+    )
+
+
 def load_submodules_on_attribute_access(module: ModuleType) -> ModuleType:
-    if not _is_plain_package(module):
-        return module
-    module.__class__ = _PackageWithSubmodulesLoadedOnAccess  # rebind-ok: a loaded module changes class in place
-    for name, loaded in tuple(sys.modules.items()):
-        if name.startswith(f"{module.__name__}.") and _is_plain_package(loaded):
-            loaded.__class__ = _PackageWithSubmodulesLoadedOnAccess
+    pending = (module,) if _is_plain_package(module) else ()  # rebind-ok: each pass replaces it with the next level
+    while pending:
+        for package in pending:
+            package.__class__ = _PackageWithSubmodulesLoadedOnAccess
+        pending = tuple(chain.from_iterable(map(_plain_child_packages, pending)))
     return module
