@@ -28,6 +28,7 @@ from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.anthropic.messages.native.handler import _execute_pre_request_hooks
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.router import Router
+from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.utils import (
     ModelResponse,
     StandardLoggingPayloadErrorInformation,
@@ -1528,6 +1529,65 @@ def test_gate_passthrough_forwards_cache_control_ttl_only_when_deployment_opts_i
 
     assert result == "native-passthrough"
     assert captured["config"].supports_cache_control_ttl() is expected_ttl_support
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("always_on", "thinking", "expected_thinking"),
+    (
+        (True, {"type": "disabled"}, None),
+        (False, {"type": "disabled"}, {"type": "disabled"}),
+        (True, None, None),
+        (True, {"type": "enabled", "budget_tokens": 1024}, {"type": "enabled", "budget_tokens": 1024}),
+    ),
+    ids=("always-on", "optional", "omitted", "enabled"),
+)
+async def test_messages_passthrough_honors_prefixed_model_thinking_capability(
+    monkeypatch: pytest.MonkeyPatch,
+    always_on: bool,
+    thinking: AnthropicThinkingParam | None,
+    expected_thinking: AnthropicThinkingParam | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    wire_model: Final = f"messages-thinking-{always_on}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": wire_model,
+                "litellm_params": {
+                    "model": f"openai/{wire_model}",
+                    "api_base": "https://messages.example.invalid/v1",
+                    "api_key": "test-api-key",
+                },
+                "model_info": {"supported_endpoints": ["/v1/messages"], "thinking_always_on": always_on},
+            },
+        ],
+    )
+    with respx.mock as upstream:
+        endpoint: Final = upstream.post("https://messages.example.invalid/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_thinking",
+                "type": "message",
+                "role": "assistant",
+                "model": wire_model,
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+        await router.aanthropic_messages(
+            model=wire_model,
+            max_tokens=2048,
+            messages=[{"role": "user", "content": "hello"}],
+            thinking=thinking,
+        )
+
+    sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
+    assert sent["model"] == wire_model
+    assert sent.get("thinking") == expected_thinking
+    assert ("thinking" in sent) == (expected_thinking is not None)
 
 
 def test_first_party_claude_4_8_plus_cost_map_entries_carry_mid_conversation_system_flag():
