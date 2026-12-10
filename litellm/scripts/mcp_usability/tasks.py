@@ -173,7 +173,7 @@ def _pganalyze_replication(args: ToolArgs) -> tuple[bool, dict[str, object]]:
 TASKS: Final = (
     AgentTask(
         "statsig_gate",
-        "Is the Statsig feature gate `checkout_v2` enabled, and what pass percentage does its first rule use?",
+        "Is `checkout_v2` turned on, and what pass percentage does its first rule use?",
         "statsig",
         "Get_Gate_Details_by_ID",
         ("37",),
@@ -181,7 +181,7 @@ TASKS: Final = (
     ),
     AgentTask(
         "statsig_experiment",
-        "What is the primary metric of the Statsig experiment `pricing_page_test`?",
+        "What is the primary metric of the `pricing_page_test` experiment?",
         "statsig",
         "Get_Experiment_Details_by_ID",
         ("purchase_conversion_v3",),
@@ -189,7 +189,7 @@ TASKS: Final = (
     ),
     AgentTask(
         "datadog_dashboard",
-        "Find the Datadog dashboard for checkout latency and give me its URL.",
+        "Find the dashboard for checkout latency and give me its URL.",
         "datadog",
         "search_datadog_dashboards",
         ("7xq-k2m-p9d",),
@@ -197,7 +197,7 @@ TASKS: Final = (
     ),
     AgentTask(
         "datadog_monitor",
-        "Which Datadog monitor for the payments-api service is currently alerting? Give its exact name.",
+        "Which monitor for the payments-api service is currently alerting? Give its exact name.",
         "datadog",
         "search_datadog_monitors",
         ("817ms",),
@@ -213,8 +213,7 @@ TASKS: Final = (
     ),
     AgentTask(
         "planetscale_p99",
-        "Using PlanetScale Insights, what is the worst p99 latency in ms of any query on the `main` branch of "
-        "database `shop` in org `acme`?",
+        "What is the worst p99 latency in ms of any query on the `main` branch of database `shop` in org `acme`?",
         "planetscale_insights",
         "planetscale_list_queries_by_p99_latency_for_branch",
         ("4312",),
@@ -222,7 +221,7 @@ TASKS: Final = (
     ),
     AgentTask(
         "pganalyze_index",
-        "Which columns does pganalyze's Index Advisor recommend indexing on the `orders` table in database `shop` "
+        "Which columns does the index advisor recommend indexing on the `orders` table in database `shop` "
         "on server `prod-db-1`?",
         "pganalyze",
         "get_index_advisor_recommendations",
@@ -231,7 +230,7 @@ TASKS: Final = (
     ),
     AgentTask(
         "resolve_rca",
-        "What root cause did Resolve find for incident INC-4821?",
+        "What root cause was found for incident INC-4821?",
         "resolve",
         "get_root_cause_analysis",
         ("mtls",),

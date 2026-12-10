@@ -2,7 +2,7 @@ import json
 
 import pytest
 from mcp import types
-from mcp_usability.agent import TaskRun, ToolCall, answers
+from mcp_usability.agent import TaskRun, ToolCall, _record, answers
 from mcp_usability.catalogs import PLANETSCALE_INSIGHTS, STATSIG
 from mcp_usability.connections import ClientTool, client_tool_name, match_upstream
 from mcp_usability.score import agent_stats, components, efficiency, usability_score
@@ -140,3 +140,43 @@ def test_answer_matching_accepts_thousands_separators(text, expected):
     task = next(task for task in TASKS if task.task_id == "planetscale_p99")
 
     assert answers(task, text) is expected
+
+
+def _proxy_tool(name: str) -> ClientTool:
+    return ClientTool("litellm", f"mcp__litellm__{name}", name, types.Tool(name=name, input_schema={}), None)
+
+
+def test_proxy_calls_resolve_to_the_upstream_tool_the_search_returned():
+    proxied = {}
+    search = _record(
+        _proxy_tool("search_tools"),
+        {"query": "feature gate details"},
+        json.dumps([{"tool_id": "abc", "name": "statsig-Get_Gate_Details_by_ID", "description": ""}]),
+        False,
+        proxied,
+    )
+    valid = _record(
+        _proxy_tool("call_tool"),
+        {"tool_id": "abc", "arguments": {"pathParameters": {"id": "checkout_v2"}}},
+        "{}",
+        False,
+        proxied,
+    )
+    flat = _record(_proxy_tool("call_tool"), {"tool_id": "abc", "arguments": {"id": "checkout_v2"}}, "", True, proxied)
+    unknown = _record(_proxy_tool("call_tool"), {"tool_id": "nope", "arguments": {}}, "", True, proxied)
+
+    assert search.discovery and search.upstream is None
+    assert (valid.upstream, valid.schema_valid, valid.discovery) == ("statsig/Get_Gate_Details_by_ID", True, False)
+    assert (flat.upstream, flat.schema_valid) == ("statsig/Get_Gate_Details_by_ID", False)
+    assert (unknown.upstream, unknown.schema_valid) == (None, False)
+
+
+def test_first_call_metrics_skip_discovery_calls():
+    search = ToolCall("search_tools", None, True, False, discovery=True)
+    right = ToolCall("call_tool", "statsig/Get_Gate_Details_by_ID", True, False)
+
+    stats = agent_stats([_run("litellm_proxy", success=True, calls=(search, search, right), tokens=100)])
+
+    assert stats.first_tool_correct == 1.0
+    assert stats.first_args_valid == 1.0
+    assert stats.mean_tool_calls == 3.0

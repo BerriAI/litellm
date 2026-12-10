@@ -12,10 +12,14 @@ every name repeating `planetscale_`), and Resolve (28). That is the report's 153
 server validates arguments against its own schema and returns a detailed error when they are wrong.
 
 `run.py` starts those servers and a LiteLLM proxy from the checkout under test (no database, master key auth), then
-measures two arms.
+measures three arms.
 
 The direct arm connects to each upstream server on its own, the way a user configures them one by one in Claude
 Code. The litellm arm connects to the gateway's aggregated `/mcp` endpoint, which is the setup the report describes.
+The litellm_proxy arm connects to `/mcp/proxy`, where the agent only sees LiteLLM's `search_tools`,
+`get_tool_schema`, and `call_tool`, the generic discovery and invocation path the report says Pi ends up on. The
+litellm_plus_direct_statsig arm connects to the aggregated endpoint and to Statsig directly, the duplicate route the
+report describes, so every Statsig tool shows up twice.
 
 Tool names are what the model actually sees, `mcp__<connection>__<tool>`, cut to 64 characters with LiteLLM's own
 `truncate_tool_name`, which is where names like `..._planetscale_list_que_e4f445da` come from.
@@ -32,10 +36,14 @@ Each arm gets a score from 0 to 100, and the gap between the two arms is the cos
 | Efficiency | 10 | tool calls and prompt tokens relative to the direct arm, capped at 1 |
 | Tool surface | 25 | names 40%, metadata fidelity 40%, focused endpoint 10%, flat schemas 10% |
 
-The agent parts come from 13 read-only tasks (reading a Statsig gate, finding a Datadog dashboard, inspecting a
-PlanetScale branch, and so on), each run with Claude Sonnet and Claude Haiku, in two client profiles. The `eager`
+The agent parts come from 13 read-only tasks (reading a feature gate, finding a dashboard, inspecting a database
+branch, and so on). Prompts name the entity but not the product, the way people ask, so the agent has to pick the
+server too. Each task is run with Claude Sonnet and Claude Haiku, in two client profiles. The `eager`
 profile loads every tool definition into the prompt. The `tool_search` profile defers them behind Anthropic's
-server-side tool search, which is how Claude Code handles large catalogs. The arm's score is the mean over the
+server-side tool search, which is how Claude Code handles large catalogs. The litellm_proxy arm runs
+eager only, since it has just three tools, and is compared with the direct eager cell. Searches, both Anthropic's
+server-side tool search and LiteLLM's `search_tools` and `get_tool_schema`, count toward tool calls but not as the
+first tool, so first tool means the first call that reaches an upstream tool. The arm's score is the mean over the
 model and profile cells.
 
 The tool surface part is deterministic and needs no model calls.

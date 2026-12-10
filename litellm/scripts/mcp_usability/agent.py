@@ -14,13 +14,16 @@ from typing import Final, Literal
 import httpx2
 import jsonschema
 from mcp import types
-from mcp_usability.connections import ClientTool, Connection
+from mcp_usability.catalogs import ToolSpec
+from mcp_usability.connections import ClientTool, Connection, match_upstream
 from mcp_usability.surface import anthropic_tool
 from mcp_usability.tasks import AgentTask
 
 Profile = Literal["eager", "tool_search"]
 PROFILES: Final[tuple[Profile, ...]] = ("eager", "tool_search")
 MAX_TURNS: Final = 10
+PROXY_DISCOVERY_TOOLS: Final = frozenset(("search_tools", "get_tool_schema"))
+PROXY_CALL_TOOL: Final = "call_tool"
 ANTHROPIC_URL: Final = "https://api.anthropic.com/v1/messages"
 SYSTEM_PROMPT: Final = (
     "You are an engineering assistant. Answer the user's question using the available MCP tools. "
@@ -34,6 +37,7 @@ class ToolCall:
     upstream: str | None
     schema_valid: bool
     is_error: bool
+    discovery: bool = False
 
 
 @dataclass(frozen=True)
@@ -51,12 +55,16 @@ class TaskRun:
     answer: str = ""
 
     @property
+    def first_action(self) -> ToolCall | None:
+        return next((call for call in self.calls if not call.discovery), None)
+
+    @property
     def first_tool_correct(self) -> bool:
-        return bool(self.calls) and self.calls[0].upstream == self.expected
+        return self.first_action is not None and self.first_action.upstream == self.expected
 
     @property
     def first_args_valid(self) -> bool:
-        return bool(self.calls) and self.calls[0].schema_valid
+        return self.first_action is not None and self.first_action.schema_valid
 
     @property
     def retries(self) -> int:
@@ -82,8 +90,7 @@ def _tools(connections: Sequence[Connection], profile: Profile) -> list[dict[str
     return defined
 
 
-def _schema_valid(tool: ClientTool, arguments: dict[str, object]) -> bool:
-    schema: Final = tool.upstream[1].input_schema if tool.upstream is not None else tool.tool.input_schema
+def _schema_valid(schema: object, arguments: object) -> bool:
     try:
         jsonschema.validate(arguments, schema)
     except jsonschema.ValidationError:
@@ -106,9 +113,43 @@ async def _invoke(tool: ClientTool, connection: Connection, arguments: dict[str,
 
 def answers(task: AgentTask, text: str) -> bool:
     normalized: Final = re.sub(r"(?<=\d)[,\u202f ](?=\d{3}\b)", "", text).lower()
-    return all(
-        re.search(rf"(?<![\d.]){re.escape(token.lower())}(?!\d)", normalized) for token in task.answer_tokens
-    )
+    return all(re.search(rf"(?<![\d.]){re.escape(token.lower())}(?!\d)", normalized) for token in task.answer_tokens)
+
+
+def _learn_proxy_ids(text: str, proxied: dict[str, tuple[str, ToolSpec]]) -> None:
+    try:
+        parsed: Final = json.loads(text)
+    except json.JSONDecodeError:
+        return
+    for entry in parsed if isinstance(parsed, list) else [parsed]:
+        if isinstance(entry, dict) and isinstance(entry.get("tool_id"), str) and isinstance(entry.get("name"), str):
+            upstream = match_upstream(entry["name"], None)
+            if upstream is not None:
+                proxied[entry["tool_id"]] = upstream
+
+
+def _record(
+    tool: ClientTool,
+    arguments: dict[str, object],
+    text: str,
+    is_error: bool,
+    proxied: dict[str, tuple[str, ToolSpec]],
+) -> ToolCall:
+    if tool.upstream is None and tool.mcp_name in PROXY_DISCOVERY_TOOLS:
+        _learn_proxy_ids(text, proxied)
+        return ToolCall(tool.visible_name, None, True, is_error, discovery=True)
+    if tool.upstream is None and tool.mcp_name == PROXY_CALL_TOOL:
+        target = proxied.get(str(arguments.get("tool_id")))
+        inner = arguments.get("arguments") or {}
+        return ToolCall(
+            tool.visible_name,
+            f"{target[0]}/{target[1].name}" if target is not None else None,
+            target is not None and _schema_valid(target[1].input_schema, inner),
+            is_error,
+        )
+    upstream: Final = f"{tool.upstream[0]}/{tool.upstream[1].name}" if tool.upstream is not None else None
+    schema: Final = tool.upstream[1].input_schema if tool.upstream is not None else tool.tool.input_schema
+    return ToolCall(tool.visible_name, upstream, _schema_valid(schema, arguments), is_error)
 
 
 async def run_task(
@@ -124,6 +165,7 @@ async def run_task(
     }
     messages: Final[list[dict[str, object]]] = [{"role": "user", "content": task.prompt}]
     calls: Final[list[ToolCall]] = []
+    proxied: Final[dict[str, tuple[str, ToolSpec]]] = {}
     started: Final = time.monotonic()
     prompt_tokens = 0
     final_text = ""
@@ -151,6 +193,11 @@ async def run_task(
         content = body["content"]
         messages.append({"role": "assistant", "content": content})
         final_text = " ".join(block.get("text", "") for block in content if block.get("type") == "text")
+        calls.extend(
+            ToolCall(block["name"], None, True, False, discovery=True)
+            for block in content
+            if block.get("type") == "server_tool_use"
+        )
         uses = [block for block in content if block.get("type") == "tool_use"]
         if not uses:
             break
@@ -166,8 +213,7 @@ async def run_task(
                 continue
             tool, connection = entry
             text, is_error = await _invoke(tool, connection, arguments)
-            upstream = f"{tool.upstream[0]}/{tool.upstream[1].name}" if tool.upstream is not None else None
-            calls.append(ToolCall(tool.visible_name, upstream, _schema_valid(tool, arguments), is_error))
+            calls.append(_record(tool, arguments, text, is_error, proxied))
             results.append({"type": "tool_result", "tool_use_id": use["id"], "content": text, "is_error": is_error})
         messages.append({"role": "user", "content": results})
     return TaskRun(
@@ -198,7 +244,7 @@ def anthropic_client() -> httpx2.AsyncClient:
 
 async def run_all(
     models: Sequence[str],
-    arms: dict[str, Sequence[Connection]],
+    arms: dict[str, tuple[Sequence[Connection], Sequence[Profile]]],
     tasks: Sequence[AgentTask],
     repetitions: int,
     concurrency: int,
@@ -208,15 +254,15 @@ async def run_all(
 
         async def bounded(arm: str, model: str, profile: Profile, task: AgentTask) -> TaskRun:
             async with limit:
-                return await run_task(client, model, arm, profile, arms[arm], task)
+                return await run_task(client, model, arm, profile, arms[arm][0], task)
 
         return list(
             await asyncio.gather(
                 *(
                     bounded(arm, model, profile, task)
-                    for arm in arms
+                    for arm, (_, profiles) in arms.items()
                     for model in models
-                    for profile in PROFILES
+                    for profile in profiles
                     for task in tasks
                     for _ in range(repetitions)
                 )

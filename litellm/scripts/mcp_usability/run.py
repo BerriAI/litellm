@@ -150,27 +150,41 @@ async def measure(args: argparse.Namespace, upstream_port: int, proxy_port: int,
             focused = await connect(stack, "statsig", f"http://127.0.0.1:{proxy_port}/mcp/statsig", auth, "statsig")
         except Exception:  # noqa: BLE001 - an unsupported focused endpoint scores zero
             focused = None
+        proxy_surface: Final = await connect(
+            stack, GATEWAY_CONNECTION, f"http://127.0.0.1:{proxy_port}/mcp/proxy", auth, None
+        )
+        gateway_surface: Final = await gateway_report(gateway, focused, direct)
         surfaces: Final = {
             "direct": direct_report(direct),
-            "litellm": await gateway_report(gateway, focused, direct),
+            "litellm": gateway_surface,
+            "litellm_proxy": gateway_surface,
+            "litellm_plus_direct_statsig": gateway_surface,
+        }
+        plan: Final = {
+            "direct": (direct, PROFILES),
+            "litellm": ([gateway], PROFILES),
+            "litellm_proxy": ([proxy_surface], ("eager",)),
+            "litellm_plus_direct_statsig": ([gateway, *(conn for conn in direct if conn.name == "statsig")], PROFILES),
         }
         runs: list[TaskRun] = []
         if not args.skip_agent:
-            runs = await run_all(
-                args.models, {"direct": direct, "litellm": [gateway]}, TASKS, args.repetitions, args.concurrency
-            )
-    cells: Final = [(model, profile) for model in args.models for profile in PROFILES] if runs else []
+            tasks = [task for task in TASKS if not args.tasks or task.task_id in args.tasks]
+            runs = await run_all(args.models, plan, tasks, args.repetitions, args.concurrency)
+    cells: Final = {
+        arm: [(model, profile) for model in args.models for profile in profiles] if runs else []
+        for arm, (_, profiles) in plan.items()
+    }
     stats: Final = {
         (arm, model, profile): agent_stats(
             [run for run in runs if (run.arm, run.model, run.profile) == (arm, model, profile)]
         )
         for arm in surfaces
-        for model, profile in cells
+        for model, profile in cells[arm]
     }
     arms: Final[dict[str, object]] = {}
     for arm, surface in surfaces.items():
         profiles = {}
-        for model, profile in cells:
+        for model, profile in cells[arm]:
             parts = components(stats[(arm, model, profile)], stats[("direct", model, profile)], surface)
             profiles[f"{model} {profile}"] = {
                 "score": usability_score(parts),
@@ -236,6 +250,7 @@ def main() -> None:
     parser.add_argument("--litellm-root", type=Path, default=SCRIPTS_DIR.parent.parent)
     parser.add_argument("--out", type=Path, default=Path("mcp-usability-results"))
     parser.add_argument("--models", nargs="+", default=list(DEFAULT_MODELS))
+    parser.add_argument("--tasks", nargs="+", default=[], help="task ids to run, all by default")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--concurrency", type=int, default=6)
     parser.add_argument("--skip-agent", action="store_true", help="surface checks only, no model calls")
