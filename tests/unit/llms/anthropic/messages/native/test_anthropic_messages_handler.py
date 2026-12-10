@@ -3270,7 +3270,7 @@ async def test_azure_messages_replay_encrypted_reasoning_only_to_responses(
             }
         ]
         assert [item for item in body["input"] if item.get("type") == "function_call_output"] == [
-            {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_text", "text": "391"}]}
+            {"type": "function_call_output", "call_id": "call_1", "output": "391"}
         ]
     else:
         assert route.calls.last.request.url.path.endswith("/chat/completions")
@@ -4281,3 +4281,225 @@ async def test_deferred_tools_reach_a_chat_backend_as_plain_tools_unless_emulate
         body: Final = json.loads(upstream.calls[0].request.content)
 
     assert [tool["function"]["name"] for tool in body["tools"]] == [tool["name"] for tool in tools]
+
+
+_BRIDGED_MODELS: Final = pytest.mark.parametrize(
+    "model",
+    ["fireworks_ai/accounts/fireworks/models/kimi-k3", "openai/gpt-4o-mini"],
+    ids=["chat_bridge", "responses_bridge"],
+)
+
+
+async def _send_bridged_messages(model: str, messages: list[object], *, is_async: bool, stream: bool) -> object:
+    if is_async:
+        return await litellm.anthropic.messages.acreate(
+            model=model, max_tokens=8, messages=messages, stream=stream, api_key="test-key"
+        )
+    return litellm.anthropic.messages.create(
+        model=model, max_tokens=8, messages=messages, stream=stream, api_key="test-key"
+    )
+
+
+async def _bridged_messages_rejection(
+    model: str, messages: list[object], *, is_async: bool, stream: bool
+) -> tuple[litellm.BadRequestError, int]:
+    with respx.mock(assert_all_called=False) as upstream:
+        provider: Final = upstream.route().mock(return_value=httpx.Response(500))
+        with pytest.raises(litellm.BadRequestError) as rejected:
+            await _send_bridged_messages(model, messages, is_async=is_async, stream=stream)
+    return rejected.value, provider.call_count
+
+
+@pytest.mark.asyncio
+@_BRIDGED_MODELS
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+async def test_bridged_message_without_role_answers_400_before_any_provider_call(
+    monkeypatch: pytest.MonkeyPatch, model: str, is_async: bool, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    rejected, provider_calls = await _bridged_messages_rejection(
+        model, [{"role": "user", "content": "hi"}, {"content": "no role"}], is_async=is_async, stream=stream
+    )
+
+    assert rejected.status_code == 400
+    assert rejected.message == "litellm.BadRequestError: messages.1.role: Field required"
+    assert rejected.body == {"type": "invalid_request_error", "param": "messages.1.role"}
+    assert rejected.llm_provider == model.split("/")[0]
+    assert provider_calls == 0
+
+
+@pytest.mark.asyncio
+@_BRIDGED_MODELS
+@pytest.mark.parametrize(
+    ("message", "param", "error"),
+    [
+        (
+            {"role": "bogus", "content": "hi"},
+            "messages.1.role",
+            'messages: Unexpected role "bogus". Allowed roles are "user", "assistant" or "system"',
+        ),
+        (
+            {"role": ["user"], "content": "hi"},
+            "messages.1.role",
+            "messages.1.role: Input should be 'user', 'assistant', 'system'",
+        ),
+        ({"role": None, "content": "hi"}, "messages.1.role", "messages.1.role: Input should be 'user', 'assistant', 'system'"),
+        ("hi", "messages.1", "messages.1: Input does not match the expected shape."),
+    ],
+    ids=["unknown_role", "unhashable_role", "null_role", "not_an_object"],
+)
+async def test_bridged_message_with_an_invalid_role_answers_400_instead_of_being_dropped(
+    monkeypatch: pytest.MonkeyPatch, model: str, message: object, param: str, error: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    rejected, provider_calls = await _bridged_messages_rejection(
+        model, [{"role": "user", "content": "hi"}, message], is_async=True, stream=False
+    )
+
+    assert rejected.status_code == 400
+    assert rejected.message == f"litellm.BadRequestError: {error}"
+    assert rejected.body == {"type": "invalid_request_error", "param": param}
+    assert provider_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_chat_bridged_messages_accept_litellm_message_objects(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    completion: Final = {
+        "id": "chatcmpl-message-objects",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "kimi-k3",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    with respx.mock(assert_all_called=True) as upstream:
+        provider: Final = upstream.route().mock(return_value=httpx.Response(200, json=completion))
+        result: Final = await litellm.anthropic.messages.acreate(
+            model="fireworks_ai/accounts/fireworks/models/kimi-k3",
+            max_tokens=8,
+            messages=[litellm.Message(role="user", content="hi")],
+            api_key="test-key",
+        )
+
+    assert result["content"] == [{"type": "text", "text": "ok"}]
+    assert [
+        (message["role"], message["content"]) for message in json.loads(provider.calls.last.request.content)["messages"]
+    ] == [("user", "hi")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("request_drop_params", "global_drop_params"), [(True, False), (None, True)], ids=["per_request", "global"]
+)
+async def test_bridged_messages_with_drop_params_drop_messages_with_an_unsupported_role_and_keep_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    is_async: bool,
+    request_drop_params: bool | None,
+    global_drop_params: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    completion: Final = {
+        "id": "chatcmpl-drop-params",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "kimi-k3",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"), respx.mock(assert_all_called=True) as upstream:
+        provider: Final = upstream.route().mock(return_value=httpx.Response(200, json=completion))
+        create: Final = litellm.anthropic.messages.acreate if is_async else litellm.anthropic.messages.create
+        pending: Final = create(
+            model="fireworks_ai/accounts/fireworks/models/kimi-k3",
+            max_tokens=8,
+            messages=[
+                {"role": "developer", "content": "dropped"},
+                {"role": "user", "content": "hi"},
+                {"role": "bogus", "content": "dropped"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "system", "content": "be brief"},
+            ],
+            drop_params=request_drop_params,
+            api_key="test-key",
+        )
+        result: Final = await pending if is_async else pending
+
+    assert result["content"] == [{"type": "text", "text": "ok"}]
+    assert json.loads(provider.calls.last.request.content)["messages"] == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "system", "content": "be brief"},
+    ]
+    assert [record.getMessage() for record in caplog.records if record.getMessage().startswith("Dropping")] == [
+        "Dropping 2 message(s) with an unsupported role for model=fireworks_ai/accounts/fireworks/models/kimi-k3 "
+        "(drop_params=True), the first at messages.0.role. The provider never sees them, so the reply ignores what "
+        "they held."
+    ]
+
+
+@pytest.mark.asyncio
+@_BRIDGED_MODELS
+async def test_bridged_messages_with_drop_params_answer_400_when_no_message_has_a_valid_role(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    with respx.mock(assert_all_called=False) as upstream:
+        provider: Final = upstream.route().mock(return_value=httpx.Response(500))
+        with pytest.raises(litellm.BadRequestError) as rejected:
+            await litellm.anthropic.messages.acreate(
+                model=model,
+                max_tokens=8,
+                messages=[{"role": "developer", "content": "hi"}, {"role": "bogus", "content": "hi"}],
+                drop_params=True,
+                api_key="test-key",
+            )
+
+    assert rejected.value.status_code == 400
+    assert rejected.value.message == (
+        'litellm.BadRequestError: messages: Unexpected role "developer". Allowed roles are "user", "assistant" or '
+        '"system"'
+    )
+    assert provider.call_count == 0
+
+
+@pytest.mark.asyncio
+@_BRIDGED_MODELS
+@pytest.mark.parametrize(
+    ("message", "error"),
+    [
+        ({"content": "no role"}, "messages.2.role: Field required"),
+        ({"role": None, "content": "hi"}, "messages.2.role: Input should be 'user', 'assistant', 'system'"),
+        ({"role": "", "content": "hi"}, "messages.2.role: Input should be 'user', 'assistant', 'system'"),
+        ("hi", "messages.2: Input does not match the expected shape."),
+    ],
+    ids=["no_role", "null_role", "empty_role", "not_an_object"],
+)
+async def test_bridged_messages_with_drop_params_still_answer_400_for_a_message_without_a_role(
+    monkeypatch: pytest.MonkeyPatch, model: str, message: object, error: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    rejected, provider_calls = await _bridged_messages_rejection(
+        model,
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "developer", "content": "hi"},
+            message,
+            {"role": "developer", "content": "hi"},
+        ],
+        is_async=True,
+        stream=False,
+    )
+
+    assert rejected.status_code == 400
+    assert rejected.message == f"litellm.BadRequestError: {error}"
+    assert provider_calls == 0

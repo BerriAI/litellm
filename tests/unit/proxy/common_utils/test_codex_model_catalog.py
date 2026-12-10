@@ -10,8 +10,8 @@ from packaging.version import Version
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.utils import get_service_tier_cost_key
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.llm_cost_calc.utils import get_service_tier_cost_key
 from litellm.llms.bedrock.common_utils import bedrock_model_name_without_provider
 from litellm.proxy.common_utils.codex_model_catalog import (
     CODEX_BEDROCK_MODELS_MINIMAL_CLIENT_VERSION,
@@ -1693,3 +1693,50 @@ def test_catalog_etag_ignores_the_order_a_process_iterates_priced_service_tiers_
     assert codex_catalog_etag("upstream", [row_with_tiers("flex", "priority")]) == codex_catalog_etag(
         "upstream", [row_with_tiers("priority", "flex")]
     )
+
+
+@pytest.mark.parametrize(
+    ("row_id", "upstream"),
+    [
+        ("gpt-6.1-sol", "openai/gpt-6.1-sol"),
+        ("team-openai-gpt", "openai/gpt-6.1-sol"),
+        ("team-azure-gpt", "azure/gpt-6.1-sol"),
+    ],
+)
+def test_stock_model_with_responses_lite_enabled_is_served_with_responses_lite_off(row_id: str, upstream: str) -> None:
+    bundled: Final = bundled_codex_models()["gpt-6.1-sol"]
+    assert bundled.use_responses_lite is True
+
+    (entry,) = json.loads(codex_models_response_json((_row(row_id, upstream_model=upstream),), byte_limit=None).json)[
+        "models"
+    ]
+
+    assert entry["use_responses_lite"] is False
+    assert entry["web_search_tool_type"] == bundled.model_dump(mode="json")["web_search_tool_type"]
+    assert entry["tool_mode"] == bundled.model_dump(mode="json")["tool_mode"]
+
+
+def test_stock_model_omitting_responses_lite_keeps_field_absent() -> None:
+    stock: Final = MappingProxyType({"legacy-gpt": _stock("legacy-gpt")})
+
+    (entry,) = json.loads(codex_models_response_json((_row("legacy-gpt"),), stock=stock, instructions=_PROMPT).json)[
+        "models"
+    ]
+
+    assert "use_responses_lite" not in entry
+
+
+def test_merged_catalog_disables_responses_lite_for_added_models_but_keeps_upstream_untouched() -> None:
+    upstream_entry: Final = {"slug": "gpt-6.1-sol", "priority": 0, "use_responses_lite": True}
+    upstream_body: Final = json.dumps({"models": [upstream_entry]}).encode()
+
+    merged: Final = merged_codex_catalog(
+        upstream_body,
+        (_row("team-gpt", upstream_model="openai/gpt-6.1-sol"),),
+        byte_limit=None,
+    )
+    assert merged is not None
+    by_slug: Final = {entry["slug"]: entry for entry in json.loads(merged)["models"]}
+
+    assert by_slug["gpt-6.1-sol"]["use_responses_lite"] is True
+    assert by_slug["team-gpt"]["use_responses_lite"] is False

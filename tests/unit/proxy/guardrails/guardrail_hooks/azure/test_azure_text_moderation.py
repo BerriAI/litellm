@@ -1,21 +1,34 @@
+import json
 import logging
+from collections.abc import AsyncIterator
 from typing import Final, cast
 from unittest.mock import Mock, patch
 
 import httpx
 import pytest
 from fastapi import HTTPException
-from pydantic import JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from litellm import DualCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.azure.text_moderation import (
     AzureContentSafetyTextModerationGuardrail,
 )
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+from litellm.proxy.utils import ProxyLogging
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import CallTypesLiteral, Choices, Message, ModelResponse
+from litellm.types.utils import (
+    CallTypesLiteral,
+    Choices,
+    Delta,
+    Message,
+    ModelResponse,
+    ModelResponseStream,
+    StreamingChoices,
+)
 
 
 @pytest.mark.asyncio
@@ -386,29 +399,114 @@ async def test_azure_text_moderation_guardrail_post_call_checks_all_choices():
         ]
 
 
-@pytest.mark.asyncio
-async def test_azure_text_moderation_guardrail_post_call_streaming_hook():
-
-    azure_text_moderation_guardrail = AzureContentSafetyTextModerationGuardrail(
+async def _stream_chunk_through_proxy_hooks(severity: int, content: str = "One, two,") -> tuple[object, Mock]:
+    guardrail: Final = AzureContentSafetyTextModerationGuardrail(
         guardrail_name="azure_text_moderation",
         api_key="azure_text_moderation_api_key",
         api_base="azure_text_moderation_api_base",
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
     )
-    with patch.object(azure_text_moderation_guardrail, "async_make_request") as mock_async_make_request:
-        mock_async_make_request.return_value = {
-            "blocklistsMatch": [],
-            "categoriesAnalysis": [
-                {"category": "Hate", "severity": 0},
-            ],
-        }
-        result = await azure_text_moderation_guardrail.async_post_call_streaming_hook(
+    chunk: Final = ModelResponseStream(
+        id="chatcmpl-stream",
+        model="claude-haiku-5-5",
+        choices=[StreamingChoices(index=0, delta=Delta(content=content, role="assistant"))],
+    )
+    with (
+        patch("litellm.callbacks", [guardrail]),
+        patch.object(guardrail.async_handler, "post", return_value=_moderation_response(severity)) as mock_post,
+    ):
+        sent: Final = await ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_hook(
+            data={},
+            response=chunk,
             user_api_key_dict=UserAPIKeyAuth(api_key="azure_text_moderation_api_key"),
-            response="Hello world",
         )
+    return sent, mock_post
 
-        assert result is not None
-        mock_async_make_request.assert_called_once()
-        assert mock_async_make_request.call_args.kwargs["text"] == "Hello world"
+
+@pytest.mark.asyncio
+async def test_streamed_chat_chunks_stay_json_after_passing_text_moderation() -> None:
+    sent, mock_post = await _stream_chunk_through_proxy_hooks(severity=0)
+
+    assert mock_post.call_args.kwargs["json"]["text"] == "One, two,"
+    wire: Final = sent.model_dump_json() if isinstance(sent, BaseModel) else str(sent)
+    parsed: Final = ModelResponseStream.model_validate_json(wire)
+    assert parsed.object == "chat.completion.chunk"
+    assert parsed.choices[0].delta.content == "One, two,"
+
+
+@pytest.mark.asyncio
+async def test_whitespace_only_streamed_chunk_stays_json_without_calling_azure() -> None:
+    sent, mock_post = await _stream_chunk_through_proxy_hooks(severity=0, content=" \n")
+
+    mock_post.assert_not_called()
+    wire: Final = sent.model_dump_json() if isinstance(sent, BaseModel) else str(sent)
+    assert ModelResponseStream.model_validate_json(wire).choices[0].delta.content == " \n"
+
+
+class _FailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[Exception, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.failures = (*self.failures, original_exception)
+
+
+async def _served_frames(callbacks: tuple[CustomLogger, ...], *contents: str) -> tuple[str, ...]:
+    from litellm.proxy.proxy_server import async_data_generator
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        for content in contents:
+            yield ModelResponseStream(
+                id="chatcmpl-stream",
+                model="claude-haiku-5-5",
+                choices=[StreamingChoices(index=0, delta=Delta(content=content, role="assistant"))],
+            )
+
+    with patch("litellm.callbacks", list(callbacks)):
+        served: Final = async_data_generator(upstream(), UserAPIKeyAuth(api_key="azure_text_moderation_api_key"), {})
+        return tuple([frame.decode() if isinstance(frame, bytes) else str(frame) async for frame in served])
+
+
+def _streaming_guardrail() -> AzureContentSafetyTextModerationGuardrail:
+    return AzureContentSafetyTextModerationGuardrail(
+        guardrail_name="azure_text_moderation",
+        api_key="azure_text_moderation_api_key",
+        api_base="azure_text_moderation_api_base",
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_banned_word_split_across_streamed_chunks_ends_the_stream_with_a_readable_error() -> None:
+    guardrail: Final = _streaming_guardrail()
+    with patch.object(guardrail.async_handler, "post", side_effect=_moderation_flagging("banana")):
+        frames: Final = await _served_frames((guardrail,), "ban", "ana")
+
+    events: Final = [json.loads(frame.removeprefix("data: ")) for frame in frames if frame.startswith("data: {")]
+    assert events[0]["choices"][0]["delta"]["content"] == "ban"
+    assert "Hate" in events[-1]["error"]["message"]
+    assert frames[-1] == "data: [DONE]\n\n"
+
+
+@pytest.mark.asyncio
+async def test_stream_blocked_by_text_moderation_reaches_failure_callbacks() -> None:
+    guardrail: Final = _streaming_guardrail()
+    recorder: Final = _FailureRecorder()
+    with patch.object(guardrail.async_handler, "post", side_effect=_moderation_flagging("banana")):
+        await _served_frames((guardrail, recorder), "ban", "ana")
+
+    assert len(recorder.failures) == 1
+    assert isinstance(recorder.failures[0], HTTPException)
+    assert "Hate" in str(recorder.failures[0].detail)
 
 
 def test_split_text_by_words():

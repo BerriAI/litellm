@@ -3,7 +3,7 @@ import contextlib
 import json
 import math
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
@@ -19,7 +19,7 @@ from litellm.constants import (
     ANTHROPIC_MESSAGES_STREAM_CLIENT_STALL_TIMEOUT_SECONDS,
     ANTHROPIC_MESSAGES_STREAM_RELAY_QUEUE_MAXSIZE,
 )
-from litellm.litellm_core_utils.core_helpers import loads_json_object, process_response_headers
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object, process_response_headers
 from litellm.litellm_core_utils.exception_mapping_utils import with_deployment_debug_info
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -84,11 +84,15 @@ async def _next_relay_item(
     return _PUMP_EXITED
 
 
+def sse_event_name(line: bytes | bytearray) -> bytes | None:
+    return bytes(line[len(b"event:") :].removeprefix(b" ")) if line.startswith(b"event:") else None
+
+
 def is_message_stop_chunk(chunk: object) -> bool:
     if isinstance(chunk, dict):
         return chunk.get("type") == "message_stop"
     if isinstance(chunk, (bytes, bytearray)):
-        return any(line == b"event: message_stop" for line in chunk.splitlines())
+        return any(sse_event_name(line) == b"message_stop" for line in chunk.splitlines())
     return False
 
 
@@ -115,13 +119,18 @@ def is_anthropic_ping_chunk(chunk: object) -> bool:
         return chunk.get("type") == "ping"
     if not isinstance(chunk, (bytes, bytearray)):
         return False
-    event_lines: Final = tuple(line for line in chunk.splitlines() if line.startswith(b"event:"))
+    lines: Final = chunk.splitlines()
+    event_names: Final = tuple(name for name in map(sse_event_name, lines) if name is not None)
     return (
-        bool(event_lines)
-        and all(line == b"event: ping" for line in event_lines)
-        and chunk.startswith(b"event: ping")
+        bool(event_names)
+        and all(name == b"ping" for name in event_names)
+        and sse_event_name(lines[0]) == b"ping"
         and chunk.endswith((b"\n\n", b"\r\n\r\n"))
     )
+
+
+_MAX_CARRIED_LINE_BYTES: Final = 64 * 1024
+_NOT_A_LINE_START: Final = b"\xff"
 
 
 def is_anthropic_content_delta_chunk(chunk: object) -> bool:
@@ -135,8 +144,50 @@ def is_anthropic_content_delta_chunk(chunk: object) -> bool:
     if isinstance(chunk, dict):
         return chunk.get("type") == "content_block_delta"
     if isinstance(chunk, (bytes, bytearray)):
-        return any(line == b"event: content_block_delta" for line in chunk.splitlines())
+        return any(sse_event_name(line) == b"content_block_delta" for line in chunk.splitlines())
     return False
+
+
+_TOOL_CALL_BLOCK_TYPES: Final = frozenset(("tool_use", "server_tool_use"))
+
+
+def _starts_tool_use_block(event: object) -> bool:
+    payload: Final = as_str_mapping(event)
+    if payload is None or payload.get("type") != "content_block_start":
+        return False
+    block: Final = as_str_mapping(payload.get("content_block"))
+    return block is not None and block.get("type") in _TOOL_CALL_BLOCK_TYPES
+
+
+def is_anthropic_first_output_chunk(chunk: object) -> bool:
+    """Whether a chunk carries the model's first output: a ``content_block_delta``, or a
+    ``content_block_start`` that already names the tool the model calls."""
+    if is_anthropic_content_delta_chunk(chunk):
+        return True
+    if isinstance(chunk, (bytes, bytearray)):
+        return any(_starts_tool_use_block(_decoded_sse_data_line(line)) for line in bytes(chunk).splitlines())
+    return _starts_tool_use_block(chunk)
+
+
+def anthropic_first_output_detector() -> Callable[[object], bool]:
+    """Detect the first output frame across transport chunk boundaries."""
+    pending = b""  # rebind-ok: the unterminated last line carried into the next chunk
+
+    def is_first_output(chunk: object) -> bool:
+        nonlocal pending
+        if not isinstance(chunk, (bytes, bytearray)):
+            pending = b""  # rebind-ok: a non-byte chunk ends any split line
+            return is_anthropic_first_output_chunk(chunk)
+        window: Final = pending + bytes(chunk)
+        if is_anthropic_first_output_chunk(window):
+            return True
+        last_line: Final = window.rpartition(b"\n")[2]
+        pending = (  # rebind-ok: carry this chunk's unterminated line
+            last_line if len(last_line) <= _MAX_CARRIED_LINE_BYTES else _NOT_A_LINE_START
+        )
+        return False
+
+    return is_first_output
 
 
 def _decoded_sse_data_line(line: bytes) -> object | None:

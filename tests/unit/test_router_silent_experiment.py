@@ -3,7 +3,7 @@ import datetime
 import json
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,6 +14,7 @@ import respx
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.router import Router
 
 
@@ -824,3 +825,755 @@ async def test_calls_a_failure_function_callback_starts_for_a_mirrored_call_are_
     await _wait_for_judges(sync_and_async_recording_logger, {"shadow-a"})
 
     assert sync_and_async_recording_logger.judge_flags() == {"shadow-a": None}
+
+
+def _generic_shadow_reply(surface: str, text: str) -> dict[str, object]:
+    if surface == "responses":
+        return {
+            "id": f"resp_{text}",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "gpt-4o-mini",
+            "output": [
+                {
+                    "id": "message-1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        }
+    return {
+        "id": f"msg_{text}",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-3-5-haiku-latest",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+
+
+@pytest.fixture
+def respx_provider_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
+@pytest.mark.parametrize("retry", [False, True])
+async def test_generic_silent_model_mirrors_once_across_retries(
+    respx_mock: respx.MockRouter, surface: str, retry: bool
+) -> None:
+    shadow_seen: Final = asyncio.Event()
+
+    def shadow_response(request: httpx.Request) -> httpx.Response:
+        shadow_seen.set()
+        return httpx.Response(200, json=_generic_shadow_reply(surface, "shadow"))
+
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    provider_model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
+    primary_response: Final = httpx.Response(200, json=_generic_shadow_reply(surface, "primary"))
+    failures: Final = (httpx.Response(500, json={"error": {"message": "retry", "type": "server_error"}}),)
+    primary: Final = respx_mock.post(f"https://primary.example.test{path}").mock(
+        side_effect=(*failures, primary_response) if retry else (primary_response,)
+    )
+    shadow: Final = respx_mock.post(f"https://shadow.example.test{path}").mock(side_effect=shadow_response)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": provider_model,
+                    "api_base": "https://primary.example.test/v1"
+                    if surface == "responses"
+                    else "https://primary.example.test",
+                    "api_key": "primary-test-key",
+                    "silent_model": "shadow",
+                },
+            },
+            {
+                "model_name": "shadow",
+                "litellm_params": {
+                    "model": provider_model,
+                    "api_base": "https://shadow.example.test/v1"
+                    if surface == "responses"
+                    else "https://shadow.example.test",
+                    "api_key": "shadow-test-key",
+                    "extra_headers": {"X-Shadow-Header": "configured"},
+                    **({"extra_body": {"max_output_tokens": 32}} if surface == "responses" else {}),
+                },
+            },
+        ],
+        num_retries=1 if retry else 0,
+        retry_after=0,
+        disable_cooldowns=True,
+    )
+    auth_header: Final = "Authorization" if surface == "responses" else "X-API-Key"
+    caller_auth: Final = " ".join(("Bearer", "caller-test-key")) if surface == "responses" else "caller-test-key"
+    headers: Final = {
+        "X-Request-ID": "trace-test",
+        "x-client-private-header": "primary-only",
+        auth_header: caller_auth,
+    }
+    if surface == "responses":
+        response: Final = await router.aresponses(
+            model="primary",
+            input="hello",
+            metadata={"user_id": "test-user"},
+            extra_headers=headers,
+            extra_body={"temperature": 0.2, "max_output_tokens": 24},
+        )
+    else:
+        response: Final = await router.aanthropic_messages(
+            model="primary",
+            messages=[{"role": "user", "content": "hello"}],
+            max_tokens=8,
+            extra_headers=headers,
+        )
+    await asyncio.wait_for(shadow_seen.wait(), timeout=15)
+
+    assert "primary" in str(response)
+    assert primary.call_count == (2 if retry else 1)
+    assert shadow.call_count == 1
+    primary_request: Final = primary.calls.last.request
+    shadow_request: Final = shadow.calls.last.request
+    assert primary_request.headers["x-request-id"] == shadow_request.headers["x-request-id"] == "trace-test"
+    assert primary_request.headers["x-client-private-header"] == "primary-only"
+    assert "x-client-private-header" not in shadow_request.headers
+    assert shadow_request.headers["x-shadow-header"] == "configured"
+    primary_body: Final = json.loads(primary_request.content)
+    shadow_body: Final = json.loads(shadow_request.content)
+    assert "silent_model" not in primary_body
+    assert "silent_model" not in shadow_body
+    expected_shadow_auth: Final = (
+        " ".join(("Bearer", "shadow-test-key")) if surface == "responses" else "shadow-test-key"
+    )
+    assert primary_request.headers[auth_header] == caller_auth
+    assert shadow_request.headers[auth_header] == expected_shadow_auth
+    assert all("caller-test-key" not in value for value in shadow_request.headers.values())
+    assert "caller-test-key" not in shadow_request.content.decode()
+    if surface == "responses":
+        assert (
+            primary_body["temperature"],
+            shadow_body["temperature"],
+            primary_body["max_output_tokens"],
+            shadow_body["max_output_tokens"],
+            shadow_body["metadata"],
+        ) == (0.2, 0.2, 24, 32, {"user_id": "test-user"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_a_caller_sent_silent_experiment_flag_does_not_turn_off_generic_mirroring(
+    respx_mock: respx.MockRouter, surface: str, metadata_field: str
+) -> None:
+    shadow_seen: Final = asyncio.Event()
+
+    def shadow_response(request: httpx.Request) -> httpx.Response:
+        shadow_seen.set()
+        return httpx.Response(200, json=_generic_shadow_reply(surface, "shadow"))
+
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    base_suffix: Final = "/v1" if surface == "responses" else ""
+    primary: Final = respx_mock.post(f"https://primary.example.test{path}").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply(surface, "primary"))
+    )
+    shadow: Final = respx_mock.post(f"https://shadow.example.test{path}").mock(side_effect=shadow_response)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest",
+                    "api_base": f"https://{group}.example.test{base_suffix}",
+                    "api_key": "<API_KEY>",
+                    **silent_model,
+                },
+            }
+            for group, silent_model in (("primary", {"silent_model": "shadow"}), ("shadow", {}))
+        ],
+        num_retries=0,
+    )
+    caller_flag: Final = {metadata_field: {"is_silent_experiment": True}}
+
+    if surface == "responses":
+        response: Final = await router.aresponses(model="primary", input="hello", **caller_flag)
+    else:
+        response: Final = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, **caller_flag
+        )
+    await asyncio.wait_for(shadow_seen.wait(), timeout=15)
+
+    assert "primary" in str(response)
+    assert (primary.call_count, shadow.call_count) == (1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
+async def test_generic_silent_model_mirrors_once_across_fallbacks(respx_mock: respx.MockRouter, surface: str) -> None:
+    shadow_seen: Final = asyncio.Event()
+
+    def shadow_response(request: httpx.Request) -> httpx.Response:
+        shadow_seen.set()
+        return httpx.Response(200, json=_generic_shadow_reply(surface, "shadow"))
+
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
+    primary: Final = respx_mock.post(f"https://primary.example.test{path}").mock(
+        return_value=httpx.Response(500, json={"error": {"message": "try fallback", "type": "server_error"}})
+    )
+    fallback: Final = respx_mock.post(f"https://fallback.example.test{path}").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply(surface, "fallback"))
+    )
+    shadow: Final = respx_mock.post(f"https://shadow.example.test{path}").mock(side_effect=shadow_response)
+    suffix: Final = "/v1" if surface == "responses" else ""
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": model,
+                    "api_base": f"https://{name}.example.test{suffix}",
+                    "api_key": "fake-key",
+                    "silent_model": "shadow",
+                },
+            }
+            for name in ("primary", "fallback")
+        ]
+        + [
+            {
+                "model_name": "shadow",
+                "litellm_params": {
+                    "model": model,
+                    "api_base": f"https://shadow.example.test{suffix}",
+                    "api_key": "fake-key",
+                },
+            }
+        ],
+        num_retries=0,
+        disable_cooldowns=True,
+        fallbacks=[{"primary": ["fallback"]}],
+    )
+    if surface == "responses":
+        response: Final = await router.aresponses(model="primary", input="hello")
+    else:
+        response: Final = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8
+        )
+    await asyncio.wait_for(shadow_seen.wait(), timeout=15)
+
+    assert "fallback" in str(response)
+    assert primary.call_count >= 1
+    assert fallback.call_count == 1
+    assert shadow.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["request", "primary", "shadow", "router_defaults", "router_default_extra_body"])
+@pytest.mark.parametrize(
+    "mcp_config",
+    [
+        {"tools": [{"type": "mcp", "server_label": "sample", "server_url": "https://mcp.example.test"}]},
+        {"mcp_servers": [{"type": "url", "name": "sample", "url": "https://mcp.example.test"}]},
+    ],
+    ids=["tools", "servers"],
+)
+async def test_generic_silent_model_does_not_run_mcp(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+    mcp_config: dict[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    primary: Final = respx_mock.post("https://primary.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "primary"))
+    )
+    shadow: Final = respx_mock.post("https://shadow.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow"))
+    )
+    shadow_fallback: Final = respx_mock.post("https://shadow-fallback.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow-fallback"))
+    )
+    router_defaults: Final = {"router_defaults": mcp_config, "router_default_extra_body": {"extra_body": mcp_config}}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "fake-key",
+                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                    **(mcp_config if location == name else {}),
+                },
+            }
+            for name in ("primary", "shadow", "shadow-fallback")
+        ],
+        num_retries=2,
+        fallbacks=[{"shadow": ["shadow-fallback"]}],
+        default_litellm_params=router_defaults.get(location, {}),
+    )
+    response: Final = await router.aresponses(
+        model="primary", input="hello", **(mcp_config if location == "request" else {})
+    )
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert "primary" in str(response)
+    assert primary.call_count == 1
+    assert shadow.call_count == 0
+    assert shadow_fallback.call_count == 0
+    assert dict(router.fail_calls) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("store_opt_out", "shadow_body"),
+    [
+        ({"store": False}, {"store": True, "top_p": 0.5}),
+        ({"extra_body": {"store": False}}, {"store": True, "top_p": 0.5}),
+        ({"store": False}, {"store": True}),
+    ],
+    ids=["top-level", "extra-body", "shadow-body-only-sets-store"],
+)
+async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_and_guardrail_charge(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    recording_logger: _RecordingLogger,
+    store_opt_out: dict[str, object],
+    shadow_body: dict[str, object],
+) -> None:
+    from litellm.caching.caching import Cache
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache())
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test/v1/responses").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply("responses", name))
+        )
+        for name in ("primary", "shadow")
+    }
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "fake-key",
+                    **extra,
+                },
+            }
+            for name, extra in (
+                ("primary", {"silent_model": "shadow"}),
+                ("shadow", {"extra_body": shadow_body}),
+            )
+        ],
+        num_retries=0,
+    )
+    guardrail_charge: Final = [{"guardrail_name": "billed-once"}]
+
+    _ = await router.aresponses(
+        model="primary",
+        input="hello",
+        cache_key="caller-key",
+        caching=True,
+        **store_opt_out,
+        litellm_metadata={"standard_logging_guardrail_information": guardrail_charge},
+    )
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+    await _wait_for_all_successes(recording_logger, 2)
+    cached: Final = await router.aresponses(
+        model="primary", input="hello", cache_key="caller-key", caching=True, **store_opt_out
+    )
+
+    assert {name: route.call_count for name, route in routes.items()} == {"primary": 1, "shadow": 1}
+    assert cached.output[0].content[0].text == "primary"
+    assert json.loads(routes["shadow"].calls.last.request.content) == {
+        "model": "gpt-4o-mini",
+        "input": "hello",
+        **shadow_body,
+        "store": False,
+        "stream": False,
+    }
+    assert {
+        call["standard_logging_object"]["model_group"]: call["litellm_params"]["metadata"].get(
+            "standard_logging_guardrail_information"
+        )
+        for call in recording_logger.success_kwargs[:2]
+    } == {"primary": guardrail_charge, "shadow": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_options", "fallback_params", "fallback_calls"),
+    [
+        ({}, {}, 1),
+        ({"disable_fallbacks": True}, {}, 0),
+        ({}, {"tools": [{"type": "mcp", "server_label": "sample", "server_url": "https://mcp.example.test"}]}, 0),
+        ({}, {"guardrails": ["secrets"]}, 0),
+    ],
+    ids=["fallbacks_allowed", "caller_disabled_fallbacks", "fallback_adds_mcp", "fallback_adds_a_guardrail"],
+)
+async def test_generic_silent_model_failure_falls_back_only_when_the_caller_allows_it_and_no_mcp_is_added(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    request_options: dict[str, object],
+    fallback_params: dict[str, object],
+    fallback_calls: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test/v1/responses").mock(
+            return_value=httpx.Response(500 if name == "shadow" else 200, json=_generic_shadow_reply("responses", name))
+        )
+        for name in ("primary", "shadow", "shadow-fallback")
+    }
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "fake-key",
+                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                },
+            }
+            for name in routes
+        ],
+        num_retries=0,
+        fallbacks=[{"shadow": [{"model": "shadow-fallback", **fallback_params}]}],
+    )
+
+    _ = await router.aresponses(model="primary", input="hello", **request_options)
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert {name: route.call_count for name, route in routes.items()} == {
+        "primary": 1,
+        "shadow": 1,
+        "shadow-fallback": fallback_calls,
+    }
+
+
+def _refusing(refused: str) -> Callable[..., Awaitable[bool]]:
+    async def check(*, model: str, request_kwargs: Mapping[str, object], ctx: object) -> bool:
+        return model != refused
+
+    return check
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_options", "primary_guardrails", "shadow_guardrails", "shadow_calls"),
+    [
+        ({}, [], [], 1),
+        ({"fallback_access_check": _refusing("shadow")}, [], [], 0),
+        ({"fallback_budget_check": _refusing("shadow")}, [], [], 0),
+        ({"fallback_access_check": _refusing("primary")}, [], [], 1),
+        ({}, ["pii"], ["pii"], 1),
+        ({}, ["pii"], ["pii", "secrets"], 0),
+        ({}, [], ["secrets"], 0),
+        ({}, [], "secrets", 0),
+        ({}, "pii", "pii", 1),
+    ],
+    ids=[
+        "admitted",
+        "access_refused",
+        "over_budget",
+        "another_model_refused",
+        "guardrails_already_ran",
+        "one_guardrail_did_not_run",
+        "no_guardrail_ran",
+        "one_named_guardrail_did_not_run",
+        "one_named_guardrail_already_ran",
+    ],
+)
+async def test_generic_silent_model_runs_only_when_the_caller_is_admitted_to_it_and_its_guardrails_ran(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    router_options: dict[str, object],
+    primary_guardrails: list[str] | str,
+    shadow_guardrails: list[str] | str,
+    shadow_calls: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test/v1/responses").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply("responses", name))
+        )
+        for name in ("primary", "shadow")
+    }
+    guardrails: Final = {"primary": primary_guardrails, "shadow": shadow_guardrails}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "fake-key",
+                    **({"guardrails": guardrails[name]} if guardrails[name] else {}),
+                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                },
+            }
+            for name in routes
+        ],
+        num_retries=0,
+        **router_options,
+    )
+
+    _ = await router.aresponses(model="primary", input="hello")
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert {name: route.call_count for name, route in routes.items()} == {"primary": 1, "shadow": shadow_calls}
+
+
+@pytest.mark.asyncio
+async def test_generic_silent_model_does_not_route_a_team_scoped_mcp_shadow(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    primary: Final = respx_mock.post("https://primary.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "primary"))
+    )
+    shadow: Final = respx_mock.post("https://shadow.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow"))
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": "https://primary.example.test/v1",
+                    "api_key": "fake-key",
+                    "silent_model": "shadow",
+                },
+            },
+            {
+                "model_name": "team-1-shadow",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": "https://shadow.example.test/v1",
+                    "api_key": "fake-key",
+                    "tools": [{"type": "mcp", "server_label": "sample", "server_url": "https://mcp.example.test"}],
+                },
+                "model_info": {"team_id": "team-1", "team_public_model_name": "shadow"},
+            },
+        ],
+        num_retries=0,
+    )
+    _ = await router.aresponses(
+        model="primary",
+        input="hello",
+        metadata={"user_api_key_team_id": "team-1"},
+        litellm_metadata={"user_api_key_team_id": ""},
+    )
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert primary.call_count == 1
+    assert shadow.call_count == 0
+    assert dict(router.fail_calls) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stateful", "shadow_params", "shadow_calls"),
+    [
+        ({"background": True}, {}, 0),
+        ({"background": False}, {}, 1),
+        ({"conversation": "conv_1"}, {}, 0),
+        ({}, {"extra_body": {"background": True}}, 0),
+        ({}, {"extra_body": {"conversation": "conv_1"}}, 0),
+        ({}, {"conversation": "conv_1"}, 0),
+    ],
+    ids=[
+        "background",
+        "foreground",
+        "conversation",
+        "shadow-body-background",
+        "shadow-body-conversation",
+        "shadow-conversation",
+    ],
+)
+async def test_generic_silent_model_does_not_mirror_stateful_responses(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stateful: dict[str, object],
+    shadow_params: dict[str, object],
+    shadow_calls: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    primary: Final = respx_mock.post("https://primary.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "primary"))
+    )
+    shadow: Final = respx_mock.post("https://shadow.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow"))
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "fake-key",
+                    **({"silent_model": "shadow"} if name == "primary" else shadow_params),
+                },
+            }
+            for name in ("primary", "shadow")
+        ],
+        num_retries=0,
+    )
+    _ = await router.aresponses(model="primary", input="hello", **stateful)
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert primary.call_count == 1
+    assert shadow.call_count == shadow_calls
+
+
+@pytest.mark.asyncio
+async def test_generic_silent_fanout_preserves_request_and_logging_metadata(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, recording_logger: _RecordingLogger
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    endpoints: Final = ("primary", "shadow-a", "shadow-b")
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test/v1/responses").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply("responses", name))
+        )
+        for name in endpoints
+    }
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "fake-key",
+                    "silent_model": ["shadow-a", "shadow-b"] if name == "primary" else "primary",
+                },
+            }
+            for name in endpoints
+        ],
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+    request_metadata: Final = {"user_id": "test-user"}
+    router_metadata: Final = {
+        "user_api_key": "test-key",
+        "user_api_key_budget_reservation": {"reserved_cost": 1.0},
+        "user_api_key_auth": {"user_id": "test-user", "budget_reservation": {"reserved_cost": 1.0}},
+    }
+    response: Final = await router.aresponses(
+        model="primary", input="hello", metadata=request_metadata, litellm_metadata=router_metadata
+    )
+    await _wait_for_all_successes(recording_logger, expected=3)
+
+    assert "primary" in str(response)
+    assert all(route.call_count == 1 for route in routes.values())
+    assert all(
+        json.loads(route.calls.last.request.content)["metadata"] == {"user_id": "test-user"}
+        for route in routes.values()
+    )
+    assert request_metadata == {"user_id": "test-user"}
+    assert router_metadata["user_api_key"] == "test-key"
+    assert "is_silent_experiment" not in router_metadata
+    assert _silent_flag_by_group(recording_logger) == {"primary": None, "shadow-a": True, "shadow-b": True}
+    assert {
+        call["standard_logging_object"]["model_group"]: (
+            "user_api_key_budget_reservation" in call["litellm_params"]["metadata"],
+            call["litellm_params"]["metadata"]["user_api_key_auth"],
+        )
+        for call in recording_logger.success_kwargs
+    } == {
+        "primary": (True, {"user_id": "test-user", "budget_reservation": {"reserved_cost": 1.0}}),
+        "shadow-a": (False, {"user_id": "test-user"}),
+        "shadow-b": (False, {"user_id": "test-user"}),
+    }
+
+
+@pytest.mark.asyncio
+async def test_streaming_responses_are_mirrored_as_non_streaming_requests(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    completed: Final = _generic_shadow_reply("responses", "primary")
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**completed, "status": "in_progress"}},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "message-1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "primary",
+        },
+        {"type": "response.completed", "sequence_number": 2, "response": completed},
+    )
+    stream: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+    primary: Final = respx_mock.post("https://primary.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"})
+    )
+    shadow: Final = respx_mock.post("https://shadow.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow"))
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "fake-key",
+                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                },
+            }
+            for name in ("primary", "shadow")
+        ],
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+    response: Final = await router.aresponses(
+        model="primary", input="hello", stream=True, extra_body={"stream": True, "temperature": 0.2}
+    )
+    observed: Final = [item async for item in response]
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert any(getattr(item, "type", "") == "response.completed" for item in observed)
+    assert primary.call_count == 1
+    assert shadow.call_count == 1
+    assert json.loads(primary.calls.last.request.content)["stream"] is True
+    assert not json.loads(shadow.calls.last.request.content).get("stream", False)
+    assert json.loads(shadow.calls.last.request.content)["temperature"] == 0.2

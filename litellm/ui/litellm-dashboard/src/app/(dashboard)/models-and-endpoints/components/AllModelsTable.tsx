@@ -19,13 +19,15 @@ import { SearchSelect } from "@/components/shared/SearchSelect";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { ToolbarSeparator } from "@/components/shared/ToolbarSeparator";
-import { cn } from "@/lib/cva.config";
 import i18n from "@/i18n/i18n";
 
 import {
   ACCESS_GROUPS_COLUMN_ID,
+  CREATED_BY_COLUMN_ID,
   getModelsTableColumns,
   MODEL_NAME_COLUMN_ID,
+  MODEL_ID_COLUMN_ID,
+  TEAM_ID_COLUMN_ID,
   STATUS_COLUMN_ID,
 } from "./ModelsTableColumns";
 
@@ -35,7 +37,7 @@ export const PERSONAL_TEAM_VALUE = "personal";
 export const ALL_MODEL_GROUPS_VALUE = "all";
 export const WILDCARD_MODEL_GROUP_VALUE = "wildcard";
 
-const MODEL_TABLE_BODY_HEIGHT = 600;
+const PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
 const ALL_PROXY_MODELS_LABEL: ParseKeys = "modelsAndEndpoints.allModelsTable.allProxyModels";
 
 const FILTER_LABELS: Record<string, ParseKeys> = {
@@ -220,17 +222,22 @@ export function AllModelsTable({
       pagination={pagination}
       onPaginationChange={onPaginationChange}
       rowCount={rowCount}
-      pageSizeOptions={[10, 25, 50]}
+      pageSizeOptions={PAGE_SIZE_OPTIONS}
       filterMode="server"
       columnFilters={columnFilters}
       onColumnFiltersChange={onColumnFiltersChange}
-      defaultColumnVisibility={{ [STATUS_COLUMN_ID]: false }}
+      defaultColumnVisibility={{
+        [STATUS_COLUMN_ID]: false,
+        [MODEL_ID_COLUMN_ID]: false,
+        [CREATED_BY_COLUMN_ID]: false,
+        [TEAM_ID_COLUMN_ID]: false,
+        [ACCESS_GROUPS_COLUMN_ID]: false,
+      }}
       enableColumnResizing
-      maxBodyHeight={MODEL_TABLE_BODY_HEIGHT}
       isLoading={isLoading}
       loadingMessage={t("modelsAndEndpoints.allModelsTable.loading")}
       noDataMessage={<EmptyState />}
-      size="compact"
+      size="default"
       toolbar={(table) => (
         <>
           <DataTableToolbar
@@ -251,16 +258,10 @@ export function AllModelsTable({
                 size="sm"
                 aria-label={t("modelsAndEndpoints.allModelsTable.currentTeam")}
                 data-testid="models-team-select"
-                className="gap-2 bg-secondary"
+                className="max-w-64 gap-2"
               >
-                <span
-                  className={cn(
-                    "size-2 shrink-0 rounded-full",
-                    selectedTeamValue === PERSONAL_TEAM_VALUE ? "bg-info" : "bg-success",
-                  )}
-                />
                 <span className="text-muted-foreground">{t("modelsAndEndpoints.allModelsTable.team")}</span>
-                <span className="truncate font-semibold">{selectedTeamLabel}</span>
+                <span className="truncate font-medium">{selectedTeamLabel}</span>
               </SelectTrigger>
               <SelectContent>
                 {teamOptions.map((option) => (

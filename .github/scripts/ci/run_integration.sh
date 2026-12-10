@@ -80,6 +80,10 @@ export INTEGRATION_PEER_URL=""
 export INTEGRATION_UPSTREAM_URL=http://127.0.0.1:8190
 export INTEGRATION_MASTER_KEY="$LITELLM_MASTER_KEY"
 export LITELLM_UI_PATH="$PWD/litellm/proxy/_experimental/out"
+if [ "$suite" != browser ] && [ ! -f "$LITELLM_UI_PATH/index.html" ]; then
+  mkdir -p "$LITELLM_UI_PATH/_next"
+  touch "$LITELLM_UI_PATH/index.html"
+fi
 if [ "$suite" = browser ]; then
   export LITELLM_UI_PATH="$PWD/litellm/ui/litellm-dashboard/out"
   test -f "$LITELLM_UI_PATH/index.html"

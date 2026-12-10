@@ -17,10 +17,10 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping};
 
-use crate::cost::{self, NativeRateCard};
-use litellm_callbacks_legacy_python::NativeReceipt;
+use crate::cost::{self, AdjustedCost, RateCard};
+use litellm_callbacks_legacy_python::RustReceipt;
 
-pub(crate) use fetch::{NativeCostMapSource, NativeFetchFailed, NativeFetchPolicy, NativeFetched};
+pub(crate) use fetch::{CostMapSource, FetchPolicy, RustFetchFailed, RustFetched};
 use live::LiveDict;
 pub(crate) use live::row_fields;
 pub(crate) use snapshot::CostSnapshot;
@@ -62,24 +62,16 @@ pub(crate) fn route_pricing(py: Python<'_>) -> PyResult<cost::RoutePricing> {
 }
 
 /// The cost map's inputs, the name index over `litellm.model_cost` and its pricing snapshots
-#[pyclass(
-    frozen,
-    name = "NativeModelCostMap",
-    module = "litellm.rust_bridge._native"
-)]
-pub(crate) struct NativeModelCostMap {
+#[pyclass(frozen, name = "ModelCostMap", module = "litellm.rust_bridge._rust")]
+pub(crate) struct ModelCostMap {
     inputs: RwLock<Inputs>,
     limits: IntegrityLimits,
     index: RwLock<Option<Arc<Store<LiveDict>>>>,
     snapshots: Snapshots,
 }
 
-#[pyclass(
-    frozen,
-    name = "NativeInstalled",
-    module = "litellm.rust_bridge._native"
-)]
-pub(crate) struct NativeInstalled {
+#[pyclass(frozen, name = "RustInstalled", module = "litellm.rust_bridge._rust")]
+pub(crate) struct RustInstalled {
     /// The new live table, the document without registrations
     #[pyo3(get)]
     rows: Py<PyDict>,
@@ -91,12 +83,8 @@ pub(crate) struct NativeInstalled {
     fallback_generalizations: Py<PyAny>,
 }
 
-#[pyclass(
-    frozen,
-    name = "NativeRejected",
-    module = "litellm.rust_bridge._native"
-)]
-pub(crate) struct NativeRejected {
+#[pyclass(frozen, name = "RustRejected", module = "litellm.rust_bridge._rust")]
+pub(crate) struct RustRejected {
     #[pyo3(get)]
     reason: String,
     /// The document parsed but has fewer models than the integrity limits allow
@@ -108,12 +96,12 @@ pub(crate) struct NativeRejected {
 #[pyclass(
     frozen,
     name = "CostMapRefreshed",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct CostMapRefreshed(CostMap);
 
 /// A refresh that installed nothing, with why in the words every host reports
-#[pyclass(frozen, name = "CostMapKept", module = "litellm.rust_bridge._native")]
+#[pyclass(frozen, name = "CostMapKept", module = "litellm.rust_bridge._rust")]
 pub(crate) struct CostMapKept {
     /// The cause as the failure itself tells it, for a log line
     #[pyo3(get)]
@@ -129,18 +117,18 @@ pub(crate) struct CostMapKept {
     retryable: bool,
 }
 
-/// Ends a blocking refresh from another thread. A daemon thread that comes back from native code once the
+/// Ends a blocking refresh from another thread. A daemon thread that comes back from Rust code once the
 /// interpreter is finalizing aborts the process, so interpreter exit calls `stop`, which returns only after the
-/// refresh has left native code
+/// refresh has left Rust code
 #[pyclass(
     frozen,
     name = "CostMapRefreshStop",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct CostMapRefreshStop {
     stopped: tokio::sync::watch::Sender<bool>,
-    /// Read by a refresh for as long as it is in native code, and written by `stop` to wait for it
-    in_native: Arc<parking_lot::RwLock<()>>,
+    /// Read by a refresh for as long as it is in Rust code, and written by `stop` to wait for it
+    in_rust: Arc<parking_lot::RwLock<()>>,
 }
 
 #[pymethods]
@@ -149,24 +137,20 @@ impl CostMapRefreshStop {
     fn new() -> Self {
         Self {
             stopped: tokio::sync::watch::Sender::new(false),
-            in_native: Arc::default(),
+            in_rust: Arc::default(),
         }
     }
 
     fn stop(&self, py: Python<'_>) {
         self.stopped.send_replace(true);
-        let in_native = self.in_native.clone();
-        litellm_host_python::release_gil(py, move || drop(in_native.write()));
+        let in_rust = self.in_rust.clone();
+        litellm_host_python::release_gil(py, move || drop(in_rust.write()));
     }
 }
 
 /// A finished registration pass, with the registrations no built-in row matched, by registered key
-#[pyclass(
-    frozen,
-    name = "NativeRegistered",
-    module = "litellm.rust_bridge._native"
-)]
-pub(crate) struct NativeRegistered {
+#[pyclass(frozen, name = "RustRegistered", module = "litellm.rust_bridge._rust")]
+pub(crate) struct RustRegistered {
     #[pyo3(get)]
     unmatched: Py<PyDict>,
 }
@@ -174,25 +158,21 @@ pub(crate) struct NativeRegistered {
 /// A registration pass that stopped because the table it was handed is no longer the published one
 #[pyclass(
     frozen,
-    name = "NativeTableSwapped",
-    module = "litellm.rust_bridge._native"
+    name = "RustTableSwapped",
+    module = "litellm.rust_bridge._rust"
 )]
-pub(crate) struct NativeTableSwapped;
+pub(crate) struct RustTableSwapped;
 
 /// The inputs at one moment, for a caller that has to put them back, such as test isolation
 #[pyclass(
     frozen,
-    name = "NativeModelCostMapState",
-    module = "litellm.rust_bridge._native"
+    name = "ModelCostMapState",
+    module = "litellm.rust_bridge._rust"
 )]
-pub(crate) struct NativeModelCostMapState(Inputs);
+pub(crate) struct ModelCostMapState(Inputs);
 
-#[pyclass(
-    frozen,
-    name = "NativeProvenance",
-    module = "litellm.rust_bridge._native"
-)]
-pub(crate) struct NativeProvenance {
+#[pyclass(frozen, name = "RustProvenance", module = "litellm.rust_bridge._rust")]
+pub(crate) struct RustProvenance {
     #[pyo3(get)]
     revision: String,
     #[pyo3(get)]
@@ -200,12 +180,12 @@ pub(crate) struct NativeProvenance {
 }
 
 #[pymethods]
-impl NativeModelCostMap {
+impl ModelCostMap {
     /// Starts from the bundled document. A fetched document with fewer than `min_model_count` models, or fewer than
     /// `max_shrink_ratio` times the bundled count, is rejected. A limit left out is `IntegrityLimits::DEFAULT`'s
     #[staticmethod]
     #[pyo3(signature = (min_model_count = None, max_shrink_ratio = None))]
-    fn bundled(min_model_count: Option<i64>, max_shrink_ratio: Option<f64>) -> PyResult<Self> {
+    fn from_bundled(min_model_count: Option<i64>, max_shrink_ratio: Option<f64>) -> PyResult<Self> {
         let min_model_count = min_model_count
             .map(|count| {
                 usize::try_from(count).map_err(|_| {
@@ -221,7 +201,7 @@ impl NativeModelCostMap {
             })?;
         Ok(Self {
             inputs: RwLock::new(Inputs {
-                cost_map: CostMap::bundled(),
+                cost_map: CostMap::from_bundled(),
                 registrations: Registrations::default(),
             }),
             limits,
@@ -235,7 +215,7 @@ impl NativeModelCostMap {
     fn install(&self, py: Python<'_>, body: &[u8], etag: Option<String>) -> PyResult<Py<PyAny>> {
         match crate::logger::capture(py).scope(|| CostMap::read(body, etag, self.limits)) {
             Ok(cost_map) => self.install_document(py, cost_map),
-            Err(error) => rejected(py, &error),
+            Err(error) => to_rejected(py, &error),
         }
     }
 
@@ -254,11 +234,11 @@ impl NativeModelCostMap {
     fn refresh_blocking(
         &self,
         py: Python<'_>,
-        source: PyRef<'_, NativeCostMapSource>,
-        policy: PyRef<'_, NativeFetchPolicy>,
+        source: PyRef<'_, CostMapSource>,
+        policy: PyRef<'_, FetchPolicy>,
         stop: PyRef<'_, CostMapRefreshStop>,
     ) -> PyResult<Py<PyAny>> {
-        let _in_native = stop.in_native.read();
+        let _in_rust = stop.in_rust.read();
         if *stop.stopped.borrow() {
             return Ok(py.None());
         }
@@ -268,7 +248,7 @@ impl NativeModelCostMap {
         let logger = crate::logger::capture(py);
         let refreshed = litellm_host_python::release_gil(py, move || {
             logger.scope(|| {
-                let source = connection.unpooled(policy)?;
+                let source = connection.unpooled_source(policy)?;
                 litellm_host_python::run_isolated(async {
                     tokio::select! {
                         refreshed = refresh(&source, limits) => Some(refreshed),
@@ -290,11 +270,11 @@ impl NativeModelCostMap {
     fn refresh<'py>(
         &self,
         py: Python<'py>,
-        source: PyRef<'_, NativeCostMapSource>,
-        policy: PyRef<'_, NativeFetchPolicy>,
+        source: PyRef<'_, CostMapSource>,
+        policy: PyRef<'_, FetchPolicy>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let url = source.0.url().to_owned();
-        let (source, limits) = (source.0.pooled(policy.0)?, self.limits);
+        let (source, limits) = (source.0.pooled_source(policy.0)?, self.limits);
         crate::execution::run_async_value(py, async move {
             Ok(Outcome {
                 refreshed: refresh(&source, limits).await,
@@ -317,14 +297,14 @@ impl NativeModelCostMap {
         match crate::logger::capture(py)
             .scope(|| CostMap::read(body, None, IntegrityLimits::UNCHECKED))
         {
-            Ok(cost_map) => Ok(Py::new(py, built(py, &cost_map)?)?.into_any()),
-            Err(error) => rejected(py, &error),
+            Ok(cost_map) => Ok(Py::new(py, to_installed(py, &cost_map)?)?.into_any()),
+            Err(error) => to_rejected(py, &error),
         }
     }
 
     /// The live table built from the bundled document, which is never size checked
     fn install_bundled(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.install_document(py, CostMap::bundled())
+        self.install_document(py, CostMap::from_bundled())
     }
 
     /// Writes each entry into `rows`, or into the published table when `rows` is `None`
@@ -347,7 +327,7 @@ impl NativeModelCostMap {
         };
         let pass = self.write_pass(rows, &entries, custom_llm_provider)?;
         if persist {
-            self.keep(kept, pass.landed());
+            self.keep(kept, pass.landed_registrations());
         }
         into_py(py, pass)
     }
@@ -362,7 +342,9 @@ impl NativeModelCostMap {
             .map(|(key, kept)| (key.to_owned(), kept.bind(py).clone().into_any()))
             .collect();
         let pass = self.write_pass(Some(rows), &entries, None)?;
-        self.write_inputs().registrations.record(pass.landed());
+        self.write_inputs()
+            .registrations
+            .record(pass.landed_registrations());
         into_py(py, pass)
     }
 
@@ -394,7 +376,7 @@ impl NativeModelCostMap {
     }
 
     /// The installed document as a table, without any registration
-    fn loaded<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn installed_table<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let cost_map = self.read_inputs().cost_map.clone();
         table::build(py, &cost_map)
     }
@@ -423,20 +405,20 @@ impl NativeModelCostMap {
         }
     }
 
-    fn snapshot(&self, py: Python<'_>) -> NativeModelCostMapState {
-        NativeModelCostMapState(self.read_inputs().clone_ref(py))
+    fn snapshot(&self, py: Python<'_>) -> ModelCostMapState {
+        ModelCostMapState(self.read_inputs().clone_ref(py))
     }
 
     /// Puts back the document, registrations and provenance a `snapshot` saw
-    fn restore(&self, py: Python<'_>, state: PyRef<'_, NativeModelCostMapState>) {
+    fn restore(&self, py: Python<'_>, state: PyRef<'_, ModelCostMapState>) {
         *self.write_inputs() = state.0.clone_ref(py);
         self.invalidate();
     }
 
     #[getter]
-    fn provenance(&self) -> NativeProvenance {
+    fn provenance(&self) -> RustProvenance {
         let Provenance { revision, etag } = self.read_inputs().cost_map.provenance().clone();
-        NativeProvenance { revision, etag }
+        RustProvenance { revision, etag }
     }
 
     /// Prices a token call from the facts in `document`, `None` when Python prices it the old way. `row` is a price
@@ -447,7 +429,7 @@ impl NativeModelCostMap {
         py: Python<'_>,
         document: &Bound<'_, PyAny>,
         row: Option<&Bound<'_, PyMapping>>,
-    ) -> PyResult<Option<NativeReceipt>> {
+    ) -> PyResult<Option<RustReceipt>> {
         self.cost_snapshot(py)?
             .lookup(|lookup| cost::price(py, lookup, document, row))
     }
@@ -465,7 +447,7 @@ impl NativeModelCostMap {
     }
 
     /// The rate card of the row under exactly `key`
-    fn rates(&self, py: Python<'_>, key: &str) -> PyResult<Option<NativeRateCard>> {
+    fn rates(&self, py: Python<'_>, key: &str) -> PyResult<Option<RateCard>> {
         Ok(self
             .cost_snapshot(py)?
             .lookup(|lookup| cost::rates(lookup, key)))
@@ -480,7 +462,7 @@ impl NativeModelCostMap {
         provider: Option<&str>,
         model: Option<&str>,
         region: Option<&str>,
-    ) -> PyResult<(f64, f64, f64, f64, f64, f64)> {
+    ) -> PyResult<AdjustedCost> {
         Ok(cost::adjust(
             self.cost_snapshot(py)?.config(),
             cost,
@@ -491,7 +473,7 @@ impl NativeModelCostMap {
     }
 }
 
-impl NativeModelCostMap {
+impl ModelCostMap {
     /// The pricing snapshot of the published table at its current generation, built only when the generation moved
     pub(crate) fn cost_snapshot(&self, py: Python<'_>) -> PyResult<Arc<CostSnapshot>> {
         let read = host::generation(py)?;
@@ -518,7 +500,7 @@ impl NativeModelCostMap {
     }
 
     fn install_document(&self, py: Python<'_>, cost_map: CostMap) -> PyResult<Py<PyAny>> {
-        let installed = built(py, &cost_map)?;
+        let installed = to_installed(py, &cost_map)?;
         self.write_inputs().cost_map = cost_map;
         *self.index.write().unwrap_or_else(PoisonError::into_inner) =
             Some(Arc::new(Store::new(LiveDict::new(installed.rows.bind(py)))));
@@ -538,7 +520,10 @@ impl NativeModelCostMap {
                     .registrations
                     .get(key)
                     .map(|kept| kept.bind(registration.py()).clone());
-                Ok((key.clone(), host::kept(previous.as_ref(), registration)?))
+                Ok((
+                    key.clone(),
+                    host::merge_kept_registration(previous.as_ref(), registration)?,
+                ))
             })
             .collect()
     }
@@ -583,7 +568,7 @@ impl NativeModelCostMap {
 
 /// The dict Python publishes as `litellm.model_cost`, written through the host
 struct PublishedTable<'a, 'py> {
-    map: &'a NativeModelCostMap,
+    map: &'a ModelCostMap,
     rows: Option<&'a Bound<'py, PyDict>>,
     custom_llm_provider: Option<&'a str>,
 }
@@ -599,7 +584,7 @@ impl<'py> RegistrationTable for PublishedTable<'_, 'py> {
         };
         let rows = match self.rows {
             Some(rows) => rows.clone(),
-            None => host::published(registration.py())?,
+            None => host::find_published_table(registration.py())?,
         };
         table::write(&rows, &landing, registration)?;
         self.map.invalidate();
@@ -610,13 +595,13 @@ impl<'py> RegistrationTable for PublishedTable<'_, 'py> {
     }
 }
 
-fn built(py: Python<'_>, cost_map: &CostMap) -> PyResult<NativeInstalled> {
+fn to_installed(py: Python<'_>, cost_map: &CostMap) -> PyResult<RustInstalled> {
     let rows = table::build(py, cost_map)?;
     let fallback_generalizations = match cost_map.fallback_generalizations() {
         Some(block) => to_py(py, block)?,
         None => py.None(),
     };
-    Ok(NativeInstalled {
+    Ok(RustInstalled {
         model_count: rows.len(),
         rows: rows.unbind(),
         fallback_generalizations,
@@ -650,8 +635,8 @@ impl<'py> IntoPyObject<'py> for Outcome {
     }
 }
 
-fn rejected(py: Python<'_>, error: &litellm_model_catalog::Error) -> PyResult<Py<PyAny>> {
-    let rejected = NativeRejected {
+fn to_rejected(py: Python<'_>, error: &litellm_model_catalog::Error) -> PyResult<Py<PyAny>> {
+    let rejected = RustRejected {
         reason: litellm_error::Report::new(error).to_string(),
         integrity: error.is_integrity(),
     };
@@ -660,13 +645,13 @@ fn rejected(py: Python<'_>, error: &litellm_model_catalog::Error) -> PyResult<Py
 
 fn into_py<'py>(py: Python<'py>, pass: Pass<'_, Bound<'py, PyAny>>) -> PyResult<Py<PyAny>> {
     match pass {
-        Pass::Swapped { .. } => Ok(Py::new(py, NativeTableSwapped)?.into_any()),
+        Pass::Swapped { .. } => Ok(Py::new(py, RustTableSwapped)?.into_any()),
         Pass::Finished { unmatched, .. } => {
             let table = PyDict::new(py);
             for (key, registration) in unmatched {
                 table.set_item(key, registration)?;
             }
-            let registered = NativeRegistered {
+            let registered = RustRegistered {
                 unmatched: table.unbind(),
             };
             Ok(Py::new(py, registered)?.into_any())
@@ -715,7 +700,7 @@ def write(rows, written):
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let outcome = Python::attach(|py| -> PyResult<(Vec<Option<String>>, f64)> {
-                let cost_map = Py::new(py, NativeModelCostMap::bundled(Some(0), Some(0.0))?)?;
+                let cost_map = Py::new(py, ModelCostMap::from_bundled(Some(0), Some(0.0))?)?;
                 let module_name = std::ffi::CString::new(host::MODULE).unwrap();
                 let host =
                     PyModule::from_code(py, HOST, c_str!("host_model_cost.py"), &module_name)?;
@@ -796,12 +781,12 @@ def write(key, row):
 
     /// Runs `priced` with `PRICING_HOST` installed as the host module, and removes it after
     fn with_pricing_host<T>(
-        priced: impl FnOnce(Python<'_>, &NativeModelCostMap, &Bound<'_, PyModule>) -> PyResult<T>,
+        priced: impl FnOnce(Python<'_>, &ModelCostMap, &Bound<'_, PyModule>) -> PyResult<T>,
     ) -> PyResult<T> {
         let _host = HOST_MODULE.lock().unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         Python::attach(|py| {
-            let cost_map = NativeModelCostMap::bundled(Some(0), Some(0.0))?;
+            let cost_map = ModelCostMap::from_bundled(Some(0), Some(0.0))?;
             let module_name = std::ffi::CString::new(host::MODULE).unwrap();
             let host =
                 PyModule::from_code(py, PRICING_HOST, c_str!("host_model_cost.py"), &module_name)?;
@@ -896,7 +881,7 @@ def write(key, row):
         let _host = HOST_MODULE.lock().unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         let outcome = Python::attach(|py| -> PyResult<(Option<f64>, Option<f64>)> {
-            let cost_map = Py::new(py, NativeModelCostMap::bundled(Some(0), Some(0.0))?)?;
+            let cost_map = Py::new(py, ModelCostMap::from_bundled(Some(0), Some(0.0))?)?;
             let module_name = std::ffi::CString::new(host::MODULE).unwrap();
             let host =
                 PyModule::from_code(py, PRICING_HOST, c_str!("host_model_cost.py"), &module_name)?;

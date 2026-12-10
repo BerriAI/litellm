@@ -660,13 +660,8 @@ HIGH_BUDGET_THINKING: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASO
 
 
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
-@pytest.mark.parametrize(
-    "effort, thinking",
-    [("minimal", LOW_BUDGET_THINKING), ("low", MEDIUM_BUDGET_THINKING)],
-    ids=["rounded-above-the-budget", "refused-by-the-model"],
-)
-def test_build_responses_kwargs_sends_what_the_budget_alone_sends_when_the_model_cannot_take_the_lower_effort(
-    openai_model_without_low_tiers: str, effort: str, thinking: dict[str, object], drop_params: bool
+def test_build_responses_kwargs_sends_what_the_budget_alone_sends_when_the_model_refuses_the_explicit_effort(
+    openai_model_without_low_tiers: str, drop_params: bool
 ) -> None:
     def sent_reasoning(output_config: AnthropicOutputConfig | None) -> object:
         return _build_responses_kwargs(
@@ -674,13 +669,32 @@ def test_build_responses_kwargs_sends_what_the_budget_alone_sends_when_the_model
             messages=MESSAGES,
             model=openai_model_without_low_tiers,
             output_config=output_config,
+            thinking=MEDIUM_BUDGET_THINKING,
+            extra_kwargs={"custom_llm_provider": "openai", "drop_params": drop_params},
+        ).get("reasoning")
+
+    assert sent_reasoning(cast(AnthropicOutputConfig, {"effort": "low"})) == (
+        sent_reasoning(None) if drop_params else {"effort": "low"}
+    )
+
+
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+def test_build_responses_kwargs_rounds_an_explicit_effort_beside_a_budget_as_beside_adaptive_thinking(
+    openai_model_without_low_tiers: str, drop_params: bool
+) -> None:
+    def sent_reasoning(thinking: dict[str, object]) -> object:
+        return _build_responses_kwargs(
+            max_tokens=8000,
+            messages=MESSAGES,
+            model=openai_model_without_low_tiers,
+            output_config=cast(AnthropicOutputConfig, {"effort": "minimal"}),
             thinking=thinking,
             extra_kwargs={"custom_llm_provider": "openai", "drop_params": drop_params},
         ).get("reasoning")
 
-    assert sent_reasoning(cast(AnthropicOutputConfig, {"effort": effort})) == (
-        sent_reasoning(None) if drop_params or effort == "minimal" else {"effort": effort}
-    )
+    beside_a_budget: Final = sent_reasoning(LOW_BUDGET_THINKING)
+    assert beside_a_budget is not None
+    assert beside_a_budget == sent_reasoning({"type": "adaptive"})
 
 
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
@@ -704,6 +718,29 @@ def test_build_responses_kwargs_sends_a_custom_named_deployment_the_effort_its_b
         ).get("reasoning")
 
     assert sent_reasoning("azure/my-pro-deployment", base_model_kwargs) == sent_reasoning("azure/gpt-5.4-pro", {})
+
+
+@pytest.mark.parametrize(
+    "base_model_kwargs",
+    [{"base_model": "openai/gpt-5"}, {"model_info": {"base_model": "openai/gpt-5"}}],
+    ids=["litellm_params", "model_info"],
+)
+def test_build_responses_kwargs_sends_a_bare_effort_to_a_custom_named_deployment_whose_base_model_reasons(
+    base_model_kwargs: dict[str, object],
+) -> None:
+    def sent_reasoning(model: str, deployment_kwargs: Mapping[str, object]) -> object:
+        return _build_responses_kwargs(
+            max_tokens=8000,
+            messages=MESSAGES,
+            model=model,
+            output_config={"effort": "high"},
+            extra_kwargs={"custom_llm_provider": "openai", **deployment_kwargs},
+        ).get("reasoning")
+
+    effort_for_the_base_model: Final = sent_reasoning("openai/gpt-5", {})
+
+    assert effort_for_the_base_model is not None
+    assert sent_reasoning("openai/my-gpt5-deployment", base_model_kwargs) == effort_for_the_base_model
 
 
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])

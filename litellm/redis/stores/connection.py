@@ -4,17 +4,17 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
-from litellm.rust_bridge._native import (
-    NativeActiveTeams,
-    NativeAuthCache,
-    NativeDeploymentHealth,
-    NativeRateLimits,
-    NativeRedisClient,
-    NativeRouterCooldowns,
-    NativeRouterSessionPins,
-    NativeRouterUsage,
-    NativeSensitiveRoutePins,
-    NativeSpendCounters,
+from litellm.rust_bridge._rust import (
+    ActiveTeams,
+    AuthCache,
+    DeploymentHealth,
+    RateLimits,
+    RedisClient,
+    RouterSessionPins,
+    RustRouterCooldowns,
+    RustRouterUsage,
+    SensitiveRoutePins,
+    SpendCounters,
 )
 
 if TYPE_CHECKING:
@@ -26,38 +26,36 @@ if TYPE_CHECKING:
 class RedisStores:
     """Builds every store family's handle on one shared client. Without a client the handles run memory-only."""
 
-    client: NativeRedisClient | None
+    client: RedisClient | None
 
-    def router_cooldowns(self) -> NativeRouterCooldowns:
-        return NativeRouterCooldowns(self.client)
+    def router_cooldowns(self) -> RustRouterCooldowns:
+        return RustRouterCooldowns(self.client)
 
-    def router_usage(self) -> NativeRouterUsage:
-        return NativeRouterUsage(self.client)
+    def router_usage(self) -> RustRouterUsage:
+        return RustRouterUsage(self.client)
 
-    def spend_counters(self) -> NativeSpendCounters:
-        return NativeSpendCounters(self.client)
+    def spend_counters(self) -> SpendCounters:
+        return SpendCounters(self.client)
 
-    def rate_limits(self, backfill_ttl: float | None = None) -> NativeRateLimits:
-        return NativeRateLimits(self.client, backfill_ttl)
+    def rate_limits(self, backfill_ttl: float | None = None) -> RateLimits:
+        return RateLimits(self.client, backfill_ttl)
 
-    def auth_cache(self, settings: AuthCacheSettings) -> NativeAuthCache:
-        return NativeAuthCache(
-            self.client, memory_entries=settings.memory_entries, memory_ttl_seconds=settings.memory_ttl
-        )
+    def auth_cache(self, settings: AuthCacheSettings) -> AuthCache:
+        return AuthCache(self.client, memory_entries=settings.memory_entries, memory_ttl_seconds=settings.memory_ttl)
 
-    def sensitive_route_pins(self) -> NativeSensitiveRoutePins:
-        return NativeSensitiveRoutePins(self.client)
+    def sensitive_route_pins(self) -> SensitiveRoutePins:
+        return SensitiveRoutePins(self.client)
 
-    def deployment_health(self) -> NativeDeploymentHealth:
-        return NativeDeploymentHealth(self.client)
+    def deployment_health(self) -> DeploymentHealth:
+        return DeploymentHealth(self.client)
 
-    def router_session_pins(self) -> NativeRouterSessionPins:
-        return NativeRouterSessionPins(self.client)
+    def router_session_pins(self) -> RouterSessionPins:
+        return RouterSessionPins(self.client)
 
-    def active_teams(self, clock: Callable[[], float] | None = None) -> NativeActiveTeams:
-        return NativeActiveTeams(self.client, clock)
+    def active_teams(self, clock: Callable[[], float] | None = None) -> ActiveTeams:
+        return ActiveTeams(self.client, clock)
 
 
 def connect(redis_cache: RedisCache | None) -> RedisStores:
     settings: Final = None if redis_cache is None else redis_cache.store_settings
-    return RedisStores(None if settings is None else NativeRedisClient.connect(settings))
+    return RedisStores(None if settings is None else RedisClient.connect(settings))

@@ -216,7 +216,7 @@ def test_image_edit_multipart_n_reaches_the_provider_as_an_int(monkeypatch):
     response = _image_edit_client(monkeypatch, captured).post(
         "/v1/images/edits",
         files={"image": ("tree.png", b"\x89PNG\r\n\x1a\n", "image/png")},
-        data={"model": "nova-canvas", "prompt": "add a hat", "n": "2", "size": "1024x1024"},
+        data={"model": "image-edit-model", "prompt": "add a hat", "n": "2", "size": "1024x1024"},
     )
 
     assert response.status_code == 200
@@ -233,7 +233,7 @@ def test_image_edit_multipart_n_that_is_not_a_number_is_left_alone(monkeypatch):
     response = _image_edit_client(monkeypatch, captured).post(
         "/v1/images/edits",
         files={"image": ("tree.png", b"\x89PNG\r\n\x1a\n", "image/png")},
-        data={"model": "nova-canvas", "prompt": "add a hat", "n": "two"},
+        data={"model": "image-edit-model", "prompt": "add a hat", "n": "two"},
     )
 
     assert response.status_code == 200
@@ -322,6 +322,58 @@ async def test_a_model_the_router_cannot_serve_answers_an_openai_typed_error(mon
         )
 
     assert (raised.value.type, raised.value.param, raised.value.code) == ("invalid_request_error", None, "404")
+
+
+@pytest.mark.asyncio
+async def test_a_guardrails_retry_after_reaches_the_client_under_the_proxys_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
+        return kwargs["data"]
+
+    async def busy_pre_call_hook(**_: object) -> None:
+        raise HTTPException(
+            status_code=429,
+            detail="busy, retry later",
+            headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>", "X-Litellm-Call-Id": "raised"},
+        )
+
+    async def fake_post_call_failure_hook(**_: object) -> None:
+        return None
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", fake_add_litellm_data_to_request)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", {})
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.proxy_logging_obj",
+        SimpleNamespace(pre_call_hook=busy_pre_call_hook, post_call_failure_hook=fake_post_call_failure_hook),
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
+
+    body: Final = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/images/generations",
+            "headers": [(b"x-litellm-call-id", b"call-1")],
+        },
+        receive,
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await endpoints.image_generation(
+            request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
+        )
+
+    assert raised.value.code == "429"
+    assert raised.value.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
 
 
 @pytest.fixture

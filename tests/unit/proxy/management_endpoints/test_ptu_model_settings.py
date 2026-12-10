@@ -12,10 +12,9 @@ import pytest
 from fastapi import HTTPException
 
 import litellm
-
-from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
+from litellm.cost.chat.providers.gemini import cost_per_web_search_request
+from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.litellm_core_utils.ptu_pricing import ptu_terms
-from litellm.llms.gemini.cost_calculator import cost_per_web_search_request
 from litellm.proxy._types import (
     LiteLLM_ProxyModelTable,
     LiteLLM_TeamTable,

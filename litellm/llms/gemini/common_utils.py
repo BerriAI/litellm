@@ -127,10 +127,7 @@ def map_openai_size_to_gemini_image_config(size: str, model: str) -> dict[str, s
     width, height = dimensions
     image_config: Final = {"aspectRatio": _map_dimensions_to_gemini_aspect_ratio(width, height, model)}
     image_size: Final = _map_dimensions_to_gemini_image_size(width, height, model)
-    if is_gemini_image_model(model):
-        if supports_gemini_image_size(model):
-            image_config["imageSize"] = image_size
-    else:
+    if supports_gemini_image_size(model):
         image_config["imageSize"] = image_size
     return image_config
 
@@ -144,11 +141,6 @@ def supports_gemini_image_size(model: str) -> bool:
     except Exception:
         pass
     return _GEMINI_2_5_FLASH_MODEL_FAMILY not in model
-
-
-def is_gemini_image_model(model: str) -> bool:
-    base_model: Final = model.split("/", 1)[-1]
-    return "gemini" in base_model
 
 
 _JSON_VALUE: Final = TypeAdapter(object)
@@ -186,12 +178,7 @@ def map_openai_image_params_to_gemini(
             model,
         )
         if image_config is not None:
-            if is_gemini_image_model(model):
-                mapped_params["imageConfig"] = image_config
-            else:
-                mapped_params["aspectRatio"] = image_config["aspectRatio"]
-                if "imageSize" in image_config:
-                    mapped_params["imageSize"] = image_config["imageSize"]
+            mapped_params["imageConfig"] = image_config
 
     raw_image_config: Final = filtered_params.get("imageConfig")
     image_config_param: Final[object] = (
@@ -372,7 +359,7 @@ def _map_dimensions_to_gemini_image_size(width: int, height: int, model: str) ->
 
     effective_square_side: Final = math.sqrt(width * height)
     if effective_square_side < _GEMINI_IMAGE_SIZE_1K_THRESHOLD:
-        if is_gemini_image_model(model) and _GEMINI_512_IMAGE_SIZE_MODEL not in model:
+        if _GEMINI_512_IMAGE_SIZE_MODEL not in model:
             return "1K"
         else:
             return "512"

@@ -1566,6 +1566,7 @@ def test_validate_team_model_max_budget_is_license_gated_only_when_set() -> None
     [
         (["/watsonx"], ["/watsonx"]),
         (["/langfuse/"], ["/langfuse"]),
+        (["/fal_ai/fal-ai/flux/"], ["/fal_ai/fal-ai/flux"]),
         (["/watsonx/", "/langfuse/api/public/"], ["/watsonx", "/langfuse/api/public"]),
     ],
 )

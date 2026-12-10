@@ -1,24 +1,14 @@
-import datetime
-import ipaddress
 import itertools
-import json
-import ssl
-import threading
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Final
 from unittest.mock import patch
 
 import httpx
 import pytest
 import respx
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import NameOID
 
+import litellm
 from litellm import Router
 from litellm.utils import AZURE_MODEL_PLACEHOLDER
 
@@ -600,93 +590,6 @@ def test_vllm_wildcard_never_lists_the_ids_of_a_configured_vllm_server(monkeypat
 
     assert "vllm/model-only-a-server-serves" not in listed
     assert not server_route.called
-
-
-_SELF_SIGNED_CERT_NOT_VALID_BEFORE: Final = datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC)
-_SELF_SIGNED_CERT_NOT_VALID_AFTER: Final = datetime.datetime(9999, 12, 31, tzinfo=datetime.UTC)
-
-
-def _self_signed_cert(directory: Path) -> tuple[Path, Path]:
-    key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name: Final = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
-    cert: Final = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(_SELF_SIGNED_CERT_NOT_VALID_BEFORE)
-        .not_valid_after(_SELF_SIGNED_CERT_NOT_VALID_AFTER)
-        .add_extension(
-            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]), critical=False
-        )
-        .sign(key, hashes.SHA256())
-    )
-    cert_path: Final = directory / "cert.pem"
-    key_path: Final = directory / "key.pem"
-    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    key_path.write_bytes(
-        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-    )
-    return cert_path, key_path
-
-
-@pytest.fixture
-def self_signed_vllm_api_base(tmp_path: Path) -> Iterator[str]:
-    cert_path, key_path = _self_signed_cert(tmp_path)
-
-    class Handler(BaseHTTPRequestHandler):
-        timeout = 5
-
-        def do_GET(self) -> None:
-            body: Final = json.dumps({"data": [{"id": "qwen2.5"}]}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    context: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(cert_path, key_path)
-    server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        yield f"https://127.0.0.1:{server.server_address[1]}/v1"
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def test_hosted_vllm_wildcard_lists_a_self_signed_server_only_when_the_deployment_turns_off_ssl_verify(
-    monkeypatch: pytest.MonkeyPatch, self_signed_vllm_api_base: str
-) -> None:
-    import litellm
-    from litellm.caching.llm_caching_handler import LLMClientCache
-    from litellm.llms.custom_httpx import http_handler
-    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
-    from litellm.types.router import LiteLLM_Params
-
-    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
-    monkeypatch.setattr(litellm, "ssl_verify", True)
-    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
-    monkeypatch.setattr(http_handler, "_ssl_context_cache", {})
-    monkeypatch.delenv("SSL_VERIFY", raising=False)
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-
-    verified: Final = get_known_models_from_wildcard(
-        "hosted_vllm/*", LiteLLM_Params(model="hosted_vllm/*", api_base=self_signed_vllm_api_base)
-    )
-    unverified: Final = get_known_models_from_wildcard(
-        "hosted_vllm/*",
-        LiteLLM_Params(model="hosted_vllm/*", api_base=self_signed_vllm_api_base, ssl_verify=False),
-    )
-
-    assert verified == []
-    assert unverified == ["hosted_vllm/qwen2.5"]
 
 
 @respx.mock
@@ -3145,3 +3048,89 @@ async def test_caller_alias_target_matches_the_model_add_litellm_data_to_request
         )
         served: Final = caller_alias_target(requested_model, valid_token, router)
         assert served == dispatched["model"]
+
+
+@pytest.mark.usefixtures("fresh_available_models_cache")
+@respx.mock
+def test_unprefixed_partial_wildcard_expands_from_subpath_endpoint_when_deployment_opts_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth.model_checks import expand_wildcard_deployments_for_model_info, get_complete_model_list
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    models_route: Final = respx.get("http://gateway.example/subpath/v1/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "gemini-4-example"},
+                    {"id": "gemini-2.5-flash"},
+                    {"id": "gpt-4o"},
+                ]
+            },
+        )
+    )
+    deployment: Final = {
+        "model_name": "gemini-*",
+        "litellm_params": {
+            "model": "openai/gemini-*",
+            "api_base": "http://gateway.example/subpath/v1",
+            "api_key": "gw-key",
+            "check_provider_endpoint": True,
+        },
+        "model_info": {"id": "dep-gemini"},
+    }
+    router: Final = Router(model_list=[deployment])
+
+    listed: Final = get_complete_model_list(
+        key_models=[],
+        team_models=[],
+        proxy_model_list=["gemini-*"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+    info_rows: Final = expand_wildcard_deployments_for_model_info([deployment])
+    info_names: Final = {row["model_name"] for row in info_rows}
+
+    assert listed == ["gemini-4-example", "gemini-2.5-flash"]
+    assert info_names == {"gemini-4-example", "gemini-2.5-flash"}
+    assert models_route.called
+    assert models_route.calls.last.request.headers["authorization"] == "Bearer gw-key"
+
+
+@pytest.mark.usefixtures("fresh_available_models_cache")
+@respx.mock
+def test_deployment_check_provider_endpoint_false_overrides_global_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    models_route: Final = respx.get("http://gateway.example/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "gemini-4-example"}]})
+    )
+    deployment: Final = {
+        "model_name": "gemini-*",
+        "litellm_params": {
+            "model": "openai/gemini-*",
+            "api_base": "http://gateway.example/v1",
+            "api_key": "gw-key",
+            "check_provider_endpoint": False,
+        },
+    }
+    router: Final = Router(model_list=[deployment])
+
+    listed: Final = get_complete_model_list(
+        key_models=[],
+        team_models=[],
+        proxy_model_list=["gemini-*"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+
+    assert listed == []
+    assert not models_route.called

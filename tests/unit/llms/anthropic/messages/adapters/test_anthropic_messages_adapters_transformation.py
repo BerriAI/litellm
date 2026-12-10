@@ -15,6 +15,7 @@ import respx
 import litellm
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
 )
 from litellm.integrations.custom_logger import CustomLogger
@@ -28,6 +29,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
@@ -2729,6 +2731,34 @@ def test_cache_control_preserved_in_text_content_for_gemini():
     assert result[0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/amazon.nova-lite-v1:0",
+        "bedrock/us.amazon.nova-2-lite-v1:0",
+        "bedrock/converse/amazon.nova-pro-v1:0",
+        "bedrock/invoke/amazon.nova-micro-v1:0",
+    ],
+)
+def test_cache_control_reaches_bedrock_nova_from_system_and_messages(model):
+    cache_control = {"type": "ephemeral"}
+    result = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        anthropic_message_request={
+            "model": model,
+            "max_tokens": 16,
+            "system": [{"type": "text", "text": "notes", "cache_control": cache_control}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": cache_control}]}
+            ],
+        }
+    )[0]
+
+    assert [message["content"] for message in result["messages"]] == [
+        [{"type": "text", "text": "notes", "cache_control": cache_control}],
+        [{"type": "text", "text": "hi", "cache_control": cache_control}],
+    ]
+
+
 def test_should_not_add_cache_control_when_none():
     """Should not add cache_control when source has None or empty cache_control."""
     adapter = LiteLLMAnthropicMessagesAdapter()
@@ -2912,14 +2942,14 @@ def test_thinking_still_translated_to_reasoning_effort_for_non_claude_model():
     "output_effort, drop_params, reasoning_effort",
     [
         pytest.param("low", False, "low", id="lower-effort-wins"),
-        pytest.param("high", False, "medium", id="budget-caps-a-stronger-effort"),
+        pytest.param("high", False, "high", id="a-stronger-effort-wins-over-the-budget"),
         pytest.param("turbo", False, "turbo", id="unknown-effort-goes-to-the-target"),
         pytest.param("turbo", True, "medium", id="drop-params-drops-an-unknown-effort-for-the-budget"),
         pytest.param("none", True, "none", id="drop-params-keeps-a-known-effort"),
         pytest.param("default", False, "medium", id="default-names-no-level-so-the-budget-decides"),
     ],
 )
-def test_explicit_output_effort_beside_an_enabled_budget_reaches_a_non_claude_model_up_to_the_budget(
+def test_explicit_output_effort_beside_an_enabled_budget_reaches_a_non_claude_model_over_the_budget(
     output_effort: str, drop_params: bool, reasoning_effort: str
 ) -> None:
     new_kwargs: Final = {"model": CACHE_CONTROL_NON_ANTHROPIC_MODEL}
@@ -3563,6 +3593,55 @@ def test_translate_completion_input_params_drops_a_non_numeric_budget_under_drop
         fragment in drop_warnings[0]
         for fragment in (f"thinking.budget_tokens={budget!r}", "gemini-2.5-flash", "(drop_params=True)")
     )
+
+
+def _effort_sent_to_a_model_accepting(
+    levels: Sequence[str], thinking: Mapping[str, object], effort: str, monkeypatch: pytest.MonkeyPatch
+) -> str | None:
+    model: Final = "reasoning-chat-model-with-its-own-levels"
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {"litellm_provider": "openai", "mode": "chat", "supports_reasoning": True, "reasoning_effort_levels": [*levels]},
+    )
+    translated: Final = AnthropicAdapter().translate_completion_input_params(
+        {
+            "model": model,
+            "max_tokens": 32000,
+            "messages": [{"role": "user", "content": "Say ok"}],
+            "thinking": thinking,
+            "output_config": {"effort": effort},
+        }
+    )
+    assert translated is not None
+    return reasoning_effort_level(translated["reasoning_effort"])
+
+
+def test_translate_completion_input_params_lowers_max_effort_beside_a_small_budget_to_the_models_strongest_level(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: Final = _effort_sent_to_a_model_accepting(
+        ("low", "medium", "high"),
+        {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET},
+        "max",
+        monkeypatch,
+    )
+    assert sent == "high"
+
+
+@pytest.mark.parametrize(
+    "levels, sent_level",
+    [(("none", "max"), "max"), (("low", "medium", "high", "xhigh"), "xhigh")],
+    ids=["only-max", "up-to-xhigh"],
+)
+def test_translate_completion_input_params_sends_xhigh_beside_a_small_budget_as_the_nearest_level_the_model_takes(
+    levels: Sequence[str], sent_level: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: Final = _effort_sent_to_a_model_accepting(
+        levels, {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET}, "xhigh", monkeypatch
+    )
+    assert sent == sent_level
 
 
 def test_translate_openai_content_to_anthropic_reasoning_content_without_thinking_blocks():
@@ -6506,7 +6585,7 @@ async def test_async_messages_retry_once_without_reasoning_the_backend_cannot_de
     assert retry_warnings == (
         "Backend rejected replayed encrypted reasoning, retrying once without it. "
         "Enable the encrypted_content_affinity pre-call check to drop such blocks before the call. "
-        "provider=azure model=azure/gpt-5.6 status=400 code=invalid_encrypted_content",
+        "provider=azure model=gpt-5.6 status=400 code=invalid_encrypted_content",
     )
     assert all(
         "gAAA_foreign" not in message and "litellm_encrypted_reasoning:" not in message for message in warnings
@@ -6802,6 +6881,105 @@ async def test_openai_thinking_on_the_chat_adapter_replays_the_reasoning_its_res
 
     assert route.call_count == 1
     assert [item["encrypted_content"] for item in _sent_reasoning_items(route.calls[0].request)] == ["gAAA_same_org"]
+
+
+_CHAT_ONLY_HOST: Final = "https://chat-only-thinking.example"
+_CHAT_ONLY_MODEL: Final = "openai/deepseek-flash"
+_UNLISTED_MODEL: Final = "openai/house-thinker"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize(
+    ("model", "api_base", "deployment_model_info", "served_by"),
+    [
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"mode": "chat"}, "chat/completions", id="pinned_to_chat"),
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"mode": "responses"}, "responses", id="pinned_to_responses"),
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"supports_reasoning": True}, "responses", id="unpinned"),
+        pytest.param(
+            _CHAT_ONLY_MODEL, "https://api.openai.com/v1", {"mode": "chat"}, "responses", id="openai_hosted_pinned_to_chat"
+        ),
+        pytest.param(_UNLISTED_MODEL, _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="unlisted_name_pinned_to_chat"),
+        pytest.param(
+            _UNLISTED_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "deepseek-flash"},
+            "chat/completions",
+            id="unlisted_name_with_another_providers_base_model_pinned_to_chat",
+        ),
+        pytest.param(
+            "openai/gpt-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_behind_gateway_pinned_to_chat"
+        ),
+        pytest.param(
+            _CHAT_ONLY_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "gpt-5.5"},
+            "responses",
+            id="openai_base_model_behind_gateway_pinned_to_chat",
+        ),
+        pytest.param(
+            "openai/GPT-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_in_other_case_behind_gateway"
+        ),
+        pytest.param(
+            "openai/ft:o4-mini-2025-04-16:acme::abc123",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_fine_tune_behind_gateway",
+        ),
+        pytest.param(
+            _UNLISTED_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "azure/gpt-5.5"},
+            "responses",
+            id="openai_model_under_azures_name_as_base_model",
+        ),
+        pytest.param(
+            "openai/azure/gpt-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_under_azures_name"
+        ),
+        pytest.param(
+            "openai/openai.gpt-6-sol", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_under_bedrocks_name"
+        ),
+        pytest.param(
+            "openai/openrouter/openai/gpt-6.2-astra",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_model_under_a_routers_name",
+        ),
+    ],
+)
+async def test_openai_thinking_follows_the_mode_its_deployment_pins(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    api_base: str,
+    deployment_model_info: dict[str, object],
+    served_by: str,
+) -> None:
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    routes: Final = {
+        "chat/completions": respx_mock.post(f"{api_base}/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_BRIDGE_REPLY)
+        ),
+        "responses": respx_mock.post(f"{api_base}/responses").mock(
+            return_value=httpx.Response(200, json=_RETRY_REPLY)
+        ),
+    }
+
+    await litellm.anthropic.messages.acreate(
+        model=model,
+        api_base=api_base,
+        api_key="fake-key",
+        max_tokens=2048,
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        messages=[{"role": "user", "content": "Which city is colder?"}],
+        model_info=deployment_model_info,
+    )
+
+    assert {endpoint: route.call_count for endpoint, route in routes.items()} == {
+        endpoint: int(endpoint == served_by) for endpoint in routes
+    }
 
 
 def _responses_sse(events: Sequence[Mapping[str, object]]) -> bytes:

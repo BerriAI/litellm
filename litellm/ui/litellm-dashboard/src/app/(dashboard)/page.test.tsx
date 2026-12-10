@@ -54,6 +54,7 @@ vi.mock("@/app/(dashboard)/hooks/teams/useTeams", () => ({
   useTeams: () => ({ data: state.isTeamsLoading ? undefined : state.teams, isLoading: state.isTeamsLoading }),
 }));
 vi.mock("@/app/(dashboard)/hooks/useIsOrgAdmin", () => ({ default: () => false }));
+vi.mock("@/components/lens/useLensService", () => ({ useLensService: () => ({ data: { connected: false } }) }));
 vi.mock("@/app/(dashboard)/home/_components/HomePage", () => ({
   default: () => <div data-testid="home-page" />,
 }));

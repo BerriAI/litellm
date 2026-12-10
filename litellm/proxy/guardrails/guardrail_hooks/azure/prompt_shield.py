@@ -11,13 +11,13 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, cast
 from fastapi import HTTPException
 
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.guardrail_cost import (
+    AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT,
+    azure_prompt_shield_guardrail_cost,
+)
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
-)
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
-    AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT,
-    azure_prompt_shield_guardrail_cost,
 )
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks

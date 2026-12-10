@@ -25,6 +25,7 @@ import anyio
 import anyio.to_thread
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.trace import Link, Span, SpanKind, Tracer, TracerProvider, get_current_span
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.integrations.langfuse.trace_id import resolve_trace_id
@@ -89,6 +90,7 @@ _MAX_LOOKAHEAD_BYTES: Final = 16 * 1024 * 1024
 _MAX_LOOKAHEAD_BYTES_IN_FLIGHT: Final = 4 * _MAX_LOOKAHEAD_BYTES
 _LOOKAHEAD_DEADLINE_SECONDS: Final = 10.0
 _NO_BODY: Final[Mapping[str, object]] = MappingProxyType({})
+_DECODED_BODY: Final = TypeAdapter(object)
 
 
 class LookaheadBudget:
@@ -347,7 +349,7 @@ def _warn_once(reason: SkipReason) -> None:
 async def _body_named(kind: RequestBodyKind, scope: Scope, headers: Mapping[str, str], body: bytes) -> TraceNaming:
     """The trace a request's body names, parsed the way the proxy parses it and only when the body spells a trace
     key, so a request naming no trace pays one substring scan."""
-    route: Final = str(scope.get("path", ""))
+    route: Final = _route_of(scope)
     if _TRACE_KEY_MARKER not in body:
         return _named(headers, _NO_BODY, route)
     parsed: Final = await _form_object(scope, body) if kind == "form" else _json_object(body)
@@ -367,35 +369,60 @@ def _loads(body: bytes) -> object:
     try:
         import orjson
     except ImportError:
-        return json.loads(body)
-    return orjson.loads(body)
+        return _DECODED_BODY.validate_python(json.loads(body))
+    return _DECODED_BODY.validate_python(orjson.loads(body))
+
+
+def _route_of(scope: Scope) -> str:
+    from starlette._utils import get_route_path
+
+    return get_route_path(scope)
 
 
 async def _form_object(scope: Scope, body: bytes) -> Mapping[str, object]:
-    """The form's ``metadata`` field. A form that does not parse names no trace and is left for the route to
-    reject."""
-    from starlette.datastructures import Headers
+    """The form's ``metadata`` field, or on a route that reads its JSON body from one form part, that part's JSON.
+    A form that does not parse names no trace and is left for the route to reject."""
+    import sys
+
+    from starlette.datastructures import Headers, UploadFile
     from starlette.formparsers import MultiPartException
     from starlette.requests import Request
 
     from litellm.proxy._types import ProxyException
-    from litellm.proxy.common_utils.http_parsing_utils import parse_form_metadata
+    from litellm.proxy.common_utils.http_parsing_utils import (
+        FORM_JSON_PART,
+        parse_form_metadata,
+        route_takes_form_json_part,
+    )
 
     async def receive() -> Message:
         return {"type": "http.request", "body": body, "more_body": False}
 
+    json_part_route: Final = route_takes_form_json_part(_route_of(scope))
     request: Final = Request({"type": "http", "method": "POST", "headers": Headers(scope=scope).raw}, receive)
     try:
-        form: Final = await request.form()
+        form: Final = await (request.form(max_part_size=sys.maxsize) if json_part_route else request.form())
     except (MultiPartException, ValueError):
         return _NO_BODY
     try:
+        if json_part_route:
+            match form.get(FORM_JSON_PART):
+                case str() as text:
+                    return _json_object(text.encode())
+                case UploadFile() as file:
+                    return _json_object(await file.read())
+                case None:
+                    return _NO_BODY
         metadata: Final = form.get("metadata")
         return MappingProxyType({"metadata": parse_form_metadata(metadata)}) if isinstance(metadata, str) else _NO_BODY
     except (ProxyException, ValueError, RecursionError):
         return _NO_BODY
     finally:
         await form.close()
+
+
+def _more_body_of(message: Mapping[str, object]) -> object:
+    return message.get("more_body", False)
 
 
 class _Lookahead:
@@ -419,7 +446,7 @@ class _Lookahead:
                 return
             piece = message.get("body", b"")
             self.held.extend(piece)
-            self.more_body = message.get("more_body", False)
+            self.more_body = _more_body_of(message)
             self.within_budget = self.hold.grow(len(piece))
 
     def taken(self) -> tuple[bytes, Receive]:
@@ -476,7 +503,7 @@ async def _read_named_trace(
     if _continues_a_trace(scope):
         return _NOT_NAMED, receive
     headers: Final = dict(Headers(scope=scope))
-    route: Final = str(scope.get("path", ""))
+    route: Final = _route_of(scope)
     kind: Final = request_body_kind(headers.get("content-type", ""))
     if scope.get("method") != "POST" or kind == "binary":
         return _named(headers, _NO_BODY, route), receive

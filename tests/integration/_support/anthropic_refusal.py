@@ -388,9 +388,23 @@ def _stored(store: Redis, key: str) -> bytes:
     return _STORED.validate_python(store.get(key)) or b""
 
 
-def _entry_key(store: Redis, needle: str) -> str | None:
-    keys: Final = (raw.decode() for raw in store.scan_iter(count=1000))
-    return next((key for key in keys if needle.encode() in _stored(store, key)), None)
+CachedResponse: TypeAlias = tuple[str, bytes]
+
+
+def _entry(store: Redis, needle: str) -> CachedResponse | None:
+    entries: Final = ((key, _stored(store, key)) for key in (raw.decode() for raw in store.scan_iter(count=1000)))
+    return next(((key, stored) for key, stored in entries if needle.encode() in stored), None)
+
+
+def _redis() -> Redis:
+    return Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]))
+
+
+def cached_response(needle: str) -> CachedResponse:
+    store: Final = _redis()
+    found: Final = eventually(lambda: _entry(store, needle), lambda found: found is not None)
+    assert found is not None, needle
+    return found
 
 
 def _with_message_fields(response: Event, fields: JsonValue) -> Event:
@@ -404,27 +418,25 @@ def _with_usage_details(response: Event, details: JsonValue) -> Event:
     return {**response, "usage": {**usage, "completion_tokens_details": details}}
 
 
-def _rewrite_cached_response(needle: str, rewrite: Callable[[Event], Event]) -> str:
-    store: Final = Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]))
-    key: Final = eventually(lambda: _entry_key(store, needle), lambda found: found is not None)
-    assert key is not None, needle
-    entry: Final = JSON_OBJECT.validate_json(_stored(store, key))
+def _rewrite_cached_response(cached: CachedResponse, rewrite: Callable[[Event], Event]) -> str:
+    key, value = cached
+    entry: Final = JSON_OBJECT.validate_json(value)
     stored: Final = entry["response"]
     encoded: Final = isinstance(stored, str)
     response: Final = (
         JSON_OBJECT.validate_json(stored) if isinstance(stored, str) else JSON_OBJECT.validate_python(stored)
     )
     rewritten: Final = {**rewrite(response), "id": f"{response['id']}{STALE_ID_SUFFIX}"}
-    store.set(key, json.dumps({**entry, "response": json.dumps(rewritten) if encoded else rewritten}), ex=60)
+    _redis().set(key, json.dumps({**entry, "response": json.dumps(rewritten) if encoded else rewritten}), ex=60)
     return str(rewritten["id"])
 
 
-def rewrite_cached_message_fields(needle: str, fields: JsonValue) -> str:
-    return _rewrite_cached_response(needle, lambda response: _with_message_fields(response, fields))
+def rewrite_cached_message_fields(cached: CachedResponse, fields: JsonValue) -> str:
+    return _rewrite_cached_response(cached, lambda response: _with_message_fields(response, fields))
 
 
-def rewrite_cached_usage_details(needle: str, details: JsonValue) -> str:
-    return _rewrite_cached_response(needle, lambda response: _with_usage_details(response, details))
+def rewrite_cached_usage_details(cached: CachedResponse, details: JsonValue) -> str:
+    return _rewrite_cached_response(cached, lambda response: _with_usage_details(response, details))
 
 
 def key_hash(key: str) -> str:

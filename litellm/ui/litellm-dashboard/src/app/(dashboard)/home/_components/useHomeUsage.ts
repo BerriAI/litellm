@@ -46,7 +46,7 @@ export function useHomeUsage(): HomeUsage {
     [accessToken, isAdmin, range, userId],
   );
   const { data, loading, failed } = useAggregatedDailyActivity({
-    fetch: () => ENTITY_API.user.aggregated(request as DailyActivityRequest),
+    fetch: (signal) => ENTITY_API.user.aggregated({ ...(request as DailyActivityRequest), signal }),
     enabled: request !== null,
     deps: [accessToken, isAdmin, userId, range.startTime.toISOString(), attempt],
   });

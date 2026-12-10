@@ -6,11 +6,11 @@ use pyo3::prelude::*;
 use crate::Error;
 use crate::handle::Suspension;
 
-pub(crate) type Answer = PyResult<Py<PyAny>>;
+pub(crate) type PythonResult = PyResult<Py<PyAny>>;
 
 pub(crate) struct Yielded {
     pub(crate) suspension: Suspension,
-    pub(crate) reply: Reply<Answer>,
+    pub(crate) reply: Reply<PythonResult>,
 }
 
 /// Hands suspensions to the Python caller and receives its answers.
@@ -26,7 +26,7 @@ impl PythonCaller {
     }
 
     /// Asks the caller to await Python work and return its value or exception.
-    pub(crate) async fn await_python(&self, awaitable: Py<PyAny>) -> Answer {
+    pub(crate) async fn await_python(&self, awaitable: Py<PyAny>) -> PythonResult {
         self.suspend(Suspension::Await(awaitable)).await
     }
 
@@ -49,9 +49,9 @@ impl PythonCaller {
     }
 
     /// Yields a suspension with its reply handle and waits for the answer.
-    async fn suspend(&self, suspension: Suspension) -> Answer {
+    async fn suspend(&self, suspension: Suspension) -> PythonResult {
         match self.co.yield_(|reply| Yielded { suspension, reply }).await {
-            Ok(answer) => answer,
+            Ok(result) => result,
             Err(Abandoned) => Err(Error::MissingState.into()),
         }
     }

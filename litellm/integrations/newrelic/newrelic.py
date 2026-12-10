@@ -54,7 +54,7 @@ from typing import Final, Literal, Protocol, overload
 import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import float_of, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, has_attributes, require_attributes
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.types.integrations.base_health_check import IntegrationHealthCheckStatus
@@ -578,7 +578,10 @@ class NewRelicLogger(CustomLogger):
             request_messages = slo_messages
         else:
             request_messages = kwargs.get("messages") or []
-        for msg in request_messages:
+        for raw_msg in request_messages:
+            msg = raw_msg if isinstance(raw_msg, Message) else as_str_mapping(raw_msg)
+            if msg is None:
+                continue
             message_data: dict[str, object] = {
                 "role": msg.get("role") or "user",
                 "sequence": sequence,

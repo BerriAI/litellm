@@ -45,7 +45,7 @@ impl LiveRow {
     }
 }
 
-/// A row's string keys and the values JSON can hold. Other keys are left out, as values main could not price
+/// A row's string keys and the values JSON can hold. Other keys are left out, as values Python could not price
 pub(crate) fn row_fields(row: &Bound<'_, PyMapping>) -> PyResult<Fields> {
     Ok(row
         .items()?

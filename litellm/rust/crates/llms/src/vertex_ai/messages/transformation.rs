@@ -129,6 +129,14 @@ impl MessagesAuth for VertexAiMessagesConfig {
 }
 
 impl MessagesDialect for VertexAiMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
@@ -188,6 +196,7 @@ impl MessagesDialect for VertexAiMessagesConfig {
             request,
             &existing_betas(&headers),
             context.drops_unsupported_params,
+            context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::VertexAi,
         );
         let request = normalize_system_role_messages(
@@ -202,9 +211,10 @@ impl MessagesDialect for VertexAiMessagesConfig {
         Ok((strip_cache_control_scope(request), headers))
     }
 
-    /// Vertex addresses the model in the URL and rejects it in the body.
+    /// Vertex addresses the model in the URL and rejects it in the body. Its prompt cache misses
+    /// when the growing `messages` precede the stable `system` and `tools`, so `messages` go last.
     fn wire_body(&self, body: Value) -> Value {
-        without_model(body)
+        with_messages_last(without_model(body))
     }
 }
 
@@ -447,6 +457,15 @@ fn with_vertex_anthropic_version(
 fn without_model(mut body: Value) -> Value {
     if let Value::Object(fields) = &mut body {
         fields.remove("model");
+    }
+    body
+}
+
+fn with_messages_last(mut body: Value) -> Value {
+    if let Value::Object(fields) = &mut body
+        && let Some(messages) = fields.shift_remove("messages")
+    {
+        fields.insert("messages".to_string(), messages);
     }
     body
 }
@@ -950,17 +969,17 @@ mod tests {
             body.params
                 .temperature
                 .as_ref()
-                .and_then(Recognized::known)
+                .and_then(Recognized::as_known)
                 .copied(),
             body.params
                 .top_p
                 .as_ref()
-                .and_then(Recognized::known)
+                .and_then(Recognized::as_known)
                 .copied(),
             body.params
                 .top_k
                 .as_ref()
-                .and_then(Recognized::known)
+                .and_then(Recognized::as_known)
                 .copied(),
         )
     }
@@ -1113,6 +1132,32 @@ mod tests {
         let wire = VERTEX_AI_MESSAGES_CONFIG.wire_body(body);
         assert_eq!(wire.get("model"), None);
         assert_eq!(wire["anthropic_version"], json!("vertex-2023-10-16"));
+    }
+
+    #[rstest]
+    fn the_wire_body_puts_messages_after_every_other_field() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5@20250929",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "system": [{"type": "text", "text": "stable", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}]
+        }))
+        .unwrap();
+        let body = serde_json::to_value(
+            VERTEX_AI_MESSAGES_CONFIG
+                .request_body(request, &Vec::new(), VERTEX_URL, false)
+                .unwrap(),
+        )
+        .unwrap();
+        let wire = VERTEX_AI_MESSAGES_CONFIG.wire_body(body.clone());
+        let fields = wire.as_object().unwrap();
+        assert_eq!(
+            fields.keys().next_back().map(String::as_str),
+            Some("messages")
+        );
+        assert_eq!(fields["messages"], body["messages"]);
+        assert_eq!(fields.len(), body.as_object().unwrap().len() - 1);
     }
 
     #[rstest]
@@ -1517,7 +1562,7 @@ mod tests {
     struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
     impl litellm_tracing::Sink for Warnings {
-        fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
             *metadata.level() == litellm_tracing::Level::WARN
         }
 

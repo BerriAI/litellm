@@ -41,7 +41,7 @@ def generation() -> tuple[
 
 
 def inputs() -> object:
-    """The ``NativeModelCostMap`` behind ``litellm.model_cost``, whose snapshot a Rust route prices its call over."""
+    """The ``ModelCostMap`` behind ``litellm.model_cost``, whose snapshot a Rust route prices its call over."""
     from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 
     return model_cost_inputs

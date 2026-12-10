@@ -44,8 +44,9 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.caching.redis_batch import active_request_redis_batches
 from litellm.constants import TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS
+from litellm.integrations.lens.policy import keeping_lens_switch
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, subscript
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, subscript
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.budget import active_rollover_credit
 from litellm.models.team import BudgetLimitEntry
@@ -224,6 +225,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     sync_team_access_group_membership,
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
+from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_proxy_pools
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -422,6 +424,12 @@ class _CacheableTeamRow(_TeamIdRow, _ModelDumpRow, Protocol): ...
 class _ObjectPermissionRow(Protocol):
     @property
     def object_permission_id(self) -> str | None: ...
+
+
+class _MetadataOf(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    metadata: object = None
 
 
 class _TeamAliasBudgetRow(Protocol):
@@ -1966,6 +1974,13 @@ async def new_team(
             user_api_key_dict=user_api_key_dict,
             entity="team",
         )
+        await reject_batch_allocations_over_proxy_pools(
+            requested_metadata=_TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {}),
+            stored_metadata=None,
+            owner="team",
+            owner_id=data.team_id,
+            db=prisma_client.writer_db,
+        )
         enforce_vector_store_index_grants_are_admin_only(
             data=data,
             top_level_grants=data.allowed_vector_store_indexes,
@@ -2801,7 +2816,16 @@ async def update_team(
             reads_member_defaults: Final = bool(permitted) and bool(data.model_fields_set & TEAM_MEMBER_DEFAULT_FIELDS)
             data = team_admin_request_or_raise(  # rebind-ok: resent values must not reach the derived writes below
                 team_admin_edit_verdict(
-                    data=data,
+                    data=data.model_copy(
+                        update={
+                            "metadata": keeping_lens_switch(
+                                as_str_mapping(_MetadataOf.model_validate(data).metadata),
+                                as_str_mapping(_MetadataOf.model_validate(existing_team).metadata),
+                            )
+                        }
+                    )
+                    if "metadata" in data.model_fields_set
+                    else data,
                     existing=existing_team,
                     permitted=permitted,
                     member_defaults=(
@@ -2841,6 +2865,20 @@ async def update_team(
             existing_metadata=_existing_team_metadata if isinstance(_existing_team_metadata, dict) else None,
             user_api_key_dict=user_api_key_dict,
             entity="team",
+        )
+        stored_team_metadata: Final = (
+            _TEAM_METADATA_ADAPTER.validate_python(_existing_team_metadata)
+            if isinstance(_existing_team_metadata, dict)
+            else None
+        )
+        await reject_batch_allocations_over_proxy_pools(
+            requested_metadata=_TEAM_METADATA_ADAPTER.validate_python(requested_metadata or {})
+            if "metadata" in data.model_fields_set
+            else stored_team_metadata,
+            stored_metadata=stored_team_metadata,
+            owner="team",
+            owner_id=data.team_id,
+            db=prisma_client.writer_db,
         )
         enforce_vector_store_index_grants_are_admin_only(
             data=data,
@@ -3016,6 +3054,9 @@ async def update_team(
                 if isinstance(existing_team_row.metadata, dict)
                 else None
             )
+            if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+                kept_metadata: Final = keeping_lens_switch(as_str_mapping(updated_kv.get("metadata")), stored_metadata)
+                updated_kv.update(metadata=None if kept_metadata is None else dict(kept_metadata))
             await validate_team_metadata_if_configured(
                 operation="update",
                 metadata=updated_kv.get("metadata"),
@@ -4204,6 +4245,11 @@ def cleanup_members_with_roles(
 _cleanup_members_with_roles: Final = cleanup_members_with_roles
 
 
+class UserNotInTeamError(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(status_code=400, detail={"error": "User not found in team"})
+
+
 @router.post(
     "/team/member_delete",
     tags=["team management"],
@@ -4345,7 +4391,7 @@ async def _team_member_delete(
         user_ids_to_delete: Final = addressed_user_ids.union(user.user_id for user in cleanup_user_rows if user.user_id)
 
         if not removed_team_members and not stale_user_rows:
-            raise HTTPException(status_code=400, detail={"error": "User not found in team"})
+            raise UserNotInTeamError()
 
         ## DELETE KEYS CREATED BY USER FOR THIS TEAM
         # Fetch keys before deletion so their audit records can be persisted alongside the delete.
@@ -7797,8 +7843,7 @@ _MAX_AGGREGATED_RANGE_DAYS: Final = 400
 
 
 def aggregated_date_range_error(start_date: str | None, end_date: str | None) -> str | None:
-    """The aggregated endpoint has no pagination to bound its work, so malformed
-    dates and ranges wider than the UI ever requests are rejected before querying."""
+    """Reject malformed dates and bound the range used to calculate aggregate totals."""
     date_range: Final = parse_canonical_date_range(start_date, end_date)
     if isinstance(date_range, InvalidDateRange):
         return date_range.reason

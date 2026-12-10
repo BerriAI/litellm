@@ -7,7 +7,7 @@ use pyo3::types::PyDict;
 pub trait PythonBinding: PythonOwned {
     type Protocol: Protocol<Error: std::error::Error>;
 
-    /// The public exception a native failure maps to, kept as a value until the driver
+    /// The public exception a Rust failure maps to, kept as a value until the driver
     /// raises it.
     type Failure: Into<PyErr>;
 

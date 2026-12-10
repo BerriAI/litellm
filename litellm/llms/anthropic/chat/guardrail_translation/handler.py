@@ -18,9 +18,10 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequence, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import reduce
 from itertools import chain, filterfalse, groupby, repeat
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, cast, overload, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, overload, runtime_checkable
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import ReadOnly, TypedDict, assert_never
@@ -28,6 +29,7 @@ from typing_extensions import ReadOnly, TypedDict, assert_never
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import GuardrailRaisedException
 from litellm.litellm_core_utils.core_helpers import (
+    SupportsGet,
     as_str_mapping,
     is_undecodable_json_object,
     iter_items,
@@ -54,12 +56,18 @@ from litellm.llms.anthropic.messages.stream_assembly import (
     build_complete_streaming_response,
     build_usage_only_response_from_chunks,
 )
+from litellm.llms.anthropic.messages.utils import (
+    has_valid_role,
+    message_fields,
+    reject_messages_that_are_not_objects,
+)
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    anthropic_inline_tool_definitions,
     anthropic_mcp_server_name,
     anthropic_tool_name,
     anthropic_tool_names,
@@ -209,6 +217,17 @@ class _WritableMessage(Protocol):
 
 def _as_writable(value: _WritableMessage) -> _WritableMessage:
     return value
+
+
+class _ContentBlock(Protocol):
+    @overload
+    def get(self, key: Literal["text"], /) -> str | None: ...
+
+    @overload
+    def get(self, key: str, /) -> object: ...
+
+    @overload
+    def get(self, key: str, default: object, /) -> object: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -798,6 +817,38 @@ def _mapping_type(value: object) -> object:
     return mapping.get("type") if mapping is not None else None
 
 
+def _with_valid_roles_only(request: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = request.get("messages")
+    if not isinstance(messages, list):
+        return {**request}
+    kept: Final = [
+        message
+        for message in cast(Sequence[object], messages)  # cast-ok: untrusted client payload
+        if has_valid_role(message)
+    ]
+    return {**request, "messages": kept}
+
+
+def _without_content(message: object) -> object:
+    mapping: Final = message_fields(message)
+    return message if mapping is None else {**mapping, "content": ""}
+
+
+def _with_messages_without_valid_role_restored(rewritten: Sequence[object], original: object) -> Sequence[object]:
+    if not isinstance(original, list):
+        return rewritten
+    without_valid_role: Final = tuple(
+        (index, _without_content(message))
+        for index, message in enumerate(cast(Sequence[object], original))  # cast-ok: untrusted client payload
+        if not has_valid_role(message)
+    )
+    return reduce(
+        lambda messages, entry: (*messages[: entry[0]], entry[1], *messages[entry[0] :]),
+        without_valid_role,
+        tuple(rewritten),
+    )
+
+
 class AnthropicMessagesHandler(BaseTranslation):
     """Process Anthropic messages with guardrails.
 
@@ -1061,7 +1112,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         ) = LiteLLMAnthropicMessagesAdapter(
             keep_cache_control=keep_cache_control, keep_tool_errors=keep_tool_errors
         ).translate_anthropic_to_openai(
-            anthropic_message_request=cast(AnthropicMessagesRequest, scannable_tool_result_request(data)),
+            anthropic_message_request=cast(
+                AnthropicMessagesRequest, scannable_tool_result_request(_with_valid_roles_only(data))
+            ),
             preserve_midturn_system=True,
         )
         return chat_completion_compatible_request
@@ -1116,6 +1169,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
         translation_source: Final = {**{key: value for key, value in data.items() if key != "system"}, "model": model}
         request_fields: Final = _as_str_mapping(data)
+        reject_messages_that_are_not_objects(list_field(request_fields, "messages"), model)
         team_id: Final = get_request_team_id(request_data if request_data is not None else request_fields)
         keeps_cache_control: Final = keep_cache_control or self._serves_cache_control(model, team_id)
         chat_completion_compatible_request: Final = self._translate_to_openai(
@@ -1491,7 +1545,11 @@ class AnthropicMessagesHandler(BaseTranslation):
             original_tool_names,
         )
         original_messages: Final = data.get("messages")
-        data["messages"] = keep_original_fields(converted, original_messages)
+        data["messages"] = list(
+            _with_messages_without_valid_role_restored(
+                keep_original_fields(converted, _with_valid_roles_only(data).get("messages")), original_messages
+            )
+        )
 
     @staticmethod
     def _extract_midturn_system_text(
@@ -1520,9 +1578,11 @@ class AnthropicMessagesHandler(BaseTranslation):
 
     def extract_request_tool_names(self, data: Mapping[str, object]) -> list[str]:
         """Extract every tool name in an Anthropic messages request: tools[].name,
-        tools[].function.name for OpenAI-format tools the bridge forwards verbatim, and
-        mcp_servers[].name, which the Responses bridge sends as the MCP tool's server_label."""
-        tool_names: Final = chain.from_iterable(map(anthropic_tool_names, list_field(data, "tools")))
+        tools[].function.name for OpenAI-format tools the bridge forwards verbatim, the same for tools a
+        tool_addition block defines inline, and mcp_servers[].name, which the Responses bridge sends as the MCP
+        tool's server_label."""
+        declared_tools: Final = chain(list_field(data, "tools"), anthropic_inline_tool_definitions(data))
+        tool_names: Final = chain.from_iterable(map(anthropic_tool_names, declared_tools))
         server_names: Final = (name for name in map(anthropic_mcp_server_name, list_field(data, "mcp_servers")) if name)
         return [*tool_names, *server_names]
 
@@ -1592,7 +1652,7 @@ class AnthropicMessagesHandler(BaseTranslation):
     @classmethod
     def _extract_content_block(
         cls,
-        content_item: Mapping[str, Any],
+        content_item: _ContentBlock,
         msg_idx: int,
         content_idx: int,
         skip_tool_message: bool,
@@ -1617,7 +1677,7 @@ class AnthropicMessagesHandler(BaseTranslation):
     @classmethod
     def _extract_tool_result(
         cls,
-        content_item: Mapping[str, object],
+        content_item: SupportsGet,
         msg_idx: int,
         content_idx: int,
     ) -> ExtractedInput:
@@ -1646,7 +1706,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
 
     @staticmethod
-    def _image_sources(block: Mapping[str, object]) -> tuple[str, ...]:
+    def _image_sources(block: SupportsGet) -> tuple[str, ...]:
         """Normalize an Anthropic image block into strings a guardrail can read.
 
         base64 becomes a data URI so the format travels with the payload, which is what

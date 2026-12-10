@@ -1,0 +1,568 @@
+import re
+from dataclasses import dataclass
+from typing import Final, cast  # noqa: TID251  # the call type determines the vector store response shape
+
+import litellm
+from litellm import verbose_logger
+from litellm.cost.batch.calculator import batch_cost_calculator
+from litellm.cost.chat.providers import anthropic as anthropic_pricing
+from litellm.cost.chat.providers import azure as azure_pricing
+from litellm.cost.chat.providers import azure_ai as azure_ai_pricing
+from litellm.cost.chat.providers import bedrock as bedrock_pricing
+from litellm.cost.chat.providers import dashscope as dashscope_pricing
+from litellm.cost.chat.providers import databricks as databricks_pricing
+from litellm.cost.chat.providers import deepseek as deepseek_pricing
+from litellm.cost.chat.providers import fireworks_ai as fireworks_ai_pricing
+from litellm.cost.chat.providers import gemini as gemini_pricing
+from litellm.cost.chat.providers import lemonade as lemonade_pricing
+from litellm.cost.chat.providers import openai as openai_pricing
+from litellm.cost.chat.providers import perplexity as perplexity_pricing
+from litellm.cost.chat.providers import tencent as tencent_pricing
+from litellm.cost.chat.providers import vertex_ai as vertex_ai_pricing
+from litellm.cost.chat.providers import xai as xai_pricing
+from litellm.cost.decisions.calculator import decisions_cost
+from litellm.cost.ocr.calculator import OCRPricing, ocr_cost
+from litellm.cost.rerank.calculator import rerank_cost
+from litellm.cost.search.calculator import search_provider_cost_per_query
+from litellm.cost.shared.constants import RERANK_CALL_TYPES as _RERANK_CALL_TYPES
+from litellm.cost.shared.constants import SPEECH_CALL_TYPES as _SPEECH_CALL_TYPES
+from litellm.cost.shared.constants import TRANSCRIPTION_CALL_TYPES as _TRANSCRIPTION_CALL_TYPES
+from litellm.cost.shared.custom_pricing import (
+    cost_per_token_custom_pricing_helper as _cost_per_token_custom_pricing_helper,
+)
+from litellm.cost.shared.decisions_pricing import is_decisions_call_type
+from litellm.cost.shared.duration import (
+    has_token_or_tiered_pricing as _has_token_or_tiered_pricing,
+)
+from litellm.cost.shared.duration import (
+    per_second_pricing_cost as _per_second_pricing_cost,
+)
+from litellm.cost.shared.duration import (
+    per_second_pricing_cost_from_info as _per_second_pricing_cost_from_info,
+)
+from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
+from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.speech.calculator import speech_cost
+from litellm.cost.transcription.calculator import calculate_transcription_cost
+from litellm.cost.vector_store_search.calculator import vector_store_search_cost
+from litellm.llms.base_llm.search.transformation import SearchResponse
+from litellm.types.rerank import RerankBilledUnits
+from litellm.types.utils import CallTypesLiteral, ModelInfo, PromptTokensDetailsWrapper, Usage
+from litellm.types.vector_stores import VectorStoreSearchResponse
+from litellm.utils import CostPerToken, cached_model_info_for_call
+
+
+def cost_per_token(
+    model: str = "",
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    response_time_ms: float | None = 0.0,
+    custom_llm_provider: str | None = None,
+    region_name: object = None,
+    ### CHARACTER PRICING ###
+    prompt_characters: int | None = None,
+    completion_characters: int | None = None,
+    ### PROMPT CACHING PRICING ### - used for anthropic
+    cache_creation_input_tokens: int | None = 0,
+    cache_read_input_tokens: int | None = 0,
+    ### CUSTOM PRICING ###
+    custom_cost_per_token: CostPerToken | None = None,
+    custom_cost_per_second: float | None = None,
+    requested_model_info_override: ModelInfo | None = None,
+    ### NUMBER OF QUERIES ###
+    number_of_queries: int | None = None,
+    ### USAGE OBJECT ###
+    usage_object: Usage | None = None,  # just read the usage object if provided
+    ### BILLED UNITS ###
+    rerank_billed_units: RerankBilledUnits | None = None,
+    ### CALL TYPE ###
+    call_type: CallTypesLiteral = "completion",
+    audio_transcription_file_duration: float = 0.0,  # for audio transcription calls - the file time in seconds
+    ### SERVICE TIER ###
+    service_tier: str | None = None,  # for OpenAI service tier pricing
+    ### DATA RESIDENCY ###
+    data_residency: str | None = None,  # for OpenAI regional-processing uplift (e.g. "eu", "us")
+    ### VERTEX LOCATION ###
+    vertex_location: str | None = None,  # for Vertex AI regional-endpoint uplift (e.g. "us-east5", "global")
+    response: object | None = None,
+    ### REQUEST MODEL ###
+    request_model: str | None = None,  # original request model for router detection
+    custom_model_info: OCRPricing | None = None,
+    bedrock_model_info: ModelInfo | None = None,
+    api_base: str | None = None,
+    api_key: str | None = None,
+) -> tuple[float, float]:
+    """
+    Calculates the cost per token for a given model, prompt tokens, and completion tokens.
+
+    Parameters:
+        model (str): The name of the model to use. Default is ""
+        prompt_tokens (int): The number of tokens in the prompt.
+        completion_tokens (int): The number of tokens in the completion.
+        response_time (float): The amount of time, in milliseconds, it took the call to complete.
+        prompt_characters (float): The number of characters in the prompt. Used for vertex ai cost calculation.
+        completion_characters (float): The number of characters in the completion response. Used for vertex ai cost calculation.
+        custom_llm_provider (str): The llm provider to whom the call was made (see init.py for full list)
+        custom_cost_per_token: Optional[CostPerToken]: the cost per input + output token for the llm api call.
+        custom_cost_per_second: Optional[float]: the cost per second for the llm api call.
+        call_type: Optional[str]: the call type
+
+    Returns:
+        tuple: A tuple containing the cost in USD dollars for prompt tokens and completion tokens, respectively.
+    """
+
+    if model is None:
+        raise Exception("Invalid arg. Model cannot be none.")
+
+    usage: Final = (
+        usage_object
+        if usage_object is not None
+        else Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            cache_creation_input_tokens=cache_creation_input_tokens,
+            cache_read_input_tokens=cache_read_input_tokens,
+        )
+    )
+
+    caller_priced: Final = _caller_priced_cost(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        usage_object=usage_object,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cache_read_input_tokens=cache_read_input_tokens,
+        cache_creation_input_tokens=cache_creation_input_tokens,
+        response_time_ms=response_time_ms,
+        custom_cost_per_token=custom_cost_per_token,
+        custom_cost_per_second=custom_cost_per_second,
+    )
+    if caller_priced is not None:
+        return caller_priced
+
+    if requested_model_info_override is not None:
+        return _override_row_cost(
+            requested_model_info_override,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            usage=usage,
+            call_type=call_type,
+            rerank_billed_units=rerank_billed_units,
+            prompt_characters=prompt_characters,
+            response_time_ms=response_time_ms,
+            audio_transcription_file_duration=audio_transcription_file_duration,
+            service_tier=service_tier,
+            data_residency=data_residency,
+            vertex_location=vertex_location,
+        )
+
+    key: Final = _cost_map_key(model, custom_llm_provider, region_name)
+    call: Final = _PricedCall(
+        model=key.model,
+        model_without_prefix=key.model_without_prefix,
+        custom_llm_provider=key.custom_llm_provider,
+        usage=usage,
+        call_type=call_type,
+        response_time_ms=response_time_ms,
+        prompt_characters=prompt_characters,
+        completion_characters=completion_characters,
+        number_of_queries=number_of_queries,
+        rerank_billed_units=rerank_billed_units,
+        audio_transcription_file_duration=audio_transcription_file_duration,
+        service_tier=service_tier,
+        data_residency=data_residency,
+        vertex_location=vertex_location,
+        response=response,
+        request_model=request_model,
+        custom_model_info=custom_model_info,
+        bedrock_model_info=bedrock_model_info,
+        api_base=api_base,
+        api_key=api_key,
+    )
+
+    call_type_priced: Final = _call_type_cost(call)
+    if call_type_priced is not None:
+        return call_type_priced
+
+    per_second: Final = _per_second_pricing_cost(
+        model=call.model,
+        custom_llm_provider=call.custom_llm_provider,
+        response_time_ms=response_time_ms,
+        audio_seconds=audio_transcription_file_duration,
+        api_base=api_base,
+        api_key=api_key,
+    )
+    if per_second is not None:
+        return per_second
+
+    return _provider_cost(call)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _CostMapKey:
+    model: str
+    model_without_prefix: str
+    custom_llm_provider: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _PricedCall:
+    model: str
+    model_without_prefix: str
+    custom_llm_provider: str
+    usage: Usage
+    call_type: CallTypesLiteral
+    response_time_ms: float | None
+    prompt_characters: int | None
+    completion_characters: int | None
+    number_of_queries: int | None
+    rerank_billed_units: RerankBilledUnits | None
+    audio_transcription_file_duration: float
+    service_tier: str | None
+    data_residency: str | None
+    vertex_location: str | None
+    response: object | None
+    request_model: str | None
+    custom_model_info: OCRPricing | None
+    bedrock_model_info: ModelInfo | None
+    api_base: str | None
+    api_key: str | None
+
+
+def _caller_priced_cost(
+    *,
+    model: object,
+    custom_llm_provider: str | None,
+    usage_object: Usage | None,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cache_read_input_tokens: int | None,
+    cache_creation_input_tokens: int | None,
+    response_time_ms: float | None,
+    custom_cost_per_token: CostPerToken | None,
+    custom_cost_per_second: float | None,
+) -> tuple[float, float] | None:
+    """Price the call from `custom_cost_per_token` or `custom_cost_per_second` when the caller passed one."""
+    details: Final[PromptTokensDetailsWrapper | None] = getattr(usage_object, "prompt_tokens_details", None)
+    # OpenAI-style usage counts cached tokens inside prompt_tokens. Cache writes arrive as
+    # `cache_write_tokens` (kimi-k2) or `cache_creation_tokens`, as db_spend_update_writer reads them.
+    openai_read: Final = float(getattr(details, "cached_tokens", 0) or 0)
+    openai_creation: Final = float(
+        getattr(details, "cache_write_tokens", 0) or getattr(details, "cache_creation_tokens", 0) or 0
+    )
+    # Anthropic-style usage reports cache tokens beside prompt_tokens, which excludes them.
+    anthropic_read: Final[int | None] = getattr(usage_object, "cache_read_input_tokens", None)
+    anthropic_creation: Final[int | None] = getattr(usage_object, "cache_creation_input_tokens", None)
+    usage_read: Final = openai_read if anthropic_read is None else float(anthropic_read)
+    usage_creation: Final = openai_creation if anthropic_creation is None else float(anthropic_creation)
+
+    cache_read_tokens: Final = usage_read or float(cache_read_input_tokens or 0)
+    cache_creation_tokens: Final = usage_creation or float(cache_creation_input_tokens or 0)
+    anthropic_style: Final = (
+        anthropic_read is not None
+        or anthropic_creation is not None
+        or (not usage_read and bool(cache_read_input_tokens))
+        or (not usage_creation and bool(cache_creation_input_tokens))
+    )
+    copilot_chat_usage: Final = usage_object is not None and (
+        custom_llm_provider == "github_copilot"
+        or (custom_llm_provider is None and isinstance(model, str) and model.startswith("github_copilot/"))
+    )
+    cache_tokens_outside_prompt: Final = (
+        cache_read_tokens + cache_creation_tokens if anthropic_style and not copilot_chat_usage else 0
+    )
+
+    priced: Final = _cost_per_token_custom_pricing_helper(
+        prompt_tokens=float(prompt_tokens) + cache_tokens_outside_prompt,
+        completion_tokens=completion_tokens,
+        response_time_ms=response_time_ms,
+        cached_tokens=cache_read_tokens,
+        cache_creation_tokens=cache_creation_tokens,
+        custom_cost_per_second=custom_cost_per_second,
+        custom_cost_per_token=custom_cost_per_token,
+    )
+    return None if priced is None else (priced[0], priced[1])
+
+
+def _override_row_cost(
+    row: ModelInfo,
+    *,
+    model: str,
+    custom_llm_provider: str | None,
+    usage: Usage,
+    call_type: CallTypesLiteral,
+    rerank_billed_units: RerankBilledUnits | None,
+    prompt_characters: int | None,
+    response_time_ms: float | None,
+    audio_transcription_file_duration: float,
+    service_tier: str | None,
+    data_residency: str | None,
+    vertex_location: str | None,
+) -> tuple[float, float]:
+    """Price the call from the row the caller passed as `requested_model_info_override`, skipping the cost map."""
+    if call_type in _RERANK_CALL_TYPES:
+        return rerank_cost(
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            billed_units=rerank_billed_units,
+            model_info=row,
+        )
+    character_price: Final = row.get("input_cost_per_character")
+    if call_type in _SPEECH_CALL_TYPES and character_price is not None:
+        return (prompt_characters or 0) * character_price, 0.0
+    per_second: Final = _per_second_pricing_cost_from_info(
+        row,
+        response_time_ms,
+        audio_transcription_file_duration,
+        bills_audio_seconds=call_type in _TRANSCRIPTION_CALL_TYPES,
+    )
+    if per_second is not None:
+        return per_second
+    if custom_llm_provider == "anthropic":
+        return anthropic_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier, model_info=row)
+    return generic_cost_per_token(
+        model=model,
+        usage=usage,
+        custom_llm_provider=custom_llm_provider or "",
+        service_tier=service_tier,
+        data_residency=data_residency,
+        vertex_location=vertex_location,
+        model_info=row,
+    )
+
+
+def _without_repeated_provider_prefix(model: str, provider_prefix: str) -> str:
+    """Router deployments may repeat the provider segment, as in "openai/openai/gpt-5.5". Keep one."""
+    deduped: Final = re.sub(rf"^(?:{re.escape(provider_prefix)})+", lambda _: provider_prefix, model)
+    # `re.sub` returns a plain str. A str Enum with nothing repeated stays itself, since an f-string formats it by name.
+    return model if deduped == model else deduped
+
+
+def _cost_map_key(model: str, custom_llm_provider: str | None, region_name: object) -> _CostMapKey:
+    """
+    Pick the `litellm.model_cost` key for the call, most specific first:
+
+    1. "bedrock/ap-northeast-1/anthropic.claude-instant-v1", the provider, region, and model
+    2. "openai/gpt-4", the provider and model
+    3. "gpt-4", the model as passed
+    4. "anthropic.claude-3" for "bedrock/anthropic.claude-3", the model without its first segment
+
+    A caller that passes no provider gets no prefix joined on. The provider is then inferred from the model.
+    """
+    # A test double such as MagicMock answers every `startswith` with a truthy value, so only strings are deduped.
+    model_is_str: Final = isinstance(model, str)
+
+    if custom_llm_provider is None:
+        _, inferred_provider, _, _ = litellm.get_llm_provider(model=model)
+        return _resolved_cost_map_key(None, model, model, inferred_provider)
+
+    prefix: Final = f"{custom_llm_provider}/"
+    deduped: Final = _without_repeated_provider_prefix(model, prefix) if model_is_str else model
+    has_prefix: Final = model_is_str and deduped.startswith(prefix)
+    with_provider: Final = deduped if has_prefix else f"{custom_llm_provider}/{deduped}"
+    with_region: Final = (
+        f"{custom_llm_provider}/{region_name}/{deduped[len(prefix) :] if has_prefix else deduped}"
+        if region_name is not None
+        else None
+    )
+    return _resolved_cost_map_key(with_region, with_provider, deduped, custom_llm_provider)
+
+
+def _resolved_cost_map_key(with_region: str | None, without_region: str, deduped: str, provider: str) -> _CostMapKey:
+    model_cost: Final = litellm.model_cost
+    with_provider: Final = with_region if with_region is not None and with_region in model_cost else without_region
+    parts: Final = deduped.split("/", 1)
+    provider_relative: Final = with_provider == f"{provider}/{deduped}" and with_provider in model_cost
+    model_without_prefix: Final = deduped if len(parts) == 1 or provider_relative else parts[1]
+
+    key: Final = next(
+        (name for name in (with_provider, deduped, model_without_prefix) if name in model_cost),
+        deduped,
+    )
+    return _CostMapKey(model=key, model_without_prefix=model_without_prefix, custom_llm_provider=provider)
+
+
+def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
+    """Price a call whose call type has its own calculator. None sends the call on to provider token pricing."""
+    if is_decisions_call_type(call.call_type):
+        decision_cost: Final = decisions_cost(
+            call.model,
+            call.custom_llm_provider,
+            call.usage,
+            call.api_base,
+            call.api_key,
+            call.service_tier,
+            call.data_residency,
+        )
+        if decision_cost is not None:
+            return decision_cost
+
+    match call.call_type:
+        case "speech" | "aspeech":
+            return speech_cost(
+                model=call.model,
+                model_without_prefix=call.model_without_prefix,
+                custom_llm_provider=call.custom_llm_provider,
+                usage_block=call.usage,
+                prompt_characters=call.prompt_characters,
+                completion_characters=call.completion_characters,
+                service_tier=call.service_tier,
+                data_residency=call.data_residency,
+                call_type=call.call_type,
+            )
+        case "rerank" | "arerank":
+            return rerank_cost(
+                model=call.model,
+                custom_llm_provider=call.custom_llm_provider,
+                billed_units=call.rerank_billed_units,
+            )
+        case "vector_store_search" | "avector_store_search":
+            return vector_store_search_cost(
+                model=call.model,
+                custom_llm_provider=call.custom_llm_provider,
+                response=cast(  # cast-ok: the call type determines the response shape
+                    VectorStoreSearchResponse, call.response
+                ),
+            )
+        case "ocr" | "aocr":
+            return ocr_cost(
+                model=call.model,
+                custom_llm_provider=call.custom_llm_provider,
+                response=call.response,
+                model_info=call.custom_model_info,
+            )
+        case "retrieve_batch" | "aretrieve_batch":
+            return batch_cost_calculator(
+                usage=call.usage,
+                model=call.model,
+                custom_llm_provider=call.custom_llm_provider,
+                data_residency=call.data_residency,
+                vertex_location=call.vertex_location,
+            )
+        case "transcription" | "atranscription":
+            return calculate_transcription_cost(
+                model=call.model,
+                model_without_prefix=call.model_without_prefix,
+                custom_llm_provider=call.custom_llm_provider,
+                usage_block=call.usage,
+                service_tier=call.service_tier,
+                data_residency=call.data_residency,
+                response=call.response,
+                audio_transcription_file_duration=call.audio_transcription_file_duration,
+            )
+        case "search" | "asearch":
+            return search_provider_cost_per_query(
+                model=call.model,
+                custom_llm_provider=call.custom_llm_provider,
+                number_of_queries=call.number_of_queries or 1,
+                optional_params=(getattr(call.response, "_hidden_params", None) if call.response else None),
+                search_response=call.response if isinstance(call.response, SearchResponse) else None,
+            )
+        case _:
+            return None
+
+
+def _provider_cost(call: _PricedCall) -> tuple[float, float]:
+    """Price a token call with its provider's rule, or with the generic cost map rule when the provider has none."""
+    model: Final = call.model
+    usage: Final = call.usage
+    service_tier: Final = call.service_tier
+    match call.custom_llm_provider:
+        case "vertex_ai":
+            return _vertex_ai_cost(call)
+        case "anthropic":
+            return anthropic_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
+        case "bedrock":
+            return _bedrock_cost(call)
+        case "openai":
+            return openai_pricing.cost_per_token(
+                model=model, usage=usage, service_tier=service_tier, data_residency=call.data_residency
+            )
+        case "databricks":
+            return databricks_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
+        case "fireworks_ai":
+            return fireworks_ai_pricing.cost_per_token(model=model, usage=usage)
+        case "azure":
+            return azure_pricing.cost_per_token(
+                model=model, usage=usage, response_time_ms=call.response_time_ms, service_tier=service_tier
+            )
+        case "gemini":
+            return gemini_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
+        case "deepseek":
+            return deepseek_pricing.cost_per_token(model=model, usage=usage)
+        case "tencent":
+            return tencent_pricing.cost_per_token(model=model, usage=usage)
+        case "perplexity":
+            return perplexity_pricing.cost_per_token(model=model, usage=usage)
+        case "xai":
+            return xai_pricing.cost_per_token(model=model, usage=usage)
+        case "lemonade":
+            return lemonade_pricing.cost_per_token(model=model, usage=usage)
+        case "dashscope" | "qwencloud" | "qwen_ai_platform":
+            return dashscope_pricing.cost_per_token(
+                model=model, usage=usage, custom_llm_provider=call.custom_llm_provider
+            )
+        case "azure_ai":
+            return azure_ai_pricing.cost_per_token(
+                model=model,
+                usage=usage,
+                response_time_ms=call.response_time_ms,
+                request_model=call.request_model,
+                service_tier=service_tier,
+            )
+        case _:
+            return _cost_map_row_cost(call)
+
+
+def _vertex_ai_cost(call: _PricedCall) -> tuple[float, float]:
+    match vertex_ai_pricing.cost_router(
+        model=call.model_without_prefix,
+        custom_llm_provider=call.custom_llm_provider,
+        call_type=call.call_type,
+    ):
+        case "cost_per_character":
+            return vertex_ai_pricing.cost_per_character(
+                model=call.model_without_prefix,
+                custom_llm_provider=call.custom_llm_provider,
+                prompt_characters=call.prompt_characters,
+                completion_characters=call.completion_characters,
+                usage=call.usage,
+                service_tier=call.service_tier,
+                vertex_location=call.vertex_location,
+            )
+        case "cost_per_token":
+            return vertex_ai_pricing.cost_per_token(
+                model=call.model_without_prefix,
+                custom_llm_provider=call.custom_llm_provider,
+                usage=call.usage,
+                service_tier=call.service_tier,
+                vertex_location=call.vertex_location,
+            )
+
+
+def _bedrock_cost(call: _PricedCall) -> tuple[float, float]:
+    row: Final = call.bedrock_model_info or _bedrock_pricing_info(call.model, None, "bedrock", False)
+    if row is None:
+        return bedrock_pricing.cost_per_token(model=call.model, usage=call.usage, service_tier=call.service_tier)
+    return generic_cost_per_token(
+        model=call.model,
+        usage=call.usage,
+        custom_llm_provider="bedrock",
+        service_tier=call.service_tier,
+        model_info=row,
+    )
+
+
+def _cost_map_row_cost(call: _PricedCall) -> tuple[float, float]:
+    row: Final = cached_model_info_for_call(call.model, call.custom_llm_provider, call.api_base, call.api_key)
+    if _has_token_or_tiered_pricing(row):
+        return generic_cost_per_token(
+            model=call.model,
+            usage=call.usage,
+            custom_llm_provider=call.custom_llm_provider,
+            service_tier=call.service_tier,
+            data_residency=call.data_residency,
+        )
+    verbose_logger.debug("No per-token, tiered, or per-second pricing for model=%s; cost is 0", call.model)
+    return 0.0, 0.0

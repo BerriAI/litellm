@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 import time
 import uuid
 from typing import Final
@@ -475,17 +476,35 @@ async def test_dual_cache_late_attach_redis_wires_writes_and_ttl_async():
     assert in_memory.get_cache(key_after) == val_after
 
 
+class _BreakerOpenedLog(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.seen: Final = threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if "circuit breaker OPENED" in record.getMessage():
+            self.seen.set()
+
+
 class _OpenBreakerRedis:
     def __init__(self) -> None:
         from litellm._service_logger import ServiceLogging
         from litellm.caching.redis_cache import RedisHealth
         from litellm.redis.store_settings import RedisBreakerSettings
-        from litellm.rust_bridge._native import NativeRedisBreaker
+        from litellm.rust_bridge._rust import RedisBreaker
 
-        breaker: Final = NativeRedisBreaker(
+        breaker: Final = RedisBreaker(
             RedisBreakerSettings(failure_threshold=1, recovery_timeout=60.0, timeout_min_duration=5.0)
         )
-        breaker.failed(False)
+        opened: Final = _BreakerOpenedLog()
+        root_logger: Final = logging.getLogger()
+        # appended after caplog's handler on the root logger, so caplog already holds the record when this fires
+        root_logger.addHandler(opened)
+        try:
+            breaker.record_failure(False)
+            assert opened.seen.wait(timeout=30), "the breaker never logged that it opened"
+        finally:
+            root_logger.removeHandler(opened)
         self._health = RedisHealth(breaker, ServiceLogging())
 
     @_redis_circuit_breaker_guard

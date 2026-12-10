@@ -147,6 +147,95 @@ async def test_management_otel_span_redacts_mcp_global_env_var_secrets(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_management_otel_span_drops_keys_nested_in_a_bulk_generate_response(monkeypatch):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_helpers import utils as mgmt_utils
+    from litellm.types.proxy.management_endpoints.key_management_endpoints import (
+        BulkGeneratedTeamKey,
+        BulkGenerateTeamKeysResponse,
+    )
+
+    captured = {}
+
+    class _FakeOtelLogger:
+        async def async_management_endpoint_success_hook(self, logging_payload, parent_otel_span):
+            captured["response"] = logging_payload.response
+
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", _FakeOtelLogger())
+    monkeypatch.setattr(mgmt_utils, "is_otel_v2_enabled", lambda: False)
+
+    moment = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    await mgmt_utils._emit_management_endpoint_otel_span(
+        func=lambda: None,
+        kwargs={},
+        parent_otel_span=object(),
+        start_time=moment,
+        end_time=moment,
+        result=BulkGenerateTeamKeysResponse(
+            total_requested=1,
+            created_keys=(
+                BulkGeneratedTeamKey(
+                    user_id="alice",
+                    key="sk-nested-secret",
+                    token_id="hashed-token",
+                    key_alias="alice-key",
+                    expires=None,
+                    email_status="not_requested",
+                    email_not_sent_reason=None,
+                ),
+            ),
+            skipped_members=(),
+            failed_members=(),
+        ),
+    )
+
+    assert captured["response"] == {
+        "total_requested": 1,
+        "created_keys": [
+            {
+                "user_id": "alice",
+                "token_id": "hashed-token",
+                "key_alias": "alice-key",
+                "expires": None,
+                "email_status": "not_requested",
+                "email_not_sent_reason": None,
+            }
+        ],
+        "skipped_members": [],
+        "failed_members": [],
+        "members_remaining": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_management_otel_span_drops_containers_nested_past_the_recursion_bound(monkeypatch):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_helpers import utils as mgmt_utils
+
+    captured = {}
+
+    class _FakeOtelLogger:
+        async def async_management_endpoint_success_hook(self, logging_payload, parent_otel_span):
+            captured["response"] = logging_payload.response
+
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", _FakeOtelLogger())
+    monkeypatch.setattr(mgmt_utils, "is_otel_v2_enabled", lambda: False)
+    monkeypatch.setattr(mgmt_utils, "DEFAULT_MAX_RECURSE_DEPTH", 2)
+
+    moment = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    await mgmt_utils._emit_management_endpoint_otel_span(
+        func=lambda: None,
+        kwargs={},
+        parent_otel_span=object(),
+        start_time=moment,
+        end_time=moment,
+        result={"kept": {"inner": {"too_deep": {"key": "sk-deep-secret"}, "name": "alice"}}},
+    )
+
+    assert captured["response"] == {"kept": {"inner": {"too_deep": None, "name": "alice"}}}
+
+
+@pytest.mark.asyncio
 async def test_management_otel_span_redacts_nested_submission_env_var_secrets(
     monkeypatch,
 ):
@@ -334,6 +423,52 @@ async def test_handle_budget_for_entity_updates_with_existing_budget_id_in_reque
         where={"budget_id": "budget-1", "rollover_max_budget": None},
         data={"budget_id": "budget-1", "max_budget": 20.0, "updated_by": "admin"},
     )
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "expects_reset_at"),
+    cast(
+        Sequence[tuple[Mapping[str, object], bool]],
+        (
+            ({"max_budget": 5, "budget_duration": "30d"}, True),
+            ({"max_budget": 5}, False),
+            ({"max_budget": 5, "budget_duration": "2mo"}, False),
+            ({"max_budget": 5, "budget_duration": "abc"}, False),
+            ({"max_budget": 5, "budget_duration": "0d"}, False),
+        ),
+    ),
+)
+@pytest.mark.asyncio
+async def test_handle_budget_for_entity_sets_reset_time_on_new_budget_with_duration(
+    request_fields: Mapping[str, object], expects_reset_at: bool
+) -> None:
+    from litellm.proxy.management_helpers.utils import handle_budget_for_entity
+    from litellm.proxy.utils import jsonify_object
+    from litellm.types.tag_management import TagNewRequest
+
+    budget_create: Final = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+    db: Final = SimpleNamespace(litellm_budgettable=SimpleNamespace(create=budget_create))
+    prisma_client: Final = cast(PrismaClient, SimpleNamespace(db=db, writer_db=db, jsonify_object=jsonify_object))
+    created_after: Final = datetime.now(timezone.utc)
+
+    budget_id: Final = await handle_budget_for_entity(
+        data=TagNewRequest.model_validate({"name": "budget-tag", **request_fields}),
+        existing_budget_id=None,
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin"),
+        prisma_client=prisma_client,
+        litellm_proxy_admin_name="admin",
+    )
+
+    assert budget_id == "new-budget"
+    create_args: Final = budget_create.await_args
+    assert create_args is not None
+    budget_data: Final = cast(Mapping[str, object], create_args.kwargs["data"])
+    if not expects_reset_at:
+        assert "budget_reset_at" not in budget_data
+        return
+    reset_at: Final = budget_data["budget_reset_at"]
+    assert isinstance(reset_at, datetime)
+    assert reset_at > created_after
 
 
 @pytest.mark.parametrize(

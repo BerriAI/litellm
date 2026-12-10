@@ -931,7 +931,7 @@ fn merges_like_python_redis(
     };
 
     let kwargs = configured
-        .merged(&SecretSnapshot::from_environment(
+        .merge_redis_kwargs(&SecretSnapshot::from_environment(
             configured.secret_names(),
             &lookup,
         ))

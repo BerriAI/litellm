@@ -22,13 +22,11 @@ class HyperbolicChatConfig(OpenAILikeChatConfig):
         self, api_base: str | None, api_key: str | None
     ) -> tuple[str | None, str | None]:
         # Hyperbolic is openai compatible, we just need to set the api_base
-        api_base = (
-            api_base
-            or get_secret_str("HYPERBOLIC_API_BASE")
-            or "https://api.hyperbolic.xyz/v1"  # Default Hyperbolic API base URL
+        resolved_api_base: Final = (
+            api_base or get_secret_str("HYPERBOLIC_API_BASE") or "https://api.hyperbolic.ai/inference/v1"
         )
         dynamic_api_key: Final = api_key or get_secret_str("HYPERBOLIC_API_KEY")
-        return api_base, dynamic_api_key
+        return resolved_api_base, dynamic_api_key
 
     def get_openai_compatible_provider_info(
         self,
@@ -40,7 +38,7 @@ class HyperbolicChatConfig(OpenAILikeChatConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Hyperbolic supports standard OpenAI parameters
-        Reference: https://docs.hyperbolic.xyz/docs/rest-api
+        Reference: https://hyperbolic.ai/docs/inference/text-apis.md
         """
         return [
             "messages",  # Required

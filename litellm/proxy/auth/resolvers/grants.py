@@ -224,6 +224,8 @@ class GrantResolver:
         return user_object, membership, effective_user_id
 
     async def resolve(self, lookup: UserLookup, team_id: str | None) -> GrantOutcome:
+        if lookup.user_id is not None:
+            forget_missing_user(lookup.user_id)
         try:
             user_object, membership, effective_user_id = await self.resolve_identity(lookup, team_id)
         except UserNotFoundError:
@@ -249,8 +251,6 @@ class GrantResolver:
         return ResolvedGrants(user_object, team_object, membership, effective_user_id)
 
     async def _user(self, lookup: UserLookup) -> LiteLLM_UserTable | None:
-        if lookup.user_id is not None:
-            forget_missing_user(lookup.user_id)
         return await self._load_user(
             user_id=lookup.user_id,
             prisma_client=self._prisma,

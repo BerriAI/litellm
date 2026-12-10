@@ -211,7 +211,7 @@ const eslintConfig = [
   },
   {
     files: ["src/**/*.tsx"],
-    ignores: ["src/components/ui/**"],
+    ignores: ["src/components/ui/**", "src/components/ai-elements/**"],
     rules: {
       "local/filename-pascal-case": "error",
     },
