@@ -12730,6 +12730,7 @@ async def test_execute_mcp_tool_derives_team_guardrail_auth_for_personal_keys(
             object_permission_id="perm-team-a",
             mcp_servers=["team-server"],
             mcp_tool_permissions={"team-server": ["test_tool"]},
+            mcp_auth_profiles=None,
         ),
     )
     proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())

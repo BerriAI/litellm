@@ -4965,6 +4965,7 @@ async def _get_resources_from_access_groups(
     proxy_logging_obj: ProxyLogging | None = None,
     check_db_only: bool = False,
     strict_errors: bool = False,
+    missing: Literal["skip", "raise"] | None = None,
 ) -> list[str]:
     """Deduplicated ``resource_field`` values across the resolved access groups. With ``strict_errors`` a
     missing or unreadable group raises instead of being skipped, so policy code never loses a ceiling."""
@@ -4976,7 +4977,7 @@ async def _get_resources_from_access_groups(
         proxy_logging_obj=proxy_logging_obj,
         check_db_only=check_db_only,
         unreadable=strictness,
-        missing=strictness,
+        missing=strictness if missing is None else missing,
     )
     return list(
         {resource for ag in groups for resource in _access_group_field(ag, resource_field)}  # comprehension-ok: flatten
@@ -5028,6 +5029,7 @@ async def get_mcp_server_ids_from_access_groups(
     check_db_only: bool = False,
     *,
     strict_errors: bool = False,
+    missing: Literal["skip", "raise"] | None = None,
 ) -> list[str]:
     """
     Collect MCP server IDs from unified access groups.
@@ -5041,6 +5043,7 @@ async def get_mcp_server_ids_from_access_groups(
         proxy_logging_obj=proxy_logging_obj,
         check_db_only=check_db_only,
         strict_errors=strict_errors,
+        missing=missing,
     )
 
 
@@ -6495,12 +6498,16 @@ async def _team_grants_personal_key_model(
             key_model_aliases=key_model_aliases,
         )
         if _is_dashboard_session(valid_token):
-            return prisma_client is not None and await _personal_key_team_within_budget(
-                team=team_object,
-                valid_token=valid_token,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
+            return (
+                prisma_client is not None
+                and await _personal_key_team_within_budget(
+                    team=team_object,
+                    valid_token=valid_token,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    proxy_logging_obj=proxy_logging_obj,
+                )
+                is True
             )
     except ProxyException:
         return False
@@ -6583,7 +6590,7 @@ async def _personal_key_team_within_budget(
     proxy_logging_obj: ProxyLogging,
     *,
     check_db_only: bool = False,
-) -> bool:
+) -> bool | None:
     if (
         valid_token.dashboard_session_origin is not None
         and valid_token.dashboard_session_billing_team_id == team.team_id
@@ -6641,7 +6648,7 @@ async def _personal_key_team_within_budget(
         return False
     except Exception as e:  # noqa: BLE001  # fail closed: a team whose budget cannot be checked grants nothing
         verbose_proxy_logger.warning("Failed to check budget for personal key team %s, skipping: %s", team.team_id, e)
-        return False
+        return None
     return True
 
 
@@ -6664,13 +6671,24 @@ async def personal_key_owner_teams_with_status(
     MCP server, MCP tool and agent access from under ``personal_key_model_access_from_teams``."""
     if valid_token.user_id is None or prisma_client is None or user_api_key_cache is None or proxy_logging_obj is None:
         return PersonalKeyOwnerTeams(teams=(), unreadable=False, withheld=())
-    owner: Final = await _personal_key_owner(
-        valid_token=valid_token,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-        check_db_only=check_db_only,
-    )
+    try:
+        owner: Final = await get_user_object(
+            user_id=valid_token.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=valid_token.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=check_db_only,
+        )
+    except UserNotFoundError:
+        return PersonalKeyOwnerTeams(teams=(), unreadable=False, withheld=())
+    except Exception as e:  # noqa: BLE001  # fail closed: an owner that cannot be loaded grants nothing
+        verbose_proxy_logger.warning(
+            "Personal key team model access: owner lookup failed, granting nothing: %s",
+            e,
+        )
+        return PersonalKeyOwnerTeams(teams=(), unreadable=True, withheld=())
     if owner is None:
         return PersonalKeyOwnerTeams(teams=(), unreadable=False, withheld=())
     team_ids: Final = tuple(team_id for team_id in dict.fromkeys(owner.teams) if team_id and team_id != UI_TEAM_ID)
@@ -6719,11 +6737,11 @@ async def personal_key_owner_teams_with_status(
         )
     )
     return PersonalKeyOwnerTeams(
-        teams=tuple(team for team, allowed in zip(eligible, within_budget, strict=True) if allowed),
-        unreadable=any(load.unreadable for load in team_loads),
+        teams=tuple(team for team, allowed in zip(eligible, within_budget, strict=True) if allowed is True),
+        unreadable=any(load.unreadable for load in team_loads) or any(allowed is None for allowed in within_budget),
         withheld=(
             *blocked_teams,
-            *(team for team, allowed in zip(eligible, within_budget, strict=True) if not allowed),
+            *(team for team, allowed in zip(eligible, within_budget, strict=True) if allowed is not True),
         ),
     )
 
