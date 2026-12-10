@@ -660,6 +660,54 @@ mod tests {
     }
 
     #[test]
+    fn a_team_lists_its_public_name_after_deployments_are_added_edited_and_deleted() {
+        let team_deployment = |id: &str, team: &str, public: &str| -> DeploymentSpec {
+            serde_json::from_value(json!({
+                "model_name": format!("m-{id}"),
+                "litellm_params": {"model": format!("openai/{id}")},
+                "model_info": {"id": id, "team_id": team, "team_public_model_name": public},
+            }))
+            .unwrap()
+        };
+        let listed = |registry: &Registry, team: &str| -> Vec<String> {
+            all_deployments(registry, "pub", Some(team))
+                .unwrap()
+                .iter()
+                .map(|d| d.id.clone())
+                .collect()
+        };
+        let mut registry = Registry::build(
+            vec![
+                team_deployment("t1", "T", "pub"),
+                team_deployment("o1", "U", "pub"),
+                team_deployment("t2", "T", "other"),
+            ],
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        registry
+            .push_built(team_deployment("t3", "T", "pub"), true)
+            .unwrap();
+        assert_eq!(listed(&registry, "T"), ["t1", "t3"]);
+        let edited = registry
+            .apply(
+                &crate::registry::ChangeSet {
+                    upserts: vec![
+                        team_deployment("t2", "T", "pub"),
+                        team_deployment("o1", "T", "pub"),
+                    ],
+                    deletes: vec!["t1".to_owned()],
+                    ..crate::registry::ChangeSet::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(listed(&edited, "T"), ["t3", "t2", "o1"]);
+        assert!(listed(&edited, "U").is_empty());
+    }
+
+    #[test]
     fn a_proxy_admin_is_refused_a_public_name_several_teams_share() {
         let registry = registry(json!([
             {"model_name": "x", "litellm_params": {"model": "openai/x"}, "model_info": {"id": "x", "team_id": "tx", "team_public_model_name": "pub"}},

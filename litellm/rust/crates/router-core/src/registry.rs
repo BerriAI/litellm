@@ -889,12 +889,12 @@ impl Registry {
                 .map(|(_, _, indices)| self.at(indices)),
             None => {
                 let own: Vec<Arc<Deployment>> = self
-                    .deployments
-                    .iter()
-                    .filter(|d| {
-                        d.model_info.team_id.as_deref() == Some(team_id)
-                            && d.model_info.team_public_model_name.as_deref() == Some(name)
-                    })
+                    .by_team
+                    .get(team_id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|index| self.deployments.get(*index))
+                    .filter(|d| d.model_info.team_public_model_name.as_deref() == Some(name))
                     .cloned()
                     .collect();
                 (!own.is_empty()).then_some(own)
