@@ -325,10 +325,27 @@ async def test_messages_rejects_previous_response_id_before_calling_the_provider
             "https://example.openai.azure.com/openai/",
             {"api_base": "https://example.openai.azure.com", "api_version": "2025-03-01-preview"},
         ),
+        (
+            "azure/gpt-5.2-codex",
+            "https://example.openai.azure.com/openai/",
+            {"api_base": "https://example.openai.azure.com", "api_version": "2025-03-01-preview"},
+        ),
     ),
 )
+@pytest.mark.parametrize(
+    "caller_override",
+    (
+        {"extra_body": {"user": "request-id", "store": False}},
+        {"drop_params": True, "additional_drop_params": ["user"], "extra_body": {"store": False}},
+    ),
+    ids=("extra-body-user", "drop-user"),
+)
 async def test_stamped_messages_keep_authenticated_user_in_responses_body(
-    monkeypatch: pytest.MonkeyPatch, model: str, url: str, provider_params: Mapping[str, str]
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    url: str,
+    provider_params: Mapping[str, str],
+    caller_override: Mapping[str, object],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     stamp: Final = MessagesKeyHashStamp("authenticated-id", None)
@@ -360,7 +377,7 @@ async def test_stamped_messages_keep_authenticated_user_in_responses_body(
             **provider_params,
             metadata={"user_id": stamp.key_hash},
             api_key="<API_KEY>",
-            extra_body={"user": "request-id", "store": False},
+            **caller_override,
         )
 
     body: Final = json.loads(upstream.calls.last.request.content)

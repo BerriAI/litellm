@@ -911,9 +911,15 @@ def _bridged_chat_request_fields(data: Mapping[str, object], logging_obj: LiteLL
     return bounded_call_id_fields(data)
 
 
-def _stamped_messages_responses_identity(custom_llm_provider: str, data: Mapping[str, object]) -> Mapping[str, object]:
+def _stamped_messages_responses_identity(
+    responses_api_provider_config: BaseResponsesAPIConfig,
+    model: str,
+    data: Mapping[str, object],
+) -> Mapping[str, object]:
     stamp: Final = current_messages_key_hash_stamp()
-    if stamp is None or (custom_llm_provider != "openai" and "user" not in data):
+    if stamp is None:
+        return MappingProxyType({})
+    if "user" not in data and "user" not in responses_api_provider_config.get_supported_openai_params(model):
         return MappingProxyType({})
     return {"user": stamp.key_hash}
 
@@ -3649,7 +3655,7 @@ class BaseLLMHTTPHandler:
                 )
             )
         data.update(_bridged_chat_request_fields(data, logging_obj))
-        data.update(_stamped_messages_responses_identity(custom_llm_provider, data))
+        data.update(_stamped_messages_responses_identity(responses_api_provider_config, model, data))
         stream = bool(stream or data.get("stream"))
 
         # Preserve the OpenAI-style request context (not sent to the provider) for streaming
@@ -3899,7 +3905,7 @@ class BaseLLMHTTPHandler:
                 )
             )
         data.update(_bridged_chat_request_fields(data, logging_obj))
-        data.update(_stamped_messages_responses_identity(custom_llm_provider, data))
+        data.update(_stamped_messages_responses_identity(responses_api_provider_config, model, data))
         stream = bool(stream or data.get("stream"))
 
         # Preserve the OpenAI-style request context (not sent to the provider) for streaming
