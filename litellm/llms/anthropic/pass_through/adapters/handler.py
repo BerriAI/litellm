@@ -17,7 +17,12 @@ import litellm
 from litellm._internal_context import resent_on
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import run_async_function
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, iter_items
+from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
+    as_str_mapping,
+    drops_unsupported_params,
+    iter_items,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -81,6 +86,9 @@ if TYPE_CHECKING:
 
 # Anthropic-only keys already mapped by the translator; strip on extra_kwargs re-merge.
 ANTHROPIC_ONLY_REQUEST_KEYS: Final[frozenset[str]] = frozenset({"output_config", "safeguards"})
+DROP_INFERENCE_GEO_WARNING: Final = (
+    "Dropping inference_geo for model=%s on %s (drop_params=True) because only the Anthropic Messages API takes it."
+)
 _REQUEST_KWARGS: Final = TypeAdapter(Mapping[str, object])
 
 _AnthropicMessages: TypeAlias = "list[dict[str, object]]"
@@ -850,16 +858,24 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         target_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
         api_base: Final = provider_kwargs.get("api_base")
         drop_params: Final = drops_unsupported_params(provider_kwargs.get("drop_params"))
-        strips_mcp_servers: Final = target_provider in ROUTES_WITHOUT_MCP_SERVERS
+        route_stripping_mcp_servers: Final = (
+            target_provider
+            if target_provider in ROUTES_WITHOUT_MCP_SERVERS
+            or (target_provider not in (None, "litellm_proxy") and drops_mcp_servers(provider_kwargs))
+            else None
+        )
+        drops_inference_geo: Final = (
+            drop_params and target_provider != "litellm_proxy" and provider_kwargs.get("inference_geo") is not None
+        )
         request_tools: Final = (
             tools_without_mcp_servers(
                 provider_kwargs.get("mcp_servers"),
                 tools or (),
                 model=model,
-                route=target_provider,
+                route=route_stripping_mcp_servers,
                 drop_params=drops_mcp_servers(provider_kwargs),
             )
-            if strips_mcp_servers
+            if route_stripping_mcp_servers is not None
             else tools
         )
 
@@ -927,6 +943,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             reasoning_summary=peek_reasoning_summary_aliases(provider_kwargs),
             base_model=_declared_base_model(provider_kwargs),
             drop_params=drop_params,
+            allowed_openai_params=allowed_openai_param_names(provider_kwargs.get("allowed_openai_params")),
             translate_bare_output_effort=extra_kwargs.get("reasoning_effort") is None,
             default_effort=deployment_effort,
         )
@@ -970,10 +987,17 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         # Maintainability: when adding a new Anthropic-only request param to
         # ``AnthropicMessagesRequestOptionalParams``, also extend
         # ``ANTHROPIC_ONLY_REQUEST_KEYS`` here so it doesn't silently leak.
+        if drops_inference_geo:
+            verbose_logger.warning(DROP_INFERENCE_GEO_WARNING, model, target_provider)
         excluded_keys: Final = (
             ANTHROPIC_ONLY_REQUEST_KEYS
             | CONVERTED_STREAM_KEYS
-            | ({"anthropic_messages", "mcp_servers"} if strips_mcp_servers else {"anthropic_messages"})
+            | (
+                {"anthropic_messages", "mcp_servers"}
+                if route_stripping_mcp_servers is not None
+                else {"anthropic_messages"}
+            )
+            | ({"inference_geo"} if drops_inference_geo else frozenset[str]())
             | (
                 {"reasoning_effort"}
                 if drops_deployment_effort

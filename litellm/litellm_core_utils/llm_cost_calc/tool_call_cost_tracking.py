@@ -10,6 +10,7 @@ from pydantic import ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.llm_cost_calc.utils import (
     get_web_search_requests_from_usage,
 )
@@ -30,6 +31,8 @@ from litellm.types.utils import (
     Usage,
 )
 
+SENT_WEB_SEARCH_TOOLS: Final = "sent_web_search_tools"
+
 
 def _output_item_field(output_item: object, field: str) -> object:
     if isinstance(output_item, dict):
@@ -43,10 +46,12 @@ def _output_item_type(output_item: object) -> str | None:
     return item_type if isinstance(item_type, str) else None
 
 
-def _responses_tool_usage(response_object: ResponsesAPIResponse) -> ResponsesToolUsage | None:
-    top_level: Final = getattr(response_object, "tool_usage", None)
+def _responses_tool_usage(response_object: object) -> ResponsesToolUsage | None:
+    top_level: Final = _output_item_field(response_object, "tool_usage")
     raw: Final = (
-        top_level if top_level is not None else getattr(getattr(response_object, "usage", None), "tool_usage", None)
+        top_level
+        if top_level is not None
+        else _output_item_field(_output_item_field(response_object, "usage"), "tool_usage")
     )
     if raw is None:
         return None
@@ -56,11 +61,71 @@ def _responses_tool_usage(response_object: ResponsesAPIResponse) -> ResponsesToo
         return None
 
 
-def _reported_web_search_requests(response_object: ResponsesAPIResponse) -> int | None:
+def _reported_web_search_requests(response_object: object) -> int | None:
     tool_usage: Final = _responses_tool_usage(response_object)
     if tool_usage is None:
         return None
     return None if tool_usage.web_search is None else tool_usage.web_search.num_requests
+
+
+def _web_search_call_items(response_object: object) -> int:
+    output: Final = _output_item_field(response_object, "output")
+    output_items: Final[Sequence[object]] = (
+        cast(Sequence[object], output) if isinstance(output, list) else ()  # cast-ok: narrowed by isinstance
+    )
+    return sum(1 for output_item in output_items if _output_item_type(output_item) == "web_search_call")
+
+
+def _is_web_search_preview(tool: object) -> bool:
+    return (_output_item_type(tool) or "").startswith("web_search_preview")
+
+
+def _web_search_tool_type(tool: object) -> str | None:
+    tool_type: Final = _output_item_type(tool)
+    return tool_type if tool_type is not None and tool_type.startswith("web_search") else None
+
+
+def responses_web_search_tools(response_object: object) -> tuple[str, ...]:
+    if not isinstance(response_object, ResponsesAPIResponse):
+        return ()
+    tools: Final = cast(Sequence[object], response_object.tools or ())  # cast-ok: dict tool union
+    return tuple(tool_type for tool_type in map(_web_search_tool_type, tools) if tool_type is not None)
+
+
+def _bridged_web_search_tools(response_object: object) -> tuple[str, ...]:
+    stored: Final = (get_hidden_params(response_object) or {}).get(SENT_WEB_SEARCH_TOOLS)
+    if not isinstance(stored, (tuple, list)):
+        return ()
+    stored_items: Final = cast(Sequence[object], stored)  # cast-ok: narrowed by isinstance
+    return tuple(tool_type for tool_type in stored_items if isinstance(tool_type, str))
+
+
+def _sent_only_web_search_tool(response_object: object, web_search_options: object) -> bool:
+    requested: Final = _web_search_tool_type(web_search_options)
+    sent: Final = (
+        *responses_web_search_tools(response_object),
+        *_bridged_web_search_tools(response_object),
+        *(() if requested is None else (requested,)),
+    )
+    return bool(sent) and not any(tool_type.startswith("web_search_preview") for tool_type in sent)
+
+
+def _with_web_search_tool_pricing(
+    model_info: ModelInfo | None, response_object: object, web_search_options: object
+) -> ModelInfo | None:
+    tool_pricing: Final = None if model_info is None else model_info.get("web_search_tool_cost_per_query")
+    if (
+        model_info is None
+        or tool_pricing is None
+        or not _sent_only_web_search_tool(response_object, web_search_options)
+    ):
+        return model_info
+    return {**model_info, "search_context_cost_per_query": tool_pricing}
+
+
+def responses_web_search_requests(response_object: object) -> int:
+    reported: Final = _reported_web_search_requests(response_object)
+    return reported if reported is not None else _web_search_call_items(response_object)
 
 
 def _usage_reports_server_side_web_search_calls(usage: Usage) -> bool:
@@ -217,11 +282,21 @@ class StandardBuiltInToolCostTracking:
             if result is not None:
                 return result
 
+        web_search_options: Final = standard_built_in_tools_params.get("web_search_options", None)
         per_call_cost = StandardBuiltInToolCostTracking.get_cost_for_web_search(
-            web_search_options=standard_built_in_tools_params.get("web_search_options", None),
-            model_info=model_info,
+            web_search_options=web_search_options,
+            model_info=_with_web_search_tool_pricing(model_info, response_object, web_search_options),
         )
-        return per_call_cost * StandardBuiltInToolCostTracking._count_web_search_calls(response_object)
+        return per_call_cost * StandardBuiltInToolCostTracking._billable_web_search_calls(
+            resolved_usage, response_object
+        )
+
+    @staticmethod
+    def _billable_web_search_calls(usage: Usage | None, response_object: object) -> int:
+        reported: Final = None if usage is None else get_web_search_requests_from_usage(usage)
+        if isinstance(reported, int) and not isinstance(reported, bool) and reported > 0:
+            return reported
+        return StandardBuiltInToolCostTracking._count_web_search_calls(response_object)
 
     @staticmethod
     def _count_web_search_calls(response_object: object) -> int:
@@ -239,10 +314,7 @@ class StandardBuiltInToolCostTracking:
         reported: Final = _reported_web_search_requests(response_object)
         if reported is not None:
             return reported
-        count: Final = sum(
-            1 for output_item in response_object.output if _output_item_type(output_item) == "web_search_call"
-        )
-        return max(count, 1)
+        return max(_web_search_call_items(response_object), 1)
 
     @staticmethod
     def _image_generation_tool_model(response_object: ResponsesAPIResponse) -> str | None:
@@ -894,7 +966,7 @@ class StandardBuiltInToolCostTracking:
 
     @staticmethod
     def _is_web_search_tool_call(tool: Mapping[str, object]) -> bool:
-        if tool.get("type", None) == "web_search_preview":
+        if _is_web_search_preview(tool):
             return True
         if tool.get("type", None) == "web_search":
             return True

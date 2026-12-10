@@ -80,7 +80,7 @@ GROK_4_7_TOOL_USE_TEST_CASE: Final = replace(
     expected_litellm_response={
         **GROK_4_7_TEST_CASE.expected_litellm_response,
         "id": "chatcmpl-toolusegrok47",
-        "usage": {"input_tokens": 40, "output_tokens": 20},
+        "usage": {"input_tokens": 40, "output_tokens": 20, "output_tokens_details": {"thinking_tokens": 0}},
         "content": [{"type": "tool_use", "id": ANY, "name": "Read", "input": {"file_path": "notes.txt"}}],
         "stop_reason": "tool_use",
     },

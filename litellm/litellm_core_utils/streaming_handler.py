@@ -123,6 +123,13 @@ def _response_choice_index(response_obj: Mapping[str, object]) -> int:
     return upstream_index if isinstance(upstream_index, int) else 0
 
 
+def _carries_logprob_tokens(choice: object) -> bool:
+    logprobs: Final[object] = getattr(choice, "logprobs", None)
+    content: Final[object] = getattr(logprobs, "content", None)
+    refusal: Final[object] = getattr(logprobs, "refusal", None)
+    return bool(content or refusal)
+
+
 def _carries_payload(choice: StreamingChoices) -> bool:
     return getattr(choice, "logprobs", None) is not None or any(
         choice.delta.model_dump(exclude_none=True, exclude={"role"}).values()
@@ -1008,6 +1015,7 @@ class CustomStreamWrapper:
             or (getattr(model_response.choices[0].delta, "reasoning_items", None) is not None)
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
             or bool(getattr(model_response.choices[0].delta, "reasoning_details", None))
+            or (self.received_finish_reason is None and _carries_logprob_tokens(model_response.choices[0]))
         ):
             return True
         else:
@@ -1275,8 +1283,13 @@ class CustomStreamWrapper:
         ):
             _has_content: Final = bool(
                 chunk.choices
-                and chunk.choices[0].delta is not None
-                and (chunk.choices[0].delta.content or chunk.choices[0].delta.tool_calls)
+                and (
+                    (
+                        chunk.choices[0].delta is not None
+                        and (chunk.choices[0].delta.content or chunk.choices[0].delta.tool_calls)
+                    )
+                    or _carries_logprob_tokens(chunk.choices[0])
+                )
             )
             if self.received_finish_reason is not None:
                 if not _has_content:

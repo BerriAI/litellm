@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.cloud_storage_security import (
     validate_managed_cloud_file_id,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
     as_object_list,
     as_str_mapping,
     drops_unsupported_params,
@@ -2085,6 +2086,7 @@ class VertexAIFilesConfig(VertexBase, BaseFilesConfig):
             optional_params={},
             drop_params=drop_params,
             allow_unsupported_n=True,
+            allowed_openai_params=allowed_openai_param_names(openai_request_body.get("allowed_openai_params")),
         )
         if (
             "service_tier" in vertex_params
