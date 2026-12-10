@@ -99,11 +99,18 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         owned_proxy_process(
             shared,
             directory,
-            {"LITELLM_LENS_URL": lens.url, "LITELLM_LENS_SERVICE_TOKEN": _LENS_TOKEN},
+            {"LITELLM_LENS_URL": lens.url, "LITELLM_LENS_SERVICE_TOKEN": _LENS_TOKEN, "LITELLM_LOG": "INFO"},
             config=_config(directory, True),
             workers=2,
         ) as proxy,
     ):
+        response: Final = proxy.gateway.request("PUT", "/lens/collection", {"mode": "everyone"})
+        assert response.status_code == 200, response.text
+        eventually(
+            lambda: proxy.log.read_text().count("Lens collection is managed by the gateway; sending gateway traces"),
+            lambda configured_workers: configured_workers == proxy.gateway.workers,
+            seconds=graceful_stop_seconds(),
+        )
         yield _Rig(proxy, sink)
 
 
