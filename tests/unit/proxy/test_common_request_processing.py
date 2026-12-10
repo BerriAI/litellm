@@ -7917,16 +7917,16 @@ class TestStreamingClientDisconnectLogging:
         ],
     )
     async def test_success_log_a_stream_parks_while_cleanup_closes_it_is_fired_once(
-        self, left_before_provider_output, stream_refused, expected_success_logs
-    ):
+        self, left_before_provider_output: bool, stream_refused: bool, expected_success_logs: int
+    ) -> None:
         from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 
         success_logs: Final[list[str]] = []
 
-        async def log_success(logging_coroutine):
+        async def log_success(logging_coroutine: Awaitable[None]) -> None:
             await logging_coroutine
 
-        async def bill_what_was_read():
+        async def bill_what_was_read() -> None:
             success_logs.append("billed")
 
         logging_obj: Final = Logging(
@@ -7943,7 +7943,7 @@ class TestStreamingClientDisconnectLogging:
         logging_obj._on_deferred_stream_complete = log_success
 
         class StreamBillingWhenClosed:
-            async def aclose(self):
+            async def aclose(self) -> None:
                 logging_obj._deferred_stream_complete_args = (bill_what_was_read(),)
 
         await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
