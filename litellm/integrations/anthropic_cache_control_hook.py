@@ -915,7 +915,7 @@ def _own_mark_reaches_provider(message: AllMessageValues, content: object, conve
     return isinstance(content, list) or _text_mark_reaches_provider(message, content, False, converse)
 
 
-MarkRoute = Literal["messages", "chat", "converse"]
+MarkRoute = Literal["messages", "chat", "responses", "converse"]
 _TEXT_BLOCK_TYPES: Final = frozenset({"text", "input_text", "output_text"})
 _CONVERSE_MARKED_BLOCK_TYPES: Final = frozenset(
     {"image", "image_url", "file", "guarded_text", "grounding_source", "query"}
@@ -939,7 +939,8 @@ def _converse_blocks(block: object, system: bool) -> tuple[object, ...]:
     return (block,) if block_type in _CONVERSE_MARKED_BLOCK_TYPES else ()
 
 
-_CHAT_RESULT_MEDIA_BLOCK_TYPES: Final = frozenset({"image_url", "file", "input_image", "input_file"})
+_CHAT_RESULT_MEDIA_BLOCK_TYPES: Final = frozenset({"image_url", "file"})
+_RESPONSES_MEDIA_BLOCK_TYPES: Final = frozenset({"input_image", "input_file"})
 _CHAT_MARKED_BLOCK_TYPES_BY_ROLE: Final[Mapping[str, frozenset[str]]] = {
     "user": _CHAT_RESULT_MEDIA_BLOCK_TYPES | {"document"},
     "tool": _CHAT_RESULT_MEDIA_BLOCK_TYPES,
@@ -948,11 +949,12 @@ _CHAT_MARKED_BLOCK_TYPES_BY_ROLE: Final[Mapping[str, frozenset[str]]] = {
 }
 
 
-def _chat_blocks(block: object, role: str | None) -> tuple[object, ...]:
+def _chat_blocks(block: object, role: str | None, responses: bool) -> tuple[object, ...]:
     """The non-text block whose mark the Anthropic chat transformation is known to send.
 
     A system message sends every block. A user turn sends an image, file or document, a tool
-    result an image or file, and an assistant turn a server tool use or its result.
+    result an image or file, and an assistant turn a server tool use or its result. A Responses
+    input image or file is sent only when the Responses bridge rebuilds it as a chat one.
     """
     if role in ("system", "developer"):
         return (block,)
@@ -961,13 +963,15 @@ def _chat_blocks(block: object, role: str | None) -> tuple[object, ...]:
         return ()
     if role == "assistant" and block_type.endswith("_tool_result"):
         return (block,)
+    if responses and role == "user" and block_type in _RESPONSES_MEDIA_BLOCK_TYPES:
+        return (block,)
     return (block,) if block_type in _CHAT_MARKED_BLOCK_TYPES_BY_ROLE.get(role or "", ()) else ()
 
 
 def _non_text_blocks(block: object, role: str | None, route: MarkRoute) -> tuple[object, ...]:
     if route == "converse":
         return _converse_blocks(block, role in ("system", "developer"))
-    return _chat_blocks(block, role) if route == "chat" else (block,)
+    return (block,) if route == "messages" else _chat_blocks(block, role, route == "responses")
 
 
 def _client_marked_blocks(message: AllMessageValues, route: MarkRoute) -> Iterator[object]:
@@ -1113,14 +1117,19 @@ def _messages_route_forwards_top_level_cache_control(model: str | None, provider
     return not isinstance(allowed, frozenset) or "cache_control" in allowed
 
 
-def _mark_route(model: str | None, provider: str | None, converse_marks: bool = False) -> MarkRoute:
+def _mark_route(
+    model: str | None, provider: str | None, converse_marks: bool = False, responses_items: bool = False
+) -> MarkRoute:
     """Which transformation decides the client marks a request keeps.
 
-    A request with no model is a ``/v1/messages`` body, sent as the client wrote it.
+    A request with no model is a ``/v1/messages`` body, sent as the client wrote it, and
+    ``responses_items`` says the messages are Responses input items the bridge has yet to rebuild.
     """
     if converse_marks or (model is not None and _uses_bedrock_converse(model, provider)):
         return "converse"
-    return "chat" if model is not None and _builds_anthropic_messages(model, provider) else "messages"
+    if model is None or not _builds_anthropic_messages(model, provider):
+        return "messages"
+    return "responses" if responses_items else "chat"
 
 
 def _uses_bedrock_converse(model: str, provider: str | None) -> bool:
@@ -1285,6 +1294,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             carry_short_injections=any(
                 _block_has_one_hour_control(point.get("control")) for point in carried_message_points
             ),
+            responses_items=carry_unmatched,
         )
         if (
             openai_dialect
@@ -1313,7 +1323,9 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 or (
                     bool(remaining_points)
                     and _last_one_hour_cache_control_index(
-                        processed_messages, answered_tool_ids, _mark_route(model, custom_llm_provider)
+                        processed_messages,
+                        answered_tool_ids,
+                        _mark_route(model, custom_llm_provider, responses_items=carry_unmatched),
                     )
                     >= 0
                 ),
@@ -1486,6 +1498,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         carry_short_injections: bool = False,
         leading_short_mark: bool = False,
         converse_marks: bool = False,
+        responses_items: bool = False,
     ) -> list[AllMessageValues]:
         """Apply message-level cache control injection points in order.
 
@@ -1504,7 +1517,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         used_blocks = AnthropicCacheControlHook.count_request_cache_breakpoints(
             messages, answered_tool_ids=client_answers
         )
-        route: Final = _mark_route(model, provider, converse_marks)
+        route: Final = _mark_route(model, provider, converse_marks, responses_items)
         # A client's shorter mark is never rewritten, so a one-hour point landing after it
         # is placed at the default TTL instead of drawing the provider's ordering error.
         injects_one_hour: Final = not openai_dialect and any(

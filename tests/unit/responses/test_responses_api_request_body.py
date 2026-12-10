@@ -1304,6 +1304,36 @@ async def test_positional_point_on_system_reminder_inherits_later_user_ttl(conte
 
 
 @pytest.mark.asyncio
+async def test_positional_point_inherits_the_ttl_of_a_later_input_image_the_bridge_keeps():
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    mock_post = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
+    body = await _bridged_body(
+        mock_post,
+        points=[{"location": "message", "index": 0}],
+        input=[
+            {"role": "user", "content": "Read the picture."},
+            {"role": "assistant", "content": "Send it."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Here."},
+                    {
+                        "type": "input_image",
+                        "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                        "cache_control": one_hour,
+                    },
+                ],
+            },
+        ],
+        instructions=None,
+    )
+
+    assert [
+        part["cache_control"] for message in body["messages"] for part in message["content"] if "cache_control" in part
+    ] == [one_hour, one_hour]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("index", [0, 1])
 async def test_positional_point_inherits_a_later_tool_output_ttl_but_not_an_earlier_one(index):
     one_hour = {"type": "ephemeral", "ttl": "1h"}
