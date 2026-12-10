@@ -878,6 +878,15 @@ describe("Sidebar (leftnav)", () => {
     expect(costOptimization!).not.toHaveTextContent("Beta");
   });
 
+  it("flags Budgets as having new approval requests instead of marking it Beta", () => {
+    const { container } = renderWithProviders(<Sidebar {...defaultProps} />);
+
+    const budgets = container.querySelector('a[href*="budgets"]');
+    expect(budgets).not.toBeNull();
+    expect(budgets!).toHaveTextContent("New: Approval Requests");
+    expect(budgets!).not.toHaveTextContent("Beta");
+  });
+
   it("shows Projects to an org admin without a Beta badge", () => {
     mockUseAuthorized.mockReturnValue({ ...teamMemberAuthorization, userRole: "Org Admin" });
 
