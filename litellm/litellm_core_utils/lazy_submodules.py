@@ -21,10 +21,15 @@ class _PackageWithSubmodulesLoadedOnAccess(ModuleType):
             _ = load_submodules_on_attribute_access(value)
 
 
+def _is_plain_package(module: ModuleType) -> bool:
+    return type(module) is ModuleType and hasattr(module, "__path__")
+
+
 def load_submodules_on_attribute_access(module: ModuleType) -> ModuleType:
-    if type(module) is ModuleType and hasattr(module, "__path__"):
-        module.__class__ = _PackageWithSubmodulesLoadedOnAccess  # rebind-ok: a loaded module changes class in place
-        for name in tuple(vars(module)):
-            if f"{module.__name__}.{name}" in sys.modules:
-                _ = load_submodules_on_attribute_access(sys.modules[f"{module.__name__}.{name}"])
+    if not _is_plain_package(module):
+        return module
+    module.__class__ = _PackageWithSubmodulesLoadedOnAccess  # rebind-ok: a loaded module changes class in place
+    for name, loaded in tuple(sys.modules.items()):
+        if name.startswith(f"{module.__name__}.") and _is_plain_package(loaded):
+            loaded.__class__ = _PackageWithSubmodulesLoadedOnAccess
     return module
