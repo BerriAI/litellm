@@ -715,6 +715,14 @@ mod tests {
         "litellm_settings:\n  prometheus_emit_stream_label: 1\n",
         "litellm_settings.prometheus_emit_stream_label"
     )]
+    #[case::metrics_pushed_over_otlp(
+        "litellm_settings:\n  prometheus_metrics_export_mode: otlp\n",
+        "litellm_settings.prometheus_metrics_export_mode"
+    )]
+    #[case::metrics_pushed_and_scraped(
+        "litellm_settings:\n  prometheus_metrics_export_mode: both\n",
+        "litellm_settings.prometheus_metrics_export_mode"
+    )]
     #[case::use_redis_transaction_buffer_is_false(
         "general_settings:\n  use_redis_transaction_buffer: false\n",
         "general_settings.use_redis_transaction_buffer"
