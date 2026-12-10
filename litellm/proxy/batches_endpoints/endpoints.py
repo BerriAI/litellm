@@ -1289,7 +1289,8 @@ async def cancel_batch(
         response.endpoint = created_batch_endpoint(response, stored_batch)
         accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
         if accounting_metadata:
-            _litellm_metadata_of(data).update(accounting_metadata)
+            request_data: Final = cast("MutableMapping[str, object]", data)  # cast-ok: the request body is untyped
+            _litellm_metadata_of(request_data).update(accounting_metadata)
         poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
         await update_batch_in_database(
             batch_id=batch_id,
