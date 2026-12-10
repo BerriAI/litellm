@@ -134,6 +134,7 @@ _PASCAL_TO_WIRE: Final[Mapping[str, str]] = {
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_STREAMING_METHODS: Final = frozenset({"message/stream", "tasks/resubscribe"})
 
 
 def _httpx_url(url: object) -> str | httpx.URL:
@@ -328,6 +329,18 @@ def _jsonrpc_error(
         },
         status_code=status_code,
     )
+
+
+def _jsonrpc_stream_error(request_id: object, error: ProxyException) -> Mapping[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {
+            "code": -32000 if int(error.code) < 500 else -32603,
+            "message": error.message,
+            "data": {"type": error.type, "param": error.param, "code": error.code},
+        },
+    }
 
 
 class _JsonRpcRequestId(BaseModel):
@@ -559,21 +572,8 @@ async def _forward_jsonrpc_sse(
     def _serialize_chunk(chunk: object) -> str:
         return f"data: {json.dumps(chunk)}\n\n"
 
-    def _serialize_error(proxy_exc: object) -> str:
-        return (
-            "data: "
-            + json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "error": {
-                        "code": -32603,
-                        "message": getattr(proxy_exc, "message", str(proxy_exc)),
-                    },
-                }
-            )
-            + "\n\n"
-        )
+    def _serialize_error(proxy_exc: ProxyException) -> str:
+        return f"data: {json.dumps(_jsonrpc_stream_error(request_id, proxy_exc))}\n\n"
 
     if proxy_logging_obj is not None and user_api_key_dict is not None and request_data is not None:
         # Route streamed events through the shared streaming generator so the
@@ -701,21 +701,8 @@ async def _handle_stream_message(
                     ProxyBaseLLMRequestProcessing,
                 )
 
-                def _sse_error(proxy_exc: object) -> str:
-                    return _sse_event(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": request_id,
-                            "error": {
-                                "code": -32603,
-                                "message": getattr(
-                                    proxy_exc,
-                                    "message",
-                                    f"Streaming error: {proxy_exc}",
-                                ),
-                            },
-                        }
-                    )
+                def _sse_error(proxy_exc: ProxyException) -> str:
+                    return _sse_event(_jsonrpc_stream_error(request_id, proxy_exc))
 
                 async for line in ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
                     response=a2a_stream,
@@ -1018,7 +1005,7 @@ async def invoke_agent_a2a(
         )
 
         caller_identity: Final = _caller_identity_headers(user_api_key_dict)
-        request_data = guardrail_request_data_with_streaming(body, is_streaming=method == "message/stream")
+        request_data = guardrail_request_data_with_streaming(body, is_streaming=method in _STREAMING_METHODS)
         processor: Final = ProxyBaseLLMRequestProcessing(data=request_data)
         data, logging_obj = await processor.common_processing_pre_call_logic(
             request=request,

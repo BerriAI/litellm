@@ -1214,6 +1214,7 @@ async def test_subscribe_to_task_calls_pre_call_hook():
     call_kwargs = mock_proxy_logging.pre_call_hook.await_args.kwargs
     assert call_kwargs.get("call_type") == "asend_message"
     assert call_kwargs.get("user_api_key_dict") == user_api_key_dict
+    assert request_is_streaming(call_kwargs.get("data")) is True
 
 
 @pytest.mark.asyncio
@@ -1382,6 +1383,107 @@ async def test_subscribe_to_task_ends_with_a_jsonrpc_error_when_a_streaming_hook
         "id": "req-1",
         "error": {"code": -32000, "message": "Keyword banned. Keyword=kumquat", "data": {}},
     }
+
+
+@pytest.mark.asyncio
+async def test_subscribe_to_task_streaming_guardrails_see_a_streaming_request():
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    class _StreamStateRecorder(CustomGuardrail):
+        streaming: tuple[bool, ...] = ()
+
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+        ) -> AsyncIterator[object]:
+            self.streaming = (*self.streaming, request_is_streaming(request_data))
+            async for chunk in response:
+                yield chunk
+
+    guardrail: Final = _StreamStateRecorder(guardrail_name="stream-state", default_on=True, event_hook="post_call")
+    mock_async_client: Final = MagicMock()
+    mock_async_client.build_request = MagicMock(return_value=MagicMock())
+    mock_async_client.send = AsyncMock(
+        return_value=_sse_upstream_response(
+            "data: " + json.dumps({"jsonrpc": "2.0", "id": "req-1", "result": _v03_message_result("hi")})
+        )
+    )
+    mock_handler: Final = MagicMock()
+    mock_handler.client = mock_async_client
+
+    with ExitStack() as stack:
+        for p in _base_patches(_make_agent_mock()):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch("litellm.llms.custom_httpx.http_handler.get_async_httpx_client", return_value=mock_handler)
+        )
+        stack.enter_context(patch.object(litellm, "callbacks", [guardrail]))
+
+        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+        response: Final = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=_make_request_mock("tasks/resubscribe", {"id": "task-1"}),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+        async for _ in response.body_iterator:
+            pass
+
+    assert guardrail.streaming == (True,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status_code", "jsonrpc_code"), [(400, -32000), (503, -32603)])
+async def test_subscribe_to_task_ends_with_the_guardrail_status_when_a_guardrail_raises_mid_reply(
+    status_code: int, jsonrpc_code: int
+):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    class _MidReplyGuardrail(CustomGuardrail):
+        async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+            if "secret" in response:
+                raise GuardrailRaisedException(
+                    guardrail_name="mid-reply",
+                    message="Blocked mid reply",
+                    should_wrap_with_default_message=False,
+                    status_code=status_code,
+                )
+
+    guardrail: Final = _MidReplyGuardrail(guardrail_name="mid-reply", default_on=True, event_hook="post_call")
+    agent_events: Final = tuple(
+        {"jsonrpc": "2.0", "id": "req-1", "result": _v03_message_result(text)} for text in ("hello", " secret")
+    )
+    mock_async_client: Final = MagicMock()
+    mock_async_client.build_request = MagicMock(return_value=MagicMock())
+    mock_async_client.send = AsyncMock(
+        return_value=_sse_upstream_response(*("data: " + json.dumps(event) for event in agent_events))
+    )
+    mock_handler: Final = MagicMock()
+    mock_handler.client = mock_async_client
+
+    with ExitStack() as stack:
+        for p in _base_patches(_make_agent_mock()):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch("litellm.llms.custom_httpx.http_handler.get_async_httpx_client", return_value=mock_handler)
+        )
+        stack.enter_context(patch.object(litellm, "callbacks", [guardrail]))
+
+        from litellm.proxy.agent_endpoints.a2a_endpoints import invoke_agent_a2a
+
+        response: Final = await invoke_agent_a2a(
+            agent_id="test-agent",
+            request=_make_request_mock("tasks/resubscribe", {"id": "task-1"}),
+            fastapi_response=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
+        )
+        served: Final = [json.loads(frame.removeprefix("data: ")) async for frame in response.body_iterator]
+
+    assert len(served) == 2
+    assert "hello" in json.dumps(served[0]["result"])
+    error: Final = served[1]["error"]
+    assert (served[1]["id"], error["code"], error["message"]) == ("req-1", jsonrpc_code, "Blocked mid reply")
+    assert error["data"]["code"] == str(status_code)
 
 
 @pytest.mark.asyncio
@@ -2460,6 +2562,48 @@ async def test_handle_stream_message_proxy_hook_path_frames_errors_as_sse():
     assert error_payload["id"] == "req-1"
     assert error_payload["error"]["code"] == -32603
     assert "upstream died" in error_payload["error"]["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status_code", "jsonrpc_code"), [(400, -32000), (503, -32603)])
+async def test_handle_stream_message_frames_a_mid_stream_guardrail_error_with_its_status(
+    status_code: int, jsonrpc_code: int
+):
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _handle_stream_message
+    from litellm.proxy.utils import ProxyLogging
+
+    async def fake_stream(**kwargs: object) -> AsyncIterator[dict[str, object]]:
+        yield {"jsonrpc": "2.0", "id": "req-1", "result": {"kind": "task", "id": "t-1"}}
+        raise GuardrailRaisedException(
+            guardrail_name="mid-stream",
+            message="Blocked mid stream",
+            should_wrap_with_default_message=False,
+            status_code=status_code,
+        )
+
+    with ExitStack() as stack:
+        stack.enter_context(patch("litellm.a2a_protocol.main.A2A_SDK_AVAILABLE", True))
+        stack.enter_context(patch("litellm.a2a_protocol.asend_message_streaming", new=fake_stream))
+
+        response: Final = await _handle_stream_message(
+            api_base="http://upstream.local",
+            request_id="req-1",
+            params={"message": {"role": "user", "parts": [{"kind": "text", "text": "hi"}], "messageId": "msg-1"}},
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            request_data={"model": "a2a/test"},
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+        chunks: Final = [
+            chunk.decode() if isinstance(chunk, bytes) else chunk async for chunk in response.body_iterator
+        ]
+
+    error: Final = json.loads(chunks[-1].removeprefix("data: ").strip())["error"]
+    assert (error["code"], error["message"], error["data"]["code"]) == (
+        jsonrpc_code,
+        "Blocked mid stream",
+        str(status_code),
+    )
 
 
 @pytest.mark.asyncio

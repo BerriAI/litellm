@@ -73,6 +73,7 @@ _REDACTION_FAILED_MESSAGE: Final = "Trend AI Guard could not apply the requested
 _SCAN_LIMIT_EXCEEDED_MESSAGE: Final = "Trend AI Guard scan limit exceeded"
 _UNMASKABLE_STREAM_REASON: Final = "Sensitive data in a streamed response cannot be masked. Retry without streaming."
 _NO_ENTITIES: Final[Mapping[str, int]] = MappingProxyType({})
+_TRANSIENT_CLIENT_ERROR_STATUSES: Final = frozenset({HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS})
 
 
 class _AsyncHTTPClient(Protocol):
@@ -377,8 +378,8 @@ class TrendAIGuardrail(CustomGuardrail):
                 return False
             case TrendAIBlock() | TrendAIRedactionFailure():
                 return True
-            case TrendAIProviderFailure():
-                return self.unreachable_fallback != "fail_open"
+            case TrendAIProviderFailure(rejected=rejected):
+                return rejected or self.unreachable_fallback != "fail_open"
             case _:
                 assert_never(result)
 
@@ -402,8 +403,8 @@ class TrendAIGuardrail(CustomGuardrail):
                     should_wrap_with_default_message=False,
                     status_code=PROVIDER_UNAVAILABLE_STATUS,
                 )
-            case TrendAIProviderFailure(reason=reason, status_code=status_code):
-                if self.unreachable_fallback == "fail_open":
+            case TrendAIProviderFailure(reason=reason, status_code=status_code, rejected=rejected):
+                if self.unreachable_fallback == "fail_open" and not rejected:
                     verbose_proxy_logger.warning(
                         "Trend AI Guard: %s (status=%s); allowing traffic (unreachable_fallback=fail_open)",
                         reason,
@@ -411,9 +412,10 @@ class TrendAIGuardrail(CustomGuardrail):
                     )
                     return None
                 verbose_proxy_logger.error(
-                    "Trend AI Guard: %s (status=%s); blocking traffic (unreachable_fallback=fail_closed)",
+                    "Trend AI Guard: %s (status=%s); blocking traffic (unreachable_fallback=%s)",
                     reason,
                     status_code,
+                    self.unreachable_fallback,
                 )
                 raise GuardrailRaisedException(
                     guardrail_name=self.guardrail_name,
@@ -594,13 +596,23 @@ def _parse_error_detail(content: bytes) -> TrendAIErrorDetail:
 
 
 def _classify_http_status_error(response: httpx.Response) -> TrendAIScanResult:
-    if response.status_code == HTTPStatus.FORBIDDEN:
+    status_code: Final = response.status_code
+    if status_code == HTTPStatus.FORBIDDEN:
         detail: Final = _parse_error_detail(response.content)
         if detail.code == SENSITIVE_DATA_ERROR_CODE:
             return TrendAIBlock(reason=detail.message or "Sensitive data detected")
-    return TrendAIProviderFailure(
-        reason="Trend AI Guard returned an HTTP error",
-        status_code=response.status_code,
+    if _is_rejection(status_code):
+        return TrendAIProviderFailure(
+            reason=f"Trend AI Guard rejected the request with HTTP {status_code}",
+            status_code=status_code,
+            rejected=True,
+        )
+    return TrendAIProviderFailure(reason=f"Trend AI Guard returned HTTP {status_code}", status_code=status_code)
+
+
+def _is_rejection(status_code: int) -> bool:
+    return HTTPStatus.BAD_REQUEST <= status_code < HTTPStatus.INTERNAL_SERVER_ERROR and (
+        status_code not in _TRANSIENT_CLIENT_ERROR_STATUSES
     )
 
 
@@ -663,7 +675,7 @@ def _merge_detected_categories(additions: Sequence[tuple[str, float]]) -> tuple[
 
 
 def _window_verdict(scans: Sequence[TrendAIWindowScan]) -> TrendAIScanResult:
-    """Collapse window scans into one verdict: block > redaction failure > provider failure > allow."""
+    """Collapse window scans into one verdict: block > redaction failure > rejection > provider failure > allow."""
     block: Final = next((scan.result for scan in scans if isinstance(scan.result, TrendAIBlock)), None)
     if block is not None:
         return block
@@ -672,9 +684,9 @@ def _window_verdict(scans: Sequence[TrendAIWindowScan]) -> TrendAIScanResult:
     )
     if redaction_failure is not None:
         return redaction_failure
-    failure: Final = next((scan.result for scan in scans if isinstance(scan.result, TrendAIProviderFailure)), None)
-    if failure is not None:
-        return failure
+    failures: Final = tuple(scan.result for scan in scans if isinstance(scan.result, TrendAIProviderFailure))
+    if failures:
+        return next((failure for failure in failures if failure.rejected), failures[0])
     allowed_counts: Final = (scan.result.masked_entity_count for scan in scans if isinstance(scan.result, TrendAIAllow))
     counts: Final = tuple(chain.from_iterable(allowed_counts))
     allowed_categories: Final = (

@@ -741,6 +741,7 @@ async def test_http_403_sensitive_data_detected_always_blocks_as_intervention(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("input_type", ["request", "response"])
 @pytest.mark.parametrize(
     "response",
     [
@@ -748,11 +749,52 @@ async def test_http_403_sensitive_data_detected_always_blocks_as_intervention(
             httpx.Response(403, json={"error": {"code": "AccessDenied", "message": "Access denied"}}),
             id="access-denied",
         ),
-        pytest.param(httpx.Response(403, text="forbidden"), id="non-json"),
+        pytest.param(httpx.Response(403, text="forbidden"), id="non-json-403"),
+        pytest.param(httpx.Response(401, json={"error": "invalid token"}), id="bad-key"),
+        pytest.param(httpx.Response(404, text="not found"), id="wrong-url"),
+        pytest.param(httpx.Response(400, json={"error": "bad request"}), id="bad-request"),
     ],
 )
-async def test_other_http_403_errors_remain_provider_failures(response: httpx.Response) -> None:
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: response)) as client:
+async def test_fail_open_still_blocks_when_trend_ai_rejects_the_request(
+    response: httpx.Response,
+    input_type: Literal["request", "response"],
+) -> None:
+    attempts: Final[list[httpx.Request]] = []
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reject)) as client:
+        guardrail: Final = _guardrail(
+            async_handler=client,
+            unreachable_fallback="fail_open",
+            request_content_chunk_size_bytes=16,
+            response_content_chunk_size_bytes=16,
+            stream_overlap_size=0,
+        )
+        request_data: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: hook mutates metadata in place
+        rejection: Final = f"rejected the request with HTTP {response.status_code}"
+        with pytest.raises(GuardrailRaisedException, match=rejection) as raised:
+            await guardrail.apply_guardrail(
+                inputs={"texts": ["first message", "second message", "third message"], "model": "gpt-5.4"},
+                request_data=request_data,
+                input_type=input_type,
+            )
+
+    assert raised.value.status_code == 503
+    assert len(attempts) == 1
+    (record,) = _guardrail_records(request_data)
+    assert record["guardrail_status"] == "guardrail_failed_to_respond"
+    assert record["guardrail_response"]["status_code"] == response.status_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [408, 429, 500, 503])
+async def test_fail_open_lets_traffic_through_when_trend_ai_is_unavailable(status_code: int) -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(status_code, text="unavailable"))
+    ) as client:
         guardrail: Final = _guardrail(async_handler=client, unreachable_fallback="fail_open")
         inputs: Final[GenericGuardrailAPIInputs] = {"texts": ["hello"]}
         result, request_data = await _apply(guardrail, inputs, "request")
@@ -760,7 +802,33 @@ async def test_other_http_403_errors_remain_provider_failures(response: httpx.Re
     assert result is inputs
     (record,) = _guardrail_records(request_data)
     assert record["guardrail_status"] == "guardrail_failed_to_respond"
-    assert record["guardrail_response"]["status_code"] == 403
+    assert record["guardrail_response"]["status_code"] == status_code
+
+
+@pytest.mark.asyncio
+async def test_fail_open_blocks_a_rejection_that_follows_an_unavailable_window() -> None:
+    statuses: Final = iter((503, 401))
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(next(statuses), text="error"))
+    ) as client:
+        guardrail: Final = _guardrail(
+            async_handler=client,
+            unreachable_fallback="fail_open",
+            request_content_chunk_size_bytes=16,
+            stream_overlap_size=0,
+        )
+        request_data: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: hook mutates metadata in place
+        with pytest.raises(GuardrailRaisedException, match="rejected the request with HTTP 401") as raised:
+            await guardrail.apply_guardrail(
+                inputs={"texts": ["first message", "second message"]},
+                request_data=request_data,
+                input_type="request",
+            )
+
+    assert raised.value.status_code == 503
+    (record,) = _guardrail_records(request_data)
+    assert record["guardrail_response"]["status_code"] == 401
 
 
 @pytest.mark.asyncio
@@ -931,14 +999,14 @@ async def test_multi_message_redaction_preserves_role_boundaries_when_mask_lengt
 
 
 @pytest.mark.asyncio
-async def test_cross_boundary_redaction_that_vanishes_per_message_fails_closed() -> None:
+async def test_resized_mask_across_a_message_boundary_fails_closed() -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         body: Final = json.loads(request.content)
         prompt: Final = body["prompt"]
         if "foo\nbar" in prompt:
             return httpx.Response(
                 200,
-                json={"action": "allow", "redactedRequest": {"prompt": prompt.replace("foo\nbar", "*******")}},
+                json={"action": "allow", "redactedRequest": {"prompt": prompt.replace("foo\nbar", "[SECRET]")}},
             )
         return httpx.Response(200, json={"action": "allow"})
 
@@ -997,6 +1065,61 @@ async def test_mask_that_removes_a_line_break_fails_closed_instead_of_shifting_t
         with pytest.raises(GuardrailRaisedException, match="redaction") as raised:
             await _guardrail(async_handler=client, unreachable_fallback="fail_open").apply_guardrail(
                 inputs={"texts": ["ship to", "1 Main St\nSpringfield", "thanks"]},
+                request_data=request_data,
+                input_type="request",
+            )
+
+    assert raised.value.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("inputs", "masked", "expected"),
+    [
+        pytest.param(
+            {"texts": ["ship to 1 Main St", "Springfield, thanks"]},
+            "St\nSpring",
+            ["ship to 1 Main **", "******field, thanks"],
+            id="across-two-messages",
+        ),
+        pytest.param(
+            {"texts": ["ship to", "1 Main St\nSpringfield", "thanks"]},
+            "St\nSpring",
+            ["ship to", "1 Main *********field", "thanks"],
+            id="inside-one-of-several-messages",
+        ),
+        pytest.param(
+            {
+                "texts": ["foo", "bar"],
+                "structured_messages": [
+                    {"role": "system", "content": "foo"},
+                    {"role": "user", "content": "bar"},
+                ],
+            },
+            "foo\nbar",
+            ["***", "***"],
+            id="across-a-system-and-a-user-message",
+        ),
+    ],
+)
+async def test_character_mask_over_a_line_break_maps_back_onto_each_message(
+    inputs: GenericGuardrailAPIInputs, masked: str, expected: list[str]
+) -> None:
+    respond, _ = _engine(redact={masked: "*" * len(masked)})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result, _ = await _apply(_guardrail(async_handler=client, unreachable_fallback="fail_open"), inputs, "request")
+
+    assert result["texts"] == expected
+
+
+@pytest.mark.asyncio
+async def test_masks_whose_length_changes_cancel_out_over_a_line_break_fail_closed() -> None:
+    respond, _ = _engine(redact={"gh\nij": "[X]", "rest": "[ZZZZ]"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        request_data: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: hook mutates metadata in place
+        with pytest.raises(GuardrailRaisedException, match="redaction") as raised:
+            await _guardrail(async_handler=client, unreachable_fallback="fail_open").apply_guardrail(
+                inputs={"texts": ["secret abcdefgh", "ijkl rest"]},
                 request_data=request_data,
                 input_type="request",
             )

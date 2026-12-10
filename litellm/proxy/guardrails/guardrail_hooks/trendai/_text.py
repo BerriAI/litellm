@@ -147,17 +147,38 @@ def split_group_redaction(group: TextGroup, redacted: str) -> tuple[str, ...] | 
 
 def split_combined_redaction(combined: CombinedTexts, redacted: str) -> tuple[str, ...] | None:
     """Map a redacted ``combined.content`` back onto every text slot. Groups are joined with newlines, so while no
-    mask adds or removes a line break each group keeps its own lines whatever length the masks have."""
+    mask adds or removes a line break each group keeps its own lines whatever length the masks have. A mask that
+    covers a line break maps back by position only when every changed character is the same mask character."""
     if len(combined.groups) == 1:
         return split_group_redaction(combined.groups[0], redacted)
     lines: Final = redacted.split("\n")
     line_counts: Final = tuple(group.content.count("\n") + 1 for group in combined.groups)
-    if len(lines) != sum(line_counts):
+    if len(lines) == sum(line_counts):
+        starts: Final = (0, *accumulate(line_counts[:-1]))
+        return _split_groups(
+            combined.groups,
+            tuple("\n".join(lines[start : start + count]) for start, count in zip(starts, line_counts, strict=True)),
+        )
+    if not _is_character_mask(combined.content, redacted):
         return None
-    starts: Final = (0, *accumulate(line_counts[:-1]))
+    lengths: Final = tuple(len(group.content) for group in combined.groups)
+    offsets: Final = (0, *accumulate(length + 1 for length in lengths[:-1]))
+    return _split_groups(
+        combined.groups,
+        tuple(redacted[offset : offset + length] for offset, length in zip(offsets, lengths, strict=True)),
+    )
+
+
+def _is_character_mask(original: str, redacted: str) -> bool:
+    if len(original) != len(redacted):
+        return False
+    written: Final = frozenset(after for before, after in zip(original, redacted, strict=True) if before != after)
+    return len(written) <= 1
+
+
+def _split_groups(groups: Sequence[TextGroup], redactions: Sequence[str]) -> tuple[str, ...] | None:
     groups_parts: Final = tuple(
-        split_group_redaction(group, "\n".join(lines[start : start + count]))
-        for group, start, count in zip(combined.groups, starts, line_counts, strict=True)
+        split_group_redaction(group, redaction) for group, redaction in zip(groups, redactions, strict=True)
     )
     resolved: Final = tuple(parts for parts in groups_parts if parts is not None)
     if len(resolved) != len(groups_parts):
