@@ -77,6 +77,7 @@ from litellm.litellm_core_utils.routing_groups import validate_routing_strategy
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.litellm_core_utils.total_deadline import (
     TotalTimeoutNotApplicable,
+    async_total_deadline,
     current_total_deadline,
     enforce_total_timeout_scope,
     sync_total_timeout_keyword,
@@ -3180,7 +3181,8 @@ class RustCore(
             caller_key_origin=caller_key_origin,
         )
         try:
-            return await self._run_steps(driver, call)
+            with under_total_deadline(async_total_deadline()):
+                return await self._run_steps(driver, call)
         except BaseException:
             driver.clear_errors()
             driver.close_route_phase()

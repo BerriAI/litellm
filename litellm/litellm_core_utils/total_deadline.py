@@ -169,6 +169,13 @@ def current_total_deadline() -> TotalDeadline | None:
     return _CURRENT.get()
 
 
+def async_total_deadline() -> TotalDeadline | None:
+    """The deadline an async call runs under, never a sync call's, which an async call only sees by running inside a
+    callback that sync call ran."""
+    deadline: Final = _CURRENT.get()
+    return None if deadline is None or deadline._scope is None else deadline  # pyright: ignore[reportPrivateUsage]  # same module
+
+
 @contextlib.asynccontextmanager
 async def total_timeout_held() -> AsyncGenerator[None, None]:
     deadline: Final = _CURRENT.get()

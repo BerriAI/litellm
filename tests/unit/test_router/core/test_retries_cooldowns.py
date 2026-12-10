@@ -5,6 +5,7 @@ Backoff values carry litellm's random jitter (up to ``JITTER`` seconds), so slee
 inside ``[base, base + JITTER)`` rather than exactly.
 """
 
+import asyncio
 from collections.abc import Callable, Mapping
 from typing import Final
 
@@ -670,6 +671,26 @@ def test_a_router_call_made_from_inside_a_sync_call_whose_total_timeout_ran_out_
 
     assert isinstance(answered, litellm.ModelResponse)
     assert [call.model for call in host.calls_to("completion")] == ["openai/a", "openai/b"]
+
+
+@pytest.mark.parametrize("judge_request", [{}, {"stream": True}], ids=["completion", "stream"])
+def test_an_async_router_call_made_from_inside_a_sync_call_whose_total_timeout_ran_out_runs_unbounded(
+    make_core: MakeCore, host: ScriptedHost, judge_request: Mapping[str, object]
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("judge", "b")], num_retries=3)
+
+    def answer_then_judge(**_: object) -> litellm.ModelResponse:
+        host.sleep_sync(10)
+        _ = asyncio.run(attempt(core, model="judge", **judge_request))
+        return litellm.ModelResponse()
+
+    host.answer("openai/a", answer_then_judge)
+    host.answer("openai/b", lambda **_: rate_limited(retry_after="6"))
+
+    answered: Final = attempt_sync(core, total_timeout=5)
+
+    assert isinstance(answered, litellm.ModelResponse)
+    assert len(host.calls_to("acompletion")) == 4
 
 
 def test_a_sync_call_the_router_streams_by_default_runs_unbounded_under_a_total_timeout_keyword(
