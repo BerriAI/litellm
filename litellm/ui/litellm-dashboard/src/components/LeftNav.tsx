@@ -66,6 +66,7 @@ import {
   Terminal,
   User,
   Users,
+  FileCode2,
   Wallet,
   Wrench,
   Workflow,
@@ -94,6 +95,10 @@ import {
   proxyAdminTierRoles,
 } from "../utils/roles";
 import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApps";
+import { useLensService } from "@/components/lens/useLensService";
+import type { MenuVisibilityContext } from "@/components/menuVisibilityContext";
+
+export type { MenuVisibilityContext };
 import BetaBadge from "./BetaBadge";
 import SidebarAccountMenu from "./SidebarAccountMenu/SidebarAccountMenu";
 import SidebarUsageCard from "./SidebarUsageCard";
@@ -125,19 +130,6 @@ export interface MenuGroup {
   groupLabel: string;
   items: MenuItem[];
   roles?: string[];
-}
-
-export interface MenuVisibilityContext {
-  userRole: string;
-  isViewOnly: boolean;
-  isOrgAdmin: boolean;
-  isTeamAdmin: boolean;
-  hasAppGrant?: boolean;
-  enabledPagesInternalUsers?: string[] | null;
-  disableAgentsForInternalUsers?: boolean;
-  allowAgentsForTeamAdmins?: boolean;
-  disableVectorStoresForInternalUsers?: boolean;
-  allowVectorStoresForTeamAdmins?: boolean;
 }
 
 const adminPageVisibility = (item: MenuItem, context: MenuVisibilityContext, isAdmin: boolean): boolean | null => {
@@ -191,6 +183,7 @@ const CUSTOMER_PORTAL_ADMIN_KEYS: ReadonlySet<string> = new Set([
 const menuItemIsVisible = (item: MenuItem, context: MenuVisibilityContext, isAdmin: boolean): boolean => {
   if (item.children && item.children.length === 0) return false;
   if (item.key === "apps" && context.hasAppGrant) return true;
+  if (item.key === "lens-settings-personal" && !context.lensConnected) return false;
   if (context.isViewOnly && CUSTOMER_PORTAL_ADMIN_KEYS.has(item.key)) return false;
   if (item.key === "llm-playground" && context.isViewOnly) return false;
   const adminVisibility = adminPageVisibility(item, context, isAdmin);
@@ -315,6 +308,7 @@ const menuGroups: MenuGroup[] = [
         ],
       },
       { key: "mcp-servers", page: "mcp-servers", label: "shell.nav.items.mcpServers", icon: <Server {...ICON} /> },
+      { key: "artifacts", page: "artifacts", label: "shell.nav.items.artifacts", icon: <FileCode2 {...ICON} /> },
       {
         key: "skills",
         page: "skills",
@@ -684,6 +678,8 @@ const Sidebar_: React.FC<SidebarProps> = ({
 
   const isTeamAdmin = useMemo(() => isUserTeamAdminForAnyTeam(teams ?? null, userId ?? ""), [teams, userId]);
   const { hasGrant: hasAppGrant } = useGrantedApps();
+  const { data: lensService } = useLensService(!isAdminRole(userRole));
+  const lensConnected = lensService?.connected === true;
 
   const visibleGroups = useMemo(() => {
     const context: MenuVisibilityContext = {
@@ -692,6 +688,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
       isOrgAdmin,
       isTeamAdmin,
       hasAppGrant,
+      lensConnected,
       enabledPagesInternalUsers,
       disableAgentsForInternalUsers,
       allowAgentsForTeamAdmins,
@@ -701,6 +698,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
     return visibleMenuGroups(pluginMode === "customer-portal" ? customerPortalGroups : menuGroups, context);
   }, [
     pluginMode,
+    lensConnected,
     allowAgentsForTeamAdmins,
     allowVectorStoresForTeamAdmins,
     disableAgentsForInternalUsers,

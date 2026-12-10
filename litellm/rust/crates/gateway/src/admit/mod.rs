@@ -76,6 +76,7 @@ type Deployed = (String, Result<LlmProviders, String>);
 /// It is only right about the Rust app built from the same config, so a new config needs both
 /// built again and replaced together.
 pub struct Admit {
+    unserved_exclusion: Option<&'static str>,
     config: Config,
     /// The variables only the environment holds, with the config's `environment_variables` in
     /// front of the process's.
@@ -177,6 +178,7 @@ impl Admit {
             })
             .collect();
         Self {
+            unserved_exclusion: state.metrics.unserved_exclusion(&config.litellm_settings),
             environment: state.variables.clone(),
             stored,
             auth: state.auth(config),
@@ -213,6 +215,7 @@ impl Admit {
     fn with_defaults(config: &Config, router: Router, deployed: Vec<Deployed>) -> Self {
         Self {
             router,
+            unserved_exclusion: None,
             allowlists: Allowlists::new(&config.general_settings),
             auth: host::auth::auth(config, None, false),
             end_users: EndUsers::NoDatabase,
