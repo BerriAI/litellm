@@ -362,7 +362,7 @@ def _called_firerouter_model(
     kwargs: Mapping[str, object],
     payload: Mapping[str, object],
     response_obj: object,
-    metadata: dict,
+    metadata: dict[str, object],
 ) -> str | None:
     """The model a FireRouter call asked for, since the logged model is the one FireRouter served."""
     called_model: Final = kwargs.get("model")
