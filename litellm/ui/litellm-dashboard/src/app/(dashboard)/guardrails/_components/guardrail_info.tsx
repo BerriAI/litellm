@@ -400,6 +400,22 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = (props) => {
 
   const isConfigGuardrail = guardrailData.guardrail_definition_location === "config";
 
+  const cancelEditing = () => {
+    setIsEditing(false);
+    setHasUnsavedContentFilterChanges(false);
+    const saved = guardrailInfoToFormValues(guardrailData);
+    for (const key of [
+      "mode",
+      "stream_scope_by_mode",
+      "logging_only_scope_choice",
+      "logging_only_continue_on_input_failure",
+    ]) {
+      setValue(key, saved[key]);
+    }
+    form.clearErrors("mode");
+    resetToolPermissionEditor();
+  };
+
   return (
     <div className="p-4">
       <div>
@@ -772,25 +788,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = (props) => {
                         </GuardrailField>
 
                         <div className="mt-6 flex justify-end gap-2">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            onClick={() => {
-                              setIsEditing(false);
-                              setHasUnsavedContentFilterChanges(false);
-                              const saved = guardrailInfoToFormValues(guardrailData);
-                              for (const key of [
-                                "mode",
-                                "stream_scope_by_mode",
-                                "logging_only_scope_choice",
-                                "logging_only_continue_on_input_failure",
-                              ]) {
-                                setValue(key, saved[key]);
-                              }
-                              form.clearErrors("mode");
-                              resetToolPermissionEditor();
-                            }}
-                          >
+                          <Button type="button" variant="outline" onClick={cancelEditing}>
                             {t("guardrails.info.settings.cancel")}
                           </Button>
                           <Button type="submit">{t("guardrails.info.settings.save")}</Button>
