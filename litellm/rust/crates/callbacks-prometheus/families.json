@@ -20,6 +20,7 @@
         "user_agent",
         "model_id",
         "api_provider",
+        "service_tier",
         "org_id",
         "org_alias"
       ]
@@ -1422,6 +1423,7 @@
       "user_agent",
       "model_id",
       "api_provider",
+      "service_tier",
       "org_id",
       "org_alias"
     ],
