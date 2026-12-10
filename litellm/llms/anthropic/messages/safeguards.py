@@ -420,7 +420,12 @@ def render_transcript(
 ) -> str:
     fitting: Final = _limits_with_entries_that_fit_the_budget(limits)
     opening: Final = tuple(chain.from_iterable(_transcript_lines(message, fitting, None) for message in messages[:1]))
-    return "\n".join(_lines_within_budget(opening, _later_lines(messages[1:], fitting), fitting.char_budget))
+    per_message: Final = tuple(_transcript_lines(message, fitting, None) for message in messages[1:])
+    later: Final = tuple(chain.from_iterable(per_message))
+    if _rendered_size(opening) + _rendered_size(later) <= fitting.char_budget:
+        return "\n".join(line.text for line in (*opening, *later))
+    newest_cut: Final = _newest_message_cut(messages[1:], per_message, fitting)
+    return "\n".join(_lines_within_budget(opening, later, newest_cut, fitting.char_budget))
 
 
 def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> TranscriptLimits:
@@ -434,54 +439,71 @@ def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> Transc
     )
 
 
-def _later_lines(messages: Sequence[Mapping[str, object]], limits: TranscriptLimits) -> Sequence[_TranscriptLine]:
-    """The newest line is what the agent just did, so unlike the others its text is also cut to a quarter of the
-    budget by its JSON-escaped length. A control character takes six characters in the transcript, so a newest
-    line within its character limit could otherwise leave no room for itself."""
-    per_message: Final = tuple(_transcript_lines(message, limits, None) for message in messages)
-    lines: Final = tuple(chain.from_iterable(per_message))
-    cap: Final = _entry_cap(limits)
-    if not lines or lines[-1].from_user or len(lines[-1].text) <= cap:
-        return lines
-    newest_message: Final = next(
-        message for message, rendered in zip(reversed(messages), reversed(per_message)) if rendered
+def _newest_message_cut(
+    messages: Sequence[Mapping[str, object]], per_message: Sequence[Sequence[_TranscriptLine]], limits: TranscriptLimits
+) -> Sequence[_TranscriptLine]:
+    """The newest message's lines with the ones the user did not type cut, by their JSON-escaped length, to share
+    the room the budget always leaves them. A control character takes six characters in the transcript, so a
+    line within its character limit could otherwise leave no room for the message it is in."""
+    newest: Final = max((index for index, lines in enumerate(per_message) if lines), default=None)
+    if newest is None:
+        return ()
+    lines: Final = per_message[newest]
+    share: Final = _largest_share(
+        tuple(len(line.text) + 1 for line in lines if not line.from_user), _newest_message_room(limits.char_budget)
     )
-    return (*lines[:-1], *_transcript_lines(newest_message, limits, cap)[-1:])
+    over: Final = tuple(not line.from_user and len(line.text) + 1 > share for line in lines)
+    if not any(over):
+        return lines
+    bare: Final = _transcript_lines(messages[newest], limits, 0)
+    framing: Final = max(len(line.text) for line, cut in zip(bare, over) if cut)
+    capped: Final = _transcript_lines(messages[newest], limits, max(share - 1 - framing, 0))
+    return tuple(cut_line if cut else line for line, cut_line, cut in zip(lines, capped, over))
+
+
+def _newest_message_room(budget: int) -> int:
+    """What the user's messages leave of the later budget when the opening message takes its whole half."""
+    smallest_later_budget: Final = budget - budget // 2 - len(_TRANSCRIPT_OMISSION_MARKER) - 1
+    return smallest_later_budget - smallest_later_budget // 2
 
 
 def _lines_within_budget(
-    opening: Sequence[_TranscriptLine], later: Sequence[_TranscriptLine], budget: int
+    opening: Sequence[_TranscriptLine],
+    later: Sequence[_TranscriptLine],
+    newest_cut: Sequence[_TranscriptLine],
+    budget: int,
 ) -> Sequence[str]:
     """Keep the opening message's newest lines within half the budget, then the user's own later messages
     within half of what is left, then the newest other lines that fit, with a marker wherever lines were
     dropped. Claude Code puts the user's request after its reminders, so the opening message is cut from its
-    start. The user's messages outlive the agent's turns because they carry what the user approved, but never
-    take the room the newest line needs, since that line is what the agent just did."""
-    if _rendered_size(opening) + _rendered_size(later) <= budget:
-        return tuple(line.text for line in (*opening, *later))
+    start. The user's messages outlive the agent's turns because they carry what the user approved. The newest
+    message is what the agent just did or saw, so when it does not fit whole, its cut lines take its place."""
     kept_opening: Final = _newest_lines_within(opening, budget // 2)
     marker_size: Final = len(_TRANSCRIPT_OMISSION_MARKER) + 1
     budget_for_later: Final = budget - _rendered_size(kept_opening) - marker_size
     user_indexes: Final = tuple(index for index, line in enumerate(later) if line.from_user)
     user_sizes: Final = tuple(len(later[index].text) + 1 + marker_size for index in reversed(user_indexes))
-    newest_agent_size: Final = 0 if later[-1:] and later[-1].from_user else _rendered_size(later[-1:])
-    budget_for_user: Final = min(budget_for_later // 2, budget_for_later - newest_agent_size)
-    kept_user_count: Final = sum(1 for size in accumulate(user_sizes) if size <= budget_for_user)
+    kept_user_count: Final = sum(1 for size in accumulate(user_sizes) if size <= budget_for_later // 2)
     kept_user: Final = frozenset(user_indexes[len(user_indexes) - kept_user_count :])
     budget_for_rest: Final = budget_for_later - sum(user_sizes[:kept_user_count])
-    rest_sizes: Final = (
-        0 if index in kept_user else len(later[index].text) + 1 for index in reversed(range(len(later)))
-    )
-    newest_start: Final = len(later) - sum(1 for size in accumulate(rest_sizes) if size <= budget_for_rest)
+    newest_message_start: Final = len(later) - len(newest_cut)
+    keeps_the_newest_message_whole: Final = _newest_start(later, kept_user, budget_for_rest) <= newest_message_start
+    lines: Final = later if keeps_the_newest_message_whole else (*later[:newest_message_start], *newest_cut)
+    newest_start: Final = _newest_start(lines, kept_user, budget_for_rest)
     kept: Final = _KeptLines(
         opening=tuple(kept_opening),
         opening_cut=len(kept_opening) < len(opening),
-        later=tuple(later),
-        indexes=frozenset(index for index in range(len(later)) if index >= newest_start or index in kept_user),
+        later=tuple(lines),
+        indexes=frozenset(index for index in range(len(lines)) if index >= newest_start or index in kept_user),
     )
     orphans: Final = _results_without_their_calls(kept)
     plans: Final = (_with_cut_calls(kept, orphans, shown, budget) for shown in range(len(orphans), -1, -1))
     return next(plan for plan in plans if plan is not None)
+
+
+def _newest_start(lines: Sequence[_TranscriptLine], kept_user: frozenset[int], budget: int) -> int:
+    sizes: Final = (0 if index in kept_user else len(lines[index].text) + 1 for index in reversed(range(len(lines))))
+    return len(lines) - sum(1 for size in accumulate(sizes) if size <= budget)
 
 
 def _results_without_their_calls(kept: _KeptLines) -> Sequence[tuple[int, int]]:
@@ -501,20 +523,27 @@ def _with_cut_calls(
 ) -> Sequence[str] | None:
     """A kept tool result whose call was dropped gets the start of that call back, the calls sharing the room
     left over, so the classifier sees what ran. When that room cannot show enough of each call, the oldest of
-    those results are dropped as well, but never the newest line."""
-    newest: Final = len(kept.later) - 1
-    dropped: Final = frozenset(result for result, _ in orphans[: len(orphans) - shown] if result != newest)
+    those results are shown without their calls."""
     calls: Final = frozenset(call for _, call in orphans[len(orphans) - shown :])
-    indexes: Final = tuple(sorted((kept.indexes - dropped) | calls))
+    indexes: Final = tuple(sorted(kept.indexes | calls))
     placeholders: Final = tuple("" if index in calls else line.text for index, line in enumerate(kept.later))
     room: Final = budget - sum(len(text) + 1 for text in _with_omission_markers(kept, placeholders, indexes))
-    share: Final = room // max(len(calls), 1)
+    share: Final = _largest_share(tuple(len(kept.later[index].text) for index in calls), room)
     cut: Final = tuple((index, _tool_call_within(kept.later[index], share)) for index in calls)
     if any(text is None for _, text in cut):
         return None
     cut_texts: Final = MappingProxyType({index: text for index, text in cut if text is not None})
     texts: Final = tuple(cut_texts.get(index, line.text) for index, line in enumerate(kept.later))
     return _with_omission_markers(kept, texts, indexes)
+
+
+def _largest_share(sizes: Sequence[int], room: int) -> int:
+    """The most room each call may take so the calls together fit, where a call shorter than that takes only
+    its own size and leaves the rest to the longer ones."""
+    ordered: Final = sorted(sizes)
+    before: Final = (0, *accumulate(ordered))
+    shares: Final = ((room - before[index]) // (len(ordered) - index) for index in range(len(ordered)))
+    return next((share for size, share in zip(ordered, shares) if size > share), room)
 
 
 def _tool_call_within(line: _TranscriptLine, size: int) -> str | None:
