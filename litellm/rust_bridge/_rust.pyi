@@ -2305,7 +2305,32 @@ class DatabaseEndpoint:
 
 def quaint_url(url: str, setting: str, resolve_root_cert: Callable[[str, str, int], str]) -> str: ...
 def libpq_url(url: str) -> str: ...
-def pgbouncer_tls_ini(url: str, runtime_ca: str) -> str: ...
+@final
+class PgBouncerConfig:
+    @property
+    def ini(self) -> str: ...
+    @property
+    def pooled_url(self) -> str: ...
+    @property
+    def upstream_pooled_url(self) -> str: ...
+    @property
+    def upstream_user(self) -> str: ...
+    @property
+    def upstream_password(self) -> str | None: ...
+    @property
+    def ca_source(self) -> str | None: ...
+
+def pgbouncer_config(
+    url: str,
+    *,
+    port: int,
+    max_db_connections: int,
+    max_client_conn: int,
+    runtime_dir: str,
+    run_as_user: str | None,
+    pool_password: str,
+) -> PgBouncerConfig: ...
+def pgbouncer_userlist(upstream_user: str, upstream_password: str, pool_password: str) -> str: ...
 
 @final
 class RustDatabase:
@@ -2836,6 +2861,7 @@ __all__ = [
     "NameServing",
     "ParallelRequestLimiter",
     "ParallelRequestLimiterState",
+    "PgBouncerConfig",
     "ProcessReservedForForking",
     "RateCard",
     "RateLimits",
@@ -2955,7 +2981,8 @@ __all__ = [
     "ocr",
     "ocr_health_check_document",
     "ocr_passthrough_response",
-    "pgbouncer_tls_ini",
+    "pgbouncer_config",
+    "pgbouncer_userlist",
     "process_state_started",
     "quaint_url",
     "redis_breaker_states",

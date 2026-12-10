@@ -109,18 +109,70 @@ pub(crate) fn libpq_url(url: &str) -> String {
     )
 }
 
-/// The `server_tls_*` lines of PgBouncer's ini for `url`, naming the CA at the path where its supervisor copies
-/// it. Text the pool cannot read is refused.
+/// The in-container PgBouncer's ini, and the loopback URLs the proxy connects to it with.
+#[pyclass(frozen, get_all)]
+pub(crate) struct PgBouncerConfig {
+    ini: String,
+    pooled_url: String,
+    upstream_pooled_url: String,
+    upstream_user: String,
+    upstream_password: Option<String>,
+    ca_source: Option<String>,
+}
+
+/// `pooled_url` logs in as the pool user with `pool_password`, and `upstream_pooled_url` as the database user.
+/// Text the pool cannot read is refused.
 #[pyfunction]
-pub(crate) fn pgbouncer_tls_ini(url: &str, runtime_ca: &str) -> PyResult<String> {
-    litellm_db_resolve::DatabaseUrl::parse(Setting::DatabaseUrl, url)
-        .and_then(|parsed| litellm_db_resolve::pgbouncer::ConnectOptions::try_from(&parsed))
-        .map(|options| {
-            options
-                .with_runtime_ca(std::path::Path::new(runtime_ca))
-                .to_string()
-        })
-        .map_err(|error| PyValueError::new_err(error.to_string()))
+#[pyo3(signature = (url, *, port, max_db_connections, max_client_conn, runtime_dir, run_as_user, pool_password))]
+pub(crate) fn pgbouncer_config(
+    url: &str,
+    port: u16,
+    max_db_connections: u64,
+    max_client_conn: u64,
+    runtime_dir: &str,
+    run_as_user: Option<&str>,
+    pool_password: &str,
+) -> PyResult<PgBouncerConfig> {
+    use litellm_db_resolve::pgbouncer::{Login, Plan, Settings};
+
+    let refused = |error: &dyn std::fmt::Display| PyValueError::new_err(error.to_string());
+    let parsed = litellm_db_resolve::DatabaseUrl::parse(Setting::DatabaseUrl, url)
+        .map_err(|error| refused(&error))?;
+    let settings = Settings {
+        port,
+        max_db_connections,
+        max_client_conn,
+        runtime_dir: std::path::Path::new(runtime_dir),
+        run_as_user,
+    };
+    let plan = Plan::new(&parsed, &settings).map_err(|error| refused(&error))?;
+    Ok(PgBouncerConfig {
+        ini: plan.ini().to_owned(),
+        pooled_url: plan.pooled_url(&Login::Pool {
+            password: pool_password,
+        }),
+        upstream_pooled_url: plan.pooled_url(&Login::Upstream),
+        upstream_user: plan.upstream_user().to_owned(),
+        upstream_password: plan.upstream_password().map(str::to_owned),
+        ca_source: plan
+            .ca_source()
+            .map(|path| path.to_string_lossy().into_owned()),
+    })
+}
+
+/// PgBouncer's auth file for the database user and the pool user.
+#[pyfunction]
+pub(crate) fn pgbouncer_userlist(
+    upstream_user: &str,
+    upstream_password: &str,
+    pool_password: &str,
+) -> String {
+    litellm_db_resolve::pgbouncer::Userlist {
+        upstream_user,
+        upstream_password,
+        pool_password,
+    }
+    .to_string()
 }
 
 /// The Rust pool's endpoint for the url Prisma connects with.
