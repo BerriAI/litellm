@@ -5,8 +5,8 @@ import json
 import logging
 import math
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final, Protocol
@@ -134,8 +134,9 @@ class UpstreamSocket(Protocol):
     async def recv(self) -> str | bytes: ...
 
 
-def connect_gnani(deployment: GnaniDeployment) -> AbstractAsyncContextManager[UpstreamSocket]:
-    return _GnaniConnect(
+@asynccontextmanager
+async def connect_gnani(deployment: GnaniDeployment) -> AsyncGenerator[UpstreamSocket]:
+    async with _GnaniConnect(
         deployment.target,
         additional_headers={"X-API-Key-ID": deployment.api_key},
         open_timeout=min(deployment.timeout, 10),
@@ -144,7 +145,22 @@ def connect_gnani(deployment: GnaniDeployment) -> AbstractAsyncContextManager[Up
         max_queue=1,
         compression=None,
         logger=_UPSTREAM_LOGGER,
-    )
+    ) as upstream:
+        try:
+            yield upstream
+        finally:
+            drain: Final = asyncio.create_task(_discard_remaining_events(upstream))
+            try:
+                await upstream.close()
+            finally:
+                drain.cancel()
+                _ = await asyncio.gather(drain, return_exceptions=True)
+
+
+async def _discard_remaining_events(upstream: UpstreamSocket) -> None:
+    with suppress(ConnectionClosed):
+        while True:
+            _ = await upstream.recv()
 
 
 @dataclass(frozen=True, slots=True)
