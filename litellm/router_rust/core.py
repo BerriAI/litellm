@@ -73,7 +73,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     is_web_search_request,
     truncate_fallback_error_detail,
 )
-from litellm.litellm_core_utils.routing_groups import validate_routing_strategy
+from litellm.litellm_core_utils.routing_groups import member_group_name, validate_routing_strategy
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.litellm_core_utils.total_deadline import (
     TotalTimeoutNotApplicable,
@@ -1925,14 +1925,7 @@ class RustCore(
         group_name: Final = (
             resolved
             if self._hosted.get_routing_group(resolved) is not None
-            else next(
-                (
-                    group.group_name
-                    for group in groups.values()
-                    if group.routing_strategy != "priority" and resolved in group.models
-                ),
-                None,
-            )
+            else member_group_name(tuple(groups.values()), resolved)
         )
         if group_name is None:
             return normalize_strategy(self._resolved.routing_strategy), self._selectors.default
