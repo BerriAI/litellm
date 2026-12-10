@@ -158,9 +158,7 @@ class TestPrometheusQueueTimeMetric:
             if len(call[0]) > 0 and call[0][0] == 0.5:  # Our test queue time value
                 queue_time_called = True
                 break
-        assert (
-            not queue_time_called
-        ), "Queue time metric should not be recorded when queue_time_seconds is missing"
+        assert not queue_time_called, "Queue time metric should not be recorded when queue_time_seconds is missing"
 
     def test_queue_time_metric_not_recorded_when_negative(self):
         """Test that queue time metric is not recorded when queue_time_seconds is negative"""
@@ -224,9 +222,7 @@ class TestPrometheusQueueTimeMetric:
             if len(call[0]) > 0 and call[0][0] == -0.1:
                 negative_value_called = True
                 break
-        assert (
-            not negative_value_called
-        ), "Queue time metric should not be recorded for negative values"
+        assert not negative_value_called, "Queue time metric should not be recorded for negative values"
 
 
 class TestPrometheusTotalLatencyMetric:
@@ -399,9 +395,7 @@ class TestPrometheusGuardrailMetrics:
             error_type="none",
             hook_type=hook_type,
         )
-        mock_latency_metric.labels.return_value.observe.assert_called_once_with(
-            latency_seconds
-        )
+        mock_latency_metric.labels.return_value.observe.assert_called_once_with(latency_seconds)
 
         # Assert - requests metric should be incremented
         mock_requests_metric.labels.assert_called_once_with(
@@ -450,9 +444,7 @@ class TestPrometheusGuardrailMetrics:
             error_type=error_type,
             hook_type=hook_type,
         )
-        mock_latency_metric.labels.return_value.observe.assert_called_once_with(
-            latency_seconds
-        )
+        mock_latency_metric.labels.return_value.observe.assert_called_once_with(latency_seconds)
 
         # Assert - requests metric should be incremented
         mock_requests_metric.labels.assert_called_once_with(
@@ -554,3 +546,94 @@ class TestPrometheusGuardrailMetrics:
         mock_latency_metric.labels.assert_called_once()
         call_kwargs = mock_latency_metric.labels.call_args[1]
         assert call_kwargs["guardrail_name"] == guardrail_name
+
+    def test_record_guardrail_action_metrics_defaults_to_low_cardinality_labels(self):
+        """By default, litellm_guardrail_actions_total omits pattern_name and api_key_alias and counts once per run."""
+        from prometheus_client import REGISTRY
+
+        prometheus_logger = PrometheusLogger()
+        prometheus_logger.record_guardrail_action_metrics(
+            guardrail_name="secret-redaction",
+            action="masked",
+            patterns=("aws_access_key", "github_token"),
+            team_alias="platform-eng",
+            api_key_alias="prod-key",
+            hook_type="pre_call",
+        )
+
+        sample = REGISTRY.get_sample_value(
+            "litellm_guardrail_actions_total",
+            {
+                "guardrail_name": "secret-redaction",
+                "action": "masked",
+                "team_alias": "platform-eng",
+                "hook_type": "pre_call",
+            },
+        )
+        assert sample == 1.0
+
+    def test_record_guardrail_action_metrics_opt_in_labels_and_validation(self, monkeypatch):
+        """Opting into pattern_name and api_key_alias exposes both labels and counts once per pattern."""
+        from prometheus_client import REGISTRY
+
+        import litellm
+
+        monkeypatch.setattr(
+            litellm,
+            "prometheus_guardrail_action_include_labels",
+            ["pattern_name", "api_key_alias"],
+        )
+        prometheus_logger = PrometheusLogger()
+        prometheus_logger.record_guardrail_action_metrics(
+            guardrail_name="secret-redaction",
+            action="masked",
+            patterns=("aws_access_key", "github_token"),
+            team_alias="platform-eng",
+            api_key_alias="prod-key",
+            hook_type="pre_call",
+        )
+
+        for pattern in ("aws_access_key", "github_token"):
+            sample = REGISTRY.get_sample_value(
+                "litellm_guardrail_actions_total",
+                {
+                    "guardrail_name": "secret-redaction",
+                    "action": "masked",
+                    "pattern_name": pattern,
+                    "team_alias": "platform-eng",
+                    "api_key_alias": "prod-key",
+                    "hook_type": "pre_call",
+                },
+            )
+            assert sample == 1.0
+
+        monkeypatch.setattr(litellm, "prometheus_guardrail_action_include_labels", ["not_a_label"])
+        with pytest.raises(ValueError, match="Invalid prometheus_guardrail_action_include_labels"):
+            PrometheusLogger()
+
+    def test_record_guardrail_action_metrics_respects_exclude_labels(self, monkeypatch):
+        """Test prometheus_exclude_labels drops configured labels from litellm_guardrail_actions_total."""
+        from prometheus_client import REGISTRY
+
+        import litellm
+
+        monkeypatch.setattr(litellm, "prometheus_exclude_labels", ["team_alias"])
+        prometheus_logger = PrometheusLogger()
+        prometheus_logger.record_guardrail_action_metrics(
+            guardrail_name="secret-redaction",
+            action="masked",
+            patterns=("aws_access_key",),
+            team_alias="platform-eng",
+            api_key_alias="prod-key",
+            hook_type="pre_call",
+        )
+
+        sample = REGISTRY.get_sample_value(
+            "litellm_guardrail_actions_total",
+            {
+                "guardrail_name": "secret-redaction",
+                "action": "masked",
+                "hook_type": "pre_call",
+            },
+        )
+        assert sample == 1.0

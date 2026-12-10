@@ -157,6 +157,8 @@ UNRECOGNIZED_REQUESTED_MODEL_LABEL: Final = "other"
 _NON_ENUM_METRIC_LABELS: Final[frozenset[str]] = frozenset(
     (
         "guardrail_name",
+        "action",
+        "pattern_name",
         "status",
         "error_type",
         "hook_type",
@@ -765,6 +767,7 @@ class PrometheusLogger(CustomLogger):
     # Class variables or attributes
 
     _ADDITIVE_GUARDRAIL_MODES = frozenset((GuardrailEventHooks.pre_call.value, GuardrailEventHooks.post_call.value))
+    _GUARDRAIL_ACTION_OPT_IN_LABELS: Final[frozenset[str]] = frozenset({"pattern_name", "api_key_alias"})
 
     @staticmethod
     def get_instance() -> PrometheusLogger | None:
@@ -792,6 +795,7 @@ class PrometheusLogger(CustomLogger):
             self.label_filters = self._parse_prometheus_config()
 
             self.exclude_metrics, self.exclude_labels = self._parse_exclude_config()
+            self._guardrail_action_labelnames: Final[tuple[str, ...]] = self._resolve_guardrail_action_labels()
 
             # Cache resolved label sets per metric. Several entries in
             # ``PrometheusMetricLabels.get_labels`` read module-level toggles
@@ -1168,6 +1172,12 @@ class PrometheusLogger(CustomLogger):
                 "litellm_guardrail_requests_total",
                 "Total number of guardrail invocations",
                 labelnames=["guardrail_name", "status", "hook_type"],
+            )
+
+            self.litellm_guardrail_actions_total = self._counter_factory(
+                "litellm_guardrail_actions_total",
+                "Total number of guardrail actions taken",
+                labelnames=list(self._guardrail_action_labelnames),
             )
             # llm api provider budget metrics
             self.litellm_provider_remaining_budget_metric = self._gauge_factory(
@@ -4237,6 +4247,59 @@ class PrometheusLogger(CustomLogger):
                 ).inc()
         except Exception as e:
             verbose_logger.debug("Error recording guardrail metrics: %s", e)
+
+    @classmethod
+    def _resolve_guardrail_action_labels(cls) -> tuple[str, ...]:
+        import litellm
+
+        raw: Final = litellm.prometheus_guardrail_action_include_labels
+        opt_in: Final = frozenset(raw) if raw else frozenset[str]()
+        invalid: Final = sorted(opt_in - cls._GUARDRAIL_ACTION_OPT_IN_LABELS)
+        if invalid:
+            allowed: Final = sorted(cls._GUARDRAIL_ACTION_OPT_IN_LABELS)
+            raise ValueError(
+                f"Invalid prometheus_guardrail_action_include_labels: {invalid}. Allowed opt-in labels: {allowed}"
+            )
+        return tuple(
+            label
+            for label in (
+                "guardrail_name",
+                "action",
+                "pattern_name" if "pattern_name" in opt_in else None,
+                "team_alias",
+                "api_key_alias" if "api_key_alias" in opt_in else None,
+                "hook_type",
+            )
+            if label is not None
+        )
+
+    def record_guardrail_action_metrics(
+        self,
+        guardrail_name: str,
+        action: str,
+        patterns: Sequence[str] = (),
+        team_alias: str = "",
+        api_key_alias: str = "",
+        hook_type: str = "",
+    ) -> None:
+        include_pattern: Final = (
+            "pattern_name" in self._guardrail_action_labelnames and "pattern_name" not in self.exclude_labels
+        )
+        include_api_key: Final = "api_key_alias" in self._guardrail_action_labelnames
+        pattern_values: Final[tuple[str, ...]] = (tuple(patterns) or ("",)) if include_pattern else ("",)
+        try:
+            for pattern_name in pattern_values:
+                candidate_labels: Mapping[str, str] = {
+                    "guardrail_name": guardrail_name,
+                    "action": action,
+                    "team_alias": team_alias,
+                    "hook_type": hook_type,
+                    **({"pattern_name": pattern_name} if "pattern_name" in self._guardrail_action_labelnames else {}),
+                    **({"api_key_alias": api_key_alias} if include_api_key else {}),
+                }
+                self.litellm_guardrail_actions_total.labels(**candidate_labels).inc()
+        except (ValueError, TypeError) as e:
+            verbose_logger.debug("Error recording guardrail action metrics: %s", e)
 
     ########################################
     # Managed Batch Metric Recording Methods
