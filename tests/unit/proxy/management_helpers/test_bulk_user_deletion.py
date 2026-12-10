@@ -148,9 +148,11 @@ class _Tx:
         on_lock: Callable[[str], None],
         fail_locks: frozenset[str],
         on_user_lock: Callable[[_Db], None],
+        before_key_delete: Callable[[_Db], None],
     ) -> None:
         self._db = db
         self._on_user_lock = on_user_lock
+        self._before_key_delete = before_key_delete
         self.litellm_teamtable = db.litellm_teamtable
         self.litellm_usertable = db.litellm_usertable
         self.litellm_teammembership = db.litellm_teammembership
@@ -165,6 +167,20 @@ class _Tx:
         self.user_locks: list[dict[str, list[str]]] = []
 
     async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
+        if sql.startswith('DELETE FROM "LiteLLM_VerificationToken"'):
+            self._before_key_delete(self._db)
+            tokens, *team, user_ids = args
+            assert ("team_id = $2" in sql) == bool(team)
+            keys = self.litellm_verificationtoken
+            doomed = [
+                k
+                for k in keys.rows
+                if k["token"] in cast(Sequence[str], tokens)
+                and k["user_id"] in cast(Sequence[str], user_ids)
+                and (not team or k.get("team_id") == team[0])
+            ]
+            keys.rows = [k for k in keys.rows if k not in doomed]
+            return [{"token": k["token"]} for k in doomed]
         if 'ORDER BY user_id COLLATE "C" FOR UPDATE' in sql:
             self._on_user_lock(self._db)
             user_ids = [str(user_id) for user_id in cast(Sequence[object], args[0])]
@@ -222,6 +238,7 @@ class _FakePrisma:
         fail_locks: frozenset[str] = frozenset(),
         fail_commit: bool = False,
         on_user_lock: Callable[[_Db], None] = lambda _: None,
+        before_key_delete: Callable[[_Db], None] = lambda _: None,
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
         chats: Sequence[Mapping[str, str]] = (),
     ) -> None:
@@ -229,6 +246,7 @@ class _FakePrisma:
         self.writer_db = _ChatDb(chats)
         self._on_lock = on_lock
         self._on_user_lock = on_user_lock
+        self._before_key_delete = before_key_delete
         self._fail_locks = fail_locks
         self._fail_commit = fail_commit
         self.locks: list[str] = []
@@ -238,7 +256,7 @@ class _FakePrisma:
     @asynccontextmanager
     async def tx(self, *, timeout: object = None):
         snapshot = copy.deepcopy(self.db)
-        tx = _Tx(self.db, self._on_lock, self._fail_locks, self._on_user_lock)
+        tx = _Tx(self.db, self._on_lock, self._fail_locks, self._on_user_lock, self._before_key_delete)
         try:
             yield tx
             if self._fail_commit:
@@ -1328,21 +1346,29 @@ async def test_user_delete_deletes_keys_only_after_the_locked_row_passes_the_glo
     assert prisma.db.litellm_deletedverificationtoken.rows == []
 
 
-def _reassigned_before_the_row_lock(token: str, user_id: str) -> Callable[[_Db], None]:
-    def reassign(db: _Db) -> None:
+def _moved_before_the_key_delete(token: str, **owner: str) -> Callable[[_Db], None]:
+    def move(db: _Db) -> None:
         for row in db.litellm_verificationtoken.rows:
             if row["token"] == token:
-                row["user_id"] = user_id
+                row.update(owner)
 
-    return reassign
+    return move
 
 
 @pytest.mark.asyncio
-async def test_user_delete_keeps_the_chats_of_a_key_reassigned_to_another_user_before_the_row_lock() -> None:
+@pytest.mark.parametrize("team_id", [None, "t1"], ids=["personal-keys", "team-keys"])
+async def test_user_delete_keeps_the_chats_of_a_key_reassigned_to_another_user_after_it_was_read(
+    team_id: str | None,
+) -> None:
     prisma: Final = _FakePrisma(
-        users=[_user("target")],
-        tokens=[{"token": "k1", "user_id": "target"}, {"token": "k2", "user_id": "target"}],
-        on_user_lock=_reassigned_before_the_row_lock("k2", "new-owner"),
+        users=[_user("target", *([team_id] if team_id else []))],
+        teams=[_team("t1", "target")],
+        memberships=[("t1", "target")],
+        tokens=[
+            {"token": "k1", "user_id": "target", "team_id": team_id},
+            {"token": "k2", "user_id": "target", "team_id": team_id},
+        ],
+        before_key_delete=_moved_before_the_key_delete("k2", user_id="new-owner"),
         chats=[
             {"key": "k1", "user": "target"},
             {"key": "k2", "user": "new-owner"},
@@ -1361,5 +1387,24 @@ async def test_user_delete_keeps_the_chats_of_a_key_reassigned_to_another_user_b
     )
 
     assert deleted == 1
-    assert prisma.db.litellm_verificationtoken.rows == [{"token": "k2", "user_id": "new-owner"}]
+    assert prisma.db.litellm_verificationtoken.rows == [{"token": "k2", "user_id": "new-owner", "team_id": team_id}]
+    assert [k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows] == ["k1"]
     assert prisma.writer_db.chats == [{"key": "k2", "user": "new-owner"}, {"key": "k3", "user": "new-owner"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moved_to", [{"user_id": "new-owner"}, {"team_id": "t2"}], ids=["other-user", "other-team"])
+async def test_team_member_removal_keeps_a_key_moved_away_after_it_was_read(moved_to: dict[str, str]) -> None:
+    prisma: Final = _FakePrisma(
+        users=[_user("u1", "t1")],
+        teams=[_team("t1", "u1")],
+        memberships=[("t1", "u1")],
+        tokens=[{"token": "k1", "user_id": "u1", "team_id": "t1"}, {"token": "k2", "user_id": "u1", "team_id": "t1"}],
+        before_key_delete=_moved_before_the_key_delete("k2", **moved_to),
+    )
+
+    results: Final = await _remove(prisma, "t1", [{"user_id": "u1"}])
+
+    assert [(r.user_id, r.success) for r in results] == [("u1", True)]
+    assert prisma.db.litellm_verificationtoken.rows == [{"token": "k2", "user_id": "u1", "team_id": "t1", **moved_to}]
+    assert [k["token"] for k in prisma.db.litellm_deletedverificationtoken.rows] == ["k1"]

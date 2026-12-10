@@ -3686,9 +3686,18 @@ def _serve_locked_user_delete(prisma_client: MagicMock, *users: object) -> None:
     async def tx(*, timeout: object = None) -> AsyncIterator[MagicMock]:
         yield prisma_client.db
 
+    async def query_raw(sql: str, *args: Sequence[str]) -> list[dict[str, str]]:
+        if not sql.startswith('DELETE FROM "LiteLLM_VerificationToken"'):
+            return []
+        tokens, user_ids = args
+        await prisma_client.db.litellm_verificationtoken.delete_many(
+            where={"token": {"in": list(tokens)}, "user_id": {"in": list(user_ids)}}
+        )
+        return [{"token": token} for token in tokens]
+
     prisma_client.tx = tx
     prisma_client.writer_db.execute_raw = AsyncMock()
-    prisma_client.db.query_raw = AsyncMock(return_value=[])
+    prisma_client.db.query_raw = AsyncMock(side_effect=query_raw)
     prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=list(users))
     prisma_client.db.litellm_teammembership.find_many = AsyncMock(return_value=[])
     prisma_client.db.litellm_deletedverificationtoken.create_many = AsyncMock(return_value=0)

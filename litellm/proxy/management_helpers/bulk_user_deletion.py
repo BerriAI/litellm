@@ -19,7 +19,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 from fastapi import HTTPException
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import LiteralString, ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.prometheus import PrometheusLogger
@@ -185,6 +185,31 @@ def _membership_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_TeamM
     return tx.litellm_teammembership  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
 
+# Each delete re-checks the owner it read, so a key moved to another user or team after that read is neither
+# deleted nor returned, and only the returned tokens count as deleted.
+_DELETE_USER_KEYS_SQL: Final = (
+    'DELETE FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[]) AND user_id = ANY($2::text[]) '
+    "RETURNING token"
+)
+_DELETE_TEAM_USER_KEYS_SQL: Final = (
+    'DELETE FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[]) AND team_id = $2 '
+    "AND user_id = ANY($3::text[]) RETURNING token"
+)
+
+
+async def _delete_read_keys(
+    tx: "Prisma",
+    keys: Sequence["prisma_models.LiteLLM_VerificationToken"],
+    sql: LiteralString,
+    *owner: str | Sequence[str],
+) -> tuple["prisma_models.LiteLLM_VerificationToken", ...]:
+    if not keys:
+        return ()
+    removed: Final = await tx.query_raw(sql, [k.token for k in keys], *owner)
+    removed_tokens: Final = frozenset(str(row["token"]) for row in removed)
+    return tuple(k for k in keys if k.token in removed_tokens)
+
+
 def _token_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
     return tx.litellm_verificationtoken  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
@@ -293,15 +318,15 @@ async def _remove_members_from_team(
     if stale_ids:
         _ = await tx.execute_raw(DETACH_TEAM_FROM_USERS_SQL, team_id, sorted(stale_ids))
     await _membership_tx_db(tx).delete_many(where=_team_users_filter(team_id, cleanup_ids))
-    if keys:
+    deleted_keys: Final = await _delete_read_keys(tx, keys, _DELETE_TEAM_USER_KEYS_SQL, team_id, sorted(cleanup_ids))
+    if deleted_keys:
         await persist_deleted_verification_tokens(
-            keys=keys,  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
+            keys=list(deleted_keys),  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
             prisma_client=prisma_client,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=None,
             tx=tx,
         )
-        await _token_tx_db(tx).delete_many(where=_team_users_filter(team_id, cleanup_ids))
 
     return _TeamRemoval(
         team=LiteLLM_TeamTable(
@@ -311,7 +336,7 @@ async def _remove_members_from_team(
         ),
         removed=cleanup_ids,
         matched=matched,
-        deleted_keys=tuple(keys),
+        deleted_keys=deleted_keys,
         jwt_mapping_cache_keys=jwt_mapping_cache_keys,
     )
 
@@ -438,16 +463,16 @@ async def _delete_user_keys(
         hashed_tokens=tuple(k.token for k in keys),
         prisma_client=prisma_client,
     )
-    if keys:
+    deleted: Final = await _delete_read_keys(tx, keys, _DELETE_USER_KEYS_SQL, sorted(user_ids))
+    if deleted:
         await persist_deleted_verification_tokens(
-            keys=keys,  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
+            keys=list(deleted),  # pyright: ignore[reportArgumentType]  # generated row model carries the same columns as LiteLLM_VerificationToken
             prisma_client=prisma_client,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,
             tx=tx,
         )
-        await _token_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
-    return _DeletedKeys(keys=tuple(keys), jwt_mapping_cache_keys=jwt_mapping_cache_keys)
+    return _DeletedKeys(keys=deleted, jwt_mapping_cache_keys=jwt_mapping_cache_keys)
 
 
 async def _delete_user_rows(
