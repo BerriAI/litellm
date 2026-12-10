@@ -6246,6 +6246,27 @@ _TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "l
         pytest.param(
             _CONVERSE_SONNET,
             False,
+            {"role": "user", "content": [{"type": "guarded_text", "text": "three", "cache_control": _ONE_HOUR}]},
+            _ONE_HOUR,
+            id="converse-guarded-text-mark-orders",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {"role": "user", "content": [{"type": "grounding_source", "text": "three", "cache_control": _ONE_HOUR}]},
+            _ONE_HOUR,
+            id="converse-grounding-source-mark-orders",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
+            {"role": "user", "content": [{"type": "query", "text": "three", "cache_control": _ONE_HOUR}]},
+            _ONE_HOUR,
+            id="converse-query-mark-orders",
+        ),
+        pytest.param(
+            _CONVERSE_SONNET,
+            False,
             {"role": "assistant", "content": [{"type": "output_text", "text": " ", "cache_control": _ONE_HOUR}]},
             {"type": "ephemeral"},
             id="converse-blank-assistant-output-text-mark-does-not-order",

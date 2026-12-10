@@ -916,7 +916,9 @@ def _own_mark_reaches_provider(message: AllMessageValues, content: object, conve
 
 
 _TEXT_BLOCK_TYPES: Final = frozenset({"text", "input_text", "output_text"})
-_CONVERSE_MARKED_BLOCK_TYPES: Final = frozenset({"image", "image_url", "file"})
+_CONVERSE_MARKED_BLOCK_TYPES: Final = frozenset(
+    {"image", "image_url", "file", "guarded_text", "grounding_source", "query"}
+)
 
 
 def _converse_blocks(block: object) -> tuple[object, ...]:
