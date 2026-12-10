@@ -39,7 +39,8 @@ from tests.integration._support.timing import assert_cut_short, assert_enforced_
 HUNG_BOOTSTRAP_SECONDS = 30
 HUNG_DEPLOY_SECONDS = 60
 COMMAND_TIMEOUT_SECONDS = 1
-FAKE_PRISMA = """#!{python}
+FAKE_PRISMA = """#!/bin/sh
+"exec" {python} "$0" "$@"
 import json
 import os
 import pathlib
@@ -81,7 +82,7 @@ def _write_fake_prisma(tmp_path: Path) -> Path:
     bin_dir = tmp_path / "fakebin"
     bin_dir.mkdir()
     script = bin_dir / "prisma"
-    script.write_text(FAKE_PRISMA.format(python=sys.executable))
+    script.write_text(FAKE_PRISMA.format(python=json.dumps(sys.executable)))
     script.chmod(0o755)
     return bin_dir
 

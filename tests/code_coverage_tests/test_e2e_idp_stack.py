@@ -32,7 +32,7 @@ if os.environ['FAILURE'] == 'launch' and '--name' in sys.argv:
         del programs["curl"]
     for name, source in programs.items():
         program = bin_dir / name
-        program.write_text(f"#!{sys.executable}\n{source}")
+        program.write_text(f'#!/bin/sh\n"exec" {json.dumps(sys.executable)} "$0" "$@"\n{source}')
         program.chmod(0o755)
     result = subprocess.run(
         ["bash", str(START_IDP)],

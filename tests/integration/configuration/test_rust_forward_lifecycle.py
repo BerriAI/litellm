@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import socket
@@ -157,7 +158,7 @@ def _scripts(directory: Path) -> Path:
     (directory / "serve.py").write_text(SERVE)
     (directory / "supervise.py").write_text(SUPERVISE)
     gateway: Final = directory / "litellm-gateway"
-    gateway.write_text(f"#!{sys.executable}\n{GATEWAY}")
+    gateway.write_text(f'#!/bin/sh\n"exec" {json.dumps(sys.executable)} "$0" "$@"\n{GATEWAY}')
     gateway.chmod(0o755)
     return directory
 

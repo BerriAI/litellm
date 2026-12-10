@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 from dataclasses import dataclass
 from datetime import timedelta
@@ -86,7 +87,7 @@ def _install_fake_query_engine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, behavior: Literal["publish", "silent", "exit"]
 ) -> _FakeQueryEngine:
     binary: Final = tmp_path / "query-engine"
-    binary.write_text(f"#!{sys.executable}\n{_FAKE_QUERY_ENGINE}")
+    binary.write_text(f'#!/bin/sh\n"exec" {json.dumps(sys.executable)} "$0" "$@"\n{_FAKE_QUERY_ENGINE}')
     binary.chmod(0o755)
     engine: Final = _FakeQueryEngine(pid_file=tmp_path / "engine.pid", requests_file=tmp_path / "requests.log")
     monkeypatch.setenv("PRISMA_QUERY_ENGINE_BINARY", str(binary))
