@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any, Final
 import httpx
 from httpx._types import RequestFiles
 
+from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import json_contains, require_get, set_item
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.llms.azure_ai.common_utils import (
@@ -16,6 +17,7 @@ from litellm.llms.azure_ai.image_generation.mai_transformation import (
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.image_edit.transformation import OpenAIImageEditConfig
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.images.main import ImageEditOptionalRequestParams
 from litellm.types.llms.openai import FileTypes
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ImageResponse
@@ -30,6 +32,26 @@ class AzureFoundryMAIImageEditConfig(OpenAIImageEditConfig):
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         return ["prompt", "image", "model", "n"]
+
+    def map_openai_params(
+        self,
+        image_edit_optional_params: ImageEditOptionalRequestParams,
+        model: str,
+        drop_params: bool,
+    ) -> dict[str, object]:  # mutable-ok: must match the return type of BaseImageEditConfig.map_openai_params
+        max_images: Final = AzureFoundryMAIImageGenerationConfig.MAX_IMAGES_PER_REQUEST
+        n: Final = image_edit_optional_params.get("n")
+        if n is not None and str(n).strip() != str(max_images) and not drop_params:
+            raise UnsupportedParamsError(
+                message=(
+                    f"n={n} is not supported for model {model}. The Azure AI MAI image edit endpoint returns "
+                    f"exactly {max_images} image per request and rejects a count field. Send one request per "
+                    "image, or set drop_params=True to drop n."
+                ),
+                llm_provider="azure_ai",
+                model=model,
+            )
+        return {key: value for key, value in image_edit_optional_params.items() if key != "n"}
 
     def uses_json_body(
         self,

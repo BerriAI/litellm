@@ -1,10 +1,13 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
 from itertools import chain
+from types import SimpleNamespace
 from typing import Final
+from unittest.mock import AsyncMock
 
 import httpx
 import prometheus_client
@@ -13,6 +16,7 @@ from fastapi import Request
 from prometheus_client import CollectorRegistry, Counter
 
 from litellm.integrations.lens import exporter as exporter_module
+from litellm.integrations.lens.collection import CollectionSettings, CollectionState
 from litellm.integrations.lens.exporter import (
     MAX_BUFFER_EVENTS,
     MAX_EVENT_BYTES,
@@ -21,7 +25,10 @@ from litellm.integrations.lens.exporter import (
     encode_record,
     lens_export_counters,
 )
+from litellm.integrations.lens.policy import LensLoggingPolicy, lens_export_allowed
+from litellm.integrations.lens.proxy.privacy_endpoints import add_lens_exclusion
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -283,6 +290,65 @@ async def test_inflight_records_count_toward_the_queue_limit() -> None:
 )
 def test_oversized_event_is_rejected_before_queueing(value: str) -> None:
     assert encode_record({"messages": value}) is ExportFailure.TOO_LARGE
+
+
+@pytest.mark.asyncio
+async def test_unavailable_privacy_drops_only_records_without_a_known_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    query: Final = AsyncMock(side_effect=([], [{"user_id": "excluded"}], OSError("writer unavailable")))
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
+    )
+    requests: Final = asyncio.Queue[bytes]()
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        requests.put_nowait(request.content)
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(receive)) as client:
+        exporter: Final = LensExporter(client)
+        assert await lens_export_allowed(LensLoggingPolicy(enabled=True, owner_id="allowed"))
+        assert not await lens_export_allowed(LensLoggingPolicy(enabled=True, owner_id="excluded"))
+        exporter.start()
+        assert exporter.enqueue(b'{"id":1}', owner="owner")
+        assert exporter.enqueue(b'{"id":2}')
+        assert exporter.enqueue(b'{"id":3}', owner="allowed")
+        assert exporter.enqueue(b'{"id":4}', owner="excluded")
+        await exporter.aclose()
+    assert (requests.get_nowait(), exporter.rows_dropped, exporter.rows_written) == (b'[{"id":2},{"id":3}]', 1, 2)
+
+
+@pytest.mark.asyncio
+async def test_spend_retry_respects_an_opt_out_committed_after_the_first_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    query: Final = AsyncMock(side_effect=([], [{"opted_out": False, "excluded": True}], [{"user_id": "owner"}]))
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
+    )
+    requests: Final = asyncio.Queue[bytes]()
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        requests.put_nowait(request.content)
+        return httpx.Response(503 if requests.qsize() == 1 else 204)
+
+    async def retry(_seconds: float) -> None:
+        await add_lens_exclusion("owner")
+
+    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(receive)) as client:
+        exporter: Final = LensExporter(client, sleep=retry)
+        exporter.start()
+        assert exporter.enqueue(b'{"id":1}', owner="owner")
+        assert exporter.enqueue(b'{"id":2}', owner="other")
+        await exporter.aclose()
+    assert (requests.get_nowait(), requests.get_nowait(), exporter.rows_written) == (
+        b'[{"id":1},{"id":2}]',
+        b'[{"id":2}]',
+        1,
+    )
 
 
 @pytest.mark.asyncio
@@ -576,3 +642,208 @@ async def test_a_rejecting_store_is_logged_as_an_error_naming_lens(caplog: pytes
     failures: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
     assert len(failures) == 1
     assert "lens" in failures[0] and "HTTP 500" in failures[0]
+
+
+_QUOTED_CONTENT: Final = (
+    b"private-provider-error",
+    b"private-tool-argument",
+    b"private-tool-result",
+    b"private-template-input",
+    b"private-search-query",
+    b"private-search-result",
+    b"private-routing-keyword",
+    b"private-routing-crux",
+    b"private-routing-signal",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved", "keeps_content"),
+    (
+        (CollectionSettings(mode="everyone", message_content=True), True),
+        (CollectionSettings(mode="everyone", message_content=False), False),
+        (CollectionSettings(mode="everyone"), False),
+    ),
+    ids=("capture-on", "capture-off", "capture-never-set"),
+)
+async def test_request_records_leave_out_quoted_conversation_content_while_message_capture_is_off(
+    saved: CollectionSettings,
+    keeps_content: bool,
+    lens_collection: Callable[..., CollectionState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(saved)
+    sent: Final[list[bytes]] = []
+
+    def accept(export_request: httpx.Request) -> httpx.Response:
+        sent.append(export_request.content)
+        return httpx.Response(204)
+
+    at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client)
+        exporter.start()
+        await exporter.async_log_failure_event(
+            {
+                "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")}},
+                "standard_logging_object": {
+                    "id": "record-with-tool-calls",
+                    "call_type": "acompletion",
+                    "status": "failure",
+                    "error_str": "private-provider-error",
+                    "metadata": {
+                        "mcp_tool_call_metadata": {
+                            "name": "ticket-search",
+                            "arguments": {"query": "private-tool-argument"},
+                            "result": "private-tool-result",
+                        },
+                        "prompt_management_metadata": {
+                            "prompt_id": "support-reply",
+                            "prompt_variables": {"customer_message": "private-template-input"},
+                            "prompt_integration": "dotprompt",
+                        },
+                        "vector_store_request_metadata": [
+                            {
+                                "vector_store_id": "handbook-store",
+                                "query": "private-search-query",
+                                "vector_store_search_response": {"data": ["private-search-result"]},
+                            }
+                        ],
+                        "routing_decision": {
+                            "routed_model": "routed-model-name",
+                            "matched_keyword": "private-routing-keyword",
+                            "classifier_crux": "private-routing-crux",
+                            "signals": ["private-routing-signal"],
+                        },
+                    },
+                },
+            },
+            None,
+            at,
+            at,
+        )
+        await exporter.aclose()
+
+    body: Final = b"".join(sent)
+    assert exporter.rows_written == 1
+    assert b"ticket-search" in body and b"handbook-store" in body and b"support-reply" in body
+    assert b"routed-model-name" in body
+    assert tuple(text in body for text in _QUOTED_CONTENT) == (keeps_content,) * len(_QUOTED_CONTENT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lens_settings", "capture_env", "keeps_content"),
+    (
+        ({"turn_off_message_logging": True}, None, False),
+        ({"message_logging": False}, None, False),
+        ({}, "false", False),
+        ({}, "NO_CONTENT", False),
+        ({}, "SPAN_ONLY", True),
+        ({}, None, True),
+    ),
+    ids=(
+        "lens-setting-off",
+        "lens-message-logging-off",
+        "environment-false",
+        "environment-no-content",
+        "environment-on",
+        "nothing-set",
+    ),
+)
+async def test_a_gateway_with_no_database_leaves_quoted_content_out_of_request_records_when_its_config_turns_capture_off(
+    lens_settings: dict[str, object],
+    capture_env: str | None,
+    keeps_content: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection", None, raising=False)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    monkeypatch.setattr(litellm, "callback_settings", {"lens": lens_settings})
+    if capture_env is None:
+        monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    else:
+        monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", capture_env)
+    sent: Final[list[bytes]] = []
+
+    def accept(export_request: httpx.Request) -> httpx.Response:
+        sent.append(export_request.content)
+        return httpx.Response(204)
+
+    at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client)
+        exporter.start()
+        await exporter.async_log_success_event(
+            {
+                "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")}},
+                "standard_logging_object": {
+                    "id": "record-without-a-database",
+                    "call_type": "acompletion",
+                    "metadata": {
+                        "routing_decision": {
+                            "routed_model": "routed-model-name",
+                            "matched_keyword": "private-routing-keyword",
+                        }
+                    },
+                },
+            },
+            None,
+            at,
+            at,
+        )
+        await exporter.aclose()
+
+    body: Final = b"".join(sent)
+    assert (exporter.rows_written, b"routed-model-name" in body, b"private-routing-keyword" in body) == (
+        1,
+        True,
+        keeps_content,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved", "rows"),
+    (
+        (CollectionSettings(), 0),
+        (CollectionSettings(message_content=True), 0),
+        (CollectionSettings(mode="everyone"), 1),
+        (None, 1),
+    ),
+    ids=("no-saved-default", "capture-saved-without-a-default", "default-saved", "no-database-to-save-one"),
+)
+async def test_a_gateway_that_can_save_a_collection_default_sends_no_request_record_before_one_is_saved(
+    saved: CollectionSettings | None,
+    rows: int,
+    lens_collection: Callable[..., CollectionState],
+) -> None:
+    if saved is not None:
+        lens_collection(saved)
+    sent: Final[list[bytes]] = []
+
+    def accept(export_request: httpx.Request) -> httpx.Response:
+        sent.append(export_request.content)
+        return httpx.Response(204)
+
+    at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client)
+        exporter.start()
+        await exporter.async_log_success_event(
+            {
+                "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")}},
+                "standard_logging_object": {"id": "request-before-a-default", "call_type": "acompletion"},
+            },
+            None,
+            at,
+            at,
+        )
+        await exporter.aclose()
+
+    assert (exporter.rows_written, b"request-before-a-default" in b"".join(sent)) == (rows, rows == 1)

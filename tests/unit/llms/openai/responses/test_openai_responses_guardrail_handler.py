@@ -2352,6 +2352,26 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
         assert result == responses_so_far
 
     @pytest.mark.asyncio
+    async def test_streamed_text_fallback_sends_the_response_model_to_the_guardrail(self):
+        handler: Final = OpenAIResponsesHandler()
+        guardrail: Final = MockRecordingGuardrail(guardrail_name="test")
+
+        await handler.process_output_streaming_response(
+            responses_so_far=[
+                {"type": "response.output_text.delta", "item_id": "msg_1", "content_index": 0, "delta": "Hello"},
+                {"type": "response.output_text.delta", "item_id": "msg_1", "content_index": 0, "delta": " world"},
+                {
+                    "type": "response.completed",
+                    "response": {"id": "resp_1", "model": "gpt-5.4-mini", "output": [], "status": "completed"},
+                },
+            ],
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=None,
+        )
+
+        assert guardrail.seen_inputs == [{"texts": ["Hello world"], "model": "gpt-5.4-mini"}]
+
+    @pytest.mark.asyncio
     async def test_process_output_streaming_response_with_valid_output(self):
         """Test that streaming response with valid output still works correctly"""
         handler = OpenAIResponsesHandler()
@@ -3954,6 +3974,38 @@ class TestStructuredMessagesWriteBack:
         assert result["input"][4]["call_id"] == "call_exec"
         assert COMPRESSED_MARKER in str(result["input"][4]["output"])
         assert len(result["input"]) == 5
+
+    @pytest.mark.asyncio
+    async def test_codex_additional_tools_survive_a_rewrite_that_rebuilds_the_input(self):
+        additional_tools_item = {
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}],
+        }
+        function_call_item = {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": '{"cmd":"ls"}'}
+        function_call_output_item = {"type": "function_call_output", "call_id": "c1", "output": "a.txt"}
+        data = {
+            "model": "gpt-5.6",
+            "input": [
+                additional_tools_item,
+                {"role": "user", "content": "run ls"},
+                {"role": "assistant", "content": "I will list the files."},
+                function_call_item,
+                function_call_output_item,
+                {"role": "user", "content": "now run pwd"},
+            ],
+        }
+
+        result = await OpenAIResponsesHandler().process_input_messages(data, AssistantRewriteGuardrail())
+
+        assert result["input"] == [
+            additional_tools_item,
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run ls"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": COMPRESSED_MARKER}]},
+            function_call_item,
+            function_call_output_item,
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "now run pwd"}]},
+        ]
 
     @pytest.mark.asyncio
     async def test_web_search_call_item_preserved_verbatim(self):

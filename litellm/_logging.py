@@ -1195,19 +1195,6 @@ def _startup_json_handler() -> logging.Handler:
     return handler
 
 
-def _suppress_loggers():
-    """Suppress noisy loggers at INFO level"""
-    # Suppress httpx request logging at INFO level
-    httpx_logger: Final = logging.getLogger("httpx")
-    httpx_logger.setLevel(logging.WARNING)
-
-    # Suppress APScheduler logging at INFO level
-    apscheduler_executors_logger: Final = logging.getLogger("apscheduler.executors.default")
-    apscheduler_executors_logger.setLevel(logging.WARNING)
-    apscheduler_scheduler_logger: Final = logging.getLogger("apscheduler.scheduler")
-    apscheduler_scheduler_logger.setLevel(logging.WARNING)
-
-
 _REDACTED_THIRD_PARTY_LOGGERS: Final[tuple[str, ...]] = (
     "apscheduler.executors.default",
     "apscheduler.scheduler",
@@ -1252,8 +1239,6 @@ def _redact_third_party_loggers() -> None:
         logging.getLogger(name).addFilter(_access_log_filter)
 
 
-# Call the suppression function
-_suppress_loggers()
 _redact_third_party_loggers()
 
 ALL_LOGGERS: Final = [

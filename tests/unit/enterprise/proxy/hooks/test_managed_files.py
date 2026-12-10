@@ -20,6 +20,7 @@ from pydantic import TypeAdapter
 if TYPE_CHECKING:
     from litellm.types.utils import LiteLLMBatch
 
+from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
 from litellm_enterprise.proxy.hooks.managed_files import (
     PROXY_LiteLLMManagedFiles,
     _provider_file_retrieve_credentials,
@@ -5867,7 +5868,7 @@ def _owned_record(created_by, team_id):
     return record
 
 
-def _batch_response(batch_id, output_file_id=None, is_create=False):
+def _batch_response(batch_id, output_file_id=None, is_create=False, status="completed"):
     from litellm.types.utils import LiteLLMBatch
 
     batch = LiteLLMBatch(
@@ -5877,7 +5878,7 @@ def _batch_response(batch_id, output_file_id=None, is_create=False):
         endpoint="/v1/chat/completions",
         input_file_id="file-input789",
         object="batch",
-        status="completed",
+        status=status,
         output_file_id=output_file_id,
     )
     if is_create:
@@ -6319,6 +6320,104 @@ async def test_post_call_batch_sync_updates_existing_row():
     assert update_call.kwargs["where"] == {"unified_object_id": MODEL_ENCODED_BATCH_ID}
     assert update_call.kwargs["data"]["status"] == "completed"
     prisma_client.db.litellm_managedobjecttable.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("billed_by_cost_poller", "reported_status", "stored_statuses"),
+    (
+        (True, "cancelled", []),
+        (True, "expired", []),
+        (True, "failed", []),
+        (True, "completed", ["completed"]),
+        (False, "cancelled", ["cancelled"]),
+    ),
+    ids=(
+        "cancelled_stays_for_the_poller",
+        "expired_stays_for_the_poller",
+        "failed_stays_for_the_poller",
+        "completed_is_stored",
+        "cancelled_is_stored_when_the_retrieve_bills_it",
+    ),
+)
+async def test_a_retrieve_never_hides_an_unmanaged_batch_from_the_cost_poller_that_bills_it(
+    billed_by_cost_poller: bool, reported_status: str, stored_statuses: list[str]
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    prisma_client = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.update_many.return_value = 1
+    prisma_client.db.litellm_managedobjecttable.find_first.return_value = _owned_record(
+        created_by="user_a", team_id="team_a"
+    )
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(MagicMock(async_set_cache=AsyncMock()), prisma_client=prisma_client)
+
+    await proxy_managed_files.async_post_call_success_hook(
+        data={
+            "batch_id": RAW_PROVIDER_BATCH_ID,
+            "litellm_metadata": {UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: billed_by_cost_poller},
+        },
+        user_api_key_dict=UserAPIKeyAuth(user_id="user_b", team_id="team_a", parent_otel_span=MagicMock()),
+        response=_batch_response(RAW_PROVIDER_BATCH_ID, status=reported_status),
+    )
+
+    row_writes: Final = [
+        call.kwargs["data"]
+        for call in prisma_client.db.litellm_managedobjecttable.update_many.await_args_list
+        if "file_object" in call.kwargs["data"]
+    ]
+    assert [write["status"] for write in row_writes if "status" in write] == stored_statuses
+    assert [json.loads(write["file_object"])["status"] for write in row_writes] == [reported_status]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("poller_owns", "reported_status", "stored_statuses"),
+    (
+        (True, "cancelled", []),
+        (True, "expired", []),
+        (True, "failed", []),
+        (True, "completed", ["completed"]),
+        (False, "cancelled", ["cancelled"]),
+    ),
+    ids=(
+        "managed_cancelled_stays_for_the_poller",
+        "managed_expired_stays_for_the_poller",
+        "managed_failed_stays_for_the_poller",
+        "managed_completed_is_stored",
+        "managed_cancelled_is_stored_without_poller",
+    ),
+)
+async def test_a_retrieve_never_hides_a_managed_batch_from_the_cost_poller_that_bills_it(
+    poller_owns: bool, reported_status: str, stored_statuses: list[str]
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    prisma_client = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.update_many.return_value = 1
+    prisma_client.db.litellm_managedobjecttable.find_first.return_value = _owned_record(
+        created_by="user_a", team_id="team_a"
+    )
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(MagicMock(async_set_cache=AsyncMock()), prisma_client=prisma_client)
+    unified_batch_id = proxy_managed_files.get_unified_batch_id(batch_id=RAW_PROVIDER_BATCH_ID, model_id="model-123")
+    response = _batch_response(unified_batch_id, status=reported_status)
+
+    await proxy_managed_files.async_post_call_success_hook(
+        data={
+            "batch_id": unified_batch_id,
+            "litellm_metadata": {"batch_ignore_default_logging": True} if poller_owns else {},
+        },
+        user_api_key_dict=UserAPIKeyAuth(user_id="user_b", team_id="team_a", parent_otel_span=MagicMock()),
+        response=response,
+    )
+
+    row_writes: Final = [
+        call.kwargs["data"]
+        for call in prisma_client.db.litellm_managedobjecttable.update_many.await_args_list
+        if "file_object" in call.kwargs["data"]
+    ]
+    assert [write["status"] for write in row_writes if "status" in write] == stored_statuses
+    assert [json.loads(write["file_object"])["status"] for write in row_writes] == [reported_status]
 
 
 @pytest.mark.asyncio

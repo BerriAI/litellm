@@ -58,8 +58,7 @@ def test_transform_search_request_encodes_vector_store_id():
     )
 
     assert (
-        url
-        == "https://bedrock-agent-runtime.us-west-2.amazonaws.com/knowledgebases/..%2F..%2Fknowledgebases%2Fother"
+        url == "https://bedrock-agent-runtime.us-west-2.amazonaws.com/knowledgebases/..%2F..%2Fknowledgebases%2Fother"
         "%3Fx%3D1%23frag/retrieve"
     )
     assert body["retrievalQuery"].get("text") == "hello"
@@ -90,12 +89,7 @@ def test_transform_search_request_uses_only_retrieval_config_from_extra_body():
 
     assert url.endswith("/kb123/retrieve")
     assert body["retrievalQuery"].get("text") == "hello"
-    assert (
-        body["retrievalConfiguration"]["vectorSearchConfiguration"][
-            "overrideSearchType"
-        ]
-        == "HYBRID"
-    )
+    assert body["retrievalConfiguration"]["vectorSearchConfiguration"]["overrideSearchType"] == "HYBRID"
     assert "unrelatedField" not in body
     assert "userContext" not in body
 
@@ -123,16 +117,8 @@ def test_transform_search_request_does_not_mutate_extra_body_and_overrides_numbe
         extra_body=extra_body,
     )
 
-    assert (
-        body["retrievalConfiguration"]["vectorSearchConfiguration"]["numberOfResults"]
-        == 10
-    )
-    assert (
-        extra_body["retrievalConfiguration"]["vectorSearchConfiguration"][
-            "numberOfResults"
-        ]
-        == 8
-    )
+    assert body["retrievalConfiguration"]["vectorSearchConfiguration"]["numberOfResults"] == 10
+    assert extra_body["retrievalConfiguration"]["vectorSearchConfiguration"]["numberOfResults"] == 8
 
 
 def test_transform_search_request_overrides_filter_without_mutating_extra_body():
@@ -140,11 +126,7 @@ def test_transform_search_request_overrides_filter_without_mutating_extra_body()
     mock_log = MagicMock()
     mock_log.model_call_details = {}
     extra_body = {
-        "retrievalConfiguration": {
-            "vectorSearchConfiguration": {
-                "filter": {"equals": {"key": "tenant", "value": "a"}}
-            }
-        }
+        "retrievalConfiguration": {"vectorSearchConfiguration": {"filter": {"equals": {"key": "tenant", "value": "a"}}}}
     }
     new_filter = {"equals": {"key": "tenant", "value": "b"}}
 
@@ -158,16 +140,8 @@ def test_transform_search_request_overrides_filter_without_mutating_extra_body()
         extra_body=extra_body,
     )
 
-    assert (
-        body["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"]
-        == new_filter
-    )
-    assert (
-        extra_body["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"][
-            "equals"
-        ]["value"]
-        == "a"
-    )
+    assert body["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"] == new_filter
+    assert extra_body["retrievalConfiguration"]["vectorSearchConfiguration"]["filter"]["equals"]["value"] == "a"
 
 
 def _search_body(extra_body: dict[str, object] | None, litellm_params: dict[str, object]) -> dict[str, object]:
@@ -245,7 +219,10 @@ S3_VECTORS_METADATA: Final = {
             "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
         ),
         (
-            {"type": "SHAREPOINT", "sharePointLocation": {"url": "https://example.sharepoint.com/sites/hr/policy.docx"}},
+            {
+                "type": "SHAREPOINT",
+                "sharePointLocation": {"url": "https://example.sharepoint.com/sites/hr/policy.docx"},
+            },
             S3_VECTORS_METADATA,
             "bedrock-kb-document-CYQOANZ7OJ",
             "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
@@ -360,7 +337,12 @@ S3_VECTORS_METADATA: Final = {
             "http://[::1/broken",
             "http://[::1/broken",
         ),
-        (None, S3_VECTORS_METADATA, "bedrock-kb-document-CYQOANZ7OJ", "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d"),
+        (
+            None,
+            S3_VECTORS_METADATA,
+            "bedrock-kb-document-CYQOANZ7OJ",
+            "bedrock-kb-764f684b-5a68-4950-9881-50250f22e87d",
+        ),
         (None, {}, "bedrock-kb-document-unknown", "bedrock-kb-unknown"),
     ],
 )
@@ -371,7 +353,9 @@ def test_search_hit_names_its_source_document_from_metadata_or_location(
     expected_file_id: str,
 ):
     retrieval_result: Final = {"content": {"text": "chunk"}, "metadata": metadata, "score": 0.7}
-    body: Final = {"retrievalResults": [retrieval_result if location is None else {**retrieval_result, "location": location}]}
+    body: Final = {
+        "retrievalResults": [retrieval_result if location is None else {**retrieval_result, "location": location}]
+    }
     logging_obj: Final = MagicMock(model_call_details={"query": "vacation policy"})
 
     response: Final = BedrockVectorStoreConfig().transform_search_vector_store_response(

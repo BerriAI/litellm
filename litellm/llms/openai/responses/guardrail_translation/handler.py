@@ -91,7 +91,7 @@ from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
     append_returned_tools,
     merge_guardrailed_tools,
 )
-from litellm.responses.additional_tools import additional_tools_in_input
+from litellm.responses.additional_tools import additional_tools_in_input, additional_tools_items
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
     output_compaction_summary,
@@ -419,6 +419,7 @@ _SCANNED_TOOL_SEARCH_NAME: Final = "tool_search"
 _TOOL_SEARCH_ARGUMENTS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _RAW_ITEMS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 _STREAM_EVENT_TYPE_ADAPTER: Final = TypeAdapter(str)
+_STREAM_EVENT_ADAPTER: Final = TypeAdapter(object)
 _TOOL_CALL_PAYLOAD_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
     {"function_call": "arguments", "custom_tool_call": "input"}
 )
@@ -1252,7 +1253,8 @@ def _patch_or_convert_request_fields(
         LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(structured_messages)
     )
     return _RequestFields(
-        input=_with_tool_searches_restored(input_items, raw_input), instructions=converted_instructions
+        input=(*additional_tools_items(raw_input), *_with_tool_searches_restored(input_items, raw_input)),
+        instructions=converted_instructions,
     )
 
 
@@ -1851,7 +1853,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             return responses_so_far
 
         unchecked_final_chunk: Final = responses_so_far[-1]
-        final_chunk: Final[object] = unchecked_final_chunk
+        final_chunk: Final = _STREAM_EVENT_ADAPTER.validate_python(unchecked_final_chunk)
         # Accept both plain dicts and Pydantic models (BaseLiteLLMOpenAIResponseObject
         # exposes a .get() shim, so all the .get() calls below work for both).
         if not has_attributes(final_chunk, _StreamEventFields, "get"):
@@ -2029,11 +2031,10 @@ class OpenAIResponsesHandler(BaseTranslation):
         string_so_far: Final = self.get_streaming_string_so_far(responses_so_far)
         if string_so_far:
             fallback_inputs: Final = GenericGuardrailAPIInputs(texts=[string_so_far])
-            response_model = (
-                unchecked_final_chunk.get("response", {}).get("model")
-                if isinstance(unchecked_final_chunk.get("response"), dict)
-                else None
+            fallback_envelope: Final[ResponseOutputEnvelope | None] = (
+                unchecked_final_chunk.get("response") if isinstance(final_chunk.get("response"), dict) else None
             )
+            response_model = fallback_envelope.get("model") if fallback_envelope is not None else None
             if response_model:
                 fallback_inputs["model"] = response_model
             fallback_outputs: Final = await guardrail_to_apply.apply_guardrail(

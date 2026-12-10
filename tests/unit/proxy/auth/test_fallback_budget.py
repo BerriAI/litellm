@@ -261,6 +261,47 @@ async def test_router_fallback_budget_check_deduplicates_non_alias_target() -> N
     )
 
 
+@pytest.mark.parametrize(
+    ("entity_type", "token_field"),
+    [
+        (Litellm_EntityType.ORGANIZATION, "organization_model_max_budgets"),
+        (Litellm_EntityType.PROJECT, "project_model_max_budgets"),
+        (Litellm_EntityType.TAG, "tag_model_max_budgets"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_organization_project_and_tag_model_budgets_refuse_an_exhausted_paid_target(
+    entity_type: Litellm_EntityType, token_field: str
+) -> None:
+    caps: Final = {"paid-model": {"budget_limit": 5.0, "time_period": "1d"}}
+    spend_key: Final = model_budget_spend_cache_key(
+        entity_type=entity_type, entity_id="scope-1", budget_model="paid-model", budget_duration="1d"
+    )
+    redis_cache: Final = MagicMock()
+
+    async def get_spend(*, key: str) -> object | None:
+        return 10.0 if key == spend_key else None
+
+    redis_cache.async_get_cache = AsyncMock(side_effect=get_spend)
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache(redis_cache=redis_cache))
+
+    exhausted_scope, other_scope, no_limiter = [
+        await is_token_within_budget_for_model(
+            model="paid-model",
+            valid_token=token,
+            llm_router=_router(),
+            scope_model_budget_limiter=scope_limiter,
+        )
+        for token, scope_limiter in (
+            (_token(**{token_field: {"scope-1": caps}}), limiter),
+            (_token(**{token_field: {"scope-2": caps}}), limiter),
+            (_token(**{token_field: {"scope-1": caps}}), None),
+        )
+    ]
+
+    assert (exhausted_scope, other_scope, no_limiter) == (False, True, True)
+
+
 @pytest.mark.asyncio
 async def test_team_member_budget_allows_a_paid_target_when_under_cap() -> None:
     member_caps: Final = {"paid-model": {"max_budget": 5.0, "budget_duration": "1d"}}

@@ -27,7 +27,7 @@ def get_cost_for_google_maps_grounding_request(
     """
     if custom_llm_provider != "gemini" and not custom_llm_provider.startswith("vertex_ai"):
         return None
-    from .gemini.cost_calculator import cost_per_google_maps_grounding_request
+    from litellm.cost.chat.providers.gemini import cost_per_google_maps_grounding_request
 
     return cost_per_google_maps_grounding_request(usage=usage, model_info=model_info)
 
@@ -66,11 +66,11 @@ def get_cost_for_web_search_request(
         lookup_model_info: Looks up a model's cost map entry, returning None when it is not mapped.
     """
     if custom_llm_provider == "gemini":
-        from .gemini.cost_calculator import cost_per_web_search_request
+        from litellm.cost.chat.providers.gemini import cost_per_web_search_request
 
         return cost_per_web_search_request(usage=usage, model_info=model_info)
     elif custom_llm_provider == "anthropic":
-        from .anthropic.cost_calculation import get_cost_for_anthropic_web_search
+        from litellm.cost.chat.providers.anthropic import get_cost_for_anthropic_web_search
 
         return get_cost_for_anthropic_web_search(
             model_info=_with_served_model_search_pricing(model_info, response_model, "anthropic", lookup_model_info),
@@ -82,7 +82,7 @@ def get_cost_for_web_search_request(
         # (which is the Gemini field). Route claude-* models to the Anthropic calculator.
         model_key: Final[str] = model_info.get("key", "") if model_info else ""
         if "claude" in (response_model or model_key).lower():
-            from .anthropic.cost_calculation import get_cost_for_anthropic_web_search
+            from litellm.cost.chat.providers.anthropic import get_cost_for_anthropic_web_search
 
             verbose_logger.debug("vertex_ai/claude model detected — routing web search cost to Anthropic calculator")
             return get_cost_for_anthropic_web_search(
@@ -92,18 +92,18 @@ def get_cost_for_web_search_request(
                 usage=usage,
             )
 
-        from .vertex_ai.gemini.cost_calculator import (
+        from litellm.cost.chat.providers.vertex_ai_gemini import (
             cost_per_web_search_request as cost_per_web_search_request_vertex_ai,
         )
 
         return cost_per_web_search_request_vertex_ai(usage=usage, model_info=model_info)
     elif custom_llm_provider == "azure_ai":
-        from litellm.litellm_core_utils.llm_cost_calc.utils import get_web_search_requests_from_usage
+        from litellm.cost.shared.utils import get_web_search_requests_from_usage
 
         azure_ai_model_key: Final[str] = model_info.get("key", "") if model_info else ""
         if "claude" not in azure_ai_model_key.lower() and get_web_search_requests_from_usage(usage) is None:
             return None
-        from .anthropic.cost_calculation import get_cost_for_anthropic_web_search
+        from litellm.cost.chat.providers.anthropic import get_cost_for_anthropic_web_search
 
         return get_cost_for_anthropic_web_search(
             model_info=_with_served_model_search_pricing(model_info, response_model, "azure_ai", lookup_model_info),
@@ -114,11 +114,11 @@ def get_cost_for_web_search_request(
         # Return 0.0 to indicate costs are already accounted for
         return 0.0
     elif custom_llm_provider == "xai":
-        from .xai.cost_calculator import cost_per_web_search_request
+        from litellm.cost.chat.providers.xai import cost_per_web_search_request
 
         return cost_per_web_search_request(usage=usage, model_info=model_info)
     elif custom_llm_provider == "groq":
-        from .groq.cost_calculator import (
+        from litellm.cost.chat.providers.groq import (
             cost_per_web_search_request as groq_cost_per_web_search_request,
         )
 
