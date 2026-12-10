@@ -51,7 +51,8 @@ _STOP_SIGNALS: Final = tuple(
 
 def _on_stop_signals(handler: Callable[[int, FrameType | None], None]) -> None:
     for stop_signal in _STOP_SIGNALS:
-        signal.signal(stop_signal, handler)
+        if signal.getsignal(stop_signal) is not signal.SIG_IGN:
+            signal.signal(stop_signal, handler)
 
 
 def _restore_claude_settings_or_report() -> bool:

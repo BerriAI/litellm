@@ -277,6 +277,28 @@ class TestStartCommand:
         assert not backup_path.exists()
         assert json.loads(claude_settings_path.read_text()) == original_settings
 
+    @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="SIGHUP is POSIX only")
+    def test_a_hangup_ignored_before_start_stays_ignored(self, monkeypatch, tmp_path):
+        config_path, _log_path, _settings_path, _backup_path, _pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        survived_the_hangup = []
+
+        def _hang_up_then_interrupt(*args, **kwargs):
+            signal.raise_signal(signal.SIGHUP)
+            survived_the_hangup.append(True)
+            signal.raise_signal(signal.SIGINT)
+
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", _hang_up_then_interrupt)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, **k: None)
+
+        self.runner.invoke(start)
+
+        assert survived_the_hangup == [True]
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+
     def test_interrupted_startup_reports_a_backup_it_cannot_restore(self, monkeypatch, tmp_path):
         config_path, _log_path, _settings_path, backup_path, _pid_record_path = _patch_paths(monkeypatch, tmp_path)
         config_path.write_text(yaml.safe_dump({"model_list": []}))

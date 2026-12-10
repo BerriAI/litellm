@@ -139,13 +139,21 @@ def clear_pid_record(path: Path | None = None) -> None:
     resolved_path.unlink(missing_ok=True)
 
 
+def _leads_proxy_session(pid: int) -> bool:
+    """launch_proxy makes the proxy a session leader, which a reused pid leading a shell job is not."""
+    try:
+        return os.getsid(pid) == pid
+    except ProcessLookupError:
+        return True
+
+
 def _signal_proxy(pid: int, sig: int) -> None:
     """Signal the process group pid leads, so the proxy's workers get it even after the proxy itself died.
 
-    A pid that leads no group (Windows, or a proxy recorded before launch_proxy started its own
-    session) is signalled alone.
+    A pid that leads no session or group (Windows, or a proxy recorded before launch_proxy started
+    its own session) is signalled alone.
     """
-    if os.name != "nt":
+    if os.name != "nt" and _leads_proxy_session(pid):
         with contextlib.suppress(ProcessLookupError):
             os.killpg(pid, sig)
             return

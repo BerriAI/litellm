@@ -67,21 +67,38 @@ class TestLaunchProxy:
         assert args[args.index("--host") + 1] == "127.0.0.1"
 
 
+def _raise_process_lookup(_pid: int) -> int:
+    raise ProcessLookupError
+
+
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
 @pytest.mark.parametrize(
-    ("leads_a_group", "expected_target"),
-    [(True, "group"), (False, "pid")],
-    ids=["launched_proxy_and_its_workers", "pid_sharing_the_callers_group"],
+    ("session_of", "group_exists", "expected_target"),
+    [
+        (lambda pid: pid, True, "group"),
+        (_raise_process_lookup, True, "group"),
+        (lambda pid: pid, False, "pid"),
+        (lambda pid: pid - 1, True, "pid"),
+    ],
+    ids=[
+        "launched_proxy_and_its_workers",
+        "workers_left_by_a_dead_proxy",
+        "pid_leading_no_group",
+        "group_leader_inside_another_session",
+    ],
 )
-def test_terminate_signals_the_proxy_group_only_when_the_proxy_leads_one(monkeypatch, leads_a_group, expected_target):
+def test_terminate_signals_the_group_only_for_a_proxy_leading_its_own_session(
+    monkeypatch, session_of, group_exists, expected_target
+):
     proxy_pid = 4242
     sent: list[tuple[str, int, int]] = []
 
     def _killpg(pgid: int, sig: int) -> None:
-        if not leads_a_group:
+        if not group_exists:
             raise ProcessLookupError
         sent.append(("group", pgid, sig))
 
+    monkeypatch.setattr(process_module.os, "getsid", session_of)
     monkeypatch.setattr(process_module.os, "killpg", _killpg)
     monkeypatch.setattr(process_module.os, "kill", lambda pid, sig: sent.append(("pid", pid, sig)))
 
@@ -106,6 +123,7 @@ def test_terminate_does_not_escalate_once_the_proxy_has_stopped(monkeypatch):
         sent.append(sig)
         raise ProcessLookupError
 
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
     monkeypatch.setattr(process_module.os, "killpg", _killpg)
     monkeypatch.setattr(process_module.os, "kill", _kill)
 
