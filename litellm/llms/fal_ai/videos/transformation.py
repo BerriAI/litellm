@@ -50,6 +50,7 @@ class _ModelProfile:
     reference_key: str
     reference_as_list: bool
     default_duration: str | None = None
+    billing_default_duration_seconds: float | None = None
 
 
 _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
@@ -60,6 +61,8 @@ _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
     reference_key="image_url",
     reference_as_list=False,
 )
+_HAPPY_WAN_PROFILE: Final[_ModelProfile] = replace(_SEEDANCE_PROFILE, billing_default_duration_seconds=5.0)
+_HAPPY_WAN_MODELS: Final = frozenset({"alibaba/happy-wan/text-to-video", "alibaba/happy-wan/image-to-video"})
 _PIXVERSE_PROFILE: Final[_ModelProfile] = _ModelProfile(
     resolutions=frozenset({"360p", "540p", "720p", "1080p"}),
     resolution_tiers=((360, "360p"), (540, "540p"), (720, "720p"), (sys.maxsize, "1080p")),
@@ -132,6 +135,8 @@ def _duration_value(value: object) -> str | None:
 
 
 def _profile_for_model(model: str) -> _ModelProfile:
+    if model in _HAPPY_WAN_MODELS:
+        return _HAPPY_WAN_PROFILE
     if model.removeprefix("fal_ai/").removeprefix("fal-ai/").startswith("pixverse/"):
         return _PIXVERSE_PROFILE
     if model.startswith("minimax/h3/"):
@@ -467,7 +472,10 @@ class FalAIVideoConfig(BaseVideoConfig):
         usage: Final[_VideoParams] = {
             key: value
             for key, value in (
-                ("duration_seconds", duration),
+                (
+                    "duration_seconds",
+                    duration if "duration" in request_params else profile.billing_default_duration_seconds,
+                ),
                 (
                     "video_resolution",
                     resolution if isinstance(resolution, str) else profile.default_resolution,
