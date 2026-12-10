@@ -29862,8 +29862,8 @@ export interface components {
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
-            /** Owner Email */
-            owner_email?: string | null;
+            /** Owner User Email */
+            owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
             /** Shared With */
@@ -45295,14 +45295,24 @@ export interface components {
         };
         /** OpenedArtifact */
         OpenedArtifact: {
+            /**
+             * Allow Public Links
+             * @default false
+             */
+            allow_public_links: boolean;
+            /**
+             * Allow Sharing With Everyone
+             * @default false
+             */
+            allow_sharing_with_everyone: boolean;
             /** Artifact Id */
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
             /** Html */
             html: string;
-            /** Owner Email */
-            owner_email?: string | null;
+            /** Owner User Email */
+            owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
             /** Shared With */

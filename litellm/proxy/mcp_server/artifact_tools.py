@@ -1,5 +1,5 @@
-"""Gateway-native MCP tools that publish, list and delete artifact pages. Offered only when ``artifacts_enabled``
-is true, and always acting as the authenticated caller."""
+"""Gateway-native MCP tools that publish, list and delete artifact pages. Offered unless ``artifacts_enabled``
+is false (or no database is connected), and always acting as the authenticated caller."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -135,6 +135,8 @@ class _ArtifactListing(BaseModel):
 def artifact_settings() -> ArtifactSettings | None:
     from litellm.proxy import proxy_server
 
+    if proxy_server.prisma_client is None:
+        return None
     return service.load_artifact_settings(proxy_server.general_settings_view())
 
 

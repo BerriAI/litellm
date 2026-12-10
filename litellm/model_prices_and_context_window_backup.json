@@ -78250,7 +78250,7 @@
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "successor_model": "azure_ai/deepseek-v4.1-flash-1017",
-        "deprecation_date": "2026-12-15",
+        "deprecation_date": "2027-03-06",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
         "source": "https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/deepseek-v4-1-flash-is-coming-to-microsoft-foundry/4556431"
     },
@@ -99630,8 +99630,8 @@
     },
     "azure_ai/cohere-rerank-v5-pro": {
         "successor_model": "azure_ai/cohere-rerank-v4.0-pro",
-        "deprecation_date": "2027-02-12",
-        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
+        "deprecation_date": "2027-08-10",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
         "input_cost_per_token": 5e-08,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 32768,
@@ -99642,8 +99642,8 @@
     },
     "azure_ai/cohere-rerank-v5-fast": {
         "successor_model": "azure_ai/cohere-rerank-v4.0-fast",
-        "deprecation_date": "2027-02-12",
-        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
+        "deprecation_date": "2027-08-10",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
         "input_cost_per_token": 2e-08,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 32768,
@@ -109416,10 +109416,10 @@
     "replicate/alibaba/wan-3": {
         "litellm_provider": "replicate",
         "mode": "video_generation",
-        "output_cost_per_second": 0.14,
-        "output_cost_per_second_1080p": 0.14,
-        "output_cost_per_second_480p": 0.035,
-        "output_cost_per_second_720p": 0.07,
+        "output_cost_per_second": 0.2,
+        "output_cost_per_second_1080p": 0.2,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_720p": 0.1,
         "source": "https://replicate.com/alibaba/wan-3"
     },
     "replicate/alibaba/wan-3-prime": {
@@ -134173,6 +134173,45 @@
         "supported_modalities": [
             "text",
             "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/alibaba/happy-wan/prime/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2026-12-13 (UTC) per the page; the regular rates of $0.068 (480p), $0.14 (720p) and $0.28 (1080p) per second apply from 2026-12-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.14,
+        "output_cost_per_second_1080p": 0.14,
+        "output_cost_per_second_480p": 0.034,
+        "output_cost_per_second_720p": 0.07,
+        "source": "https://fal.ai/models/alibaba/happy-wan/prime/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/alibaba/happy-wan/prime/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2026-12-13 (UTC) per the page; the regular rates of $0.068 (480p), $0.14 (720p) and $0.28 (1080p) per second apply from 2026-12-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.14,
+        "output_cost_per_second_1080p": 0.14,
+        "output_cost_per_second_480p": 0.034,
+        "output_cost_per_second_720p": 0.07,
+        "source": "https://fal.ai/models/alibaba/happy-wan/prime/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
         ],
         "supported_output_modalities": [
             "video"

@@ -114,7 +114,7 @@ export const getArtifactsTableColumns = ({
   },
   {
     id: "owner",
-    accessorFn: (row) => row.owner_email ?? row.owner_user_id,
+    accessorFn: (row) => row.owner_user_email ?? row.owner_user_id,
     meta: { title: t("artifacts.table.columns.owner") },
     header: t("artifacts.table.columns.owner"),
     size: 220,
@@ -122,7 +122,7 @@ export const getArtifactsTableColumns = ({
     cell: ({ row }) => (
       <UserPopoverCell
         userAlias={null}
-        userEmail={row.original.owner_email ?? null}
+        userEmail={row.original.owner_user_email ?? null}
         userId={row.original.owner_user_id}
         width={220}
       />

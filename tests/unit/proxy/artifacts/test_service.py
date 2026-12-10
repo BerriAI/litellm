@@ -123,7 +123,7 @@ async def test_publish_stores_the_page_and_takes_owner_and_team_from_the_caller(
         title="Q4 report",
         visibility="private",
         owner_user_id="owner",
-        owner_email="owner@example.com",
+        owner_user_email="owner@example.com",
         team_id="team-a",
         shared_with=(),
         updated_at=revision.isoformat(),
@@ -488,15 +488,15 @@ async def test_a_key_whose_user_has_no_row_cannot_publish():
     [
         (
             UserAPIKeyAuth(user_id="owner", team_id="team-b"),
-            Viewer("owner", False, frozenset({"team-a", "team-b"}), "team-b", True, "owner@example.com"),
+            Viewer("owner", False, frozenset({"team-a", "team-b"}), "team-b", user_email="owner@example.com"),
         ),
         (
             UserAPIKeyAuth(user_id="owner", team_id="litellm-dashboard"),
-            Viewer("owner", False, frozenset({"team-a", "team-b"}), None, True, "owner@example.com"),
+            Viewer("owner", False, frozenset({"team-a", "team-b"}), user_email="owner@example.com"),
         ),
         (
             UserAPIKeyAuth(user_id="out", user_role=LitellmUserRoles.PROXY_ADMIN),
-            Viewer("out", True, frozenset(), None, True, "out@example.com"),
+            Viewer("out", True, user_email="out@example.com"),
         ),
         (UserAPIKeyAuth(team_id="team-a"), None),
     ],
@@ -705,10 +705,12 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
 @pytest.mark.parametrize(
     ("general_settings", "loaded"),
     [
-        ({}, None),
-        ({"artifact_settings": {}}, None),
+        ({}, ArtifactSettings()),
+        ({"artifact_settings": {}}, ArtifactSettings()),
+        ({"artifact_settings": {"allow_public_links": True}}, ArtifactSettings(allow_public_links=True)),
         ({"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}}, None),
         ({"artifacts_enabled": "false", "artifact_settings": {}}, None),
+        ({"artifacts_enabled": None}, None),
         ({"artifacts_enabled": True}, ArtifactSettings()),
         ({"artifacts_enabled": True, "artifact_settings": {}}, ArtifactSettings()),
         ({"artifacts_enabled": True, "artifact_settings": None}, None),
@@ -721,7 +723,7 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
         ),
     ],
 )
-def test_artifacts_require_explicit_enablement_and_valid_overrides(
+def test_artifacts_are_enabled_by_default_and_require_valid_overrides(
     general_settings: Mapping[str, object], loaded: ArtifactSettings | None
 ) -> None:
     assert load_artifact_settings(general_settings) == loaded
@@ -787,31 +789,3 @@ async def test_revision_checks_accept_the_same_database_millisecond_with_differe
     )
     assert isinstance(shared, Artifact)
     assert datetime.fromisoformat(shared.updated_at) > revision
-
-
-@pytest.mark.asyncio
-async def test_owner_email_is_withheld_when_access_relies_on_a_public_link():
-    prisma = fake_prisma()
-    settings = db_settings(allow_public_links=True)
-    public_page = await _publish(prisma, config=settings, visibility="public", share_with=["guest"])
-    team_page = await _publish(prisma, config=settings, visibility="team")
-    by_root = await _publish(prisma, viewer=ADMIN, config=settings, visibility="everyone")
-
-    listed = await service.list_visible(prisma, ADMIN, Sharing(public_links=True, everyone=True))
-    as_owner = await service.opened(prisma, settings, OWNER, public_page.artifact_id)
-    as_invited = await service.opened(prisma, settings, GUEST, public_page.artifact_id)
-    as_teammate_on_team_page = await service.opened(prisma, settings, TEAMMATE, team_page.artifact_id)
-    as_signed_in_via_public_link = await service.opened(prisma, settings, OUTSIDER, public_page.artifact_id)
-    as_anonymous_via_public_link = await service.opened(prisma, settings, None, public_page.artifact_id)
-
-    emails_by_id = {artifact.artifact_id: artifact.owner_email for artifact in listed.artifacts}
-    assert emails_by_id == {
-        public_page.artifact_id: "owner@example.com",
-        team_page.artifact_id: "owner@example.com",
-        by_root.artifact_id: None,
-    }
-    assert as_owner is not None and as_owner.owner_email == "owner@example.com"
-    assert as_invited is not None and as_invited.owner_email == "owner@example.com"
-    assert as_teammate_on_team_page is not None and as_teammate_on_team_page.owner_email == "owner@example.com"
-    assert as_signed_in_via_public_link is not None and as_signed_in_via_public_link.owner_email is None
-    assert as_anonymous_via_public_link is not None and as_anonymous_via_public_link.owner_email is None

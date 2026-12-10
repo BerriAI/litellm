@@ -22,7 +22,7 @@ const OWNED = {
   visibility: "private",
   shared_with: [{ user_id: "u-ana", user_email: "ana@example.com" }],
   owner_user_id: "u1",
-  owner_email: "owner@example.com",
+  owner_user_email: "owner@example.com",
   team_id: "team-a",
   updated_at: "2026-12-01T00:00:00+00:00",
   can_edit: true,
@@ -32,7 +32,7 @@ const SHARED = {
   artifact_id: "art-2",
   title: "Roadmap",
   owner_user_id: "u2",
-  owner_email: null,
+  owner_user_email: null,
   can_edit: false,
   shared_with: [],
 };
