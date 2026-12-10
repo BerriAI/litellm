@@ -73,7 +73,7 @@ export function WorkspaceLauncher({
             {t(workspace ? "workspaces.launcher.resume" : "workspaces.launcher.start")}
           </Button>
           <Button variant="outline" onClick={onRepositoryAccess}>
-            {t("workspaces.bar.repositoryAccess")}
+            {t("workspaces.panel.repositoryAccess")}
           </Button>
         </div>
         <p className="mt-8 text-xs leading-5 text-muted-foreground">{t("workspaces.disclaimer")}</p>

@@ -44,7 +44,7 @@ export function AllWorkspacesTable({ workspaces, busy, onAction }: AllWorkspaces
       <TableHeader>
         <TableRow>
           <TableHead>{t("workspaces.admin.developer")}</TableHead>
-          <TableHead>{t("workspaces.bar.team")}</TableHead>
+          <TableHead>{t("workspaces.panel.team")}</TableHead>
           <TableHead>{t("workspaces.admin.state")}</TableHead>
           <TableHead className={NUMERIC_CELL_CLASS}>{t("workspaces.admin.sessions")}</TableHead>
           <TableHead className={NUMERIC_CELL_CLASS}>{t("workspaces.admin.spend")}</TableHead>
@@ -82,7 +82,7 @@ export function AllWorkspacesTable({ workspaces, busy, onAction }: AllWorkspaces
                       aria-label={t("workspaces.admin.stopFor", { developer })}
                       onClick={() => onAction(workspace.id, "stop")}
                     >
-                      {t("workspaces.bar.stop")}
+                      {t("workspaces.panel.stop")}
                     </Button>
                   )}
                   {workspace.state === "user_removed" && (
