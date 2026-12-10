@@ -485,11 +485,10 @@ MCP_TOOLS_HEADER_NAME: Final = "x-mcp-tools"
 def parse_mcp_tools_header(raw_headers: Mapping[str, str] | None) -> tuple[str, ...] | None:
     if not raw_headers:
         return None
-    header_value: str | None = None
-    for key, value in raw_headers.items():
-        if key.lower() == MCP_TOOLS_HEADER_NAME:
-            header_value = value
-            break
+    header_value: Final = next(
+        (value for key, value in raw_headers.items() if key.lower() == MCP_TOOLS_HEADER_NAME),
+        None,
+    )
     if header_value is None:
         return None
     tools: Final = tuple(name.strip() for name in header_value.split(",") if name.strip())

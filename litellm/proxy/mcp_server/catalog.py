@@ -1022,15 +1022,16 @@ async def get_filtered_server_tools(
         )
 
         requested_tools: Final = parse_mcp_tools_header(raw_headers)
-        if requested_tools is not None:
-            filtered_tools = [
-                tool for tool in filtered_tools if tool_matches_requested_allowlist(tool.name, requested_tools, server)
-            ]
+        scoped_tools: Final = (
+            [tool for tool in filtered_tools if tool_matches_requested_allowlist(tool.name, requested_tools, server)]
+            if requested_tools is not None
+            else filtered_tools
+        )
 
         record: Final = partial(
             global_mcp_server_manager.record_listed_tools,
             server,
-            [tool.model_copy(update={"name": strip_known_server_prefix(tool.name, server)}) for tool in filtered_tools],
+            [tool.model_copy(update={"name": strip_known_server_prefix(tool.name, server)}) for tool in scoped_tools],
             ListedToolsCaller(
                 user_api_key_auth=user_api_key_auth,
                 mcp_auth_header=catalog_auth_header,
@@ -1049,17 +1050,17 @@ async def get_filtered_server_tools(
         if mcp_proxy_mode:
             from litellm.proxy.mcp_server.tool_search import with_mcp_proxy_identity
 
-            filtered_tools = [with_mcp_proxy_identity(tool, server.server_id) for tool in filtered_tools]
+            final_tools: Final = [with_mcp_proxy_identity(tool, server.server_id) for tool in scoped_tools]
         else:
-            filtered_tools = apply_display_name_overrides(filtered_tools, server)
+            final_tools = apply_display_name_overrides(scoped_tools, server)
 
         verbose_logger.debug(
             "Successfully fetched %s tools from server %s, %s after filtering",
             len(tools),
             server.name,
-            len(filtered_tools),
+            len(final_tools),
         )
-        return page.model_copy(update={"tools": filtered_tools}), ServerListOk(tool_count=len(filtered_tools))
+        return page.model_copy(update={"tools": final_tools}), ServerListOk(tool_count=len(final_tools))
     except MCPUpstreamAuthError as e:
         # Absorbed so peers keep their tools; a raise here would reach the client as a JSON-RPC error, not a 401
         verbose_logger.debug("MCP list_tools: omitting %s; it needs upstream auth", server.name)

@@ -3613,20 +3613,22 @@ def _build_toolset_protected_resource_response(
     *,
     toolset_name: str,
     use_standard_pattern: bool,
-) -> dict[str, object]:
+) -> JSONResponse:
     request_base_url: Final = get_request_base_url(request)
     resource_path: Final = f"/mcp/toolset/{toolset_name}" if use_standard_pattern else f"/toolset/{toolset_name}/mcp"
-    return {
-        "authorization_servers": [f"{request_base_url}/mcp"],
-        "resource": f"{request_base_url}{resource_path}",
-    }
+    return JSONResponse(
+        content={
+            "authorization_servers": [f"{request_base_url}/mcp"],
+            "resource": f"{request_base_url}{resource_path}",
+        }
+    )
 
 
 @router.get(
     f"/.well-known/oauth-protected-resource{well_known_root_suffix()}/mcp/toolset/{{toolset_name}}",
     include_in_schema=False,
 )
-async def oauth_protected_resource_toolset_standard(request: Request, toolset_name: str) -> dict[str, object]:
+async def oauth_protected_resource_toolset_standard(request: Request, toolset_name: str) -> JSONResponse:
     return _build_toolset_protected_resource_response(
         request,
         toolset_name=toolset_name,
@@ -3638,7 +3640,7 @@ async def oauth_protected_resource_toolset_standard(request: Request, toolset_na
     f"/.well-known/oauth-protected-resource{well_known_root_suffix()}/toolset/{{toolset_name}}/mcp",
     include_in_schema=False,
 )
-async def oauth_protected_resource_toolset_legacy(request: Request, toolset_name: str) -> dict[str, object]:
+async def oauth_protected_resource_toolset_legacy(request: Request, toolset_name: str) -> JSONResponse:
     return _build_toolset_protected_resource_response(
         request,
         toolset_name=toolset_name,
