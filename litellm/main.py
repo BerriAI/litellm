@@ -7294,7 +7294,9 @@ def completion_with_retries(*args: object, **kwargs):
     try:
         import tenacity
     except Exception as e:
-        raise Exception(f"tenacity import failed please run `pip install tenacity`. Error{e}")
+        raise ImportError(
+            f"tenacity import failed please run `pip install tenacity`. Error{e}", name="tenacity"
+        ) from e
 
     num_retries: Final = kwargs.pop("num_retries", 3)
     # reset retries in .completion()
@@ -7328,7 +7330,9 @@ async def acompletion_with_retries(*args: object, **kwargs):
     try:
         import tenacity
     except Exception as e:
-        raise Exception(f"tenacity import failed please run `pip install tenacity`. Error{e}")
+        raise ImportError(
+            f"tenacity import failed please run `pip install tenacity`. Error{e}", name="tenacity"
+        ) from e
 
     num_retries: Final = kwargs.pop("num_retries", 3)
     kwargs["max_retries"] = 0
@@ -7360,7 +7364,9 @@ def responses_with_retries(*args: object, **kwargs):
     try:
         import tenacity
     except Exception as e:
-        raise Exception(f"tenacity import failed please run `pip install tenacity`. Error{e}")
+        raise ImportError(
+            f"tenacity import failed please run `pip install tenacity`. Error{e}", name="tenacity"
+        ) from e
 
     from litellm.responses.dispatch import responses
 
@@ -7395,7 +7401,9 @@ async def aresponses_with_retries(*args: object, **kwargs):
     try:
         import tenacity
     except Exception as e:
-        raise Exception(f"tenacity import failed please run `pip install tenacity`. Error{e}")
+        raise ImportError(
+            f"tenacity import failed please run `pip install tenacity`. Error{e}", name="tenacity"
+        ) from e
 
     from litellm.responses.dispatch import aresponses
 

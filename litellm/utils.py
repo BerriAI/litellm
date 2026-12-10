@@ -2530,6 +2530,10 @@ def _is_litellm_router_call(kwargs: Mapping[str, object]) -> bool:
     return any(isinstance(bucket, Mapping) and "model_group" in bucket for bucket in metadata_buckets)
 
 
+def _is_missing_retry_dependency(error: ImportError) -> bool:
+    return error.name == "tenacity"
+
+
 def clamp_max_tokens(
     model: object,
     args: tuple[object, ...],
@@ -2827,7 +2831,12 @@ def client(original_function):
                         or isinstance(e, openai.APIConnectionError)
                     ):
                         kwargs["num_retries"] = num_retries
-                        return litellm.completion_with_retries(*args, **kwargs)
+                        try:
+                            return litellm.completion_with_retries(*args, **kwargs)
+                        except ImportError as retry_error:
+                            if not _is_missing_retry_dependency(retry_error):
+                                raise
+                            verbose_logger.warning("Skipping num_retries, %s", retry_error)
                 elif (
                     isinstance(e, litellm.exceptions.ContextWindowExceededError)
                     and context_window_fallback_dict
@@ -2866,7 +2875,12 @@ def client(original_function):
                         or isinstance(e, openai.APIConnectionError)
                     ):
                         kwargs["num_retries"] = num_retries
-                        return litellm.responses_with_retries(*args, **kwargs)
+                        try:
+                            return litellm.responses_with_retries(*args, **kwargs)
+                        except ImportError as retry_error:
+                            if not _is_missing_retry_dependency(retry_error):
+                                raise
+                            verbose_logger.warning("Skipping num_retries, %s", retry_error)
             traceback_exception: Final = traceback.format_exc()
             end_time = datetime.datetime.now()
 

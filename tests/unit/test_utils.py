@@ -12994,6 +12994,38 @@ async def test_responses_retry_on_auth_error(sync_mode, respx_mock: respx.MockRo
             assert mock_retry.call_args.kwargs.get("num_retries") == num_retries
 
 
+@pytest.mark.parametrize("route", ["chat/completions", "responses"])
+def test_sync_num_retries_without_tenacity_raises_the_provider_error(monkeypatch, route):
+    import builtins
+
+    original_import: Final = builtins.__import__
+
+    def import_without_tenacity(name, *args, **kwargs):
+        if name == "tenacity":
+            raise ModuleNotFoundError(name="tenacity")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_tenacity)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    arguments: Final = dict(
+        model="openai/test-model",
+        api_key="test-key",
+        api_base="https://openai-test.invalid/v1",
+        num_retries=1,
+    )
+    with respx.mock as upstream:
+        upstream.post(f"https://openai-test.invalid/v1/{route}").respond(
+            500, json={"error": {"message": "provider exploded", "type": "server_error"}}
+        )
+        with pytest.raises(litellm.InternalServerError, match="provider exploded") as exc_info:
+            if route == "responses":
+                litellm.responses(input="ping", **arguments)
+            else:
+                litellm.completion(messages=[{"role": "user", "content": "ping"}], **arguments)
+    assert exc_info.value.status_code == 500
+
+
 @respx.mock
 def test_pre_call_rules_see_messages_passed_positionally(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(litellm, "pre_call_rules", [lambda text: "forbidden" not in text])
