@@ -5344,6 +5344,7 @@ async def test_a_held_sync_log_still_reaches_sync_callbacks_once_the_logging_exe
     from concurrent.futures import ThreadPoolExecutor
 
     delivered: Final[queue.Queue[Mapping[str, object]]] = queue.Queue()
+    async_logs: Final[queue.Queue[tuple[str, Mapping[str, object]]]] = queue.Queue()
 
     class ReadsBeforeMasking(CustomLogger):
         def reads_messages_before_masking(self, call_type: str) -> bool:
@@ -5358,10 +5359,21 @@ async def test_a_held_sync_log_still_reaches_sync_callbacks_once_the_logging_exe
             payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
             return {**kwargs, "standard_logging_object": {**payload, "trace_id": "prepared"}}, result
 
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
+            metadata: Final = TypeAdapter(dict[str, object]).validate_python(payload["metadata"])
+            async_logs.put_nowait((trace_id_var.get(), metadata))
+
     class SyncOnlyLogger(CustomLogger):
         def log_success_event(
             self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
         ) -> None:
+            payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
+            metadata: Final = payload["metadata"]
+            assert isinstance(metadata, dict)
+            metadata["written_by_sync_logger"] = True  # mutable-ok: a sync logger editing its payload in place
             delivered.put_nowait(kwargs)
 
     stopped: Final = ThreadPoolExecutor(max_workers=1)
@@ -5384,12 +5396,19 @@ async def test_a_held_sync_log_still_reaches_sync_callbacks_once_the_logging_exe
         choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}]
     )
 
-    logging_obj.handle_sync_success_callbacks_for_async_calls(result=response, start_time=start, end_time=start)
-    await logging_obj.async_success_handler(result=response, start_time=start, end_time=start)
+    request_trace: Final = trace_id_var.set("the-request")
+    try:
+        logging_obj.handle_sync_success_callbacks_for_async_calls(result=response, start_time=start, end_time=start)
+        await logging_obj.async_success_handler(result=response, start_time=start, end_time=start)
+    finally:
+        trace_id_var.reset(request_trace)
 
     logged: Final = TypeAdapter(dict[str, object]).validate_python(delivered.get_nowait()["standard_logging_object"])
     assert logged["trace_id"] == "prepared"
     assert delivered.empty()
+    trace_seen_by_async_log, async_metadata = async_logs.get_nowait()
+    assert trace_seen_by_async_log == "the-request"
+    assert "written_by_sync_logger" not in async_metadata
 
 
 _EXITS_RIGHT_AFTER_ACOMPLETION: Final = """

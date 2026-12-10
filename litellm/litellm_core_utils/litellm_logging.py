@@ -17,7 +17,7 @@ import traceback
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from datetime import datetime as dt_object
 from enum import Enum
@@ -5573,9 +5573,12 @@ class Logging(LiteLLMLoggingBaseClass):
             ),
         )
         if not self.stream:
-            self.handle_sync_success_callbacks_for_async_calls(
-                result=result, start_time=start_time, end_time=end_time, cache_hit=cache_hit
-            )
+            try:
+                self.handle_sync_success_callbacks_for_async_calls(
+                    result=result, start_time=start_time, end_time=end_time, cache_hit=cache_hit
+                )
+            except RuntimeError:
+                verbose_logger.exception("Could not schedule synchronous success callbacks")
         await flush_post_call_redis_batches()
 
     def _async_logging_hook_start(
@@ -6391,7 +6394,16 @@ class Logging(LiteLLMLoggingBaseClass):
         if self._sync_success_waits_for_async_log_prepare():
             self._held_sync_success = (result, start_time, end_time, cache_hit)
             return
-        self._submit_sync_success_for_async_call(result, start_time, end_time, cache_hit)
+        if not self.claim_sync_success_log():
+            return
+        executor.submit(
+            self.success_handler,
+            result,
+            start_time,
+            end_time,
+            cache_hit,
+            for_async_request=True,
+        )
 
     def _sync_success_waits_for_async_log_prepare(self) -> bool:
         async_callbacks: Final = self.get_combined_callback_list(
@@ -6406,22 +6418,22 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def release_held_sync_success(self) -> None:
         held: Final = self._held_sync_success
-        if held is None:
-            return
         self._held_sync_success = None
-        prepared_payload: Final[StandardLoggingPayload | None] = self.model_call_details.get("standard_logging_object")
-        self._submit_sync_success_for_async_call(*held, standard_logging_object=prepared_payload)
+        if held is None or not self.claim_sync_success_log():
+            return
+        prepared_payload: Final[StandardLoggingPayload | None] = copy.deepcopy(
+            self.model_call_details.get("standard_logging_object")
+        )
+        self._submit_held_sync_success(*held, standard_logging_object=prepared_payload)
 
-    def _submit_sync_success_for_async_call(
+    def _submit_held_sync_success(
         self,
         result: object,
         start_time: datetime.datetime,
         end_time: datetime.datetime,
         cache_hit: bool | None,
-        standard_logging_object: StandardLoggingPayload | None = None,
+        standard_logging_object: StandardLoggingPayload | None,
     ) -> None:
-        if not self.claim_sync_success_log():
-            return
         try:
             executor.submit(
                 self.success_handler,
@@ -6433,7 +6445,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 standard_logging_object=standard_logging_object,
             )
         except RuntimeError:
-            self.success_handler(
+            copy_context().run(
+                self.success_handler,
                 result,
                 start_time,
                 end_time,
