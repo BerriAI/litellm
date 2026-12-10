@@ -520,7 +520,7 @@ def test_autorouter_assignment_only_adds_to_restricted_allowlists(entity_type: s
     assert http.post(action, json={"autorouter_model": "efficient"}).status_code == 409
     target: Final = database.entity_table(entity_type).rows["target"].model_dump()
     assert target["models"] == ((*models, "efficient") if models == ("original-model",) else models)
-    assert target["max_budget"] == 10
+    assert result.json()["current_max_budget"] == 10
 
 
 @pytest.mark.parametrize("blocked", (True, False))
