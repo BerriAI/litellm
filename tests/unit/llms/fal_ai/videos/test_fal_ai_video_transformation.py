@@ -939,16 +939,16 @@ class TestFalAIVideoTransformation:
 
     @pytest.mark.parametrize(("resolution", "tier"), [("1440p", "2k"), ("2160p", "4k"), ("1080p", "1080p")])
     def test_fal_resolution_names_bill_the_matching_cost_map_tier(self, resolution: str, tier: str) -> None:
-        response = Mock(spec=httpx.Response)
+        response: Final = Mock(spec=httpx.Response)
         response.json.return_value = {"request_id": "abc"}
-        row = {
+        row: Final = {
             "output_cost_per_second": 1.0,
             "output_cost_per_second_1080p": 2.0,
             "output_cost_per_second_2k": 3.0,
             "output_cost_per_second_4k": 4.0,
         }
 
-        video = self.config.transform_video_create_response(
+        video: Final = self.config.transform_video_create_response(
             model=MODEL,
             raw_response=response,
             logging_obj=self.logging_obj,
@@ -958,7 +958,7 @@ class TestFalAIVideoTransformation:
 
         assert video.size == resolution
         assert video.usage is not None
-        billed = video_generation_cost(
+        billed: Final = video_generation_cost(
             MODEL,
             5,
             "fal_ai",
