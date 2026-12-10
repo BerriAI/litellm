@@ -2559,3 +2559,40 @@ async def test_lakera_masks_separated_commentary_and_preserves_answer(post_call:
         ]
     finally:
         await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_lakera_post_call_scans_a_history_with_a_note_and_a_tool_result() -> None:
+    import json
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    guardrail: Final = LakeraAIGuardrail(
+        api_key="test", api_base="https://lakera.example", event_hook="post_call", default_on=True
+    )
+    moderation: Final = httpx.Response(200, json={"flagged": False, "payload": [], "breakdown": []})
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(lambda _request: moderation))
+    guardrail.async_handler = handler
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+    data: Final = {
+        "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello", "provider_specific_fields": {"commentary": "Greet first."}},
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"},
+        ]
+    }
+    try:
+        result: Final = await guardrail.async_post_call_success_hook(
+            data=data,
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=ModelResponse(choices=[{"message": {"role": "assistant", "content": "It is sunny."}}]),
+        )
+        assert isinstance(result, ModelResponse)
+        assert result.choices[0].message.content == "It is sunny."
+        sent: Final = json.loads(moderation.request.content)["messages"]
+        assert {"role": "assistant", "content": "Greet first.\n\nHello"} in sent
+        assert sent[-1] == {"role": "assistant", "content": "It is sunny."}
+    finally:
+        await handler.close()

@@ -23,6 +23,7 @@ from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCoun
 from litellm.llms.anthropic.count_tokens.transformation import (
     COUNT_TOKEN_OPTION_NAMES,
     AnthropicCountTokensConfig,
+    anthropic_count_fields,
     without_dropped_paths,
 )
 from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
@@ -634,6 +635,31 @@ def test_count_drops_the_provider_specific_fields_litellm_puts_on_a_returned_blo
     counted: Final = count_config.transform_request_to_count_tokens(model=model, messages=_GEMINI_TOOL_TURN)
 
     assert counted["messages"] == _GEMINI_TOOL_TURN_AS_SENT
+
+
+@pytest.mark.asyncio
+async def test_count_includes_the_note_an_assistant_turn_sends_back() -> None:
+    counted: Final = await anthropic_count_fields(
+        "claude-opus-5-5",
+        [
+            {"role": "user", "content": "Weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": '{"city": "Paris"}',
+                "provider_specific_fields": {"commentary": "Let me check."},
+            },
+            {"role": "user", "content": "Thanks"},
+        ],
+        None,
+        None,
+        "openai",
+        AnthropicConfig(),
+    )
+
+    assert counted.messages[1] == {
+        "role": "assistant",
+        "content": [{"type": "text", "text": 'Let me check.\n\n{"city": "Paris"}'}],
+    }
 
 
 @pytest.mark.asyncio

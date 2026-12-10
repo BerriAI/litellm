@@ -1114,6 +1114,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             # Unknown choice type, skip processing
             return
 
+        if (commentary := message_commentary(choice_payload(choice))) is not None:
+            texts_to_check.append(commentary)
+            text_task_mappings.append((choice_idx, _COMMENTARY_CONTENT_POSITION))
+
         # Process content if it exists
         if content and isinstance(content, str):
             # Simple string content
@@ -1141,10 +1145,6 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         if refusal is not None:
             texts_to_check.append(refusal)
             text_task_mappings.append((choice_idx, _REFUSAL_CONTENT_POSITION))
-
-        if (commentary := message_commentary(choice_payload(choice))) is not None:
-            texts_to_check.append(commentary)
-            text_task_mappings.append((choice_idx, _COMMENTARY_CONTENT_POSITION))
 
         # Process tool calls if they exist
         if tool_calls is not None and isinstance(tool_calls, list):

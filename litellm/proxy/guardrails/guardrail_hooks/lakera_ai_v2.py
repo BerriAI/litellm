@@ -15,12 +15,12 @@ from litellm.integrations.custom_guardrail import (
     DEFAULT_ADVISORY_MESSAGE,
     CustomGuardrail,
 )
+from litellm.litellm_core_utils.prompt_templates.common_utils import messages_with_commentary_in_content
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
     filter_messages_by_skip_flags,
     merge_guardrailed_scoped_messages,
-    message_commentary,
     message_text_fields,
     write_message_commentary,
 )
@@ -51,7 +51,6 @@ if TYPE_CHECKING:
 _DECODED_JSON: Final = TypeAdapter(object)
 _RESPONSE_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _MASKED_TEXT: Final = TypeAdapter(str)
-_CHAT_MESSAGES: Final = TypeAdapter(list[AllMessageValues])
 
 _DETECTOR_CATEGORY_PHRASES: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -784,11 +783,7 @@ class LakeraAIGuardrail(CustomGuardrail):
 
         messages_or_none: Final[list[AllMessageValues] | None] = data.get("messages")
         original_messages, _ = self._filter_skipped_messages(
-            _CHAT_MESSAGES.validate_python(
-                build_inspection_messages({"messages": messages_or_none or []}, include_commentary=True)
-            )
-            if any(message_commentary(message) for message in messages_or_none or [])
-            else messages_or_none or []
+            messages_with_commentary_in_content(messages_or_none or [])
         )
 
         # Extract assistant messages from the response, keeping only role/content.
