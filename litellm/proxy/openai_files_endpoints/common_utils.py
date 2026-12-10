@@ -2180,6 +2180,27 @@ async def model_encoded_id_batch_was_created_as(
     return next((row.request_id for row in create_rows), None)
 
 
+async def keep_batch_create_receipt(batch_id: str, prisma_client: "PrismaClient | None") -> None:
+    if prisma_client is None:
+        return
+    created_at: Final = datetime.now(timezone.utc)
+    try:
+        await SpendLogsRepository(prisma_client).table.create_many(
+            data=[
+                {
+                    "request_id": batch_id,
+                    "call_type": CallTypes.acreate_batch.value,
+                    "status": "success",
+                    "startTime": created_at,
+                    "endTime": created_at,
+                }
+            ],
+            skip_duplicates=True,
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; without the receipt a raw read prices the batch at the published rate
+        verbose_proxy_logger.warning("Could not keep the create receipt of batch %s: %s", batch_id, e)
+
+
 class _CostRowBreakdown(BaseModel):
     model_config = ConfigDict(frozen=True)
 

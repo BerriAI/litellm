@@ -16,6 +16,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
+    BATCH_COST_SETTLED_UNDER_METADATA_KEY,
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
     CLI_SESSION_KEY_PREFIX,
@@ -49,6 +50,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_litellm_metadata_from_kwargs,
     loads_json_object,
 )
+from litellm.litellm_core_utils.file_id_codec import get_original_file_id
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.internal_call_metadata import (
     BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
@@ -430,6 +432,13 @@ def _cost_row_request_id_suffix(call_type: str, metadata: Mapping[str, object], 
     return ""
 
 
+def _batch_id_its_reads_settle_under(call_type: str, resolved_id: str, metadata: Mapping[str, object]) -> str:
+    settled_under: Final = metadata.get(BATCH_COST_SETTLED_UNDER_METADATA_KEY)
+    if call_type != CallTypes.aretrieve_batch.value or not isinstance(settled_under, str):
+        return resolved_id
+    return settled_under if get_original_file_id(settled_under) == resolved_id else resolved_id
+
+
 def get_spend_logs_id(
     call_type: str,
     response_obj: Mapping[str, object],
@@ -454,7 +463,8 @@ def get_spend_logs_id(
     call_id: Final = kwargs.get("litellm_call_id")
     if pays_only_its_guardrail(call_type, kwargs, response_cost) and isinstance(call_id, str) and call_id:
         return f"{call_id}{JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX}"
-    return f"{resolved_id}{_cost_row_request_id_suffix(call_type, metadata, kwargs)}"
+    settled_id: Final = _batch_id_its_reads_settle_under(call_type, resolved_id, metadata)
+    return f"{settled_id}{_cost_row_request_id_suffix(call_type, metadata, kwargs)}"
 
 
 _MISSING_ATTRIBUTE: Final = object()

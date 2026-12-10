@@ -20,6 +20,7 @@ from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.batches.main import CancelBatchRequest, RetrieveBatchRequest
 from litellm.constants import (
     BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY,
+    BATCH_COST_SETTLED_UNDER_METADATA_KEY,
     UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes, int_of, iter_items
@@ -78,6 +79,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     get_original_file_id,
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
+    keep_batch_create_receipt,
     managed_batch_counterpart_id,
     model_encoded_id_batch_was_created_as,
     model_names_served_for_provider,
@@ -243,6 +245,12 @@ async def _managed_counterpart_of_read(
     return await model_encoded_id_batch_was_created_as(
         batch_id, model_names_served_for_provider(llm_router, accounting_provider), prisma_client
     )
+
+
+def _batch_cost_row_metadata(managed_counterpart_id: str | None) -> Mapping[str, object]:
+    if managed_counterpart_id is None or decode_model_from_file_id(managed_counterpart_id) is None:
+        return MappingProxyType({})
+    return MappingProxyType({BATCH_COST_SETTLED_UNDER_METADATA_KEY: managed_counterpart_id})
 
 
 def _deployment_of_managed_batch(managed_batch_id: str | None) -> str | None:
@@ -414,9 +422,11 @@ async def create_batch(
     ```
     """
     from litellm.proxy.proxy_server import (
+        disable_spend_logs,
         general_settings,
         general_settings_view,
         llm_router,
+        prisma_client,
         proxy_config,
         proxy_logging_obj,
         version,
@@ -637,6 +647,8 @@ async def create_batch(
                 )
 
                 encode_batch_response_ids(response, model=model_param)
+                if disable_spend_logs:
+                    await keep_batch_create_receipt(response.id, prisma_client)
 
                 verbose_proxy_logger.debug("Created batch using model: %s", model_param)
             else:
@@ -877,8 +889,9 @@ async def retrieve_batch(
             llm_router,
             prisma_client,
         )
-        if accounting_metadata:
-            _litellm_metadata_of(data).update(accounting_metadata)
+        read_metadata: Final = {**accounting_metadata, **_batch_cost_row_metadata(managed_counterpart_id)}
+        if read_metadata:
+            _litellm_metadata_of(data).update(read_metadata)
         if recorded_cost is not None:
             # Set on the logging object, not in request metadata, which every logging callback receives
             litellm_logging_obj.recorded_batch_cost = recorded_cost

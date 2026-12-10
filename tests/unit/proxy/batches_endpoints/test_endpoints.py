@@ -30,6 +30,7 @@ cannot drift without a test failure.
 """
 
 import base64
+import itertools
 import json
 import logging
 from contextlib import ExitStack
@@ -58,9 +59,12 @@ from litellm.constants import (
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
+    model_encoded_id_batch_was_created_as,
 )
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
 from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.batches.main import acreate_batch
 from litellm.proxy.utils import ProxyLogging, handle_exception_on_proxy
@@ -3896,6 +3900,109 @@ async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_priced_by_the_d
     model_info: Final = _provider_call_metadata(retrieve_harness).get("model_info")
     priced_by: Final = model_info.get("id") if isinstance(model_info, Mapping) else None
     assert priced_by == ("bedrock-batch-deployment" if creating_deployment else None)
+
+
+def _cost_row_id_of_read(harness: RetrieveHarness) -> str | None:
+    logged_kwargs: Final = {"litellm_params": {"litellm_metadata": dict(_provider_call_metadata(harness))}}
+    return get_spend_logs_id(
+        CallTypes.aretrieve_batch.value,
+        {"id": harness.litellm_aretrieve.return_value.id},
+        logged_kwargs,
+        get_litellm_metadata_from_kwargs(logged_kwargs),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("managed_batches", "spend_rows", "read_id", "provider", "settled_under"),
+    (
+        pytest.param(
+            (),
+            (_batch_create_row(_BEDROCK_JOB_MODEL_ENCODED_ID),),
+            _BEDROCK_JOB_ARN,
+            "bedrock",
+            _BEDROCK_JOB_MODEL_ENCODED_ID,
+            id="raw_read_of_a_model_encoded_batch",
+        ),
+        pytest.param(
+            (),
+            (_batch_create_row(_BEDROCK_JOB_MODEL_ENCODED_ID),),
+            _BEDROCK_JOB_MODEL_ENCODED_ID,
+            None,
+            _BEDROCK_JOB_MODEL_ENCODED_ID,
+            id="model_encoded_read",
+        ),
+        pytest.param(
+            (_managed_bedrock_job(),), (), _BEDROCK_JOB_ARN, "bedrock", _BEDROCK_JOB_ARN, id="raw_read_of_a_unified_batch"
+        ),
+        pytest.param((), (), _BEDROCK_JOB_ARN, "bedrock", _BEDROCK_JOB_ARN, id="raw_read_of_an_outside_batch"),
+    ),
+)
+async def test_retrieve__every_read_of_a_batch_settles_its_cost_under_one_row(
+    retrieve_harness: RetrieveHarness,
+    managed_batches: tuple[SimpleNamespace, ...],
+    spend_rows: tuple[SimpleNamespace, ...],
+    read_id: str,
+    provider: str | None,
+    settled_under: str,
+):
+    retrieve_harness.router.registry.return_value.all.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id=_BEDROCK_JOB_ARN, status="completed", output_file_id="s3://bucket/out"
+    )
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(
+            proxy_server,
+            "prisma_client",
+            _batch_accounting_db(managed_batches=managed_batches, spend_rows=spend_rows),
+        ),
+    ):
+        await call_retrieve(retrieve_harness, read_id, provider=provider)
+
+    assert _cost_row_id_of_read(retrieve_harness) == f"{settled_under}{BATCH_COST_REQUEST_ID_SUFFIX}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spend_logs_disabled", "found_create"),
+    ((True, _BEDROCK_JOB_MODEL_ENCODED_ID), (False, None)),
+    ids=("spend_logs_off", "spend_logs_on"),
+)
+async def test_create__model_routed_batch_keeps_a_create_record_a_raw_read_finds_while_spend_logs_are_off(
+    harness, spend_logs_disabled: bool, found_create: str | None
+):
+    harness.litellm_acreate.return_value = make_batch(id=_BEDROCK_JOB_ARN)
+    set_body(
+        harness,
+        {
+            "input_file_id": "file-plain",
+            "model": "bedrock-batch",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+        },
+    )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_spendlogs.create_many = AsyncMock()
+    with (
+        patch.object(proxy_server, "prisma_client", prisma_client),
+        patch.object(proxy_server, "disable_spend_logs", spend_logs_disabled),
+    ):
+        await call_create(harness)
+
+    kept_rows: Final = tuple(
+        SimpleNamespace(**row)
+        for row in itertools.chain.from_iterable(
+            call.kwargs["data"] for call in prisma_client.db.litellm_spendlogs.create_many.await_args_list
+        )
+    )
+    assert (
+        await model_encoded_id_batch_was_created_as(
+            _BEDROCK_JOB_ARN, ("bedrock-batch",), _batch_accounting_db(spend_rows=kept_rows)
+        )
+        == found_create
+    )
 
 
 @pytest.mark.asyncio

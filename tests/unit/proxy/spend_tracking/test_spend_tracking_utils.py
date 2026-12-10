@@ -19,6 +19,7 @@ import litellm
 import litellm.constants as litellm_constants
 import litellm.proxy.spend_tracking.spend_tracking_utils as spend_tracking_utils
 from litellm.constants import (
+    BATCH_COST_SETTLED_UNDER_METADATA_KEY,
     KUBERNETES_POD_ROUTING_KEY,
     LITELLM_TRUNCATED_PAYLOAD_FIELD,
     LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE,
@@ -44,6 +45,7 @@ from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsMetadataFields, SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
+from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
 from litellm.types.passthrough_endpoints.pass_through_endpoints import PassthroughStandardLoggingPayload
@@ -6103,6 +6105,28 @@ def test_get_spend_logs_id_prefers_the_response_id_for_batch_and_file_calls(call
     keys off that rather than the per-call id."""
     expected = "batch_abc123_batch_cost" if call_type == "aretrieve_batch" else "batch_abc123"
     assert get_spend_logs_id(call_type, {"id": "batch_abc123"}, {"litellm_call_id": "call-id-1"}) == expected
+
+
+PROXY_ID_OF_RAW_JOB: Final = encode_file_id_with_model("raw-job-id", "bedrock-batch", id_type="batch")
+
+
+@pytest.mark.parametrize(
+    ("call_type", "response_obj", "standard_logging_id", "expected"),
+    [
+        ("aretrieve_batch", {"id": "raw-job-id"}, None, f"{PROXY_ID_OF_RAW_JOB}_batch_cost"),
+        ("aretrieve_batch", dict(REDACTED_RESPONSE_PLACEHOLDER), "raw-job-id", f"{PROXY_ID_OF_RAW_JOB}_batch_cost"),
+        ("aretrieve_batch", {}, "call-id-1", "call-id-1_batch_cost"),
+        ("aretrieve_batch", {"id": "other-job-id"}, None, "other-job-id_batch_cost"),
+        ("acompletion", {"id": "raw-job-id"}, None, "raw-job-id"),
+    ],
+    ids=["batch_read", "redacted_batch_read", "failed_batch_read", "read_of_another_batch", "completion"],
+)
+def test_get_spend_logs_id_settles_a_raw_batch_read_under_the_proxy_id_of_that_batch(
+    call_type, response_obj, standard_logging_id, expected
+):
+    kwargs = {"litellm_call_id": "call-id-1", "standard_logging_object": {"id": standard_logging_id}}
+    metadata = {BATCH_COST_SETTLED_UNDER_METADATA_KEY: PROXY_ID_OF_RAW_JOB}
+    assert get_spend_logs_id(call_type, response_obj, kwargs, metadata) == expected
 
 
 @pytest.mark.parametrize(
