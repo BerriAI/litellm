@@ -59,7 +59,7 @@ from mcp.types import (
     ResourceTemplate,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field, SecretStr, StrictStr, TypeAdapter, ValidationError
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field, JsonValue, SecretStr, StrictStr, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, Self, assert_never
 
 import litellm
@@ -109,6 +109,12 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, verify_profile_token
+from litellm.proxy.mcp_server.auth_profiles import (
+    InvalidAuthProfiles,
+    parse_auth_profiles,
+    profile_credentials_error,
+    profile_host_error,
+)
 from litellm.proxy.mcp_server.catalog import _configuration_identity, _DiscoveryCache, _DiscoveryKey
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.elicitation_handler import (
@@ -253,6 +259,7 @@ from litellm.types.mcp import (
     MCPUpstreamProtocol,
     without_header,
 )
+from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 from litellm.types.mcp_server.mcp_server_manager import (
     MAX_TOOLS_LIST_CACHE_TTL_SECONDS,
     MCPInfo,
@@ -439,6 +446,7 @@ class MCPServerConfig(TypedDict, total=False):
     alias: str
     description: str
     mcp_info: MCPInfo
+    additional_auth: ReadOnly[Sequence[Mapping[str, JsonValue]]]
     url: str
     spec_path: str
     transport: MCPTransportType
@@ -701,6 +709,49 @@ def _validate_config_server_names(mcp_servers_config: Mapping[str, MCPServerConf
     """
     for server_name in mcp_servers_config:
         validate_mcp_server_name(server_name)
+
+
+def _validated_config_auth_profiles(
+    mcp_servers_config: Mapping[str, MCPServerConfig],
+) -> Mapping[str, tuple[MCPAuthProfile, ...]]:
+    return MappingProxyType(
+        {
+            server_name: _config_auth_profiles(server_name, server_config)
+            for server_name, server_config in mcp_servers_config.items()
+            if server_config.get("additional_auth") is not None
+        }
+    )
+
+
+def _config_profile_refusal(
+    server_name: str, server_config: MCPServerConfig, profiles: tuple[MCPAuthProfile, ...]
+) -> InvalidAuthProfiles | None:
+    if _pinned_config_server_id(server_config.get("server_id"), server_name) is None:
+        return InvalidAuthProfiles(
+            "additional_auth requires a pinned server_id, because grants name the server by id "
+            "and an unpinned id changes when the server is edited."
+        )
+    return profile_host_error(
+        server_name,
+        transport=server_config.get("transport"),
+        is_byok=False,
+        spec_path=server_config.get("spec_path"),
+    ) or profile_credentials_error(server_name, profiles)
+
+
+def _invalid_config(server_name: str, refusal: InvalidAuthProfiles) -> ValueError:
+    return ValueError(f"Invalid config for MCP server '{server_name}': {refusal.message}")
+
+
+def _config_auth_profiles(server_name: str, server_config: MCPServerConfig) -> tuple[MCPAuthProfile, ...]:
+    profiles: Final = parse_auth_profiles(server_name, server_config.get("additional_auth"))
+    if isinstance(profiles, InvalidAuthProfiles):
+        raise _invalid_config(server_name, profiles)
+    if profiles:
+        refusal: Final = _config_profile_refusal(server_name, server_config, profiles)
+        if refusal is not None:
+            raise _invalid_config(server_name, refusal)
+    return profiles
 
 
 def _config_identifier_owners(
@@ -1765,6 +1816,7 @@ _REGISTRY_DUMP_SECRET_FIELDS: Final = frozenset(
         "id_jag_resource_client_secret",
         "aws_secret_access_key",
         "aws_session_token",
+        "additional_auth",
     }
 )
 
@@ -2865,6 +2917,8 @@ class MCPServerManager:
             mcp_servers_config: Dictionary of MCP server configurations
             mcp_aliases: Optional dictionary mapping aliases to server names from litellm_settings
         """
+        _validate_config_server_names(mcp_servers_config)
+        config_auth_profiles: Final = _validated_config_auth_profiles(mcp_servers_config)
         verbose_logger.debug("Loading MCP Servers from config-----")
         self._upstream_initialize_instructions_by_server_id.clear()
         self._upstream_initialize_instructions_probed_at.clear()
@@ -2874,7 +2928,6 @@ class MCPServerManager:
         # server_id -> the config server_name that claimed it, so a pinned id cannot silently
         # overwrite another server's entry in self.config_mcp_servers.
         assigned_server_ids: MutableMapping[str, str] = {}  # mutable-ok: per-load collision index
-        _validate_config_server_names(mcp_servers_config)
         identifier_owners: Final = _config_identifier_owners(mcp_servers_config, mcp_aliases)
 
         for server_name, raw_server_config in mcp_servers_config.items():
@@ -3176,6 +3229,7 @@ class MCPServerManager:
                 rpm=server_config.get("rpm", None),
                 token_validation=server_config.get("token_validation", None),
                 oauth_identity_binding=server_config.get("oauth_identity_binding", None),
+                additional_auth=config_auth_profiles.get(server_name) or None,
             )
             self.assign_unique_short_prefix(new_server)
             _warn_overlapping_tool_policies(new_server)
