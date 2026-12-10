@@ -29,6 +29,7 @@ from litellm.proxy.db.daily_spend_bulk_upsert import (
     merge_by_conflict_key,
 )
 from litellm.proxy.db.db_span import db_span
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.spend_tracking.baseline_accounting import (
     BaselineEstimate,
@@ -417,7 +418,11 @@ async def _publish(db: SupportsRawQueries, changes: Sequence[_Change]) -> None:
             for target in change.daily.targets
             if target.entity == entity
         ):
-            statement, values = build_bulk_upsert(table, merge_by_conflict_key(table, adjustments))
+            statement, values = build_bulk_upsert(
+                table,
+                merge_by_conflict_key(table, adjustments),
+                destructive_migration_runner.defaulted_key_columns(table.name),
+            )
             await db.execute_raw(statement, *values)
     await db.execute_raw(_UPDATE_PUBLICATIONS, serialized)
 

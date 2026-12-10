@@ -181,10 +181,14 @@ class _FakeBatch:
     def __init__(self, table):
         self._table = table
         self._queued = []
+        self.created = []
         self.litellm_dailyteamspend = self
 
     def upsert(self, where, data):
         self._queued.append((where, data))
+
+    def create(self, data):
+        self.created.append(data)
 
     def delete_many(self, where):
         self._queued.append((where, None))
@@ -784,9 +788,7 @@ class _FakeSentinelTable:
         """The batch delete of a deployment day's rows. Every clause is honoured and an unexpected
         one fails, so a dropped scope cannot pass silently."""
         assert set(where) == {"date", "api_key", "model"}
-        doomed = [
-            k for k in self.rows if k[1] == where["date"] and k[2] == where["api_key"] and k[3] == where["model"]
-        ]
+        doomed = [k for k in self.rows if k[1] == where["date"] and k[2] == where["api_key"] and k[3] == where["model"]]
         for k in doomed:
             del self.rows[k]
 
@@ -2324,3 +2326,29 @@ async def test_a_shared_deployment_with_a_closed_window_is_reported_lapsed_once(
 
     assert result.lapsed == ("gpt-4o-mini-ptu",)
     alert.assert_awaited_once()
+
+
+def test_deployment_day_creates_its_rows_while_the_older_nine_column_key_is_live(monkeypatch):
+    """The seven column upsert has no matching constraint under the nine column key, so the day is deleted and created."""
+    from litellm.proxy.db.destructive_migrations import destructive_migration_runner
+
+    monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", True)
+    batch = _FakeBatch(MagicMock())
+    charge = ptu_rollup._PTUCharge(team_id="team_x", model_id="m1", model_name="gpt-4o-mini-ptu", flat_cost=240.0)
+
+    ptu_rollup._queue_deployment_day(batch, ptu_rollup._DeploymentDay(date_str="2026-12-01", charges=(charge,)))
+
+    assert batch._queued == [({"date": "2026-12-01", "api_key": PTU_SENTINEL_API_KEY, "model": "m1"}, None)]
+    assert batch.created == [
+        {
+            "team_id": "team_x",
+            "date": "2026-12-01",
+            "api_key": PTU_SENTINEL_API_KEY,
+            "model": "m1",
+            "model_group": "gpt-4o-mini-ptu",
+            "custom_llm_provider": "",
+            "mcp_namespaced_tool_name": "",
+            "endpoint": "",
+            "ptu_flat_cost": 240.0,
+        }
+    ]
