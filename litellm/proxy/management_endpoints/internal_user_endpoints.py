@@ -19,7 +19,7 @@ import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, cast, overload
+from typing import Final, Literal, Protocol, TypeVar, cast, overload
 
 import fastapi
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -53,6 +53,7 @@ from litellm.proxy.auth.password_policy import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception, proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time, keeps_budget_reset
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
@@ -1044,6 +1045,16 @@ async def _user_budget_limits_usage(
     )
 
 
+_TeamRowT = TypeVar("_TeamRowT", bound=LiteLLM_TeamTable)
+
+
+def _sanitize_user_info_team(team: _TeamRowT) -> _TeamRowT:
+    metadata: Final = as_str_mapping(attribute_or_none(team, "metadata"))
+    if not isinstance(metadata, dict):
+        return team
+    return team.model_copy(update={"metadata": strip_callback_config(metadata)})
+
+
 def _build_user_info_response(
     user_id: str | None,
     user_info: object,
@@ -1059,7 +1070,10 @@ def _build_user_info_response(
         user_info = {"spend": spend}
 
     returned_keys: Final = _process_keys_for_user_info(keys=keys, all_teams=teams_1)
-    team_list.sort(key=lambda x: getattr(x, "team_alias", "") or "")
+    sanitized_team_list: Final = sorted(
+        (_sanitize_user_info_team(team) for team in team_list),
+        key=lambda x: getattr(x, "team_alias", "") or "",
+    )
 
     _user_info: Final = user_info.model_dump() if isinstance(user_info, BaseModel) else user_info
     info_fields: Final = as_str_mapping(_user_info)
@@ -1079,7 +1093,7 @@ def _build_user_info_response(
             info_fields["budget_limits_usage"] = budget_limits_usage
 
     return UserInfoResponse.model_validate(
-        {"user_id": user_id, "user_info": _user_info, "keys": returned_keys, "teams": team_list}
+        {"user_id": user_id, "user_info": _user_info, "keys": returned_keys, "teams": sanitized_team_list}
     )
 
 
@@ -1481,7 +1495,7 @@ async def _get_user_info_for_proxy_admin(user_api_key_dict: UserAPIKeyAuth):
         user_id=user_api_key_dict.user_id,
         user_info=await _get_admin_user_row(prisma_client, user_api_key_dict.user_id),
         keys=returned_keys,
-        teams=_teams_in_db,
+        teams=[_sanitize_user_info_team(team) for team in _teams_in_db],
     )
 
 
