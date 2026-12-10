@@ -44,9 +44,11 @@ class HyperbolicChatConfig(OpenAILikeChatConfig):
             "messages",  # Required
             "model",  # Required
             "stream",  # Optional
+            "stream_options",  # Optional, {"include_usage": true} adds usage to the last chunk
             "temperature",  # Optional
             "top_p",  # Optional
             "max_tokens",  # Optional
+            "max_completion_tokens",  # Sent as max_tokens by OpenAILikeChatConfig.map_openai_params
             "frequency_penalty",  # Optional
             "presence_penalty",  # Optional
             "stop",  # Optional

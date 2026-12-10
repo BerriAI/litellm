@@ -1,9 +1,12 @@
 import asyncio
 import importlib
+import json
 from collections.abc import Iterator
 from typing import Final
 
+import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import get_llm_provider
@@ -234,3 +237,66 @@ def test_hyperbolic_is_not_inferred_off_the_default_https_origin(
     _, provider, dynamic_api_key, _ = get_llm_provider(model="glm-5.3-flash", api_base=api_base)
 
     assert (provider, dynamic_api_key) == (None, None)
+
+
+_HYPERBOLIC_URL: Final = "https://api.hyperbolic.ai/inference/v1/chat/completions"
+_STREAM_WITH_USAGE: Final = (
+    b'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"glm-5.3-flash",'
+    b'"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}\n\n'
+    b'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"glm-5.3-flash",'
+    b'"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}\n\n'
+    b"data: [DONE]\n\n"
+)
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_hyperbolic_stream_asks_for_usage(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(_HYPERBOLIC_URL).mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_STREAM_WITH_USAGE)
+    )
+    request: Final = {
+        "model": "hyperbolic/glm-5.3-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_key": "hyperbolic-key",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+
+    if sync_mode:
+        list(litellm.completion(**request))
+    else:
+        [chunk async for chunk in await litellm.acompletion(**request)]
+
+    assert json.loads(route.calls.last.request.content)["stream_options"] == {"include_usage": True}
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_hyperbolic_sends_max_completion_tokens_as_max_tokens(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_HYPERBOLIC_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "c1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "glm-5.3-flash",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
+            },
+        )
+    )
+
+    litellm.completion(
+        model="hyperbolic/glm-5.3-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="hyperbolic-key",
+        max_completion_tokens=50,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert (sent.get("max_tokens"), "max_completion_tokens" in sent) == (50, False)
