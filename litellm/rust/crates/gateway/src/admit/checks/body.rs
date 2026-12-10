@@ -10,8 +10,8 @@ use super::{Admit, Reason, Refused};
 const REQUIRED: [&str; 2] = ["model", "messages"];
 const HOSTED_TOOLS: [&str; 2] = ["mcp", "advisor_20260301"];
 
-/// A key the Messages request type does not name is sent on to the provider by the native route,
-/// and the proxy reads its own (`user`, `tags`, `timeout`, `fallbacks`). The native route reads
+/// A key the Messages request type does not name is sent on to the provider by the Rust route,
+/// and the proxy reads its own (`user`, `tags`, `timeout`, `fallbacks`). The Rust route reads
 /// the request's messages settings (`drop_params`, `additional_drop_params`) as the proxy does.
 /// The rest are Messages params the proxy acts on before the provider sees them.
 pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option<Reason> {
@@ -28,7 +28,6 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
         ),
         ("unread_key", fields.keys().any(|key| !is_read(key))),
         ("cache_control", sent("cache_control").is_some()),
-        ("safeguards", sent("safeguards").is_some()),
         ("thread", sent("thread").is_some()),
         (
             "skills",
@@ -86,7 +85,7 @@ mod tests {
         fields(&admit, &sent).map(|reason| reason.over.into())
     }
 
-    fn asking(rest: &str) -> Option<String> {
+    fn named_with(rest: &str) -> Option<String> {
         named(&format!(r#"{{"model":"claude","messages":[]{rest}}}"#))
     }
 
@@ -97,18 +96,20 @@ mod tests {
         r#","tools":[{"name":"get_weather","input_schema":{"type":"object"}},{"type":"web_search_20250305","name":"web_search"}]"#
     )]
     #[case::a_container_by_id(r#","container":"container_1""#)]
+    #[case::safeguards_the_provider_answers(
+        r#","safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1}}]"#
+    )]
     #[case::a_param_sent_as_null(r#","thread":null,"metadata":null"#)]
     #[case::the_requests_messages_settings(
         r#","drop_params":"yes","additional_drop_params":["metadata.user_id"]"#
     )]
     fn a_body_of_messages_params_is_kept(#[case] rest: &str) {
-        assert_eq!(asking(rest), None);
+        assert_eq!(named_with(rest), None);
     }
 
     #[rstest]
     #[case::an_unknown_param(r#","not_a_param":1"#, "unread_key")]
     #[case::cache_control(r#","cache_control":{"type":"ephemeral"}"#, "cache_control")]
-    #[case::safeguards(r#","safeguards":[{"type":"dangerous_tool_use"}]"#, "safeguards")]
     #[case::thread(r#","thread":{"type":"create"}"#, "thread")]
     #[case::skills(
         r#","container":{"skills":[{"skill_id":"litellm_skill_1"}]}"#,
@@ -125,7 +126,7 @@ mod tests {
         "hosted_tool"
     )]
     fn a_body_with_something_the_proxy_reads_is_named(#[case] rest: &str, #[case] over: &str) {
-        assert_eq!(asking(rest).as_deref(), Some(over));
+        assert_eq!(named_with(rest).as_deref(), Some(over));
     }
 
     #[rstest]

@@ -7,6 +7,8 @@ use std::time::Duration;
 use litellm_callbacks_model_capacity::NAME as MODEL_CAPACITY;
 use litellm_callbacks_s3_log::NAME as S3_LOG;
 use litellm_config::{Config, Value};
+
+use super::prometheus::NAME as PROMETHEUS_NAME;
 use strum::{IntoStaticStr, VariantArray};
 
 /// The `litellm_settings` list a callback is named in.
@@ -86,7 +88,7 @@ pub struct Registration {
 
 impl Registration {
     /// How often `config` names this callback under a spelling served here.
-    pub(crate) fn named(&self, config: &Config) -> usize {
+    pub(crate) fn count_served_spellings(&self, config: &Config) -> usize {
         self.spellings
             .iter()
             .filter(|spelling| spelling.serving == Serving::Rust)
@@ -127,8 +129,37 @@ pub(crate) const S3_LOG_SPELLINGS: &[Spelling] = &[
     },
 ];
 
+/// `callbacks: [prometheus]` is the logger built here. Listed as a success or failure callback it
+/// logs only those, which Python runs.
+pub(crate) const PROMETHEUS_SPELLINGS: &[Spelling] = &[
+    Spelling {
+        list: List::Callbacks,
+        name: PROMETHEUS_NAME,
+        serving: Serving::Rust,
+    },
+    Spelling {
+        list: List::SuccessCallback,
+        name: PROMETHEUS_NAME,
+        serving: Serving::Python,
+    },
+    Spelling {
+        list: List::FailureCallback,
+        name: PROMETHEUS_NAME,
+        serving: Serving::Python,
+    },
+];
+
 pub(crate) const S3_LOG_READS: &[HostFact] =
     &[HostFact::TrustedClientAddress, HostFact::McpHeaderNames];
+
+/// The Prometheus logger reads no fact of the host: its `client_ip` is the
+/// `requester_ip_address` the proxy stamps, which is the TCP peer unless `use_x_forwarded_for` is
+/// on, so a request that sends `x-forwarded-for` is admitted with it as without it.
+pub(crate) const PROMETHEUS: Registration = Registration {
+    spellings: PROMETHEUS_SPELLINGS,
+    reads: &[],
+    batching: None,
+};
 
 /// Every config callback the gateway has a build of. Batching is left out, since `admit` reads
 /// only the names and the facts, and each callback's own module adds it where it builds the sink.
@@ -143,6 +174,7 @@ const TABLE: &[Registration] = &[
         reads: S3_LOG_READS,
         batching: None,
     },
+    PROMETHEUS,
 ];
 
 fn spelling(list: List, written: &Value) -> Option<&'static Spelling> {
@@ -154,7 +186,7 @@ fn spelling(list: List, written: &Value) -> Option<&'static Spelling> {
 
 /// What `config` names that the gateway does not serve, each as the config spells it: a spelling
 /// the table leaves to Python by its own name, and anything the table does not hold by its list.
-pub(crate) fn unserved(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
+pub(crate) fn unserved_callbacks(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     List::VARIANTS.iter().flat_map(move |list| {
         list.of(config)
             .filter_map(move |written| match spelling(*list, written) {
@@ -167,9 +199,9 @@ pub(crate) fn unserved(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
 
 /// Whether a callback `config` names, and the gateway serves, reads `fact`.
 pub(crate) fn reads(config: &Config, fact: HostFact) -> bool {
-    TABLE
-        .iter()
-        .any(|registration| registration.reads.contains(&fact) && registration.named(config) > 0)
+    TABLE.iter().any(|registration| {
+        registration.reads.contains(&fact) && registration.count_served_spellings(config) > 0
+    })
 }
 
 #[cfg(test)]
@@ -192,11 +224,13 @@ mod tests {
     #[case::the_boto3_logger("  callbacks: [s3]\n", &["litellm_settings.callbacks.s3"])]
     #[case::one_the_table_does_not_hold("  callbacks: [langfuse]\n", &["litellm_settings.callbacks"])]
     #[case::a_failure_callback("  failure_callback: [s3_v2]\n", &["litellm_settings.failure_callback"])]
+    #[case::the_metrics_logger("  callbacks: [prometheus]\n", &[])]
+    #[case::the_metrics_logger_as_a_success_callback("  success_callback: [prometheus]\n", &["litellm_settings.success_callback.prometheus"])]
     fn every_spelling_is_served_here_or_named(
         #[case] litellm_settings: &str,
         #[case] refused: &[&str],
     ) {
-        let unserved: Vec<Box<str>> = unserved(&config(litellm_settings)).collect();
+        let unserved: Vec<Box<str>> = unserved_callbacks(&config(litellm_settings)).collect();
         assert_eq!(
             unserved.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
             refused
@@ -214,5 +248,27 @@ mod tests {
         let config = config(litellm_settings);
         assert_eq!(reads(&config, HostFact::McpHeaderNames), expected);
         assert_eq!(reads(&config, HostFact::TrustedClientAddress), expected);
+    }
+
+    #[rstest]
+    #[case::the_metrics_logger("  callbacks: [prometheus]\n", 1)]
+    #[case::the_metrics_logger_as_a_success_callback("  success_callback: [prometheus]\n", 0)]
+    #[case::another_logger("  callbacks: [s3_v2]\n", 0)]
+    fn the_metrics_logger_is_registered_only_under_the_spelling_served_here(
+        #[case] litellm_settings: &str,
+        #[case] expected: usize,
+    ) {
+        assert_eq!(
+            PROMETHEUS.count_served_spellings(&config(litellm_settings)),
+            expected
+        );
+    }
+
+    #[rstest]
+    fn the_metrics_logger_reads_no_trusted_client_address() {
+        assert!(!reads(
+            &config("  callbacks: [prometheus]\n"),
+            HostFact::TrustedClientAddress
+        ));
     }
 }

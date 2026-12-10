@@ -2,8 +2,8 @@ import base64
 import datetime
 import json
 from collections.abc import Mapping
-from unittest.mock import MagicMock, patch
 from typing import Final
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -11,6 +11,7 @@ from google.oauth2.credentials import Credentials
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm.cost.image.providers.vertex_ai import cost_calculator
 from litellm.exceptions import UnprocessableEntityError
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
@@ -18,12 +19,8 @@ from litellm.llms.gemini.image_generation.transformation import GoogleImageGenCo
 from litellm.llms.vertex_ai.image_generation import (
     get_vertex_ai_image_generation_config,
 )
-from litellm.llms.vertex_ai.image_generation.cost_calculator import cost_calculator
 from litellm.llms.vertex_ai.image_generation.vertex_gemini_transformation import (
     VertexAIGeminiImageGenerationConfig,
-)
-from litellm.llms.vertex_ai.image_generation.vertex_imagen_transformation import (
-    VertexAIImagenImageGenerationConfig,
 )
 from litellm.types.utils import ImageResponse
 
@@ -44,38 +41,10 @@ def test_vertex_gemini_size_matches_direct_gemini_request(size: str, model: str)
     )
 
 
-@pytest.mark.parametrize(
-    "size, expected_ratio",
-    (("1536x1024", "4:3"), ("1024x1536", "3:4"), ("100000x1", "16:9")),
-)
-def test_vertex_imagen_generation_size_reaches_request(size: str, expected_ratio: str | None) -> None:
-    model: Final = "imagen-4.0-generate-001"
-    config: Final = VertexAIImagenImageGenerationConfig()
-    request: Final = config.transform_image_generation_request(
-        model, "mountains", config.map_openai_params({"size": size, "n": 2}, {}, model, False), {}, {}
+def test_vertex_generation_warns_when_size_ratio_is_approximated(caplog: pytest.LogCaptureFixture) -> None:
+    mapped: Final = VertexAIGeminiImageGenerationConfig().map_openai_params(
+        {"size": "100000x1"}, {}, "gemini-3.1-flash-image", False
     )
-    assert request["parameters"] == {
-        "sampleCount": 2,
-        **({"aspectRatio": expected_ratio} if expected_ratio is not None else {}),
-    }
-
-
-@pytest.mark.parametrize("size", ("auto", "unknown", "0x1024", "-1x1024", "1024x", "3:2"))
-def test_vertex_imagen_generation_preserves_legacy_size_fallback(size: str) -> None:
-    model: Final = "imagen-4.0-generate-001"
-    config: Final = VertexAIImagenImageGenerationConfig()
-    request: Final = config.transform_image_generation_request(
-        model, "mountains", config.map_openai_params({"size": size}, {}, model, False), {}, {}
-    )
-    assert request["parameters"] == {"sampleCount": 1, "aspectRatio": "1:1"}
-
-
-@pytest.mark.parametrize("config_type", (VertexAIGeminiImageGenerationConfig, VertexAIImagenImageGenerationConfig))
-def test_vertex_generation_warns_when_size_ratio_is_approximated(
-    config_type: type[VertexAIGeminiImageGenerationConfig] | type[VertexAIImagenImageGenerationConfig],
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    mapped: Final = config_type().map_openai_params({"size": "100000x1"}, {}, "gemini-3.1-flash-image", False)
     assert "100000x1" in caplog.text
     assert str(mapped["aspectRatio"]) in caplog.text
 
@@ -572,130 +541,6 @@ class TestVertexAIGeminiImageGenerationConfig:
         assert result.usage.web_search_requests == 2
 
 
-class TestVertexAIImagenImageGenerationConfig:
-    def setup_method(self):
-        """Set up test fixtures"""
-        self.config = VertexAIImagenImageGenerationConfig()
-
-    def test_get_supported_openai_params(self):
-        """Test get_supported_openai_params returns correct params"""
-        supported = self.config.get_supported_openai_params("imagegeneration@006")
-        assert "n" in supported
-        assert "size" in supported
-
-    def test_map_openai_params_n(self):
-        """Test mapping n parameter to sampleCount"""
-        non_default_params = {"n": 3}
-        optional_params = {}
-        result = self.config.map_openai_params(non_default_params, optional_params, "imagegeneration@006", False)
-        assert result.get("sampleCount") == 3
-
-    def test_map_openai_params_size(self):
-        """Test mapping size parameter to aspectRatio"""
-        non_default_params = {"size": "1024x1024"}
-        optional_params = {}
-        result = self.config.map_openai_params(non_default_params, optional_params, "imagegeneration@006", False)
-        assert result.get("aspectRatio") == "1:1"
-
-    @pytest.mark.parametrize("size, expected_ratio", (("1024x1024", "1:1"), ("1792x1024", "16:9")))
-    def test_map_openai_params_legacy_sizes(self, size: str, expected_ratio: str) -> None:
-        mapped: Final = self.config.map_openai_params({"size": size}, {}, "imagen-4.0-generate-001", False)
-        assert mapped["aspectRatio"] == expected_ratio
-
-    def test_transform_image_generation_request_basic(self):
-        """Test basic request transformation"""
-        request = self.config.transform_image_generation_request(
-            model="imagegeneration@006",
-            prompt="A cat",
-            optional_params={},
-            litellm_params={},
-            headers={},
-        )
-        assert "instances" in request
-        assert "parameters" in request
-        assert request["instances"][0]["prompt"] == "A cat"
-        assert request["parameters"]["sampleCount"] == 1
-
-    def test_transform_image_generation_request_with_params(self):
-        """Test request transformation with parameters"""
-        request = self.config.transform_image_generation_request(
-            model="imagegeneration@006",
-            prompt="A cat",
-            optional_params={"sampleCount": 2, "aspectRatio": "16:9"},
-            litellm_params={},
-            headers={},
-        )
-        assert request["parameters"]["sampleCount"] == 2
-        assert request["parameters"]["aspectRatio"] == "16:9"
-
-    def test_transform_image_generation_request_labels_from_metadata(self):
-        """Billing labels from litellm_params.metadata.requester_metadata on predict body."""
-        request = self.config.transform_image_generation_request(
-            model="imagegeneration@006",
-            prompt="A cat",
-            optional_params={},
-            litellm_params={"metadata": {"requester_metadata": {"team": "platform", "env": "prod"}}},
-            headers={},
-        )
-        assert request["labels"] == {"team": "platform", "env": "prod"}
-        assert "labels" not in request["parameters"]
-
-    def test_transform_image_generation_response(self):
-        """Test response transformation"""
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"predictions": [{"bytesBase64Encoded": "base64_encoded_image_data"}]}
-        mock_response.headers = {}
-
-        from litellm.types.utils import ImageResponse
-
-        model_response = ImageResponse()
-        result = self.config.transform_image_generation_response(
-            model="imagegeneration@006",
-            raw_response=mock_response,
-            model_response=model_response,
-            logging_obj=MagicMock(),
-            request_data={},
-            optional_params={},
-            litellm_params={},
-            encoding=None,
-        )
-
-        assert len(result.data) == 1
-        assert result.data[0].b64_json == "base64_encoded_image_data"
-        assert result.data[0].url is None
-
-    def test_transform_image_generation_response_multiple_images(self):
-        """Test response transformation with multiple images"""
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "predictions": [
-                {"bytesBase64Encoded": "image1"},
-                {"bytesBase64Encoded": "image2"},
-            ]
-        }
-        mock_response.headers = {}
-
-        from litellm.types.utils import ImageResponse
-
-        model_response = ImageResponse()
-        result = self.config.transform_image_generation_response(
-            model="imagegeneration@006",
-            raw_response=mock_response,
-            model_response=model_response,
-            logging_obj=MagicMock(),
-            request_data={},
-            optional_params={},
-            litellm_params={},
-            encoding=None,
-        )
-
-        assert len(result.data) == 2
-        assert result.data[0].b64_json == "image1"
-        assert result.data[1].b64_json == "image2"
-
-
 class TestGetVertexAIImageGenerationConfig:
     """Test the router function that selects the correct config"""
 
@@ -710,21 +555,22 @@ class TestGetVertexAIImageGenerationConfig:
         config = get_vertex_ai_image_generation_config("vertex_ai/gemini-2.5-flash-image")
         assert isinstance(config, VertexAIGeminiImageGenerationConfig)
 
-    def test_get_imagen_model_config(self):
-        """Test that Imagen models return Imagen config"""
-        config = get_vertex_ai_image_generation_config("imagegeneration@006")
-        assert isinstance(config, VertexAIImagenImageGenerationConfig)
+    def test_image_model_without_gemini_in_its_name_uses_the_generate_content_api(self) -> None:
+        config: Final = get_vertex_ai_image_generation_config("next-image-model")
+        url: Final = config.get_complete_url(
+            api_base=None,
+            api_key=None,
+            model="next-image-model",
+            optional_params={},
+            litellm_params={"vertex_project": "test-project", "vertex_location": "us-central1"},
+        )
+        request: Final = config.transform_image_generation_request(
+            model="next-image-model", prompt="a lighthouse", optional_params={}, litellm_params={}, headers={}
+        )
 
-        config = get_vertex_ai_image_generation_config("imagen-4.0-generate-001")
-        assert isinstance(config, VertexAIImagenImageGenerationConfig)
-
-        config = get_vertex_ai_image_generation_config("vertex_ai/imagegeneration@006")
-        assert isinstance(config, VertexAIImagenImageGenerationConfig)
-
-    def test_get_non_gemini_model_config(self):
-        """Test that non-Gemini models default to Imagen config"""
-        config = get_vertex_ai_image_generation_config("some-other-model")
-        assert isinstance(config, VertexAIImagenImageGenerationConfig)
+        assert url.endswith("/publishers/google/models/next-image-model:generateContent")
+        assert "instances" not in request
+        assert "contents" in request
 
 
 class TestVertexAIImageGenerationIntegration:
@@ -748,24 +594,6 @@ class TestVertexAIImageGenerationIntegration:
         assert "us-central1" in url
         assert "gemini-2.5-flash-image" in url
         assert "generateContent" in url
-
-    def test_imagen_get_complete_url(self):
-        """Test Imagen config URL generation"""
-        config = VertexAIImagenImageGenerationConfig()
-        url = config.get_complete_url(
-            api_base=None,
-            api_key=None,
-            model="imagegeneration@006",
-            optional_params={},
-            litellm_params={
-                "vertex_project": "test-project",
-                "vertex_location": "us-central1",
-            },
-        )
-        assert "test-project" in url
-        assert "us-central1" in url
-        assert "imagegeneration@006" in url
-        assert "predict" in url
 
 
 def _transform_gemini_response(payload: object) -> ImageResponse:
@@ -959,181 +787,6 @@ def test_gemini_image_generation_response_rejection_text_is_the_same_wherever_th
     )
 
 
-_IMAGEN_IMAGE_KEY = "bytesBase64Encoded"
-
-
-def _imagen_predict_response(payload: object) -> httpx.Response:
-    return httpx.Response(200, content=json.dumps(payload).encode(), headers={"content-type": "application/json"})
-
-
-def _transform_imagen_response(payload: object, model_response: ImageResponse) -> ImageResponse:
-    return VertexAIImagenImageGenerationConfig().transform_image_generation_response(
-        model="imagegeneration@006",
-        raw_response=_imagen_predict_response(payload),
-        model_response=model_response,
-        logging_obj=Logging(
-            model="imagegeneration@006",
-            messages=[],
-            stream=False,
-            call_type="image_generation",
-            start_time=datetime.datetime(2026, 1, 1),
-            litellm_call_id="vertex-imagen-generation-test",
-            function_id="vertex-imagen-generation-test",
-        ),
-        request_data={},
-        optional_params={},
-        litellm_params={},
-        encoding=None,
-    )
-
-
-def _imagen_rejection_text(payload: object) -> str:
-    with pytest.raises(ValidationError) as exc_info:
-        _transform_imagen_response(payload, ImageResponse())
-
-    return str(exc_info.value)
-
-
-def _generate_imagen_image(payload: object) -> ImageResponse:
-    transport = httpx.MockTransport(lambda request: _imagen_predict_response(payload))
-    return litellm.image_generation(
-        model="vertex_ai/imagegeneration@006",
-        prompt="a cat",
-        api_base="https://vertex.invalid/v1/predict",
-        client=HTTPHandler(client=httpx.Client(transport=transport)),
-    )
-
-
-def test_imagen_image_generation_response_appends_prediction_images_in_order_to_the_given_response():
-    model_response = ImageResponse(data=[{"b64_json": "seeded", "url": None}])
-    seeded_image = model_response.data[0]
-
-    result = _transform_imagen_response(
-        {
-            "predictions": [
-                {_IMAGEN_IMAGE_KEY: "first", "mimeType": "image/png"},
-                {"raiFilteredReason": "filtered"},
-                "plain text",
-                [],
-                {_IMAGEN_IMAGE_KEY: "second"},
-            ],
-            "deployedModelId": "123",
-        },
-        model_response,
-    )
-
-    assert result is model_response
-    assert result.data[0] is seeded_image
-    assert [(image.b64_json, image.url) for image in result.data] == [
-        ("seeded", None),
-        ("first", None),
-        ("second", None),
-    ]
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {},
-        {"deployedModelId": "123"},
-        {"predictions": []},
-        {"predictions": ""},
-        {"predictions": "plain text"},
-        {"predictions": _IMAGEN_IMAGE_KEY},
-        {"predictions": {}},
-        {"predictions": {"mimeType": "image/png", "prompt": "a cat"}},
-        {"predictions": [{}]},
-        {"predictions": [{"mimeType": "image/png"}, {"raiFilteredReason": "filtered"}]},
-        {"predictions": ["plain text", ""]},
-        {"predictions": [["mimeType", "image/png"], []]},
-        {"predictions": [[[_IMAGEN_IMAGE_KEY]]]},
-        {"predictions": [{"bytes_base64_encoded": "snake-case-is-not-read"}]},
-    ],
-)
-def test_imagen_image_generation_response_without_prediction_image_bytes_has_no_images(payload: object):
-    assert _transform_imagen_response(payload, ImageResponse()).data == []
-
-
-@pytest.mark.parametrize("b64_value", [None, "", "aGVsbG8=", "1.5", "true"])
-def test_imagen_image_generation_response_keeps_the_image_bytes_value_exactly_as_sent(b64_value: object):
-    result = _transform_imagen_response({"predictions": [{_IMAGEN_IMAGE_KEY: b64_value}]}, ImageResponse())
-
-    assert [repr(image.b64_json) for image in result.data] == [repr(b64_value)]
-
-
-@pytest.mark.parametrize("b64_value", [5, 1.5, True, ["aGVsbG8="], {"data": "aGVsbG8="}])
-def test_imagen_image_generation_response_rejects_non_string_image_bytes_naming_b64_json(b64_value: object):
-    with pytest.raises(ValidationError, match="b64_json"):
-        _transform_imagen_response({"predictions": [{_IMAGEN_IMAGE_KEY: b64_value}]}, ImageResponse())
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        ["vertex-secret"],
-        "vertex-secret",
-        7,
-        None,
-        {"predictions": None},
-        {"predictions": 7},
-        {"predictions": True},
-        {"predictions": [None]},
-        {"predictions": [7]},
-        {"predictions": [False]},
-        {"predictions": [f"{_IMAGEN_IMAGE_KEY} vertex-secret"]},
-        {"predictions": [[_IMAGEN_IMAGE_KEY, "vertex-secret"]]},
-        {"predictions": {_IMAGEN_IMAGE_KEY: "vertex-secret"}},
-        {"predictions": [{_IMAGEN_IMAGE_KEY: "kept"}, None]},
-    ],
-)
-def test_imagen_image_generation_response_rejects_malformed_predictions_without_echoing_them(payload: object):
-    rejection_text = _imagen_rejection_text(payload)
-
-    assert "vertex-secret" not in rejection_text
-    assert "input_value" not in rejection_text
-
-
-@pytest.mark.parametrize("position", [403, 429])
-@pytest.mark.parametrize("malformed_entry", [None, 7, _IMAGEN_IMAGE_KEY, [_IMAGEN_IMAGE_KEY]])
-def test_imagen_image_generation_response_rejection_text_is_the_same_wherever_the_malformed_prediction_sits(
-    position: int, malformed_entry: object
-):
-    late_predictions = [*[{_IMAGEN_IMAGE_KEY: "kept"}] * position, malformed_entry]
-
-    assert _imagen_rejection_text({"predictions": late_predictions}) == _imagen_rejection_text(
-        {"predictions": [malformed_entry]}
-    )
-
-
-def test_imagen_image_generation_returns_the_prediction_images_of_the_predict_endpoint():
-    result = _generate_imagen_image(
-        {"predictions": [{_IMAGEN_IMAGE_KEY: "first"}, {"mimeType": "image/png"}, {_IMAGEN_IMAGE_KEY: "second"}]}
-    )
-
-    assert [(image.b64_json, image.url) for image in result.data] == [("first", None), ("second", None)]
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        ["vertex-secret"],
-        "vertex-secret",
-        {"predictions": None},
-        {"predictions": [*[{_IMAGEN_IMAGE_KEY: "kept"}] * 403, f"{_IMAGEN_IMAGE_KEY} vertex-secret"]},
-        {"predictions": [*[{_IMAGEN_IMAGE_KEY: "kept"}] * 429, None]},
-    ],
-)
-def test_imagen_image_generation_maps_a_malformed_predict_body_to_a_connection_error_without_echoing_it(
-    payload: object,
-):
-    with pytest.raises(litellm.APIConnectionError) as exc_info:
-        _generate_imagen_image(payload)
-
-    assert type(exc_info.value) is litellm.APIConnectionError
-    assert exc_info.value.status_code == 500
-    assert "vertex-secret" not in str(exc_info.value)
-
-
 def test_gemini_image_generation_validation_uses_supplied_vertex_token() -> None:
     config: Final = VertexAIGeminiImageGenerationConfig()
     credentials_json: Final = json.dumps({"type": "authorized_user", "client_id": "test-client"})
@@ -1164,32 +817,6 @@ def test_gemini_image_generation_validation_uses_supplied_vertex_token() -> None
     }
 
 
-def test_imagen_image_generation_validation_uses_supplied_vertex_token() -> None:
-    config: Final = VertexAIImagenImageGenerationConfig()
-    credentials_json: Final = json.dumps({"type": "authorized_user", "client_id": "test-client"})
-    cache_key: Final = (credentials_json, "test-project")
-    config._credentials_project_mapping[cache_key] = (
-        Credentials(token="test-access-token"),
-        "test-project",
-    )
-    try:
-        headers: Final = config.validate_environment(
-            headers={},
-            model="imagen-3.0-generate-001",
-            messages=[],
-            optional_params={},
-            litellm_params={
-                "vertex_project": "test-project",
-                "vertex_location": "us-central1",
-                "vertex_credentials": credentials_json,
-            },
-        )
-    finally:
-        config._credentials_project_mapping.pop(cache_key, None)
-
-    assert headers == {"Content-Type": "application/json", "Authorization": "Bearer test-access-token"}
-
-
 _LABEL_FIELDS: Final = ("user_api_key_alias", "user_api_key_team_alias")
 _FORGED_LABELS_HEADER: Final = base64.b64encode(json.dumps({"user_api_key_team_alias": "forged"}).encode()).decode()
 
@@ -1197,7 +824,6 @@ _FORGED_LABELS_HEADER: Final = base64.b64encode(json.dumps({"user_api_key_team_a
 _GEMINI_IMAGE_REPLY: Final = {
     "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}]
 }
-_IMAGEN_REPLY: Final = {"predictions": [{"bytesBase64Encoded": "aW1n", "mimeType": "image/png"}]}
 
 
 def _sent_generation_headers(model: str, reply_json: Mapping[str, object]) -> httpx.Headers:
@@ -1218,22 +844,14 @@ def _sent_generation_headers(model: str, reply_json: Mapping[str, object]) -> ht
     return sent[0].headers
 
 
-@pytest.mark.parametrize(
-    ("model", "reply_json"),
-    [
-        ("vertex_ai/gemini-3.1-flash-image", _GEMINI_IMAGE_REPLY),
-        ("vertex_ai/imagen-4.0-fast-generate-001", _IMAGEN_REPLY),
-    ],
-)
 def test_vertex_image_generation_drops_a_caller_labels_header_only_while_the_setting_is_on(
-    model: str,
-    reply_json: Mapping[str, object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    model: Final = "vertex_ai/gemini-3.1-flash-image"
     monkeypatch.setattr(litellm, "vertex_request_label_fields", None)
-    setting_off: Final = _sent_generation_headers(model, reply_json)
+    setting_off: Final = _sent_generation_headers(model, _GEMINI_IMAGE_REPLY)
     monkeypatch.setattr(litellm, "vertex_request_label_fields", _LABEL_FIELDS)
-    setting_on: Final = _sent_generation_headers(model, reply_json)
+    setting_on: Final = _sent_generation_headers(model, _GEMINI_IMAGE_REPLY)
 
     assert setting_off["x-vertex-ai-labels"] == _FORGED_LABELS_HEADER
     assert "x-vertex-ai-labels" not in setting_on

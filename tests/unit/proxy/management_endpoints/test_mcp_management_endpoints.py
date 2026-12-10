@@ -45,9 +45,9 @@ from litellm.proxy.management_endpoints import (
 )
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServerManager
 from litellm.proxy.utils import ProxyLogging
-from litellm.rust_bridge._native import RustOrganizationRepository, RustTeamRepository, RustUserRepository
+from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamRepository, RustUserRepository
 from litellm.types.mcp import MCPAuth, MCPCredentials
-from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
+from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 
 
@@ -5807,7 +5807,8 @@ async def test_store_mcp_oauth_user_credential_returns_status():
 
 
 @pytest.mark.asyncio
-async def test_store_mcp_oauth_user_credential_blocked_when_identity_binding_enforced():
+@pytest.mark.parametrize("source", ("api", "yaml"))
+async def test_store_mcp_oauth_user_credential_blocked_when_identity_binding_enforced(source: str) -> None:
     """The direct opaque-token POST must be closed for enforce-mode identity-bound servers,
     otherwise it bypasses the token-relay principal check."""
     from litellm.proxy._types import MCPOAuthUserCredentialRequest
@@ -5835,25 +5836,26 @@ async def test_store_mcp_oauth_user_credential_blocked_when_identity_binding_enf
             audiences=["litellm-client"],
         ),
     )
+    row: Final = LiteLLM_MCPServerTable(
+        server_id=server_id,
+        transport="http",
+        auth_type=MCPAuth.oauth2,
+        oauth_identity_binding=bound_server.oauth_identity_binding,
+    )
+    prisma: Final = _make_prisma_client()
+    prisma.writer_db.litellm_mcpservertable.find_unique = AsyncMock(return_value=row if source == "api" else None)
+    caller: Final = UserAPIKeyAuth(user_id="user-123", user_role=LitellmUserRoles.PROXY_ADMIN)
     store_mock = AsyncMock(return_value=None)
 
     with (
         patch(  # test-quality-ok: mirrors the existing store-credential tests in this file
             "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-            return_value=_make_prisma_client(),
-        ),
-        patch(  # test-quality-ok: mirrors the existing store-credential tests in this file
-            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_mcp_server",
-            new=AsyncMock(return_value=generate_mock_mcp_server_db_record(server_id=server_id)),
-        ),
-        patch(  # test-quality-ok: mirrors the existing store-credential tests in this file
-            "litellm.proxy.management_endpoints.mcp_management_endpoints.user_api_key_has_admin_view",
-            return_value=True,
+            return_value=prisma,
         ),
         patch.object(  # test-quality-ok: registry is a module-level singleton; injecting it would change the endpoint signature
             manager_module.global_mcp_server_manager,
             "get_mcp_server_by_id",
-            return_value=bound_server,
+            return_value=bound_server if source == "yaml" else None,
         ),
         patch(  # test-quality-ok: asserting the DB write is never reached is the point of the test
             "litellm.proxy.management_endpoints.mcp_management_endpoints.store_user_oauth_credential",
@@ -5864,7 +5866,7 @@ async def test_store_mcp_oauth_user_credential_blocked_when_identity_binding_enf
             await store_mcp_oauth_user_credential(
                 server_id=server_id,
                 payload=MCPOAuthUserCredentialRequest(access_token="opaque-tok", expires_in=3600),
-                user_api_key_dict=_make_user_auth("user-123"),
+                user_api_key_dict=caller,
             )
 
     assert exc_info.value.status_code == 403
@@ -5899,7 +5901,7 @@ async def test_delete_mcp_oauth_user_credential_only_deletes_oauth():
             new=AsyncMock(return_value=None),
         ),
         patch(
-            "litellm.proxy.management_endpoints.mcp_management_endpoints.delete_user_credential",
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.delete_user_oauth_credential_if_grant_matches",
             new=delete_mock,
         ),
     ):
@@ -5968,6 +5970,54 @@ async def test_store_mcp_oauth_user_credential_invalidates_cached_token():
 
 
 @pytest.mark.asyncio
+async def test_delete_mcp_oauth_user_credential_reads_invalidated_grants_for_revocation():
+    """Revocation must still delete a dead-grant tombstone instead of treating it as already absent."""
+    if not mgmt_endpoints.MCP_AVAILABLE:
+        pytest.skip("MCP module not installed")
+
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import (
+        delete_mcp_oauth_user_credential,
+    )
+    from litellm.proxy.mcp_server import mcp_server_manager as manager_module
+
+    server_id: Final = "srv-inv-dead"
+    user_id: Final = "user-inv-dead"
+    prisma: Final = _make_prisma_client()
+    reader: Final = AsyncMock(return_value={"type": "oauth2", "access_token": "", "refresh_token": "dead-refresh"})
+    delete_mock: Final = AsyncMock(return_value=None)
+    invalidate_mock: Final = AsyncMock(return_value=None)
+
+    with (
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
+            return_value=prisma,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_user_oauth_credential",
+            new=reader,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.delete_user_oauth_credential_if_grant_matches",
+            new=delete_mock,
+        ),
+        patch.object(
+            manager_module.global_mcp_server_manager,
+            "invalidate_user_oauth_token_cache",
+            new=invalidate_mock,
+        ),
+    ):
+        result = await delete_mcp_oauth_user_credential(
+            server_id=server_id,
+            user_api_key_dict=_make_user_auth(user_id),
+        )
+
+    reader.assert_awaited_once_with(prisma, user_id, server_id, use_writer=True, include_invalidated=True)
+    delete_mock.assert_awaited_once_with(prisma, user_id, server_id, grant_generation=None)
+    invalidate_mock.assert_awaited_once_with(user_id, server_id)
+    assert result.has_credential is False
+
+
+@pytest.mark.asyncio
 async def test_delete_mcp_oauth_user_credential_invalidates_cached_token():
     """Revoking a stored OAuth credential drops the v2 per-user token cache entry, so the
     revoked token stops flowing upstream immediately instead of until its TTL."""
@@ -5993,7 +6043,7 @@ async def test_delete_mcp_oauth_user_credential_invalidates_cached_token():
             new=AsyncMock(return_value={"type": "oauth2", "access_token": "revoked-tok"}),
         ),
         patch(
-            "litellm.proxy.management_endpoints.mcp_management_endpoints.delete_user_credential",
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.delete_user_oauth_credential_if_grant_matches",
             new=AsyncMock(return_value=None),
         ),
         patch.object(
@@ -6012,9 +6062,73 @@ async def test_delete_mcp_oauth_user_credential_invalidates_cached_token():
 
 
 @pytest.mark.asyncio
+async def test_delete_mcp_oauth_user_credential_reports_a_replacement_grant_as_a_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A newer sign-in survives revoke, and the caller is told the revoke did not happen."""
+    if not mgmt_endpoints.MCP_AVAILABLE:
+        pytest.skip("MCP module not installed")
+
+    from types import SimpleNamespace
+
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+    from litellm.proxy.management_endpoints.mcp_management_endpoints import (
+        delete_mcp_oauth_user_credential,
+    )
+    from litellm.proxy.mcp_server import mcp_server_manager as manager_module
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-key")
+    server_id: Final = "srv-inv-race"
+    user_id: Final = "user-inv-race"
+    invalidate_mock: Final = AsyncMock(return_value=None)
+    old_b64: Final = encrypt_value_helper(
+        json.dumps({"type": "oauth2", "access_token": "old-tok", "grant_id": "grant-old"})
+    )
+    new_b64: Final = encrypt_value_helper(
+        json.dumps({"type": "oauth2", "access_token": "new-tok", "grant_id": "grant-new"})
+    )
+    delete_many: Final = AsyncMock(return_value=0)
+
+    db_handle: Final = SimpleNamespace(
+        litellm_mcpusercredentials=SimpleNamespace(
+            find_unique=AsyncMock(
+                side_effect=[
+                    SimpleNamespace(user_id=user_id, server_id=server_id, credential_b64=old_b64),
+                    SimpleNamespace(user_id=user_id, server_id=server_id, credential_b64=new_b64),
+                ]
+            ),
+            delete_many=delete_many,
+        ),
+    )
+    prisma_client: Final = SimpleNamespace(db=db_handle, writer_db=db_handle)
+
+    with (
+        patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
+            return_value=prisma_client,
+        ),
+        patch.object(
+            manager_module.global_mcp_server_manager,
+            "invalidate_user_oauth_token_cache",
+            new=invalidate_mock,
+        ),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await delete_mcp_oauth_user_credential(
+                server_id=server_id,
+                user_api_key_dict=_make_user_auth(user_id),
+            )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == {"error": "oauth_credential_changed"}
+    delete_many.assert_not_awaited()
+    invalidate_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_delete_mcp_oauth_user_credential_invalidates_when_record_already_gone():
     """A concurrent delete can remove the row between the read and the delete; the cache may
-    still hold the revoked token, so the invalidate must fire even on RecordNotFoundError."""
+    still hold the revoked token, so the invalidate must fire even when the conditional delete is a no-op."""
     if not mgmt_endpoints.MCP_AVAILABLE:
         pytest.skip("MCP module not installed")
 
@@ -6023,9 +6137,9 @@ async def test_delete_mcp_oauth_user_credential_invalidates_when_record_already_
     )
     from litellm.proxy.mcp_server import mcp_server_manager as manager_module
 
-    server_id = "srv-inv-3"
-    user_id = "user-inv-3"
-    invalidate_mock = AsyncMock(return_value=None)
+    server_id: Final = "srv-inv-3"
+    user_id: Final = "user-inv-3"
+    invalidate_mock: Final = AsyncMock(return_value=None)
 
     with (
         patch(
@@ -6037,8 +6151,8 @@ async def test_delete_mcp_oauth_user_credential_invalidates_when_record_already_
             new=AsyncMock(return_value={"type": "oauth2", "access_token": "revoked-tok"}),
         ),
         patch(
-            "litellm.proxy.management_endpoints.mcp_management_endpoints.delete_user_credential",
-            new=AsyncMock(side_effect=mgmt_endpoints.RecordNotFoundError({}, message="already gone")),
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.delete_user_oauth_credential_if_grant_matches",
+            new=AsyncMock(return_value="missing"),
         ),
         patch.object(
             manager_module.global_mcp_server_manager,
@@ -6046,7 +6160,7 @@ async def test_delete_mcp_oauth_user_credential_invalidates_when_record_already_
             new=invalidate_mock,
         ),
     ):
-        result = await delete_mcp_oauth_user_credential(
+        result: Final = await delete_mcp_oauth_user_credential(
             server_id=server_id,
             user_api_key_dict=_make_user_auth(user_id),
         )
@@ -6191,7 +6305,7 @@ async def test_admin_revokes_another_users_oauth_credential():
             new=get_mock,
         ),
         patch(  # test-quality-ok: endpoint test stubs the credential row delete
-            "litellm.proxy.management_endpoints.mcp_management_endpoints.delete_user_credential",
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.delete_user_oauth_credential_if_grant_matches",
             new=delete_mock,
         ),
         patch.object(  # test-quality-ok: the OAuth cache lives on the global manager; the suite's only seam
@@ -6234,7 +6348,7 @@ async def test_non_full_admin_cannot_revoke_another_users_oauth_credential(role)
             new=get_mock,
         ),
         patch(  # test-quality-ok: endpoint test stubs the credential row delete
-            "litellm.proxy.management_endpoints.mcp_management_endpoints.delete_user_credential",
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.delete_user_oauth_credential_if_grant_matches",
             new=delete_mock,
         ),
     ):
@@ -6602,12 +6716,13 @@ def test_sanitize_virtual_key_drops_all_env_vars():
     assert server.env_vars[0].value == "super-secret"
 
 
-def test_sanitize_virtual_key_clears_token_exchange_endpoint_and_audience():
+def test_sanitize_virtual_key_clears_oauth_settings():
     """Virtual-key callers must not receive the token-exchange IdP endpoint or audience,
     matching how token_url is scrubbed for the same view."""
     import litellm.proxy.management_endpoints.mcp_management_endpoints as mgmt
 
     server = generate_mock_mcp_server_db_record()
+    server.oauth_identity_binding = MCPOAuthIdentityBinding(issuer="https://idp", audiences=["gateway"])
     server.token_url = "https://idp/token"
     server.token_exchange_endpoint = "https://idp/token-exchange"
     server.audience = "https://upstream/api"
@@ -6616,6 +6731,7 @@ def test_sanitize_virtual_key_clears_token_exchange_endpoint_and_audience():
 
     sanitized = mgmt._sanitize_mcp_server_for_virtual_key(server)
 
+    assert sanitized.oauth_identity_binding is None
     assert sanitized.token_url is None
     assert sanitized.token_exchange_endpoint is None
     assert sanitized.audience is None
@@ -10516,6 +10632,54 @@ class TestMCPServerResolutionCharacterization:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mode", "proof_matches", "has_credential"),
+        [("enforce", True, True), ("enforce", False, False), ("audit", False, True)],
+    )
+    async def test_oauth_credential_status_reports_a_stale_identity_proof_as_disconnected(
+        self, mode: Literal["audit", "enforce"], proof_matches: bool, has_credential: bool
+    ) -> None:
+        from litellm.proxy.mcp_server.oauth_identity_binding import current_binding_proof
+
+        server_id: Final = "bound_oauth_status"
+        binding: Final = MCPOAuthIdentityBinding(
+            mode=mode, issuer="https://idp.example.com", audiences=["litellm"], principal_claim="sub", caller_field="user_id"
+        )
+        server: Final = MCPServer(
+            server_id=server_id,
+            name=server_id,
+            url="https://mcp.example.com/mcp",
+            transport="http",
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+            authorization_url="https://idp.example.com/authorize",
+            token_url="https://idp.example.com/token",
+            oauth_identity_binding=binding,
+        )
+        auth: Final = UserAPIKeyAuth(user_id="status_owner", user_role=LitellmUserRoles.INTERNAL_USER)
+        proof: Final = await current_binding_proof(binding, auth.user_id or "", server_id) if proof_matches else None
+        stored: Final = {
+            "type": "oauth2",
+            "access_token": "vendor-token",
+            "expires_at": (datetime.now() + timedelta(hours=1)).isoformat(),
+            "identity_binding_proof": proof,
+        }
+        manager: Final = MagicMock()
+        manager.get_registry.return_value = {server_id: server}
+
+        with (
+            patch.object(mgmt_endpoints, "get_prisma_client_or_throw", return_value=MagicMock()),
+            patch.object(mgmt_endpoints, "global_mcp_server_manager", manager),
+            patch.object(mgmt_endpoints, "get_user_oauth_credential", AsyncMock(return_value=stored)),
+            patch("litellm.proxy.proxy_server.prisma_client", None),
+        ):
+            result: Final = await mgmt_endpoints.get_mcp_oauth_user_credential_status(
+                server_id=server_id, user_api_key_dict=auth
+            )
+
+        assert result.has_credential is has_credential
+
+    @pytest.mark.asyncio
     async def test_oauth_credential_status_does_not_resolve_server_access(self) -> None:
         server_id: Final = "lit3974_missing_oauth_status"
         prisma, manager, auth = await self._resolution_case("missing", "denied", server_id)
@@ -10569,7 +10733,7 @@ class TestMCPServerResolutionCharacterization:
             ),
         )
         credential_read: Final = AsyncMock(return_value={"type": "oauth2", "access_token": "lit3974-token"})
-        delete_credential: Final = AsyncMock()
+        conditional_delete: Final = AsyncMock(return_value="deleted")
         invalidate: Final = AsyncMock()
 
         with (
@@ -10582,7 +10746,7 @@ class TestMCPServerResolutionCharacterization:
             ),
             patch.object(manager, "invalidate_user_oauth_token_cache", invalidate),
             patch.object(mgmt_endpoints, "get_user_oauth_credential", credential_read),
-            patch.object(mgmt_endpoints, "delete_user_credential", delete_credential),
+            patch.object(mgmt_endpoints, "delete_user_oauth_credential_if_grant_matches", conditional_delete),
             patch("litellm.proxy.proxy_server.prisma_client", prisma),
             patch("litellm.proxy.proxy_server.user_api_key_cache", _mock_mcp_resolution_cache()),
         ):
@@ -10598,8 +10762,8 @@ class TestMCPServerResolutionCharacterization:
             "is_expired": False,
             "connected_at": None,
         }
-        credential_read.assert_awaited_once_with(prisma, user_id, server_id)
-        delete_credential.assert_awaited_once_with(prisma, user_id, server_id)
+        credential_read.assert_awaited_once_with(prisma, user_id, server_id, use_writer=True, include_invalidated=True)
+        conditional_delete.assert_awaited_once_with(prisma, user_id, server_id, grant_generation=None)
         invalidate.assert_awaited_once_with(user_id, server_id)
         assert httpx_mock.calls.call_count == 0
 

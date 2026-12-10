@@ -133,9 +133,14 @@ def test_an_unknown_end_user_takes_the_default_budget_and_sets_no_region() -> No
     }
 
 
-def test_end_user_limits_replace_the_keys_while_an_unset_limit_and_the_max_budget_do_not() -> None:
+def test_end_user_limits_replace_the_keys_while_an_unset_limit_does_not() -> None:
     key: Final = UserAPIKeyAuth(
-        token="hashed", end_user_id="stale", end_user_tpm_limit=1, end_user_rpm_limit=3, allowed_model_region="eu"
+        token="hashed",
+        end_user_id="stale",
+        end_user_tpm_limit=1,
+        end_user_rpm_limit=3,
+        end_user_max_budget=9.0,
+        allowed_model_region="eu",
     )
 
     stamped: Final = with_end_user(
@@ -148,5 +153,8 @@ def test_end_user_limits_replace_the_keys_while_an_unset_limit_and_the_max_budge
         stamped.end_user_rpm_limit,
         stamped.end_user_max_budget,
         stamped.allowed_model_region,
-    ) == (None, 7, 3, None, "eu")
-    assert (key.end_user_id, key.end_user_tpm_limit) == ("stale", 1)
+    ) == (None, 7, 3, 1.5, "eu")
+    assert (key.end_user_id, key.end_user_tpm_limit, key.end_user_max_budget) == ("stale", 1, 9.0)
+    assert with_end_user(key, {"end_user_id": "unbudgeted"}).end_user_max_budget is None, (
+        "an end user with no max budget inherited the key's stale one"
+    )

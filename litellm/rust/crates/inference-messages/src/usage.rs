@@ -1,13 +1,14 @@
-//! Anthropic Messages usage read into the quantities the pricing core bills. A port of main's
+//! Anthropic Messages usage read into the quantities the pricing core bills. A port of Python's
 //! `AnthropicConfig.calculate_usage` (`llms/anthropic/chat/transformation.py`) followed by `billed_usage` and
-//! `priced_usage` (`litellm_core_utils/llm_cost_calc`), the two steps every `/v1/messages` call priced on main went
+//! `priced_usage` (`litellm_core_utils/llm_cost_calc`), the two steps every `/v1/messages` call priced in Python went
 //! through, so one reader serves message bodies and streams alike
 
 use litellm_cost::call::{InferenceGeo, Speed};
 use litellm_cost::query::{CacheReads, CacheWrites, Modalities, TokenUsage, WebSearchUse};
 use litellm_llms_types::formats::messages::{
-    CacheCreationUsage, MessagesUsage, Speed as WireSpeed, UsageIteration,
+    CacheCreationUsage, MessagesUsage, Speed as WireSpeed, UsageIteration, UsageIterationType,
 };
+use litellm_llms_types::recognized::Recognized;
 use serde_json::{Map, Value};
 
 /// A call's billed quantities and the service tier the provider says it served
@@ -17,52 +18,75 @@ pub(crate) struct Metered {
     pub(crate) served_tier: Option<String>,
 }
 
-/// What a caller of [`metered`] knows besides the usage object
+/// What a caller of [`meter_usage`] knows besides the usage object
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UsageContext {
-    /// The request asked for `speed: fast`, which main falls back to when the usage names no speed
+    /// The request asked for `speed: fast`, which Python falls back to when the usage names no speed
     pub(crate) requested_fast: bool,
 }
 
-/// What main prices outside the Rust token path, so a call whose answer uses it is left `Deferred`. Each variant
-/// names both the answer that leaves a call unpriced ([`metered`]) and the request that can get such an answer
-/// ([`Unpriced::asked_by`]), so a caller that must know before the call reads the same rule. The route prices every
-/// usage it reads today, so there is none, and a new deferral does not compile until it names its request
+/// What Python prices outside the Rust token path, so a call whose answer uses it is left `Deferred`. Each variant
+/// names both the answer that leaves a call unpriced ([`meter_usage`]) and the request that can get such an answer
+/// ([`Unpriced::requested_by`]), so a caller that must know before the call reads the same rule. A new deferral does
+/// not compile until it names its request
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
-pub enum Unpriced {}
+pub enum Unpriced {
+    /// An advisor sub-inference, which Anthropic bills at the rates of the model its iteration names
+    /// (<https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool#usage-and-billing>), so one row
+    /// cannot price the call
+    #[strum(serialize = "advisor")]
+    Advisor,
+}
 
 impl Unpriced {
     /// Whether `request` can get an answer this leaves unpriced
-    pub fn asked_by(self, _request: &Map<String, Value>) -> bool {
-        match self {}
+    pub fn requested_by(self, request: &Map<String, Value>) -> bool {
+        match self {
+            Self::Advisor => offers_tool(request, "advisor_"),
+        }
     }
 }
 
 /// The first of [`Unpriced`] that `request` can get an answer priced by, before it is sent
-pub fn unpriced(request: &Map<String, Value>) -> Option<Unpriced> {
+pub fn detect_unpriced(request: &Map<String, Value>) -> Option<Unpriced> {
     <Unpriced as strum::VariantArray>::VARIANTS
         .iter()
         .copied()
-        .find(|unpriced| unpriced.asked_by(request))
+        .find(|unpriced| unpriced.requested_by(request))
 }
 
 /// Whether `request` offers the web search server tool, whose searches bill at the row's search price. Any
 /// `web_search_*` version counts, so one newer than the wire types does too
 pub(crate) fn searches(request: &Map<String, Value>) -> bool {
+    offers_tool(request, "web_search_")
+}
+
+/// Whether `request` offers a server tool whose versioned type starts with `family`
+fn offers_tool(request: &Map<String, Value>, family: &str) -> bool {
     request
         .get("tools")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|tool| tool.get("type")?.as_str())
-        .any(|kind| kind.starts_with("web_search_"))
+        .any(|kind| kind.starts_with(family))
 }
 
-/// The billed quantities of `usage`, or what in it main prices outside the Rust token path
-pub(crate) fn metered(usage: &MessagesUsage, context: UsageContext) -> Result<Metered, Unpriced> {
+/// The billed quantities of `usage`, or what in it Python prices outside the Rust token path
+pub(crate) fn meter_usage(
+    usage: &MessagesUsage,
+    context: UsageContext,
+) -> Result<Metered, Unpriced> {
     let iterations = usage.iterations.as_deref().filter(|its| !its.is_empty());
+    if iterations
+        .into_iter()
+        .flatten()
+        .any(|it| it.iteration_type == Recognized::Known(UsageIterationType::AdvisorMessage))
+    {
+        return Err(Unpriced::Advisor);
+    }
     let counts = match iterations {
-        Some(iterations) => Counts::summed(iterations),
+        Some(iterations) => Counts::from_iterations(iterations),
         None => Counts::of(usage),
     };
     let reported_thinking = iterations
@@ -129,7 +153,7 @@ impl Counts {
         }
     }
 
-    fn summed(iterations: &[UsageIteration]) -> Self {
+    fn from_iterations(iterations: &[UsageIteration]) -> Self {
         let sum = |count: fn(&UsageIteration) -> Option<u64>| {
             iterations.iter().map(|it| count(it).unwrap_or(0)).sum()
         };
@@ -233,7 +257,7 @@ mod tests {
             "output_tokens": 100,
             "output_tokens_details": reported.map(|tokens| json!({"thinking_tokens": tokens})),
         }));
-        let billed = metered(&read, UsageContext::default()).unwrap().usage;
+        let billed = meter_usage(&read, UsageContext::default()).unwrap().usage;
         assert_eq!(
             (billed.reasoning, billed.output.text),
             (reasoning, 100 - reasoning)
@@ -241,10 +265,32 @@ mod tests {
     }
 
     #[rstest]
+    fn an_advisor_sub_inference_is_left_to_the_host_and_named_by_the_request_that_offers_it() {
+        let read = usage(json!({
+            "input_tokens": 300,
+            "output_tokens": 70,
+            "iterations": [
+                {"type": "message", "input_tokens": 100, "output_tokens": 20},
+                {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500},
+                {"type": "message", "input_tokens": 200, "output_tokens": 50},
+            ],
+        }));
+        let request = json!({"tools": [{"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5"}]});
+        assert_eq!(
+            (
+                meter_usage(&read, UsageContext::default()),
+                detect_unpriced(request.as_object().unwrap()),
+                detect_unpriced(&Map::new()),
+            ),
+            (Err(Unpriced::Advisor), Some(Unpriced::Advisor), None)
+        );
+    }
+
+    #[rstest]
     fn reported_thinking_beyond_the_output_is_capped_at_the_output() {
         let read =
             usage(json!({"output_tokens": 5, "output_tokens_details": {"thinking_tokens": 9}}));
-        let billed = metered(&read, UsageContext::default()).unwrap().usage;
+        let billed = meter_usage(&read, UsageContext::default()).unwrap().usage;
         assert_eq!((billed.reasoning, billed.output.text), (5, 0));
     }
 
@@ -258,7 +304,7 @@ mod tests {
         #[case] fast: bool,
     ) {
         let read = usage(json!({"input_tokens": 1, "output_tokens": 1, "speed": served}));
-        let billed = metered(&read, UsageContext { requested_fast })
+        let billed = meter_usage(&read, UsageContext { requested_fast })
             .unwrap()
             .usage;
         assert_eq!(billed.speed.is_some(), fast);
@@ -277,7 +323,7 @@ mod tests {
         let read = usage(
             json!({"input_tokens": 1, "output_tokens": 1, "server_tool_use": server_tool_use}),
         );
-        let billed = metered(&read, UsageContext::default()).unwrap().usage;
+        let billed = meter_usage(&read, UsageContext::default()).unwrap().usage;
         assert_eq!(billed.web_search.map(|used| used.requests), expected);
     }
 
@@ -289,7 +335,7 @@ mod tests {
             "cache_creation_input_tokens": 600,
             "cache_creation": {"ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 200},
         }));
-        let writes = metered(&read, UsageContext::default())
+        let writes = meter_usage(&read, UsageContext::default())
             .unwrap()
             .usage
             .cache_write;

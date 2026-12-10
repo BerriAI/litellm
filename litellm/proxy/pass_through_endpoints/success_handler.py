@@ -28,6 +28,8 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues, PassThroughEndpointLoggingTypedDict
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    SETTLES_BACKGROUND_RESPONSE_KWARG,
+    BackgroundResponseSettlement,
     PassthroughStandardLoggingPayload,
 )
 from litellm.types.utils import LlmProviders, StandardPassThroughResponseObject, Usage
@@ -83,6 +85,13 @@ from .llm_provider_handlers.cursor_passthrough_logging_handler import (
 from .llm_provider_handlers.deepgram_listen_passthrough_logging_handler import (
     DeepgramListenPassthroughLoggingHandler,
 )
+from .llm_provider_handlers.fal_ai_job_settlement import (
+    fal_ai_job_poller,
+    fal_ai_job_result_read,
+    fal_ai_job_submitted,
+    fal_ai_settlement_headers,
+    is_fal_ai_job,
+)
 from .llm_provider_handlers.fal_ai_passthrough_logging_handler import (
     FalAIPassthroughLoggingHandler,
 )
@@ -107,6 +116,7 @@ from .llm_provider_handlers.transcribe_passthrough_logging_handler import (
     TranscribePassthroughLoggingHandler,
 )
 from .llm_provider_handlers.vertex_passthrough_logging_handler import (
+    DISCOVERY_RANK_URL,
     VertexPassthroughLoggingHandler,
 )
 from .managed_id_codec import decode as decode_managed_id
@@ -130,6 +140,48 @@ class NormalizedPassThroughLoggingPayload(TypedDict):
 def _upstream_response_id(response_id: str) -> str:
     managed_id: Final = decode_managed_id(response_id)
     return response_id if managed_id is None else managed_id.raw_provider_id
+
+
+def _tracks_interaction(creator: BackgroundResponseCreator) -> bool:
+    return VertexPassthroughLoggingHandler.is_interactions_route(creator.upstream_url)
+
+
+def _is_finished(creator: BackgroundResponseCreator, response_body: Mapping[str, object]) -> bool:
+    from .llm_provider_handlers.openai_passthrough_logging_handler import is_finished_background_response
+
+    if _tracks_interaction(creator):
+        return VertexPassthroughLoggingHandler.is_finished_interaction(response_body)
+    return is_finished_background_response(response_body)
+
+
+def _creates_pollable_background(
+    custom_llm_provider: str | None,
+    method: str,
+    url_route: str,
+    request_body: Mapping[str, object],
+    response_fields: Mapping[str, object],
+) -> bool:
+    from .llm_provider_handlers.openai_passthrough_logging_handler import OpenAIPassthroughLoggingHandler
+
+    if custom_llm_provider == LlmProviders.OPENAI.value:
+        return OpenAIPassthroughLoggingHandler.creates_pollable_background_response(
+            method, url_route, request_body, response_fields
+        )
+    return VertexPassthroughLoggingHandler.interactions_provider(
+        url_route, custom_llm_provider
+    ) is not None and VertexPassthroughLoggingHandler.creates_pollable_background_interaction(
+        method, url_route, request_body, response_fields
+    )
+
+
+def _with_query(url: httpx.URL, query: bytes) -> httpx.URL:
+    return url.copy_with(query=query) if query else url
+
+
+def _deleted_background_id(path: str) -> str | None:
+    from .llm_provider_handlers.openai_passthrough_logging_handler import deleted_response_id
+
+    return deleted_response_id(path) or VertexPassthroughLoggingHandler.interaction_id_of_item_route(path)
 
 
 def _created_model(request_body: Mapping[str, object], response_body: Mapping[str, object]) -> str:
@@ -256,6 +308,7 @@ class PassThroughEndpointLogging:
         background_response_settlement: BackgroundResponseSettlementStore | None = None,
         background_response_creators: BackgroundResponseCreatorStore | None = None,
         background_response_poller: BackgroundResponsePoller | None = None,
+        fal_ai_job_poller_: BackgroundResponsePoller | None = None,
         creator_logging_wiring: CreatorLoggingWiring = proxy_creator_logging_wiring,
     ):
         self.creator_logging_wiring: Final = creator_logging_wiring
@@ -279,6 +332,7 @@ class PassThroughEndpointLogging:
         self.background_response_poller: Final = (
             background_response_poller if background_response_poller is not None else BackgroundResponsePoller()
         )
+        self.fal_ai_job_poller: Final = fal_ai_job_poller_ if fal_ai_job_poller_ is not None else fal_ai_job_poller()
         self.TRACKED_VERTEX_METHOD_ROUTES = (
             "generateContent",
             "streamGenerateContent",
@@ -439,8 +493,10 @@ class PassThroughEndpointLogging:
             OpenAIPassthroughLoggingHandler,
         )
 
-        if response_fields is None or not OpenAIPassthroughLoggingHandler.is_openai_responses_route(url_route):
+        if response_fields is None:
             return NOT_A_SETTLEMENT
+        if not OpenAIPassthroughLoggingHandler.is_openai_responses_route(url_route):
+            return await self._background_interaction_settlement_of_call(method, url_route, response_fields)
         settled_response_id: Final = OpenAIPassthroughLoggingHandler.background_response_settled_by_call(
             method, url_route, response_fields
         )
@@ -448,15 +504,36 @@ class PassThroughEndpointLogging:
             return NOT_A_SETTLEMENT
         return await self.background_response_settlement_for(settled_response_id, response_fields, url_route)
 
+    async def _background_interaction_settlement_of_call(
+        self, method: str, url_route: str, response_fields: Mapping[str, object]
+    ) -> BackgroundResponseSettlementDecision:
+        interaction_id: Final = VertexPassthroughLoggingHandler.interaction_id_of_item_route(url_route)
+        if (
+            method != "GET"
+            or interaction_id is None
+            or not VertexPassthroughLoggingHandler.is_finished_interaction(response_fields)
+        ):
+            return NOT_A_SETTLEMENT
+        creator: Final = await self.background_response_creators.creator(interaction_id)
+        if isinstance(creator, CreatorLookupFailed):
+            return CREATOR_BILL_DEFERRED
+        if creator is None or not _tracks_interaction(creator):
+            return NOT_A_SETTLEMENT
+        match await self.background_response_settlement.claim_outcome(interaction_id, release_if_late=True):
+            case ClaimedBefore():
+                return SETTLED_BEFORE
+            case Claimed():
+                return SettlesForCreator(creator=creator, response_body=response_fields)
+            case ClaimUnrecorded():
+                return CREATOR_BILL_DEFERRED
+
     async def settle_for_creator(self, settlement: SettlesForCreator) -> None:
         await self._bill_creator_once(settlement.creator, settlement.response_body)
 
     async def settle_polled_background_response(
         self, creator: BackgroundResponseCreator, response_body: Mapping[str, object]
     ) -> bool:
-        from .llm_provider_handlers.openai_passthrough_logging_handler import is_finished_background_response
-
-        if not is_finished_background_response(response_body):
+        if not _is_finished(creator, response_body):
             await self.background_response_creators.forget(creator.response_id)
             return True
         match await self.background_response_settlement.claim_outcome(creator.response_id, release_if_late=True):
@@ -466,6 +543,79 @@ class PassThroughEndpointLogging:
                 return True
             case ClaimUnrecorded():
                 return False
+
+    async def settle_polled_fal_ai_job(self, creator: BackgroundResponseCreator, polled: Mapping[str, object]) -> bool:
+        """Bills a finished fal job to the key that submitted it, once across workers."""
+        match await self.background_response_settlement.claim_outcome(creator.response_id, release_if_late=True):
+            case Claimed():
+                return await self._bill_creator_once(creator, polled)
+            case ClaimedBefore():
+                return True
+            case ClaimUnrecorded():
+                # Without a database the worker that took the submit is the only one that knows the job.
+                return not self.fal_ai_job_poller.database_recorded() and await self._bill_creator_once(creator, polled)
+
+    async def register_fal_ai_job(
+        self,
+        create_request: httpx.Request,
+        response_body: object,
+        logging_obj: LiteLLMLoggingObj,
+        start_time: datetime,
+        custom_llm_provider: str | None,
+    ) -> None:
+        if not FalAIPassthroughLoggingHandler.is_fal_ai_route(str(create_request.url), custom_llm_provider):
+            return
+        submitted: Final = fal_ai_job_submitted(
+            create_request, _RESPONSE_BODY.validate_python(response_body) if isinstance(response_body, dict) else None
+        )
+        if submitted is None:
+            return
+        model, request_id, requests_url = submitted
+        creator: Final = background_response_creator(
+            logging_obj=logging_obj,
+            response_id=request_id,
+            create_url=requests_url,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            start_time=start_time,
+        )
+        await self.background_response_creators.register(creator, self.fal_ai_job_poller.lease_until())
+        self.fal_ai_job_poller.start(
+            creator,
+            poll_request_for_create(httpx.Request("GET", requests_url, headers=create_request.headers), request_id),
+            self.settle_polled_fal_ai_job,
+            self.background_response_creators,
+        )
+
+    async def settle_read_fal_ai_job(self, httpx_response: httpx.Response, custom_llm_provider: str | None) -> None:
+        """Bills the submitting key when a client reads a finished job the polls have not settled, such as a late one."""
+        if not FalAIPassthroughLoggingHandler.is_fal_ai_route(str(httpx_response.request.url), custom_llm_provider):
+            return
+        read: Final = fal_ai_job_result_read(httpx_response)
+        if read is None:
+            return
+        request_id, polled = read
+        creator: Final = await self.background_response_creators.creator(request_id)
+        if not isinstance(creator, BackgroundResponseCreator) or not is_fal_ai_job(creator):
+            return
+        await self.settle_polled_fal_ai_job(creator, polled)
+
+    async def sweep_fal_ai_jobs(self, api_base: str, poll_headers: PollHeaders) -> tuple["asyncio.Task[None]", ...]:
+        return await sweep_background_response_polls(
+            creators=self.background_response_creators,
+            poller=self.fal_ai_job_poller,
+            settle=self.settle_polled_fal_ai_job,
+            api_base=api_base,
+            poll_headers=poll_headers,
+            resumes=is_fal_ai_job,
+            resumes_interactions=False,
+        )
+
+    async def sweep_fal_ai_jobs_periodically(self, api_base: str, poll_headers: PollHeaders) -> None:
+        await sweep_periodically(
+            lambda: self.sweep_fal_ai_jobs(api_base, poll_headers),
+            BACKGROUND_RESPONSE_SWEEP_INTERVAL_SECONDS,
+        )
 
     async def _bill_creator_once(self, creator: BackgroundResponseCreator, response_body: Mapping[str, object]) -> bool:
         if not await self.bill_background_response_creator(creator, response_body):
@@ -489,7 +639,12 @@ class PassThroughEndpointLogging:
         self, creator: BackgroundResponseCreator, response_body: Mapping[str, object]
     ) -> bool:
         context: Final = creator.context
-        url_route: Final = f"{creator.upstream_url}/{quote(creator.response_id, safe='')}"
+        settles_interaction: Final = _tracks_interaction(creator)
+        url_route: Final = (
+            creator.upstream_url
+            if settles_interaction
+            else f"{creator.upstream_url}/{quote(creator.response_id, safe='')}"
+        )
         wiring: Final = await self.creator_logging_wiring(context) if context.key_or_team_logging else None
         rewired: Final = _wires_logging(wiring)
         run_started_at, run_ended_at = _run_window(response_body, context.start_time)
@@ -518,8 +673,15 @@ class PassThroughEndpointLogging:
         )
         logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
         logging_obj.model_call_details[USAGE_ONLY_SETTLEMENT_KEY] = True
+        if settles_interaction or is_fal_ai_job(creator):
+            logging_obj.model_call_details[SETTLES_BACKGROUND_RESPONSE_KWARG] = BackgroundResponseSettlement.SETTLES
         return await self._log_llm_pass_through(
-            httpx_response=httpx.Response(200, json=response_body, request=httpx.Request("GET", url_route)),
+            httpx_response=httpx.Response(
+                200,
+                json=response_body,
+                headers=fal_ai_settlement_headers(creator, response_body),
+                request=httpx.Request("GET", url_route),
+            ),
             response_body=dict(response_body),
             request_body={"model": context.model},
             logging_obj=logging_obj,
@@ -550,16 +712,8 @@ class PassThroughEndpointLogging:
         start_time: datetime,
         custom_llm_provider: str | None,
     ) -> None:
-        from .llm_provider_handlers.openai_passthrough_logging_handler import (
-            OpenAIPassthroughLoggingHandler,
-        )
-
-        if (
-            custom_llm_provider != LlmProviders.OPENAI.value
-            or response_fields is None
-            or not OpenAIPassthroughLoggingHandler.creates_pollable_background_response(
-                create_request.method, url_route, request_body, response_fields
-            )
+        if response_fields is None or not _creates_pollable_background(
+            custom_llm_provider, create_request.method, url_route, request_body, response_fields
         ):
             return
         response_id: Final = _upstream_response_id(str(response_fields["id"]))
@@ -593,6 +747,7 @@ class PassThroughEndpointLogging:
             settle=self.settle_polled_background_response,
             api_base=api_base,
             poll_headers=poll_headers,
+            resumes=lambda creator: not is_fal_ai_job(creator),
         )
 
     async def sweep_background_response_polls_periodically(self, api_base: str, poll_headers: PollHeaders) -> None:
@@ -606,7 +761,10 @@ class PassThroughEndpointLogging:
     ) -> None:
         from .llm_provider_handlers.openai_passthrough_logging_handler import targets_openai_api
 
-        if method != "DELETE" or not targets_openai_api(target_url):
+        if method != "DELETE" or not (
+            targets_openai_api(target_url)
+            or VertexPassthroughLoggingHandler.interaction_id_of_item_route(target_url) is not None
+        ):
             return
         try:
             await self._settle_background_response_before_delete(httpx.URL(target_url), headers)
@@ -616,12 +774,7 @@ class PassThroughEndpointLogging:
     async def _settle_background_response_before_delete(
         self, target_url: httpx.URL, headers: Mapping[str, str]
     ) -> None:
-        from .llm_provider_handlers.openai_passthrough_logging_handler import (
-            deleted_response_id,
-            is_finished_background_response,
-        )
-
-        response_id: Final = deleted_response_id(target_url.path)
+        response_id: Final = _deleted_background_id(target_url.path)
         if response_id is None:
             return
         creator: Final = await self.background_response_creators.creator(_upstream_response_id(response_id))
@@ -629,10 +782,11 @@ class PassThroughEndpointLogging:
             return
         match await self.background_response_poller.fetch(
             BackgroundResponsePollRequest(
-                url=response_url(httpx.URL(creator.upstream_url), creator.response_id), headers=tuple(headers.items())
+                url=_with_query(response_url(httpx.URL(creator.upstream_url), creator.response_id), target_url.query),
+                headers=tuple(headers.items()),
             )
         ):
-            case Fetched(body=body) if is_finished_background_response(body):
+            case Fetched(body=body) if _is_finished(creator, body):
                 await self.settle_polled_background_response(creator, body)
             case _:
                 return
@@ -887,6 +1041,8 @@ class PassThroughEndpointLogging:
                 logging_obj=logging_obj,
                 url_route=url_route,
                 kwargs=kwargs,
+                response_headers=httpx_response.headers,
+                settles_job=logging_obj.model_call_details.get(USAGE_ONLY_SETTLEMENT_KEY) is True,
             )
             standard_logging_response_object = fal_ai_handler_result["result"]  # rebind-ok: elif-chain
             kwargs = fal_ai_handler_result["kwargs"]  # rebind-ok: elif-chain contract
@@ -1002,7 +1158,11 @@ class PassThroughEndpointLogging:
             response_fields: Final = (
                 _RESPONSE_BODY.validate_python(response_body)
                 if isinstance(response_body, dict)
-                and OpenAIPassthroughLoggingHandler.is_openai_responses_route(url_route)
+                and (
+                    OpenAIPassthroughLoggingHandler.is_openai_responses_route(url_route)
+                    or VertexPassthroughLoggingHandler.is_interactions_route(url_route)
+                    or VertexPassthroughLoggingHandler.interaction_id_of_item_route(url_route) is not None
+                )
                 else None
             )
             settlement: Final = await self.background_response_settlement_of_call(
@@ -1035,6 +1195,14 @@ class PassThroughEndpointLogging:
                 start_time=start_time,
                 custom_llm_provider=custom_llm_provider,
             )
+            await self.register_fal_ai_job(
+                create_request=httpx_response.request,
+                response_body=response_body,
+                logging_obj=logging_obj,
+                start_time=start_time,
+                custom_llm_provider=custom_llm_provider,
+            )
+            await self.settle_read_fal_ai_job(httpx_response, custom_llm_provider)
 
     async def _log_llm_pass_through(
         self,
@@ -1132,7 +1300,9 @@ class PassThroughEndpointLogging:
             return True
         if any(resource in url_route for resource in self.TRACKED_VERTEX_RESOURCE_ROUTES):
             return True
-        return VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
+        return bool(
+            DISCOVERY_RANK_URL.match(url_route)
+        ) or VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
 
     def is_anthropic_route(self, url_route: str):
         for route in self.TRACKED_ANTHROPIC_ROUTES:

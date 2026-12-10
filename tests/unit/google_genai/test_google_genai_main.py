@@ -564,6 +564,49 @@ async def test_native_gemini_request_carries_the_output_cap_in_every_spelling(
     assert json.loads(route.calls.last.request.content)["generationConfig"]["maxOutputTokens"] == 16
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream", "drop_params", "sent_calling_config"),
+    [
+        (False, True, {"mode": "ANY"}),
+        (False, False, {"mode": "ANY", "streamFunctionCallArguments": True}),
+        (True, True, {"mode": "ANY", "streamFunctionCallArguments": True}),
+    ],
+)
+async def test_native_call_keeps_its_tool_mode_and_drops_the_streamed_arguments_flag_only_when_unary_under_drop_params(
+    _httpx_transport: None, stream: bool, drop_params: bool, sent_calling_config: Mapping[str, object]
+) -> None:
+    from litellm.google_genai.main import agenerate_content
+
+    request: Final = {
+        "model": "gemini/gemini-2.0-flash",
+        "contents": [{"role": "user", "parts": [{"text": "What is the weather in Paris?"}]}],
+        "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+        "api_key": "test-key",
+        "drop_params": drop_params,
+        "extra_body": {"toolConfig": {"functionCallingConfig": {"streamFunctionCallArguments": True}}},
+    }
+    reply: Final = (
+        httpx.Response(
+            200, text=f"data: {json.dumps(_GEMINI_REPLY)}\n\n", headers={"content-type": "text/event-stream"}
+        )
+        if stream
+        else httpx.Response(200, json=_GEMINI_REPLY)
+    )
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=reply
+        )
+        if stream:
+            async for _ in await agenerate_content_stream(**request):
+                pass
+        else:
+            await agenerate_content(**request)
+
+    assert json.loads(route.calls.last.request.content)["toolConfig"]["functionCallingConfig"] == sent_calling_config
+
+
 class NativeContentLLM(CustomLLM):
     def __init__(self) -> None:
         super().__init__()
