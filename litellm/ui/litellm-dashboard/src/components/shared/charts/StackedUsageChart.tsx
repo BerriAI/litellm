@@ -26,6 +26,14 @@ export const stackedUsageColor = (index: number) => STACKED_USAGE_PALETTE[index 
 
 export type StackedUsageScale = "linear" | "log";
 
+export interface StackedUsageComparison {
+  dataKey: string;
+  counterfactualLabel: string;
+  actualLabel: string;
+  savedLabel: string;
+  savingsFor: (xValue: string) => number | undefined;
+}
+
 export interface StackedUsageChartProps {
   data: readonly Record<string, unknown>[];
   /** Series keys, bottom of the stack first. */
@@ -42,7 +50,86 @@ export interface StackedUsageChartProps {
   totalFor?: (xValue: string) => number | undefined;
   totalLabel?: string;
   scale?: StackedUsageScale;
+  comparison?: StackedUsageComparison;
   className?: string;
+}
+
+interface GhostBarShapeProps {
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}
+
+function DashedGhostBar({ x = 0, y = 0, width = 0, height = 0 }: GhostBarShapeProps) {
+  if (height <= 0 || width <= 0) return null;
+  const inset = 0.75;
+  const bx = x + inset;
+  const by = y + inset;
+  const bw = Math.max(0, width - inset * 2);
+  const bh = Math.max(0, height - inset);
+  const r = Math.min(3, bw / 2, bh);
+  const outline = `M ${bx} ${by + bh} L ${bx} ${by + r} Q ${bx} ${by} ${bx + r} ${by} L ${bx + bw - r} ${by} Q ${bx + bw} ${by} ${bx + bw} ${by + r} L ${bx + bw} ${by + bh}`;
+  const fillPath = `${outline} Z`;
+  return (
+    <g data-slot="comparison-ghost-bar">
+      <path d={fillPath} className="fill-slate-100/80 dark:fill-slate-800/40" />
+      <path
+        d={outline}
+        fill="none"
+        strokeWidth={1.5}
+        strokeDasharray="4 3"
+        className="stroke-slate-400 dark:stroke-slate-500"
+      />
+    </g>
+  );
+}
+
+function formatSignedValue(value: number, format: (amount: number) => string): string {
+  if (value < 0) return `-${format(Math.abs(value))}`;
+  return format(value);
+}
+
+function savingsColorClass(savings: number): string {
+  if (savings > 0) return "text-emerald-600 dark:text-emerald-400";
+  if (savings < 0) return "text-destructive";
+  return "text-muted-foreground";
+}
+
+export function StackedUsageComparisonSummary({
+  actual,
+  savings,
+  actualLabel,
+  counterfactualLabel,
+  savedLabel,
+  format,
+}: {
+  actual: number;
+  savings: number;
+  actualLabel: string;
+  counterfactualLabel: string;
+  savedLabel: string;
+  format: (value: number) => string;
+}) {
+  const counterfactual = actual + savings;
+  const savedColorClass = savingsColorClass(savings);
+
+  return (
+    <div data-slot="comparison-tooltip-summary" className="mt-1 grid gap-1 border-t border-border/60 pt-1.5">
+      <div className="flex items-center justify-between gap-4">
+        <span className="text-muted-foreground">{actualLabel}</span>
+        <span className="font-medium tabular-nums text-foreground">{format(actual)}</span>
+      </div>
+      <div className="flex items-center justify-between gap-4">
+        <span className="text-muted-foreground">{counterfactualLabel}</span>
+        <span className="font-medium tabular-nums text-muted-foreground">{format(counterfactual)}</span>
+      </div>
+      <div className="flex items-center justify-between gap-4">
+        <span className="text-muted-foreground">{savedLabel}</span>
+        <span className={cn("font-medium tabular-nums", savedColorClass)}>{formatSignedValue(savings, format)}</span>
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -82,6 +169,7 @@ export function StackedUsageChart({
   totalFor,
   totalLabel = i18n.t("shared.charts.stackedUsageChart.total"),
   scale = "linear",
+  comparison,
   className,
 }: StackedUsageChartProps) {
   const fill = (index: number) => colors?.[index] ?? stackedUsageColor(index);
@@ -93,6 +181,53 @@ export function StackedUsageChart({
     const xValue = String(payload?.[0]?.payload?.[xKey] ?? "");
     const total = totalFor?.(xValue);
     return total === undefined ? xLabel(xValue) : `${xLabel(xValue)} · ${totalLabel} ${format(total)}`;
+  };
+
+  const renderComparisonTooltip = (tooltipProps: {
+    active?: boolean;
+    payload?: ReadonlyArray<{
+      dataKey?: unknown;
+      value?: unknown;
+      color?: string;
+      payload?: Record<string, unknown>;
+    }>;
+  }) => {
+    if (!comparison || !tooltipProps.active || !tooltipProps.payload?.length) return null;
+    const xValue = String(tooltipProps.payload[0]?.payload?.[xKey] ?? "");
+    const actual = totalFor?.(xValue);
+    const savings = comparison.savingsFor(xValue);
+    const modelRows = tooltipProps.payload.filter((item) => String(item.dataKey) !== comparison.dataKey);
+
+    return (
+      <div className="grid min-w-52 items-start gap-1.5 rounded-lg border border-border/50 bg-background px-2.5 py-1.5 text-xs shadow-xl">
+        <div className="font-medium">{xLabel(xValue)}</div>
+        <div className="grid gap-1.5">
+          {modelRows.map((item) => {
+            const key = String(item.dataKey ?? "");
+            const idx = series.indexOf(key);
+            return (
+              <StackedUsageTooltipRow
+                key={key}
+                value={Number(item.value ?? 0)}
+                name={idx >= 0 ? nameOf(idx) : key}
+                color={item.color}
+                format={format}
+              />
+            );
+          })}
+        </div>
+        {actual !== undefined && savings !== undefined && (
+          <StackedUsageComparisonSummary
+            actual={actual}
+            savings={savings}
+            actualLabel={comparison.actualLabel}
+            counterfactualLabel={comparison.counterfactualLabel}
+            savedLabel={comparison.savedLabel}
+            format={format}
+          />
+        )}
+      </div>
+    );
   };
 
   return (
@@ -116,18 +251,22 @@ export function StackedUsageChart({
         />
         <ChartTooltip
           content={
-            <ChartTooltipContent
-              className="min-w-48"
-              labelFormatter={tooltipHeader}
-              formatter={(value, _name, item) => (
-                <StackedUsageTooltipRow
-                  value={Number(value)}
-                  name={nameOf(series.indexOf(String(item.dataKey)))}
-                  color={item.color}
-                  format={format}
-                />
-              )}
-            />
+            comparison ? (
+              renderComparisonTooltip
+            ) : (
+              <ChartTooltipContent
+                className="min-w-48"
+                labelFormatter={tooltipHeader}
+                formatter={(value, _name, item) => (
+                  <StackedUsageTooltipRow
+                    value={Number(value)}
+                    name={nameOf(series.indexOf(String(item.dataKey)))}
+                    color={item.color}
+                    format={format}
+                  />
+                )}
+              />
+            )
           }
         />
         {series.map((key, index) => (
@@ -140,6 +279,16 @@ export function StackedUsageChart({
             isAnimationActive={false}
           />
         ))}
+        {comparison && (
+          <Bar
+            dataKey={comparison.dataKey}
+            name={comparison.counterfactualLabel}
+            stackId="usage"
+            fill="transparent"
+            isAnimationActive={false}
+            shape={DashedGhostBar}
+          />
+        )}
       </BarChart>
     </ChartContainer>
   );

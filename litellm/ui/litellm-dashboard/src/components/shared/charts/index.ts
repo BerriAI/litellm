@@ -23,5 +23,6 @@ export {
   StackedUsageChart,
   stackedUsageColor,
   type StackedUsageChartProps,
+  type StackedUsageComparison,
   type StackedUsageScale,
 } from "./StackedUsageChart";

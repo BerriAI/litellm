@@ -16526,7 +16526,17 @@
       "bucketSize": "Bucket size",
       "scaleLabel": "Scale",
       "topModels": "Top models",
-      "loadingTopModels": "Loading top models"
+      "loadingTopModels": "Loading top models",
+      "routingComparison": {
+        "toggle": "Compare to no routing",
+        "spend": "Spend",
+        "withoutRouting": "Without routing",
+        "savedByRouting": "Saved by routing",
+        "spent": "Spent",
+        "saved": "Saved",
+        "percentLower": "{{percent}}% lower",
+        "percentHigher": "{{percent}}% higher"
+      }
     },
     "breakdown": {
       "metricOptions": {

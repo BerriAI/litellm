@@ -16401,7 +16401,17 @@
       "bucketSize": "统计粒度",
       "scaleLabel": "刻度",
       "topModels": "热门模型",
-      "loadingTopModels": "正在加载热门模型"
+      "loadingTopModels": "正在加载热门模型",
+      "routingComparison": {
+        "toggle": "与无路由对比",
+        "spend": "实际费用",
+        "withoutRouting": "无路由费用",
+        "savedByRouting": "路由节省",
+        "spent": "已花费",
+        "saved": "已节省",
+        "percentLower": "降低 {{percent}}%",
+        "percentHigher": "增加 {{percent}}%"
+      }
     },
     "breakdown": {
       "metricOptions": {
