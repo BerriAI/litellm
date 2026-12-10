@@ -83,6 +83,7 @@ from litellm.llms.databricks.cost_calculator import (
 from litellm.llms.deepseek.cost_calculator import (
     cost_per_token as deepseek_cost_per_token,
 )
+from litellm.llms.fireworks_ai.common_utils import get_fireworks_reported_cost
 from litellm.llms.fireworks_ai.cost_calculator import (
     cost_per_token as fireworks_ai_cost_per_token,
 )
@@ -2502,6 +2503,44 @@ def get_response_cost_from_hidden_params(
     return None
 
 
+def _cost_map_input_share(model: str, usage: object, call_type: CallTypesLiteral) -> float:
+    if not isinstance(usage, Usage):
+        return 0.0
+    try:
+        priced_input, priced_output = cost_per_token(
+            model=model, custom_llm_provider="fireworks_ai", usage_object=usage, call_type=call_type
+        )
+    except Exception as pricing_error:  # noqa: BLE001  # cost_per_token raises plain Exception for an unmapped model
+        verbose_logger.debug("No cost map price for reported-cost split of %s: %s", model, pricing_error)
+        return 0.0
+    priced_total: Final = priced_input + priced_output
+    return priced_input / priced_total if priced_total > 0 else 0.0
+
+
+def _fireworks_reported_cost(
+    response_object: object,
+    model: str,
+    call_type: CallTypesLiteral,
+    litellm_logging_obj: LitellmLoggingObject | None,
+) -> float | None:
+    """The charge Fireworks reports in ``usage.cost``, billed as is and split between input and output
+    in the ratio the cost map would price the same usage."""
+    usage: Final[object] = getattr(response_object, "usage", None)
+    reported_cost: Final = get_fireworks_reported_cost(usage)
+    if reported_cost is None:
+        return None
+    input_cost: Final = reported_cost * _cost_map_input_share(model, usage, call_type)
+    _store_cost_breakdown_in_logging_obj(
+        litellm_logging_obj=litellm_logging_obj,
+        prompt_tokens_cost_usd_dollar=input_cost,
+        completion_tokens_cost_usd_dollar=reported_cost - input_cost,
+        cost_for_built_in_tools_cost_usd_dollar=0.0,
+        total_cost_usd_dollar=reported_cost,
+        original_cost=reported_cost,
+    )
+    return reported_cost
+
+
 def response_cost_calculator(
     response_object: ModelResponse
     | EmbeddingResponse
@@ -2581,6 +2620,14 @@ def response_cost_calculator(
                     provider_response_cost: Final = get_response_cost_from_hidden_params(hidden_params)
                     if provider_response_cost is not None and not custom_pricing:
                         return provider_response_cost
+
+            fireworks_reported_cost: Final = (
+                _fireworks_reported_cost(response_object, model, call_type, litellm_logging_obj)
+                if custom_llm_provider == "fireworks_ai" and not custom_pricing
+                else None
+            )
+            if fireworks_reported_cost is not None:
+                return fireworks_reported_cost
 
             response_cost = completion_cost(
                 completion_response=response_object,

@@ -11501,3 +11501,96 @@ def test_hosted_vllm_rerank_cost_preserves_configured_pricing_mode(
     )
 
     assert cost == pytest.approx(expected)
+
+
+_FIREWORKS_ROUTER: Final = "accounts/fireworks/routers/auto"
+_FIREWORKS_REPORTED_COST: Final = 0.004
+
+
+def _fireworks_text_completion() -> litellm.TextCompletionResponse:
+    return litellm.TextCompletionResponse(
+        id="cmpl-1",
+        model=_FIREWORKS_ROUTER,
+        choices=[{"index": 0, "text": "ok", "finish_reason": "stop"}],
+        usage={"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "cost": _FIREWORKS_REPORTED_COST},
+    )
+
+
+def _fireworks_responses_api_response() -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1700000000,
+        model=_FIREWORKS_ROUTER,
+        object="response",
+        output=[],
+        usage={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120, "cost": _FIREWORKS_REPORTED_COST},
+    )
+
+
+@pytest.mark.parametrize(
+    ("build_response", "call_type"),
+    [(_fireworks_text_completion, "atext_completion"), (_fireworks_responses_api_response, "aresponses")],
+)
+def test_fireworks_reported_cost_is_billed_as_is_outside_chat_completions(
+    monkeypatch: pytest.MonkeyPatch,
+    build_response: Callable[[], litellm.TextCompletionResponse | ResponsesAPIResponse],
+    call_type: Literal["atext_completion", "aresponses"],
+):
+    monkeypatch.setattr(litellm, "cost_discount_config", {"fireworks_ai": 0.5})
+    cost: Final = response_cost_calculator(
+        response_object=build_response(),
+        model=_FIREWORKS_ROUTER,
+        custom_llm_provider="fireworks_ai",
+        call_type=call_type,
+        optional_params={},
+    )
+    assert cost == _FIREWORKS_REPORTED_COST
+
+
+def test_fireworks_reported_cost_does_not_override_custom_pricing_or_other_providers(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "cost_discount_config", {})
+    priced: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+    custom_priced_cost: Final = response_cost_calculator(
+        response_object=_fireworks_text_completion(),
+        model=_FIREWORKS_ROUTER,
+        custom_llm_provider="fireworks_ai",
+        call_type="atext_completion",
+        optional_params={},
+        custom_pricing=True,
+        custom_cost_per_token=priced,
+    )
+    other_provider_cost: Final = response_cost_calculator(
+        response_object=_fireworks_text_completion(),
+        model="gpt-4.1-mini",
+        custom_llm_provider="openai",
+        call_type="atext_completion",
+        optional_params={},
+    )
+    assert custom_priced_cost == pytest.approx(100 * 0.001 + 20 * 0.002)
+    assert other_provider_cost != _FIREWORKS_REPORTED_COST
+
+
+def test_fireworks_reported_cost_keeps_a_cost_breakdown_that_sums_to_the_billed_cost(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "cost_discount_config", {"fireworks_ai": 0.5})
+    logging_obj: Final = Logging(
+        model=_FIREWORKS_ROUTER,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="atext_completion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="fireworks-reported-cost",
+        function_id="fireworks-reported-cost",
+    )
+    cost: Final = response_cost_calculator(
+        response_object=_fireworks_text_completion(),
+        model=_FIREWORKS_ROUTER,
+        custom_llm_provider="fireworks_ai",
+        call_type="atext_completion",
+        optional_params={},
+        litellm_logging_obj=logging_obj,
+    )
+    breakdown: Final = logging_obj.cost_breakdown
+    assert breakdown is not None
+    assert breakdown["total_cost"] == cost == _FIREWORKS_REPORTED_COST
+    assert breakdown["input_cost"] + breakdown["output_cost"] == pytest.approx(cost)
+    assert breakdown["original_cost"] == cost

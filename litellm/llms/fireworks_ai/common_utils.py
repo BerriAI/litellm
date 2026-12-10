@@ -170,9 +170,11 @@ def get_fireworks_served_model(hidden_params: object) -> str | None:
 
 def get_fireworks_reported_cost(usage: object) -> float | None:
     """Return the charge Fireworks reports in ``usage.cost``, which is billed as is."""
-    if not isinstance(usage, Mapping):
-        return None
-    cost: Final = _ADDITIONAL_HEADERS.validate_python(usage).get("cost")
+    cost: Final = (
+        _ADDITIONAL_HEADERS.validate_python(usage).get("cost")
+        if isinstance(usage, Mapping)
+        else getattr(usage, "cost", None)
+    )
     if isinstance(cost, bool) or not isinstance(cost, int | float):
         return None
     return float(cost) if math.isfinite(cost) and cost >= 0 else None

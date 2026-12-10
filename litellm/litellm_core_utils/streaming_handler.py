@@ -70,9 +70,7 @@ _GCHUNK_VALUE_FIELDS: Final[tuple[str, ...]] = (
     "provider_specific_fields",
 )
 _ABSENT_FIELD: Final = object()
-_USAGE_COST_HEADER_PROVIDERS: Final[frozenset[str]] = frozenset(
-    {LlmProviders.OPENROUTER.value, LlmProviders.FIREWORKS_AI.value}
-)
+_USAGE_COST_HEADER_PROVIDERS: Final[frozenset[str]] = frozenset({LlmProviders.OPENROUTER.value})
 
 
 def _next_sync_or_exhausted(it: Iterator[object]) -> object:
