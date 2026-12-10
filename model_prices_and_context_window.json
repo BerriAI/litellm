@@ -101018,10 +101018,10 @@
     },
     "fal_ai/blackforestlabs/flux-3/klein/base/edit-image/lora": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"fal prices blackforestlabs/flux-3/klein/base/edit-image/lora per output image by size ($0.0311 at 768x768, $0.035 at 1K, $0.0428 at 1.5K, $0.0544 at 2K, and $0.14 at 4K) and reports the charge for each request in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. One image is 0.8889 units at 768x768, 1.0 at 1024x1024 and the default image_size, 1.2222 at 1536x1536, and 1.5556 at 2048x2048, measured 2026-12-10. The per-image price is the 1K price and is used when the header is absent"},
+        "metadata": {"notes":"fal bills blackforestlabs/flux-3/klein/base/edit-image/lora at $0.035 per megapixel, rounding each image up to the nearest megapixel. The per-pixel rate is used when Fal reports the output size, and the flat per-image price prices the default 1 MP output like the sibling flux entries"},
         "mode": "image_generation",
-        "output_cost_per_billable_unit": 0.035,
         "output_cost_per_image": 0.035,
+        "output_cost_per_pixel": 3.337860107421875e-08,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/klein/base/edit-image/lora",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -101031,10 +101031,10 @@
     },
     "fal_ai/blackforestlabs/flux-3/klein/base/text-to-image/lora": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"fal prices blackforestlabs/flux-3/klein/base/text-to-image/lora per output image by size ($0.0311 at 768x768, $0.035 at 1K, $0.0428 at 1.5K, $0.0544 at 2K, and $0.14 at 4K) and reports the charge for each request in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. One image is 0.8889 units at 768x768, 1.0 at 1024x1024 and the default image_size, 1.2222 at 1536x1536, and 1.5556 at 2048x2048, measured 2026-12-10. The per-image price is the 1K price and is used when the header is absent"},
+        "metadata": {"notes":"fal bills blackforestlabs/flux-3/klein/base/text-to-image/lora at $0.035 per megapixel, rounding each image up to the nearest megapixel. The per-pixel rate is used when Fal reports the output size, and the flat per-image price prices the default 1 MP output like the sibling flux entries"},
         "mode": "image_generation",
-        "output_cost_per_billable_unit": 0.035,
         "output_cost_per_image": 0.035,
+        "output_cost_per_pixel": 3.337860107421875e-08,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/klein/base/text-to-image/lora",
         "supported_endpoints": [
             "/v1/images/generations"
@@ -101042,10 +101042,10 @@
     },
     "fal_ai/blackforestlabs/flux-3/klein/edit-image/lora": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"fal prices blackforestlabs/flux-3/klein/edit-image/lora per output image by size ($0.0107 at 768x768, $0.012 at 1K, $0.0147 at 1.5K, $0.0187 at 2K, and $0.048 at 4K) and reports the charge for each request in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. One image is 0.8889 units at 768x768, 1.0 at 1024x1024 and the default image_size, 1.2222 at 1536x1536, and 1.5556 at 2048x2048, measured 2026-12-10. The per-image price is the 1K price and is used when the header is absent"},
+        "metadata": {"notes":"fal bills blackforestlabs/flux-3/klein/edit-image/lora at $0.012 per megapixel, rounding each image up to the nearest megapixel. The per-pixel rate is used when Fal reports the output size, and the flat per-image price prices the default 1 MP output like the sibling flux entries"},
         "mode": "image_generation",
-        "output_cost_per_billable_unit": 0.012,
         "output_cost_per_image": 0.012,
+        "output_cost_per_pixel": 1.1444091796875e-08,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/klein/edit-image/lora",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -101055,10 +101055,10 @@
     },
     "fal_ai/blackforestlabs/flux-3/klein/text-to-image/lora": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"fal prices blackforestlabs/flux-3/klein/text-to-image/lora per output image by size ($0.0107 at 768x768, $0.012 at 1K, $0.0147 at 1.5K, $0.0187 at 2K, and $0.048 at 4K) and reports the charge for each request in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. One image is 0.8889 units at 768x768, 1.0 at 1024x1024 and the default image_size, 1.2222 at 1536x1536, and 1.5556 at 2048x2048, measured 2026-12-10. The per-image price is the 1K price and is used when the header is absent"},
+        "metadata": {"notes":"fal bills blackforestlabs/flux-3/klein/text-to-image/lora at $0.012 per megapixel, rounding each image up to the nearest megapixel. The per-pixel rate is used when Fal reports the output size, and the flat per-image price prices the default 1 MP output like the sibling flux entries"},
         "mode": "image_generation",
-        "output_cost_per_billable_unit": 0.012,
         "output_cost_per_image": 0.012,
+        "output_cost_per_pixel": 1.1444091796875e-08,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/klein/text-to-image/lora",
         "supported_endpoints": [
             "/v1/images/generations"
@@ -108207,10 +108207,10 @@
     },
     "fal_ai/krea/v3/edit": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"fal prices krea/v3/edit at $0.03 per output image at 1K and $0.06 above 1K, plus $0.02 per reference image at 1K and $0.07 above 1K, with surcharges for high and ultra reasoning, and reports the charge for each request in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. One image with one 1024x1024 reference image is 2.0 units ($0.05) at 1024x1024 and 3.2 units ($0.08) at the default image_size auto, measured 2026-12-10. The per-image price is the default image_size price with one 1K reference image and is used when the header is absent"},
+        "metadata": {"comment":"per image at the default image_size auto (about 2048x2048) with one 1K reference image, which the page prices at $0.06 above 1K plus $0.02 per 1K reference image and fal billed as 3.2 x-fal-billable-units at the pricing API unit price $0.025 on 2026-12-10; a 1K output is $0.03, a reference image above 1K is $0.07, high reasoning adds $0.02, and ultra reasoning adds $0.20; the row stays on a flat per-image price because the /fal_ai pass-through, the only LiteLLM route that reaches this endpoint, rejects a billable-unit row while krea/v3 rows carry different unit rates"},
         "mode": "image_generation",
-        "output_cost_per_billable_unit": 0.025,
         "output_cost_per_image": 0.08,
+        "output_cost_per_pixel": 2.384185791015625e-08,
         "source": "https://fal.ai/models/krea/v3/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -108220,10 +108220,10 @@
     },
     "fal_ai/krea/v3/text-to-image": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"fal prices krea/v3/text-to-image at $0.03 per image at 1K and $0.06 above 1K, plus $0.02 for high reasoning, and reports the charge for each request in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. One image is 1.2 units ($0.03) at 1024x1024, 2.4 units ($0.06) at 2048x2048 and the default image_size auto, and 2.0 units ($0.05) at 1024x1024 with reasoning_level high, measured 2026-12-10. The per-image price is the default image_size price and is used when the header is absent"},
+        "metadata": {"comment":"per image at the default image_size auto (about 2048x2048), which the page prices at $0.06 above 1K and fal billed as 2.4 x-fal-billable-units at the pricing API unit price $0.025 on 2026-12-10; a 1K image is $0.03 (1.2 units) and high reasoning adds $0.02; the row stays on a flat per-image price because the /fal_ai pass-through, the only LiteLLM route that reaches this endpoint, rejects a billable-unit row while krea/v3 rows carry different unit rates"},
         "mode": "image_generation",
-        "output_cost_per_billable_unit": 0.025,
         "output_cost_per_image": 0.06,
+        "output_cost_per_pixel": 2.384185791015625e-08,
         "source": "https://fal.ai/models/krea/v3/text-to-image",
         "supported_endpoints": [
             "/v1/images/generations"
