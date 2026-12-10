@@ -374,11 +374,7 @@ async def test_responses_followup_keeps_the_caller_model_across_the_chat_complet
     ("tool_choice", "followup_tool_choice"),
     [
         (
-            {
-                "type": "allowed_tools",
-                "mode": "required",
-                "tools": [{"type": "function", "name": "litellm_web_search"}],
-            },
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "litellm_web_search"}]},
             {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "litellm_web_search"}]},
         ),
         ({"type": "function", "name": "litellm_web_search"}, None),
@@ -558,7 +554,9 @@ async def test_responses_turn_stops_at_the_deployment_cap_with_the_model_answer(
 async def test_responses_last_follow_up_blocks_tool_calls_when_search_was_the_only_tool(
     monkeypatch, openai_responses_model, perplexity_search
 ):
-    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])]
+    )
 
     response = await litellm.aresponses(
         max_agentic_loops=1,
@@ -595,7 +593,9 @@ def _responses_allowed_tools(*names: str) -> dict:
 async def test_responses_last_follow_up_keeps_the_allowed_tools_limit(
     allowed_client_tools, last_call_tools, last_call_tool_choice, monkeypatch, openai_responses_model, perplexity_search
 ):
-    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])]
+    )
 
     response = await litellm.aresponses(
         max_agentic_loops=1,

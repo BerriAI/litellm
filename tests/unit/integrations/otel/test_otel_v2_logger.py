@@ -587,7 +587,9 @@ def test_cache_hit_without_pre_call_emits_zero_cost_span():
         saved_cache_cost=0.002,
         cost_breakdown={"input_cost": 0.0, "output_cost": 0.0, "total_cost": 0.0, "tool_usage_cost": 0.0},
     )
-    asyncio.run(logger.async_log_success_event(_kwargs(payload=payload), None, None, None))
+    asyncio.run(
+        logger.async_log_success_event(_kwargs(payload=payload), None, None, None)
+    )
     (span,) = exporter.get_finished_spans()
     assert span.attributes[LiteLLM.CACHE_HIT] is True
     assert span.attributes[LiteLLM.SAVED_CACHE_COST] == 0.002
@@ -610,7 +612,9 @@ def test_cache_miss_without_pre_call_still_emits_no_span():
     with no ``pre_call`` carrier and no cache hit still emits nothing."""
     logger, exporter = _logger()
     payload: Final = _payload(cache_hit=False, response_cost=0.002)
-    asyncio.run(logger.async_log_success_event(_kwargs(payload=payload), None, None, None))
+    asyncio.run(
+        logger.async_log_success_event(_kwargs(payload=payload), None, None, None)
+    )
     assert exporter.get_finished_spans() == ()
 
 
@@ -2630,17 +2634,14 @@ async def test_background_response_sweep_groups_the_prune_and_lookup(
     async def unused(*_args: object) -> NoReturn:
         pytest.fail("An empty sweep must not start polling")
 
-    assert (
-        await sweep_background_response_polls(
-            SimpleNamespace(prune=prune, unleased=unleased),
-            BackgroundResponsePoller(now=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc)),
-            unused,
-            "https://api.example.com",
-            unused,
-            lambda creator: True,
-        )
-        == ()
-    )
+    assert await sweep_background_response_polls(
+        SimpleNamespace(prune=prune, unleased=unleased),
+        BackgroundResponsePoller(now=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc)),
+        unused,
+        "https://api.example.com",
+        unused,
+        lambda creator: True,
+    ) == ()
     await asyncio.sleep(0)
 
     spans = {span.name: span for span in exporter.get_finished_spans()}
@@ -2706,9 +2707,7 @@ def test_disabled_background_service_spans_drop_service_calls_detached_from_thei
     ambient: Final = server if parent_source == "ambient" else None
     if detached_by == "post_response_phase":
         try:
-            _service_hook_from_post_response_task(
-                logger, payload, parent=parent, ambient=ambient, end_time=_REQUEST_END
-            )
+            _service_hook_from_post_response_task(logger, payload, parent=parent, ambient=ambient, end_time=_REQUEST_END)
         finally:
             server.end(end_time=to_ns(_REQUEST_END + 1))
     else:

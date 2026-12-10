@@ -298,9 +298,7 @@ def test_langfuse_gets_an_applications_own_request_span_on_litellms_provider_as_
             LITELLM_TRACER_NAME, {GenAI.OPERATION_NAME: "execute_tool", GenAI.REQUEST_MODEL: "m"}, id="tool-call"
         ),
         pytest.param(
-            LITELLM_TRACER_NAME,
-            {GenAI.OPERATION_NAME: "chat", LANGFUSE_OBSERVATION_TYPE: "generation"},
-            id="model-call",
+            LITELLM_TRACER_NAME, {GenAI.OPERATION_NAME: "chat", LANGFUSE_OBSERVATION_TYPE: "generation"}, id="model-call"
         ),
         pytest.param(
             LITELLM_TRACER_NAME,
@@ -544,7 +542,9 @@ def test_a_request_counts_the_time_spent_reading_its_body_but_not_the_time_it_wa
             clock.shift(UPLOAD)
             yield payload[10:]
 
-        response: Final = rig.client.post(PATHS[1], content=slow_upload(), headers={"content-type": "application/json"})
+        response: Final = rig.client.post(
+            PATHS[1], content=slow_upload(), headers={"content-type": "application/json"}
+        )
 
     (server,) = [span for span in rig.langfuse.get_finished_spans() if span.kind is SpanKind.SERVER]
     received_at: Final = datetime.fromisoformat(response.headers["x-received-at"])

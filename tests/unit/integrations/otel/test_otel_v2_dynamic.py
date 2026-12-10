@@ -112,7 +112,9 @@ def test_langfuse_and_weave_send_list_or_dict_keys_as_their_text(callback, param
         ("weave_otel", {"wandb_api_key": "w", "weave_project_id": [1]}),
     ],
 )
-def test_list_or_dict_credentials_without_an_owned_otlp_exporter_stay_on_the_default_tracer(callback, params, caplog):
+def test_list_or_dict_credentials_without_an_owned_otlp_exporter_stay_on_the_default_tracer(
+    callback, params, caplog
+):
     cache = _cache(callback, exporters=[ExporterSpec(kind="in_memory")])
     default = NoOpTracer()
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):

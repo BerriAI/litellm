@@ -467,14 +467,18 @@ async def _call(
             ("SIMPLE", "heuristic_scorer", "tier-up", "from-header"),
             id="auto-routed success",
         ),
-        pytest.param("tier-up", _SUCCESS_REQUEST_METRICS, ("None", "None", "None", "from-header"), id="direct success"),
+        pytest.param(
+            "tier-up", _SUCCESS_REQUEST_METRICS, ("None", "None", "None", "from-header"), id="direct success"
+        ),
         pytest.param(
             "smart-router-down",
             _FAILURE_EVENT_METRICS,
             ("SIMPLE", "heuristic_scorer", "tier-down", "from-header"),
             id="auto-routed failure",
         ),
-        pytest.param("tier-down", _FAILURE_EVENT_METRICS, ("None", "None", "None", "from-header"), id="direct failure"),
+        pytest.param(
+            "tier-down", _FAILURE_EVENT_METRICS, ("None", "None", "None", "from-header"), id="direct failure"
+        ),
     ],
 )
 @pytest.mark.asyncio
@@ -705,7 +709,9 @@ _COOLDOWN_LABELS: Final = {
             {**_COOLDOWN_LABELS, "metadata_department": "None"},
             id="metadata",
         ),
-        pytest.param({"custom_prometheus_tags": ["prod"]}, {**_COOLDOWN_LABELS, "tag_prod": "false"}, id="tags"),
+        pytest.param(
+            {"custom_prometheus_tags": ["prod"]}, {**_COOLDOWN_LABELS, "tag_prod": "false"}, id="tags"
+        ),
         pytest.param(
             {"custom_prometheus_metadata_labels": ["metadata.department"], "custom_prometheus_tags": ["prod"]},
             {**_COOLDOWN_LABELS, "metadata_department": "None", "tag_prod": "false"},
