@@ -10392,7 +10392,7 @@ export interface paths {
         put?: never;
         /**
          * Submit Budget Increase Request
-         * @description Submit a budget increase request pointing to a LiteLLM_BudgetTable entry.
+         * @description Submit a budget increase request for a user, team, team member, organization, or virtual key.
          */
         post: operations["submit_budget_increase_request_management_v1_budget_increase_requests_post"];
         delete?: never;

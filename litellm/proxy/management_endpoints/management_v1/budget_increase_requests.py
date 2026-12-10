@@ -329,7 +329,7 @@ async def get_budget_increase_quota(_actor: _Actor, hierarchy: _Hierarchy) -> Bu
 async def submit_budget_increase_request(
     body: BudgetIncreaseSubmission, user_api_key_dict: _Caller, hierarchy: _Hierarchy
 ) -> SmartBudgetIncreaseRequest:
-    """Submit a budget increase request pointing to a LiteLLM_BudgetTable entry."""
+    """Submit a budget increase request for a user, team, team member, organization, or virtual key."""
     entity_id: Final = (
         ":".join(parse_team_member_id(body.entity_id)) if body.entity_type == "team_member" else body.entity_id
     )
