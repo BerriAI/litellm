@@ -37,12 +37,12 @@ async def serve_artifacts(
     if not tools:
         raise HTTPException(status_code=403, detail="Artifact tools are unavailable for this connection")
 
-    async def list_tools(_ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:
+    async def list_tools(_ctx: ServerRequestContext[object], params: PaginatedRequestParams | None) -> ListToolsResult:
         if params is not None and params.cursor is not None:
             raise MCPError(code=INVALID_PARAMS, message="Invalid pagination cursor; start a fresh listing")
         return ListToolsResult(tools=list(tools))
 
-    async def call_tool(_ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
+    async def call_tool(_ctx: ServerRequestContext[object], params: CallToolRequestParams) -> CallToolResult:
         request: Final = Request(scope)
         result: Final = await dispatch_artifact_tool(
             params.name,

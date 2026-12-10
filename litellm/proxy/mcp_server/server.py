@@ -2690,6 +2690,7 @@ if MCP_AVAILABLE:
             ) = await extract_mcp_auth_context(scope, path)
             if (
                 path.rstrip("/") == "/mcp"
+                and scope.get("query_string")
                 and StarletteRequest(scope).query_params.get("tools") == "artifacts"
                 and not _mcp_proxy_mode.get()
             ):
