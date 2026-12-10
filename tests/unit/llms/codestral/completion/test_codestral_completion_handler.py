@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import json
 import queue
 from collections.abc import Mapping
@@ -119,12 +120,15 @@ async def test_fim_stream_reports_the_usage_mistral_sends(
 
 
 @pytest.mark.asyncio
-async def test_fim_stream_keeps_the_token_estimate_when_the_server_sends_empty_usage(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "usage", [{}, {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}], ids=["empty", "null"]
+)
+async def test_fim_stream_keeps_the_token_estimate_when_the_server_sends_usage_without_counts(
+    usage: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     respx_mock.post("https://codestral.mistral.ai/v1/fim/completions").mock(
-        return_value=httpx.Response(200, content=_fim_stream_body_with_usage(usage_on_own_chunk=False, usage={}))
+        return_value=httpx.Response(200, content=_fim_stream_body_with_usage(usage_on_own_chunk=False, usage=usage))
     )
 
     prompt_tokens, completion_tokens = (await _streamed_usage(sync_stream=False))[-1]
@@ -147,12 +151,12 @@ class _LoggedCosts(CustomLogger):
         self.costs.put(kwargs["response_cost"])
 
 
-def _fim_reply_with_cached_usage(request: httpx.Request) -> httpx.Response:
+def _fim_reply_with_cached_usage(request: httpx.Request, reply_model: str = "codestral-latest") -> httpx.Response:
     if json.loads(request.content).get("stream"):
         return httpx.Response(200, content=_fim_stream_body_with_usage(usage_on_own_chunk=False, usage=_CACHED_USAGE))
     return httpx.Response(
         200,
-        json={"id": "c1", "object": "chat.completion", "created": 1, "model": "codestral-latest",
+        json={"id": "c1", "object": "chat.completion", "created": 1, "model": reply_model,
               "choices": [{"index": 0, "message": {"role": "assistant", "content": "return 1"}, "finish_reason": "stop"}],
               "usage": _CACHED_USAGE},
     )
@@ -210,6 +214,26 @@ async def test_fim_stream_on_the_retired_codestral_name_bills_like_the_non_strea
     non_streamed_cost: Final = await _logged_cost(
         capture, stream=False, model="text-completion-codestral/codestral-2405"
     )
+
+    assert isinstance(non_streamed_cost, float) and non_streamed_cost > 0
+    assert streamed_cost == pytest.approx(non_streamed_cost)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["codestral-2508", "mistral-code-latest", "mistral-code-fim-latest"])
+async def test_fim_on_a_codestral_alias_bills_the_same_streamed_or_not(
+    model: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    # Mistral echoes these names back as the response model (direct FIM calls, 2026-12-10)
+    respx_mock.post("https://codestral.mistral.ai/v1/fim/completions").mock(
+        side_effect=functools.partial(_fim_reply_with_cached_usage, reply_model=model)
+    )
+    capture: Final = _LoggedCosts()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    streamed_cost: Final = await _logged_cost(capture, stream=True, model=f"text-completion-codestral/{model}")
+    non_streamed_cost: Final = await _logged_cost(capture, stream=False, model=f"text-completion-codestral/{model}")
 
     assert isinstance(non_streamed_cost, float) and non_streamed_cost > 0
     assert streamed_cost == pytest.approx(non_streamed_cost)
