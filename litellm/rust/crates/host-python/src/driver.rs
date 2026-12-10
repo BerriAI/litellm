@@ -27,7 +27,7 @@ use crate::PythonHostCalls;
 use crate::caller::{PythonCaller, PythonResult, Yielded};
 use crate::handle::{Execution, ExecutionBody, ExecutionStep, StepTypes};
 use crate::hooks::{HookStep, PythonCallEvent, PythonCallHooks};
-use crate::rust::{RustMachine, RustPoll, pipe_enabled};
+use crate::rust::{PipeOutput, RustMachine, RustPoll};
 use crate::{Error, InvokeError, PythonBinding};
 
 type ProtocolOf<H> = <H as PythonBinding>::Protocol;
@@ -111,6 +111,37 @@ type SharedParts<H, L> = Arc<Mutex<Parts<H, L>>>;
 enum Setup<E> {
     Host(PyErr),
     Decode(InvokeError<E>),
+}
+
+/// The chunks a pipe wrote, handed to the stream hooks once: when the caller resumes the call
+/// at the pipe's end, or when the call is dropped mid-pipe so abandoned-stream usage counts them.
+struct PipedChunks<H: PythonBinding, L: PythonCallHooks> {
+    parts: SharedParts<H, L>,
+    output: PipeOutput<ChunkOf<H>>,
+}
+
+impl<H: PythonBinding, L: PythonCallHooks> PipedChunks<H, L> {
+    /// Whether the reader went away before the pipe ended.
+    fn observe(&self) -> PyResult<bool> {
+        let piped = self.output.lock().take();
+        let mut parts = self.parts.lock();
+        let Parts { binding, hooks, .. } = &mut *parts;
+        Python::attach(|py| {
+            piped.observed.into_iter().try_for_each(|chunk| {
+                let chunk = binding.encode_chunk(py, chunk)?;
+                hooks.on_stream_chunk(py, &chunk)
+            })
+        })?;
+        Ok(piped.detached)
+    }
+}
+
+impl<H: PythonBinding, L: PythonCallHooks> Drop for PipedChunks<H, L> {
+    fn drop(&mut self) {
+        if let Err(error) = self.observe() {
+            Python::attach(|py| error.write_unraisable(py, None));
+        }
+    }
 }
 
 /// The route's public exception for a Rust failure. When classification itself fails,
@@ -396,10 +427,7 @@ where
     }
 
     fn pipes(&self) -> bool {
-        self.rust.asynchronous()
-            && !self.detached
-            && pipe_enabled()
-            && self.parts().binding.chunk_bytes().is_some()
+        self.rust.asynchronous() && !self.detached && self.parts().binding.chunk_bytes().is_some()
     }
 
     /// Lets the Rust runtime write the chunks that follow to a socket the caller reads, so the
@@ -416,6 +444,10 @@ where
         writer.set_nonblocking(true).map_err(PyErr::from)?;
         let tail = self.unobserved_tail.clone();
         let (pumped, output) = Python::attach(|py| self.rust.pipe(py, writer, chunk_bytes, tail))?;
+        let piped = PipedChunks {
+            parts: Arc::clone(&self.parts),
+            output,
+        };
         let socket = Python::attach(|py| {
             let options = PyDict::new(py);
             options.set_item("fileno", reader.into_raw_fd())?;
@@ -431,18 +463,7 @@ where
         if interrupted.is_none() {
             self.caller.await_python(pumped).await?;
         }
-        let piped = output.lock().take();
-        self.detached |= piped.detached;
-        {
-            let mut parts = self.parts();
-            let Parts { binding, hooks, .. } = &mut *parts;
-            Python::attach(|py| {
-                piped.observed.into_iter().try_for_each(|chunk| {
-                    let chunk = binding.encode_chunk(py, chunk)?;
-                    hooks.on_stream_chunk(py, &chunk)
-                })
-            })?;
-        }
+        self.detached |= piped.observe()?;
         interrupted.map_or(Ok(()), |error| Err(InvokeError::Python(error)))
     }
 

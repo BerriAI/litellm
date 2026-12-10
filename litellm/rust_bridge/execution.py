@@ -77,17 +77,15 @@ class _FramePipe:
         return cls(reader, writer)
 
     async def read(self) -> bytes | None:
-        while True:
-            data: bytes = await self._reader.read(_PIPE_READ_SIZE)
-            if not data:
-                held: Final = self._held
-                self._held = b""
-                return held or None
-            buffered: Final = self._held + data
-            end: Final = _whole_frames_end(buffered)
-            self._held = buffered[end:]
-            if end:
-                return buffered[:end]
+        data: Final[bytes] = await self._reader.read(_PIPE_READ_SIZE)
+        if not data:
+            held: Final = self._held
+            self._held = b""
+            return held or None
+        buffered: Final = self._held + data
+        end: Final = _whole_frames_end(buffered)
+        self._held = buffered[end:]
+        return buffered[:end] if end else await self.read()
 
     def close(self) -> None:
         self._writer.close()
@@ -126,7 +124,7 @@ def _hand_off(
             stream: Final = open_stream(execution, head)
             cleanup.pop_all()
             return stream
-        case StreamChunk():
+        case StreamChunk() | StreamPipe():
             raise RuntimeError("execution yielded a chunk before opening a stream")
 
 

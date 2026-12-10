@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::Poll;
 
 use bytes::Bytes;
@@ -55,13 +55,6 @@ impl<C> Piped<C> {
 }
 
 pub(super) type PipeOutput<C> = Arc<parking_lot::Mutex<Piped<C>>>;
-
-pub(super) fn pipe_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("LITELLM_RUST_STREAM_PIPE").map_or(true, |value| value != "0")
-    })
-}
 
 pub(super) enum RustPoll<T> {
     Ready(T),

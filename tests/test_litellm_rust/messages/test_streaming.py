@@ -1,4 +1,5 @@
 import asyncio
+import gc
 from collections.abc import AsyncIterator, Iterator
 from typing import Final
 
@@ -14,6 +15,17 @@ from tests.test_litellm_rust.support.routing import assert_served_natively
 pytestmark = pytest.mark.requires_rust_extension
 
 STREAM: Final = ResponseSpec(body=None, events=MESSAGES_EVENTS)
+_STARTED: Final = {
+    **MESSAGES_RESPONSE,
+    "content": [],
+    "stop_reason": None,
+    "usage": {"input_tokens": 5, "output_tokens": 1},
+}
+_FINAL_USAGE_IN_LAST_DELTA: Final = ResponseSpec(
+    body=None,
+    events=(("message_start", {"type": "message_start", "message": _STARTED}), *MESSAGES_EVENTS[1:]),
+    chunk_delay=0.2,
+)
 
 
 @pytest.fixture
@@ -90,6 +102,29 @@ async def test_stream_cancelled_while_waiting_on_the_provider_logs_success_for_w
     assert len(success) == 1
     assert success[0].response.usage.prompt_tokens == MESSAGES_RESPONSE["usage"]["input_tokens"]
     assert "log_failure_event" not in recorder.names
+
+
+async def _read_through_message_stop_and_drop(server: RecordingServer, recorder: RecordingLogger) -> None:
+    stream: Final = await call(server, stream=True, callbacks=[recorder])
+    assert isinstance(stream, AsyncIterator)
+    read: Final = bytearray()
+    while b"event: message_stop" not in read:
+        read.extend(await anext(stream))
+
+
+@pytest.mark.asyncio
+async def test_stream_dropped_after_its_last_event_logs_the_usage_the_caller_received(
+    server: RecordingServer,
+) -> None:
+    server.enqueue(_FINAL_USAGE_IN_LAST_DELTA)
+    recorder: Final = RecordingLogger()
+
+    await _read_through_message_stop_and_drop(server, recorder)
+    gc.collect()
+
+    success: Final = await recorder.wait_for_async("async_log_success_event")
+    assert len(success) == 1
+    assert success[0].response.usage.completion_tokens == 4
 
 
 async def _streamed_pre_call_input(server: RecordingServer) -> object:
