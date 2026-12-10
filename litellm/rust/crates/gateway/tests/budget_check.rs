@@ -3,7 +3,8 @@
 //! budget error before anything reaches the provider. A served call charges the key the cost its
 //! route settled, thinking and web search included, so the key's own calls spend it past its budget,
 //! and so does a streamed call its client drops or its provider cuts short, as Python charges it. A
-//! call to a model the route cannot price goes to Python, which prices it. Supervised web searches require a search price for every caller.
+//! call to a model the route cannot price goes to Python, which prices it. Beside Python, a web
+//! search needs a search price whoever calls.
 
 mod keys;
 
@@ -291,7 +292,8 @@ async fn messages_beside_registrations_record_one_charge(
 
 /// A budgeted key's call to a model the Rust route does not price would charge it nothing, so it
 /// goes to Python before anything reaches the provider, whether or not the key is over its budget.
-/// So does a call offering web search to a model whose row has no search price.
+/// So does a call offering web search to a model whose row has no search price, with or without a
+/// budget.
 #[rstest]
 #[case::no_budget_and_no_search_price(json!({}), NO_SEARCH_PRICE, web_search(), "model")]
 #[case::on_a_model_the_cost_map_does_not_name(json!({"max_budget": 10.0, "spend": 9.5}), UNKNOWN, json!({}), "model")]

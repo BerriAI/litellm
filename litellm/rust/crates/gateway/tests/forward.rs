@@ -487,7 +487,13 @@ const NOPE: &str = r#"{"model":"nope","max_tokens":8,"messages":[{"role":"user",
     CLAUDE,
     "python; reason=settings"
 )]
-#[case::search_interception("search_tools: [{search_tool_name: docs}]\nlitellm_settings: {callbacks: [websearch_interception]}", "/v1/messages", MASTER_KEY, r#"{"model":"claude","messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]}"#, "python; reason=settings")]
+#[case::search_interception(
+    "search_tools: [{search_tool_name: docs}]\nlitellm_settings: {callbacks: [websearch_interception]}",
+    "/v1/messages",
+    MASTER_KEY,
+    r#"{"model":"claude","messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]}"#,
+    "python; reason=settings"
+)]
 #[case::another_route("", "/v1/chat/completions", MASTER_KEY, CLAUDE, "python; reason=route")]
 #[case::another_caller(
     "",
