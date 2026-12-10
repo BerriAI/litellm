@@ -6671,14 +6671,15 @@ def completion(
                 **mapping_special_params,
             )
 
-        deployment_mapping_info: Final = (
-            _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, Mapping) else None
-        )
         # The `responses/` prefix is stripped from the model id, so the route decision needs the mode.
         validated_model_info: Final = (
-            {**(deployment_mapping_info or {}), "mode": "responses"}
+            _MODEL_INFO_ADAPTER.validate_python(
+                {**(model_info if isinstance(model_info, Mapping) else {}), "mode": "responses"}
+            )
             if bridges_to_responses_api and custom_llm_provider == "bedrock"
-            else deployment_mapping_info
+            else _MODEL_INFO_ADAPTER.validate_python(model_info)
+            if isinstance(model_info, Mapping)
+            else None
         )
         optional_params = optional_params_for_model_info(validated_model_info, reasoning_drop_warnings)
         fakes_stream: Final = partial(
