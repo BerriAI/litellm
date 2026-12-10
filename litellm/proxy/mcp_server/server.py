@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import ConfigDict, TypeAdapter, ValidationError
+from starlette.datastructures import QueryParams
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -2690,9 +2691,8 @@ if MCP_AVAILABLE:
             ) = await extract_mcp_auth_context(scope, path)
             if (
                 path.rstrip("/") == "/mcp"
-                and scope.get("query_string")
-                and StarletteRequest(scope).query_params.get("tools") == "artifacts"
                 and not _mcp_proxy_mode.get()
+                and QueryParams(scope.get("query_string", b"")).get("tools") == "artifacts"
             ):
                 from litellm.proxy.mcp_server.artifact_transport import serve_artifacts
 
