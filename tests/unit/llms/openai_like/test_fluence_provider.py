@@ -210,21 +210,40 @@ def test_fluence_chat_never_borrows_the_openai_key(monkeypatch: pytest.MonkeyPat
     assert route.call_count == 0
 
 
-def test_fluence_responses_request_is_bridged_to_chat_completions():
+@pytest.mark.parametrize(
+    ("model", "expected_model"),
+    [
+        ("fluence/fluence/coder", "fluence/coder"),
+        ("fluence/openai/gpt-4.1-nano", "openai/gpt-4.1-nano"),
+    ],
+)
+def test_fluence_responses_request_is_bridged_to_chat_completions(model: str, expected_model: str):
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         response: Final = litellm.responses(
-            model="fluence/openai/gpt-4.1-nano",
+            model=model,
             input="Say hello",
             api_key="fluence-test-key",
         )
 
     body: Final = json.loads(route.calls.last.request.content)
     assert route.call_count == 1
-    assert body["model"] == "openai/gpt-4.1-nano"
+    assert body["model"] == expected_model
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     message_items: Final = [item for item in response.output if item.type == "message"]
     assert message_items[0].content[0].text == "Hello from Fluence"
+
+
+@pytest.mark.asyncio
+async def test_fluence_async_responses_request_keeps_the_routing_profile_id(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
+        await litellm.aresponses(model="fluence/fluence/coder", input="Say hello", api_key="fluence-test-key")
+
+    assert route.call_count == 1
+    assert json.loads(route.calls.last.request.content)["model"] == "fluence/coder"
 
 
 @pytest.mark.asyncio
