@@ -15433,6 +15433,7 @@ async def test_saved_refresh_metadata_is_bound_to_the_callers_stored_grant(
         (["api://app/tools.read", "tools.read"], None, _WORKING_GRANT, "tools.write", "tools.read tools.write"),
         (["tools.read,tools.list"], None, _WORKING_GRANT, "tools.read", "tools.read,tools.list tools.read"),
         (["tools.read,api://app/tools.write"], None, _WORKING_GRANT, "tools.read", "tools.read"),
+        (["user:read,write"], None, _WORKING_GRANT, "tools.read", "user:read,write tools.read"),
         (["tools.read"], None, _INVALIDATED_GRANT, "tools.write", "tools.read tools.write"),
         (_OVERSIZED_GRANT, None, _INVALIDATED_GRANT, "tools.read", "tools.read"),
         (_OVERSIZED_GRANT, ["tools.write"], _INVALIDATED_GRANT, "tools.read", "tools.write tools.read"),
@@ -15478,6 +15479,7 @@ async def test_managed_authorize_retains_the_previous_grant_unless_wildcard_or_d
                 "admin",
                 "logs_read_data",
                 "dashboards_read",
+                "user:read,write",
                 *_OVERSIZED_GRANT,
             ],
         }
