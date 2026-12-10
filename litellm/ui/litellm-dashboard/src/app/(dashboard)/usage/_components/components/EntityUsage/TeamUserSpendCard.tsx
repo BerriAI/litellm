@@ -89,7 +89,7 @@ const TeamUserSpendCard: React.FC<TeamUserSpendCardProps> = ({ accessToken, star
     enabled: Boolean(accessToken && startTime && endTime) && hasTeams,
     retry: false,
   };
-  const { data, isLoading, error } = useQuery(spendByUserQuery);
+  const { data, isLoading, error, refetch } = useQuery(spendByUserQuery);
   const rows = useMemo(() => sortBySpendDesc(data?.results ?? []), [data]);
 
   return (
@@ -116,6 +116,7 @@ const TeamUserSpendCard: React.FC<TeamUserSpendCardProps> = ({ accessToken, star
         isLoading={isLoading}
         isError={error !== null}
         errorMessage={error instanceof Error ? error.message : t("usage.teamUserSpend.loadFailed")}
+        onRetry={() => void refetch({ cancelRefetch: false })}
         maxBodyHeight={320}
         noDataMessage={
           teamIds.length === 0 ? t("usage.teamUserSpend.selectTeam") : t("usage.teamUserSpend.noUserSpend")
