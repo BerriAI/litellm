@@ -818,6 +818,31 @@ async def test_builtin_artifacts_enforces_per_tool_permissions_for_list_only_too
     listed_from_prefixed = await builtin_artifact_tools_for_caller(list_only_key)
     assert [tool.name for tool in listed_from_prefixed] == [LIST_ARTIFACTS_TOOL_NAME]
 
+    partially_loaded_opt_out = UserAPIKeyAuth(
+        user_id="owner",
+        api_key="k-opt-out-partial",
+        object_permission_id="op-no-mcp",
+        object_permission=None,
+    )
+
+    async def fake_hydrated(user_api_key_auth):
+        if user_api_key_auth.object_permission_id == "op-no-mcp":
+            return LiteLLM_ObjectPermissionTable(
+                object_permission_id="op-no-mcp",
+                mcp_servers=["no-mcp-servers"],
+            )
+        return user_api_key_auth.object_permission
+
+    monkeypatch.setattr(MCPRequestHandler, "key_object_permission_hydrated", staticmethod(fake_hydrated))
+    assert await builtin_artifact_tools_for_caller(partially_loaded_opt_out) == ()
+    opt_out_result = await dispatch_artifact_tool(
+        LIST_ARTIFACTS_TOOL_NAME,
+        {"litellm_tool_target": ARTIFACT_SERVER_NAME},
+        partially_loaded_opt_out,
+    )
+    assert opt_out_result is not None
+    assert opt_out_result.is_error is True
+
 
 @pytest.mark.asyncio
 async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(prisma, monkeypatch):

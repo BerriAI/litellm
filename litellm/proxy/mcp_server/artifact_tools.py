@@ -236,6 +236,12 @@ async def caller_may_use_artifacts(
     resource scopes, and ``no_mcp_servers`` opt-outs)."""
     if artifact_settings() is None or user_api_key_auth is None or not user_api_key_auth.user_id:
         return False
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    permission: Final = await MCPRequestHandler.key_object_permission_hydrated(user_api_key_auth)
+    granted: Final = (permission.mcp_servers if permission is not None else None) or []
+    if SpecialMCPServerNames.no_mcp_servers.value in granted:
+        return False
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
     registered: Final = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
@@ -252,13 +258,7 @@ async def caller_may_use_artifacts(
         return ARTIFACTS_MCP_ID in allowed_ids
 
     pinned: Final = bool(scoped_to) or user_api_key_auth.mcp_toolset_id is not None
-    if pinned or user_api_key_auth.mcp_session_resource_server_ids is not None:
-        return False
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
-
-    permission: Final = await MCPRequestHandler.key_object_permission_hydrated(user_api_key_auth)
-    granted: Final = (permission.mcp_servers if permission is not None else None) or []
-    return SpecialMCPServerNames.no_mcp_servers.value not in granted
+    return not (pinned or user_api_key_auth.mcp_session_resource_server_ids is not None)
 
 
 async def artifact_tool_definitions(
