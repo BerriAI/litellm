@@ -312,6 +312,44 @@ async def test_a_wildcard_deployment_named_by_its_id_is_filled_from_its_own_patt
         assert host.calls[-1].model == expected_upstream
 
 
+OWN_CACHE_FLAGS: Final = {"supports_prompt_caching": False, "supports_openai_prompt_cache_breakpoint": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "aliases", "expected_upstream", "expected_flags"),
+    [
+        ("openai/luna", {}, "openai/luna", OWN_CACHE_FLAGS),
+        ("gpt-4o-mini", {}, "openai/gpt-4o-mini", OWN_CACHE_FLAGS),
+        ("gpt-4o", {"gpt-4o": "openai/*"}, "openai/gpt-4o", OWN_CACHE_FLAGS),
+        ("nano", {"nano": "openai/gpt-4o"}, "openai/gpt-4o", dict.fromkeys(OWN_CACHE_FLAGS)),
+    ],
+    ids=["by-id-as-spelled", "by-id-under-its-provider", "by-an-alias-to-its-group", "by-an-alias-to-a-name"],
+)
+async def test_a_wildcard_served_under_another_name_is_filled_and_keeps_its_own_cache_flags(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    requested: str,
+    aliases: dict[str, str],
+    expected_upstream: str,
+    expected_flags: Mapping[str, object],
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            deployment("openai/*", "openai/luna", model="openai/*", model_info=dict(OWN_CACHE_FLAGS)),
+            deployment("openai/*", "gpt-4o-mini", model="openai/*", model_info=dict(OWN_CACHE_FLAGS)),
+        ],
+        model_group_alias=aliases,
+        num_retries=0,
+    )
+    await core.call("acompletion", {"model": requested, "messages": MESSAGES})
+    call: Final = host.calls[-1]
+    model_info: Final = call.kwargs["model_info"]
+    assert call.model == expected_upstream
+    assert isinstance(model_info, Mapping)
+    assert {flag: model_info.get(flag) for flag in OWN_CACHE_FLAGS} == expected_flags  # pyright: ignore[reportUnknownMemberType]  # the call's model_info
+
+
 @pytest.mark.asyncio
 async def test_select_by_litellm_model_name_finds_the_deployment(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")])

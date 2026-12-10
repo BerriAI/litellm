@@ -382,13 +382,27 @@ pub(crate) fn routed_deployment(
     groups: &[String],
     request: &str,
 ) -> Arc<Deployment> {
+    filled_deployment(
+        deployment,
+        groups,
+        request,
+        cache_flags_left_to_the_catalog(&deployment.raw_params),
+    )
+}
+
+pub(crate) fn filled_deployment(
+    deployment: &Arc<Deployment>,
+    groups: &[String],
+    request: &str,
+    flags_left_to_the_catalog: &[&str],
+) -> Arc<Deployment> {
     let model = &deployment.params.model;
     if !model.contains('*') {
         return deployment.clone();
     }
     let named = deployment_model_name(groups, request, model);
     let mut routed = Deployment::clone(deployment);
-    for flag in cache_flags_left_to_the_catalog(&deployment.raw_params) {
+    for flag in flags_left_to_the_catalog {
         routed.model_info.raw.remove(*flag);
     }
     routed
