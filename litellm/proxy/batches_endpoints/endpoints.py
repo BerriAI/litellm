@@ -206,24 +206,44 @@ async def _batch_cost_reported_elsewhere(
     batch_id: str,
     unified_batch_id: str | Literal[False],
     model_from_id: str | None,
+    managed_counterpart_id: str | None,
     requested_provider: str | None,
     llm_router: Router | None,
     prisma_client: PrismaClient | None,
 ) -> bool:
     if model_from_id is not None:
         return await _model_encoded_batch_cost_reported_elsewhere(batch_id, prisma_client)
-    counterpart_id: Final = await managed_batch_counterpart_id(batch_id, unified_batch_id, prisma_client)
-    counterpart_ids: Final = () if counterpart_id is None else (counterpart_id,)
+    counterpart_ids: Final = () if managed_counterpart_id is None else (managed_counterpart_id,)
     if unified_batch_id:
         return await batch_cost_already_charged(batch_id, counterpart_ids, prisma_client)
-    if counterpart_id is not None and await cost_poller_accounts_for_managed_batch(batch_id, prisma_client):
+    if managed_counterpart_id is not None and await cost_poller_accounts_for_managed_batch(batch_id, prisma_client):
         return True
     return await batch_charged_under_any_id(
         batch_id,
-        counterpart_id,
+        managed_counterpart_id,
         model_names_served_for_provider(llm_router, requested_provider),
         prisma_client,
     )
+
+
+async def _managed_counterpart_of_read(
+    batch_id: str,
+    unified_batch_id: str | Literal[False],
+    model_from_id: str | None,
+    prisma_client: PrismaClient | None,
+) -> str | None:
+    if model_from_id is not None:
+        return None
+    return await managed_batch_counterpart_id(batch_id, unified_batch_id, prisma_client)
+
+
+def _deployment_of_managed_batch(managed_batch_id: str | None) -> str | None:
+    if managed_batch_id is None:
+        return None
+    unified_batch_id: Final = is_base64_encoded_unified_file_id(managed_batch_id)
+    if unified_batch_id:
+        return get_model_id_from_unified_batch_id(unified_batch_id)
+    return decode_model_from_file_id(managed_batch_id)
 
 
 async def _model_encoded_batch_cost_reported_elsewhere(batch_id: str, prisma_client: PrismaClient | None) -> bool:
@@ -258,6 +278,7 @@ async def _batch_read_accounting(
     batch_id: str,
     unified_batch_id: str | Literal[False],
     model_from_id: str | None,
+    managed_counterpart_id: str | None,
     accounting_provider: str | None,
     team_id: str | None,
     llm_router: Router | None,
@@ -272,7 +293,13 @@ async def _batch_read_accounting(
     if recorded_cost is not None:
         return accounting_metadata, recorded_cost
     if await _batch_cost_reported_elsewhere(
-        batch_id, unified_batch_id, model_from_id, accounting_provider, llm_router, prisma_client
+        batch_id,
+        unified_batch_id,
+        model_from_id,
+        managed_counterpart_id,
+        accounting_provider,
+        llm_router,
+        prisma_client,
     ):
         return MappingProxyType({BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY: True}), None
     return accounting_metadata, None
@@ -828,10 +855,14 @@ async def retrieve_batch(
             or get_custom_llm_provider_from_request_query(request=request)
         )
         requested_provider: Final = named_provider or ("bedrock" if bedrock_batch_job else None)
+        managed_counterpart_id: Final = await _managed_counterpart_of_read(
+            batch_id, unified_batch_id, model_from_id, prisma_client
+        )
         accounting_metadata, recorded_cost = await _batch_read_accounting(
             batch_id,
             unified_batch_id,
             model_from_id,
+            managed_counterpart_id,
             "bedrock" if bedrock_batch_job else requested_provider,
             user_api_key_dict.team_id,
             llm_router,
@@ -906,6 +937,9 @@ async def retrieve_batch(
                 user_api_key_dict=user_api_key_dict,
                 custom_llm_provider=custom_llm_provider,
                 only_for_aws_region=bedrock_batch_job_region(batch_id) if named_provider is None else None,
+            )
+            add_deployment_model_info(
+                data=data, llm_router=llm_router, model_id=_deployment_of_managed_batch(managed_counterpart_id)
             )
             _raise_not_found_when_openai_fallback_unservable(
                 requested_provider=requested_provider,

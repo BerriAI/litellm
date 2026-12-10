@@ -1143,16 +1143,16 @@ def _usable_in_aws_region(credentials: Mapping[str, object], aws_region: str | N
 def add_deployment_model_info(
     data: dict,
     llm_router: Optional["Router"],
-    model_id: str,
+    model_id: str | None,
 ) -> None:
     """
     Stamp the resolved deployment's `model_info` onto a direct (non-router) batch call
     (in-place), the way the router does for routed calls, so the completed batch is
     priced by its deployment id instead of the published model rate.
     """
-    deployment: Final = (
-        llm_router.registry().credentials(model_id, form="deployment") if llm_router is not None else None
-    )
+    if llm_router is None or model_id is None:
+        return
+    deployment: Final = llm_router.registry().credentials(model_id, form="deployment")
     if deployment is None:
         return
     data["litellm_metadata"] = {

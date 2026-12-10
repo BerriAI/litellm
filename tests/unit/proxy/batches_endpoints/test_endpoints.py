@@ -3826,6 +3826,46 @@ async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_free_only_while
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("managed_batches", "creating_deployment"),
+    (
+        pytest.param((_managed_bedrock_job(),), "bedrock-batch", id="unified_id"),
+        pytest.param(
+            (_managed_bedrock_job(unified_object_id=_BEDROCK_JOB_MODEL_ENCODED_ID),),
+            "bedrock-batch",
+            id="model_encoded_id",
+        ),
+        pytest.param((_managed_bedrock_job(unified_object_id=_BEDROCK_JOB_ARN),), None, id="created_outside_the_proxy"),
+        pytest.param((), None, id="no_managed_row"),
+    ),
+)
+async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_priced_by_the_deployment_that_created_it(
+    retrieve_harness: RetrieveHarness,
+    managed_batches: tuple[SimpleNamespace, ...],
+    creating_deployment: str | None,
+):
+    retrieve_harness.router.get_credential_deployment.side_effect = lambda model_id, form: (
+        Deployment(
+            model_name="bedrock-batch",
+            litellm_params=LiteLLM_Params(model="bedrock/us.amazon.nova-lite-v1:0"),
+            model_info=ModelInfo(id="bedrock-batch-deployment"),
+        )
+        if model_id == "bedrock-batch"
+        else None
+    )
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "prisma_client", _batch_accounting_db(managed_batches=managed_batches)),
+    ):
+        await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider="bedrock")
+
+    model_info: Final = _provider_call_metadata(retrieve_harness).get("model_info")
+    priced_by: Final = model_info.get("id") if isinstance(model_info, Mapping) else None
+    assert priced_by == ("bedrock-batch-deployment" if creating_deployment else None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("managed_batch", "poller_active", "accounting"), _PROXY_CREATED_BATCH_READS)
 async def test_retrieve__model_encoded_read_of_a_proxy_created_batch_is_free_only_while_the_poller_accounts_for_it(
     retrieve_harness: RetrieveHarness,
