@@ -1361,15 +1361,15 @@ async def _any_candidate_allowed(
         return
     try:
         await check(candidates[0])
-        return
-    except ProxyException as first_error:
+    except ProxyException:
         for candidate in candidates[1:]:
             try:
                 await check(candidate)
-                return
             except ProxyException:
                 continue
-        raise first_error
+            else:
+                return
+        raise
 
 
 async def _check_advisor_models_access(
@@ -1398,11 +1398,7 @@ async def _check_advisor_models_access(
             param="tools",
             code=status.HTTP_400_BAD_REQUEST,
         )
-    token: Final = (
-        valid_token.model_copy(update={"aliases": {}, "team_model_aliases": {}})
-        if valid_token.aliases or valid_token.team_model_aliases
-        else valid_token
-    )
+    token: Final = valid_token.model_copy(update={"aliases": {}, "team_model_aliases": {}})
     key_token: Final = token.model_copy(update={"end_user_id": None}) if token.end_user_id is not None else token
     resolved_end_user: Final = (
         end_user_object
@@ -1415,7 +1411,7 @@ async def _check_advisor_models_access(
                 proxy_logging_obj=proxy_logging_obj,
                 token_end_user_max_budget=token.end_user_max_budget,
                 key_end_user_budget_id=get_key_end_user_budget_id(
-                    _KEY_METADATA_ADAPTER.validate_python(token.metadata)
+                    _KEY_METADATA_ADAPTER.validate_python(getattr(token, "metadata", None))
                 ),
             )
             if token.end_user_id is not None and prisma_client is not None
@@ -1470,7 +1466,7 @@ async def _check_advisor_models_access(
     alias_guard: Final = _IGNORE_GLOBAL_AND_ROUTER_ALIASES.set(True)
     try:
         for advisor_model in advisor_models:
-            candidates: Final = (
+            candidates = (
                 (advisor_model,)
                 if advisor_model in group_names
                 else (
