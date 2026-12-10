@@ -148,6 +148,8 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
     private = await _publish(gateway.prisma)
     public = await _publish(gateway.prisma)
     gateway.patch(f"/artifact/{public.artifact_id}", json={"visibility": "public"}).raise_for_status()
+    gateway.sign_in("out")
+    signed_in_via_public_link = gateway.get(f"/artifact/{public.artifact_id}")
     gateway.sign_in("no user")
 
     opened = gateway.get("/public/artifact", params={"artifact_id": public.artifact_id})
@@ -167,6 +169,7 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
     )
     assert opened.json()["team_id"] is None
     assert opened.json()["owner_email"] is None
+    assert (signed_in_via_public_link.status_code, signed_in_via_public_link.json()["owner_email"]) == (200, None)
     assert opened.headers["cache-control"] == "private, no-store"
     assert (refused.status_code, once_links_are_off.status_code, malformed.status_code) == (404, 404, 404)
     assert lookups_while_links_are_off == 0

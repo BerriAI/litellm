@@ -790,17 +790,28 @@ async def test_revision_checks_accept_the_same_database_millisecond_with_differe
 
 
 @pytest.mark.asyncio
-async def test_owner_email_is_returned_to_signed_in_viewers_and_withheld_from_unauthenticated_opens():
+async def test_owner_email_is_withheld_when_access_relies_on_a_public_link():
     prisma = fake_prisma()
     settings = db_settings(allow_public_links=True)
-    by_owner = await _publish(prisma, config=settings, visibility="public")
+    public_page = await _publish(prisma, config=settings, visibility="public", share_with=["guest"])
+    team_page = await _publish(prisma, config=settings, visibility="team")
     by_root = await _publish(prisma, viewer=ADMIN, config=settings, visibility="everyone")
 
     listed = await service.list_visible(prisma, ADMIN, Sharing(public_links=True, everyone=True))
-    signed_in_open = await service.opened(prisma, settings, TEAMMATE, by_owner.artifact_id)
-    public_open = await service.opened(prisma, settings, None, by_owner.artifact_id)
+    as_owner = await service.opened(prisma, settings, OWNER, public_page.artifact_id)
+    as_invited = await service.opened(prisma, settings, GUEST, public_page.artifact_id)
+    as_teammate_on_team_page = await service.opened(prisma, settings, TEAMMATE, team_page.artifact_id)
+    as_signed_in_via_public_link = await service.opened(prisma, settings, OUTSIDER, public_page.artifact_id)
+    as_anonymous_via_public_link = await service.opened(prisma, settings, None, public_page.artifact_id)
 
     emails_by_id = {artifact.artifact_id: artifact.owner_email for artifact in listed.artifacts}
-    assert emails_by_id == {by_owner.artifact_id: "owner@example.com", by_root.artifact_id: None}
-    assert signed_in_open is not None and signed_in_open.owner_email == "owner@example.com"
-    assert public_open is not None and public_open.owner_email is None
+    assert emails_by_id == {
+        public_page.artifact_id: "owner@example.com",
+        team_page.artifact_id: "owner@example.com",
+        by_root.artifact_id: None,
+    }
+    assert as_owner is not None and as_owner.owner_email == "owner@example.com"
+    assert as_invited is not None and as_invited.owner_email == "owner@example.com"
+    assert as_teammate_on_team_page is not None and as_teammate_on_team_page.owner_email == "owner@example.com"
+    assert as_signed_in_via_public_link is not None and as_signed_in_via_public_link.owner_email is None
+    assert as_anonymous_via_public_link is not None and as_anonymous_via_public_link.owner_email is None

@@ -263,6 +263,14 @@ def _listed_for(viewer: Viewer, sharing: Sharing) -> Mapping[str, object] | None
     }
 
 
+def _shows_owner_email(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | None) -> bool:
+    if viewer is None or row.owner is None:
+        return False
+    return row.visibility != ArtifactVisibility.PUBLIC or can_view(
+        row, viewer, Sharing(public_links=False, everyone=False)
+    )
+
+
 def _as_artifact(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | None) -> Artifact:
     editable: Final = viewer is not None and can_edit(row, viewer)
     return Artifact(
@@ -270,7 +278,7 @@ def _as_artifact(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | No
         title=row.title,
         visibility=ArtifactVisibility(row.visibility),
         owner_user_id=row.user_id,
-        owner_email=row.owner.user_email if viewer is not None and row.owner is not None else None,
+        owner_email=row.owner.user_email if _shows_owner_email(row, viewer) and row.owner is not None else None,
         team_id=row.team_id if editable else None,
         shared_with=tuple(
             ArtifactRecipient(user_id=share.user_id, user_email=share.user.user_email if share.user else None)
