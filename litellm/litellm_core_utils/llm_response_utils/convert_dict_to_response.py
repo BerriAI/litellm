@@ -913,7 +913,7 @@ def convert_to_model_response_object(
             if isinstance(error_obj, dict):
                 if "code" in error_obj:
                     error_args["status_code"] = error_obj["code"]
-                if "message" in error_obj:
+                if "message" in error_obj and error_obj["message"] is not None:
                     if isinstance(error_obj["message"], dict):
                         message_str = json.dumps(error_obj["message"])
                     else:

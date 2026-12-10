@@ -1545,6 +1545,22 @@ def test_convert_to_model_response_object_with_real_error():
     assert exc_info.value.message == "Rate limit exceeded"
     assert exc_info.value.status_code == 429
 
+def test_convert_to_model_response_object_with_null_error_message():
+    with pytest.raises(Exception, match=r"^Error in response object$") as exc_info:
+        convert_to_model_response_object(
+            model_response_object=ModelResponse(),
+            response_object={"error": {"message": None, "code": 502}},
+            stream=False,
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+            hidden_params=None,
+            _response_headers=None,
+            convert_tool_call_to_json_mode=False,
+        )
+
+    assert exc_info.value.status_code == 502
+
+
 def test_convert_to_model_response_object_with_empty_dict_error():
     """
     Test that convert_to_model_response_object handles completely empty error dict.
