@@ -43,13 +43,15 @@ class ModelCostVersion:
 
 
 class _Writes:
-    __slots__ = ("count",)
+    __slots__ = ("_lock", "count")
 
     def __init__(self) -> None:
+        self._lock: Final = threading.Lock()
         self.count: int = 0
 
     def record(self) -> None:
-        self.count += 1
+        with self._lock:
+            self.count += 1
 
 
 _WRITES: Final = _Writes()
