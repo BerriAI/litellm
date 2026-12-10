@@ -4407,7 +4407,7 @@ async def test_gateway_auth_code_rejects_generic_and_reprefixed_ciphertexts() ->
     assert _open_sealed(reprefixed, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
 
     for bad_code in (forged_from_generic, reprefixed):
-        response = await aggregate_token(
+        response: Final = await aggregate_token(
             request=_request("/token", method="POST"),
             grant_type="authorization_code",
             code=bad_code,
