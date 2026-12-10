@@ -1622,7 +1622,11 @@ def _has_required_baggage_tag_mapping() -> bool:
 
 
 async def user_api_key_auth_websocket_for_model(
-    websocket: WebSocket, model: str, *, close_on_auth_error: bool = True
+    websocket: WebSocket,
+    model: str,
+    *,
+    close_on_auth_error: bool = True,
+    request_body: Mapping[str, object] | None = None,
 ) -> UserAPIKeyAuth:
     from litellm.proxy.proxy_server import general_settings_view
 
@@ -1635,12 +1639,12 @@ async def user_api_key_auth_websocket_for_model(
     # never reaches the fallback.
     synthetic_scope: Final[dict[str, object]] = {
         "type": "http",
-        "method": "GET",
+        "method": "GET" if request_body is None else "POST",
         "query_string": ws_scope.get("query_string", b""),
         "headers": scope_headers,
         "path": ws_scope.get("path", ""),
         "client": ws_scope.get("client"),
-        "state": ws_scope.setdefault("state", {}),
+        "state": ws_scope.setdefault("state", {}) if request_body is None else {},
     }
     for key in ("root_path", "app_root_path", "scheme", "server", "client"):
         if key in ws_scope:
@@ -1650,7 +1654,11 @@ async def user_api_key_auth_websocket_for_model(
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
 
     async def return_body():
-        return realtime_request_body(model)
+        return (
+            realtime_request_body(model)
+            if request_body is None
+            else json.dumps({**request_body, "model": model}).encode()
+        )
 
     request.body = return_body
 

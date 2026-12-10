@@ -459,6 +459,7 @@ class LiteLLMRoutes(enum.Enum):
         "/watsonx",
         "/nvidia_nim",
         "/deepgram",
+        "/gnani/api/v1/tts",
         "/fal_ai",
     ]
 

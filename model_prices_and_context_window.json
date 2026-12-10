@@ -29034,7 +29034,8 @@
         },
         "source": "https://docs.gnani.ai/api/TTS/tts-inference",
         "supported_endpoints": [
-            "/v1/audio/speech"
+            "/v1/audio/speech",
+            "/gnani/api/v1/tts"
         ]
     },
     "gnani/timbre-v3.0": {
@@ -29046,7 +29047,8 @@
         },
         "source": "https://docs.gnani.ai/api/TTS/tts-inference",
         "supported_endpoints": [
-            "/v1/audio/speech"
+            "/v1/audio/speech",
+            "/gnani/api/v1/tts"
         ]
     },
     "elevenlabs/scribe_v1": {
