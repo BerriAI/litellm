@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -22,12 +22,9 @@ interface BudgetApprovalRequestsTabProps {
   canModify: boolean;
 }
 
+type BacklogView = "pending" | "done" | "all";
+
 const ENTITY_OPTIONS: readonly BudgetEntityType[] = ["key", "user", "team", "team_member", "organization"];
-const STATUS_OPTIONS: readonly BudgetRequestStatus[] = [
-  "pending_review",
-  "approved",
-  "denied",
-];
 
 const STATUS_BADGE_STYLES: Record<BudgetRequestStatus, string> = {
   pending_review: "bg-amber-100 text-amber-900",
@@ -35,9 +32,11 @@ const STATUS_BADGE_STYLES: Record<BudgetRequestStatus, string> = {
   denied: "bg-rose-100 text-rose-900",
 };
 
+const isDoneStatus = (status: BudgetRequestStatus): boolean => status !== "pending_review";
+
 const BudgetApprovalRequestsTab: React.FC<BudgetApprovalRequestsTabProps> = ({ accessToken, canModify }) => {
   const { t } = useTranslation();
-  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [backlogView, setBacklogView] = useState<BacklogView>("pending");
   const [entityFilter, setEntityFilter] = useState<string>("all");
   const [requests, setRequests] = useState<BudgetIncreaseRequestItem[]>([]);
   const [quota, setQuota] = useState<BudgetIncreaseQuota | null>(null);
@@ -58,7 +57,7 @@ const BudgetApprovalRequestsTab: React.FC<BudgetApprovalRequestsTabProps> = ({ a
     const run = async () => {
       try {
         const [listResp, quotaResp] = await Promise.all([
-          fetchBudgetIncreaseRequests(accessToken, { status: statusFilter, entity_type: entityFilter }),
+          fetchBudgetIncreaseRequests(accessToken, { status: "all", entity_type: entityFilter }),
           fetchBudgetIncreaseQuota(accessToken),
         ]);
         if (cancelled) {
@@ -80,10 +79,39 @@ const BudgetApprovalRequestsTab: React.FC<BudgetApprovalRequestsTabProps> = ({ a
     return () => {
       cancelled = true;
     };
-  }, [accessToken, entityFilter, refreshTick, statusFilter, t]);
+  }, [accessToken, entityFilter, refreshTick, t]);
+
+  const counts = useMemo(() => {
+    let pending = 0;
+    let done = 0;
+    for (const item of requests) {
+      if (isDoneStatus(item.status)) {
+        done += 1;
+      } else {
+        pending += 1;
+      }
+    }
+    return { pending, done, all: requests.length };
+  }, [requests]);
+
+  const visibleRequests = useMemo(() => {
+    if (backlogView === "pending") {
+      return requests.filter((item) => !isDoneStatus(item.status));
+    }
+    if (backlogView === "done") {
+      return requests.filter((item) => isDoneStatus(item.status));
+    }
+    return requests;
+  }, [backlogView, requests]);
+
+  const backlogOptions: readonly { value: BacklogView; label: string; count: number }[] = [
+    { value: "pending", label: t("budgets.panel.approvals.filters.backlogPending"), count: counts.pending },
+    { value: "done", label: t("budgets.panel.approvals.filters.backlogDone"), count: counts.done },
+    { value: "all", label: t("budgets.panel.approvals.filters.backlogAll"), count: counts.all },
+  ];
 
   const renderRows = () => {
-    if (loading && requests.length === 0) {
+    if (loading && visibleRequests.length === 0) {
       return (
         <tr>
           <td colSpan={6} className="px-4 py-8 text-center text-muted-foreground">
@@ -92,7 +120,7 @@ const BudgetApprovalRequestsTab: React.FC<BudgetApprovalRequestsTabProps> = ({ a
         </tr>
       );
     }
-    if (requests.length === 0) {
+    if (visibleRequests.length === 0) {
       return (
         <tr>
           <td colSpan={6} className="px-4 py-8 text-center text-muted-foreground">
@@ -101,12 +129,14 @@ const BudgetApprovalRequestsTab: React.FC<BudgetApprovalRequestsTabProps> = ({ a
         </tr>
       );
     }
-    return requests.map((item) => {
+    return visibleRequests.map((item) => {
       const pct = computeUtilizationPct(item.current_spend, item.current_max_budget);
       return (
         <tr key={item.request_id} className="hover:bg-muted/30">
-          <td className="px-4 py-3">
-            <div className="font-medium text-foreground">{item.entity_id}</div>
+          <td className="max-w-[260px] px-4 py-3">
+            <div className="truncate font-medium text-foreground" title={item.entity_id}>
+              {item.entity_id}
+            </div>
             <div className="text-xs text-muted-foreground">
               {t(`budgets.panel.approvals.entity.${item.entity_type}`)}
             </div>
@@ -142,41 +172,82 @@ const BudgetApprovalRequestsTab: React.FC<BudgetApprovalRequestsTabProps> = ({ a
     <div className="flex flex-col gap-4 py-4">
       <BudgetApprovalQuotaBanner quota={quota} />
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <select
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div
+            role="group"
             aria-label={t("budgets.panel.approvals.filters.statusLabel")}
-            value={statusFilter}
-            onChange={(event) => setStatusFilter(event.target.value)}
-            className="rounded-md border border-input bg-background px-3 py-1.5 text-sm"
+            className="inline-flex items-center rounded-lg border bg-muted/40 p-0.5"
           >
-            <option value="all">{t("budgets.panel.approvals.filters.allStatuses")}</option>
-            {STATUS_OPTIONS.map((status) => (
-              <option key={status} value={status}>
-                {t(`budgets.panel.approvals.status.${status}`)}
-              </option>
-            ))}
-          </select>
+            {backlogOptions.map((option) => {
+              const active = backlogView === option.value;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setBacklogView(option.value)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    active
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  <span>{option.label}</span>
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[11px] leading-none ${
+                      active ? "bg-muted text-foreground" : "bg-background/60 text-muted-foreground"
+                    }`}
+                  >
+                    {option.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
 
-          <select
-            aria-label={t("budgets.panel.approvals.filters.entityLabel")}
-            value={entityFilter}
-            onChange={(event) => setEntityFilter(event.target.value)}
-            className="rounded-md border border-input bg-background px-3 py-1.5 text-sm"
-          >
-            <option value="all">{t("budgets.panel.approvals.filters.allEntities")}</option>
-            {ENTITY_OPTIONS.map((entityType) => (
-              <option key={entityType} value={entityType}>
-                {t(`budgets.panel.approvals.entity.${entityType}`)}
-              </option>
-            ))}
-          </select>
+          <Button variant="outline" size="sm" onClick={triggerRefresh} disabled={loading}>
+            <RefreshCw className={`size-4 ${loading ? "animate-spin" : ""}`} />
+            {t("budgets.panel.approvals.filters.refresh")}
+          </Button>
         </div>
 
-        <Button variant="outline" size="sm" onClick={triggerRefresh} disabled={loading}>
-          <RefreshCw className={`size-4 ${loading ? "animate-spin" : ""}`} />
-          {t("budgets.panel.approvals.filters.refresh")}
-        </Button>
+        <div
+          role="group"
+          aria-label={t("budgets.panel.approvals.filters.entityLabel")}
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          <button
+            type="button"
+            aria-pressed={entityFilter === "all"}
+            onClick={() => setEntityFilter("all")}
+            className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+              entityFilter === "all"
+                ? "border-primary bg-primary text-primary-foreground"
+                : "border-input bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
+            }`}
+          >
+            {t("budgets.panel.approvals.filters.allEntities")}
+          </button>
+          {ENTITY_OPTIONS.map((entityType) => {
+            const active = entityFilter === entityType;
+            return (
+              <button
+                key={entityType}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setEntityFilter(entityType)}
+                className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                  active
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-input bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
+                }`}
+              >
+                {t(`budgets.panel.approvals.entity.${entityType}`)}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <div className={`grid gap-4 ${selected ? "lg:grid-cols-[minmax(0,1fr)_420px]" : ""}`}>

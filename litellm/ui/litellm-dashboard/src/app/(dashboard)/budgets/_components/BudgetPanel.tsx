@@ -12,6 +12,7 @@ import { prism } from "react-syntax-highlighter/dist/esm/styles/prism";
 
 import { useSyntaxTheme } from "@/hooks/useSyntaxTheme";
 import { PageHeader, PageHeaderControls, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
+import BetaBadge from "@/components/BetaBadge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
@@ -106,7 +107,9 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
             }
           >
             <PageTabsTrigger value="budgets">{t("budgets.panel.tabs.budgets")}</PageTabsTrigger>
-            <PageTabsTrigger value="approvals">{t("budgets.panel.tabs.approvals")}</PageTabsTrigger>
+            <PageTabsTrigger value="approvals">
+              <BetaBadge>{t("budgets.panel.tabs.approvals")}</BetaBadge>
+            </PageTabsTrigger>
             <PageTabsTrigger value="examples">{t("budgets.panel.tabs.examples")}</PageTabsTrigger>
           </PageTabsBar>
         </PageHeaderControls>

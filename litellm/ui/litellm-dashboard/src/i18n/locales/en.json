@@ -3950,14 +3950,16 @@
           "statusLabel": "Filter by status",
           "entityLabel": "Filter by entity type",
           "allStatuses": "All statuses",
-          "allEntities": "All entity types",
+          "allEntities": "All",
+          "backlogPending": "Pending",
+          "backlogDone": "Done",
+          "backlogAll": "All",
           "refresh": "Refresh"
         },
         "status": {
           "pending_review": "Pending Review",
           "approved": "Approved",
-          "denied": "Denied",
-          "autorouter_assigned": "Autorouter Assigned"
+          "denied": "Denied"
         },
         "entity": {
           "key": "Virtual Key",

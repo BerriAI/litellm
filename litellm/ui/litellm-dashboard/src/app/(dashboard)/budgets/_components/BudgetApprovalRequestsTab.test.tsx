@@ -217,4 +217,41 @@ describe("BudgetApprovalRequestsTab", () => {
     expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Deny" })).toBeInTheDocument();
   });
+
+  it("filters between Pending, Done, and All backlog views and entity type pills", async () => {
+    const approvedTeamRequest: api.BudgetIncreaseRequestItem = {
+      ...SAMPLE_KEY_REQUEST,
+      request_id: "req-team-done",
+      entity_type: "team",
+      entity_id: "team-platform",
+      status: "approved",
+      reviewed_by: "admin",
+    };
+    const fetchSpy = vi.spyOn(api, "fetchBudgetIncreaseRequests").mockResolvedValue({
+      data: [SAMPLE_KEY_REQUEST, approvedTeamRequest],
+      total_count: 2,
+      current_page: 1,
+      total_pages: 1,
+    });
+    vi.spyOn(api, "fetchBudgetIncreaseQuota").mockResolvedValue({
+      is_enterprise: true,
+      enterprise_required_for_unlimited: true,
+      used_all_time: null,
+      limit_all_time: null,
+      remaining: null,
+      upgrade_message: null,
+    });
+
+    render(<BudgetApprovalRequestsTab accessToken="test-token" canModify />);
+
+    expect(await screen.findByText("eks-checkout-agent-key")).toBeInTheDocument();
+    expect(screen.queryByText("team-platform")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Done/i }));
+    expect(await screen.findByText("team-platform")).toBeInTheDocument();
+    expect(screen.queryByText("eks-checkout-agent-key")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Team" }));
+    expect(fetchSpy).toHaveBeenLastCalledWith("test-token", { status: "all", entity_type: "team" });
+  });
 });

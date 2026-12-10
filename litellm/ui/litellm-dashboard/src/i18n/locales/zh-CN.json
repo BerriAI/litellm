@@ -3918,14 +3918,16 @@
           "statusLabel": "按状态筛选",
           "entityLabel": "按实体类型筛选",
           "allStatuses": "所有状态",
-          "allEntities": "所有实体类型",
+          "allEntities": "全部",
+          "backlogPending": "待处理",
+          "backlogDone": "已完成",
+          "backlogAll": "全部",
           "refresh": "刷新"
         },
         "status": {
           "pending_review": "待审核",
           "approved": "已批准",
-          "denied": "已拒绝",
-          "autorouter_assigned": "已分配自动路由"
+          "denied": "已拒绝"
         },
         "entity": {
           "key": "虚拟密钥",
