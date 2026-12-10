@@ -284,6 +284,15 @@ fn on_bedrock_invoke(call: MessagesCall) -> MessagesCall {
     }
 }
 
+fn ends_on_the_tool_result(round: Value) -> Value {
+    round
+}
+
+fn prefilled(round: Value) -> Value {
+    let prefill = json!({"role": "assistant", "content": "Paris is"});
+    Value::Array([round.as_array().unwrap().as_slice(), &[prefill]].concat())
+}
+
 #[rstest]
 #[case::empty_signature(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}))]
 #[case::no_signature(json!({"type": "thinking", "thinking": "Look up Paris."}))]
@@ -291,19 +300,20 @@ fn on_bedrock_invoke(call: MessagesCall) -> MessagesCall {
 async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_more_without_thinking(
     call: MessagesCall,
     #[case] unsigned: Value,
+    #[values(ends_on_the_tool_result, prefilled)] ending: fn(Value) -> Value,
     #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
 ) {
     let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
     let host = RecordingCall::<Messages>::new(route(thinking_on(
         call,
         upstream.uri(),
-        weather_round(Some(unsigned)),
+        ending(weather_round(Some(unsigned))),
     )));
 
     execute(&host).await.expect("the retry succeeds");
 
     let [first, second] = <[_; 2]>::try_from(received(&upstream).await).unwrap();
-    assert_eq!(first.json()["messages"], weather_round(None));
+    assert_eq!(first.json()["messages"], ending(weather_round(None)));
     assert_eq!(first.json()["thinking"], enabled());
     let mut expected = first.json();
     expected.as_object_mut().unwrap().shift_remove("thinking");
@@ -317,20 +327,28 @@ async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_mo
     );
 }
 
-fn prefilled(round: Value) -> Value {
-    let prefill = json!({"role": "assistant", "content": "Paris is"});
-    Value::Array([round.as_array().unwrap().as_slice(), &[prefill]].concat())
-}
-
 #[rstest]
 #[case::tool_turn_that_never_had_thinking(weather_round(None), weather_round(None))]
 #[case::prefill(
     json!([{"role": "user", "content": "What color is the sky?"}, {"role": "assistant", "content": "The color is"}]),
     json!([{"role": "user", "content": "What color is the sky?"}, {"role": "assistant", "content": "The color is"}])
 )]
-#[case::prefill_after_a_stripped_hand_off(
-    prefilled(weather_round(Some(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": ""})))),
-    prefilled(weather_round(None))
+#[case::prefill_after_an_earlier_turn_lost_unsigned_thinking(
+    json!([
+        {"role": "user", "content": "Say hi."},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "The user wants a greeting.", "signature": ""},
+            {"type": "text", "text": "Hi!"}
+        ]},
+        {"role": "user", "content": "What color is the sky?"},
+        {"role": "assistant", "content": "The color is"}
+    ]),
+    json!([
+        {"role": "user", "content": "Say hi."},
+        {"role": "assistant", "content": [{"type": "text", "text": "Hi!"}]},
+        {"role": "user", "content": "What color is the sky?"},
+        {"role": "assistant", "content": "The color is"}
+    ])
 )]
 #[tokio::test]
 async fn a_final_turn_the_caller_sent_without_thinking_reaches_the_caller_without_a_retry(

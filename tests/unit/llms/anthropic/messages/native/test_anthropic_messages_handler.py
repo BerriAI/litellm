@@ -701,8 +701,15 @@ def _weather_round(*thinking: dict[str, object]) -> list[dict[str, object]]:
         pytest.param({"type": "thinking", "thinking": "Look up Paris."}, id="no-signature"),
     ],
 )
+@pytest.mark.parametrize(
+    "prefill",
+    [
+        pytest.param([], id="ends-on-the-tool-result"),
+        pytest.param([{"role": "assistant", "content": "Paris is"}], id="prefill-continuing-the-tool-turn"),
+    ],
+)
 async def test_a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_more_without_thinking(
-    monkeypatch: pytest.MonkeyPatch, unsigned: dict[str, object]
+    monkeypatch: pytest.MonkeyPatch, unsigned: dict[str, object], prefill: list[dict[str, object]]
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     with respx.mock(assert_all_called=True) as upstream:
@@ -714,7 +721,7 @@ async def test_a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_o
         )
         await python_messages.anthropic_messages(
             max_tokens=4096,
-            messages=_weather_round(unsigned),
+            messages=[*_weather_round(unsigned), *prefill],
             model="anthropic/claude-opus-4-1",
             api_base="http://gateway.test",
             api_key="sk-test",
@@ -723,8 +730,8 @@ async def test_a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_o
 
     sent: Final = [json.loads(call.request.content) for call in route.calls]
     assert [(body["messages"], body.get("thinking")) for body in sent] == [
-        (_weather_round(), _THINKING_ON),
-        (_weather_round(), None),
+        ([*_weather_round(), *prefill], _THINKING_ON),
+        ([*_weather_round(), *prefill], None),
     ]
 
 
@@ -742,10 +749,18 @@ async def test_a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_o
         ),
         pytest.param(
             [
-                *_weather_round({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}),
-                {"role": "assistant", "content": "Paris is"},
+                {"role": "user", "content": "Say hi."},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "The user wants a greeting.", "signature": ""},
+                        {"type": "text", "text": "Hi!"},
+                    ],
+                },
+                {"role": "user", "content": "What color is the sky?"},
+                {"role": "assistant", "content": "The color is"},
             ],
-            id="prefill-after-a-stripped-hand-off",
+            id="prefill-after-an-earlier-turn-lost-unsigned-thinking",
         ),
     ],
 )

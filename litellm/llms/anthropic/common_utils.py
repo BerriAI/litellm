@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from itertools import chain, filterfalse
+from itertools import chain, filterfalse, takewhile
 from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote, urlparse
@@ -2303,25 +2303,27 @@ def _unsigned_thinking_blocks_in(message: object) -> int:
     return sum(1 for block in content or () if _is_unsigned_thinking_block(block))
 
 
-def _unsigned_thinking_block_count(messages: Sequence[object]) -> int:
-    return sum(map(_unsigned_thinking_blocks_in, messages))
-
-
-def _starts_with_thinking(content: object) -> bool:
-    match as_object_list(content):
-        case [{"type": "thinking" | "redacted_thinking"}, *_]:
+def _is_tool_result(block: object) -> bool:
+    match block:
+        case {"type": "tool_result"}:
             return True
         case _:
             return False
 
 
-def prefills_without_thinking(messages: Sequence[object]) -> bool:
-    last: Final = as_str_mapping(messages[-1]) if messages else None
-    return last is not None and last.get("role") == "assistant" and not _starts_with_thinking(last.get("content"))
+def _continues_the_final_turn(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    if fields is None or fields.get("role") != "user":
+        return True
+    return any(map(_is_tool_result, as_object_list(fields.get("content")) or ()))
 
 
-def stripped_unsigned_thinking(caller_messages: Sequence[object], sent_messages: object) -> bool:
-    return _unsigned_thinking_block_count(caller_messages) > _unsigned_thinking_block_count(
+def _final_turn_unsigned_thinking_block_count(messages: Sequence[object]) -> int:
+    return sum(map(_unsigned_thinking_blocks_in, takewhile(_continues_the_final_turn, reversed(messages))))
+
+
+def stripped_unsigned_thinking_from_the_final_turn(caller_messages: Sequence[object], sent_messages: object) -> bool:
+    return _final_turn_unsigned_thinking_block_count(caller_messages) > _final_turn_unsigned_thinking_block_count(
         as_object_list(sent_messages) or ()
     )
 

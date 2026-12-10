@@ -1438,9 +1438,36 @@ pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
     })
 }
 
-pub fn unsigned_thinking_block_count(messages: &[Recognized<Message>]) -> usize {
+fn continues_the_final_turn(message: &Recognized<Message>) -> bool {
+    match message {
+        Recognized::Known(message) => {
+            message.role != "user"
+                || message
+                    .blocks()
+                    .iter()
+                    .any(|block| block.is_type(ContentBlockType::ToolResult))
+        }
+        Recognized::Unrecognized(message) => raw_continues_the_final_turn(message),
+    }
+}
+
+fn raw_continues_the_final_turn(message: &Value) -> bool {
+    message.get("role").and_then(Value::as_str) != Some("user")
+        || message
+            .get(CONTENT)
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| raw_block_type(block) == Some("tool_result"))
+            })
+}
+
+pub fn final_turn_unsigned_thinking_block_count(messages: &[Recognized<Message>]) -> usize {
     messages
         .iter()
+        .rev()
+        .take_while(|message| continues_the_final_turn(message))
         .map(|message| match message {
             Recognized::Known(message) => message
                 .blocks()
@@ -1460,39 +1487,13 @@ pub fn unsigned_thinking_block_count(messages: &[Recognized<Message>]) -> usize 
         .sum()
 }
 
-fn is_raw_thinking_block(block: &Value) -> bool {
-    matches!(
-        raw_block_type(block),
-        Some("thinking" | "redacted_thinking")
-    )
-}
-
-pub fn prefills_without_thinking(messages: &[Recognized<Message>]) -> bool {
-    match messages.last() {
-        Some(Recognized::Known(message)) => {
-            message.role == "assistant"
-                && !message.blocks().first().is_some_and(|block| {
-                    block.is_type(ContentBlockType::Thinking)
-                        || block.is_type(ContentBlockType::RedactedThinking)
-                })
-        }
-        Some(Recognized::Unrecognized(message)) => {
-            message.get("role").and_then(Value::as_str) == Some("assistant")
-                && !message
-                    .get(CONTENT)
-                    .and_then(Value::as_array)
-                    .and_then(|blocks| blocks.first())
-                    .is_some_and(is_raw_thinking_block)
-        }
-        None => false,
-    }
-}
-
-pub fn raw_unsigned_thinking_block_count(messages: Option<&Value>) -> usize {
+pub fn raw_final_turn_unsigned_thinking_block_count(messages: Option<&Value>) -> usize {
     messages
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .rev()
+        .take_while(|message| raw_continues_the_final_turn(message))
         .filter_map(|message| message.get(CONTENT).and_then(Value::as_array))
         .flatten()
         .filter(|block| is_raw_unsigned_thinking_block(block))
