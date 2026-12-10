@@ -3057,8 +3057,9 @@ class ProxyBaseLLMRequestProcessing:
 
         llm_responses: Final = asyncio.gather(*tasks)  # run the moderation check in parallel to the actual llm api call
 
+        cancels_on_disconnect: Final = bool(general_settings.get("cancel_on_disconnect"))
         try:
-            if general_settings.get("cancel_on_disconnect", False):
+            if cancels_on_disconnect:
                 responses = await _await_llm_call_cancelling_on_disconnect(request, llm_responses)
             else:
                 responses = await llm_responses
@@ -3066,7 +3067,7 @@ class ProxyBaseLLMRequestProcessing:
             await _cancel_pending_gather_tasks(tasks)
 
         response = responses[1]
-        if general_settings.get("cancel_on_disconnect") is not True and isinstance(responses[1], OutlivesItsConsumer):
+        if not cancels_on_disconnect and isinstance(responses[1], OutlivesItsConsumer):
             responses[1].outlive_consumer_until_settled()
 
         _exception_raised = False
