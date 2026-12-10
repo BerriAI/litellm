@@ -115,7 +115,7 @@ class BudgetApprovalLensInsightsClient:
                 )
                 return None
             return BudgetApprovalLensInsights.model_validate(resp.json())
-        except Exception as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             verbose_proxy_logger.debug("budget_approval: failed to fetch Lens insights: %s", exc)
             return None
 
