@@ -5058,3 +5058,61 @@ async def test_guardrail_action_metric_emits_for_policy_pipeline_steps(
         )
         == 1.0
     )
+
+
+@pytest.mark.asyncio
+async def test_guardrail_action_metric_counts_non_raising_bedrock_streaming_block_as_blocked(
+    make_user_api_key_auth, monkeypatch
+):
+    prom_logger = _fresh_prometheus_logger()
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger])
+
+    user_auth = make_user_api_key_auth(team_alias="stream-block-team")
+    cb = CustomGuardrail(guardrail_name="bedrock-stream-block")
+    request_data: dict[str, object] = {"metadata": {}}
+
+    async def upstream_chunks() -> AsyncGenerator[str, None]:
+        yield "blocked output"
+
+    async def blocking_stream_hook(*, response: AsyncIterable[str]) -> AsyncGenerator[str, None]:
+        async for chunk in response:
+            meta = request_data["metadata"]
+            assert isinstance(meta, dict)
+            meta["standard_logging_guardrail_information"] = [
+                {
+                    "guardrail_name": "bedrock-stream-block",
+                    "guardrail_status": "guardrail_intervened",
+                    "guardrail_response": {"action": "GUARDRAIL_INTERVENED"},
+                }
+            ]
+            yield chunk
+
+    collected = [
+        chunk
+        async for chunk in ProxyLogging._wrap_streaming_iterator_with_enrichment(
+            cb,
+            upstream_chunks(),
+            blocking_stream_hook,
+            request_data=request_data,
+            user_api_key_dict=user_auth,
+        )
+    ]
+    assert collected == ["blocked output"]
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="bedrock-stream-block",
+            action="blocked",
+            team_alias="stream-block-team",
+            hook_type="post_call",
+        )
+        == 1.0
+    )
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="bedrock-stream-block",
+            action="masked",
+            team_alias="stream-block-team",
+            hook_type="post_call",
+        )
+        is None
+    )

@@ -4594,14 +4594,14 @@ class ProxyLogging:
 
         if masked_patterns:
             return ("masked", masked_patterns)
-        if ProxyLogging._has_bedrock_masking_intervention(matched_entries):
-            return ("masked", ("",))
         if "guardrail_intervened" in statuses:
             return ("blocked", detected_patterns or ("",))
         if "guardrail_flagged" in statuses:
             return ("flagged", detected_patterns or ("",))
         if "guardrail_failed_to_respond" in statuses or "failure" in statuses:
             return ("error", ("",))
+        if ProxyLogging._has_bedrock_masking_intervention(matched_entries):
+            return ("masked", ("",))
         return ("passed", ("",))
 
     @staticmethod
