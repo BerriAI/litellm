@@ -614,6 +614,60 @@ def test_responses_websocket_bills_completed_svg_authoring(
     assert cost([item, {**item, "status": "in_progress"}]) - cost([]) == pytest.approx(5 * 0.001 + 7 * 0.003)
 
 
+@pytest.mark.parametrize("websocket", [False, True])
+@pytest.mark.parametrize("custom_author_rates", [False, True])
+def test_responses_svg_author_uses_deployment_rates_before_list_price(
+    local_model_cost_map: None, websocket: bool, custom_author_rates: bool
+) -> None:
+    author: Final = "gpt-6-luna"
+    author_group: Final = "svg-author"
+    model_info: Final = litellm.get_model_info(author, custom_llm_provider="openai")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": author_group,
+                "litellm_params": {"model": f"openai/{author}"},
+                "model_info": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.003}
+                if custom_author_rates
+                else {},
+            }
+        ]
+    )
+    output: Final = {
+        "type": "image_generation_call",
+        "id": "ig_1",
+        "status": "completed",
+        "svg_usage": {"input_tokens": 5, "output_tokens": 7, "reasoning_tokens": 3, "model": author},
+    }
+    payload: Final = {
+        "id": "resp_svg_author_rates",
+        "created_at": 1754900000,
+        "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14},
+        "tools": [{"type": "image_generation", "output_format": "svg", "svg": {"model": author_group}}],
+    }
+
+    def cost(items: list[dict[str, object]]) -> float:
+        response: Final = {**payload, "output": items}
+        return litellm.completion_cost(
+            completion_response=ResponsesWebSocketTokenUsageProcessor.create_logging_object(
+                [{"type": "response.completed", "response": response}]
+            )
+            if websocket
+            else ResponsesAPIResponse.model_validate(response),
+            model="gpt-5-nano",
+            custom_llm_provider="openai",
+            call_type="aresponses_websocket" if websocket else "aresponses",
+        )
+
+    expected: Final = (
+        7 * 0.003
+        if custom_author_rates
+        else 5 * (model_info.get("input_cost_per_token") or 0) + 7 * (model_info.get("output_cost_per_token") or 0)
+    )
+    assert cost([output]) - cost([]) == pytest.approx(expected)
+    assert router.registry().all()
+
+
 @pytest.mark.parametrize("custom_llm_provider", ["openai", None])
 def test_responses_image_generation_call_billed_as_tool_usage_cost(local_model_cost_map, custom_llm_provider):
     """A completed image_generation_call bills at the tools[].model rate for its quality/size, provider given or inferred."""

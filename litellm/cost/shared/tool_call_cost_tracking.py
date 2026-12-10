@@ -3,6 +3,7 @@ Helper utilities for tracking the cost of built-in tools.
 """
 
 import itertools
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, Literal, cast
 
@@ -45,10 +46,82 @@ _IMAGE_TOOL_RATE_FIELDS: Final = (
     "output_cost_per_token",
 )
 _IMAGE_TOOL_RATE_SECTIONS: Final = ("litellm_params", "model_info")
+_SVG_TOOL_RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
 
 
 def _first_set(values: Iterable[object]) -> object:
     return next((value for value in values if value is not None), None)
+
+
+def _operator_deployments() -> Iterable[Mapping[str, object]]:
+    from litellm.router_rust.surface.replay import operator_registries
+
+    return itertools.chain.from_iterable(
+        registry._core_model_list  # pyright: ignore[reportPrivateUsage]  # live operator deployments
+        for registry in operator_registries()
+    )
+
+
+def _unanimous_deployment_rates(
+    deployments: Iterable[Mapping[str, object]], fields: Sequence[str]
+) -> Mapping[str, float]:
+    configured: Final = frozenset(
+        tuple(
+            _first_set(_output_item_field(deployment.get(section), field) for section in _IMAGE_TOOL_RATE_SECTIONS)
+            for field in fields
+        )
+        for deployment in deployments
+    )
+    if len(configured) != 1:
+        return {}
+    return {
+        field: float(value)
+        for field, value in zip(fields, next(iter(configured)), strict=True)
+        if isinstance(value, int | float)
+    }
+
+
+def _deployment_serves_svg_author(deployment: Mapping[str, object], reported_model: str, provider: str) -> bool:
+    params: Final = deployment.get("litellm_params")
+    model: Final = _output_item_field(params, "model")
+    explicit_provider: Final = _output_item_field(params, "custom_llm_provider")
+    if not isinstance(model, str) or (explicit_provider is not None and explicit_provider != provider):
+        return False
+    prefix, slash, upstream_model = model.partition("/")
+    if slash and prefix != provider:
+        return False
+    author: Final = upstream_model if slash else model
+    reported: Final = reported_model.removeprefix(f"{provider}/")
+    return re.fullmatch(rf"{re.escape(author)}(-\d{{4}}-\d{{2}}-\d{{2}})?", reported) is not None
+
+
+def _svg_author_deployment_rates(
+    reported_model: str, requested_model: str | None, provider: str
+) -> Mapping[str, float]:
+    matching: Final = tuple(
+        deployment
+        for deployment in _operator_deployments()
+        if _deployment_serves_svg_author(deployment, reported_model, provider)
+    )
+    group: Final = requested_model or reported_model
+    named: Final = tuple(deployment for deployment in matching if deployment.get("model_name") == group)
+    return _unanimous_deployment_rates(named or matching, _SVG_TOOL_RATE_FIELDS)
+
+
+def _svg_author_list_costs(svg_usage: ImageSVGUsage, provider: str) -> tuple[float, float]:
+    try:
+        return generic_cost_per_token(
+            model=svg_usage.model,
+            usage=Usage(
+                prompt_tokens=svg_usage.input_tokens,
+                completion_tokens=svg_usage.output_tokens,
+                total_tokens=svg_usage.total_tokens or (svg_usage.input_tokens + svg_usage.output_tokens),
+            ),
+            custom_llm_provider=provider,
+        )
+    except Exception as exc:  # noqa: BLE001  # get_model_info can raise a bare Exception for missing pricing
+        verbose_logger.debug("Unable to price Responses API SVG authoring usage for model=%s: %s", svg_usage.model, exc)
+        return 0.0, 0.0
 
 
 def _output_item_field(output_item: object, field: str) -> object:
@@ -344,22 +417,16 @@ class StandardBuiltInToolCostTracking:
         )
         if svg_usage is None:
             return 0.0
-        try:
-            prompt_cost, completion_cost = generic_cost_per_token(
-                model=svg_usage.model,
-                usage=Usage(
-                    prompt_tokens=svg_usage.input_tokens,
-                    completion_tokens=svg_usage.output_tokens,
-                    total_tokens=svg_usage.total_tokens or (svg_usage.input_tokens + svg_usage.output_tokens),
-                ),
-                custom_llm_provider=custom_llm_provider or "openai",
-            )
-        except Exception as exc:  # noqa: BLE001  # get_model_info can raise a bare Exception for missing pricing
-            verbose_logger.debug(
-                "Unable to price Responses API SVG authoring usage for model=%s: %s", svg_usage.model, exc
-            )
-            return 0.0
-        return prompt_cost + completion_cost
+        provider: Final = custom_llm_provider or "openai"
+        rates: Final = _svg_author_deployment_rates(svg_usage.model, fallback_svg_model, provider)
+        input_rate: Final = rates.get("input_cost_per_token")
+        output_rate: Final = rates.get("output_cost_per_token")
+        prompt_cost, completion_cost = (
+            _svg_author_list_costs(svg_usage, provider) if input_rate is None or output_rate is None else (0.0, 0.0)
+        )
+        return (prompt_cost if input_rate is None else input_rate * svg_usage.input_tokens) + (
+            completion_cost if output_rate is None else output_rate * svg_usage.output_tokens
+        )
 
     @staticmethod
     def _image_generation_call_cost(output_item: object, tool_model: str, custom_llm_provider: str | None) -> float:
@@ -411,27 +478,10 @@ class StandardBuiltInToolCostTracking:
     def _image_tool_deployment_rates(tool_model: str) -> Mapping[str, float]:
         """The provider runs the tool model itself, so no deployment is picked for it: the rates of the
         deployments named after the tool model apply only when every one of them configures the same ones."""
-        from litellm.router_rust.surface.replay import operator_registries
-
-        deployments: Final = itertools.chain.from_iterable(
-            registry._core_model_list  # pyright: ignore[reportPrivateUsage]  # the live list
-            for registry in operator_registries()
+        deployments: Final = (
+            deployment for deployment in _operator_deployments() if deployment.get("model_name") == tool_model
         )
-        configured: Final = frozenset(
-            tuple(
-                _first_set(_output_item_field(deployment.get(section), field) for section in _IMAGE_TOOL_RATE_SECTIONS)
-                for field in _IMAGE_TOOL_RATE_FIELDS
-            )
-            for deployment in deployments
-            if deployment.get("model_name") == tool_model
-        )
-        if len(configured) != 1:
-            return {}
-        return {
-            field: float(value)
-            for field, value in zip(_IMAGE_TOOL_RATE_FIELDS, next(iter(configured)), strict=True)
-            if isinstance(value, int | float)
-        }
+        return _unanimous_deployment_rates(deployments, _IMAGE_TOOL_RATE_FIELDS)
 
     @staticmethod
     def _completed_image_generation_items(output: Sequence[object]) -> tuple[object, ...]:
