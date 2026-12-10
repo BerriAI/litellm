@@ -5190,6 +5190,8 @@ def _complete_ollama(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
 
 
 def _complete_ollama_chat(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    from litellm.llms.ollama.common_utils import ollama_chat_api_key
+
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
     api_key = ctx.api_key
@@ -5207,7 +5209,7 @@ def _complete_ollama_chat(ctx: CompletionDispatchContext) -> _CompletionDispatch
 
     api_base = litellm.api_base or api_base or get_secret("OLLAMA_API_BASE") or "http://localhost:11434"
 
-    api_key = api_key or litellm.ollama_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key
+    api_key = ollama_chat_api_key(api_key)
     if api_key is not None and "Authorization" not in headers:
         headers["Authorization"] = f"Bearer {api_key}"
 

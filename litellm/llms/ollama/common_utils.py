@@ -1,5 +1,6 @@
 import base64
 import io
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, overload
@@ -29,6 +30,10 @@ _SERVER_LOOKUP_TIMEOUT: Final = httpx.Timeout(5.0)
 _SERVER_REPORTED_FIELDS: Final = frozenset(
     {"max_tokens", "max_input_tokens", "max_output_tokens", "supports_function_calling"}
 )
+
+
+def ollama_chat_api_key(api_key: str | None) -> str | None:
+    return api_key or litellm.ollama_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key
 
 
 class _JsonLookup(Protocol):

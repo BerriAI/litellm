@@ -1162,7 +1162,7 @@ class HostRegistry(HostModelInfo):
         client: "AsyncHTTPHandler | None",
     ) -> DiscoveredDeploymentModelInfo | None:
         from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
-        from litellm.llms.ollama.common_utils import OllamaModelInfo
+        from litellm.llms.ollama.common_utils import OllamaModelInfo, ollama_chat_api_key
         from litellm.utils import aresolve_api_key_secret_reference
 
         model_info: Final = OllamaModelInfo(provider)
@@ -1170,7 +1170,10 @@ class HostRegistry(HostModelInfo):
         if "*" in model or not fields:
             return None
         resolved_key: Final = await aresolve_api_key_secret_reference(
-            api_key, model=model, llm_provider=provider, upstream=MappingProxyType({"api_base": params.api_base})
+            ollama_chat_api_key(api_key) if provider == LlmProviders.OLLAMA_CHAT.value else api_key,
+            model=model,
+            llm_provider=provider,
+            upstream=MappingProxyType({"api_base": params.api_base}),
         )
         return DiscoveredDeploymentModelInfo(
             deployment=raw_deployment,

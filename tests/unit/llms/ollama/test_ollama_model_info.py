@@ -1,11 +1,6 @@
-import json
 import os
-import socket
 import sys
-import threading
-import time
-from collections.abc import Iterator, Mapping
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
@@ -1688,51 +1683,29 @@ def test_max_tokens_of_a_price_registered_model_is_unknown_when_the_server_looku
     assert litellm.get_max_tokens("ollama_chat/unreachable-probe") is None
 
 
-@pytest.mark.timeout(60)
-def test_a_registered_model_on_a_server_that_never_answers_keeps_its_prices_once_the_lookup_gives_up() -> None:
-    with socket.socket() as silent_server:
-        silent_server.bind(("127.0.0.1", 0))
-        silent_server.listen()
-        _register_prices("ollama/silent-probe", "ollama")
-        started: Final = time.monotonic()
-        info: Final = litellm.get_model_info(
-            "ollama/silent-probe", api_base=f"http://127.0.0.1:{silent_server.getsockname()[1]}"
-        )
-        elapsed: Final = time.monotonic() - started
+@pytest.mark.respx(assert_all_called=False)
+def test_a_registered_model_on_a_server_that_never_answers_keeps_its_prices_once_the_lookup_gives_up(
+    respx_mock: respx.MockRouter,
+) -> None:
+    lookup: Final = respx_mock.post(f"{_CALL_API_BASE}/api/show").mock(side_effect=httpx.ReadTimeout("no answer"))
+    _register_prices("ollama/silent-probe", "ollama")
+
+    info: Final = litellm.get_model_info("ollama/silent-probe", api_base=_CALL_API_BASE)
 
     assert (info["max_input_tokens"], info["input_cost_per_token"]) == (None, 1e-7)
-    assert elapsed < 30
+    assert lookup.calls.last.request.extensions["timeout"]["read"] == 5.0
 
 
-class _SlowShowHandler(BaseHTTPRequestHandler):
-    def do_POST(self) -> None:
-        self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        time.sleep(6)
-        body: Final = json.dumps(_SHOW_WITH_TOOLS_AND_WINDOW).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-
-@pytest.fixture
-def slow_show_api_base() -> Iterator[str]:
-    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), _SlowShowHandler)
-    thread: Final = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
-    server.server_close()
-
-
-@pytest.mark.timeout(60)
-def test_an_unregistered_model_on_a_server_slower_than_five_seconds_still_gets_its_window(
-    slow_show_api_base: str,
+@pytest.mark.respx(assert_all_called=False)
+def test_an_unregistered_models_lookup_waits_longer_than_five_seconds_for_its_window(
+    respx_mock: respx.MockRouter,
 ) -> None:
-    info: Final = litellm.get_model_info("ollama/slow-probe", api_base=slow_show_api_base)
+    lookup: Final = respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+
+    info: Final = litellm.get_model_info("ollama/slow-probe", api_base=_CALL_API_BASE)
 
     assert (info["max_input_tokens"], info["supports_function_calling"]) == (40960, True)
+    assert lookup.calls.last.request.extensions["timeout"]["read"] > 5.0
 
 
 def _ollama_deployment(
@@ -1788,6 +1761,37 @@ async def test_a_model_info_refresh_reads_each_unmapped_deployments_window_and_t
         b'{"name":"%s"}' % name for name in (b"plain-probe", b"priced-router-probe", b"declared-probe")
     )
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_a_model_info_refresh_sends_an_ollama_chat_deployment_the_key_its_chat_calls_send(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.router_api import ChangeSet
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_KEY", "server-side-ollama-key")
+    show: Final = respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    chat: Final = respx_mock.post(f"{_CALL_API_BASE}/api/chat").respond(
+        200,
+        json={
+            "model": "keyed-probe",
+            "done": True,
+            "prompt_eval_count": 3,
+            "eval_count": 2,
+            "message": {"role": "assistant", "content": "hi"},
+        },
+    )
+    router: Final = litellm.Router(model_list=[_ollama_deployment("ollama_chat/keyed-probe")])
+
+    await router.aapply(ChangeSet(refresh_model_info=True, refresh_client=AsyncHTTPHandler()))
+    refresh_keys: Final = tuple(request.headers.get("authorization") for request, _ in show.calls)
+    _ = await router.acompletion(model="ollama_chat/keyed-probe", messages=[{"role": "user", "content": "hi"}])
+
+    assert refresh_keys == (chat.calls.last.request.headers.get("authorization"),)
+    assert refresh_keys == ("Bearer server-side-ollama-key",)
 
 
 @pytest.mark.asyncio
