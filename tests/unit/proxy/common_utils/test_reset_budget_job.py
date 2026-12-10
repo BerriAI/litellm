@@ -6657,11 +6657,12 @@ def test_a_budget_with_no_next_reset_time_does_not_stop_the_other_budgets_from_r
     asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
 
     assert _replay_spend_writes(_enduser_writes(mock_prisma_client), 1.0) == 0.0
-    linked_writes: Final = [
-        write
-        for table in ("tag", "project", "model_access_group", "org", "team_membership")
-        for write in _batch_writes(mock_prisma_client, table)
-    ]
+    linked_writes: Final = list(
+        itertools.chain.from_iterable(
+            _batch_writes(mock_prisma_client, table)
+            for table in ("tag", "project", "model_access_group", "org", "team_membership")
+        )
+    )
     assert linked_writes
     assert all(write["where"]["budget_id"] == {"in": ["healthy"]} for write in linked_writes)
     assert [write["where"] for write in _batch_writes(mock_prisma_client, "budget")] == [{"budget_id": "healthy"}]
