@@ -701,10 +701,12 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
 @pytest.mark.parametrize(
     ("general_settings", "loaded"),
     [
-        ({}, None),
-        ({"artifact_settings": {}}, None),
+        ({}, ArtifactSettings()),
+        ({"artifact_settings": {}}, ArtifactSettings()),
+        ({"artifact_settings": {"allow_public_links": True}}, ArtifactSettings(allow_public_links=True)),
         ({"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}}, None),
         ({"artifacts_enabled": "false", "artifact_settings": {}}, None),
+        ({"artifacts_enabled": None}, None),
         ({"artifacts_enabled": True}, ArtifactSettings()),
         ({"artifacts_enabled": True, "artifact_settings": {}}, ArtifactSettings()),
         ({"artifacts_enabled": True, "artifact_settings": None}, None),
@@ -717,7 +719,7 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
         ),
     ],
 )
-def test_artifacts_require_explicit_enablement_and_valid_overrides(
+def test_artifacts_are_enabled_by_default_and_require_valid_overrides(
     general_settings: Mapping[str, object], loaded: ArtifactSettings | None
 ) -> None:
     assert load_artifact_settings(general_settings) == loaded
