@@ -92,7 +92,7 @@ from litellm.proxy.spend_tracking.compression_savings import (
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.proxy.spend_tracking.customer_cache_cost import recorded_customer_cache_cost
 from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
-from litellm.proxy.spend_tracking.organization_budget_alerts import email_organization_budget_alerts
+from litellm.proxy.spend_tracking.organization_budget_alerts import record_organization_budget_alerts
 from litellm.proxy.spend_tracking.savings import (
     compute_savings_spend,
     extract_cache_creation_tokens,
@@ -379,6 +379,8 @@ class SpendBatchManager(Protocol):
 
 class _SpendTransaction(Protocol):
     def batch_(self) -> SpendBatchManager: ...
+
+    async def query_raw(self, query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]: ...
 
     async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
 
@@ -2706,6 +2708,7 @@ class DBSpendUpdateWriter:
                                     where={"organization_id": org_id},
                                     data={"spend": {"increment": response_cost}},
                                 )
+                        await record_organization_budget_alerts(transaction, org_list_transactions, proxy_logging_obj)
                     break
                 except Exception as e:
                     if outer_transaction is not None:
@@ -2719,8 +2722,6 @@ class DBSpendUpdateWriter:
                     )
         if on_table_committed is not None:
             on_table_committed("org_list_transactions")
-        if outer_transaction is None:
-            await email_organization_budget_alerts(org_list_transactions, prisma_client, proxy_logging_obj)
 
         org_member_list_transactions: Final = db_spend_update_transactions.get("org_member_list_transactions")
         verbose_proxy_logger.debug("Org Membership Spend transactions: %s", org_member_list_transactions)

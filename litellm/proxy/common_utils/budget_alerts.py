@@ -1,10 +1,29 @@
+import hashlib
+import time
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from math import isclose
 from typing import Annotated, Final, TypeAlias
 
 from pydantic import AfterValidator, TypeAdapter, ValidationError
 
+from litellm.constants import EMAIL_BUDGET_ALERT_TTL
 from litellm.litellm_core_utils.core_helpers import as_object_list
+
+
+def recipient_digest(recipient: str) -> str:
+    return hashlib.sha256(recipient.encode()).hexdigest()
+
+
+def organization_threshold_ttl(reset_at: datetime | None) -> int:
+    if reset_at is None:
+        return 100 * 365 * 24 * 60 * 60
+    return max(0, int(reset_at.timestamp() - time.time())) + EMAIL_BUDGET_ALERT_TTL
+
+
+def organization_email_key(organization_id: str | None, reset_at: datetime | None, percentage: str, digest: str) -> str:
+    period: Final = reset_at.isoformat() if reset_at else "lifetime"
+    return f"email_budget_alerts:max_budget_alert:{percentage}:organization:{organization_id}:{period}:{digest}"
 
 
 def parse_budget_alert_recipients(raw: object) -> list[str]:

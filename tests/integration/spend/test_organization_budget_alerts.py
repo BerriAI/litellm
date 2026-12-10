@@ -38,6 +38,7 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
             org: Final = scenario.organization(
                 organization_alias="Research & Design",
                 max_budget=0.24,
+                budget_duration="30d",
                 metadata={"max_budget_alert_emails": {"50": ["finance@example.com"], "100": ["cap@example.com"]}},
             )
             other: Final = scenario.organization(
@@ -74,6 +75,13 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
             )
             proxy.chat(model, key=second, text="Research reaches its full budget")
             assert cap_refused.wait(timeout=70)
+            assert proxy.rows(org_spend_query, (org,)) == [{"spend": pytest.approx(0.24)}]
+            budget: Final = proxy.request(
+                "PATCH", f"/v2/organization/{org}", {"max_budget": 0.48, "budget_duration": "60d"}
+            )
+            assert budget.status_code == 200, budget.text
+            reset: Final = proxy.request("PATCH", "/organization/update", {"organization_id": org, "spend": 0})
+            assert reset.status_code == 200, reset.text
             capped: Final = eventually(inbox.deliveries, lambda mail: len(mail) >= 3, seconds=90)
             assert [item.recipients for item in capped] == [
                 ("other@example.com",),
@@ -81,4 +89,5 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
                 ("cap@example.com",),
             ]
             assert "100%" in capped[-1].subject
-            assert proxy.rows(org_spend_query, (org,)) == [{"spend": pytest.approx(0.24)}]
+            assert "$0.24" in capped[-1].html and "$0.48" not in capped[-1].html
+            assert proxy.rows(org_spend_query, (org,)) == [{"spend": 0}]

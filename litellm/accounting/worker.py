@@ -14,7 +14,6 @@ from litellm.accounting.delivery_projection import entity_transactions, project_
 from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
-from litellm.proxy.spend_tracking.organization_budget_alerts import email_organization_budget_alerts
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryBatchResult,
@@ -75,15 +74,11 @@ async def flush_accounting_deliveries(
         )
         for applied in result.committed:
             await writer.invalidate_accounting_entities(applied.contributions, proxy_logging_obj)
-            transactions = entity_transactions(applied.contributions)
             await CustomerBudgetAlerting.detect_committed_batch(
-                transactions,
+                entity_transactions(applied.contributions),
                 prisma_client,
                 proxy_logging_obj.internal_usage_cache.dual_cache,
                 windows=applied.windows,
-            )
-            await email_organization_budget_alerts(
-                transactions["org_list_transactions"], prisma_client, proxy_logging_obj
             )
         if result.deferred:
             record_deferred(result.deferred)

@@ -2,14 +2,12 @@
 Organization repository for database operations on LiteLLM_OrganizationTable.
 """
 
-from collections.abc import Mapping, Sequence
-from itertools import chain
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository
-from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import PrismaTableRepository
@@ -76,20 +74,6 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
         return await _OrganizationTable(self._prisma_client, use_writer=True).table.find_unique(
             where={"organization_id": organization_id}
         )
-
-    async def charged_with_budgets(
-        self, organization_ids: Sequence[str]
-    ) -> tuple["prisma_models.LiteLLM_OrganizationTable", ...]:
-        table: Final = _OrganizationTable(self._prisma_client, use_writer=True).table
-        pages: Final = [
-            await table.find_many(
-                # bounded-ok: each slice contains at most IN_LIST_CHUNK_SIZE organization IDs
-                where={"organization_id": {"in": organization_ids[start : start + IN_LIST_CHUNK_SIZE]}},
-                include={"litellm_budget_table": True},
-            )
-            for start in range(0, len(organization_ids), IN_LIST_CHUNK_SIZE)
-        ]
-        return tuple(chain.from_iterable(pages))
 
     async def create_organization(
         self,
