@@ -9,6 +9,7 @@ push, and gauges as their current value.
 from __future__ import annotations
 
 import atexit
+import math
 import os
 import socket
 import threading
@@ -31,6 +32,7 @@ _PushedKind: TypeAlias = Literal["counter", "gauge", "histogram"]
 _LabelValues: TypeAlias = tuple[str, ...]
 
 DEFAULT_PUSH_INTERVAL_SECONDS: Final = 60.0
+MIN_PUSH_INTERVAL_SECONDS: Final = 1.0
 # One push of a high-cardinality window is split into requests of this many data points, so it stays under the
 # 4 MiB message limit gRPC receivers apply by default
 MAX_DATA_POINTS_PER_EXPORT_REQUEST: Final = 2000
@@ -563,10 +565,12 @@ def push_interval_seconds(environ: Mapping[str, str]) -> float:
     if configured is None:
         return DEFAULT_PUSH_INTERVAL_SECONDS
     seconds: Final = _milliseconds_as_seconds(configured)
-    if seconds is not None and seconds > 0:
+    if seconds is not None and math.isfinite(seconds) and seconds >= MIN_PUSH_INTERVAL_SECONDS:
         return seconds
     verbose_logger.warning(
-        "OTEL_METRIC_EXPORT_INTERVAL is ignored because it is not a number of milliseconds greater than 0 (got %r)",
+        "OTEL_METRIC_EXPORT_INTERVAL is ignored because it is not a finite number of milliseconds of at least %d "
+        "(got %r)",
+        MIN_PUSH_INTERVAL_SECONDS * 1000,
         configured,
     )
     return DEFAULT_PUSH_INTERVAL_SECONDS
