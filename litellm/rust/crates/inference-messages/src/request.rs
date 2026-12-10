@@ -26,7 +26,9 @@ use litellm_core_utils::{
     get_provider_specific_headers::get_provider_specific_headers,
 };
 use litellm_env::Lookup;
-use litellm_host::interceptors::{Interceptors, ProviderIdentity, RequestContext, WireRequest};
+use litellm_host::interceptors::{
+    Interceptors, PromptCache, ProviderIdentity, RequestContext, WireRequest,
+};
 use litellm_http::request::without_headers;
 use litellm_inference::context::CallContext;
 use litellm_llms::anthropic::messages::transformation::is_claude_model;
@@ -41,8 +43,9 @@ use litellm_llms::base_llm::{
         transformation::{BaseMessagesConfig, FederatedEnvironment},
     },
 };
+use litellm_llms::prompt_cache;
 use litellm_llms_types::{
-    formats::messages::{MessagesOptionalParams, MessagesRequest, Speed},
+    formats::messages::{MessagesOptionalParams, MessagesRequest, Speed, SystemPrompt},
     headers::ProviderSpecificHeaders,
     recognized::Recognized,
 };
@@ -185,12 +188,18 @@ pub(super) async fn provider_call(
         (Vec::new(), shaping.settings.additional_drop_params.clone())
     };
     let request = without_additional_drop_params(request, &system_paths)?;
-    let effective = apply_request_transforms(
+    let original_system = request.params.system.clone();
+    let Transformed {
+        request: effective,
+        cache_breakpoints_added,
+    } = apply_request_transforms(
         request,
         &TransformInputs {
             provider,
             shaping: &shaping,
             context: &transform_context,
+            original_system,
+            system_paths: &system_paths,
         },
     )?;
     let logged_params = logged_params(config, &effective, &transform_context)?;
@@ -289,6 +298,9 @@ pub(super) async fn provider_call(
         secret_fields: Vec::new(),
         api_key: api_key.map(SecretValue::new),
         host_transport,
+        prompt_cache: PromptCache {
+            breakpoints_added: cache_breakpoints_added,
+        },
     };
     let authenticated = resolve_auth(
         auth_services,
@@ -344,50 +356,100 @@ struct TransformInputs<'a> {
     provider: MessagesProvider,
     shaping: &'a MessagesShaping,
     context: &'a MessagesTransformContext,
+    original_system: Option<Recognized<SystemPrompt>>,
+    system_paths: &'a [String],
 }
 
-type RequestTransform = fn(MessagesRequest, &TransformInputs<'_>) -> Result<MessagesRequest, Error>;
+/// A request the transforms are editing, and the cache breakpoints they added to it.
+struct Transformed {
+    request: MessagesRequest,
+    cache_breakpoints_added: usize,
+}
+
+impl Transformed {
+    fn edited(
+        self,
+        edit: impl FnOnce(MessagesRequest) -> Result<MessagesRequest, Error>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            request: edit(self.request)?,
+            ..self
+        })
+    }
+}
+
+type RequestTransform = fn(Transformed, &TransformInputs<'_>) -> Result<Transformed, Error>;
 
 /// The edits a request takes before it is logged, in Python's handler order.
-const REQUEST_TRANSFORMS: [RequestTransform; 3] =
-    [normalize, drop_top_level_params, gate_optional_params];
+const REQUEST_TRANSFORMS: [RequestTransform; 4] = [
+    normalize,
+    inject_cache_policy,
+    drop_top_level_params,
+    gate_optional_params,
+];
 
 fn apply_request_transforms(
     request: MessagesRequest,
     inputs: &TransformInputs<'_>,
-) -> Result<MessagesRequest, Error> {
-    REQUEST_TRANSFORMS
-        .into_iter()
-        .try_fold(request, |request, transform| transform(request, inputs))
-}
-
-fn normalize(
-    request: MessagesRequest,
-    inputs: &TransformInputs<'_>,
-) -> Result<MessagesRequest, Error> {
-    Ok(inputs
-        .provider
-        .config()
-        .shape_request(request, inputs.shaping.settings.shape_options())?)
-}
-
-fn drop_top_level_params(
-    request: MessagesRequest,
-    inputs: &TransformInputs<'_>,
-) -> Result<MessagesRequest, Error> {
-    without_dropped_keys(
-        request,
-        &top_level_paths(&inputs.shaping.settings.additional_drop_params),
-        inputs.provider,
-        inputs.context,
+) -> Result<Transformed, Error> {
+    REQUEST_TRANSFORMS.into_iter().try_fold(
+        Transformed {
+            request,
+            cache_breakpoints_added: 0,
+        },
+        |transformed, transform| transform(transformed, inputs),
     )
 }
 
-fn gate_optional_params(
-    request: MessagesRequest,
+fn normalize(transformed: Transformed, inputs: &TransformInputs<'_>) -> Result<Transformed, Error> {
+    transformed.edited(|request| {
+        Ok(inputs
+            .provider
+            .config()
+            .shape_request(request, inputs.shaping.settings.shape_options())?)
+    })
+}
+
+fn inject_cache_policy(
+    transformed: Transformed,
     inputs: &TransformInputs<'_>,
-) -> Result<MessagesRequest, Error> {
-    requested_optional_params(request, inputs.provider, inputs.context)
+) -> Result<Transformed, Error> {
+    let system_paths = reindexed_system_paths(
+        inputs.original_system.as_ref(),
+        transformed.request.params.system.as_ref(),
+        inputs.system_paths,
+    );
+    let placed = prompt_cache::place_messages(
+        transformed.request,
+        &inputs.shaping.cache_policy,
+        inputs.shaping.cache_limits,
+    );
+    Ok(Transformed {
+        request: without_additional_drop_params(placed.request, &system_paths)?,
+        cache_breakpoints_added: transformed.cache_breakpoints_added + placed.added,
+    })
+}
+
+fn drop_top_level_params(
+    transformed: Transformed,
+    inputs: &TransformInputs<'_>,
+) -> Result<Transformed, Error> {
+    transformed.edited(|request| {
+        without_dropped_keys(
+            request,
+            &top_level_paths(&inputs.shaping.settings.additional_drop_params),
+            inputs.provider,
+            inputs.context,
+        )
+    })
+}
+
+fn gate_optional_params(
+    transformed: Transformed,
+    inputs: &TransformInputs<'_>,
+) -> Result<Transformed, Error> {
+    transformed
+        .edited(|request| requested_optional_params(request, inputs.provider, inputs.context))
 }
 
 struct CallAuthInput<'a> {
@@ -478,6 +540,97 @@ fn split_indexed_system_paths(paths: &[String]) -> (Vec<String>, Vec<String>) {
     paths.iter().cloned().partition(|path| {
         litellm_core_utils::dot_notation_indexing::starts_with_indexed_field(path, "system")
     })
+}
+
+fn reindexed_system_paths(
+    original: Option<&Recognized<SystemPrompt>>,
+    normalized: Option<&Recognized<SystemPrompt>>,
+    paths: &[String],
+) -> Vec<String> {
+    let indexes = system_block_indexes(original, normalized);
+    paths
+        .iter()
+        .filter_map(|path| {
+            let (index, suffix) = indexed_system_path(path)?;
+            let cache_control = suffix.trim_start_matches('.');
+            let end = cache_control
+                .find(['.', '['])
+                .unwrap_or(cache_control.len());
+            if &cache_control[..end] != "cache_control" {
+                return None;
+            }
+            Some(format!(
+                "system[{}]{suffix}",
+                indexes.get(index).copied().flatten()?
+            ))
+        })
+        .collect()
+}
+
+fn indexed_system_path(path: &str) -> Option<(usize, &str)> {
+    if !litellm_core_utils::dot_notation_indexing::starts_with_indexed_field(path, "system") {
+        return None;
+    }
+    let rest = path.trim_start_matches('.').strip_prefix("system")?;
+    let (index, suffix) = if let Some(rest) = rest.strip_prefix('[') {
+        rest.split_once(']')?
+    } else {
+        let rest = rest.strip_prefix('.')?;
+        let end = rest.find(['.', '[']).unwrap_or(rest.len());
+        (&rest[..end], &rest[end..])
+    };
+    Some((index.trim().parse().ok()?, suffix))
+}
+
+fn system_block_indexes(
+    original: Option<&Recognized<SystemPrompt>>,
+    normalized: Option<&Recognized<SystemPrompt>>,
+) -> Vec<Option<usize>> {
+    let (Some(original), Some(normalized)) = (original, normalized) else {
+        return Vec::new();
+    };
+    if matches!(
+        original,
+        Recognized::Known(SystemPrompt::Text(_)) | Recognized::Unrecognized(Value::String(_))
+    ) && matches!(
+        normalized,
+        Recognized::Known(SystemPrompt::Text(_) | SystemPrompt::Blocks(_))
+            | Recognized::Unrecognized(Value::String(_))
+    ) {
+        return vec![Some(0)];
+    }
+    let (Some(original), Some(normalized)) = (
+        system_block_values(original),
+        system_block_values(normalized),
+    ) else {
+        return Vec::new();
+    };
+    let mut normalized_index = 0;
+    original
+        .iter()
+        .map(|block| {
+            normalized
+                .get(normalized_index)
+                .filter(|normalized| *normalized == block)
+                .map(|_| {
+                    let index = normalized_index;
+                    normalized_index += 1;
+                    index
+                })
+        })
+        .collect()
+}
+
+fn system_block_values(system: &Recognized<SystemPrompt>) -> Option<Vec<Value>> {
+    match system {
+        Recognized::Known(SystemPrompt::Blocks(blocks)) => blocks
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()
+            .ok(),
+        Recognized::Unrecognized(Value::Array(blocks)) => Some(blocks.clone()),
+        _ => None,
+    }
 }
 
 fn without_additional_drop_params(
@@ -1569,6 +1722,60 @@ mod tests {
                 {"type": "text", "text": "keep"},
                 {"type": "text", "text": "other", "cache_control": {"type": "ephemeral"}}
             ])
+        );
+    }
+
+    #[rstest]
+    #[case::one_block(json!([{"type": "text", "text": "keep", "cache_control": {"type": "ephemeral"}}]), "system[0].cache_control", false)]
+    #[case::repeated_dot_separator(json!([{"type": "text", "text": "keep"}]), "system[0]..cache_control", false)]
+    #[case::target_after_removed_block(json!([{"type": "text", "text": 7}, {"type": "text", "text": "keep"}]), "system[1].cache_control", false)]
+    #[case::removed_block_is_not_the_target(json!([{"type": "text", "text": 7}, {"type": "text", "text": "keep"}]), "system[0].cache_control", true)]
+    #[case::whole_block_drop_keeps_injection_on_next_block(json!([{"type": "text", "text": "drop"}, {"type": "text", "text": "keep"}]), "system[0]", true)]
+    #[tokio::test]
+    async fn indexed_system_drop_paths_keep_precedence_and_original_identity(
+        shaping: MessagesShaping,
+        #[case] system: Value,
+        #[case] drop_path: &str,
+        #[case] expect_cache_control: bool,
+    ) {
+        let injection_points: litellm_router_types::CacheControlInjectionPoints =
+            serde_json::from_value(json!([
+                {
+                    "location": "message",
+                    "role": "system",
+                    "control": {"type": "ephemeral", "ttl": "1h"}
+                }
+            ]))
+            .unwrap();
+        let shaping = MessagesShaping {
+            cache_policy: litellm_llms::prompt_cache::Policy::from(&injection_points),
+            settings: MessagesSettings {
+                drop_params: true,
+                drops_unsupported_params: true,
+                additional_drop_params: vec![drop_path.to_string()],
+                ..shaping.settings
+            },
+            ..shaping
+        };
+        let sent = wire_body(
+            json!({
+                "model": "claude-test",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "system": system
+            }),
+            shaping,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            sent["system"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|block| block.get("cache_control").is_some()),
+            expect_cache_control
         );
     }
 

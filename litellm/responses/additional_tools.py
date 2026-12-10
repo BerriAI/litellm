@@ -88,9 +88,13 @@ def _unique_tools(tools: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, o
     return tuple(_merged(copies_by_identity[identity]) for identity in first_seen_order)
 
 
-def additional_tools_in_input(input: object) -> tuple[ALL_RESPONSES_API_TOOL_PARAMS, ...]:
+def additional_tools_items(input: object) -> tuple[object, ...]:
     items: Final = _ITEMS.validate_python(input) if isinstance(input, list) else ()
-    return tuple(chain.from_iterable(_tools_of_item(item) for item in items if _is_additional_tools_item(item)))
+    return tuple(filter(_is_additional_tools_item, items))
+
+
+def additional_tools_in_input(input: object) -> tuple[ALL_RESPONSES_API_TOOL_PARAMS, ...]:
+    return tuple(chain.from_iterable(map(_tools_of_item, additional_tools_items(input))))
 
 
 def hoist_additional_tools(
