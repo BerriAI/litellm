@@ -1530,7 +1530,7 @@ def test_convert_to_model_response_object_with_real_error():
         },
     }
 
-    with pytest.raises(Exception) as exc_info:  # noqa: PT011  # message rides on .message, str() is empty
+    with pytest.raises(Exception, match="Rate limit exceeded") as exc_info:
         convert_to_model_response_object(
             model_response_object=ModelResponse(),
             response_object=response_object,
