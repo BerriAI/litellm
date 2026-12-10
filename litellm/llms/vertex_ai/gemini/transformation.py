@@ -91,6 +91,7 @@ from ..common_utils import (
     check_text_in_content,
     gemini_fetches_url_itself,
     gemini_rejects_part_media_resolution,
+    gemini_sizes_original_images,
     gemini_supports_global_media_resolution,
     gemini_supports_part_media_resolution,
     gemini_takes_speech_metadata,
@@ -182,6 +183,8 @@ def size_gemini_image_part(
     model: str | None,
     custom_llm_provider: str | None,
 ) -> PartType:
+    if detail == "original" and model is not None and not gemini_sizes_original_images(model, custom_llm_provider):
+        return part
     resolution: Final = _convert_detail_to_media_resolution_enum("ultra_high" if detail == "original" else detail)
     if resolution is None or not _is_image_part(part):
         return part
@@ -313,7 +316,7 @@ def _messages_sent_as_contents(
 ) -> Sequence[AllMessageValues]:
     if get_supports_system_message(model=model, custom_llm_provider=custom_llm_provider) is not True:
         return messages
-    return split_leading_system_run(messages)[1]
+    return tuple(message for message in messages if not is_system_message(message))
 
 
 def reject_unsupported_part_media_resolution(

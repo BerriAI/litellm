@@ -31847,6 +31847,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_media_resolution": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -31889,6 +31890,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_media_resolution": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -31943,6 +31945,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_media_resolution": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -31982,6 +31985,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_media_resolution": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -32035,6 +32039,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_media_resolution": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": false,
@@ -34157,6 +34162,7 @@
         ],
         "supports_function_calling": false,
         "supports_logprobs": false,
+        "supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": false,
@@ -58110,6 +58116,7 @@
             "/v1/batch"
         ],
         "supports_logprobs": false,
+        "supports_media_resolution": true,
         "supports_reasoning": false
     },
     "vertex_ai/gemini-3-pro-image-preview": {
@@ -58131,6 +58138,7 @@
         "output_cost_per_token": 1.2e-05,
         "output_cost_per_token_priority": 2.16e-05,
         "output_cost_per_token_batches": 6e-06,
+        "supports_media_resolution": true,
         "supports_reasoning": false,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "supported_endpoints": [
@@ -58173,6 +58181,7 @@
             "/v1/batch"
         ],
         "supports_logprobs": false,
+        "supports_media_resolution": true,
         "supports_reasoning": false
     },
     "vertex_ai/gemini-3.1-flash-image-preview": {
@@ -58191,6 +58200,7 @@
         "output_cost_per_image_token_priority": 0.000108,
         "output_cost_per_token": 3e-06,
         "output_cost_per_token_batches": 1.5e-06,
+        "supports_media_resolution": true,
         "supports_reasoning": false,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "supported_endpoints": [
@@ -58242,6 +58252,7 @@
         ],
         "supports_function_calling": false,
         "supports_logprobs": false,
+        "supports_media_resolution": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": false,
@@ -86476,6 +86487,7 @@
         ],
         "supports_function_calling": false,
         "supports_logprobs": false,
+        "supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": false,
@@ -86527,6 +86539,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -86576,6 +86589,7 @@
         ],
         "supports_function_calling": false,
         "supports_logprobs": false,
+        "supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,

@@ -564,6 +564,19 @@ def _echo_request_parts(request: httpx.Request) -> httpx.Response:
     )
 
 
+def _echo_every_request_part(request: httpx.Request) -> httpx.Response:
+    parts: Final = [part for content in json.loads(request.content)["contents"] for part in content["parts"]]
+    return httpx.Response(
+        200,
+        json={
+            "candidates": [
+                {"content": {"parts": [{"text": json.dumps(parts)}], "role": "model"}, "finishReason": "STOP"}
+            ],
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+        },
+    )
+
+
 _IMAGE_WITH_DETAIL: Final = {
     "type": "image_url",
     "image_url": {"url": "data:image/png;base64,aW1hZ2U=", "detail": "high"},
@@ -596,15 +609,33 @@ async def test_async_leading_system_image_with_detail_reaches_a_model_without_me
     assert json.loads(response.choices[0].message.content) == [{"text": "Draw a pelican"}]
 
 
-def test_a_mid_conversation_system_image_with_detail_still_needs_drop_params_without_media_resolution() -> None:
+def test_a_mid_conversation_system_image_with_detail_reaches_a_model_without_media_resolution_as_text_only() -> None:
+    response: Final = litellm.completion(
+        model="gemini/gemini-3-pro-image",
+        messages=[
+            {"role": "user", "content": "Draw a pelican"},
+            {"role": "assistant", "content": "Here is a pelican"},
+            {"role": "system", "content": [{"type": "text", "text": "Match this style"}, _IMAGE_WITH_DETAIL]},
+            {"role": "user", "content": "Draw it again"},
+        ],
+        api_key="fake-gemini-key",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_echo_every_request_part))),
+    )
+
+    sent_parts: Final = json.loads(response.choices[0].message.content)
+    assert {"text": "Match this style"} in sent_parts
+    assert not any("inline_data" in part for part in sent_parts)
+
+
+def test_a_user_image_with_detail_after_a_mid_conversation_system_message_still_needs_drop_params() -> None:
     with pytest.raises(litellm.BadRequestError, match="takes no per-image media resolution"):
         litellm.completion(
             model="gemini/gemini-3-pro-image",
             messages=[
                 {"role": "user", "content": "Draw a pelican"},
                 {"role": "assistant", "content": "Here is a pelican"},
-                {"role": "system", "content": [{"type": "text", "text": "Match this style"}, _IMAGE_WITH_DETAIL]},
-                {"role": "user", "content": "Draw it again"},
+                {"role": "system", "content": "Match this style"},
+                {"role": "user", "content": [{"type": "text", "text": "Draw it again"}, _IMAGE_WITH_DETAIL]},
             ],
             api_key="fake-gemini-key",
             client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_echo_request_parts))),

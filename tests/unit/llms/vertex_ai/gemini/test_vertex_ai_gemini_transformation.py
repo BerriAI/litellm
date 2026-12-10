@@ -715,6 +715,41 @@ def test_a_model_without_media_resolution_gets_the_image_with_no_resolution_set(
     assert "mediaResolution" not in (result.get("generationConfig") or {})
 
 
+_UNSIZED_IMAGE: Final = {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
+_ULTRA_HIGH_IMAGE: Final = _UNSIZED_IMAGE | {"media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}}
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize(
+    ("cost_map_row", "sent_image"),
+    [
+        ({"mode": "image_generation"}, _UNSIZED_IMAGE),
+        ({"mode": "image_generation", "supports_media_resolution": True}, _ULTRA_HIGH_IMAGE),
+        ({"mode": "chat"}, _ULTRA_HIGH_IMAGE),
+    ],
+    ids=["image_model_missing_the_flag", "image_model_with_the_flag", "chat_model_missing_the_flag"],
+)
+def test_original_detail_reaches_an_image_model_as_ultra_high_only_when_its_cost_map_row_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+    custom_llm_provider: str,
+    cost_map_row: Mapping[str, object],
+    sent_image: PartType,
+) -> None:
+    model: Final = "gemini-4-argon-image"
+    monkeypatch.setitem(litellm.model_cost, f"{custom_llm_provider}/{model}", cost_map_row)
+
+    result: Final = transform_request_body(
+        messages=_image_request("original"),
+        model=model,
+        optional_params={},
+        custom_llm_provider=custom_llm_provider,
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert result["contents"][-1]["parts"][0] == sent_image
+
+
 @pytest.mark.parametrize(
     ("model", "part_resolution", "detail", "request_wide_resolution"),
     [
