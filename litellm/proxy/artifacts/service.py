@@ -499,8 +499,8 @@ def _meant(name: str, matches: Sequence[_Match], when_nobody: str) -> ArtifactRe
             )
         case several:
             return Refused(
-                f"'{name}' is the email address or user ID of several people: {_described(several)}. Pick one "
-                "in the Share dialog on the dashboard's Artifacts tab."
+                f"'{name}' is the email address or user ID of several people: {_described(several)}. Ask the "
+                "user which person they mean, then call again with that person's user ID."
             )
 
 

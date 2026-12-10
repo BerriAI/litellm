@@ -1231,6 +1231,25 @@ async def test_removing_by_part_of_a_name_removes_nobody_and_names_the_invited_p
 
 
 @pytest.mark.asyncio
+async def test_an_email_address_two_people_have_picks_neither_until_one_is_named_by_user_id():
+    users = {**USERS, "u-8": {"user_email": "Pat@Example.com"}, "u-9": {"user_email": "pat@example.com"}}
+    prisma = fake_prisma(users)
+    published = await _publish(prisma)
+
+    by_email = await _share(prisma, published.artifact_id, add=["pat@example.com"])
+    still = _invited_ids(prisma, published.artifact_id)
+    by_user_id = await _share(prisma, published.artifact_id, add=["u-9"])
+
+    assert (_refusal(by_email), still) == (
+        "Nothing was changed. 'pat@example.com' is the email address or user ID of several people: "
+        "Pat@Example.com (user ID u-8), pat@example.com (user ID u-9). "
+        "Ask the user which person they mean, then call again with that person's user ID.",
+        [],
+    )
+    assert [person.user_id for person in by_user_id.shared_with] == ["u-9"]
+
+
+@pytest.mark.asyncio
 async def test_an_email_address_that_is_also_another_users_id_picks_neither():
     users = {**USERS, "pat@example.com": {"user_email": "p@example.com"}, "u-9": {"user_email": "pat@example.com"}}
     prisma = fake_prisma(users)
@@ -1238,9 +1257,8 @@ async def test_an_email_address_that_is_also_another_users_id_picks_neither():
 
     refused = await _share(prisma, published.artifact_id, add=["pat@example.com"])
 
-    assert _refusal(refused) == (
+    assert _refusal(refused).startswith(
         "Nothing was changed. 'pat@example.com' is the email address or user ID of several people: "
         "p@example.com (user ID pat@example.com), pat@example.com (user ID u-9). "
-        "Pick one in the Share dialog on the dashboard's Artifacts tab."
     )
     assert _invited_ids(prisma, published.artifact_id) == []
