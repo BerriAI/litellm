@@ -109,7 +109,7 @@ pub struct Admit {
     services: Option<Arc<Services>>,
 }
 
-/// Where the end user a body names is read from.
+/// Where the end user a body names and the customer app definition are read from.
 enum EndUsers {
     /// The store a virtual key is read from.
     Store(Arc<AuthStore>),
@@ -119,6 +119,9 @@ enum EndUsers {
     /// user's row holds.
     Unread,
 }
+
+/// The `LiteLLM_Config` row the proxy defines customer apps in.
+const CUSTOMER_APPS: &str = "customer_app_definition";
 
 fn refuse(request: Parts, body: Body, reason: Reason) -> (Box<Request>, Reason) {
     tracing::debug!(why = %reason.why, over = %reason.over, "admit refused a request over this");
@@ -308,6 +311,22 @@ impl Admit {
             })
     }
 
+    /// Once the proxy's database defines customer apps, Python checks every inference caller
+    /// against the app its key, team or project belongs to (`resolve_app_hierarchy`). The gateway
+    /// reads no app, so a request goes to Python while the definition names a resource type, or
+    /// when it cannot be read.
+    async fn customer_apps(&self) -> Option<Reason> {
+        let store = match &self.end_users {
+            EndUsers::Store(store) => store,
+            EndUsers::NoDatabase => return None,
+            EndUsers::Unread => return Some(Reason::new(Refused::Settings, CUSTOMER_APPS)),
+        };
+        match Box::pin(store.app_definition()).await {
+            Some(definition) if definition.resource_type.is_none() => None,
+            _ => Some(Reason::new(Refused::Settings, CUSTOMER_APPS)),
+        }
+    }
+
     /// The caller with the end user its body names. The request goes to Python when that end
     /// user's row holds what the Rust app does not apply, when the row could not be read, or when
     /// the proxy reads a database the gateway cannot sign in to. One whose record holds a column
@@ -456,6 +475,11 @@ impl Admit {
             },
             Err(_) => None,
         };
+        if authenticated.is_some()
+            && let Some(reason) = self.customer_apps().await
+        {
+            return Err(refuse(parts, body, reason));
+        }
         if let Some(owed) = authenticated
             .as_ref()
             .and_then(host::auth::caller_owed_sign_in)
