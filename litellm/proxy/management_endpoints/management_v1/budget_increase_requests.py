@@ -30,7 +30,7 @@ from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.router import Router
 from litellm.types.proxy.management_endpoints.management_v1 import ListResponse
 
-from .budget_request_entities import Entity, EntityType, load_current_budget_figures
+from .budget_request_entities import Entity, EntityType, load_current_budget_figures, require_budget_increase
 from .budget_request_insights import BudgetRequestInsights, fetch_budget_request_insights, lens_http_client
 from .budget_request_notifications import (
     DailySpendPoint,
@@ -227,6 +227,7 @@ async def _submit(
     figures: Final = (await load_current_budget_figures(db, (entity,))).get(entity)
     if figures is None:
         raise HTTPException(404, "Budget entity not found")
+    require_budget_increase(figures[0], body.requested_max_budget)
     row: Final = await table.create(
         data={
             "request_id": str(uuid4()),
