@@ -30,11 +30,21 @@ pub type SourceFuture<'a> = Pin<Box<dyn Future<Output = Result<Expiring, Error>>
 
 pub trait CredentialSource: Send + Sync + 'static {
     fn fetch(&self) -> SourceFuture<'_>;
+
+    /// How often to fetch again, for a source whose credentials carry no expiry but change on a schedule the
+    /// source knows, like a rotated password.
+    fn refresh_every(&self) -> Option<Duration> {
+        None
+    }
 }
 
 impl CredentialSource for Arc<dyn CredentialSource> {
     fn fetch(&self) -> SourceFuture<'_> {
         (**self).fetch()
+    }
+
+    fn refresh_every(&self) -> Option<Duration> {
+        (**self).refresh_every()
     }
 }
 
@@ -207,7 +217,9 @@ async fn refresh(source: impl CredentialSource, sender: watch::Sender<Latest>) {
                     *current = latest;
                     changed
                 });
-                refresh_in
+                source
+                    .refresh_every()
+                    .map_or(refresh_in, |every| every.max(MIN_REFRESH))
             }
             Err(error) => {
                 tracing::warn!(failure = error.kind(), upstream_status = error.upstream_status(), retry_in = ?retry, "fetching Redis credentials failed");
@@ -297,6 +309,48 @@ mod tests {
                 })
             })
         }
+    }
+
+    struct Rotated {
+        passwords: Mutex<Vec<&'static str>>,
+        every: Duration,
+    }
+
+    impl CredentialSource for Rotated {
+        fn fetch(&self) -> SourceFuture<'_> {
+            let password = self.passwords.lock().unwrap().remove(0);
+            Box::pin(async move {
+                Ok(Expiring {
+                    username: None,
+                    password: SecretValue::new(password),
+                    expires_at: None,
+                })
+            })
+        }
+
+        fn refresh_every(&self) -> Option<Duration> {
+            Some(self.every)
+        }
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn a_source_naming_its_interval_is_asked_again_after_it_and_not_after_the_unknown_lifetime()
+     {
+        let provider = RefreshingCredentials::new(Rotated {
+            passwords: Mutex::new(vec!["before-rotation", "after-rotation", "after-rotation"]),
+            every: Duration::from_secs(30),
+        });
+        let mut stream = provider.subscribe();
+        let started = tokio::time::Instant::now();
+
+        let first = stream.next().await.unwrap().unwrap();
+        let second = stream.next().await.unwrap().unwrap();
+
+        assert_eq!(
+            (first.password(), second.password(), started.elapsed()),
+            ("before-rotation", "after-rotation", Duration::from_secs(30))
+        );
     }
 
     fn token(password: &str, lifetime: Duration) -> Result<Expiring, &'static str> {

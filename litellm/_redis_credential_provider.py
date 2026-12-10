@@ -198,9 +198,20 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
         self._held = (password, self._clock() + self._refresh_seconds)
         return password
 
-    def get_credentials(self) -> tuple[str] | tuple[str, str]:
-        password: Final = self._password()
+    def _credentials(self, password: str) -> tuple[str] | tuple[str, str]:
         return (self._username, password) if self._username else (password,)
+
+    @property
+    def refresh_seconds(self) -> float:
+        return self._refresh_seconds
+
+    def read_credentials(self) -> tuple[str] | tuple[str, str]:
+        """Credentials from a read made now, for a client that asks on a timer instead of once per connection."""
+        with self._lock:
+            return self._credentials(self._refreshed_password())
+
+    def get_credentials(self) -> tuple[str] | tuple[str, str]:
+        return self._credentials(self._password())
 
     async def get_credentials_async(self) -> tuple[str] | tuple[str, str]:
         return await asyncio.to_thread(self.get_credentials)

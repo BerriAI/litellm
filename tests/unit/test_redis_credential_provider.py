@@ -411,3 +411,20 @@ def test_refreshing_password_provider_does_not_hold_connections_behind_a_slow_re
         refreshed = slow_refresh.result(timeout=5)
 
     assert (meanwhile, refreshed, provider.get_credentials()) == (("last-good",), ("rotated",), ("rotated",))
+
+
+def test_refreshing_password_provider_reads_now_for_a_client_that_asks_on_a_timer():
+    secret, clock = _Secret("before-rotation"), _Clock()
+    provider = _refreshing_provider(secret, clock)
+    provider.get_credentials()
+    secret.value = "after-rotation"
+
+    timed_read = provider.read_credentials()
+    secret.error = RuntimeError("secret manager is down")
+
+    assert (timed_read, provider.read_credentials(), provider.get_credentials()) == (
+        ("after-rotation",),
+        ("after-rotation",),
+        ("after-rotation",),
+    )
+    assert provider.refresh_seconds == 30.0
