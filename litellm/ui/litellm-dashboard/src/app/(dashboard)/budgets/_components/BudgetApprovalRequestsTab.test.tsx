@@ -16,6 +16,7 @@ const SAMPLE_KEY_REQUEST: api.BudgetIncreaseRequestItem = {
   request_id: "req-key-1",
   entity_type: "key",
   entity_id: "eks-checkout-agent-key",
+  requested_budget_id: "budget-tier-200",
   requested_max_budget: 200,
   justification: "Peak holiday checkout traffic",
   current_max_budget: 100,
@@ -26,13 +27,13 @@ const SAMPLE_KEY_REQUEST: api.BudgetIncreaseRequestItem = {
   reviewed_by: null,
   reviewed_at: null,
   denial_reason: null,
-  autorouter_model: null,
 };
 
 const SAMPLE_MEMBER_REQUEST: api.BudgetIncreaseRequestItem = {
   request_id: "req-member-1",
   entity_type: "team_member",
   entity_id: "team-1:member-1",
+  requested_budget_id: "budget-member-175",
   requested_max_budget: 175,
   justification: "End-of-quarter analysis",
   current_max_budget: 100,
@@ -43,7 +44,6 @@ const SAMPLE_MEMBER_REQUEST: api.BudgetIncreaseRequestItem = {
   reviewed_by: null,
   reviewed_at: null,
   denial_reason: null,
-  autorouter_model: null,
 };
 
 describe("BudgetApprovalRequestsTab", () => {
@@ -188,7 +188,7 @@ describe("BudgetApprovalRequestsTab", () => {
     expect(denySpy).toHaveBeenCalledWith("test-token", "req-key-1", "Use caching first");
   });
 
-  it("hides autorouter assignment for team_member requests", async () => {
+  it("renders team_member request drawer with approve and deny actions", async () => {
     vi.spyOn(api, "fetchBudgetIncreaseRequests").mockResolvedValue({
       data: [SAMPLE_MEMBER_REQUEST],
       total_count: 1,
@@ -214,6 +214,7 @@ describe("BudgetApprovalRequestsTab", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Review" }));
 
     expect(await screen.findByLabelText("Approved max budget (USD)")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Autorouter model")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeInTheDocument();
   });
 });

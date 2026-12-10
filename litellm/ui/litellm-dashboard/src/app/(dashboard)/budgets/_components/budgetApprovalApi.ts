@@ -1,13 +1,14 @@
 import { apiClient } from "@/components/networking";
 
 export type BudgetEntityType = "user" | "team" | "team_member" | "organization" | "key";
-export type BudgetRequestStatus = "pending_review" | "approved" | "denied" | "autorouter_assigned";
+export type BudgetRequestStatus = "pending_review" | "approved" | "denied";
 
 export interface BudgetIncreaseRequestItem {
   request_id: string;
   entity_type: BudgetEntityType;
   entity_id: string;
-  requested_max_budget: number;
+  requested_budget_id: string;
+  requested_max_budget: number | null;
   justification: string;
   current_max_budget: number | null;
   current_spend: number | null;
@@ -17,7 +18,6 @@ export interface BudgetIncreaseRequestItem {
   reviewed_by: string | null;
   reviewed_at: string | null;
   denial_reason: string | null;
-  autorouter_model: string | null;
 }
 
 export interface BudgetIncreaseListResponse {
@@ -158,18 +158,4 @@ export async function denyBudgetIncreaseRequest(
     accessToken,
     body: reason?.trim() ? { reason: reason.trim() } : {},
   });
-}
-
-export async function assignAutorouterBudgetRequest(
-  accessToken: string,
-  requestId: string,
-  autorouterModel: string,
-): Promise<BudgetIncreaseRequestItem> {
-  return apiClient.post<BudgetIncreaseRequestItem>(
-    `${BASE_PATH}/${encodeURIComponent(requestId)}/assign_autorouter`,
-    {
-      accessToken,
-      body: { autorouter_model: autorouterModel.trim() },
-    },
-  );
 }

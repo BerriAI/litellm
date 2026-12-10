@@ -1,12 +1,11 @@
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, Route, Sparkles, X, XCircle } from "lucide-react";
+import { CheckCircle2, Sparkles, X, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
 import { toast } from "@/lib/toast";
 import {
   approveBudgetIncreaseRequest,
-  assignAutorouterBudgetRequest,
   DEMO_LENS_INSIGHTS,
   denyBudgetIncreaseRequest,
   fetchBudgetIncreaseChartBlobUrl,
@@ -95,13 +94,10 @@ interface DecisionActionsProps {
   canModify: boolean;
   submitting: boolean;
   customCap: string;
-  autorouterModel: string;
   denyReason: string;
   onCustomCapChange: (value: string) => void;
-  onAutorouterChange: (value: string) => void;
   onDenyReasonChange: (value: string) => void;
   onApprove: () => void;
-  onAssignAutorouter: () => void;
   onDeny: () => void;
 }
 
@@ -110,13 +106,10 @@ const DecisionActionsSection: React.FC<DecisionActionsProps> = ({
   canModify,
   submitting,
   customCap,
-  autorouterModel,
   denyReason,
   onCustomCapChange,
-  onAutorouterChange,
   onDenyReasonChange,
   onApprove,
-  onAssignAutorouter,
   onDeny,
 }) => {
   const { t } = useTranslation();
@@ -160,28 +153,6 @@ const DecisionActionsSection: React.FC<DecisionActionsProps> = ({
         </div>
       </div>
 
-      {request.entity_type !== "team_member" && (
-        <div className="space-y-2">
-          <label htmlFor="budget-approval-autorouter" className="block text-xs font-medium text-slate-700">
-            {t("budgets.panel.approvals.detail.autorouterLabel")}
-          </label>
-          <div className="flex gap-2">
-            <input
-              id="budget-approval-autorouter"
-              type="text"
-              value={autorouterModel}
-              onChange={(event) => onAutorouterChange(event.target.value)}
-              placeholder={t("budgets.panel.approvals.detail.autorouterPlaceholder")}
-              className="w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm"
-            />
-            <Button variant="outline" onClick={onAssignAutorouter} disabled={submitting || !autorouterModel.trim()}>
-              <Route className="size-4" />
-              {t("budgets.panel.approvals.detail.autorouterButton")}
-            </Button>
-          </div>
-        </div>
-      )}
-
       <div className="space-y-2">
         <label htmlFor="budget-approval-deny-reason" className="block text-xs font-medium text-slate-700">
           {t("budgets.panel.approvals.detail.denyReasonLabel")}
@@ -216,8 +187,9 @@ const BudgetApprovalDetailDrawer: React.FC<BudgetApprovalDetailDrawerProps> = ({
   const [lensConnected, setLensConnected] = useState(false);
   const [insights, setInsights] = useState<LensSpendInsightsPayload>(DEMO_LENS_INSIGHTS);
   const [chartUrl, setChartUrl] = useState<string | null>(null);
-  const [customCap, setCustomCap] = useState(() => String(request.requested_max_budget));
-  const [autorouterModel, setAutorouterModel] = useState("");
+  const [customCap, setCustomCap] = useState(() =>
+    request.requested_max_budget != null ? String(request.requested_max_budget) : "",
+  );
   const [denyReason, setDenyReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -277,13 +249,6 @@ const BudgetApprovalDetailDrawer: React.FC<BudgetApprovalDetailDrawerProps> = ({
     void runDecision(
       () => approveBudgetIncreaseRequest(accessToken ?? "", request.request_id, override),
       "budgets.panel.approvals.detail.toastApproved",
-    );
-  };
-
-  const handleAssignAutorouter = () => {
-    void runDecision(
-      () => assignAutorouterBudgetRequest(accessToken ?? "", request.request_id, autorouterModel),
-      "budgets.panel.approvals.detail.toastAutorouter",
     );
   };
 
@@ -360,13 +325,10 @@ const BudgetApprovalDetailDrawer: React.FC<BudgetApprovalDetailDrawerProps> = ({
         canModify={canModify}
         submitting={submitting}
         customCap={customCap}
-        autorouterModel={autorouterModel}
         denyReason={denyReason}
         onCustomCapChange={setCustomCap}
-        onAutorouterChange={setAutorouterModel}
         onDenyReasonChange={setDenyReason}
         onApprove={handleApprove}
-        onAssignAutorouter={handleAssignAutorouter}
         onDeny={handleDeny}
       />
     </aside>

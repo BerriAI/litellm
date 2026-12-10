@@ -27,14 +27,12 @@ const STATUS_OPTIONS: readonly BudgetRequestStatus[] = [
   "pending_review",
   "approved",
   "denied",
-  "autorouter_assigned",
 ];
 
 const STATUS_BADGE_STYLES: Record<BudgetRequestStatus, string> = {
   pending_review: "bg-amber-100 text-amber-900",
   approved: "bg-emerald-100 text-emerald-900",
   denied: "bg-rose-100 text-rose-900",
-  autorouter_assigned: "bg-indigo-100 text-indigo-900",
 };
 
 const BudgetApprovalRequestsTab: React.FC<BudgetApprovalRequestsTabProps> = ({ accessToken, canModify }) => {
