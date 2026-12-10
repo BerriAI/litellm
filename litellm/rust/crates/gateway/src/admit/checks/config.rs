@@ -5,9 +5,10 @@
 use axum::http::request::Parts;
 use litellm_config::{
     CacheSettings, Config, Environment, GeneralSettings, IsTrueFlag, LiteLlmSettings,
-    PriorityReservationSettings, RouterSettings, Unread,
+    PriorityReservationSettings, RouterSettings, Unread, Value,
     db::switches::{DbObject, SupportedDbObjects},
 };
+use litellm_python_compat::lenient::Lenient;
 
 use super::{
     Admit, Reason, Refused,
@@ -20,6 +21,7 @@ use crate::{
         registration::{self, HostFact},
         s3_log,
     },
+    services,
     stored::holds,
 };
 
@@ -70,6 +72,7 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
         StoredConfig::Unused | StoredConfig::Loaded(_) => {}
     }
     unhonored_settings(&admit.config, &admit.environment, admit.companion)
+        .chain(admit.unserved_exclusion.map(Box::from))
         .chain(stored_objects(admit))
         .chain(forwarded_mcp_headers(admit))
         .next()
@@ -489,6 +492,9 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         set_verbose: _,
         require_auth_for_metrics_endpoint: _,
         prometheus_emit_stream_label,
+        prometheus_initialize_budget_metrics,
+        prometheus_exclude_metrics: _,
+        prometheus_exclude_labels: _,
         enable_redis_auth_cache: _,
         store_audit_logs: _,
         use_chat_completions_url_for_anthropic_messages: _,
@@ -509,6 +515,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         callbacks: _,
         success_callback: _,
         failure_callback: _,
+        service_callback,
         anthropic_prompt_caching_ttl,
         model_cost_map_url,
         anthropic_beta_headers_url,
@@ -526,8 +533,14 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
             model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config),
+            prometheus_initialize_budget_metrics => |flag: &Option<Lenient<bool>>| {
+                flag.as_ref().is_some_and(|value| value.valid() != Some(&false))
+            },
             prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
+            },
+            service_callback => |callbacks: &Option<Value>| {
+                callbacks.is_some() && !services::is_prometheus_system_alone(callbacks.as_ref())
             }
         ]
     )

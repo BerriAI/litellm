@@ -201,6 +201,7 @@ fn connected(url: &str, events: Arc<KeyReads>) -> Database {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {

@@ -125,6 +125,7 @@ const GENERATE_KEY_EXCLUDED_FIELDS = [
   "metadata",
   "tags",
   "guardrails",
+  "allowed_ips",
   "max_budget",
   "model_max_budget",
   "budget_duration",
@@ -2036,6 +2037,17 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                           <ChevronDown className={SECTION_CHEVRON_CLASS} />
                         </CollapsibleTrigger>
                         <CollapsibleContent className="px-4 pb-3">
+                          {isProxyAdminRole(userRole ?? "") && (
+                            <MountedFormField name="allowed_ips" label={t("keyDetail.keyEditView.fields.allowedIps")}>
+                              {(control) => (
+                                <Input
+                                  {...control}
+                                  value={(control.value as string | undefined) ?? ""}
+                                  placeholder={t("keyDetail.keyEditView.fields.allowedIpsPlaceholder")}
+                                />
+                              )}
+                            </MountedFormField>
+                          )}
                           <SchemaFormFields
                             schemaComponent="GenerateKeyRequest"
                             setValue={form.setValue}

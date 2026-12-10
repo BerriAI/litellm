@@ -1425,7 +1425,7 @@ class Cache:
 
         # when mode == default_off -> Cache is opt in only
         _cache: Final = as_str_mapping(kwargs.get("cache"))
-        verbose_logger.debug("should_use_cache: kwargs: %s; _cache: %s", kwargs, _cache)
+        verbose_logger.debug("should_use_cache: _cache: %s", _cache)
         if _cache is not None:
             if _cache.get("use-cache", False) is True:
                 return True

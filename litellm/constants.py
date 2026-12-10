@@ -71,6 +71,44 @@ PROXY_STAMPED_AGENT_METADATA_KEYS: Final = (
     "agent_actor_chain",
 )
 AGENT_ATTRIBUTION_METADATA_KEYS: Final = ("agent_id", *PROXY_STAMPED_AGENT_METADATA_KEYS)
+LITELLM_TRACE_CONTROL_METADATA_FIELDS: Final = frozenset(
+    {
+        "mask_input",
+        "mask_output",
+        "session_id",
+        "trace_id",
+        "trace_metadata",
+        "trace_name",
+        "trace_release",
+        "trace_user_id",
+        "trace_version",
+    }
+)
+LOGGING_INTEGRATION_ID_METADATA_KEYS: Final = frozenset(
+    {
+        "conversation_id",
+        "dotted_order",
+        "existing_trace_id",
+        "external_reference_id",
+        "gcs_log_id",
+        "generation_id",
+        "id",
+        "literalai_parent_id",
+        "literalai_root_run_id",
+        "literalai_thread_id",
+        "parent_id",
+        "parent_observation_id",
+        "parent_run_id",
+        "root_span_id",
+        "run_id",
+        "span_id",
+        "span_parents",
+        "step_id",
+        "thread_id",
+    }
+)
+LITELLM_CALL_ID_METADATA_KEYS: Final = frozenset({"litellm_call_id", "litellm_session_id", "litellm_trace_id"})
+END_USER_IP_METADATA_KEYS: Final = frozenset({"requester_ip_address", "user_ip"})
 AZURE_DEFAULT_RESPONSES_API_VERSION: Final = str(os.getenv("AZURE_DEFAULT_RESPONSES_API_VERSION", "preview"))
 AZURE_OPENAI_AUDIO_PROVIDERS: Final = frozenset({"azure", "azure_ai"})
 ROUTER_MAX_FALLBACKS: Final = get_env_int("ROUTER_MAX_FALLBACKS", 5)
@@ -1812,7 +1850,6 @@ RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: Final = "responses_websocket_call_id"
 BILLED_RETRY_ATTEMPT_METADATA_KEY: Final = "billed_retry_attempt"
 MANAGED_BACKGROUND_RESPONSE_METADATA_KEY: Final = "_managed_background_response"
 UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: Final = "_unmanaged_batch_billed_by_cost_poller"
-UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: Final = "_unmanaged_batch_cost_already_recorded"
 SESSION_ID_GENERATED_METADATA_KEY: Final = "litellm_session_id_generated"
 SESSION_SPEND_TOTAL_TTL_SECONDS: Final = 3600
 SESSION_ID_OMITTED_METADATA_KEY: Final = "litellm_session_id_omitted"
