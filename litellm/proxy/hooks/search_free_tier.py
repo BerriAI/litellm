@@ -8,10 +8,10 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.chat.providers.gemini import cost_per_web_search_request
+from litellm.cost.shared.finalization import finalize_cost
+from litellm.cost.shared.utils import get_web_search_requests_from_usage
 from litellm.litellm_core_utils.duration_parser import get_next_standardized_reset_time
-from litellm.litellm_core_utils.llm_cost_calc.finalization import finalize_cost
-from litellm.litellm_core_utils.llm_cost_calc.utils import get_web_search_requests_from_usage
-from litellm.llms.gemini.cost_calculator import cost_per_web_search_request
 from litellm.types.utils import ModelInfo, SearchFreeRequests, StandardLoggingPayload, Usage
 
 _PERIOD_DURATION: Final = MappingProxyType({"day": "1d", "month": "1mo"})
@@ -65,7 +65,7 @@ def _billable_units(usage: Usage, model_info: ModelInfo) -> int:
     return queries if model_info.get("web_search_billing_unit") == "per_query" else 1
 
 
-def _record_freed_cost(
+def record_freed_cost(
     kwargs: MutableMapping[str, object],  # mutable-ok: writes the reduced cost where the spend row reads it
     sl_object: StandardLoggingPayload,
     original_cost: float,
@@ -101,7 +101,7 @@ async def apply_search_free_tier(
     if allocation is None:
         return response_cost
     kwargs[_COUNTED_KWARG] = True  # rebind-ok: legacy callback deduplication
-    return _record_freed_cost(kwargs, sl_object, response_cost, allocation.discount)
+    return record_freed_cost(kwargs, sl_object, response_cost, allocation.discount)
 
 
 @with_service_target("search_free_tier")

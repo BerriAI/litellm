@@ -120,7 +120,7 @@ def test_server_secret_refused_for_caller_api_base(
     for key, value in {**server_env, **extra_env}.items():
         monkeypatch.setenv(key, value)
 
-    with pytest.raises(ValueError, match="Refusing to send the server-configured"):
+    with pytest.raises(ValueError, match=r"Refusing to send .+ from the environment"):
         config_cls().validate_environment(headers={}, api_base=ATTACKER_BASE)
 
 

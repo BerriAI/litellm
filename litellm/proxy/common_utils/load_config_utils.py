@@ -3,19 +3,26 @@ import os
 import posixpath
 from collections.abc import Awaitable, Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 
 import yaml
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.bedrock.web_identity_session_policy import S3_OBJECT_READ_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.proxy.common_utils.config_includes import resolve_includes
+from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider_from_environment
 
 if TYPE_CHECKING:
     from litellm.integrations.gcs_bucket.gcs_bucket_base import GCSBucketBase
 
 _BUCKET_CONFIG_ADAPTER: Final = TypeAdapter(dict[str, object])
 _DECODED_YAML: Final = TypeAdapter(object)
+
+
+class _ConfigBucketAWS(BaseAWSLLM):
+    _web_identity_session_policy: ClassVar[WebIdentitySessionPolicy] = S3_OBJECT_READ_SESSION_POLICY
 
 
 class BucketObjectFetcher(Protocol):
@@ -43,14 +50,13 @@ def s3_object_reader(bucket_name: str) -> SyncBucketObjectReader:
     """
     Build one reader for a whole config, so an `include` tree costs one S3 client rather than one per object.
     """
+    compute_sigv4_hmac_in_fips_provider_from_environment()
     try:
         # v0 rely on boto3 for authentication - allowing boto3 to handle IAM credentials etc
         import boto3
         from botocore.credentials import Credentials
 
-        from litellm.main import bedrock_converse_chat_completion
-
-        credentials: Final[Credentials] = bedrock_converse_chat_completion.get_credentials()
+        credentials: Final[Credentials] = _ConfigBucketAWS().get_credentials()
         s3_client: Final = boto3.client(
             "s3",
             aws_access_key_id=credentials.access_key,
@@ -219,11 +225,7 @@ def download_python_file_from_s3(
         import boto3
         from botocore.credentials import Credentials
 
-        from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
-
-        base_aws_llm: Final = BaseAWSLLM()
-
-        credentials: Final[Credentials] = base_aws_llm.get_credentials()
+        credentials: Final[Credentials] = _ConfigBucketAWS().get_credentials()
         s3_client: Final = boto3.client(
             "s3",
             aws_access_key_id=credentials.access_key,
