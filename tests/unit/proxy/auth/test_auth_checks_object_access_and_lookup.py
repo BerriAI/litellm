@@ -13058,6 +13058,49 @@ async def test_email_in_use_check_stays_once_per_window_while_other_users_load(f
     assert len(table.email_checks) == 1
 
 
+async def _sign_in_outcome(table: UserTable, claim_id: str) -> Literal["admitted", "refused"]:
+    try:
+        await _sign_in(table, claim_id=claim_id, email=None)
+    except UserNotFoundError:
+        return "refused"
+    return "admitted"
+
+
+async def _ghost_sign_ins_around(
+    table: UserTable, others: list[str], stores: RustAuthStores
+) -> tuple[list[Literal["admitted", "refused"]], int]:
+    outcomes: Final = [await _sign_in_outcome(table, claim_id) for claim_id in ["ghost", *others, "ghost"]]
+    return outcomes, [lookup["user_id"] for lookup, _ in stores.user.sign_ins].count("ghost")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fresh_user_lookups")
+async def test_a_refused_user_is_not_read_again_while_more_users_than_the_memory_holds_sign_in(
+    fixed_clock: None, rust_auth_stores: RustAuthStores
+) -> None:
+    others: Final = [f"user-{i}" for i in range(auth_checks.last_db_access_time.max_size + 50)]
+
+    outcomes, ghost_reads = await _ghost_sign_ins_around(
+        UserTable(*(user_row(other, None) for other in others)), others, rust_auth_stores
+    )
+
+    assert outcomes == ["refused", *["admitted"] * len(others), "refused"]
+    assert ghost_reads == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fresh_user_lookups")
+async def test_a_refused_user_is_not_read_again_while_150_other_refused_people_sign_in(
+    fixed_clock: None, rust_auth_stores: RustAuthStores
+) -> None:
+    others: Final = [f"person-{i}" for i in range(150)]
+
+    outcomes, ghost_reads = await _ghost_sign_ins_around(UserTable(), others, rust_auth_stores)
+
+    assert outcomes == ["refused"] * (len(others) + 2)
+    assert ghost_reads == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fresh_user_lookups")
 @pytest.mark.parametrize("other_email", ["ann.lee@example.com", "ann-lee@example.com", "annXlee@example.com"])

@@ -89,6 +89,7 @@ fn without_stores(inference: Inference) -> AppState {
             &Config::default(),
         )
         .unwrap(),
+        services: None,
         mcp_servers: litellm_gateway::McpServers::default(),
     }
 }
@@ -258,6 +259,7 @@ async fn readiness_reports_a_configured_database_it_cannot_reach(
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 0,
         pool: PoolLimits {

@@ -2081,9 +2081,6 @@ if TYPE_CHECKING:
     from .llms.bedrock.image_generation.amazon_stability3_transformation import (
         AmazonStability3Config as AmazonStability3Config,
     )
-    from .llms.bedrock.image_generation.amazon_nova_canvas_transformation import (
-        AmazonNovaCanvasConfig as AmazonNovaCanvasConfig,
-    )
     from .llms.bedrock.embed.amazon_titan_g1_transformation import (
         AmazonTitanG1Config as AmazonTitanG1Config,
     )
