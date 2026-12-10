@@ -215,7 +215,9 @@ class VertexBase:
         if credentials is not None:
             source: Final = self._normalize_credentials_source(credentials)
             json_obj: Final[Mapping[str, object]] = source.value
-            creds: Final = build_vertex_credentials(source, self._credentials_from_json)
+            creds = build_vertex_credentials(
+                source, self._credentials_from_json
+            )  # rebind-ok: alternate ADC branch below
 
             if project_id is None and json_obj.get("type") == "authorized_user":
                 project_id = (

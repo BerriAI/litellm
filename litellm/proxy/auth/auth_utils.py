@@ -1214,6 +1214,17 @@ def _litellm_params_from_entries(entries: object) -> Iterator[Mapping[str, objec
             yield params
 
 
+def _mapping_or_json_dict(value: object) -> Mapping[str, object] | None:
+    if (coerced := _coerce_metadata_to_dict(value)) is not None:
+        return coerced
+    if isinstance(value, Mapping):
+        try:
+            return _CREDENTIAL_VALUES.validate_python(value)
+        except ValidationError:
+            return None
+    return None
+
+
 def _iter_fallback_target_mappings(raw_fallbacks: object) -> Iterator[Mapping[str, object]]:
     max_depth: Final = 2 * litellm.ROUTER_MAX_FALLBACKS
     stack: Final[list[tuple[object, int]]] = [(raw_fallbacks, 0)]  # mutable-ok: iterative stack over fallback chains
@@ -1224,11 +1235,7 @@ def _iter_fallback_target_mappings(raw_fallbacks: object) -> Iterator[Mapping[st
         if not isinstance(current, list):
             continue
         for item in _LIST_ENTRIES.validate_python(current):
-            entry = (
-                item
-                if isinstance(item, Mapping)
-                else (_coerce_metadata_to_dict(item) if isinstance(item, str) else None)
-            )
+            entry = _mapping_or_json_dict(item)
             if entry is None:
                 continue
             values = tuple(entry.values())
@@ -1240,7 +1247,7 @@ def _iter_fallback_target_mappings(raw_fallbacks: object) -> Iterator[Mapping[st
             if isinstance(entry.get("model"), str):
                 stack.extend((entry.get(field), depth + 1) for field in _CREDENTIAL_FALLBACK_FIELDS if field in entry)
             else:
-                stack.extend((target_list, depth + 1) for target_list in values if isinstance(target_list, list))
+                stack.extend((target_list, depth + 1) for target_list in values)
 
 
 def _iter_metadata_credential_mappings(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
