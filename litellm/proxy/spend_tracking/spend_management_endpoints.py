@@ -2640,6 +2640,9 @@ async def ui_view_spend_logs(
     ),
     model_group: str | None = fastapi.Query(default=None, description="Filter logs by model group"),
     key_alias: str | None = fastapi.Query(default=None, description="Filter logs by exact key alias match"),
+    project_id: str | None = fastapi.Query(
+        default=None, description="Filter logs by the project of the key that made the request"
+    ),
     end_user: str | None = fastapi.Query(default=None, description="Filter logs by end user"),
     error_code: str | None = fastapi.Query(default=None, description="Filter logs by error code (e.g., '404', '500')"),
     error_message: str | None = fastapi.Query(
@@ -3028,6 +3031,13 @@ async def ui_view_spend_logs(
             )
             sql_params.append(key_alias)
             p += 1
+        if project_id is not None:
+            sql_conditions.append(
+                f'api_key IN (SELECT token FROM "LiteLLM_VerificationToken" WHERE project_id = ${p} '
+                f'UNION SELECT token FROM "LiteLLM_DeletedVerificationToken" WHERE project_id = ${p})'
+            )
+            sql_params.append(project_id)
+            p += 1  # rebind-ok: advances the file's shared $N placeholder counter
         if error_code is not None:
             sql_conditions.append(f"metadata->'error_information'->>'error_code' = ${p}")
             sql_params.append(error_code)
