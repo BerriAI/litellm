@@ -1686,8 +1686,6 @@ def bedrock_route_for_request(
 
     Param mapping and dispatch both call this with the same inputs, so a request that falls back to
     Converse is mapped with the Converse config and sent to Converse, never one without the other.
-    `bridges_to_responses_api` is passed only by param mapping, where `completion()` has already stripped
-    the `responses/` prefix from the model id; dispatch sends the bridged request on its own route.
     """
     if bridges_to_responses_api:
         return "chat_completions"

@@ -6667,7 +6667,7 @@ def completion(
             return get_optional_params(
                 **mapping_args,
                 model_info=deployment_info,
-                bridges_to_responses_api=bridges_to_responses_api,
+                _litellm_bridges_to_responses_api=bridges_to_responses_api,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 **mapping_special_params,
             )
