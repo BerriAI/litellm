@@ -10,7 +10,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
 from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions, dispatch_artifact_tool
-from tests.unit.proxy.artifacts.fakes import fake_prisma, stored_pages
+from tests.unit.proxy.artifacts.fakes import fake_prisma, published_minutes_apart, stored_pages
 
 OWNER_KEY = UserAPIKeyAuth(user_id="owner", team_id="team-a")
 OTHER_KEY = UserAPIKeyAuth(user_id="out")
@@ -601,8 +601,8 @@ async def test_find_stops_returning_a_page_once_the_callers_invite_is_removed(pr
 @pytest.mark.asyncio
 async def test_find_pages_through_results_with_the_offset_it_returns(prisma, monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
-    for title in ("a", "b", "c", "d", "e"):
-        await _publish(title=title, visibility="everyone")
+    published = [await _publish(title=title, visibility="everyone") for title in ("a", "b", "c", "d", "e")]
+    published_minutes_apart(prisma, *[artifact["artifact_id"] for artifact in published])
 
     first = await _found(OTHER_KEY)
     second = await _found(OTHER_KEY, offset=first["next_offset"])
@@ -611,7 +611,7 @@ async def test_find_pages_through_results_with_the_offset_it_returns(prisma, mon
     assert [
         ([item["title"] for item in page["artifacts"]], page["has_more"], page["next_offset"])
         for page in (first, second, third)
-    ] == [(["a", "b"], True, 2), (["c", "d"], True, 4), (["e"], False, None)]
+    ] == [(["e", "d"], True, 2), (["c", "b"], True, 4), (["a"], False, None)]
 
 
 @pytest.mark.asyncio
@@ -999,12 +999,17 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
 
     assert global_mcp_server_manager.guardrails_for_tool_call(ARTIFACTS_MCP_ID, LIST_ARTIFACTS_TOOL_NAME) == ()
     assert global_mcp_server_manager.guardrails_for_tool_call(ARTIFACTS_MCP_NAME, LIST_ARTIFACTS_TOOL_NAME) == ()
-    assert global_mcp_server_manager.server_exposes_tool(server, f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}") is True
+    assert (
+        global_mcp_server_manager.server_exposes_tool(server, f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}")
+        is True
+    )
 
     caller = UserAPIKeyAuth(user_id="owner", api_key="k-owner")
     page = await global_mcp_server_manager.get_tools_page(server, user_api_key_auth=caller)
     assert len(page.tools) == 4
-    resolved = global_mcp_server_manager.get_mcp_server_from_tool_name(f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}")
+    resolved = global_mcp_server_manager.get_mcp_server_from_tool_name(
+        f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}"
+    )
     assert resolved is not None
     assert resolved.server_id == ARTIFACTS_MCP_ID
 

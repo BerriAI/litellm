@@ -173,8 +173,6 @@ class _ListedArtifact(Artifact):
 
 
 class _FoundArtifact(BaseModel):
-    """What a recipient needs to pick a page and open it, without the fields only its owner sees filled."""
-
     model_config = ConfigDict(frozen=True)
 
     artifact_id: str

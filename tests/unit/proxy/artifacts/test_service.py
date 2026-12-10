@@ -21,11 +21,13 @@ from litellm.proxy.artifacts.service import (
 )
 from tests.unit.llms.base_llm.files.fake_s3 import fake_s3
 from tests.unit.proxy.artifacts.fakes import (
+    UPDATED_AT,
     USERS,
     db_settings,
     delete_user,
     fake_prisma,
     matches,
+    published_minutes_apart,
     s3_settings,
     stored_pages,
 )
@@ -316,14 +318,13 @@ async def test_listing_shows_own_and_shared_artifacts_and_the_tools_can_ask_for_
 async def test_listing_pages_through_more_artifacts_than_one_page_holds(monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
     prisma = fake_prisma()
-    for title in ("a", "b", "c"):
-        await _publish(prisma, title=title)
+    published_minutes_apart(prisma, *[(await _publish(prisma, title=title)).artifact_id for title in ("a", "b", "c")])
 
     first = await _visible(prisma, OWNER)
     second = await _visible(prisma, OWNER, offset=2)
 
-    assert ([a.title for a in first.artifacts], first.has_more) == (["a", "b"], True)
-    assert ([a.title for a in second.artifacts], second.has_more) == (["c"], False)
+    assert ([a.title for a in first.artifacts], first.has_more) == (["c", "b"], True)
+    assert ([a.title for a in second.artifacts], second.has_more) == (["a"], False)
 
 
 async def _shared_titles(prisma: SimpleNamespace, viewer: Viewer, sharing: Sharing = OPEN, **filters: str) -> list[str]:
@@ -394,19 +395,9 @@ async def test_a_shared_page_names_its_owner_and_never_its_team_or_who_else_it_w
     prisma = fake_prisma({**USERS, "no-email": {}})
     published = await _publish(prisma, visibility="team", share_with=["guest", "mate"])
     unnamed = await _publish(prisma, Viewer(user_id="no-email"), title="Unsigned", share_with=["guest"])
+    published_minutes_apart(prisma, published.artifact_id, unnamed.artifact_id)
 
     assert (await service.list_shared(prisma, GUEST, OPEN)).artifacts == (
-        Artifact(
-            artifact_id=published.artifact_id,
-            title="Report",
-            visibility="team",
-            owner_user_id="owner",
-            owner_user_email="owner@example.com",
-            team_id=None,
-            shared_with=(),
-            updated_at=published.updated_at,
-            can_edit=False,
-        ),
         Artifact(
             artifact_id=unnamed.artifact_id,
             title="Unsigned",
@@ -415,7 +406,18 @@ async def test_a_shared_page_names_its_owner_and_never_its_team_or_who_else_it_w
             owner_user_email=None,
             team_id=None,
             shared_with=(),
-            updated_at=unnamed.updated_at,
+            updated_at=(UPDATED_AT + timedelta(minutes=1)).isoformat(),
+            can_edit=False,
+        ),
+        Artifact(
+            artifact_id=published.artifact_id,
+            title="Report",
+            visibility="team",
+            owner_user_id="owner",
+            owner_user_email="owner@example.com",
+            team_id=None,
+            shared_with=(),
+            updated_at=UPDATED_AT.isoformat(),
             can_edit=False,
         ),
     )
@@ -453,16 +455,17 @@ async def test_a_deleted_owners_pages_leave_the_shared_search():
 async def test_the_shared_search_pages_through_results_and_own_pages_do_not_shift_the_offset(monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
     prisma = fake_prisma()
-    for title, viewer in (("a", TEAMMATE), ("mine", OWNER), ("b", TEAMMATE), ("c", TEAMMATE)):
-        await _publish(prisma, viewer, title=title, visibility="everyone")
+    in_order = (("a", TEAMMATE), ("mine", OWNER), ("b", TEAMMATE), ("c", TEAMMATE))
+    published = [await _publish(prisma, viewer, title=title, visibility="everyone") for title, viewer in in_order]
+    published_minutes_apart(prisma, *[artifact.artifact_id for artifact in published])
 
     first = await service.list_shared(prisma, OWNER, OPEN)
     second = await service.list_shared(prisma, OWNER, OPEN, offset=2)
     past_the_end = await service.list_shared(prisma, OWNER, OPEN, offset=10)
 
     assert [([a.title for a in page.artifacts], page.has_more) for page in (first, second, past_the_end)] == [
-        (["a", "b"], True),
-        (["c"], False),
+        (["c", "b"], True),
+        (["a"], False),
         ([], False),
     ]
 
