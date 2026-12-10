@@ -5,7 +5,7 @@ This file contains common utils for anthropic calls.
 import copy
 import json
 import re
-from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from datetime import datetime, timezone
 from itertools import chain
 from types import MappingProxyType
@@ -34,8 +34,8 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    anthropic_server_tool_results_by_id,
     anthropic_tool_search_result,
-    find_anthropic_server_tool_result,
     message_field,
     parts_of,
 )
@@ -2508,26 +2508,16 @@ def _replayed_server_tool_use(block: object) -> _ReplayedServerToolUse | None:
         return None
 
 
-def tool_call_is_rebuilt_as_server_tool_use(
-    tool_call_id: object, provider_specific_fields: object, answered_tool_ids: Container[str] = frozenset()
-) -> bool:
-    if (
-        not isinstance(tool_call_id, str)
-        or not tool_call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX)
-        or tool_call_id in answered_tool_ids
-        or provider_specific_fields is None
-    ):
-        return False
-    fields: Final = validated_object_mapping(provider_specific_fields)
+def rebuilt_server_tool_use_ids(provider_specific_fields: object) -> frozenset[str]:
+    fields: Final = None if provider_specific_fields is None else validated_object_mapping(provider_specific_fields)
     if fields is None:
-        return False
-    return (
-        find_anthropic_server_tool_result(
-            tool_call_id,
-            validated_object_list(fields.get("web_search_results")),
-            validated_object_list(fields.get("tool_results")),
-        )
-        is not None
+        return frozenset()
+    results_by_id: Final = anthropic_server_tool_results_by_id(
+        validated_object_list(fields.get("web_search_results")),
+        validated_object_list(fields.get("tool_results")),
+    )
+    return frozenset(
+        tool_use_id for tool_use_id in results_by_id if tool_use_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX)
     )
 
 

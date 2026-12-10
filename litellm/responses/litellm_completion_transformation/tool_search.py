@@ -25,6 +25,7 @@ __all__ = [
     "anthropic_tool_search_chat_tool",
     "build_tool_search_call",
     "chat_config_builds_anthropic_request",
+    "chat_config_takes_claude_code_runs",
     "chat_messages_without_tool_search_calls",
     "chat_route_rejects_unanswered_tool_calls",
     "has_client_tool_search",
@@ -37,6 +38,8 @@ __all__ = [
     "is_openai_tool_search_tool",
     "is_server_tool_search_tool",
     "provider_builds_anthropic_request",
+    "provider_replays_thinking_in_order",
+    "provider_takes_claude_code_runs",
     "request_runs_tool_search",
     "route_runs_tool_search",
     "runs_tool_search_on_the_server",
@@ -199,7 +202,7 @@ def input_without_unanswered_anthropic_tool_search_calls(
     return input if len(kept) == len(input) else kept
 
 
-def provider_builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:
+def _provider_chat_config(model: str, custom_llm_provider: str | None) -> object:
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
     from litellm.utils import ProviderConfigManager
 
@@ -207,10 +210,23 @@ def provider_builds_anthropic_request(model: str, custom_llm_provider: str | Non
     try:
         llm_provider: Final = LlmProviders(provider)
     except ValueError:
-        return False
-    return chat_config_builds_anthropic_request(
-        ProviderConfigManager.get_provider_chat_config(model=model, provider=llm_provider)
-    )
+        return None
+    return ProviderConfigManager.get_provider_chat_config(model=model, provider=llm_provider)
+
+
+def provider_builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:
+    return chat_config_builds_anthropic_request(_provider_chat_config(model, custom_llm_provider))
+
+
+def provider_takes_claude_code_runs(model: str, custom_llm_provider: str | None) -> bool:
+    return chat_config_takes_claude_code_runs(_provider_chat_config(model, custom_llm_provider))
+
+
+def provider_replays_thinking_in_order(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+
+    chat_config: Final = _provider_chat_config(model, custom_llm_provider)
+    return isinstance(chat_config, AmazonConverseConfig) or chat_config_builds_anthropic_request(chat_config)
 
 
 def route_runs_tool_search(model: str, custom_llm_provider: str | None) -> bool:
@@ -232,6 +248,13 @@ def chat_config_builds_anthropic_request(chat_config: object) -> bool:
     from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 
     return isinstance(chat_config, AnthropicConfig) and not isinstance(chat_config, OpenAIGPTConfig)
+
+
+def chat_config_takes_claude_code_runs(chat_config: object) -> bool:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.llms.azure_ai.anthropic.transformation import AzureAnthropicConfig
+
+    return type(chat_config) in (AnthropicConfig, AzureAnthropicConfig)
 
 
 _PROVIDERS_REJECTING_UNANSWERED_TOOL_CALLS: Final = frozenset({LlmProviders.OPENAI.value, LlmProviders.AZURE.value})

@@ -567,6 +567,33 @@ def _unmatched_tool_output_indices(data: Mapping[str, object], input_data: "Resp
     )
 
 
+def _is_code_run(item: object) -> bool:
+    return stream_item_field(item, "type") == "code_interpreter_call"
+
+
+def _code_run_texts(item: object) -> tuple[tuple[int | None, str], ...]:
+    code: Final = stream_item_field(item, "code")
+    logs: Final = tuple(
+        (index, text)
+        for index, output in enumerate(stream_item_items(item, "outputs"))
+        if isinstance(text := stream_item_field(output, "logs"), str) and text
+    )
+    return (*(((None, code),) if isinstance(code, str) and code else ()), *logs)
+
+
+def _with_code_run_text(
+    item: "ResponseInputItemParam", output_index: int | None, rewritten: str
+) -> "ResponseInputItemParam":
+    fields: Final = _INPUT_ITEM_ADAPTER.validate_python(item)
+    if output_index is None:
+        return cast("ResponseInputItemParam", {**fields, "code": rewritten})  # cast-ok: same item, code rewritten
+    outputs: Final = [
+        {**_INPUT_ITEM_ADAPTER.validate_python(output), "logs": rewritten} if index == output_index else output
+        for index, output in enumerate(stream_item_items(item, "outputs"))
+    ]
+    return cast("ResponseInputItemParam", {**fields, "outputs": outputs})  # cast-ok: same item, logs rewritten
+
+
 def _whole_output_text(output: object) -> str:
     return output if isinstance(output, str) else json.dumps(output)
 
@@ -845,7 +872,8 @@ class OpenAIResponsesHandler(BaseTranslation):
             return
         for position in sorted(extracted.output_positions):
             item_index, part_index = extracted.task_mappings[position]
-            rewritten_item = _with_tool_output_text(input_data[item_index], part_index, input_texts[position])
+            rewrite = _with_code_run_text if _is_code_run(input_data[item_index]) else _with_tool_output_text
+            rewritten_item = rewrite(input_data[item_index], part_index, input_texts[position])
             input_data[item_index] = rewritten_item  # rebind-ok: data is an out-param
         content_positions: Final = tuple(
             position for position in range(expected) if position not in extracted.output_positions
@@ -898,8 +926,8 @@ class OpenAIResponsesHandler(BaseTranslation):
                         images_to_check=images_to_check,
                         task_mappings=task_mappings,
                     )
-                if msg_idx in unmatched_outputs:
-                    output_texts = _tool_output_texts(message)
+                if msg_idx in unmatched_outputs or (_is_code_run(message) and not skip_tool):
+                    output_texts = _code_run_texts(message) if _is_code_run(message) else _tool_output_texts(message)
                     output_positions.extend(range(len(task_mappings), len(task_mappings) + len(output_texts)))
                     texts_to_check.extend(text for _, text in output_texts)
                     task_mappings.extend((msg_idx, part_index) for part_index, _ in output_texts)

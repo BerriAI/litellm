@@ -4607,12 +4607,12 @@ def test_tool_changes_beta_requires_system_tool_reference(role: str, content: ob
         (None, {"web_search_results": [{"tool_use_id": None}]}, False),
     ),
 )
-def test_tool_call_is_rebuilt_as_server_tool_use_only_with_a_stored_result(
+def test_rebuilt_server_tool_use_ids_hold_only_server_ids_with_a_stored_result(
     tool_call_id: object, provider_specific_fields: object, rebuilt: bool
 ) -> None:
-    from litellm.llms.anthropic.common_utils import tool_call_is_rebuilt_as_server_tool_use
+    from litellm.llms.anthropic.common_utils import rebuilt_server_tool_use_ids
 
-    assert tool_call_is_rebuilt_as_server_tool_use(tool_call_id, provider_specific_fields) is rebuilt
+    assert (tool_call_id in rebuilt_server_tool_use_ids(provider_specific_fields)) is rebuilt
 
 
 def _pre_stream_exception_for(error_type: str, message: str, status_code: int, model: str) -> Exception:
