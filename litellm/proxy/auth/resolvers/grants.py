@@ -178,7 +178,7 @@ def raise_public(denial: GrantDenial) -> NoReturn:
                     "Keys owned by this user cannot be used."
                 ),
                 type=ProxyErrorTypes.auth_error,
-                param="user_id",
+                param=None,
                 code=status.HTTP_401_UNAUTHORIZED,
             )
         case TeamGone(team_id=team_id):

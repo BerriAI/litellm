@@ -8220,6 +8220,7 @@ async def test_session_token_is_refused_once_the_user_is_scim_deactivated(monkey
 
     assert exc_info.value.code == str(status.HTTP_401_UNAUTHORIZED)
     assert exc_info.value.type == ProxyErrorTypes.auth_error
+    assert exc_info.value.param is None
     assert is_authentication_failure(exc_info.value)
 
 
