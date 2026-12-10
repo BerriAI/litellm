@@ -1729,6 +1729,16 @@ async def _locked_legacy_update_model_info_json(
     ).decode()
 
 
+def _defaults_for_declared_nulls(params: BaseModel) -> Mapping[str, object]:
+    sent_as_null: Final = (
+        name for name in params.model_fields_set & type(params).model_fields.keys() if getattr(params, name) is None
+    )
+    defaults: Final = (
+        (name, type(params).model_fields[name].get_default(call_default_factory=True)) for name in sent_as_null
+    )
+    return {name: value for name, value in defaults if value is not None}
+
+
 def _param_keys_to_remove(patch: updateDeployment) -> tuple[str, ...]:
     return patch.litellm_params_to_remove if isinstance(patch, PatchModelRequest) else ()
 
@@ -3638,7 +3648,8 @@ async def update_model(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
-    Old endpoint for model update. Makes a PUT request.
+    Old endpoint for model update. A litellm_params key the request leaves out keeps its stored value.
+    Sending a key that is not a declared field as null removes it. A declared field sent as null resets to its default.
 
     Use `/model/{model_id}/update` to PATCH the stored model in db.
     """
@@ -3752,7 +3763,10 @@ async def update_model(
             if model_params.litellm_params is None:
                 raise Exception("litellm_params not provided")
 
-            _new_litellm_params_dict: Final = model_params.litellm_params.dict(exclude_none=True)
+            _new_litellm_params_dict: Final = {
+                **_defaults_for_declared_nulls(model_params.litellm_params),
+                **model_params.litellm_params.model_dump(exclude_unset=True, exclude_none=True),
+            }
 
             ### ENCRYPT PARAMS ###
             encrypted_params: Final = MappingProxyType(
@@ -3762,12 +3776,15 @@ async def update_model(
             )
 
             ### MERGE WITH EXISTING DATA ###
-            _mp: Final[dict[str, object]] = model_params.litellm_params.dict()
-            merged_dictionary: Final = {
-                key: _existing_litellm_params_dict[key] if value is None else encrypted_params[key]
-                for key, value in _mp.items()
-                if value is not None or _existing_litellm_params_dict.get(key) is not None
+            cleared_keys: Final = frozenset(
+                key for key, value in (model_params.litellm_params.model_extra or {}).items() if value is None
+            )
+            stored_params: Final = {
+                key: value
+                for key, value in _existing_litellm_params_dict.items()
+                if value is not None and key not in cleared_keys
             }
+            merged_dictionary: Final = {**stored_params, **encrypted_params}
 
             base_update: Final[PrismaCompatibleUpdateDBModel] = {
                 "litellm_params": json.dumps(merged_dictionary),

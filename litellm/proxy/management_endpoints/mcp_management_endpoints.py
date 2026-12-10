@@ -2321,6 +2321,7 @@ if MCP_AVAILABLE:
         """
         import jwt as _jwt
 
+        from litellm.proxy.auth.auth_utils import enforce_request_key_ip_allowlist
         from litellm.proxy.proxy_server import master_key
 
         auth_header: Final = request.headers.get("Authorization", "")
@@ -2402,7 +2403,7 @@ if MCP_AVAILABLE:
         )
         request_data = populate_request_with_path_params(request_data=request_data, request=request)
 
-        return await user_api_key_auth_builder(
+        authenticated: Final = await user_api_key_auth_builder(
             request=request,
             api_key=api_key,
             azure_api_key_header="",
@@ -2411,6 +2412,8 @@ if MCP_AVAILABLE:
             azure_apim_header=None,
             request_data=request_data,
         )
+        enforce_request_key_ip_allowlist(authenticated.allowed_ips, request)
+        return authenticated
 
     async def _get_cached_temporary_mcp_server_or_404(
         server_id: str,

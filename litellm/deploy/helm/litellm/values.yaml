@@ -635,6 +635,37 @@ gateway:
   #         app.kubernetes.io/component: gateway
   topologySpreadConstraints: []
 
+controlPlane:
+  enabled: false
+  dataplanesSecretName: ""
+  masterKeySecretName: ""
+  masterKeySecretKey: master-key
+  tlsSecretName: ""
+  replicaCount: 1
+  envConfigMaps: []
+  envSecrets: []
+  extraEnv: []
+  service:
+    type: ClusterIP
+    port: 4000
+    annotations: {}
+    loadBalancerClass: ""
+  startupProbe:
+    httpGet: { path: /healthz, port: http }
+    periodSeconds: 5
+    failureThreshold: 18
+  livenessProbe:
+    httpGet: { path: /healthz, port: http }
+  readinessProbe:
+    httpGet: { path: /readyz, port: http }
+  resources: {}
+  podAnnotations: {}
+  podSecurityContext: {}
+  securityContext: {}
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+
 # ---------- backend (UI / management API) ----------
 backend:
   enabled: true

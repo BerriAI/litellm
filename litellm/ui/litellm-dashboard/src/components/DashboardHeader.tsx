@@ -1,7 +1,6 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { LensProductLink } from "@/components/lens/LensProductLink";
 import ThemeToggle from "@/components/ThemeToggle/ThemeToggle";
 import { usePathname } from "next/navigation";
 import { useTerminology } from "@/contexts/TerminologyContext";
@@ -65,7 +64,6 @@ export function DashboardHeader({
           <DashboardCommunityLinks
             className={showWorkerSelector ? "hidden @min-[840px]:flex" : "hidden @min-[400px]:flex"}
           />
-          {workspace === "gateway" && accessToken && <LensProductLink />}
           <ThemeToggle />
           {deploymentHealth}
           <NotificationsBell accessToken={accessToken} deploymentHealthLink={deploymentHealthLink} />
