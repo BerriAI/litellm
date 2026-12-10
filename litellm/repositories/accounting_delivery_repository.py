@@ -419,20 +419,20 @@ class AccountingDeliveryRepository:
         back off without waiting on it again, and the rest first get one batch that gives up on any held lock at
         once. An unavailable database retries only the first delivery. The pass stops when time runs out or a
         snapshot claim is no longer available. Deliveries left untried stay untouched."""
-        deadline: Final = self._clock() + _SPLIT_SECONDS
         held: Final = error.group if isinstance(error, GroupLockTimeout) else None
         needs_held: Final = tuple(held is not None and held in lock_group(projection) for _, projection in claimed)
         aside: Final = tuple(claim for claim, needs in zip(claimed, needs_held) if needs)
         rest: Final = tuple(claim for claim, needs in zip(claimed, needs_held) if not needs)
         deferred: Final = (await self._defer(aside, error),) if aside else ()
-        together: Final = (
+        outcome: Final = (
             await self._apply_at_once(rest, apply_without_waiting)
             if held is not None and rest and apply_without_waiting is not None
-            else None
+            else error
         )
-        if together is not None:
-            return _combined((*deferred, together))
-        alone: Final = rest[:1] if _is_unavailable(error) and not _is_contention(error) else rest
+        if isinstance(outcome, DeliveryBatchResult):
+            return _combined((*deferred, outcome))
+        deadline: Final = self._clock() + _SPLIT_SECONDS
+        alone: Final = rest[:1] if _is_unavailable(outcome) and not _is_contention(outcome) else rest
         tried: Final = tuple([result async for result in self._retry_singly(alone, apply, max_attempts, deadline)])
         lost: Final = bool(tried) and _claim_lost(tried[-1])
         untried: Final[DeliveryBatchResult[Never]] = DeliveryBatchResult(
@@ -443,7 +443,7 @@ class AccountingDeliveryRepository:
 
     async def _apply_at_once(
         self, claims: tuple[_Claim, ...], apply: _Apply[_Applied]
-    ) -> DeliveryBatchResult[_Applied] | None:
+    ) -> DeliveryBatchResult[_Applied] | Exception:
         projections: Final = MappingProxyType({row.delivery_id: projection for row, projection in claims})
         try:
             async with self._database.tx(timeout=_TIMEOUT) as transaction:
@@ -455,8 +455,8 @@ class AccountingDeliveryRepository:
                 reclaimed: Final = tuple((row, projections[row.delivery_id]) for row in rows)
                 committed: Final = await _apply(transaction, reclaimed, apply) if reclaimed else ()
             return DeliveryBatchResult(applied=len(reclaimed), committed=committed)
-        except Exception:  # noqa: BLE001  # the one-at-a-time pass settles each delivery on its own outcome
-            return None
+        except Exception as failure:  # noqa: BLE001  # the one-at-a-time pass settles each delivery on its own outcome
+            return failure
 
     async def _retry_singly(
         self, alone: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int, deadline: float

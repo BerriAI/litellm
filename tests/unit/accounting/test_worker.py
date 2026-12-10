@@ -606,7 +606,9 @@ async def test_retries_under_a_held_team_lock_bill_the_other_teams_together_in_o
 
 
 @pytest.mark.asyncio
-async def test_retries_under_a_held_team_lock_whose_other_teams_batch_expires_stay_due_at_the_same_attempt() -> None:
+async def test_retries_under_a_held_team_lock_whose_other_teams_batch_expires_still_get_the_whole_one_at_a_time_pass() -> (
+    None
+):
     ledger: Final = _TeamLedger("c", _lock_timeout(), "a-1", "a-2", "b-1", "c-1", retried=8)
     database: Final = _SlowDatabase()
     repository: Final = AccountingDeliveryRepository(
@@ -617,10 +619,29 @@ async def test_retries_under_a_held_team_lock_whose_other_teams_batch_expires_st
         database.apply, retry_batch_size=4, lock_group=_team_of, apply_without_waiting=database.apply
     )
 
-    assert database.batches == (4, 3)
-    assert (result.applied, result.failed, result.deferred) == (0, 0, 4)
-    assert ledger.pending == {"a-1", "a-2", "b-1", "c-1"}
+    assert database.batches == (4, 3, 1, 1)
+    assert (result.applied, result.failed, result.deferred) == (2, 0, 2)
+    assert ledger.pending == {"b-1", "c-1"}
     assert (ledger.deferred, ledger.attempts) == ({"c-1"}, {})
+
+
+@pytest.mark.asyncio
+async def test_retries_under_a_held_team_lock_whose_other_teams_batch_lost_the_database_retry_only_one_alone() -> None:
+    names: Final = ("a-1", "a-2", "a-3", "b-1", "b-2", "d-1", "c-1")
+    ledger: Final = _TeamLedger("c", _lock_timeout(), *names, retried=8)
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> tuple[str, ...]:
+        _ = await _lock_teams(transaction, deliveries)
+        raise ConnectionError("database connection lost")
+
+    result: Final = await repository.apply_pending(
+        apply, retry_batch_size=len(names), lock_group=_team_of, apply_without_waiting=apply
+    )
+
+    assert (result.applied, result.failed, result.deferred) == (0, 1, 6)
+    assert ledger.pending == set(names)
+    assert (ledger.deferred, ledger.attempts) == ({"c-1"}, {"a-1": 1})
 
 
 class _SlowDatabase:
