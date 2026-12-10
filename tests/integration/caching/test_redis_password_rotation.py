@@ -13,7 +13,6 @@ from integration._support.process import owned_proxy
 from integration._support.provider import SharedProvider
 from integration._support.redis_process import owned_redis
 from integration._support.wire import Reply, Request, wire_server
-from integration.caching.response_cache_case import await_entry
 from pydantic import JsonValue
 from redis import Redis
 from redis.exceptions import AuthenticationError
@@ -39,6 +38,14 @@ def _redis_data_plane_ready(proxy: Gateway, store: Redis[bytes]) -> bool:
     native: Final = json.loads(store.get(sentinel + ":native") or b"null")
     cached: Final = json.loads(store.get(sentinel + ":response") or b"null")
     return native == sentinel and cached is not None and cached["response"] == sentinel
+
+
+def _holds_cached_answer(store: Redis[bytes], answer: str) -> bool:
+    """Whether some Redis string value carries ``answer``, whatever shape the response cache gives its keys."""
+    return any(
+        store.type(key) == b"string" and answer.encode() in (store.get(key) or b"")
+        for key in store.scan_iter(count=1000)
+    )
 
 
 def _chat_body() -> dict[str, JsonValue]:
@@ -125,7 +132,7 @@ def test_redis_cache_keeps_working_after_its_password_is_rotated_in_the_secret_m
             gateway, tmp_path, proxy_environment, config=config_path, remove_environment=AMBIENT_AWS_IDENTITY
         ) as proxy:
             proxy.post("/v1/chat/completions", _chat_body())
-            await_entry(admin, before_rotation)
+            eventually(lambda: _holds_cached_answer(admin, before_rotation), bool)
 
             secrets[SECRET_NAME] = new_password
             admin.acl_setuser(REDIS_USER, enabled=True, passwords=[f"+{new_password}"])
