@@ -1,0 +1,78 @@
+# Rerun at 4d63586f8c6 on the GCP VM (base cd10ae55452). Commands: lpr/r3-live.sh, lpr/probe/al-leg.sh, lpr/probe3/p601-leg.sh in this evidence folder's rig.
+head marker (0 means the _OTHER overflow is gone): 0
+== cells
+grep: /home/yucheng_berri_ai/lpr11782/all-023338/load.log: No such file or directory
+I done {'base': True, 'head': True} 115
+ALL DONE
+audit exit=0
+AK0 done {'base': True, 'head': True}
+AK1 done {'base': True, 'head': True}
+AK2 done {'base': True, 'head': True}
+AK3 done {'base': True, 'head': True}
+AUDIT DONE
+load exit=0
+RUN=/home/yucheng_berri_ai/lpr11782/all-023338
+== AL: failed calls over 21 models
+[listed] step1 100 failed calls, component junk0..junk99: {500: 100}
+[listed] step2 real gpt call, component=checkout: 200
+[listed] step3 model not in list: 400
+[listed] step2 series labels: [{'gen_ai.request.model': 'gpt-4o-mini'}]
+[listed] step3 series for the unlisted model: []
+[listed] step4 2000 failed calls over dead-1..dead-20 x junk0..junk99: {500: 2000} in 120s
+[listed] step5 real gpt call, no metadata: 200
+[listed] final distinct series on gen_ai.client.operation.duration: 121
+[listed] overflow series (otel.metric.overflow=true): []
+[listed] step5 own series (gpt, no metadata): [{'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': 'openai', 'gen_ai.system': 'openai', 'gen_ai.request.model': 'gpt-4o-mini', 'gen_ai.framework': 'litellm', 'metadata.user_api_key_hash': 'litellm_proxy_master_key', 'metadata.user_api_key_user_id': 'default_user_id', 'hidden_params': '{"model_id": "1e7659cf9078e8d67d7a75d636165ca20d75bbad1d8156725749b804faf7bab1"}'}]
+[listed] proxy log tail:
+[unset] step1 100 failed calls, component junk0..junk99: {500: 100}
+[unset] step2 real gpt call, component=checkout: 200
+[unset] step3 model not in list: 400
+[unset] step2 series labels: [{'gen_ai.request.model': 'gpt-4o-mini'}]
+[unset] step3 series for the unlisted model: []
+[unset] step4 2000 failed calls over dead-1..dead-20 x junk0..junk99: {500: 2000} in 120s
+[unset] step5 real gpt call, no metadata: 200
+[unset] final distinct series on gen_ai.client.operation.duration: 22
+[unset] overflow series (otel.metric.overflow=true): []
+[unset] step5 own series (gpt, no metadata): [{'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': 'openai', 'gen_ai.system': 'openai', 'gen_ai.request.model': 'gpt-4o-mini', 'gen_ai.framework': 'litellm', 'metadata.user_api_key_hash': 'litellm_proxy_master_key', 'metadata.user_api_key_user_id': 'default_user_id', 'hidden_params': '{"model_id": "1e7659cf9078e8d67d7a75d636165ca20d75bbad1d8156725749b804faf7bab1"}'}]
+[unset] proxy log tail:
+== P601: 601 deployments, plain plus component
+[listed] tree=no-git litellm=/home/yucheng_berri_ai/w/lit-11782-cf4e7f0d/litellm/__init__.py
+[listed] step1 600 deployments x (plain, component=checkout): {200: 1200} in 56s
+[listed] step2 fresh deployment m600, no metadata: 200
+[listed] gen_ai.client.operation.duration: series=701 with_component=100 of_which_OTHER=0 overflow=[] fresh_deployment_series=[{'gen_ai.request.model': 'fake-600', 'hidden_params': '{"model_id": "7afb726c7b1b37eeee97b9eca33c78116d1b989cf39f17544c4bac928946fb68"}'}]
+[listed] gen_ai.client.token.usage: series=1402 with_component=200 of_which_OTHER=0 overflow=[] fresh_deployment_series=[{'gen_ai.request.model': 'fake-600', 'hidden_params': '{"model_id": "7afb726c7b1b37eeee97b9eca33c78116d1b989cf39f17544c4bac928946fb68"}', 'gen_ai.token.type': 'input'}, {'gen_ai.request.model': 'fake-600', 'hidden_params': '{"model_id": "7afb726c7b1b37eeee97b9eca33c78116d1b989cf39f17544c4bac928946fb68"}', 'gen_ai.token.type': 'output'}]
+[listed] proxy log:
+02:51:12 - LiteLLM:WARNING: metrics.py:404 - OTel metrics: metric_metadata_keys reached 100 distinct label sets in this worker; requests with new ones are recorded without the listed keys
+[unset] tree=no-git litellm=/home/yucheng_berri_ai/w/lit-11782-cf4e7f0d/litellm/__init__.py
+[unset] step1 600 deployments x (plain, component=checkout): {200: 1200} in 54s
+[unset] step2 fresh deployment m600, no metadata: 200
+[unset] gen_ai.client.operation.duration: series=601 with_component=0 of_which_OTHER=0 overflow=[] fresh_deployment_series=[{'gen_ai.request.model': 'fake-600', 'hidden_params': '{"model_id": "7afb726c7b1b37eeee97b9eca33c78116d1b989cf39f17544c4bac928946fb68"}'}]
+[unset] gen_ai.client.token.usage: series=1202 with_component=0 of_which_OTHER=0 overflow=[] fresh_deployment_series=[{'gen_ai.request.model': 'fake-600', 'hidden_params': '{"model_id": "7afb726c7b1b37eeee97b9eca33c78116d1b989cf39f17544c4bac928946fb68"}', 'gen_ai.token.type': 'input'}, {'gen_ai.request.model': 'fake-600', 'hidden_params': '{"model_id": "7afb726c7b1b37eeee97b9eca33c78116d1b989cf39f17544c4bac928946fb68"}', 'gen_ai.token.type': 'output'}]
+[unset] proxy log:
+== integration loops
+=========== 1 failed, 180 passed, 116 warnings in 720.67s (0:12:00) ============
+exit=1
+      1 PASSED test_failed_request_duration_carries_the_listed_key
+      1 PASSED test_listed_key_labels_every_metric_and_unlisted_metadata_stays_off
+      1 PASSED test_request_without_the_key_records_no_label
+      1 PASSED test_values_past_the_per_worker_limit_are_recorded_without_the_key
+================ 181 passed, 116 warnings in 731.79s (0:12:11) =================
+exit=0
+      1 PASSED test_failed_request_duration_carries_the_listed_key
+      1 PASSED test_listed_key_labels_every_metric_and_unlisted_metadata_stays_off
+      1 PASSED test_request_without_the_key_records_no_label
+      1 PASSED test_values_past_the_per_worker_limit_are_recorded_without_the_key
+================ 181 passed, 116 warnings in 717.41s (0:11:57) =================
+exit=0
+      1 PASSED test_failed_request_duration_carries_the_listed_key
+      1 PASSED test_listed_key_labels_every_metric_and_unlisted_metadata_stays_off
+      1 PASSED test_request_without_the_key_records_no_label
+      1 PASSED test_values_past_the_per_worker_limit_are_recorded_without_the_key
+================ 181 passed, 116 warnings in 739.62s (0:12:19) =================
+exit=0
+      1 PASSED test_failed_request_duration_carries_the_listed_key
+      1 PASSED test_listed_key_labels_every_metric_and_unlisted_metadata_stays_off
+      1 PASSED test_request_without_the_key_records_no_label
+      1 PASSED test_values_past_the_per_worker_limit_are_recorded_without_the_key
+R3 DONE
+cvm exit=0
