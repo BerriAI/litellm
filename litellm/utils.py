@@ -8017,17 +8017,14 @@ def _is_potential_model_name_in_model_cost(
 
 
 _ABOVE_THRESHOLD_COST_KEY: Final = ABOVE_THRESHOLD_COST_KEY_PATTERN
-_MODEL_INFO_KEYS: Final = ModelInfoBase.__required_keys__ | ModelInfoBase.__optional_keys__
-_CAPABILITY_KEY_PREFIXES: Final = ("supports_", "supported_")
+_MODEL_INFO_KEYS: Final = ModelInfo.__required_keys__ | ModelInfo.__optional_keys__
 # TODO: project supports_sampling_params once a deployment's override of it stops leaking onto the shared model row
 _UNPROJECTED_CAPABILITY_KEYS: Final = frozenset({"supports_sampling_params"})
 
 
 def _is_projected_cost_key(cost_key: str) -> bool:
     return cost_key not in _UNPROJECTED_CAPABILITY_KEYS and (
-        cost_key in _MODEL_INFO_KEYS
-        or cost_key.startswith(_CAPABILITY_KEY_PREFIXES)
-        or _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None
+        cost_key in _MODEL_INFO_KEYS or _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None
     )
 
 
