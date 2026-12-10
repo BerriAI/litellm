@@ -44,9 +44,11 @@ class HyperbolicChatConfig(OpenAILikeChatConfig):
             "messages",  # Required
             "model",  # Required
             "stream",  # Optional
+            "stream_options",  # Optional
             "temperature",  # Optional
             "top_p",  # Optional
             "max_tokens",  # Optional
+            "max_completion_tokens",  # Optional
             "frequency_penalty",  # Optional
             "presence_penalty",  # Optional
             "stop",  # Optional
