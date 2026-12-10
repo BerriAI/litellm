@@ -1106,15 +1106,11 @@ async def test_vertex_async_create_batch_httpstatuserror_carries_vertex_error_bo
 
     error_body = '{"error": {"code": 400, "message": "Do not support publisher model gemini-2.0-flash"}}'
 
-    mock_response = MagicMock(spec=httpx.Response)
-    mock_response.status_code = 400
-    mock_response.text = error_body
-    mock_response.headers = {}
-
+    request = httpx.Request("POST", "https://fake-vertex-url")
     http_error = httpx.HTTPStatusError(
         message="Bad Request",
-        request=httpx.Request("POST", "https://fake-vertex-url"),
-        response=mock_response,
+        request=request,
+        response=httpx.Response(400, text=error_body, request=request),
     )
 
     with patch(

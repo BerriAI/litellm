@@ -8,6 +8,7 @@ Covers:
 """
 
 import json
+from collections.abc import Iterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -159,19 +160,26 @@ class TestMaskedHTTPStatusError:
         assert "content-encoding" not in {k.lower() for k in masked.response.headers}
 
 
+class _UnreadBody(httpx.SyncByteStream):
+    def __iter__(self) -> Iterator[bytes]:
+        yield b"never read"
+
+
 class TestSafeResponseHelpers:
     def test_safe_get_response_text_normal(self):
         response = httpx.Response(200, content=b"hello world")
         assert _safe_get_response_text(response) == "hello world"
 
-    def test_safe_get_response_text_error(self):
-        response = MagicMock(spec=httpx.Response)
-        type(response).text = property(
-            lambda self: (_ for _ in ()).throw(
-                UnicodeDecodeError("utf-8", b"", 0, 1, "bad")
-            )
-        )
+    def test_safe_get_response_text_of_an_unread_body_is_empty(self):
+        response = httpx.Response(200, stream=_UnreadBody())
         assert _safe_get_response_text(response) == ""
+
+    @pytest.mark.parametrize("charset", ["utf-32", "punycode", "not-a-codec"])
+    def test_safe_get_response_text_reads_a_mislabeled_body_as_utf8(self, charset: str):
+        response = httpx.Response(
+            200, content="Café".encode(), headers={"content-type": f"text/plain; charset={charset}"}
+        )
+        assert _safe_get_response_text(response) == "Café"
 
     def test_safe_read_response_normal(self):
         response = httpx.Response(200, content=b"raw bytes")
@@ -374,7 +382,9 @@ class TestStreamErrorBodyIsText:
         assert "LEAKED_KEY" not in exc_info.value.message
 
     @pytest.mark.parametrize("stream", [True, False])
-    @pytest.mark.parametrize(("charset", "wire_encoding"), [("latin-1", "latin-1"), ("punycode", "utf-8")])
+    @pytest.mark.parametrize(
+        ("charset", "wire_encoding"), [("latin-1", "latin-1"), ("punycode", "utf-8"), ("utf-32", "utf-8")]
+    )
     def test_rebuilt_body_is_utf8_whatever_charset_upstream_declares(
         self, stream: bool, charset: str, wire_encoding: str
     ):
@@ -393,8 +403,7 @@ class TestStreamErrorBodyIsText:
         err = exc_info.value
         assert err.response.headers["content-type"] == "application/json; charset=utf-8"
         assert err.response.text == err.text
-        if stream:
-            assert json.loads(err.response.content)["error"]["message"] == "Café quota"
+        assert json.loads(err.response.content)["error"]["message"] == "Café quota"
 
     def test_rebuilt_response_keeps_a_utf8_content_type_as_sent(self):
         request = httpx.Request("POST", "https://example.com/v1/models")

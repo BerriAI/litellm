@@ -680,7 +680,7 @@ def decode_error_body(body: bytes, response: httpx.Response) -> str:
 def _safe_get_response_text(response: httpx.Response) -> str:
     """Safely read response text, falling back to empty string on decoding errors."""
     try:
-        return response.text
+        return decode_error_body(response.content, response)
     except Exception:
         return ""
 
