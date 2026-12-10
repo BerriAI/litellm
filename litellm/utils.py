@@ -3600,6 +3600,7 @@ def _rate_table_with_flat_prices(
     flat_prices: Mapping[str, object],
     *,
     scheduled_rates: Mapping[str, object] | None,
+    has_registered_price: bool,
 ) -> object:
     try:
         if name == "tiered_pricing":
@@ -3639,7 +3640,7 @@ def _rate_table_with_flat_prices(
             return {
                 **kept,
                 **active,
-                **({"_registered_reasoning_by_tier": service_rates} if active else {}),
+                **({"_registered_reasoning_by_tier": service_rates} if has_registered_price else {}),
             }
     except ValidationError:
         return table
@@ -3672,6 +3673,7 @@ def without_overridden_price_variants(
     )
     if not overridden_fields and not preserve_scheduled_precedence:
         return entry
+    has_registered_price: Final = any(value.get(cost_field) is not None for cost_field in _TOKEN_COST_FIELDS)
     scheduled_rates: Final = (
         MappingProxyType(
             {
@@ -3695,6 +3697,7 @@ def without_overridden_price_variants(
                 overridden_fields,
                 flat_prices,
                 scheduled_rates=scheduled_rates,
+                has_registered_price=has_registered_price,
             )
             for name, field_value in entry.items()
             if not _is_overridden_rate(name, overridden_fields)

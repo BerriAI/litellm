@@ -1257,6 +1257,112 @@ def test_scheduled_window_reservation_covers_completion_during_or_after_window(
     assert (estimate, billed) == (estimate_cost, (10.0, 2 * row_output))
 
 
+@pytest.mark.parametrize(
+    "invalid_registration",
+    [{"input_cost_per_token": -1.0}, {"output_cost_per_token": -1.0}, {"input_cost_per_token": float("nan")}],
+)
+def test_invalid_registered_price_reserves_open_window_billed_cost(
+    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock, invalid_registration: Mapping[str, float]
+) -> None:
+    model: Final = "openai/scheduled-window-invalid-registration"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 2.0,
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2028-01-01T01:00:00Z",
+                        "off_peak_pricing": {
+                            "hours_utc": "01:00-02:00",
+                            "input_cost_per_token": 4.0,
+                            "output_cost_per_token": 4.0,
+                        },
+                    }
+                ],
+            }
+        },
+    )
+    litellm.register_model({model: dict(invalid_registration)}, persist_across_reloads=False)
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+
+    with pinned_billing_time(datetime(2028, 1, 1, 1, 30, tzinfo=timezone.utc)):
+        estimate: Final = estimate_request_max_cost(
+            request_body={"model": model, "max_completion_tokens": 2},
+            route="/chat/completions",
+            llm_router=None,
+            input_token_counts={model: 10},
+        )
+        billed: Final = litellm.cost_per_token(model, 10, 2, custom_llm_provider="openai")
+
+    assert (estimate, sum(billed)) == (48.0, 48.0)
+
+
+def test_invalid_window_rate_does_not_reserve_window_for_custom_priced_deployment(
+    monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock
+) -> None:
+    model: Final = "openai/scheduled-window-invalid-rate"
+    alias: Final = "scheduled-window-custom-price"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 6.0,
+                "scheduled_pricing": [
+                    {
+                        "effective_at": "2028-01-01T01:00:00Z",
+                        "off_peak_pricing": {
+                            "hours_utc": "01:00-02:00",
+                            "input_cost_per_token": 1.0,
+                            "output_cost_per_token": 10.0,
+                            "cache_read_input_token_cost": -1.0,
+                        },
+                    }
+                ],
+            }
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": alias,
+                "litellm_params": {
+                    "model": model,
+                    "api_key": "sk-test",
+                    "input_cost_per_token": 1.0,
+                    "output_cost_per_token": 6.0,
+                },
+            }
+        ]
+    )
+    schedule_epoch.return_value = _SCHEDULE_HOUR + 3600
+
+    with pinned_billing_time(datetime(2028, 1, 1, 1, 30, tzinfo=timezone.utc)):
+        estimate: Final = estimate_request_max_cost(
+            request_body={"model": alias, "max_completion_tokens": 2},
+            route="/chat/completions",
+            llm_router=router,
+            input_token_counts={alias: 10},
+        )
+        response: Final = router.completion(
+            model=alias,
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=litellm.ModelResponse(
+                usage=litellm.Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12)
+            ),
+        )
+
+    assert (estimate, response._hidden_params["response_cost"]) == (22.0, 22.0)
+
+
 def test_off_peak_budget_estimates_keep_deployment_rates_together(
     monkeypatch: pytest.MonkeyPatch, schedule_epoch: Mock
 ) -> None:
