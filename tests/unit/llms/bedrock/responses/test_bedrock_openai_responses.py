@@ -827,7 +827,7 @@ def test_responses_prefixed_model_keeps_openai_params_for_tool_requests(
     assert request["text"]["format"]["type"] == "json_schema"
 
 
-def test_claude_without_the_responses_bridge_is_sent_to_converse(respx_mock: respx.MockRouter) -> None:
+def test_converse_fallback_without_the_responses_bridge_maps_params_for_converse(respx_mock: respx.MockRouter) -> None:
     converse: Final = respx_mock.post(
         url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*/converse$"
     ).respond(
@@ -838,11 +838,13 @@ def test_claude_without_the_responses_bridge_is_sent_to_converse(respx_mock: res
         }
     )
     litellm.completion(
-        model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        model="bedrock/us.openai.gpt-5.6-sol",
         model_info={"mode": "responses"},
         _skip_responses_api_bridge=True,
         api_key="synthetic-bedrock-token",
         aws_region_name="us-east-1",
         messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object"}}}],
+        tool_choice="required",
     )
-    assert converse.call_count == 1
+    assert json.loads(converse.calls.last.request.content)["toolConfig"]["toolChoice"] == {"any": {}}
