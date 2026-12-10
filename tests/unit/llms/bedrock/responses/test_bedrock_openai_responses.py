@@ -6,6 +6,7 @@ falls back to the Chat Completions bridge and rides Converse.
 
 import json
 import logging
+import re
 from importlib.resources import files
 from typing import Final
 from unittest.mock import patch
@@ -27,7 +28,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.responses.file_search.emulated_handler import should_use_emulated_file_search
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
-from litellm.utils import ProviderConfigManager, get_optional_params
+from litellm.utils import ProviderConfigManager
 
 MODEL = "global.openai.gpt-5.6-sol"
 API_BASES_BEHIND_A_RUNTIME_ENDPOINT: Final = (
@@ -836,29 +837,95 @@ def test_responses_prefixed_model_keeps_openai_params_for_tool_requests(
     assert request["text"]["format"]["type"] == "json_schema"
 
 
-def test_legacy_functions_on_a_responses_deployment_fail_instead_of_vanishing(
-    bedrock_responses_route: respx.Route,
+@pytest.mark.parametrize(
+    ("legacy_params", "rejected"),
+    [
+        ({"functions": [{"name": "lookup_color", "parameters": {"type": "object"}}]}, "['functions']"),
+        ({"function_call": "auto"}, "['function_call']"),
+        (
+            {"functions": [{"name": "lookup_color", "parameters": {"type": "object"}}], "function_call": "auto"},
+            "['functions', 'function_call']",
+        ),
+    ],
+    ids=["functions", "function_call", "both"],
+)
+@pytest.mark.parametrize("model", [MODEL, PRE_5_6_MODEL])
+def test_legacy_function_params_on_a_responses_deployment_fail_instead_of_vanishing(
+    bedrock_responses_route: respx.Route, model: str, legacy_params: dict[str, object], rejected: str
 ) -> None:
-    with pytest.raises(litellm.UnsupportedParamsError, match="functions"):
+    with pytest.raises(litellm.UnsupportedParamsError, match=re.escape(rejected)):
         litellm.completion(
-            model=f"bedrock/responses/{MODEL}",
+            model=f"bedrock/responses/{model}",
             aws_region_name="us-east-1",
             api_key="synthetic-bedrock-token",
             messages=[{"role": "user", "content": "Look up blue."}],
-            functions=[{"name": "lookup_color", "parameters": {"type": "object"}}],
+            **legacy_params,
         )
     assert not bedrock_responses_route.called
 
 
-def test_responses_bridge_marker_does_not_reach_optional_params() -> None:
-    optional_params: Final = get_optional_params(
-        model=MODEL,
-        custom_llm_provider="bedrock",
-        tools=[{"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object"}}}],
-        _litellm_bridges_to_responses_api=True,
+def test_allowed_openai_params_opts_a_responses_deployment_into_legacy_functions(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    litellm.completion(
+        model=f"bedrock/responses/{MODEL}",
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        functions=[{"name": "lookup_color", "parameters": {"type": "object"}}],
+        allowed_openai_params=["functions"],
     )
-    assert not [key for key in optional_params if "bridges_to_responses" in key]
-    assert "tools" in optional_params
+    assert bedrock_responses_route.called
+
+
+def test_legacy_functions_on_a_non_bedrock_responses_deployment_behave_as_before(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json={
+            "id": "resp_test",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_test",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                }
+            ],
+        }
+    )
+    litellm.completion(
+        model="openai/gpt-4o",
+        model_info={"mode": "responses"},
+        api_key="synthetic-openai-key",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        functions=[{"name": "lookup_color", "parameters": {"type": "object"}}],
+    )
+    assert route.called
+
+
+def test_converse_request_body_carries_only_the_callers_params(respx_mock: respx.MockRouter) -> None:
+    converse: Final = respx_mock.post(
+        url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*/converse$"
+    ).respond(
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        }
+    )
+    litellm.completion(
+        model=f"bedrock/{PRE_5_6_MODEL}",
+        api_key="synthetic-bedrock-token",
+        aws_region_name="us-east-1",
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert json.loads(converse.calls.last.request.content) == {
+        "messages": [{"role": "user", "content": [{"text": "hi"}]}],
+        "inferenceConfig": {},
+    }
 
 
 def test_converse_fallback_without_the_responses_bridge_maps_params_for_converse(respx_mock: respx.MockRouter) -> None:
