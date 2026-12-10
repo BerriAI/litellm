@@ -139,14 +139,18 @@ def clear_pid_record(path: Path | None = None) -> None:
     resolved_path.unlink(missing_ok=True)
 
 
-def _leads_proxy_session(pid: int) -> bool:
-    """launch_proxy makes the proxy a session leader, which a reused pid leading a shell job is not."""
+def _leads_proxy_session(pid: int, port: int) -> bool:
+    """launch_proxy makes the proxy a session leader, which a reused pid leading a shell job is not.
+
+    Once the proxy died its session can no longer be read, so the group it led counts as its workers
+    only while they still hold the proxy's port.
+    """
     if os.name == "nt":
         return False
     try:
         return os.getsid(pid) == pid
     except ProcessLookupError:
-        return True
+        return not is_port_available(port)
 
 
 def _signal_proxy(pid: int, sig: int, *, whole_group: bool) -> None:
@@ -171,13 +175,13 @@ def _responds(pid: int, *, whole_group: bool) -> bool:
     return True
 
 
-def is_running(pid: int) -> bool:
-    return _responds(pid, whole_group=_leads_proxy_session(pid))
+def is_running(pid: int, port: int) -> bool:
+    return _responds(pid, whole_group=_leads_proxy_session(pid, port))
 
 
-def terminate(pid: int, grace_period: float = 5.0) -> None:
-    """Terminate a process and its workers by pid, escalating from SIGTERM to SIGKILL if needed."""
-    whole_group: Final = _leads_proxy_session(pid)
+def terminate(pid: int, port: int, grace_period: float = 5.0) -> None:
+    """Terminate the proxy serving port and its workers by pid, escalating from SIGTERM to SIGKILL if needed."""
+    whole_group: Final = _leads_proxy_session(pid, port)
     if not _responds(pid, whole_group=whole_group):
         return
     with contextlib.suppress(ProcessLookupError):

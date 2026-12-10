@@ -144,7 +144,7 @@ def start(port: int) -> None:
         existing_pid: Final = read_pid_record()
     except ClaudeSettingsError as e:
         raise click.ClickException(str(e))
-    if existing_pid is not None and is_running(existing_pid.pid):
+    if existing_pid is not None and is_running(existing_pid.pid, existing_pid.port):
         raise click.ClickException(
             "An ephemeral proxy is already running (lite autoroute start looks already active). "
             "Run `lite autoroute stop` first."
@@ -200,12 +200,12 @@ def start(port: int) -> None:
         write_claude_settings(CLAUDE_SETTINGS_PATH, merged)
         _on_stop_signals(_handle_signal)
     except (ProcessLaunchError, ClaudeSettingsError) as e:
-        terminate(process.pid)
+        terminate(process.pid, port)
         clear_pid_record()
         raise click.ClickException(str(e))
     except KeyboardInterrupt:
         _on_stop_signals(_handle_signal)
-        terminate(process.pid)
+        terminate(process.pid, port)
         clear_pid_record()
         _restore_claude_settings_or_report()
         raise
@@ -218,7 +218,7 @@ def start(port: int) -> None:
     def _teardown() -> None:
         if not restored.acquire(blocking=False):
             return
-        terminate(process.pid)
+        terminate(process.pid, port)
         clear_pid_record()
         if not _restore_claude_settings_or_report():
             return
@@ -248,8 +248,8 @@ def stop() -> None:
         # unusable record and keep going rather than leaving the user with no way to clean up.
         click.echo(f"{e} Clearing it and continuing cleanup.", err=True)
         record = None
-    if record is not None and is_running(record.pid):
-        terminate(record.pid)
+    if record is not None and is_running(record.pid, record.port):
+        terminate(record.pid, record.port)
         click.echo(f"Stopped leftover ephemeral proxy (pid {record.pid}).")
     clear_pid_record()
 

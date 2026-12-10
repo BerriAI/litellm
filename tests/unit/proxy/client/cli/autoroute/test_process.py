@@ -73,22 +73,24 @@ def _raise_process_lookup(_pid: int) -> int:
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
 @pytest.mark.parametrize(
-    ("session_of", "group_exists", "expected_target"),
+    ("session_of", "port_is_free", "group_exists", "expected_target"),
     [
-        (lambda pid: pid, True, "group"),
-        (_raise_process_lookup, True, "group"),
-        (lambda pid: pid, False, "pid"),
-        (lambda pid: pid - 1, True, "pid"),
+        (lambda pid: pid, False, True, "group"),
+        (_raise_process_lookup, False, True, "group"),
+        (lambda pid: pid, False, False, "pid"),
+        (lambda pid: pid - 1, False, True, "pid"),
+        (_raise_process_lookup, True, True, "pid"),
     ],
     ids=[
         "launched_proxy_and_its_workers",
-        "workers_left_by_a_dead_proxy",
+        "workers_left_by_a_dead_proxy_still_holding_its_port",
         "pid_leading_no_group",
         "group_leader_inside_another_session",
+        "group_left_by_a_dead_leader_that_does_not_hold_the_port",
     ],
 )
 def test_terminate_signals_the_group_only_for_a_proxy_leading_its_own_session(
-    monkeypatch, session_of, group_exists, expected_target
+    monkeypatch, session_of, port_is_free, group_exists, expected_target
 ):
     proxy_pid = 4242
     sent: list[tuple[str, int, int]] = []
@@ -99,10 +101,11 @@ def test_terminate_signals_the_group_only_for_a_proxy_leading_its_own_session(
         sent.append(("group", pgid, sig))
 
     monkeypatch.setattr(process_module.os, "getsid", session_of)
+    monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
     monkeypatch.setattr(process_module.os, "killpg", _killpg)
     monkeypatch.setattr(process_module.os, "kill", lambda pid, sig: sent.append(("pid", pid, sig)))
 
-    terminate(proxy_pid, grace_period=0)
+    terminate(proxy_pid, 4321, grace_period=0)
 
     assert [signalled for signalled in sent if signalled[2] != 0] == [
         (expected_target, proxy_pid, signal.SIGTERM),
@@ -129,7 +132,7 @@ def test_terminate_leaves_the_rest_of_another_sessions_job_alone_after_its_leade
     monkeypatch.setattr(process_module.os, "killpg", lambda _pgid, sig: sent.append(("group", sig)))
     monkeypatch.setattr(process_module.os, "kill", _kill)
 
-    terminate(job_leader_pid, grace_period=5)
+    terminate(job_leader_pid, 4321, grace_period=5)
 
     assert [signalled for signalled in sent if signalled[1] != 0] == [("pid", signal.SIGTERM)]
 
@@ -151,7 +154,7 @@ def test_terminate_does_not_escalate_once_the_proxy_has_stopped(monkeypatch):
     monkeypatch.setattr(process_module.os, "killpg", _killpg)
     monkeypatch.setattr(process_module.os, "kill", _kill)
 
-    terminate(4242, grace_period=5)
+    terminate(4242, 4321, grace_period=5)
 
     assert [sig for sig in sent if sig != 0] == [signal.SIGTERM]
 
@@ -197,10 +200,10 @@ class TestPidRecordRoundTrip:
 
 class TestIsRunning:
     def test_current_process_is_running(self):
-        assert is_running(os.getpid()) is True
+        assert is_running(os.getpid(), 4321) is True
 
     def test_huge_unlikely_pid_is_not_running(self):
-        assert is_running(2**30) is False
+        assert is_running(2**30, 4321) is False
 
     def test_permission_error_from_kill_is_treated_as_running(self, monkeypatch):
         def fake_kill(pid: int, sig: int) -> None:
@@ -208,7 +211,7 @@ class TestIsRunning:
 
         monkeypatch.setattr(process_module.os, "kill", fake_kill)
 
-        assert is_running(999) is True
+        assert is_running(999, 4321) is True
 
 
 class TestPollLiveliness:
