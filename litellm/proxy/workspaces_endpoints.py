@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Annotated, Final
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict
 
 from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
@@ -109,7 +109,6 @@ async def _teams_of(user_id: str) -> tuple[WorkspaceTeam, ...]:
     tags=["workspaces"],
 )
 async def workspaces_ticket(
-    response: Response,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> WorkspacesTicketResponse:
     """
@@ -133,7 +132,6 @@ async def workspaces_ticket(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Workspaces belong to a user. Sign in to the dashboard as a user to open one.",
         )
-    response.headers["Cache-Control"] = "no-store"
     role: Final = user_api_key_dict.user_role
     return WorkspacesTicketResponse(
         workspaces_url=workspaces_url,

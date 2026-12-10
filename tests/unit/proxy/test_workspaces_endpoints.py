@@ -5,7 +5,7 @@ from typing import Final
 
 import jwt
 import pytest
-from fastapi import HTTPException, Response
+from fastapi import HTTPException
 
 from litellm.proxy import workspaces_endpoints
 from litellm.proxy._types import UI_TEAM_ID, LitellmUserRoles, UserAPIKeyAuth
@@ -115,7 +115,6 @@ async def test_route_returns_a_ticket_for_the_signed_in_user(monkeypatch: pytest
     _configure(monkeypatch)
 
     response: Final = await workspaces_ticket(
-        Response(),
         UserAPIKeyAuth(
             user_id="dev-1",
             user_email="dev@example.com",
@@ -138,7 +137,7 @@ async def test_route_is_not_found_until_workspaces_is_configured(monkeypatch: py
     monkeypatch.delenv("LITELLM_WORKSPACES_SIGNING_KEY", raising=False)
 
     with pytest.raises(HTTPException) as exc:
-        await workspaces_ticket(Response(), UserAPIKeyAuth(user_id="dev-1", team_id=UI_TEAM_ID))
+        await workspaces_ticket(UserAPIKeyAuth(user_id="dev-1", team_id=UI_TEAM_ID))
 
     assert exc.value.status_code == 404
 
@@ -148,7 +147,7 @@ async def test_route_refuses_a_caller_with_no_user(monkeypatch: pytest.MonkeyPat
     _configure(monkeypatch)
 
     with pytest.raises(HTTPException) as exc:
-        await workspaces_ticket(Response(), UserAPIKeyAuth(user_id=None, team_id=UI_TEAM_ID))
+        await workspaces_ticket(UserAPIKeyAuth(user_id=None, team_id=UI_TEAM_ID))
 
     assert exc.value.status_code == 403
 
@@ -158,6 +157,6 @@ async def test_route_refuses_a_virtual_key_that_is_not_a_dashboard_session(monke
     _configure(monkeypatch)
 
     with pytest.raises(HTTPException) as exc:
-        await workspaces_ticket(Response(), UserAPIKeyAuth(user_id="dev-1", team_id="team-1"))
+        await workspaces_ticket(UserAPIKeyAuth(user_id="dev-1", team_id="team-1"))
 
     assert exc.value.status_code == 403
