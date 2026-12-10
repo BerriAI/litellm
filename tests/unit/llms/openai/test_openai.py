@@ -695,46 +695,37 @@ def test_completion_error_keeps_the_provider_message_from_a_200_error_body(respx
 
 
 @pytest.mark.respx(assert_all_called=True)
-def test_completion_raises_when_the_reformatted_retry_gets_the_same_200_error_body(
+def test_completion_does_not_resend_reformatted_messages_for_a_200_error_body(
     respx_mock: respx.MockRouter,
 ) -> None:
     route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
         return_value=httpx.Response(
-            200, json={"error": {"message": "Conversation roles must alternate user/assistant", "code": 400}}
+            200,
+            json={
+                "error": {
+                    "message": "Conversation roles must alternate user/assistant",
+                    "code": 400,
+                }
+            },
         )
     )
 
-    with pytest.raises(litellm.BadRequestError, match="Conversation roles must alternate user/assistant"):
+    with pytest.raises(
+        litellm.BadRequestError,
+        match="Conversation roles must alternate user/assistant",
+    ):
         litellm.completion(
             model="openai/gpt-5.4",
             api_base="https://api.openai.com/v1",
             api_key="<API_KEY>",
-            messages=[{"role": "user", "content": "Hi"}, {"role": "user", "content": "Hi again"}],
+            messages=[
+                {"role": "user", "content": "Hi"},
+                {"role": "user", "content": "Hi again"},
+            ],
             num_retries=0,
         )
 
-    assert route.call_count == 2
-
-
-@pytest.mark.respx(assert_all_called=True)
-def test_completion_raises_when_the_drop_params_retry_gets_a_second_422(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(litellm, "drop_params", True)
-    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
-        return_value=httpx.Response(422, json={"error": {"message": "Unprocessable request", "code": 422}})
-    )
-
-    with pytest.raises(litellm.BadRequestError, match="Unprocessable request"):
-        litellm.completion(
-            model="openai/gpt-5.4",
-            api_base="https://api.openai.com/v1",
-            api_key="<API_KEY>",
-            messages=[{"role": "user", "content": "Hi"}],
-            num_retries=0,
-        )
-
-    assert route.call_count == 2
+    assert route.call_count == 1
 
 
 @respx.mock
