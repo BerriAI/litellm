@@ -48,8 +48,6 @@
     "askAdmin": "Ask your gateway administrator to connect Lens.",
     "check": "Check connection",
     "unreachable": "Couldn’t reach Lens. Check the deployment and try again.",
-    "setupLink": "Set up",
-    "connection": "Check connection",
     "default": "Gateway default",
     "rule": "Collection rule",
     "find": "Find an organization, team, user, or key",

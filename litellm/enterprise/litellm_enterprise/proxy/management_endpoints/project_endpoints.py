@@ -29,6 +29,7 @@ from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import delete_cached_project_object
 from litellm.proxy.auth.auth_utils import BatchLimitRequest, enforce_batch_limits_are_admin_only
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.timezone_utils import budget_duration_error, get_budget_reset_time
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN, TeamAccess, is_team_admin, is_team_member
 from litellm.proxy.management.teams.dependencies import get_team_access
@@ -534,7 +535,12 @@ async def _create_budget_for_project(
     _budget_data = {k: v for k, v in _json_data.items() if k in budget_params}
     budget_row = LiteLLM_BudgetTable.model_validate(_budget_data)
 
-    new_budget = _jsonified(prisma_client, budget_row.model_dump(exclude_none=True))
+    reset: Final = (
+        {"budget_reset_at": get_budget_reset_time(budget_duration=budget_row.budget_duration)}
+        if budget_row.budget_duration is not None and budget_duration_error(budget_row.budget_duration) is None
+        else {}
+    )
+    new_budget = _jsonified(prisma_client, {**budget_row.model_dump(exclude_none=True), **reset})
 
     _budget: Final = await _budget_table(prisma_client).create(
         data={

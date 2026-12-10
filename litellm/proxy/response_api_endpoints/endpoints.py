@@ -2885,6 +2885,7 @@ async def _responses_websocket_session(
         "method": "POST",
         "path": "/v1/responses",
         "headers": headers_list,
+        "client": websocket.scope.get("client"),
     }
     request: Final = Request(scope=scope)
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage

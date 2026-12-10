@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import traceback
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,7 +29,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from starlette.datastructures import FormData
+from starlette.datastructures import FormData, Headers
 
 from litellm.redis.stores.auth_cache import AuthObject
 import litellm
@@ -7198,6 +7199,30 @@ class TestTranscribeProxyRoute:
 LIVE_RESOURCE_PATH = "projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured_header", [None, "Content-Type"])
+async def test_vertex_http_uses_first_repeated_header_value_and_drops_proxy_header(monkeypatch, configured_header):
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_vertex_ai_allowed_incoming_headers
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"litellm_key_header_name": configured_header})
+    request = Request(
+        {
+            "type": "http",
+            "headers": [
+                (b"anthropic-beta", b"first"),
+                (b"content-type", b"application/json"),
+                (b"anthropic-beta", b"second"),
+                (b"content-type", b"text/plain"),
+            ],
+        }
+    )
+
+    expected = {"anthropic-beta": "first"}
+    if configured_header is None:
+        expected["content-type"] = "application/json"
+    assert await get_vertex_ai_allowed_incoming_headers(request) == expected
+
+
 class TestVertexAILiveWebsocketPassthrough:
     def _websocket(self):
         from starlette.websockets import WebSocketState
@@ -7536,12 +7561,12 @@ class TestVertexAILiveWebsocketPassthrough:
         monkeypatch.setattr(passthrough_module.passthrough_endpoint_router, "deployment_key_to_vertex_credentials", {})
         self._clear_vertex_env(monkeypatch)
 
-    async def _open_live(self, query: Mapping[str, str]):
+    async def _open_live(self, query: Mapping[str, str], *, websocket=None):
         from litellm.proxy.pass_through_endpoints import (
             llm_passthrough_endpoints as passthrough_module,
         )
 
-        websocket = self._websocket()
+        websocket = self._websocket() if websocket is None else websocket
         ensure_token = AsyncMock(
             side_effect=lambda credentials, project_id, custom_llm_provider: ("token-abc", project_id or "proj-env")
         )
@@ -7556,6 +7581,34 @@ class TestVertexAILiveWebsocketPassthrough:
                 **query,
             )
         return websocket, ensure_token, ws_passthrough
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_iap", [False, True], ids=["non-iap", "iap"])
+    async def test_vertex_live_only_forwards_first_values_and_filters_iap_credentials(self, monkeypatch, with_iap):
+        self._use_default_vertex_config(monkeypatch, {}, vertex_location="europe-west4")
+        key = uuid.uuid4().hex
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", key)
+        websocket = self._websocket()
+        websocket.state.iap_authenticated = with_iap
+        websocket.headers = Headers(
+            raw=[
+                (b"x-goog-api-key", b"provider-key"),
+                (b"x-goog-request-reason", b"first"),
+                (b"x-goog-api-key", key.encode()),
+                (b"x-goog-request-reason", b"second"),
+                (b"x-goog-api-key", b"other-provider-key"),
+            ]
+        )
+
+        _, _, ws_passthrough = await self._open_live({}, websocket=websocket)
+
+        headers = ws_passthrough.await_args.kwargs["custom_headers"]
+        if with_iap:
+            assert "x-goog-api-key" not in headers
+        else:
+            assert headers["x-goog-api-key"] == "provider-key"
+        assert headers["x-goog-request-reason"] == "first"
+        assert headers["Authorization"].startswith("Bearer ")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -7970,7 +8023,8 @@ _HAIKU_PRICING: Final = MappingProxyType({"input_cost_per_token": 1e-07, "output
     ],
 )
 @pytest.mark.parametrize("proxy_auth", [None, {"x-api-key": "sk-upstream"}])
-def test_anthropic_passthrough_honors_profile_mapping(
+@pytest.mark.asyncio
+async def test_anthropic_passthrough_honors_profile_mapping(
     metadata: dict[str, str], team_metadata: dict[str, str], expected: str, proxy_auth: dict[str, str] | None
 ) -> None:
     from litellm.proxy._types import UserAPIKeyAuth
@@ -7982,7 +8036,7 @@ def test_anthropic_passthrough_honors_profile_mapping(
             "headers": [(b"anthropic-user-profile-id", b"uprof_client"), (b"x-api-key", b"sk-caller-upstream")],
         }
     )
-    headers: Final = _upstream_headers_for_anthropic_route(
+    headers: Final = await _upstream_headers_for_anthropic_route(
         request, UserAPIKeyAuth(api_key="hashed-key", metadata=metadata, team_metadata=team_metadata), proxy_auth
     )
     assert headers["anthropic-user-profile-id"] == (expected if proxy_auth is not None else "uprof_client")
