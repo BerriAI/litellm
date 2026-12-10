@@ -203,12 +203,12 @@ def _spend_row(response_id: str) -> dict[str, JsonValue]:
     return rows[0]
 
 
-def _scan_statuses(row: dict[str, JsonValue]) -> dict[str, tuple[JsonValue, ...]]:
+def _scan_fields(row: dict[str, JsonValue], field: str) -> dict[str, tuple[JsonValue, ...]]:
     recorded: Final = tuple(
         object_value(entry) for entry in list_value(object_value(row["metadata"])["guardrail_information"])
     )
     return {
-        name: tuple(entry["guardrail_status"] for entry in recorded if entry["guardrail_name"] == name)
+        name: tuple(entry[field] for entry in recorded if entry["guardrail_name"] == name)
         for name in (
             ALWAYS_OBSERVES,
             OBSERVES_ITS_TAG,
@@ -217,6 +217,14 @@ def _scan_statuses(row: dict[str, JsonValue]) -> dict[str, tuple[JsonValue, ...]
             ENFORCES_ANOTHER_TAG,
         )
     }
+
+
+def _scan_statuses(row: dict[str, JsonValue]) -> dict[str, tuple[JsonValue, ...]]:
+    return _scan_fields(row, "guardrail_status")
+
+
+def _scan_modes(row: dict[str, JsonValue]) -> dict[str, tuple[JsonValue, ...]]:
+    return _scan_fields(row, "guardrail_mode")
 
 
 @pytest.mark.parametrize("tagged_call", list(TAGGED_CALLS))
@@ -254,6 +262,22 @@ def test_tag_mapped_to_pre_call_does_not_remove_the_default_logging_scan(rig: Ri
         ENFORCES_MCP_TAG_ELSE_OBSERVES: CLEAN_REQUEST_CLEAN_RESPONSE,
         ENFORCES_ANOTHER_TAG: NOT_SCANNED,
     }, f"{ENFORCES_ITS_TAG_ELSE_OBSERVES} should record its pre_call check and the default's two logging scans"
+
+
+def test_tag_map_guardrail_logs_logging_only_as_the_mode_of_each_logging_scan(rig: Rig) -> None:
+    response_id: Final = _chat(rig, _prompt("nothing forbidden"), metadata={"tags": [OBSERVE_TAG, ENFORCE_TAG]})
+
+    assert _scan_modes(_spend_row(response_id)) == {
+        ALWAYS_OBSERVES: ("logging_only", "logging_only"),
+        OBSERVES_ITS_TAG: ("logging_only", "logging_only"),
+        ENFORCES_ITS_TAG_ELSE_OBSERVES: (
+            {"tags": {ENFORCE_TAG: "pre_call"}, "default": "logging_only"},
+            "logging_only",
+            "logging_only",
+        ),
+        ENFORCES_MCP_TAG_ELSE_OBSERVES: ("logging_only", "logging_only"),
+        ENFORCES_ANOTHER_TAG: NOT_SCANNED,
+    }, f"{ENFORCES_ITS_TAG_ELSE_OBSERVES} should log its tag map for the pre_call check and logging_only for each scan"
 
 
 def test_tag_that_is_not_a_string_does_not_remove_the_default_logging_scan(rig: Rig) -> None:

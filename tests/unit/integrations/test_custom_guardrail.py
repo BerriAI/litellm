@@ -2751,6 +2751,27 @@ def _logged_call(messages: list | str) -> tuple[dict, object]:
     return kwargs, response
 
 
+def _hello_filter(event_hook: GuardrailEventHooks | list[GuardrailEventHooks] | Mode) -> CustomGuardrail:
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction
+
+    return ContentFilterGuardrail(
+        guardrail_name="content-review",
+        event_hook=event_hook,
+        default_on=True,
+        blocked_words=[BlockedWord(keyword="hello", action=ContentFilterAction.BLOCK)],
+    )
+
+
+def _untimed(entries: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [
+        {field: value for field, value in entry.items() if field not in ("start_time", "end_time", "duration")}
+        for entry in entries
+    ]
+
+
 class _NativeApplyGuardrail(_InheritedApplyGuardrail):
     use_native_lifecycle_hooks: ClassVar[bool] = True
 
@@ -2912,6 +2933,81 @@ class TestLoggingOnlyApplyGuardrail:
         entries = out_kwargs["standard_logging_object"]["guardrail_information"]
         assert [e["guardrail_name"] for e in entries] == ["pii-blocker", "apply-only-observer", "apply-only-observer"]
         assert kwargs["litellm_params"]["metadata"]["standard_logging_guardrail_information"] == [pre_call_entry]
+
+    @pytest.mark.parametrize(
+        "tag_map",
+        (
+            pytest.param(Mode(tags={"audit": "logging_only"}), id="tag_selects_logging_only"),
+            pytest.param(Mode(tags={"audit": ["pre_call", "logging_only"]}), id="tag_lists_logging_only"),
+            pytest.param(Mode(tags={"enforce": "pre_call"}, default="logging_only"), id="default_is_logging_only"),
+        ),
+    )
+    @pytest.mark.asyncio
+    async def test_tag_map_guardrail_logs_its_logging_scan_like_a_logging_only_guardrail(self, tag_map: Mode) -> None:
+        kwargs, response = _logged_call([{"role": "user", "content": "hello there"}])
+
+        tag_map_kwargs, _ = await _hello_filter(tag_map).async_logging_hook(
+            kwargs, response, CallTypes.acompletion.value
+        )
+        plain_kwargs, _ = await _hello_filter(GuardrailEventHooks.logging_only).async_logging_hook(
+            kwargs, response, CallTypes.acompletion.value
+        )
+
+        logged: Final = tag_map_kwargs["standard_logging_object"]["guardrail_information"]
+        assert [(entry["guardrail_mode"], entry["guardrail_status"]) for entry in logged] == [
+            ("logging_only", "guardrail_flagged"),
+            ("logging_only", "success"),
+        ]
+        assert _untimed(logged) == _untimed(plain_kwargs["standard_logging_object"]["guardrail_information"])
+
+    @pytest.mark.asyncio
+    async def test_tag_map_guardrail_logging_scan_emits_its_spans_with_logging_only_as_the_mode(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        spans: Final[list[dict[str, object]]] = []
+        monkeypatch.setattr("litellm.integrations.otel.logger.emit_guardrail_span", spans.append)
+        kwargs, response = _logged_call([{"role": "user", "content": "hello there"}])
+
+        await _hello_filter(Mode(tags={"audit": "logging_only"})).async_logging_hook(
+            kwargs, response, CallTypes.acompletion.value
+        )
+
+        assert [span["guardrail_mode"] for span in spans] == ["logging_only", "logging_only"]
+
+    @pytest.mark.parametrize(
+        "event_hook",
+        (
+            pytest.param(GuardrailEventHooks.logging_only, id="one_event"),
+            pytest.param([GuardrailEventHooks.pre_call, GuardrailEventHooks.logging_only], id="list_of_events"),
+        ),
+    )
+    @pytest.mark.asyncio
+    async def test_guardrail_without_a_tag_map_keeps_logging_its_configured_mode(
+        self, event_hook: GuardrailEventHooks | list[GuardrailEventHooks]
+    ) -> None:
+        kwargs, response = _logged_call([{"role": "user", "content": "hello there"}])
+
+        out_kwargs, _ = await _hello_filter(event_hook).async_logging_hook(
+            kwargs, response, CallTypes.acompletion.value
+        )
+
+        logged: Final = out_kwargs["standard_logging_object"]["guardrail_information"]
+        assert [entry["guardrail_mode"] for entry in logged] == [event_hook, event_hook]
+
+    @pytest.mark.asyncio
+    async def test_tag_map_guardrail_request_path_entry_keeps_the_tag_map_after_a_logging_scan(self) -> None:
+        guardrail: Final = _hello_filter(Mode(tags={"enforce": "pre_call"}, default="logging_only"))
+        kwargs, response = _logged_call([{"role": "user", "content": "hello there"}])
+        await guardrail.async_logging_hook(kwargs, response, CallTypes.acompletion.value)
+        request_data: Final[dict[str, object]] = {"model": "gpt-5.4-mini", "metadata": {}}
+
+        await guardrail.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(texts=["nothing blocked"]), request_data=request_data, input_type="request"
+        )
+
+        assert [entry["guardrail_mode"] for entry in _guardrail_entries(request_data)] == [
+            {"tags": {"enforce": "pre_call"}, "default": "logging_only"}
+        ]
 
     @pytest.mark.asyncio
     async def test_request_copy_failure_is_swallowed(self):
