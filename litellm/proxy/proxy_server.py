@@ -17079,6 +17079,7 @@ async def _count_request_tokens(
         )
     )
     request_messages: Final = sent_messages if readable_messages is None else list(readable_messages)
+    count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
     dropped_tools: Final = dropped_tool_params(
         completion_target,
         inference_chat_params(
@@ -17088,6 +17089,7 @@ async def _count_request_tokens(
             responses_request,
             completion_target,
         ),
+        count_policy.additional_drop_params,
     )
     count_tools: Final = None if "tools" in dropped_tools else _COUNT_TOOLS.validate_python(tools)
     capability_request: Final = request.model_copy(
@@ -17190,12 +17192,7 @@ async def _count_request_tokens(
         if count_tools is None
         else list(_with_strict_by_default(count_tools) if strict_by_default else count_tools)
     )
-    count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
-    host_tool_choice: Final = (
-        None
-        if "tool_choice" in count_policy.additional_drop_params or "tool_choice" in dropped_tools
-        else request.tool_choice
-    )
+    host_tool_choice: Final = None if "tool_choice" in dropped_tools else request.tool_choice
     sent_tool_choice: Final = (
         host_tool_choice
         if isinstance(host_tool_choice, (str, Mapping))

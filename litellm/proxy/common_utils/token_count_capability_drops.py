@@ -136,13 +136,16 @@ def inference_chat_params(
             return {**request_params, **_responses_reasoning_effort(responses_request)}
 
 
-def dropped_tool_params(target: DroppingCompletionTarget | None, sent_params: Mapping[str, object]) -> frozenset[str]:
+def dropped_tool_params(
+    target: DroppingCompletionTarget | None, sent_params: Mapping[str, object], configured_drops: frozenset[str]
+) -> frozenset[str]:
+    configured: Final = TOOL_PARAMS & configured_drops
     if target is None or not any(sent_params.get(name) is not None for name in TOOL_PARAMS):
-        return frozenset()
+        return configured
     prompt_tools: Final[frozenset[str]] = (
         frozenset({"tools"}) if tools_go_into_prompt(target.custom_llm_provider) else frozenset()
     )
-    return (
+    return configured | (
         TOOL_PARAMS
         - prompt_tools
         - supported_chat_params(

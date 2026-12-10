@@ -9613,6 +9613,38 @@ async def test_count_routes_count_no_tool_choice_the_request_drops(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_count", [_utils_route_count, _messages_route_count, _responses_route_count], ids=["utils", "messages", "responses"]
+)
+@pytest.mark.parametrize("drops_in_request", [False, True], ids=["deployment-drops", "request-drops"])
+async def test_count_routes_leave_out_the_tools_additional_drop_params_drops(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[Mapping[str, JsonValue]], Coroutine[None, None, int]],
+    drops_in_request: bool,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    async def count_dropping(dropped: str) -> int:
+        drop_list: Final[dict[str, JsonValue]] = {"additional_drop_params": [dropped]}
+        deployment: Final[dict[str, JsonValue]] = {"model": f"groq/{_TOOL_CHOICE_MODEL}", "api_key": "sk-test"}
+        monkeypatch.setattr(
+            litellm.proxy.proxy_server,
+            "llm_router",
+            Router(
+                model_list=[
+                    {
+                        "model_name": "no-count-api",
+                        "litellm_params": deployment if drops_in_request else {**deployment, **drop_list},
+                    }
+                ]
+            ),
+        )
+        return await route_count(drop_list if drops_in_request else {})
+
+    assert await count_dropping("tools") < await count_dropping("temperature")
+
+
+@pytest.mark.asyncio
 async def test_utils_token_counter_counts_a_bare_prompt_with_a_tool_choice_like_the_prompt_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
