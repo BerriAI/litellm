@@ -46,6 +46,8 @@ def test_live_model_comparison_supersedes_stale_reconcile_error(exists: bool, st
         desired=FleetModelConfig(model_name="example", litellm_params={"model": "openai/gpt-4.1"}),
         updated_by="operator",
         managed=True,
+        deleted=False,
+        retired=False,
         applied_revision="revision",
         attempted_revision="revision",
         last_error="Dataplane could not be reached.",
@@ -82,6 +84,8 @@ def test_fleet_key_status_prefers_live_observation(
         attempted_revision="revision",
         last_error="Stored reconcile failure.",
         unreachable=True,
+        deleted=False,
+        retired=False,
     )
 
     observed: Final = _key_status(target, failure=failure, drifted=drifted)
@@ -185,9 +189,7 @@ def test_managed_team_writes_require_fleet_scope_and_runtime_storage() -> None:
         ("POST", "example/release", {"dataplanes": ["eu"]}),
     ],
 )
-def test_editor_cannot_adopt_or_update_managed_team(
-    method: str, path: str, payload: dict[str, object] | None
-) -> None:
+def test_editor_cannot_adopt_or_update_managed_team(method: str, path: str, payload: dict[str, object] | None) -> None:
     client, transport, minter = rig({})
     reply: Final = client.request(
         method, f"/api/v1/fleet/teams/{path}", headers=minter.headers("eu", role=EDITOR_ROLE), json=payload

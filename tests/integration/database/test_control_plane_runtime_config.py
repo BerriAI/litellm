@@ -54,7 +54,6 @@ from litellm.proxy.control_plane.store.schema import dataplanes, metadata
 from litellm.proxy.control_plane.store.stream import ConfigStream, RedisStream
 from litellm.types.proxy.control_plane.fleet import FleetTeamStatus, ManagedFleetTeam
 from litellm.types.proxy.control_plane.fleet_keys import FleetKeyStatus, RegionalFleetKey
-from litellm.types.proxy.control_plane.fleet_models import FLEET_MODEL_OWNERSHIP_FIELD
 from litellm.types.proxy.management_endpoints.key_requests import UpdateKeyRequest
 
 MASTER_KEY: Final = "01234567890123456789012345678901"
