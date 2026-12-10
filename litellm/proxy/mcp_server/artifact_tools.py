@@ -163,20 +163,23 @@ async def artifact_tool_definitions(
     return _ARTIFACT_TOOLS if await caller_may_use_artifacts(user_api_key_auth, scoped_to) else ()
 
 
-def artifact_url(artifact_id: str) -> str:
+def artifact_url(artifact_id: str, base_url: str | None = None) -> str:
     """The dashboard page that shows the artifact: under ``PROXY_BASE_URL`` when set, else under the base URL of
     the MCP request being served."""
     from litellm.proxy.mcp_server.server import active_gateway_base_url
 
-    return f"{active_gateway_base_url().rstrip('/')}/ui/artifact?id={quote(artifact_id, safe='')}"
+    base: Final = active_gateway_base_url() if base_url is None else base_url
+    return f"{base.rstrip('/')}/ui/artifact?id={quote(artifact_id, safe='')}"
 
 
 def _result(text: str, *, is_error: bool = False) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=text)], is_error=is_error)
 
 
-def _listed(artifact: Artifact) -> _ListedArtifact:
-    return _ListedArtifact.model_validate({**artifact.model_dump(), "url": artifact_url(artifact.artifact_id)})
+def _listed(artifact: Artifact, base_url: str | None) -> _ListedArtifact:
+    return _ListedArtifact.model_validate(
+        {**artifact.model_dump(), "url": artifact_url(artifact.artifact_id, base_url)}
+    )
 
 
 def _parsed(name: str, arguments: Mapping[str, object]) -> _ToolCall:
@@ -202,7 +205,7 @@ def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
 
 
 async def _run(
-    call: _ToolCall, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
+    call: _ToolCall, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, base_url: str | None
 ) -> "GatewayNativeToolRun":
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
 
@@ -216,13 +219,14 @@ async def _run(
                 saved: Final = await prepared.save()
                 return _result(saved.reason, is_error=True) if isinstance(saved, Refused) else None
 
-            return GatewayNativeToolRun(_result(_listed(prepared.artifact).model_dump_json()), commit)
+            return GatewayNativeToolRun(_result(_listed(prepared.artifact, base_url).model_dump_json()), commit)
         case _ListArguments():
             page: Final = await service.list_own(prisma_client, viewer, offset=call.offset)
             return GatewayNativeToolRun(
                 _result(
                     _ArtifactListing(
-                        artifacts=tuple(_listed(artifact) for artifact in page.artifacts), has_more=page.has_more
+                        artifacts=tuple(_listed(artifact, base_url) for artifact in page.artifacts),
+                        has_more=page.has_more,
                     ).model_dump_json()
                 )
             )
@@ -243,6 +247,7 @@ async def dispatch_artifact_tool(
     scoped_to: Sequence[str] | None = None,
     raw_headers: Mapping[str, str] | None = None,
     client_ip: str | None = None,
+    base_url: str | None = None,
 ) -> CallToolResult | None:
     """A native definition carries its destination even after the feature is disabled. An upstream tool can
     have the same display name, so the name alone cannot identify the intended destination."""
@@ -278,7 +283,7 @@ async def dispatch_artifact_tool(
 
     async def run(guarded_arguments: Mapping[str, object]) -> GatewayNativeToolRun:
         try:
-            return await _run(_parsed(name, guarded_arguments), prisma_client, settings, viewer)
+            return await _run(_parsed(name, guarded_arguments), prisma_client, settings, viewer, base_url)
         except ValidationError as error:
             return GatewayNativeToolRun(_invalid(name, error))
 

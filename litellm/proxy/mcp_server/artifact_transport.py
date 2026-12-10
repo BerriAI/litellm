@@ -19,7 +19,7 @@ from litellm.proxy.mcp_server.artifact_tools import (
     dispatch_artifact_tool,
 )
 from litellm.proxy.mcp_server.capabilities import GatewayVersionPolicy
-from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var, mcp_active_toolset_id
+from litellm.proxy.mcp_server.oauth_utils import get_request_base_url
 from litellm.proxy.mcp_server.utils import LITELLM_MCP_SERVER_VERSION
 
 
@@ -34,7 +34,7 @@ async def serve_artifacts(
     if artifact_settings() is None:
         raise HTTPException(status_code=404, detail="Artifacts are disabled")
     tools: Final = await artifact_tool_definitions(caller, servers)
-    if not tools or mcp_active_toolset_id.get() is not None:
+    if not tools:
         raise HTTPException(status_code=403, detail="Artifact tools are unavailable for this connection")
 
     async def list_tools(_ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListToolsResult:
@@ -42,19 +42,17 @@ async def serve_artifacts(
             raise MCPError(code=INVALID_PARAMS, message="Invalid pagination cursor; start a fresh listing")
         return ListToolsResult(tools=list(tools))
 
-    async def call_tool(ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
-        token: Final = active_mcp_request_ctx_var.set(ctx)
-        try:
-            result: Final = await dispatch_artifact_tool(
-                params.name,
-                params.arguments,
-                caller,
-                scoped_to=servers,
-                raw_headers=headers,
-                client_ip=IPAddressUtils.get_mcp_client_ip(Request(scope)),
-            )
-        finally:
-            active_mcp_request_ctx_var.reset(token)
+    async def call_tool(_ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
+        request: Final = Request(scope)
+        result: Final = await dispatch_artifact_tool(
+            params.name,
+            params.arguments,
+            caller,
+            scoped_to=servers,
+            raw_headers=headers,
+            client_ip=IPAddressUtils.get_mcp_client_ip(request),
+            base_url=get_request_base_url(request),
+        )
         if result is None:
             raise MCPError(code=INVALID_PARAMS, message="Unknown Artifacts tool")
         return result

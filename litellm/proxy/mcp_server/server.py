@@ -2696,6 +2696,10 @@ if MCP_AVAILABLE:
                 from litellm.proxy.mcp_server.artifact_transport import serve_artifacts
 
                 reject_disallowed_mcp_client(StarletteRequest(scope).headers, user_api_key_auth)
+                if mcp_active_toolset_id.get() is not None:
+                    raise HTTPException(
+                        status_code=403, detail="Artifact tools are unavailable on a toolset connection"
+                    )
                 await serve_artifacts(scope, receive, send, user_api_key_auth, mcp_servers, raw_headers)
                 return
             admit_mcp_request(scope, user_api_key_auth, mcp_servers)
