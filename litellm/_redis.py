@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 from functools import lru_cache, reduce
 from types import MappingProxyType
 from typing import Final
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import redis
 import redis.asyncio as async_redis
@@ -626,12 +626,29 @@ def _refreshed_secret_name(configured_password: object) -> str | None:
     return None
 
 
+_URL_QUERY_CREDENTIALS: Final = frozenset({"username", "password"})
+
+
 def _url_credentials(merged: Mapping[str, object]) -> tuple[str | None, str | None]:
+    """The username and password a Redis url carries, in its userinfo or in its query."""
     url: Final = _setting_text(merged, "url")
-    parts: Final = None if url is None else urlsplit(url)
-    if parts is None:
+    if url is None:
         return None, None
-    return (unquote(parts.username) if parts.username else None, parts.password)
+    parts: Final = urlsplit(url)
+    query: Final = dict(parse_qsl(parts.query))
+    return (
+        (unquote(parts.username) if parts.username else None) or query.get("username") or None,
+        parts.password or query.get("password") or None,
+    )
+
+
+def _url_without_query_credentials(url: str) -> str:
+    parts: Final = urlsplit(url)
+    pairs: Final = parse_qsl(parts.query, keep_blank_values=True)
+    kept: Final = tuple(pair for pair in pairs if pair[0] not in _URL_QUERY_CREDENTIALS)
+    if len(kept) == len(pairs):
+        return url
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), parts.fragment))
 
 
 def _with_refreshing_password(merged: Mapping[str, object], configured_password: object) -> Mapping[str, object]:
@@ -653,7 +670,12 @@ def _with_refreshing_password(merged: Mapping[str, object], configured_password:
     provider: Final = _refreshing_password_provider(secret_name, _setting_text(merged, "username") or url_username)
     if password is not None:
         provider.seed(password)
-    return {**{k: v for k, v in merged.items() if k != "password"}, "credential_provider": provider}
+    url: Final = _setting_text(merged, "url")
+    return {
+        **{k: v for k, v in merged.items() if k != "password"},
+        **({} if url is None else {"url": _url_without_query_credentials(url)}),
+        "credential_provider": provider,
+    }
 
 
 def merge_redis_kwargs(

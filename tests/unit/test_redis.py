@@ -3672,6 +3672,34 @@ def test_password_refresh_is_armed_for_a_named_secret_that_has_no_value_yet(
         assert provider.get_credentials() == ("created-later",)
 
 
+def test_password_refresh_takes_the_user_from_the_url_query_and_removes_it_from_the_url(
+    clean_redis_environment, password_read_every_connection
+):
+    """redis-py refuses a url that still names a user beside a credential provider, so the user has to move to
+    the provider and leave the url."""
+    with patch.dict(os.environ, {"CACHE_PASSWORD": "from-the-secret"}):
+        redis_kwargs = merge_redis_kwargs(
+            {
+                "url": "redis://redis-host:6379/2?username=cache-user&socket_timeout=3",
+                "password": "os.environ/CACHE_PASSWORD",
+                "password_refresh": True,
+            }
+        )
+        credentials = redis_kwargs["credential_provider"].get_credentials()
+
+    assert credentials == ("cache-user", "from-the-secret")
+    assert redis_kwargs["url"] == "redis://redis-host:6379/2?socket_timeout=3"
+
+
+def test_password_refresh_leaves_a_password_held_in_the_url_query_fixed(clean_redis_environment):
+    url = "redis://redis-host:6379?password=" + "-".join(("query", "held", "value"))
+
+    redis_kwargs = merge_redis_kwargs({"url": url, "password_refresh": True})
+
+    assert redis_kwargs["url"] == url
+    assert "credential_provider" not in redis_kwargs
+
+
 def test_password_refresh_keeps_the_url_password_when_the_named_secret_has_no_value(clean_redis_environment):
     url = "redis://cache-user:" + "-".join(("url", "held", "value")) + "@redis-host:6379"
 
