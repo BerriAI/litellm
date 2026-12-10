@@ -792,6 +792,37 @@ class TestAutoRouterSkipsHarnessNoiseInAgentTraffic:
             "classifier_model": auto_router.embedding_model,
         }
 
+    @pytest.mark.asyncio
+    async def test_should_fall_back_to_default_model_on_image_only_followup_instead_of_reusing_prior_text(self):
+        from semantic_router.schema import RouteChoice
+
+        router: Final = StubEmbeddingRouter()
+        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), router=router)
+
+        result: Final = await auto_router.async_pre_routing_hook(
+            model="my-auto-router",
+            request_kwargs={},
+            messages=[
+                {"role": "user", "content": "Write a sorting algorithm"},
+                {"role": "assistant", "content": "Here is a quicksort implementation."},
+                {
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": "https://example.com/diagram.png"}}],
+                },
+            ],
+        )
+
+        assert result is not None
+        assert result.model == "fallback-model"
+        assert router.seen_text is None
+        assert result.routing_decision == {
+            "router_model_name": "my-auto-router",
+            "router_type": "semantic",
+            "routed_model": "fallback-model",
+            "cause": "semantic_no_match",
+            "classifier_model": auto_router.embedding_model,
+        }
+
 
 class TestAutoRouterAttributesItsEmbeddingSpend:
     """The query embedding is billed to the key that sent the request, like any other call it made."""

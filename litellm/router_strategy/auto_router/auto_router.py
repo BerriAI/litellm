@@ -16,7 +16,7 @@ from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_it
 from litellm.litellm_core_utils.harness_context import (
     SYSTEM_REMINDER_MARKERS,
     MarkerPairs,
-    iter_human_asks_newest_first,
+    human_text,
     reminder_markers_for_request,
 )
 from litellm.litellm_core_utils.internal_call_metadata import (
@@ -62,6 +62,15 @@ class _SemanticMatchOutcome(NamedTuple):
     route_name: str | None = None
     failure_reason: ClassifierFailureReason | None = None
     error_type: str | None = None
+
+
+_NON_TEXT_MEDIA_PART_TYPES: Final = frozenset({"image_url", "image", "input_image", "input_audio", "file", "document"})
+
+
+def _has_non_text_media_part(content: object) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(part, Mapping) and part.get("type") in _NON_TEXT_MEDIA_PART_TYPES for part in content
+    )
 
 
 class AutoRouter(CustomLogger):
@@ -195,8 +204,18 @@ class AutoRouter(CustomLogger):
 
         Strips complete harness reminder blocks and skips user turns that only
         carry tool results or harness context, matching ComplexityRouter.
+        Stops at media-only user turns (e.g. image-only follow-ups) so they
+        fall back to `default_model` instead of routing on an earlier text turn.
         """
-        return next(iter_human_asks_newest_first(messages, marker_pairs), "")
+        for msg in reversed(messages):
+            if msg.get("role") != "user":
+                continue
+            content = msg.get("content")
+            if text := human_text(content, marker_pairs):
+                return text
+            if _has_non_text_media_part(content):
+                return ""
+        return ""
 
     async def async_pre_routing_hook(
         self,
