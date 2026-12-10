@@ -431,8 +431,14 @@ class _DumpedModelRow:
 
 
 def _dump_model_row(row: BaseModel, *, exclude_none: bool = False) -> _DumpedModelRow:
-    fields: Final = row.model_dump(exclude_none=True) if exclude_none else row.model_dump()
-    return _DumpedModelRow(fields=fields, deployment=Deployment(**fields))
+    fields: Final[Mapping[str, object]] = row.model_dump(exclude_none=exclude_none)
+    stored_model_info: Final = model_info_as_mapping(fields.get("model_info"))
+    deployment_fields: Final = (
+        fields
+        if stored_model_info is None
+        else {**fields, "model_info": ModelInfo.from_stored_model_info(stored_model_info)}
+    )
+    return _DumpedModelRow(fields=fields, deployment=Deployment.model_validate(deployment_fields))
 
 
 async def get_db_model(model_id: str, prisma_client: PrismaClient) -> Deployment | None:
