@@ -2124,9 +2124,7 @@ def test_none_thinking_mode_survives_tool_results_without_thinking_blocks(
 ) -> None:
     monkeypatch.setattr(litellm, "modify_params", modify_params)
     config: Final = AnthropicConfig()
-    optional_params: Final = config.map_openai_params(
-        {"reasoning_effort": "none"}, {}, model, False
-    )
+    optional_params: Final = config.map_openai_params({"reasoning_effort": "none"}, {}, model, False)
     result: Final = config.transform_request(
         model=model,
         messages=[
@@ -10142,6 +10140,254 @@ def test_calculate_usage_sums_compaction_and_message_iterations():
     assert usage.iterations[0]["type"] == "compaction"
 
 
+def test_advisor_iterations_are_billed_at_the_advisor_model_rates_not_the_executor_rates():
+    executor: Final = "claude-sonnet-5-5"
+    advisor: Final = "claude-opus-5-5"
+    usage: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 300,
+            "output_tokens": 70,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 40,
+            "iterations": [
+                {"type": "message", "input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 40},
+                {
+                    "type": "advisor_message",
+                    "model": advisor,
+                    "input_tokens": 1000,
+                    "output_tokens": 500,
+                    "cache_read_input_tokens": 2000,
+                },
+                {"type": "message", "input_tokens": 200, "output_tokens": 50},
+            ],
+        },
+        reasoning_content=None,
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.cache_read_input_tokens) == (340, 70, 40)
+    assert usage.iterations is not None
+    assert [iteration["type"] for iteration in usage.iterations] == ["message", "advisor_message", "message"]
+
+    executor_rates: Final = litellm.get_model_info(executor, custom_llm_provider="anthropic")
+    advisor_rates: Final = litellm.get_model_info(advisor, custom_llm_provider="anthropic")
+    assert advisor_rates["input_cost_per_token"] != executor_rates["input_cost_per_token"]
+    expected_cost: Final = (
+        300 * executor_rates["input_cost_per_token"]
+        + 40 * executor_rates["cache_read_input_token_cost"]
+        + 70 * executor_rates["output_cost_per_token"]
+        + 1000 * advisor_rates["input_cost_per_token"]
+        + 2000 * advisor_rates["cache_read_input_token_cost"]
+        + 500 * advisor_rates["output_cost_per_token"]
+    )
+    assert litellm.completion_cost(
+        ModelResponse(model=executor, usage=usage), model=executor, custom_llm_provider="anthropic"
+    ) == pytest.approx(expected_cost)
+
+
+def _advisor_call_cost(advisor_iteration: dict[str, object], inference_geo: str | None = None) -> float:
+    executor: Final = "claude-sonnet-5-5"
+    usage: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "inference_geo": inference_geo,
+            "iterations": [
+                {"type": "message", "input_tokens": 100, "output_tokens": 20},
+                {"input_tokens": 1000, "output_tokens": 500, **advisor_iteration},
+            ],
+        },
+        reasoning_content=None,
+    )
+    return litellm.completion_cost(
+        ModelResponse(model=executor, usage=usage), model=executor, custom_llm_provider="anthropic"
+    )
+
+
+@pytest.mark.parametrize(
+    "unpriced_advisor_iteration",
+    [
+        pytest.param({"type": "advisor_message"}, id="names no model"),
+        pytest.param({"type": "advisor_message", "model": "claude-model-the-cost-map-lacks"}, id="unpriced model"),
+        pytest.param({"type": "advisor_message", "model": "claude-nope-9"}, id="model known only by a fallback rule"),
+    ],
+)
+def test_advisor_iteration_without_a_priced_model_is_billed_at_the_executor_rates(
+    unpriced_advisor_iteration: dict[str, object],
+):
+    assert _advisor_call_cost(unpriced_advisor_iteration) == pytest.approx(_advisor_call_cost({"type": "message"}))
+
+
+def test_advisor_iteration_is_billed_at_the_rates_a_deployment_sets_for_itself():
+    executor: Final = "claude-sonnet-5-5"
+
+    def cost(iteration_type: str, rate: float) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "iterations": [
+                    {"type": "message", "input_tokens": 100, "output_tokens": 20},
+                    {"type": iteration_type, "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500},
+                ],
+            },
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="anthropic",
+            custom_cost_per_token={"input_cost_per_token": rate, "output_cost_per_token": rate},
+        )
+
+    assert cost("advisor_message", 0.0) == 0
+    assert cost("advisor_message", 1e-6) == pytest.approx(cost("message", 1e-6))
+
+
+def test_advisor_iteration_on_a_regional_vertex_endpoint_pays_the_regional_uplift(monkeypatch: pytest.MonkeyPatch):
+    executor: Final = "lit-advisor-vertex-executor"
+    advisor: Final = "lit-advisor-vertex-advisor"
+    uplift: Final = 1.5
+    for model, rate in ((executor, 1e-6), (advisor, 4e-6)):
+        monkeypatch.setitem(
+            litellm.model_cost,
+            f"vertex_ai/{model}",
+            {
+                "litellm_provider": "vertex_ai-anthropic_models",
+                "mode": "chat",
+                "input_cost_per_token": rate,
+                "output_cost_per_token": rate,
+                "regional_endpoint_uplift_multiplier": uplift,
+            },
+        )
+
+    def cost(vertex_location: str) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "iterations": [
+                    {"type": "message", "input_tokens": 100, "output_tokens": 20},
+                    {"type": "advisor_message", "model": advisor, "input_tokens": 1000, "output_tokens": 500},
+                ],
+            },
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="vertex_ai",
+            vertex_location=vertex_location,
+        )
+
+    assert cost("global") == pytest.approx(120 * 1e-6 + 1500 * 4e-6)
+    assert cost("us-east5") == pytest.approx(uplift * cost("global"))
+
+
+@pytest.mark.parametrize("rate_set_on", ["the call", "the deployment"])
+def test_advisor_iteration_adds_nothing_to_a_request_billed_by_its_duration(
+    monkeypatch: pytest.MonkeyPatch, rate_set_on: str
+):
+    executor: Final = "lit-advisor-billed-by-duration"
+    seconds: Final = 2.0
+    rate: Final = 0.01
+    monkeypatch.setitem(
+        litellm.model_cost,
+        executor,
+        {
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+            **({"input_cost_per_second": rate} if rate_set_on == "the deployment" else {}),
+        },
+    )
+
+    def cost(*iterations: dict[str, object]) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": list(iterations)},
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="anthropic",
+            custom_cost_per_second=rate if rate_set_on == "the call" else None,
+            custom_pricing=rate_set_on == "the deployment",
+            total_time=seconds * 1000,
+        )
+
+    message: Final = {"type": "message", "input_tokens": 100, "output_tokens": 20}
+    advisor: Final = {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500}
+
+    assert cost(message, advisor) == cost(message) == pytest.approx(seconds * rate)
+
+
+def test_advisor_iteration_reporting_token_counts_as_strings_is_billed_like_one_reporting_integers():
+    advisor_iteration: Final = {"type": "advisor_message", "model": "claude-opus-5-5"}
+
+    assert _advisor_call_cost({**advisor_iteration, "input_tokens": "1000", "output_tokens": "500"}) == pytest.approx(
+        _advisor_call_cost(advisor_iteration)
+    )
+
+
+def test_advisor_iteration_with_an_unreadable_count_does_not_change_what_a_readable_one_is_billed():
+    executor: Final = "claude-sonnet-5-5"
+    readable: Final = {
+        "type": "advisor_message",
+        "model": "claude-opus-5-5",
+        "input_tokens": 1000,
+        "output_tokens": 500,
+    }
+    unreadable: Final = {**readable, "input_tokens": -1000}
+
+    def cost(*iterations: dict[str, object]) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": list(iterations)},
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage), model=executor, custom_llm_provider="anthropic"
+        )
+
+    assert cost(readable, unreadable) == pytest.approx(cost(readable) + cost({**unreadable, "type": "message"}))
+
+
+@pytest.mark.parametrize("unreadable_count", [-1000, "many", float("inf")])
+def test_advisor_iteration_with_an_unreadable_count_leaves_the_executor_token_totals_alone(unreadable_count: object):
+    message: Final = {"type": "message", "input_tokens": 100, "output_tokens": 20}
+    advisor: Final = {
+        "type": "advisor_message",
+        "model": "claude-opus-5-5",
+        "input_tokens": unreadable_count,
+        "output_tokens": unreadable_count,
+    }
+
+    def usage(*iterations: dict[str, object]) -> litellm.Usage:
+        return AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": list(iterations)},
+            reasoning_content=None,
+        )
+
+    with_unreadable: Final = usage(message, advisor)
+    alone: Final = usage(message)
+
+    assert (with_unreadable.prompt_tokens, with_unreadable.completion_tokens) == (
+        alone.prompt_tokens,
+        alone.completion_tokens,
+    )
+
+
+def test_advisor_iteration_carries_the_regional_uplift_of_the_request():
+    advisor_iteration: Final = {"type": "advisor_message", "model": "claude-opus-5-5"}
+    rows: Final = [
+        litellm.get_model_info(model, custom_llm_provider="anthropic")["provider_specific_entry"]
+        for model in ("claude-sonnet-5-5", "claude-opus-5-5")
+    ]
+    assert rows[0]["us"] == rows[1]["us"] != 1
+
+    assert _advisor_call_cost(advisor_iteration, inference_geo="us") == pytest.approx(
+        _advisor_call_cost(advisor_iteration) * rows[0]["us"]
+    )
+
+
 def test_calculate_usage_sums_cache_tokens_across_compaction_iterations():
     usage: Final = AnthropicConfig().calculate_usage(
         usage_object={
@@ -12329,7 +12575,10 @@ def test_chat_transform_request_keeps_the_generic_400_when_thinking_blocks_are_n
 
 
 _REMOTE_IMAGE: Final = {"type": "image_url", "image_url": {"url": "http://images.test/large.png"}}
-_REMOTE_FILE_DATA: Final = {"type": "file", "file": {"file_data": "http://files.test/report.pdf", "format": "application/pdf"}}
+_REMOTE_FILE_DATA: Final = {
+    "type": "file",
+    "file": {"file_data": "http://files.test/report.pdf", "format": "application/pdf"},
+}
 _FETCHED_IMAGE: Final = "data:image/png;base64,ZmV0Y2hlZA=="
 _REMOTE_MEDIA_PARAMS: Final = (
     pytest.param(_REMOTE_IMAGE, id="image_url"),
@@ -12349,9 +12598,12 @@ def _turns_with_remote_media(media: Mapping[str, object], thinking_blocks: objec
 def test_chat_transform_request_fetches_no_media_for_a_request_it_rejects(
     local_model_cost_map, media: Mapping[str, object]
 ):
-    with patch(
-        "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
-    ) as fetch, pytest.raises(AnthropicError, match=r"messages\[1\]\.thinking_blocks"):
+    with (
+        patch(
+            "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
+        ) as fetch,
+        pytest.raises(AnthropicError, match=r"messages\[1\]\.thinking_blocks"),
+    ):
         _chat_request(AnthropicConfig(), UNFLAGGED_CLAUDE, _turns_with_remote_media(media, "abc"))
 
     fetch.assert_not_called()
@@ -12394,9 +12646,12 @@ def test_chat_transform_request_fetches_once_when_another_field_is_the_real_caus
         {"role": "user", "content": "Go on"},
     ]
 
-    with patch(
-        "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
-    ) as fetch, pytest.raises(AnthropicError) as raised:
+    with (
+        patch(
+            "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
+        ) as fetch,
+        pytest.raises(AnthropicError) as raised,
+    ):
         _chat_request(AnthropicConfig(), UNFLAGGED_CLAUDE, messages)
 
     assert fetch.call_count == 1
@@ -12425,7 +12680,9 @@ def test_chat_transform_request_names_a_thinking_block_whose_type_is_not_a_strin
         _chat_request(AnthropicConfig(), UNFLAGGED_CLAUDE, messages)
 
     assert raised.value.status_code == 400
-    assert raised.value.message == f"Invalid type for 'messages[1].thinking_blocks[0].type': expected a string, got {got}"
+    assert (
+        raised.value.message == f"Invalid type for 'messages[1].thinking_blocks[0].type': expected a string, got {got}"
+    )
 
     dropped: Final = AnthropicConfig().transform_request(
         model=UNFLAGGED_CLAUDE,
@@ -12876,3 +13133,22 @@ def test_transform_request_leaves_the_callers_extra_body_for_a_repeat_call() -> 
 
     assert [request.get("top_k") for request in requests] == [5, 5]
     assert all("extra_body" not in request for request in requests)
+
+
+def test_advisor_iteration_is_billed_for_its_own_counts_whatever_else_the_entry_carries():
+    executor: Final = "claude-sonnet-5-5"
+    advisor: Final = {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500}
+    nested: Final = {"type": "message", "input_tokens": 1, "output_tokens": 1}
+
+    def cost(iteration: dict[str, object]) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": [iteration]},
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="anthropic",
+        )
+
+    assert cost({**advisor, "iterations": [nested]}) == cost(advisor) > 0

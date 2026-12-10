@@ -28,7 +28,7 @@ from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import ChatCompletionUserMessage, OpenAIWebSearchOptions
 from litellm.types.utils import LlmProviders
-from litellm.utils import ProviderConfigManager, get_model_info_helper, model_cost_registration_row
+from litellm.utils import ProviderConfigManager, catalog_entry, get_model_info_helper, model_cost_registration_row
 
 _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 _REASONING_OBJECT_KEYS: Final = ("reasoning_effort", "reasoning")
@@ -592,6 +592,16 @@ def responses_api_bridge_check(
             )
         )
     )
+    series_row: Final = model_info if series_model == model else catalog_entry(series_model, custom_llm_provider) or {}
+    supported_endpoints: Final = series_row.get("supported_endpoints")
+    chat_rejects_max_effort: Final = (
+        requested_effort == "max"
+        and (on_constraint_enforcing_endpoint or on_foundry_openai_endpoint)
+        and series_row.get("supports_max_reasoning_effort") is True
+        and isinstance(supported_endpoints, Sequence)
+        and not isinstance(supported_endpoints, str)
+        and "/v1/responses" in supported_endpoints
+    )
     if (
         (custom_llm_provider in ("openai", "azure") or on_foundry_openai_endpoint or on_mantle_responses_endpoint)
         and model_info.get("mode") != "responses"
@@ -604,6 +614,7 @@ def responses_api_bridge_check(
         and (
             (reasoning_effort is not None and summary_requested)
             or chat_rejects_function_tools
+            or chat_rejects_max_effort
             or (carries_tool_search and on_constraint_enforcing_endpoint)
             or (web_search_options is not None and on_mantle_responses_endpoint)
         )

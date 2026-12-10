@@ -23,6 +23,7 @@ from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
     is_annual_budget_duration,
@@ -435,7 +436,7 @@ async def _forwards_subscription_oauth(
     from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
     from litellm.proxy.litellm_pre_call_utils import (
         caller_alias_target,
-        forwarded_anthropic_oauth_token,
+        forwarded_request_anthropic_oauth_token,
         pre_call_served_model,
     )
 
@@ -483,10 +484,11 @@ async def _forwards_subscription_oauth(
             for field in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
         ):
             return False
-    if forwarded_anthropic_oauth_token(request.headers) is None:
+    general_settings: Final = general_settings_view()
+    if await forwarded_request_anthropic_oauth_token(request, general_settings) is None:
         return False
     prepared_model: Final = resolve_inference_model(
-        caller_alias_target(model, valid_token, llm_router), general_settings_view(), user_model_view()
+        caller_alias_target(model, valid_token, llm_router), general_settings, user_model_view()
     )
     if not isinstance(prepared_model, str):
         return False
@@ -496,12 +498,29 @@ async def _forwards_subscription_oauth(
         hierarchical_settings.get("model_group_alias") if hierarchical_settings is not None else None,
     )
     if llm_router is not None:
+        deployments: Final = llm_router.registry().deployments(
+            served_model, source="routable", request={"metadata": {"user_api_key_team_id": valid_token.team_id}}
+        )
+        if not deployments or any(_uses_operator_oauth(deployment["litellm_params"]) for deployment in deployments):
+            return False
         upstreams: Final = llm_router.registry().resolve(served_model, kind="upstreams", team_id=valid_token.team_id)
         return bool(upstreams) and all(provider == "anthropic" for _, provider in upstreams)
     try:
         return litellm.get_llm_provider(model=served_model)[1] == "anthropic"
     except litellm.BadRequestError:
         return False
+
+
+def _uses_operator_oauth(params: Mapping[str, object]) -> bool:
+    if "oauth_client_credentials" in params:
+        return params["oauth_client_credentials"] is True
+    credential_name: Final = params.get("litellm_credential_name")
+    credential: Final = (
+        CredentialAccessor.find_credential(credential_name)
+        if isinstance(credential_name, str) and credential_name
+        else None
+    )
+    return credential is not None and credential.credential_values.get("oauth_client_credentials") is True
 
 
 async def _native_budget_plan(
@@ -702,8 +721,6 @@ async def _get_budget_counters(
     apply_user_budget_to_team_keys: bool = False,
 ) -> list[_BudgetCounter]:
     counters: Final[list[_BudgetCounter]] = []
-
-    counters.extend(counter.for_accounting() for counter in valid_token.budget_scope_counters)
 
     if valid_token.customer_hierarchy is not None:
         for scope in valid_token.customer_hierarchy.scopes:

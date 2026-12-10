@@ -63,6 +63,9 @@ class CostRequest:
     data_residency: str | None
     vertex_location: str | None
     response_api_base: str | None
+    base_model: str | None
+    invoked_model_id: str | None
+    pricing_provider_override: str | None
 
 
 @dataclass(frozen=True, slots=True)

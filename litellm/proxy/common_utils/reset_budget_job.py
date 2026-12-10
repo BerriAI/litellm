@@ -1180,8 +1180,36 @@ class ResetBudgetJob:
             )
         )
 
+    def _next_budget_reset(self, budget: LiteLLM_BudgetTableFull, now: datetime) -> datetime | None:
+        if budget.budget_duration is None:
+            return None
+        try:
+            return compute_budget_reset_at(
+                budget_duration=budget.budget_duration,
+                settings=self.reset_settings,
+                now=now,
+                previous_reset=budget.budget_reset_at,
+            )
+        except (ValueError, OverflowError) as error:
+            verbose_proxy_logger.warning(
+                "Skipping the reset of budget %s, its budget_duration %s has no next reset time: %s",
+                budget.budget_id,
+                budget.budget_duration,
+                error,
+            )
+            return None
+
+    def _next_budget_resets(self, budgets: Sequence[LiteLLM_BudgetTableFull], now: datetime) -> Mapping[str, datetime]:
+        return MappingProxyType(
+            {
+                b.budget_id: reset_at
+                for b in budgets
+                if b.budget_id is not None and (reset_at := self._next_budget_reset(b, now)) is not None
+            }
+        )
+
     async def _collect_budget_cascade(
-        self, budgets_to_reset: Sequence[LiteLLM_BudgetTableFull], now: datetime
+        self, fetched_budgets: Sequence[LiteLLM_BudgetTableFull], now: datetime
     ) -> _BudgetCascade:
         """Resolve every row the tiers still due on the writer gate, before any write.
 
@@ -1189,6 +1217,10 @@ class ResetBudgetJob:
         own schedule via reset_budget_for_litellm_keys(), so sweeping them here
         would reset them twice.
         """
+        next_resets: Final = self._next_budget_resets(fetched_budgets, now)
+        budgets_to_reset: Final = tuple(
+            b for b in fetched_budgets if b.budget_duration is None or b.budget_id in next_resets
+        )
         windows: Final = await self._closing_windows(budgets_to_reset, now)
         budget_ids: Final = tuple(
             b.budget_id for b in budgets_to_reset if b.budget_id is not None and b.budget_id in windows
@@ -1252,17 +1284,12 @@ class ResetBudgetJob:
             is not None
         )
         return _BudgetCascade(
-            budgets=tuple(budgets_to_reset),
+            budgets=tuple(fetched_budgets),
             budget_ids=budget_ids,
             budget_resets=tuple(
                 _BudgetWindowAdvance(
                     budget_id=b.budget_id,
-                    reset_at=compute_budget_reset_at(
-                        budget_duration=b.budget_duration,
-                        settings=self.reset_settings,
-                        now=now,
-                        previous_reset=b.budget_reset_at,
-                    ),
+                    reset_at=next_resets[b.budget_id],
                     expected_reset_at=b.budget_reset_at,
                     duration=b.budget_duration,
                 )

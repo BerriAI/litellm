@@ -927,105 +927,13 @@ class AmazonTitanTextToImageParams(TypedDict, total=False):
     negativeText: str
 
 
-class AmazonNovaCanvasRequestBase(TypedDict, total=False):
-    """
-    Base class for Amazon Nova Canvas API requests
-    """
-
-
-class AmazonNovaCanvasImageGenerationConfig(TypedDict, total=False):
-    """
-    Config for Amazon Nova Canvas Text to Image API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
+class AmazonTitanImageGenerationConfigBody(TypedDict, total=False):
     cfgScale: int
     seed: int
     quality: Literal["standard", "premium"]
     width: int
     height: int
     numberOfImages: int
-
-
-class AmazonNovaCanvasTextToImageParams(TypedDict, total=False):
-    """
-    Params for Amazon Nova Canvas Text to Image API
-    """
-
-    text: str
-    negativeText: str
-    controlStrength: float
-    controlMode: Literal["CANNY_EDIT", "SEGMENTATION"]
-    conditionImage: str
-
-
-class AmazonNovaCanvasTextToImageRequest(AmazonNovaCanvasRequestBase, TypedDict, total=False):
-    """
-    Request for Amazon Nova Canvas Text to Image API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    textToImageParams: AmazonNovaCanvasTextToImageParams
-    taskType: Literal["TEXT_IMAGE"]
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
-
-
-class AmazonNovaCanvasColorGuidedGenerationParams(TypedDict, total=False):
-    """
-    Params for Amazon Nova Canvas Color Guided Generation API
-    """
-
-    colors: list[str]
-    referenceImage: str
-    text: str
-    negativeText: str
-
-
-class AmazonNovaCanvasColorGuidedRequest(AmazonNovaCanvasRequestBase, TypedDict, total=False):
-    """
-    Request for Amazon Nova Canvas Color Guided Generation API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    taskType: Literal["COLOR_GUIDED_GENERATION"]
-    colorGuidedGenerationParams: AmazonNovaCanvasColorGuidedGenerationParams
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
-
-
-class AmazonNovaCanvasTextToImageResponse(TypedDict, total=False):
-    """
-    Response for Amazon Nova Canvas Text to Image API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    images: list[str]
-
-
-class AmazonNovaCanvasInpaintingParams(TypedDict, total=False):
-    """
-    Params for Amazon Nova Canvas Inpainting API
-    """
-
-    text: str
-    maskImage: str
-    inputImage: str
-    negativeText: str
-
-
-class AmazonNovaCanvasInpaintingRequest(AmazonNovaCanvasRequestBase, TypedDict, total=False):
-    """
-    Request for Amazon Nova Canvas Inpainting API
-
-    Ref: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-    """
-
-    taskType: Literal["INPAINTING"]
-    inpaintingParams: AmazonNovaCanvasInpaintingParams
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
 
 
 class AmazonTitanImageGenerationRequestBody(TypedDict, total=False):
@@ -1035,7 +943,7 @@ class AmazonTitanImageGenerationRequestBody(TypedDict, total=False):
 
     taskType: Literal["TEXT_IMAGE", "COLOR_GUIDED_GENERATION", "INPAINTING"]
     textToImageParams: AmazonTitanTextToImageParams
-    imageGenerationConfig: AmazonNovaCanvasImageGenerationConfig
+    imageGenerationConfig: AmazonTitanImageGenerationConfigBody
 
 
 if TYPE_CHECKING:

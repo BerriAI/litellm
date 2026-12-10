@@ -368,10 +368,6 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.bedrock.image_generation.amazon_stability3_transformation",
                     "AmazonStability3Config",
                 ),
-                "AmazonNovaCanvasConfig": (
-                    ".llms.bedrock.image_generation.amazon_nova_canvas_transformation",
-                    "AmazonNovaCanvasConfig",
-                ),
                 "AmazonTitanG1Config": (".llms.bedrock.embed.amazon_titan_g1_transformation", "AmazonTitanG1Config"),
                 "AmazonTitanMultimodalEmbeddingG1Config": (
                     ".llms.bedrock.embed.amazon_titan_multimodal_transformation",
