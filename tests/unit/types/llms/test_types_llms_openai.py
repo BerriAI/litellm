@@ -886,7 +886,10 @@ def test_unknown_openai_types_attribute_raises_attribute_error() -> None:
         "litellm.assistants.main",
         "litellm.assistants.utils",
         "litellm.llms.azure.assistants",
+        "litellm.llms.azure.files.handler",
+        "litellm.llms.azure.responses.transformation",
         "litellm.llms.openai.openai",
+        "litellm.llms.openai.responses.transformation",
     ),
 )
 def test_assistants_sdk_types_stay_importable_from_modules_that_re_exported_them(module_name: str) -> None:

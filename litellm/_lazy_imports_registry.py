@@ -903,5 +903,8 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         "litellm.assistants.main": _OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
         "litellm.llms.openai.openai": _OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
         "litellm.llms.azure.assistants": _OPENAI_ASSISTANTS_SDK_TYPES,
+        "litellm.llms.azure.files.handler": _OPENAI_ASSISTANTS_SDK_TYPES,
+        "litellm.llms.azure.responses.transformation": _OPENAI_ASSISTANTS_SDK_TYPES,
+        "litellm.llms.openai.responses.transformation": _OPENAI_ASSISTANTS_SDK_TYPES,
     }
 )
