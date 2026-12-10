@@ -193,15 +193,7 @@ function describeEscalation(escalated: boolean, keyword: string | undefined, t: 
     : t("logs.detail.routing.escalation.requested");
 }
 
-function DetailField({
-  label,
-  children,
-  className,
-}: {
-  label: string;
-  children: React.ReactNode;
-  className?: string;
-}) {
+function DetailField({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
   return (
     <div className={cn("min-w-0 space-y-0.5", className)}>
       <dt className="text-xs text-muted-foreground">{label}</dt>
@@ -244,11 +236,7 @@ function TimingSummary({ timing }: { timing: RoutingTiming }) {
   return null;
 }
 
-function HeuristicV2ForecastSection({
-  forecast,
-}: {
-  forecast?: RoutingDecision["heuristic_v2_forecast"];
-}) {
+function HeuristicV2ForecastSection({ forecast }: { forecast?: RoutingDecision["heuristic_v2_forecast"] }) {
   const { t } = useTranslation();
   if (!forecast) return null;
 
@@ -468,7 +456,11 @@ function SignalsSection({ decision }: { decision: RoutingDecision }) {
             aria-expanded={showRawSignals}
             className="inline-flex items-center gap-1 rounded-sm text-xs text-muted-foreground transition-colors hover:text-foreground active:text-foreground/80 disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
-            {showRawSignals ? <ChevronDown className="size-3.5" aria-hidden /> : <ChevronRight className="size-3.5" aria-hidden />}
+            {showRawSignals ? (
+              <ChevronDown className="size-3.5" aria-hidden />
+            ) : (
+              <ChevronRight className="size-3.5" aria-hidden />
+            )}
             <span>{t("logs.detail.routing.rawSignals", { count: raw.length })}</span>
           </button>
           {showRawSignals && (

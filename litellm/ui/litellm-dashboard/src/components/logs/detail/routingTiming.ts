@@ -57,8 +57,7 @@ export function resolveRoutingTiming({
 }): RoutingTiming {
   const recordedClassifierMs = finiteNonNegative(decision?.classifier_latency_ms);
   const classifierLatencyMs =
-    recordedClassifierMs ??
-    (isDecisionModelRouting(decision) ? finiteNonNegative(fallbackClassifierDurationMs) : null);
+    recordedClassifierMs ?? (isDecisionModelRouting(decision) ? finiteNonNegative(fallbackClassifierDurationMs) : null);
   const cleanModelMs = finiteNonNegative(modelDurationMs);
   const hasBothDurations = classifierLatencyMs !== null && cleanModelMs !== null;
   const totalDurationMs = hasBothDurations ? classifierLatencyMs + cleanModelMs : null;
@@ -143,7 +142,9 @@ export function sortClassifierProbabilities(probabilities: Record<string, number
   const canonicalLookup = new Map<string, number>(CANONICAL_TIER_ORDER.map((tier, index) => [tier, index]));
   const allCanonical = entries.every(([name]) => canonicalLookup.has(name.toUpperCase()));
   if (allCanonical) {
-    return entries.sort(([a], [b]) => (canonicalLookup.get(a.toUpperCase()) ?? 99) - (canonicalLookup.get(b.toUpperCase()) ?? 99));
+    return entries.sort(
+      ([a], [b]) => (canonicalLookup.get(a.toUpperCase()) ?? 99) - (canonicalLookup.get(b.toUpperCase()) ?? 99),
+    );
   }
   return entries.sort(([, a], [, b]) => b - a);
 }

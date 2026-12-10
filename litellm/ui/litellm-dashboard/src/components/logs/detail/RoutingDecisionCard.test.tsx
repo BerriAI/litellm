@@ -562,12 +562,7 @@ describe("RoutingDecisionCard", () => {
     expect(screen.getByText("5.96 s")).toBeInTheDocument();
 
     const meters = screen.getAllByRole("meter");
-    expect(meters.map((el) => el.getAttribute("aria-label"))).toEqual([
-      "SIMPLE",
-      "MEDIUM",
-      "COMPLEX",
-      "REASONING",
-    ]);
+    expect(meters.map((el) => el.getAttribute("aria-label"))).toEqual(["SIMPLE", "MEDIUM", "COMPLEX", "REASONING"]);
     expect(meters[3]).toHaveAttribute("aria-valuenow", "26.5");
 
     expect(screen.queryByText("laya-classifier:REASONING")).not.toBeInTheDocument();
@@ -594,13 +589,7 @@ describe("RoutingDecisionCard", () => {
   });
 
   it("does not invent decision-model total time on ordinary heuristic routes", () => {
-    render(
-      <RoutingDecisionCard
-        decision={heuristic}
-        modelDurationMs={5961}
-        fallbackClassifierDurationMs={283}
-      />,
-    );
+    render(<RoutingDecisionCard decision={heuristic} modelDurationMs={5961} fallbackClassifierDurationMs={283} />);
 
     expect(screen.queryByText("Total request time")).not.toBeInTheDocument();
   });

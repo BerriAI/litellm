@@ -500,6 +500,31 @@ function BatchResultsSection({ logEntry, metadata }: { logEntry: LogEntry; metad
   );
 }
 
+function TotalDurationItem({ routingTiming }: { routingTiming: RoutingTiming }) {
+  const { t } = useTranslation();
+  const { totalDurationMs, classifierLatencyMs, modelDurationMs } = routingTiming;
+  if (totalDurationMs == null || classifierLatencyMs == null || modelDurationMs == null) {
+    return null;
+  }
+
+  return (
+    <DescriptionItem label={t("logs.detail.metrics.totalDuration")}>
+      <span className="font-medium tabular-nums">
+        {(totalDurationMs / 1000).toFixed(3)}
+        {t("logs.detail.metrics.secondsSuffix")}
+      </span>
+      <span className="ml-1.5 text-xs text-muted-foreground tabular-nums">
+        (
+        {t("logs.detail.metrics.durationBreakdown", {
+          routing: formatRoutingDuration(classifierLatencyMs),
+          model: formatRoutingDuration(modelDurationMs),
+        })}
+        )
+      </span>
+    </DescriptionItem>
+  );
+}
+
 function MetricsSection({
   logEntry,
   metadata,
@@ -568,24 +593,7 @@ function MetricsSection({
               {logEntry.request_duration_ms != null ? (logEntry.request_duration_ms / 1000).toFixed(3) : "-"}
               {t("logs.detail.metrics.secondsSuffix")}
             </DescriptionItem>
-            {routingTiming.totalDurationMs != null &&
-              routingTiming.classifierLatencyMs != null &&
-              routingTiming.modelDurationMs != null && (
-                <DescriptionItem label={t("logs.detail.metrics.totalDuration")}>
-                  <span className="font-medium tabular-nums">
-                    {(routingTiming.totalDurationMs / 1000).toFixed(3)}
-                    {t("logs.detail.metrics.secondsSuffix")}
-                  </span>
-                  <span className="ml-1.5 text-xs text-muted-foreground tabular-nums">
-                    (
-                    {t("logs.detail.metrics.durationBreakdown", {
-                      routing: formatRoutingDuration(routingTiming.classifierLatencyMs),
-                      model: formatRoutingDuration(routingTiming.modelDurationMs),
-                    })}
-                    )
-                  </span>
-                </DescriptionItem>
-              )}
+            <TotalDurationItem routingTiming={routingTiming} />
             {ttftMs != null && ttftMs > 0 && (
               <DescriptionItem label={t("logs.detail.metrics.timeToFirstToken")}>
                 {(ttftMs / 1000).toFixed(3)}

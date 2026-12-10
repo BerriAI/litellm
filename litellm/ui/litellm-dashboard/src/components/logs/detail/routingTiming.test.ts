@@ -150,12 +150,7 @@ describe("sortClassifierProbabilities", () => {
 describe("partitionRoutingSignals", () => {
   it("separates redundant classifier telemetry when structured probabilities are shown", () => {
     const result = partitionRoutingSignals(
-      [
-        "laya-classifier:REASONING",
-        "laya-confidence=0.029000",
-        "tier-probability:COMPLEX=0.282100",
-        "modality:image",
-      ],
+      ["laya-classifier:REASONING", "laya-confidence=0.029000", "tier-probability:COMPLEX=0.282100", "modality:image"],
       {
         cause: "jev_classifier",
         classifier_probabilities: { COMPLEX: 0.2821, REASONING: 0.3392 },
