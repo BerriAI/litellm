@@ -11599,6 +11599,12 @@ def test_fireworks_reported_cost_keeps_a_cost_breakdown_that_sums_to_the_billed_
 _FIREWORKS_SERVED_MODEL: Final = "fireworks_ai/glm-5p3-flash"
 
 
+def _fireworks_responses_api_response_served_by_header() -> ResponsesAPIResponse:
+    response: Final = _fireworks_responses_api_response()
+    response._hidden_params = {"additional_headers": {"llm_provider-x-firerouter-served-model": "glm-5p3-flash"}}
+    return response
+
+
 @pytest.mark.parametrize(
     ("response", "call_type"),
     [
@@ -11610,6 +11616,7 @@ _FIREWORKS_SERVED_MODEL: Final = "fireworks_ai/glm-5p3-flash"
             "acompletion",
         ),
         (_fireworks_responses_api_response().model_copy(update={"model": _FIREWORKS_SERVED_MODEL}), "aresponses"),
+        (_fireworks_responses_api_response_served_by_header(), "aresponses"),
     ],
 )
 def test_fireworks_reported_cost_breakdown_is_split_by_the_served_model_price(response, call_type):

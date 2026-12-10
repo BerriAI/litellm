@@ -83,7 +83,7 @@ from litellm.llms.databricks.cost_calculator import (
 from litellm.llms.deepseek.cost_calculator import (
     cost_per_token as deepseek_cost_per_token,
 )
-from litellm.llms.fireworks_ai.common_utils import get_fireworks_reported_cost
+from litellm.llms.fireworks_ai.common_utils import get_fireworks_reported_cost, get_fireworks_served_model
 from litellm.llms.fireworks_ai.cost_calculator import (
     cost_per_token as fireworks_ai_cost_per_token,
 )
@@ -2535,7 +2535,13 @@ def _fireworks_reported_cost(
     if reported_cost is None:
         return None
     priced_models: Final = tuple(
-        name for name in (getattr(response_object, "model", None), model) if isinstance(name, str)
+        name
+        for name in (
+            get_fireworks_served_model(getattr(response_object, HIDDEN_PARAMS_ATTR, None)),
+            getattr(response_object, "model", None),
+            model,
+        )
+        if isinstance(name, str)
     )
     input_share: Final = next(
         filter(None, (_cost_map_input_share(name, usage, call_type) for name in priced_models)), 0.0
