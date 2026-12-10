@@ -31,47 +31,47 @@ if TYPE_CHECKING:
 PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS: Final = 60
 
 
-_MIGRATION_NUMBER_READER_NAME: Final = "newest_migration_number"
-_MIGRATION_NUMBER: Final = TypeAdapter[int | None](int | None)
-_MIGRATION_NUMBER_READER: Final = TypeAdapter[Callable[[], object]](Callable[[], object])
+_NEWEST_MIGRATION_READER_NAME: Final = "newest_migration_name"
+_NEWEST_MIGRATION: Final = TypeAdapter[str | None](str | None)
+_NEWEST_MIGRATION_READER: Final = TypeAdapter[Callable[[], object]](Callable[[], object])
 
 
-def _shipped_migration_number() -> int | None:
+def _shipped_newest_migration() -> str | None:
     try:
-        migration_numbers: Final = importlib.import_module("litellm_proxy_extras.migration_numbers")
+        newest_migration: Final = importlib.import_module("litellm_proxy_extras.newest_migration")
     except ImportError:
         return None
-    newest: Final = _MIGRATION_NUMBER_READER.validate_python(getattr(migration_numbers, _MIGRATION_NUMBER_READER_NAME))
-    return _MIGRATION_NUMBER.validate_python(newest())
+    newest: Final = _NEWEST_MIGRATION_READER.validate_python(getattr(newest_migration, _NEWEST_MIGRATION_READER_NAME))
+    return _NEWEST_MIGRATION.validate_python(newest())
 
 
-SHIPPED_MIGRATION_NUMBER: Final = _shipped_migration_number()
+SHIPPED_NEWEST_MIGRATION: Final = _shipped_newest_migration()
 
 PROXY_WORKER_LIVENESS_WINDOW_SECONDS: Final = 3 * PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS
 STALE_ROW_RETENTION_SECONDS: Final = 3600
 
 BEAT_SQL: Final = """
 INSERT INTO "LiteLLM_ProxyWorkerHeartbeat" AS mine
-    (worker_id, hostname, last_heartbeat_at, migration_number, migration_number_stable_since)
+    (worker_id, hostname, last_heartbeat_at, newest_migration, newest_migration_stable_since)
 VALUES (
-    $1, $2, NOW(), $3::int,
+    $1, $2, NOW(), $3::text,
     CASE WHEN EXISTS (
         SELECT 1 FROM "LiteLLM_ProxyWorkerHeartbeat" AS other
         WHERE other.last_heartbeat_at > NOW() - make_interval(secs => $4::int)
-            AND other.migration_number IS DISTINCT FROM $3::int
+            AND other.newest_migration IS DISTINCT FROM $3::text
     ) THEN NOW() ELSE COALESCE((
-        SELECT MAX(peer.migration_number_stable_since) FROM "LiteLLM_ProxyWorkerHeartbeat" AS peer
+        SELECT MAX(peer.newest_migration_stable_since) FROM "LiteLLM_ProxyWorkerHeartbeat" AS peer
         WHERE peer.last_heartbeat_at > NOW() - make_interval(secs => $4::int) AND peer.worker_id <> $1
     ), NOW()) END
 )
 ON CONFLICT (worker_id) DO UPDATE SET
     last_heartbeat_at = NOW(),
-    migration_number = EXCLUDED.migration_number,
-    migration_number_stable_since = CASE WHEN EXISTS (
+    newest_migration = EXCLUDED.newest_migration,
+    newest_migration_stable_since = CASE WHEN EXISTS (
         SELECT 1 FROM "LiteLLM_ProxyWorkerHeartbeat" AS other
         WHERE other.last_heartbeat_at > NOW() - make_interval(secs => $4::int)
-            AND other.migration_number IS DISTINCT FROM $3::int
-    ) THEN NOW() ELSE COALESCE(mine.migration_number_stable_since, NOW()) END
+            AND other.newest_migration IS DISTINCT FROM $3::text
+    ) THEN NOW() ELSE COALESCE(mine.newest_migration_stable_since, NOW()) END
 """
 
 PRUNE_SQL: Final = """
@@ -118,7 +118,7 @@ class ProxyWorkerHeartbeat:
                     BEAT_SQL,
                     self.worker_id,
                     self.hostname,
-                    SHIPPED_MIGRATION_NUMBER,
+                    SHIPPED_NEWEST_MIGRATION,
                     PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
                 )
             async with db_span("prune_proxy_worker_heartbeats", "LiteLLM_ProxyWorkerHeartbeat"):

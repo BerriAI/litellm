@@ -262,7 +262,7 @@ def build_bulk_upsert(
 
     ``defaulted_key_columns`` are columns of a wider unique key an older release still
     writes against. They are left to their column default on insert and only named in the
-    conflict target, so the statement arbitrates on that key until its contract step runs."""
+    conflict target, so the statement arbitrates on that key until its destructive migration runs."""
     columns: Final = _insert_columns(table)
     quoted_table: Final = f'"{table.name}"'
     rows: Final = ", ".join(

@@ -4,20 +4,20 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from litellm.proxy.db.deferred_contracts import (
+from litellm.proxy.db.destructive_migrations import (
     APPLIED_SQL,
     CENSUS_SQL,
     DEFAULT_QUIET_SECONDS,
     RECORD_SQL,
     WIDE_TEAM_SPEND_KEY_SQL,
-    DeferredContracts,
-    DeferredMigration,
+    DestructiveMigration,
+    DestructiveMigrationRunner,
     quiet_seconds,
 )
 from litellm.proxy.db.proxy_worker_heartbeat import PROXY_WORKER_LIVENESS_WINDOW_SECONDS
 
-FIRST = DeferredMigration(name="1_drop_old_column", statements=("DROP one", "DROP two"))
-SECOND = DeferredMigration(name="2_drop_old_table", statements=("DROP three",))
+FIRST = DestructiveMigration(name="1_drop_old_column", statements=("DROP one", "DROP two"))
+SECOND = DestructiveMigration(name="2_drop_old_table", statements=("DROP three",))
 SETTLED = {"other_workers": 0, "unsettled_workers": 0, "same_workers": 2}
 
 
@@ -68,15 +68,15 @@ class _Prisma:
 
 @pytest.fixture(autouse=True)
 def _default_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("LITELLM_CONTRACT_QUIET_SECONDS", raising=False)
-    monkeypatch.delenv("LITELLM_DISABLE_AUTOMATIC_CONTRACT_MIGRATIONS", raising=False)
+    monkeypatch.delenv("LITELLM_DESTRUCTIVE_MIGRATION_QUIET_SECONDS", raising=False)
+    monkeypatch.delenv("LITELLM_DISABLE_DESTRUCTIVE_MIGRATIONS", raising=False)
 
 
 @pytest.mark.asyncio
 async def test_a_file_runs_and_is_recorded_once_every_live_worker_has_settled_on_this_version():
     db = _Db()
-    contracts = DeferredContracts(migrations=(FIRST,))
-    await contracts.tick(_Prisma(db))
+    runner = DestructiveMigrationRunner(migrations=(FIRST,))
+    await runner.tick(_Prisma(db))
     assert db.executed == list(FIRST.statements)
     assert db.recorded == [FIRST.name]
 
@@ -84,11 +84,11 @@ async def test_a_file_runs_and_is_recorded_once_every_live_worker_has_settled_on
 @pytest.mark.asyncio
 async def test_files_run_in_order_one_per_tick_and_never_twice():
     db = _Db()
-    contracts = DeferredContracts(migrations=(FIRST, SECOND))
-    await contracts.tick(_Prisma(db))
+    runner = DestructiveMigrationRunner(migrations=(FIRST, SECOND))
+    await runner.tick(_Prisma(db))
     assert db.recorded == [FIRST.name]
-    await contracts.tick(_Prisma(db))
-    await contracts.tick(_Prisma(db))
+    await runner.tick(_Prisma(db))
+    await runner.tick(_Prisma(db))
     assert db.executed == [*FIRST.statements, *SECOND.statements]
     assert db.recorded == [FIRST.name, SECOND.name]
 
@@ -96,7 +96,7 @@ async def test_files_run_in_order_one_per_tick_and_never_twice():
 @pytest.mark.asyncio
 async def test_a_file_another_worker_already_recorded_is_not_run_again():
     db = _Db(recorded=[FIRST.name])
-    await DeferredContracts(migrations=(FIRST, SECOND)).tick(_Prisma(db))
+    await DestructiveMigrationRunner(migrations=(FIRST, SECOND)).tick(_Prisma(db))
     assert db.executed == list(SECOND.statements)
 
 
@@ -112,24 +112,24 @@ async def test_a_file_another_worker_already_recorded_is_not_run_again():
 )
 async def test_a_file_waits_without_opening_a_transaction(census: dict[str, int]):
     db = _Db(census=census)
-    await DeferredContracts(migrations=(FIRST,)).tick(_Prisma(db))
+    await DestructiveMigrationRunner(migrations=(FIRST,)).tick(_Prisma(db))
     assert db.executed == []
     assert db.recorded == []
     assert db.transactions == 0
 
 
 @pytest.mark.asyncio
-async def test_census_uses_the_one_day_default_and_the_liveness_window():
+async def test_census_uses_the_one_hour_default_and_the_liveness_window():
     db = _Db()
-    await DeferredContracts(migrations=(FIRST,)).tick(_Prisma(db))
+    await DestructiveMigrationRunner(migrations=(FIRST,)).tick(_Prisma(db))
     assert db.census_args[1:] == (DEFAULT_QUIET_SECONDS, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
-    assert DEFAULT_QUIET_SECONDS == 24 * 60 * 60
+    assert DEFAULT_QUIET_SECONDS == 60 * 60
 
 
 @pytest.mark.asyncio
 async def test_a_file_is_skipped_when_another_worker_holds_the_lock():
     db = _Db(lock_free=False)
-    await DeferredContracts(migrations=(FIRST,)).tick(_Prisma(db))
+    await DestructiveMigrationRunner(migrations=(FIRST,)).tick(_Prisma(db))
     assert db.executed == []
     assert db.recorded == []
 
@@ -137,30 +137,30 @@ async def test_a_file_is_skipped_when_another_worker_holds_the_lock():
 @pytest.mark.asyncio
 async def test_a_failed_file_is_not_recorded_and_is_retried_once_the_backoff_has_passed():
     db = _Db(fail_statement=FIRST.statements[1])
-    contracts = DeferredContracts(migrations=(FIRST,), retry_after_failure_seconds=0)
-    await contracts.tick(_Prisma(db))
+    runner = DestructiveMigrationRunner(migrations=(FIRST,), retry_after_failure_seconds=0)
+    await runner.tick(_Prisma(db))
     assert db.recorded == []
     db.fail_statement = None
-    await contracts.tick(_Prisma(db))
+    await runner.tick(_Prisma(db))
     assert db.recorded == [FIRST.name]
 
 
 @pytest.mark.asyncio
 async def test_a_failed_file_is_not_run_again_on_the_next_heartbeat():
     db = _Db(fail_statement=FIRST.statements[0])
-    contracts = DeferredContracts(migrations=(FIRST,))
-    await contracts.tick(_Prisma(db))
+    runner = DestructiveMigrationRunner(migrations=(FIRST,))
+    await runner.tick(_Prisma(db))
     db.fail_statement = None
-    await contracts.tick(_Prisma(db))
+    await runner.tick(_Prisma(db))
     assert db.executed == []
     assert db.recorded == []
 
 
 @pytest.mark.asyncio
-async def test_disabling_automatic_contracts_leaves_the_file_unrun(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("LITELLM_DISABLE_AUTOMATIC_CONTRACT_MIGRATIONS", "true")
+async def test_disabling_destructive_migrations_leaves_the_file_unrun(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LITELLM_DISABLE_DESTRUCTIVE_MIGRATIONS", "true")
     db = _Db()
-    await DeferredContracts(migrations=(FIRST,)).tick(_Prisma(db))
+    await DestructiveMigrationRunner(migrations=(FIRST,)).tick(_Prisma(db))
     assert db.executed == []
     assert db.recorded == []
 
@@ -168,47 +168,47 @@ async def test_disabling_automatic_contracts_leaves_the_file_unrun(monkeypatch: 
 @pytest.mark.asyncio
 async def test_worker_stops_querying_once_every_file_is_recorded():
     db = _Db(recorded=[FIRST.name])
-    contracts = DeferredContracts(migrations=(FIRST,))
-    await contracts.tick(_Prisma(db))
-    await contracts.tick(_Prisma(db))
-    await contracts.tick(_Prisma(db))
+    runner = DestructiveMigrationRunner(migrations=(FIRST,))
+    await runner.tick(_Prisma(db))
+    await runner.tick(_Prisma(db))
+    await runner.tick(_Prisma(db))
     assert db.reads == 1
 
 
 @pytest.mark.asyncio
 async def test_a_failed_read_keeps_the_last_known_answer():
     db = _Db(wide_team_spend_key=True)
-    contracts = DeferredContracts(migrations=(FIRST,))
-    await contracts.refresh(_Prisma(db))
+    runner = DestructiveMigrationRunner(migrations=(FIRST,))
+    await runner.refresh(_Prisma(db))
 
     async def broken(sql: str, *args: object) -> list[dict[str, object]]:
         raise RuntimeError("db down")
 
     db.query_raw = broken  # pyright: ignore[reportAttributeAccessIssue]  # simulating an outage on the fake
-    assert await contracts.refresh(_Prisma(db)) == (FIRST,)
-    assert contracts.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ("user_id", "ai_tool")
+    assert await runner.refresh(_Prisma(db)) == (FIRST,)
+    assert runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ("user_id", "ai_tool")
 
 
 def test_quiet_window_cannot_be_shorter_than_the_liveness_window(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("LITELLM_CONTRACT_QUIET_SECONDS", "5")
+    monkeypatch.setenv("LITELLM_DESTRUCTIVE_MIGRATION_QUIET_SECONDS", "5")
     assert quiet_seconds() == PROXY_WORKER_LIVENESS_WINDOW_SECONDS
 
 
 @pytest.mark.asyncio
 async def test_team_spend_upserts_name_the_wide_key_only_while_that_key_is_on_the_table():
-    contracts = DeferredContracts(migrations=(FIRST,))
+    runner = DestructiveMigrationRunner(migrations=(FIRST,))
     db = _Db(wide_team_spend_key=True)
-    await contracts.refresh(_Prisma(db))
-    assert contracts.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ("user_id", "ai_tool")
-    assert contracts.defaulted_key_columns("LiteLLM_DailyUserSpend") == ()
+    await runner.refresh(_Prisma(db))
+    assert runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ("user_id", "ai_tool")
+    assert runner.defaulted_key_columns("LiteLLM_DailyUserSpend") == ()
 
     db.wide_team_spend_key = False
-    await contracts.refresh(_Prisma(db))
-    assert contracts.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
+    await runner.refresh(_Prisma(db))
+    assert runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
 
 
 @pytest.mark.asyncio
 async def test_team_spend_upserts_name_the_narrow_key_on_a_database_that_never_had_the_wide_one():
-    contracts = DeferredContracts(migrations=(FIRST,))
-    await contracts.refresh(_Prisma(_Db()))
-    assert contracts.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
+    runner = DestructiveMigrationRunner(migrations=(FIRST,))
+    await runner.refresh(_Prisma(_Db()))
+    assert runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()

@@ -1421,13 +1421,13 @@ model LiteLLM_ProxyWorkerHeartbeat {
   hostname          String
   started_at        DateTime @default(now())
   last_heartbeat_at DateTime @default(now())
-  migration_number              Int?
-  migration_number_stable_since DateTime?
+  newest_migration              String?
+  newest_migration_stable_since DateTime?
 }
 
-// Deferred migrations that have run on this database. A deferred migration is a SQL file
-// the proxy applies after every live worker has shipped the same newest migration for a day.
-model LiteLLM_DeferredMigration {
+// Destructive migrations that have run on this database. A destructive migration is a SQL file
+// the proxy applies after every live worker has shipped the same newest migration for an hour.
+model LiteLLM_DestructiveMigration {
   migration_name String   @id
   applied_at     DateTime @default(now())
 }

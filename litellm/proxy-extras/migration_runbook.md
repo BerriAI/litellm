@@ -112,34 +112,27 @@ export PATH="/opt/homebrew/opt/postgresql@14/bin:$PATH"
 rm -rf litellm/proxy-extras/litellm_proxy_extras/migrations/[empty_dir]
 ```
 
-## Migration Numbers
+## Destructive Migrations
 
-Every migration, including a deferred one, has one line in `litellm_proxy_extras/migration_numbers.txt`, written as `<number> <migration directory name>`. When you add a migration, append one line at the end of that file with the next number. Never insert a line in the middle, and never renumber an existing line.
+A normal migration runs at startup, while pods of the previous release are still serving. That is safe for a change that only adds things. A change that removes or tightens something the previous release still uses (dropping a column, a table or an index, or swapping a unique key) breaks those pods if it runs at startup. Write that change as a destructive migration.
 
-Each proxy worker reports the highest number its build ships, and a deferred migration runs only after every live worker has reported the same number for a day. Two branches that each add a migration both append at the end of the file, so the second one to merge gets a git conflict. Resolve it by keeping the other branch's line and giving yours the next number. A backport to a release branch keeps the number the migration has on the default branch.
-
-A build that ships a migration with no line in the file reports no number, so no deferred migration runs while it is live.
-
-## Deferred Migrations
-
-A normal migration runs at startup, while pods of the previous release are still serving. That is safe for a change that only adds things. A change that removes or tightens something the previous release still uses (dropping a column, a table or an index, or swapping a unique key) breaks those pods if it runs at startup. Write that change as a deferred migration.
-
-To write one, add a SQL file at `litellm_proxy_extras/deferred_migrations/<timestamp>_<name>/migration.sql`. It is plain SQL in the same layout as a normal migration, and it needs no Python. Then append one line for it to `migration_numbers.txt` with the next number, the same as for a normal migration. That line is what makes the release report a number the previous release does not, so the file waits for those pods even when the release adds no other migration.
+To write one, add a SQL file at `litellm_proxy_extras/destructive_migrations/<timestamp>_<name>/migration.sql`. It is plain SQL in the same layout as a normal migration, and it needs no Python. Name the folder with the current UTC time as `YYYYMMDDHHMMSS`, later than every existing migration and destructive migration. Each worker reports the newest folder name its build ships, picked by that date, so the new file is what makes this release differ from the previous one.
 
 ```sql
--- litellm_proxy_extras/deferred_migrations/20270101000000_drop_old_column/migration.sql
+-- litellm_proxy_extras/destructive_migrations/20270101000000_drop_old_column/migration.sql
 ALTER TABLE "LiteLLM_Example" DROP COLUMN IF EXISTS "old_column";
 ```
 
-The proxy runs the file once, after every live worker has reported the same migration number for a day, and records its name in `LiteLLM_DeferredMigration`. Files run in name order, one at a time, in one transaction each, under a lock so only one worker runs it. A file that fails is rolled back, is not recorded and is retried an hour later.
+The proxy runs the file once, after every live worker has reported the same newest migration for an hour, and records its name in `LiteLLM_DestructiveMigration`. Files run in name order, one at a time, in one transaction each, under a lock so only one worker runs it. A file that fails is rolled back, is not recorded and is retried an hour later.
 
 Rules for the file:
 
 - It runs on every database, including new installs and ones upgraded from any older release, so guard each statement with `IF EXISTS` or `IF NOT EXISTS`
 - Keep to catalog-only statements such as `DROP COLUMN`, `DROP TABLE` and `DROP INDEX`. Anything that rewrites or scans a table holds its lock for as long as that takes, so measure it on a large table first
 - Do not use `CREATE INDEX CONCURRENTLY` or anything else that cannot run inside a transaction
+- Never backport a destructive migration to a release branch. Workers tell builds apart by the newest folder date, and a backported file would carry a date newer than migrations that branch does not have
 - Never edit or rename a file after it has shipped, because databases that already ran it will not run it again
-- The release that ships the file must still read and write correctly before it runs, since that is the state for at least a day after the upgrade
+- The release that ships the file must still read and write correctly before it runs, since that is the state for at least an hour after the upgrade
 - Leave the dropped column or table out of `schema.prisma` in the same release, and add what the release needs in a normal migration
 
 ## Rules

@@ -9,7 +9,7 @@ from litellm.proxy.db.proxy_worker_heartbeat import (
     DEREGISTER_SQL,
     PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
     PRUNE_SQL,
-    SHIPPED_MIGRATION_NUMBER,
+    SHIPPED_NEWEST_MIGRATION,
     STALE_ROW_RETENTION_SECONDS,
     ProxyWorkerHeartbeat,
     count_live_proxy_workers,
@@ -35,7 +35,7 @@ async def test_beat_upserts_own_row_then_prunes_stale_rows():
         BEAT_SQL,
         "worker-1",
         heartbeat.hostname,
-        SHIPPED_MIGRATION_NUMBER,
+        SHIPPED_NEWEST_MIGRATION,
         PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
     )
     assert calls[1].args == (PRUNE_SQL, STALE_ROW_RETENTION_SECONDS)

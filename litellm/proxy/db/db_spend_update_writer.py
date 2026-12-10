@@ -81,7 +81,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
     WindowSpendUpdateQueue,
 )
-from litellm.proxy.db.deferred_contracts import deferred_contracts, is_conflict_key_mismatch
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_failure_is_requeue_safe
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, utc_date_from_start_time
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
@@ -3304,7 +3304,7 @@ class DBSpendUpdateWriter:
                             return
 
                         table = DAILY_SPEND_TABLES[entity_type]
-                        defaulted_key_columns = deferred_contracts.defaulted_key_columns(table.name)
+                        defaulted_key_columns = destructive_migration_runner.defaulted_key_columns(table.name)
                         try:
                             # One statement per batch rather than per key: the same rows are
                             # aggregated, but concurrent writers no longer hold a batch's worth
@@ -3323,8 +3323,8 @@ class DBSpendUpdateWriter:
                             _mark_daily_spend_commit_finished()
                         except Exception as batch_error:
                             if is_conflict_key_mismatch(batch_error):
-                                _ = await deferred_contracts.refresh(prisma_client)
-                                if defaulted_key_columns != deferred_contracts.defaulted_key_columns(table.name):
+                                _ = await destructive_migration_runner.refresh(prisma_client)
+                                if defaulted_key_columns != destructive_migration_runner.defaulted_key_columns(table.name):
                                     continue
                             if db_write_failure_is_requeue_safe(batch_error):
                                 spend_log_error(
