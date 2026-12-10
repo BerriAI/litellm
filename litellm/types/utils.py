@@ -252,31 +252,6 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     reasoning_contexts: ReadOnly[Sequence[str] | None]
     default_reasoning_effort: ReadOnly[Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None]
     supports_output_config: bool | None
-    supports_all_json_schema_keywords: ReadOnly[bool | None]
-    supports_bedrock_chat_completions_minimal_reasoning_effort: ReadOnly[bool | None]
-    supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
-    supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
-    supports_bedrock_invoke_messages: ReadOnly[bool | None]
-    supports_bedrock_invoke_prompt: ReadOnly[bool | None]
-    supports_bedrock_runtime_chat_completions_inline_reasoning: ReadOnly[bool | None]
-    supports_bedrock_runtime_chat_completions_response_format: ReadOnly[bool | None]
-    supports_bedrock_runtime_chat_completions_tools_with_reasoning: ReadOnly[bool | None]
-    supports_bedrock_tool_cache_point: ReadOnly[bool | None]
-    supports_continuous_language_detection: ReadOnly[bool | None]
-    supports_fast_mode: ReadOnly[bool | None]
-    supports_forced_tool_use: ReadOnly[bool | None]
-    supports_image_input: ReadOnly[bool | None]
-    supports_logit_bias: ReadOnly[bool | None]
-    supports_logprobs: ReadOnly[bool | None]
-    supports_multimodal: ReadOnly[bool | None]
-    supports_parallel_tool_use_config: ReadOnly[bool | None]
-    supports_search_tools_with_functions: ReadOnly[bool | None]
-    supports_speed: ReadOnly[bool | None]
-    supports_stop_sequences: ReadOnly[bool | None]
-    supports_tool_schema_defs: ReadOnly[bool | None]
-    supported_modalities: ReadOnly[Sequence[str] | None]
-    supported_output_modalities: ReadOnly[Sequence[str] | None]
-    supported_regions: ReadOnly[Sequence[str] | None]
     supports_image_size: bool | None
     supports_anthropic_thinking_payload: ReadOnly[bool | None]
     supports_anthropic_compaction: ReadOnly[bool | None]
@@ -4490,6 +4465,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "supports_regex_lookaround",
         "supports_assistant_prefill",
+        "supports_sampling_params",
         "supports_bedrock_native_structured_output",
         "supports_bedrock_native_structured_output_by_default",
         "supports_per_turn_control",

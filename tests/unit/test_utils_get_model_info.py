@@ -645,19 +645,23 @@ def test_get_model_info_returns_every_capability_key_the_cost_map_sets(monkeypat
     local_cost_map: Final = litellm.get_model_cost_map(url="")
     monkeypatch.setattr(litellm, "model_cost", local_cost_map)
     publish(local_cost_map)
-    first_row_per_capability: dict[str, tuple[str, object]] = {}
-    for model, entry in local_cost_map.items():
-        if model == "sample_spec":
-            continue
-        for field, value in entry.items():
-            if field.startswith(("supports_", "supported_")) and field not in _DERIVED_CAPABILITY_KEYS:
-                first_row_per_capability.setdefault(field, (model, value))
-
-    dropped: dict[str, tuple[str, object, object]] = {}
-    for field, (model, expected) in first_row_per_capability.items():
-        info = get_model_info(model, custom_llm_provider=local_cost_map[model]["litellm_provider"])
-        returned = info.get(field, "<missing>")
-        if returned != expected:
-            dropped[field] = (model, expected, returned)
+    first_row_per_capability: Final = {
+        field: (model, value)
+        for model, entry in reversed(tuple(local_cost_map.items()))
+        if model != "sample_spec"
+        for field, value in entry.items()
+        if field.startswith(("supports_", "supported_")) and field not in _DERIVED_CAPABILITY_KEYS
+    }
+    returned_per_capability: Final = {
+        field: (
+            model,
+            expected,
+            get_model_info(model, custom_llm_provider=local_cost_map[model]["litellm_provider"]).get(
+                field, "<missing>"
+            ),
+        )
+        for field, (model, expected) in first_row_per_capability.items()
+    }
+    dropped: Final = {field: row for field, row in returned_per_capability.items() if row[1] != row[2]}
 
     assert dropped == {}, f"get_model_info drops or changes these cost-map keys (model, cost map, returned): {dropped}"
