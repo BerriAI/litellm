@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import time
 from typing import Final
 
 import pytest
@@ -280,3 +281,23 @@ def test_a_gauge_expired_by_the_default_ttl_frees_its_series_slot(
     logger, _ = pushing_logger(mode)
 
     assert logger._series_limits.ttl_seconds == slot_ttl
+
+
+def test_a_counter_idle_past_the_gauge_ttl_is_still_pushed(monkeypatch, pushing_logger) -> None:
+    """A pushed-only counter series lives one push window, so the TTL that expires idle gauges must not drop a
+    count that has not been pushed yet."""
+    from litellm.integrations.prometheus_helpers import bounded_prometheus_series_tracker
+
+    monkeypatch.setattr(litellm, "prometheus_metrics_max_series_per_metric", 5)
+    monkeypatch.setattr(litellm, "prometheus_metrics_ttl_seconds", None)
+    logger, exporter = pushing_logger("otlp")
+    assert logger.otlp_metrics_pusher is not None
+    name: Final = "litellm_proxy_total_requests_metric"
+    started: Final = time.monotonic()
+
+    logger.litellm_proxy_total_requests_metric.labels(**_label_values(logger, name, hashed_api_key="a")).inc()
+    monkeypatch.setattr(bounded_prometheus_series_tracker.time, "monotonic", lambda: started + 7200.0)
+    logger.litellm_proxy_total_requests_metric.labels(**_label_values(logger, name, hashed_api_key="b")).inc()
+    logger.otlp_metrics_pusher.push()
+
+    assert sorted(attributes["hashed_api_key"] for attributes, _ in _points(exporter.pushes[0], name)) == ["a", "b"]

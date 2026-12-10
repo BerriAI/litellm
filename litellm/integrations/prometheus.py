@@ -808,9 +808,13 @@ class PrometheusLogger(CustomLogger):
                     else DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS
                 )
                 _pushed: Final = pushed_metric_classes(_push_store, keeps_prometheus=_keeps_prometheus)
-                self._counter_factory = self._create_metric_factory(_pushed.counter)
+                # A pushed-only counter or histogram series lasts one push window, so no TTL may drop it unsent
+                _windowed_limits: Final = (
+                    self._series_limits if _keeps_prometheus else replace(self._series_limits, ttl_seconds=None)
+                )
+                self._counter_factory = self._create_metric_factory(_pushed.counter, limits=_windowed_limits)
                 self._gauge_factory = self._create_metric_factory(_pushed.gauge, shares_overflow_series=False)
-                self._histogram_factory = self._create_metric_factory(_pushed.histogram)
+                self._histogram_factory = self._create_metric_factory(_pushed.histogram, limits=_windowed_limits)
                 if not _keeps_prometheus and isinstance(self._series_cap_tracker, BoundedPrometheusSeriesTracker):
                     # Every push empties the counters and histograms, so the series cap counts one push window
                     _windowed_tracker: Final = self._series_cap_tracker
@@ -1744,9 +1748,13 @@ class PrometheusLogger(CustomLogger):
             await asyncio.to_thread(self.otlp_metrics_pusher.stop)
 
     def _create_metric_factory(
-        self, metric_class: Callable[..., _MetricT], shares_overflow_series: bool = True
+        self,
+        metric_class: Callable[..., _MetricT],
+        shares_overflow_series: bool = True,
+        limits: PrometheusSeriesLimits | None = None,
     ) -> Callable[..., NoOpMetric | _MetricT | _LabeledMetric[_MetricT]]:
         """Create a factory function that returns either a real metric or a no-op metric"""
+        series_limits: Final = self._series_limits if limits is None else limits
 
         def factory(*args: object, **kwargs) -> NoOpMetric | _MetricT | _LabeledMetric[_MetricT]:
             # Extract metric name from the first argument or 'name' keyword argument
@@ -1757,7 +1765,7 @@ class PrometheusLogger(CustomLogger):
 
             original_labelnames: Final = tuple(kwargs.get("labelnames") or ())
             kept: Final = tuple(name for name in original_labelnames if name not in self.exclude_labels)
-            if not original_labelnames or (kept == original_labelnames and not self._series_limits.enabled):
+            if not original_labelnames or (kept == original_labelnames and not series_limits.enabled):
                 return metric_class(*args, **kwargs)
 
             return _LabeledMetric(
@@ -1766,7 +1774,7 @@ class PrometheusLogger(CustomLogger):
                 original_labelnames=original_labelnames,
                 excluded_labels=self.exclude_labels,
                 tracker=self._series_cap_tracker,
-                limits=self._series_limits,
+                limits=series_limits,
                 shares_overflow_series=shares_overflow_series,
             )
 
