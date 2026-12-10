@@ -1186,7 +1186,7 @@ async def test_deferred_one_hour_point_promotes_only_an_earlier_injected_positio
         if case in ("string", "last")
         else [{**block, "cache_control": short} if case == "client" else block]
     )
-    body = await _bridged_body(
+    body: Final = await _bridged_body(
         AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200)),
         points=[{"location": "message", "index": -1 if case == "last" else 0}, {**_USER_POINT, "control": one_hour}],
         input=[
@@ -1284,9 +1284,9 @@ async def test_tool_role_point_inherits_ttl_from_the_reminder_between_tool_outpu
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content_type", ["input_text", "output_text"])
 async def test_positional_point_on_system_reminder_inherits_later_user_ttl(content_type):
-    one_hour = {"type": "ephemeral", "ttl": "1h"}
-    mock_post = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
-    body = await _bridged_body(
+    one_hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    mock_post: Final = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
+    body: Final = await _bridged_body(
         mock_post,
         points=[{"location": "message", "index": 1}],
         input=[
@@ -1305,9 +1305,9 @@ async def test_positional_point_on_system_reminder_inherits_later_user_ttl(conte
 
 @pytest.mark.asyncio
 async def test_positional_point_inherits_the_ttl_of_a_later_input_image_the_bridge_keeps():
-    one_hour = {"type": "ephemeral", "ttl": "1h"}
-    mock_post = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
-    body = await _bridged_body(
+    one_hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    mock_post: Final = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
+    body: Final = await _bridged_body(
         mock_post,
         points=[{"location": "message", "index": 0}],
         input=[
@@ -1336,9 +1336,9 @@ async def test_positional_point_inherits_the_ttl_of_a_later_input_image_the_brid
 @pytest.mark.asyncio
 @pytest.mark.parametrize("index", [0, 1])
 async def test_positional_point_inherits_a_later_tool_output_ttl_but_not_an_earlier_one(index):
-    one_hour = {"type": "ephemeral", "ttl": "1h"}
-    mock_post = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
-    body = await _bridged_body(
+    one_hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    mock_post: Final = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
+    body: Final = await _bridged_body(
         mock_post,
         points=[{"location": "message", "index": index}],
         input=[
@@ -1358,7 +1358,7 @@ async def test_positional_point_inherits_a_later_tool_output_ttl_but_not_an_earl
             {"role": "user", "content": "What should I wear?"},
         ],
     )
-    first = body["messages"][0]["content"][0]
+    first: Final = body["messages"][0]["content"][0]
     result, last = body["messages"][2]["content"]
     assert result["type"] == "tool_result"
     assert result["cache_control"] == one_hour

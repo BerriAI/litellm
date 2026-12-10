@@ -3288,8 +3288,8 @@ class TestConfiguredInjectionPointsSurviveClientMarks:
 
     @pytest.mark.parametrize("ttl", ["1h", "5m"])
     def test_tool_result_inherits_ttl_from_system_reminder_moved_behind_it(self, ttl) -> None:
-        reminder_control = {"type": "ephemeral", "ttl": ttl}
-        messages = self._chat(
+        reminder_control: Final = {"type": "ephemeral", "ttl": ttl}
+        messages: Final = self._chat(
             {"cache_control_injection_points": [{"location": "message", "index": 3}]},
             [
                 {"role": "user", "content": "Check the weather."},
@@ -3310,7 +3310,7 @@ class TestConfiguredInjectionPointsSurviveClientMarks:
                 {"role": "tool", "tool_call_id": "call_weather", "content": "Sunny."},
             ],
         )
-        body = AnthropicConfig().transform_request(
+        body: Final = AnthropicConfig().transform_request(
             model="claude-sonnet-4-5", messages=messages, optional_params={}, litellm_params={}, headers={}
         )
         result, _, reminder = body["messages"][2]["content"]

@@ -416,7 +416,7 @@ def test_flagged_placement_keeps_a_system_before_a_tool_search_use_the_caller_an
 
 @pytest.mark.parametrize("result_field", ["web_search_results", "tool_results"])
 def test_flagged_placement_checks_each_replayed_tool_result_once(result_field):
-    reads = []
+    reads: Final = []
 
     class CountedResult(dict):
         def get(self, key, default=None):
@@ -424,11 +424,11 @@ def test_flagged_placement_checks_each_replayed_tool_result_once(result_field):
                 reads.append(key)
             return super().get(key, default)
 
-    tool_calls = [{**_TOOL_SEARCH_USE, "id": f"srvtoolu_{index}"} for index in range(8)]
-    results = [CountedResult(tool_use_id="srvtoolu_other") for _ in tool_calls]
+    tool_calls: Final = [{**_TOOL_SEARCH_USE, "id": f"srvtoolu_{index}"} for index in range(8)]
+    results: Final = [CountedResult(tool_use_id="srvtoolu_other") for _ in tool_calls]
     results.append(CountedResult(tool_use_id=tool_calls[-1]["id"]))
 
-    placed = place_mid_conversation_system(
+    placed: Final = place_mid_conversation_system(
         [
             {"role": "user", "content": "q1"},
             {"role": "system", "content": "reminder"},
