@@ -44,6 +44,7 @@ class ManagedFleetKey(BaseModel, frozen=True):
     fleet_key_id: FleetKeyId
     key_alias: str
     revision: str
+    deleted: bool = False
 
 
 class FleetKeySummary(ManagedFleetKey, frozen=True):
@@ -61,7 +62,7 @@ class KeyDataplaneStatus(BaseModel, frozen=True):
     applied_revision: str | None
     attempted_revision: str | None
     last_error: str | None
-    state: Literal["pending", "unreachable", "applied", "drifted", "error"]
+    state: Literal["pending", "unreachable", "applied", "drifted", "error", "deleted"]
 
 
 class FleetKeyStatus(ManagedFleetKey, frozen=True):
@@ -70,3 +71,7 @@ class FleetKeyStatus(ManagedFleetKey, frozen=True):
 
 class RegionalFleetKey(FleetKeyLimits):
     key_id: str
+
+
+class RegionalFleetKeySelector(BaseModel, frozen=True):
+    key_id: str = Field(min_length=1)

@@ -1,7 +1,7 @@
 from typing import Final
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select, true
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from litellm.proxy.control_plane.store.fleet import FleetTable
@@ -28,6 +28,7 @@ class MappedTeam(TeamMapping, ManagedFleetTeam):
     last_error: str | None
     unreachable: bool
     updated_by: str
+    retired: bool
 
     @property
     def fleet_id(self) -> str:
@@ -36,10 +37,6 @@ class MappedTeam(TeamMapping, ManagedFleetTeam):
     @property
     def name(self) -> str:
         return self.team_alias
-
-    @property
-    def managed(self) -> bool:
-        return True
 
 
 TABLE: Final = FleetTable(
@@ -53,6 +50,7 @@ TABLE: Final = FleetTable(
         teams.c.desired,
         teams.c.revision,
         teams.c.updated_by,
+        teams.c.deleted,
         mappings.c.dataplane_id,
         mappings.c.dataplane_url,
         mappings.c.team_id,
@@ -60,9 +58,9 @@ TABLE: Final = FleetTable(
         mappings.c.attempted_revision,
         mappings.c.last_error,
         mappings.c.unreachable,
+        mappings.c.retired,
     ).select_from(teams.join(mappings)),
     parse=MappedTeam.model_validate,
-    managed=true(),
 )
 
 

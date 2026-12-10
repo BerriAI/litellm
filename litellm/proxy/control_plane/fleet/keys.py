@@ -12,13 +12,14 @@ from litellm.proxy.control_plane.common.fanout import Failure, Fanout
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, RetryPolicy
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
 from litellm.proxy.control_plane.fleet.access import pinned_destination, resolve_target
-from litellm.proxy.control_plane.fleet.key_dataplanes import differences, read_key, write_key
+from litellm.proxy.control_plane.fleet.key_dataplanes import delete_key, differences, read_key, write_key
 from litellm.proxy.control_plane.fleet.kind import AuditEntry, Conflict
-from litellm.proxy.control_plane.fleet.managed import FleetService, Observation, Observed, managed_ids, progress
+from litellm.proxy.control_plane.fleet.managed import FleetService, Observation, Observed, progress, target_ids
 from litellm.proxy.control_plane.store import fleet_keys
 from litellm.proxy.control_plane.store.fleet import FleetTable
 from litellm.proxy.control_plane.store.fleet_keys import KeyTarget, MappedKey
 from litellm.proxy.control_plane.store.runtime import RuntimeConfig
+from litellm.types.proxy.control_plane.fleet import FleetRelease, FleetReleased
 from litellm.types.proxy.control_plane.fleet_keys import (
     FleetKeyAdoption,
     FleetKeyDetail,
@@ -110,11 +111,21 @@ class KeyKind:
             return None
         return AuditEntry("POST", "/key/update", f"Fleet key revision {target.revision}.")
 
+    async def delete(self, client: DataplaneClient, dataplane: Dataplane, target: MappedKey) -> Failure | None:
+        return await delete_key(client, dataplane, target.key_id)
+
+    def deletion(self, target: MappedKey, outcome: Failure | None) -> AuditEntry:
+        return AuditEntry("POST", "/key/fleet/delete", f"Fleet key revision {target.revision} deleted.")
+
 
 def _summary(linked: tuple[MappedKey, ...]) -> FleetKeySummary:
     key: Final = linked[0]
     return FleetKeySummary(
-        fleet_key_id=key.fleet_key_id, key_alias=key.key_alias, revision=key.revision, dataplanes=managed_ids(linked)
+        fleet_key_id=key.fleet_key_id,
+        key_alias=key.key_alias,
+        revision=key.revision,
+        deleted=key.deleted,
+        dataplanes=target_ids(linked),
     )
 
 
@@ -153,17 +164,27 @@ class FleetKeys:
     async def put(self, key_id: str, data: FleetKeyPut, principal: Principal) -> ManagedFleetKey:
         desired: Final = FleetKeyLimits.model_validate(data.model_dump(exclude={"dataplanes"}, exclude_unset=True))
         async with self.service.revise(key_id, data.dataplanes, principal) as revising:
-            adopted: Final = {target.dataplane_id for target in revising.linked}
+            adopted: Final = {target.dataplane_id: target for target in revising.linked}
             self.service.reject(
                 Conflict(target_id, "No key was adopted for this dataplane.")
+                if target_id not in adopted
+                else Conflict(target_id, "The regional key was deleted. Release this dataplane and adopt it again.")
                 for target_id in data.dataplanes
                 if target_id not in adopted
+                or (adopted[target_id].retired and adopted[target_id].applied_revision == revising.linked[0].revision)
             )
             revision: Final = await self.service.commit(key_id, principal)
             await fleet_keys.set_desired(
                 revising.transaction.connection, key_id, desired, revision, principal.subject, data.dataplanes
             )
         return ManagedFleetKey(fleet_key_id=key_id, key_alias=revising.linked[0].key_alias, revision=revision)
+
+    async def delete(self, key_id: str, principal: Principal) -> FleetKeyStatus:
+        await self.service.delete(key_id, principal)
+        return await self.status(key_id, principal)
+
+    async def release(self, key_id: str, data: FleetRelease, principal: Principal) -> FleetReleased:
+        return FleetReleased(remaining=await self.service.release(key_id, data.dataplanes, principal))
 
     async def list_managed(self, principal: Principal) -> tuple[FleetKeySummary, ...]:
         return tuple(map(_summary, await self.service.list_managed(principal)))
@@ -175,6 +196,7 @@ class FleetKeys:
             fleet_key_id=summary.fleet_key_id,
             key_alias=summary.key_alias,
             revision=summary.revision,
+            deleted=summary.deleted,
             dataplanes=summary.dataplanes,
             adopted_dataplanes=tuple(
                 target.dataplane_id for target in linked if principal.dataplanes.allows(target.dataplane_id)
@@ -189,5 +211,6 @@ class FleetKeys:
             fleet_key_id=key.fleet_key_id,
             key_alias=key.key_alias,
             revision=key.revision,
+            deleted=key.deleted,
             dataplanes=tuple(_dataplane_status(target, observation) for target, observation in observations),
         )

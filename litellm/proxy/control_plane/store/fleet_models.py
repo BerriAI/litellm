@@ -29,7 +29,8 @@ class MappedModel(ModelTarget, frozen=True):
     revision: str
     desired: FleetModelConfig | None
     updated_by: str
-    managed: bool
+    deleted: bool
+    retired: bool
     applied_revision: str | None
     attempted_revision: str | None
     last_error: str | None
@@ -55,10 +56,10 @@ TABLE: Final = FleetTable(
         models.c.revision,
         models.c.desired,
         models.c.updated_by,
+        models.c.deleted,
         *(column for column in targets.c if column.key != "fleet_model_id"),
     ).select_from(models.join(targets)),
     parse=MappedModel.model_validate,
-    managed=targets.c.managed.is_(True),
     reset={"ownership_marker": None},
 )
 
@@ -84,7 +85,7 @@ async def save(
     await connection.execute(
         targets.update()
         .where(targets.c.fleet_model_id == model_id)
-        .values(managed=targets.c.dataplane_id.in_(tuple(target.dataplane_id for target in selected)))
+        .values(retired=targets.c.dataplane_id.not_in(tuple(target.dataplane_id for target in selected)))
     )
     for target in selected:
         await connection.execute(

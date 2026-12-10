@@ -12,12 +12,13 @@ from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, Retry
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
 from litellm.proxy.control_plane.fleet.access import pinned_destination, resolve_target
 from litellm.proxy.control_plane.fleet.kind import AuditEntry, Conflict
-from litellm.proxy.control_plane.fleet.managed import FleetService, Observation, Observed, managed_ids, progress
-from litellm.proxy.control_plane.fleet.model_dataplanes import apply_model, compare, lookup_model
+from litellm.proxy.control_plane.fleet.managed import FleetService, Observation, Observed, progress, target_ids
+from litellm.proxy.control_plane.fleet.model_dataplanes import apply_model, compare, delete_model, lookup_model
 from litellm.proxy.control_plane.store import fleet_models
 from litellm.proxy.control_plane.store.fleet import FleetTable
 from litellm.proxy.control_plane.store.fleet_models import MappedModel, ModelTarget
 from litellm.proxy.control_plane.store.runtime import RuntimeConfig
+from litellm.types.proxy.control_plane.fleet import FleetRelease, FleetReleased
 from litellm.types.proxy.control_plane.fleet_models import (
     FleetModelAdoption,
     FleetModelConfig,
@@ -105,6 +106,12 @@ class ModelKind:
             f"Fleet model revision {target.revision}.",
         )
 
+    async def delete(self, client: DataplaneClient, dataplane: Dataplane, target: MappedModel) -> Failure | None:
+        return await delete_model(client, dataplane, target.model_id, target.ownership_marker)
+
+    def deletion(self, target: MappedModel, outcome: Failure | None) -> AuditEntry:
+        return AuditEntry("POST", "/model/delete", f"Fleet model revision {target.revision} deleted.")
+
 
 def _summary(linked: tuple[MappedModel, ...]) -> FleetModelSummary:
     model: Final = linked[0]
@@ -114,7 +121,8 @@ def _summary(linked: tuple[MappedModel, ...]) -> FleetModelSummary:
         revision=model.revision,
         tpm=model.desired.tpm if model.desired is not None else None,
         rpm=model.desired.rpm if model.desired is not None else None,
-        dataplanes=managed_ids(linked),
+        deleted=model.deleted,
+        dataplanes=target_ids(linked),
     )
 
 
@@ -212,6 +220,13 @@ class FleetModels:
             adopted.current.desired if adopted.current is not None else None,
         )
 
+    async def delete(self, model_id: str, principal: Principal) -> FleetModelStatus:
+        await self.service.delete(model_id, principal)
+        return await self.status(model_id, principal)
+
+    async def release(self, model_id: str, data: FleetRelease, principal: Principal) -> FleetReleased:
+        return FleetReleased(remaining=await self.service.release(model_id, data.dataplanes, principal))
+
     async def list_managed(self, principal: Principal) -> tuple[FleetModelSummary, ...]:
         return tuple(map(_summary, await self.service.list_managed(principal)))
 
@@ -224,6 +239,7 @@ class FleetModels:
             revision=summary.revision,
             tpm=summary.tpm,
             rpm=summary.rpm,
+            deleted=summary.deleted,
             dataplanes=summary.dataplanes,
             desired=linked[0].desired,
         )
@@ -237,5 +253,6 @@ class FleetModels:
             revision=model.revision,
             tpm=model.desired.tpm if model.desired is not None else None,
             rpm=model.desired.rpm if model.desired is not None else None,
+            deleted=model.deleted,
             dataplanes=tuple(_status(target, _observed(observation)) for target, observation in observations),
         )

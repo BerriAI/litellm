@@ -136,3 +136,17 @@ async def apply_model(
         },
     )
     return None if isinstance(updated, DataplaneReply) and 200 <= updated.status < 300 else regional_failure(updated)
+
+
+async def delete_model(
+    client: DataplaneClient, dataplane: Dataplane, model_id: str, ownership_marker: str | None
+) -> Failure | None:
+    comparison: Final = await compare(client, dataplane, model_id, None, ownership_marker=ownership_marker)
+    if isinstance(comparison, Failure):
+        return comparison
+    if not comparison.exists:
+        return None
+    if ownership_marker is not None and not comparison.ownership_matches:
+        return Failure("The generated deployment ID is in use by another deployment.")
+    deleted: Final = await client.post(dataplane, "/model/delete", SERVICE_CALLER, {"id": model_id})
+    return None if isinstance(deleted, DataplaneReply) and 200 <= deleted.status < 300 else regional_failure(deleted)

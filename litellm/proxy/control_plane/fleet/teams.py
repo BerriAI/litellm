@@ -15,12 +15,14 @@ from litellm.proxy.control_plane.dataplanes.registry import Dataplane, Dataplane
 from litellm.proxy.control_plane.fleet.access import is_unreachable, pinned_destination
 from litellm.proxy.control_plane.fleet.kind import AuditEntry, Conflict
 from litellm.proxy.control_plane.fleet.managed import FleetService, Observation, Observed
-from litellm.proxy.control_plane.fleet.team_dataplanes import differences, lookup_alias, write_budget
+from litellm.proxy.control_plane.fleet.team_dataplanes import delete_team, differences, lookup_alias, write_budget
 from litellm.proxy.control_plane.store import fleet_teams
 from litellm.proxy.control_plane.store.fleet import FleetTable
 from litellm.proxy.control_plane.store.fleet_teams import MappedTeam, TeamMapping
 from litellm.proxy.control_plane.store.runtime import RuntimeConfig
 from litellm.types.proxy.control_plane.fleet import (
+    FleetRelease,
+    FleetReleased,
     FleetTeamAdoption,
     FleetTeamAdoptionConflict,
     FleetTeamAdoptionProblem,
@@ -98,9 +100,20 @@ class TeamKind:
             + (outcome.reason if outcome is not None else "budget applied or already matched"),
         )
 
+    async def delete(self, client: DataplaneClient, dataplane: Dataplane, target: MappedTeam) -> Failure | None:
+        return await delete_team(client, dataplane, target.team_id)
+
+    def deletion(self, target: MappedTeam, outcome: Failure | None) -> AuditEntry:
+        return AuditEntry(
+            "POST",
+            "/team/delete",
+            f"Fleet team {target.fleet_team_id}, revision {target.revision}: "
+            + (outcome.reason if outcome is not None else "deleted or already absent"),
+        )
+
 
 def _dataplane_status(target: MappedTeam, observation: Observation[BudgetChanges]) -> FleetTeamDataplaneStatus:
-    desired_revision: Final = target.revision if target.desired is not None else None
+    desired_revision: Final = target.revision if target.desired is not None or target.retired else None
     last_error: Final = (
         observation.reason
         if isinstance(observation, Failure)
@@ -119,6 +132,8 @@ def _dataplane_status(target: MappedTeam, observation: Observation[BudgetChanges
             if isinstance(observation, Observed)
             else "unreachable"
             if is_unreachable(observation) or (observation is None and last_error is not None and target.unreachable)
+            else "deleted"
+            if target.retired and last_error is None and target.applied_revision == desired_revision
             else "pending"
         ),
     )
@@ -141,6 +156,13 @@ class FleetTeams:
             desired=adopted.current.desired if adopted.current is not None else None,
         )
 
+    async def delete(self, fleet_team_id: str, principal: Principal) -> FleetTeamStatus:
+        await self.service.delete(fleet_team_id, principal)
+        return await self.status(fleet_team_id, principal)
+
+    async def release(self, fleet_team_id: str, data: FleetRelease, principal: Principal) -> FleetReleased:
+        return FleetReleased(remaining=await self.service.release(fleet_team_id, data.dataplanes, principal))
+
     async def put(self, fleet_team_id: str, data: FleetTeamBudget, principal: Principal) -> ManagedFleetTeam:
         error_detail: Final = budget_duration_error(data.budget_duration)
         if error_detail is not None:
@@ -162,5 +184,6 @@ class FleetTeams:
             team_alias=team.team_alias,
             revision=team.revision,
             desired=team.desired,
+            deleted=team.deleted,
             dataplanes=tuple(_dataplane_status(target, observation) for target, observation in observations),
         )

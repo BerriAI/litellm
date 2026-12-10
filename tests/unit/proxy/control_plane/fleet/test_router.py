@@ -181,9 +181,13 @@ def test_managed_team_writes_require_fleet_scope_and_runtime_storage() -> None:
     [
         ("POST", "adopt", {"team_alias": "finance", "dataplanes": ["eu"]}),
         ("PUT", "example", {"max_budget": 10}),
+        ("DELETE", "example", None),
+        ("POST", "example/release", {"dataplanes": ["eu"]}),
     ],
 )
-def test_editor_cannot_adopt_or_update_managed_team(method: str, path: str, payload: dict[str, object]) -> None:
+def test_editor_cannot_adopt_or_update_managed_team(
+    method: str, path: str, payload: dict[str, object] | None
+) -> None:
     client, transport, minter = rig({})
     reply: Final = client.request(
         method, f"/api/v1/fleet/teams/{path}", headers=minter.headers("eu", role=EDITOR_ROLE), json=payload
@@ -276,10 +280,12 @@ def test_fleet_key_update_rejects_invalid_or_unmanaged_fields_without_echoing_th
     (
         ("POST", "/adopt", {"key_alias": "finance", "dataplanes": ["eu"]}),
         ("PUT", "/" + "a" * 32, {"tpm_limit": 0, "models": [], "max_budget": None, "dataplanes": ["eu"]}),
+        ("DELETE", "/" + "a" * 32, None),
+        ("POST", "/" + "a" * 32 + "/release", None),
     ),
 )
 def test_fleet_key_writes_require_fleet_write_and_runtime_storage(
-    method: str, path: str, payload: dict[str, object]
+    method: str, path: str, payload: dict[str, object] | None
 ) -> None:
     client, transport, minter = rig({})
     url: Final = f"/api/v1/fleet/keys{path}"

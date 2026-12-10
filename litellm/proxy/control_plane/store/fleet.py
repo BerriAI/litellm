@@ -5,7 +5,7 @@ from itertools import groupby
 from typing import Final, Generic, Protocol, TypeVar
 
 from pydantic import BaseModel
-from sqlalchemy import Column, ColumnElement, RowMapping, Select, Table, Text, exists, literal_column, select
+from sqlalchemy import Column, ColumnElement, RowMapping, Select, Table, Text, exists, literal_column, select, true
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from litellm.proxy.control_plane.store.postgres import PostgresTransaction
@@ -30,7 +30,9 @@ class Mapped(Target, Protocol):
     @property
     def desired(self) -> BaseModel | None: ...
     @property
-    def managed(self) -> bool: ...
+    def deleted(self) -> bool: ...
+    @property
+    def retired(self) -> bool: ...
     @property
     def applied_revision(self) -> str | None: ...
     @property
@@ -59,12 +61,11 @@ class FleetTable(Generic[MappedT]):
     regional_id: Column[str]
     query: Select[tuple[object, ...]]
     parse: Callable[[RowMapping], MappedT]
-    managed: ColumnElement[bool]
     reset: Mapping[str, object] = field(default_factory=dict[str, object])
 
     @property
     def planned(self) -> ColumnElement[bool]:
-        return self.managed & self.resources.c.desired.is_not(None)
+        return self.resources.c.desired.is_not(None) | self.targets.c.retired
 
     async def mappings(self, connection: AsyncConnection, fleet_id: str) -> tuple[MappedT, ...]:
         result: Final = await connection.execute(
@@ -72,10 +73,8 @@ class FleetTable(Generic[MappedT]):
         )
         return tuple(self.parse(row) for row in result.mappings())
 
-    async def resources_managed(self, connection: AsyncConnection) -> tuple[tuple[MappedT, ...], ...]:
-        result: Final = await connection.execute(
-            self.query.where(self.managed).order_by(self.resources.c.id, self.targets.c.dataplane_id)
-        )
+    async def listing(self, connection: AsyncConnection) -> tuple[tuple[MappedT, ...], ...]:
+        result: Final = await connection.execute(self.query.order_by(self.resources.c.id, self.targets.c.dataplane_id))
         groups: Final = groupby((self.parse(row) for row in result.mappings()), key=lambda row: row.fleet_id)
         return tuple(tuple(group) for _, group in groups)
 
@@ -122,12 +121,34 @@ class FleetTable(Generic[MappedT]):
             )
         )
 
+    async def delete(self, connection: AsyncConnection, fleet_id: str, revision: str, actor: str) -> None:
+        await connection.execute(
+            self.resources.update()
+            .where(self.resources.c.id == fleet_id)
+            .values(desired=None, deleted=True, revision=revision, updated_by=actor)
+        )
+        await connection.execute(self.targets.update().where(self.link == fleet_id).values(retired=True))
+
+    async def release(self, connection: AsyncConnection, fleet_id: str, dataplanes: tuple[str, ...]) -> None:
+        await connection.execute(
+            self.targets.delete().where(
+                self.link == fleet_id, self.targets.c.dataplane_id.in_(dataplanes) if dataplanes else true()
+            )
+        )
+        await connection.execute(
+            self.resources.delete().where(self.resources.c.id == fleet_id, ~exists().where(self.link == fleet_id))
+        )
+
     async def pending(self, engine: AsyncEngine) -> tuple[TargetKey, ...]:
         async with engine.connect() as connection:
             rows: Final = await connection.execute(
                 select(self.link, self.targets.c.dataplane_id)
                 .select_from(self.resources.join(self.targets))
-                .where(self.planned)
+                .where(
+                    self.planned,
+                    self.targets.c.applied_revision.is_distinct_from(self.resources.c.revision)
+                    | ~self.targets.c.retired,
+                )
                 .order_by(
                     self.targets.c.applied_revision.is_distinct_from(self.resources.c.revision).desc(),
                     self.link,

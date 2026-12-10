@@ -1,6 +1,6 @@
 from typing import Annotated, Final, TypeAlias, TypeVar
 
-from fastapi import APIRouter, Depends, Security
+from fastapi import APIRouter, Body, Depends, Security
 
 from litellm.proxy.control_plane.auth.dependencies import require_scopes
 from litellm.proxy.control_plane.auth.rbac import Principal, Scope
@@ -22,6 +22,8 @@ from litellm.types.proxy.control_plane.dataplanes import UnreachableDataplane
 from litellm.types.proxy.control_plane.fleet import (
     FleetModel,
     FleetModelsResponse,
+    FleetRelease,
+    FleetReleased,
     FleetTeam,
     FleetTeamAdoption,
     FleetTeamAdoptionProblem,
@@ -58,6 +60,7 @@ router: Final = APIRouter(prefix="/fleet", tags=["fleet"])
 FleetRead: TypeAlias = Annotated[Principal, Security(require_scopes, scopes=[Scope.FLEET_READ.value])]
 FleetWrite: TypeAlias = Annotated[Principal, Security(audited_fleet_write, scopes=[Scope.FLEET_WRITE.value])]
 Selected: TypeAlias = Annotated[tuple[Dataplane, ...], Depends(selected_dataplanes)]
+Release: TypeAlias = Annotated[FleetRelease, Body(default_factory=FleetRelease)]
 
 
 def get_fleet() -> Fleet:
@@ -146,6 +149,18 @@ async def team_status(fleet_team_id: str, principal: FleetRead, fleet: Managed) 
     return await fleet.teams.status(fleet_team_id, principal)
 
 
+@router.delete("/teams/{fleet_team_id}", status_code=202, response_model=FleetTeamStatus)
+async def delete_team(fleet_team_id: str, principal: FleetWrite, fleet: Managed) -> FleetTeamStatus:
+    """Write desired state absent as a new revision. Reconciliation deletes the team on every target dataplane. The dataplane also deletes the team's keys."""
+    return await fleet.teams.delete(fleet_team_id, principal)
+
+
+@router.post("/teams/{fleet_team_id}/release", response_model=FleetReleased)
+async def release_team(fleet_team_id: str, data: Release, principal: FleetWrite, fleet: Managed) -> FleetReleased:
+    """Stop managing the team on the given dataplanes, or on all of them, without deleting it there."""
+    return await fleet.teams.release(fleet_team_id, data, principal)
+
+
 @router.post("/models/adopt", response_model=ManagedFleetModel, responses={409: {"model": ModelAdoptionProblem}})
 async def adopt_model(data: FleetModelAdoption, principal: FleetWrite, fleet: Managed) -> ManagedFleetModel:
     """Link exactly one existing deployment with the given name on each selected dataplane."""
@@ -161,7 +176,7 @@ async def put_model(
     principal: FleetWrite,
     fleet: Managed,
 ) -> ManagedFleetModel:
-    """Set managed configuration and targets without deleting deployments on removed targets."""
+    """Set managed configuration and targets. Reconciliation deletes the deployment on a removed target."""
     return await fleet.models.put(fleet_model_id, data, principal)
 
 
@@ -169,6 +184,20 @@ async def put_model(
 async def model_status(fleet_model_id: FleetModelId, principal: FleetRead, fleet: Managed) -> FleetModelStatus:
     """Report reconciliation progress and drift without returning credential settings."""
     return await fleet.models.status(fleet_model_id, principal)
+
+
+@router.delete("/models/{fleet_model_id}", status_code=202, response_model=FleetModelStatus)
+async def delete_model(fleet_model_id: FleetModelId, principal: FleetWrite, fleet: Managed) -> FleetModelStatus:
+    """Write desired state absent as a new revision. Reconciliation deletes the deployment on every target dataplane."""
+    return await fleet.models.delete(fleet_model_id, principal)
+
+
+@router.post("/models/{fleet_model_id}/release", response_model=FleetReleased)
+async def release_model(
+    fleet_model_id: FleetModelId, data: Release, principal: FleetWrite, fleet: Managed
+) -> FleetReleased:
+    """Stop managing the deployment on the given dataplanes, or on all of them, without deleting it there."""
+    return await fleet.models.release(fleet_model_id, data, principal)
 
 
 @router.get("/models/managed", response_model=tuple[FleetModelSummary, ...])
@@ -194,7 +223,10 @@ async def put_key(
     principal: FleetWrite,
     fleet: Managed,
 ) -> ManagedFleetKey:
-    """Replace managed limits on selected adopted targets. Omit a field to leave it unmanaged."""
+    """Replace managed limits on selected adopted targets. Omit a field to leave it unmanaged.
+
+    Reconciliation deletes the regional key on an adopted target left out of `dataplanes`.
+    """
     return await fleet.keys.put(fleet_key_id, data, principal)
 
 
@@ -202,6 +234,18 @@ async def put_key(
 async def key_status(fleet_key_id: FleetKeyId, principal: FleetRead, fleet: Managed) -> FleetKeyStatus:
     """Report reconciliation progress and drift without returning any credentials."""
     return await fleet.keys.status(fleet_key_id, principal)
+
+
+@router.delete("/keys/{fleet_key_id}", status_code=202, response_model=FleetKeyStatus)
+async def delete_key(fleet_key_id: FleetKeyId, principal: FleetWrite, fleet: Managed) -> FleetKeyStatus:
+    """Write desired state absent as a new revision. Reconciliation deletes the virtual key on every target dataplane."""
+    return await fleet.keys.delete(fleet_key_id, principal)
+
+
+@router.post("/keys/{fleet_key_id}/release", response_model=FleetReleased)
+async def release_key(fleet_key_id: FleetKeyId, data: Release, principal: FleetWrite, fleet: Managed) -> FleetReleased:
+    """Stop managing the virtual key on the given dataplanes, or on all of them, without deleting it there."""
+    return await fleet.keys.release(fleet_key_id, data, principal)
 
 
 @router.get("/keys", response_model=tuple[FleetKeySummary, ...])
