@@ -17,7 +17,7 @@ import re
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeVar, cast
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -915,6 +915,7 @@ def _own_mark_reaches_provider(message: AllMessageValues, content: object, conve
     return isinstance(content, list) or _text_mark_reaches_provider(message, content, False, converse)
 
 
+MarkRoute = Literal["messages", "chat", "converse"]
 _TEXT_BLOCK_TYPES: Final = frozenset({"text", "input_text", "output_text"})
 _CONVERSE_MARKED_BLOCK_TYPES: Final = frozenset(
     {"image", "image_url", "file", "guarded_text", "grounding_source", "query"}
@@ -938,7 +939,32 @@ def _converse_blocks(block: object, system: bool) -> tuple[object, ...]:
     return (block,) if block_type in _CONVERSE_MARKED_BLOCK_TYPES else ()
 
 
-def _client_marked_blocks(message: AllMessageValues, converse: bool) -> Iterator[object]:
+_CHAT_MARKED_BLOCK_TYPES_BY_ROLE: Final[Mapping[str, frozenset[str]]] = {
+    "user": frozenset({"image_url", "file", "document"}),
+    "tool": frozenset({"image_url", "file"}),
+    "function": frozenset({"image_url", "file"}),
+}
+
+
+def _chat_blocks(block: object, role: str | None) -> tuple[object, ...]:
+    """The non-text block whose mark the Anthropic chat transformation is known to send.
+
+    A system message sends every block. A user turn sends an image URL, file or document, a
+    tool result an image URL or file, and an assistant turn none.
+    """
+    if role in ("system", "developer"):
+        return (block,)
+    kept: Final = _CHAT_MARKED_BLOCK_TYPES_BY_ROLE.get(role or "", frozenset[str]())
+    return (block,) if _attribute_or_key(block, "type") in kept else ()
+
+
+def _non_text_blocks(block: object, role: str | None, route: MarkRoute) -> tuple[object, ...]:
+    if route == "converse":
+        return _converse_blocks(block, role in ("system", "developer"))
+    return _chat_blocks(block, role) if route == "chat" else (block,)
+
+
+def _client_marked_blocks(message: AllMessageValues, route: MarkRoute) -> Iterator[object]:
     """The message and its content blocks whose client mark is known to reach the provider.
 
     Only these order an injected point's TTL. Counting a mark the provider never receives
@@ -946,24 +972,24 @@ def _client_marked_blocks(message: AllMessageValues, converse: bool) -> Iterator
     provider transformation is known to send it; a developer message's own mark never is,
     and Bedrock Converse sends nothing of a function message.
     """
+    converse: Final = route == "converse"
     role: Final = string_field(message, "role")
     if converse and role == "function":
         return
-    system: Final = role in ("system", "developer")
     content: Final = _attribute_or_key(message, "content")
     if _own_mark_reaches_provider(message, content, converse):
         yield message
     for block in _as_object_list(content) or ():
         if _attribute_or_key(block, "type") not in _TEXT_BLOCK_TYPES:
-            yield from _converse_blocks(block, system) if converse else (block,)
+            yield from _non_text_blocks(block, role, route)
         elif _text_mark_reaches_provider(message, _attribute_or_key(block, "text"), True, converse):
             yield block
 
 
 def _message_has_one_hour_cache_control(
-    message: AllMessageValues, answered_tool_ids: Container[str], converse: bool = False
+    message: AllMessageValues, answered_tool_ids: Container[str], route: MarkRoute = "messages"
 ) -> bool:
-    if any(map(_block_has_one_hour_cache_control, _client_marked_blocks(message, converse))):
+    if any(map(_block_has_one_hour_cache_control, _client_marked_blocks(message, route))):
         return True
     return any(
         _block_has_one_hour_cache_control(call) and _tool_call_carries_cache_breakpoint(call, answered_tool_ids)
@@ -985,9 +1011,9 @@ def _block_has_short_cache_control(block: object) -> bool:
 
 
 def _message_has_short_cache_control(
-    message: AllMessageValues, answered_tool_ids: Container[str], converse: bool = False
+    message: AllMessageValues, answered_tool_ids: Container[str], route: MarkRoute = "messages"
 ) -> bool:
-    if any(map(_block_has_short_cache_control, _client_marked_blocks(message, converse))):
+    if any(map(_block_has_short_cache_control, _client_marked_blocks(message, route))):
         return True
     return any(
         _block_has_short_cache_control(call) and _tool_call_carries_cache_breakpoint(call, answered_tool_ids)
@@ -996,7 +1022,7 @@ def _message_has_short_cache_control(
 
 
 def _ids_after_first_short_cache_control(
-    ordered: Sequence[AllMessageValues], answered_tool_ids: Container[str], leading_short: bool, converse: bool
+    ordered: Sequence[AllMessageValues], answered_tool_ids: Container[str], leading_short: bool, route: MarkRoute
 ) -> frozenset[int]:
     first_short: Final = (
         -1
@@ -1005,7 +1031,7 @@ def _ids_after_first_short_cache_control(
             (
                 index
                 for index, message in enumerate(ordered)
-                if _message_has_short_cache_control(message, answered_tool_ids, converse)
+                if _message_has_short_cache_control(message, answered_tool_ids, route)
             ),
             len(ordered),
         )
@@ -1020,13 +1046,13 @@ def _control_without_ttl(control: ChatCompletionCachedContent) -> ChatCompletion
 
 
 def _last_one_hour_cache_control_index(
-    messages: Sequence[AllMessageValues], answered_tool_ids: Container[str] = frozenset(), converse: bool = False
+    messages: Sequence[AllMessageValues], answered_tool_ids: Container[str] = frozenset(), route: MarkRoute = "messages"
 ) -> int:
     return next(
         (
             index
             for index in reversed(range(len(messages)))
-            if _message_has_one_hour_cache_control(messages[index], answered_tool_ids, converse)
+            if _message_has_one_hour_cache_control(messages[index], answered_tool_ids, route)
         ),
         -1,
     )
@@ -1079,6 +1105,16 @@ def _messages_route_forwards_top_level_cache_control(model: str | None, provider
     config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model, LlmProviders(served))
     allowed: Final[object] = getattr(config, "BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS", None)
     return not isinstance(allowed, frozenset) or "cache_control" in allowed
+
+
+def _mark_route(model: str | None, provider: str | None, converse_marks: bool = False) -> MarkRoute:
+    """Which transformation decides the client marks a request keeps.
+
+    A request with no model is a ``/v1/messages`` body, sent as the client wrote it.
+    """
+    if converse_marks or (model is not None and _uses_bedrock_converse(model, provider)):
+        return "converse"
+    return "chat" if model is not None and _builds_anthropic_messages(model, provider) else "messages"
 
 
 def _uses_bedrock_converse(model: str, provider: str | None) -> bool:
@@ -1271,7 +1307,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 or (
                     bool(remaining_points)
                     and _last_one_hour_cache_control_index(
-                        processed_messages, answered_tool_ids, _uses_bedrock_converse(model, custom_llm_provider)
+                        processed_messages, answered_tool_ids, _mark_route(model, custom_llm_provider)
                     )
                     >= 0
                 ),
@@ -1462,7 +1498,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         used_blocks = AnthropicCacheControlHook.count_request_cache_breakpoints(
             messages, answered_tool_ids=client_answers
         )
-        converse: Final = converse_marks or (model is not None and _uses_bedrock_converse(model, provider))
+        route: Final = _mark_route(model, provider, converse_marks)
         # A client's shorter mark is never rewritten, so a one-hour point landing after it
         # is placed at the default TTL instead of drawing the provider's ordering error.
         injects_one_hour: Final = not openai_dialect and any(
@@ -1473,7 +1509,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                 _messages_in_cache_order(messages, model, provider, provisional_order),
                 client_answers,
                 leading_short_mark,
-                converse,
+                route,
             )
             if injects_one_hour
             else frozenset[int]()
@@ -1530,7 +1566,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             last_one_hour: Final = (
                 len(ordered)
                 if trailing_one_hour
-                else _last_one_hour_cache_control_index(ordered, client_answers, converse)
+                else _last_one_hour_cache_control_index(ordered, client_answers, route)
             )
             earlier_message_ids: Final = frozenset(map(id, ordered[: max(0, last_one_hour)]))
             for target_index, injected_control in short_injections:
@@ -1856,7 +1892,8 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             trailing_one_hour
             or (
                 bool(system_points or remaining_points)
-                and _last_one_hour_cache_control_index(injected_messages, converse=converse) >= 0
+                and _last_one_hour_cache_control_index(injected_messages, route="converse" if converse else "messages")
+                >= 0
             )
         )
         if inject_system:

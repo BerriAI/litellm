@@ -6093,6 +6093,21 @@ _BLANK_ONE_HOUR_BLOCK: Final = {"type": "text", "text": " ", "cache_control": _O
 
 
 _ONE_HOUR_BLOCK: Final = {"type": "text", "text": "three", "cache_control": _ONE_HOUR}
+_INVOKE_SONNET: Final = "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+_DEFAULT_TTL: Final[ChatCompletionCachedContent] = {"type": "ephemeral"}
+_IMAGE_URL_BLOCK: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+_CHAT_MARKED_BLOCK_CASES: Final[tuple[tuple[str, dict[str, object], ChatCompletionCachedContent], ...]] = (
+    ("user", _IMAGE_URL_BLOCK, _ONE_HOUR),
+    ("user", {"type": "guarded_text", "text": "four"}, _DEFAULT_TTL),
+    ("user", {"type": "grounding_source", "text": "four"}, _DEFAULT_TTL),
+    ("user", {"type": "query", "text": "four"}, _DEFAULT_TTL),
+    ("user", {"type": "refusal", "refusal": "four"}, _DEFAULT_TTL),
+    ("assistant", {"type": "guarded_text", "text": "four"}, _DEFAULT_TTL),
+    ("assistant", {"type": "grounding_source", "text": "four"}, _DEFAULT_TTL),
+    ("assistant", {"type": "refusal", "refusal": "four"}, _DEFAULT_TTL),
+    ("assistant", {"type": "thinking", "thinking": "four", "signature": "signed"}, _DEFAULT_TTL),
+    ("system", {"type": "guarded_text", "text": "four"}, _ONE_HOUR),
+)
 _TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
 
 
@@ -6383,8 +6398,19 @@ _TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "l
                 "role": "user",
                 "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": [_ONE_HOUR_BLOCK]}],
             },
-            _ONE_HOUR,
-            id="anthropic-mark-nested-in-a-tool-result-orders",
+            {"type": "ephemeral"},
+            id="anthropic-chat-mark-nested-in-a-tool-result-does-not-order",
+        ),
+        *(
+            pytest.param(
+                model,
+                False,
+                {"role": role, "content": [{"type": "text", "text": "three"}, {**block, "cache_control": _ONE_HOUR}]},
+                placed,
+                id=f"{model.split('/')[1]}-chat-{role}-{block['type']}-mark-{'orders' if placed == _ONE_HOUR else 'does-not-order'}",
+            )
+            for model in ("anthropic/claude-sonnet-4-6", _INVOKE_SONNET)
+            for role, block, placed in _CHAT_MARKED_BLOCK_CASES
         ),
         pytest.param(
             _CONVERSE_SONNET,
