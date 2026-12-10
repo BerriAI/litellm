@@ -8021,6 +8021,14 @@ _MODEL_INFO_KEYS: Final = ModelInfoBase.__required_keys__ | ModelInfoBase.__opti
 _CAPABILITY_KEY_PREFIXES: Final = ("supports_", "supported_")
 
 
+def _is_projected_cost_key(cost_key: str) -> bool:
+    return (
+        cost_key in _MODEL_INFO_KEYS
+        or cost_key.startswith(_CAPABILITY_KEY_PREFIXES)
+        or _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None
+    )
+
+
 def _model_not_mapped_message(model: str, custom_llm_provider: str | None) -> str:
     return (
         f"This model isn't mapped yet. model={model}, custom_llm_provider={custom_llm_provider}. "
@@ -8541,11 +8549,7 @@ def _look_up_model_info(
             )
             cost_entries: Final[Mapping[str, object]] = MappingProxyType(_model_info)
             for cost_key, cost_value in cost_entries.items():
-                if cost_key not in returned_model_info and (
-                    cost_key in _MODEL_INFO_KEYS
-                    or cost_key.startswith(_CAPABILITY_KEY_PREFIXES)
-                    or _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None
-                ):
+                if cost_key not in returned_model_info and _is_projected_cost_key(cost_key):
                     returned_model_info[cost_key] = cost_value
             return returned_model_info
     except ModelNotMappedError:
