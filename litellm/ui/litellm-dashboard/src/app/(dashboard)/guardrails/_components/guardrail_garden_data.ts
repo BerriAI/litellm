@@ -753,7 +753,7 @@ export const PARTNER_GUARDRAIL_CARDS: GuardrailCardInfo[] = [
     id: "trendai",
     name: "TrendAI",
     description:
-      "TrendAI Vision One AI Guard. Scans every prompt and response for prompt attacks, harmful content, and sensitive data, then masks or blocks them according to your Vision One policy.",
+      "TrendAI Vision One AI Guard. Scans the message text of every prompt and response for prompt attacks, harmful content, and sensitive data, then masks or blocks it according to your Vision One policy.",
     descriptionKey: "guardrails.gardenCatalog.partner.trendai.description",
     category: "partner",
     logo: guardrailLogoMap["TrendAI"],
