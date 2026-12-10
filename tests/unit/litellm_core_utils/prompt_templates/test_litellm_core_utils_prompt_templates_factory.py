@@ -49,6 +49,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_ollama_image,
     convert_url_to_base64,
     create_anthropic_image_param,
+    custom_prompt,
     encode_tool_call_id_with_signature,
     function_call_prompt,
     get_thought_signature_from_tool,
@@ -2919,10 +2920,20 @@ _CLIP_WITH_SETTINGS_RESULT: Final = {
         {"type": "text", "text": '{"ok":true}'},
         {
             "type": "video_url",
-            "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "detail": "high", "video_metadata": {"fps": 2}},
+            "video_url": {
+                "url": "data:video/mp4;base64,AAAAGGZ0eXA=",
+                "detail": "high",
+                "video_metadata": {"fps": 2, "content_layers": ["FRAMES"]},
+            },
         },
     ],
 }
+_CLIP_WITH_CONTENT_LAYERS_RESULT: Final = _tool_result_with(
+    {
+        "type": "video_url",
+        "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"content_layers": ["AUDIO"]}},
+    }
+)
 
 
 def test_gemini_tool_result_video_carries_its_detail_and_metadata_into_the_function_response() -> None:
@@ -2939,7 +2950,7 @@ def test_gemini_tool_result_video_carries_its_detail_and_metadata_into_the_funct
                     {
                         "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
                         "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"},
-                        "video_metadata": {"fps": 2},
+                        "video_metadata": {"fps": 2, "contentLayers": ["FRAMES"]},
                     }
                 ],
             }
@@ -2947,53 +2958,239 @@ def test_gemini_tool_result_video_carries_its_detail_and_metadata_into_the_funct
     ]
 
 
-def test_vertex_tool_result_video_settings_are_a_bad_request_since_vertex_ignores_them() -> None:
-    with pytest.raises(litellm.BadRequestError, match="Vertex ignores detail and video_metadata") as excinfo:
-        convert_to_gemini_tool_call_result(
-            _CLIP_WITH_SETTINGS_RESULT, None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash"
-        )
+_INLINE_CLIP: Final = {"inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"}}
+_INLINE_SOUND: Final = {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/mpeg"}}
+_INLINE_PDF: Final = {"inline_data": {"data": "JVBERg==", "mime_type": "application/pdf"}}
+_SHEET_MIME: Final = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_SOUND_SLICE: Final = {"start_offset": "60s", "end_offset": "90s"}
+_VERTEX_IGNORED_SETTINGS: Final = pytest.mark.parametrize(
+    ("result", "ignored", "kept"),
+    [
+        pytest.param(
+            _CLIP_WITH_SETTINGS_RESULT,
+            "detail, video_metadata, video_metadata.content_layers",
+            _INLINE_CLIP,
+            id="video-detail-and-metadata",
+        ),
+        pytest.param(
+            _CLIP_WITH_CONTENT_LAYERS_RESULT, "video_metadata.content_layers", _INLINE_CLIP, id="video-content-layers"
+        ),
+        pytest.param(
+            _tool_result_with(
+                {
+                    "type": "file",
+                    "file": {"file_data": "data:audio/mpeg;base64,c291bmQ=", "audio_metadata": _SOUND_SLICE},
+                }
+            ),
+            "audio_metadata",
+            _INLINE_SOUND,
+            id="file-audio-slice",
+        ),
+        pytest.param(
+            _tool_result_with(
+                {
+                    "type": "input_audio",
+                    "input_audio": {"data": "c291bmQ=", "format": "mpeg", "audio_metadata": _SOUND_SLICE},
+                }
+            ),
+            "audio_metadata",
+            _INLINE_SOUND,
+            id="input-audio-slice",
+        ),
+        pytest.param(
+            _tool_result_with(
+                {
+                    "type": "file",
+                    "file": {
+                        "file_data": "data:application/pdf;base64,JVBERg==",
+                        "detail": "high",
+                        "document_metadata": {"start_page": 2},
+                    },
+                }
+            ),
+            "document_metadata",
+            _INLINE_PDF,
+            id="document-pages-beside-detail",
+        ),
+        pytest.param(
+            _tool_result_with(
+                {
+                    "type": "file",
+                    "file": {
+                        "file_data": f"data:{_SHEET_MIME};base64,UEsDBA==",
+                        "spreadsheet_metadata": {"sheet_index": 2},
+                    },
+                }
+            ),
+            "spreadsheet_metadata",
+            {"inline_data": {"data": "UEsDBA==", "mime_type": _SHEET_MIME}},
+            id="spreadsheet-sheet",
+        ),
+    ],
+)
+
+
+@_VERTEX_IGNORED_SETTINGS
+def test_vertex_tool_result_media_settings_are_a_bad_request_since_vertex_ignores_them(
+    result: ChatCompletionToolMessage, ignored: str, kept: dict[str, object]
+) -> None:
+    message: Final = f"Vertex ignores {ignored} on media inside a tool result"
+    with pytest.raises(litellm.BadRequestError, match=message) as excinfo:
+        convert_to_gemini_tool_call_result(result, None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash")
 
     assert (excinfo.value.llm_provider, excinfo.value.model) == ("vertex_ai", "gemini-3.8-flash")
 
 
+_MOVE_TO_USER_MESSAGE: Final = "Move the media to a user message, use a gemini/ model"
+
+
 @pytest.mark.parametrize(
-    "settings",
-    [pytest.param({"detail": "auto"}, id="detail-auto"), pytest.param({"video_metadata": {"label": "x"}}, id="no-op-metadata")],
+    ("media", "fixes"),
+    [
+        pytest.param(
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "detail": "high"}},
+            _MOVE_TO_USER_MESSAGE,
+            id="video-detail",
+        ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
+            },
+            _MOVE_TO_USER_MESSAGE,
+            id="video-offsets",
+        ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {
+                    "url": "data:video/mp4;base64,AAAAGGZ0eXA=",
+                    "video_metadata": {"start_offset": "5s", "content_layers": ["AUDIO"]},
+                },
+            },
+            "Use a gemini/ model",
+            id="video-content-layers",
+        ),
+        pytest.param(
+            {"type": "file", "file": {"file_data": "data:audio/mpeg;base64,c291bmQ=", "audio_metadata": _SOUND_SLICE}},
+            "Use a gemini/ model",
+            id="audio-slice",
+        ),
+    ],
 )
-def test_vertex_tool_result_video_settings_that_change_nothing_are_sent_without_error(
-    settings: dict[str, object],
+def test_vertex_tool_result_refusal_suggests_a_user_message_only_when_vertex_honors_the_settings_there(
+    media: dict[str, object], fixes: str
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match=re.escape(f"inside a tool result. {fixes}, remove them")):
+        convert_to_gemini_tool_call_result(
+            _tool_result_with(media), None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash"
+        )
+
+
+@pytest.mark.parametrize(
+    ("media", "kept"),
+    [
+        pytest.param(
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "detail": "auto"}},
+            _INLINE_CLIP,
+            id="detail-auto",
+        ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"label": "x"}},
+            },
+            _INLINE_CLIP,
+            id="no-op-metadata",
+        ),
+        pytest.param(
+            {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERg==", "detail": "high"}},
+            _INLINE_PDF,
+            id="detail-on-a-document",
+        ),
+        pytest.param(
+            {
+                "type": "file",
+                "file": {"file_data": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
+            },
+            _INLINE_CLIP,
+            id="offsets-on-a-video-file",
+        ),
+        pytest.param(
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
+            },
+            _INLINE_CLIP,
+            id="offsets-on-a-video-image-url",
+        ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"content_layers": []}},
+            },
+            _INLINE_CLIP,
+            id="empty-content-layers",
+        ),
+    ],
+)
+def test_vertex_tool_result_media_settings_that_change_nothing_are_sent_without_error(
+    media: dict[str, object], kept: dict[str, object]
 ) -> None:
     delivered: Final = convert_to_gemini_tool_call_result(
-        _tool_result_with({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", **settings}}),
+        _tool_result_with(media), None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash"
+    )
+
+    assert delivered == [{"function_response": {"name": "find_clip", "response": {"ok": True}, "parts": [kept]}}]
+
+
+@_VERTEX_IGNORED_SETTINGS
+def test_drop_params_sends_vertex_tool_result_media_without_its_settings(
+    result: ChatCompletionToolMessage, ignored: str, kept: dict[str, object]
+) -> None:
+    delivered: Final = convert_to_gemini_tool_call_result(
+        result, None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash", drop_params=True
+    )
+
+    assert delivered == [{"function_response": {"name": "find_clip", "response": {"ok": True}, "parts": [kept]}}]
+
+
+_CLIP_WITH_SLICE_AND_LAYERS: Final = {
+    "type": "video_url",
+    "video_url": {
+        "url": "data:video/mp4;base64,AAAAGGZ0eXA=",
+        "video_metadata": {"start_offset": "5s", "end_offset": "30s", "content_layers": ["AUDIO"]},
+    },
+}
+
+
+def test_vertex_tool_result_media_sent_beside_the_function_response_is_refused_like_user_media() -> None:
+    with pytest.raises(
+        litellm.BadRequestError,
+        match=re.escape("Vertex ignores video_metadata.content_layers on media. Use a gemini/ model"),
+    ):
+        convert_to_gemini_tool_call_result(
+            _tool_result_with(_CLIP_WITH_SLICE_AND_LAYERS),
+            None,
+            custom_llm_provider="vertex_ai",
+            model="gemini-3.8-flash",
+            supports_multimodal_function_responses=False,
+        )
+
+
+def test_drop_params_keeps_the_offsets_vertex_honors_on_tool_result_media_beside_the_function_response() -> None:
+    delivered: Final = convert_to_gemini_tool_call_result(
+        _tool_result_with(_CLIP_WITH_SLICE_AND_LAYERS),
         None,
         custom_llm_provider="vertex_ai",
         model="gemini-3.8-flash",
+        supports_multimodal_function_responses=False,
+        drop_params=True,
     )
 
     assert delivered == [
-        {
-            "function_response": {
-                "name": "find_clip",
-                "response": {"ok": True},
-                "parts": [{"inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"}}],
-            }
-        }
-    ]
-
-
-def test_drop_params_sends_a_vertex_tool_result_video_without_its_settings() -> None:
-    delivered: Final = convert_to_gemini_tool_call_result(
-        _CLIP_WITH_SETTINGS_RESULT, None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash", drop_params=True
-    )
-
-    assert delivered == [
-        {
-            "function_response": {
-                "name": "find_clip",
-                "response": {"ok": True},
-                "parts": [{"inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"}}],
-            }
-        }
+        {"function_response": {"name": "find_clip", "response": {"ok": True}}},
+        {**_INLINE_CLIP, "video_metadata": {"startOffset": "5s", "endOffset": "30s"}},
     ]
 
 
@@ -3057,7 +3254,7 @@ def test_gemini_tool_result_video_keeps_its_settings_beside_the_function_respons
         {
             "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
             "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"},
-            "video_metadata": {"fps": 2},
+            "video_metadata": {"fps": 2, "contentLayers": ["FRAMES"]},
         },
     ]
 
@@ -7933,6 +8130,63 @@ def test_thought_signatures_are_kept_for_a_gemini_target(model, custom_llm_provi
     )
 
 
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/1234567890", "vertex_ai/gemini-3.8-flash"),
+        ("vertex_ai/1234567890", None),
+        ("vertex_ai/claude-sonnet-4-5", "vertex_ai/gemini-3.8-flash"),
+    ],
+)
+def test_thought_signatures_are_kept_for_a_vertex_target_on_the_gemini_api_without_gemini_in_its_name(
+    model: str, base_model: str | None
+) -> None:
+    assert (
+        messages_without_foreign_thought_signatures(
+            "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/claude-sonnet-4-5", None),
+        ("openai/1234567890", "gemini/gemini-3.8-flash"),
+        ("litellm_proxy/g38flash", None),
+    ],
+)
+def test_thought_signatures_are_cut_for_a_target_not_known_to_reach_gemini(model: str, base_model: str | None) -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+
+
+def test_thought_signatures_are_cut_from_tool_calls_sent_as_a_tuple() -> None:
+    user, assistant, tool = _signed_tool_turn("call_1")
+    messages: Final = [user, {**assistant, "tool_calls": tuple(assistant["tool_calls"])}, tool]
+
+    stripped: Final = messages_without_foreign_thought_signatures("acompletion", "gpt-4", messages, "openai")
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
+def test_thought_signatures_are_cut_from_messages_sent_as_a_tuple() -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", "gpt-4", tuple(_signed_tool_turn("call_1")), "openai"
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
 def test_messages_without_signed_tool_call_ids_are_left_alone_for_a_non_gemini_target():
     messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi there!"}]
 
@@ -10541,23 +10795,23 @@ def test_anthropic_messages_pt_keeps_a_replayed_tool_search_call_the_caller_answ
     ]
 
 
-def _merged_assistant_run_cost(run_length: int) -> float:
+def _merged_assistant_run_seconds(run_length: int) -> float:
     messages: Final = [
         {"role": "user", "content": "Plan the trip"},
         *({"role": "assistant", "content": "Working on it", "tool_calls": []} for _ in range(run_length)),
         {"role": "user", "content": "Go on"},
     ]
-
-    def once() -> float:
-        started: Final = time.perf_counter()
-        anthropic_messages_pt(messages=messages, model="claude-sonnet-5-5", llm_provider="anthropic")
-        return time.perf_counter() - started
-
-    return min(once() for _ in range(3))
+    started: Final = time.perf_counter()
+    anthropic_messages_pt(messages=messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+    return time.perf_counter() - started
 
 
 def test_anthropic_messages_pt_merges_a_long_assistant_run_in_linear_time():
-    growth: Final = _merged_assistant_run_cost(4000) / _merged_assistant_run_cost(1000)
+    _merged_assistant_run_seconds(1000)
+    _merged_assistant_run_seconds(4000)
+    growth: Final = min(
+        _merged_assistant_run_seconds(4000) / _merged_assistant_run_seconds(1000) for _ in range(5)
+    )
 
     assert growth < 8.0, f"cost grew {growth:.1f}x for 4x the assistant run"
 
@@ -11068,3 +11322,42 @@ def test_anthropic_messages_pt_copies_results_only_into_the_turn_that_split():
     assert {block["tool_use_id"] for block in split_results["content"]} == {
         block["id"] for block in split_assistant["content"] if block["type"] == "tool_use"
     }
+
+
+@pytest.mark.parametrize("tool_call_id", [5, ["srvtoolu_"]], ids=["int", "list"])
+@pytest.mark.parametrize("rewrites_tool_use_ids", [True, False], ids=["renamed", "callers"])
+def test_a_tool_message_whose_tool_call_id_is_not_a_string_is_refused_whether_or_not_ids_are_renamed(
+    tool_call_id: object, rewrites_tool_use_ids: bool
+) -> None:
+    messages: Final = [
+        {"role": "user", "content": "weather?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "toolu_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": tool_call_id, "content": "sunny"},
+    ]
+    with pytest.raises(TypeError):
+        anthropic_messages_pt(
+            messages=messages,  # pyright: ignore[reportArgumentType]  # the malformed id a caller can send
+            model="claude-sonnet-4-5",
+            llm_provider="anthropic",
+            rewrites_tool_use_ids=rewrites_tool_use_ids,
+        )
+
+
+def test_custom_prompt_keeps_every_text_part_including_bare_strings():
+    prompt: Final = custom_prompt(
+        role_dict={"user": {"pre_message": "[INST] ", "post_message": " [/INST]"}},
+        messages=[
+            {
+                "role": "user",
+                "content": ["Hello, ", "some text here, ", {"type": "text", "text": "and a typed part"}],
+            }
+        ],
+    )
+
+    assert prompt == "[INST] Hello, some text here, and a typed part [/INST]"

@@ -29,6 +29,13 @@ fn next_segment(path: &str) -> Option<(Segment<'_>, &str)> {
     Some((Segment::Field(field), after.trim_start_matches('.')))
 }
 
+pub fn starts_with_indexed_field(path: &str, field: &str) -> bool {
+    let Some((Segment::Field(name), rest)) = next_segment(path) else {
+        return false;
+    };
+    name == field && matches!(next_segment(rest), Some((Segment::Index(_), _)))
+}
+
 type NodeId = usize;
 type NameId = usize;
 
@@ -272,6 +279,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[rstest]
+    #[case::indexed_system("system[1].cache_control", true)]
+    #[case::leading_dot(".system[1].cache_control", true)]
+    #[case::invalid_index("system[invalid].cache_control", false)]
+    #[case::message_index("messages[1].content", false)]
+    fn indexed_field_prefix_uses_the_path_grammar(#[case] path: &str, #[case] expected: bool) {
+        assert_eq!(starts_with_indexed_field(path, "system"), expected);
+    }
 
     #[fixture]
     fn body() -> Value {

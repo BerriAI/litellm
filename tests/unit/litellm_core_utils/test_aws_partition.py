@@ -1,7 +1,7 @@
 import ast
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import urlparse
 
 import pytest
@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.aws_partition import (
     get_aws_arn_prefix,
     get_aws_dns_suffix,
     get_aws_partition,
+    get_bedrock_host_region,
     is_bedrock_arn,
 )
 from litellm.llms.aws_polly.text_to_speech.transformation import AWSPollyTextToSpeechConfig
@@ -95,6 +96,38 @@ def test_contains_aws_arn(value: str, expected: bool) -> None:
     assert contains_aws_arn(value) is expected
 
 
+@pytest.mark.parametrize("endpoint_type", ["runtime", "agent", "agentcore"])
+@pytest.mark.parametrize(
+    "region", ["us-east-1", "cn-north-1", "us-gov-west-1", "us-iso-west-1", "us-isob-east-1", "eu-isoe-west-1"]
+)
+def test_every_default_bedrock_endpoint_yields_its_region(
+    endpoint_type: Literal["runtime", "agent", "agentcore"], region: str
+) -> None:
+    endpoint: Final = BaseAWSLLM()._select_default_endpoint_url(endpoint_type, region)
+
+    assert get_bedrock_host_region(f"{endpoint}/model/m/invoke") == region
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("https://vpce-0abc-1xyz.bedrock-runtime.eu-west-1.vpce.amazonaws.com/model/m/invoke", "eu-west-1"),
+        ("https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com/model/m/invoke", "us-gov-west-1"),
+        ("https://bedrock.us-east-1.amazonaws.com/model-invocation-job", "us-east-1"),
+        ("https://abc123.execute-api.us-east-1.amazonaws.com/bedrock/model/m/invoke", None),
+        ("https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/e/invocations", None),
+        ("https://bedrock-gateway.internal.example/model/m/invoke", None),
+        ("https://bedrock-runtime.us-east-1.amazonaws.com.corp.example/model/m/invoke", None),
+        ("https://bedrock-runtime.us-east-1.c2s.ic.gov/model/m/invoke", None),
+        ("https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages", None),
+        ("bedrock-runtime.us-east-1.amazonaws.com", None),
+        (None, None),
+    ],
+)
+def test_get_bedrock_host_region_reads_only_bedrock_service_hosts(url: str | None, expected: str | None) -> None:
+    assert get_bedrock_host_region(url) == expected
+
+
 def _agentcore_model(region: str) -> str:
     return f"agentcore/{get_aws_arn_prefix(region)}bedrock-agentcore:{region}:111122223333:runtime/my-agent"
 
@@ -104,11 +137,13 @@ ENDPOINT_BUILDERS: Final = {
     "bedrock_agent_default": lambda region: BaseAWSLLM()._select_default_endpoint_url("agent", region),
     "bedrock_agentcore_default": lambda region: BaseAWSLLM()._select_default_endpoint_url("agentcore", region),
     "bedrock_get_runtime_endpoint": lambda region: BaseAWSLLM().get_runtime_endpoint(None, None, region)[0],
-    "bedrock_legacy_client": lambda region: init_bedrock_client(
-        region_name=region,
-        aws_access_key_id="test-key",
-        aws_secret_access_key="test-secret",
-    ).meta.endpoint_url,
+    "bedrock_legacy_client": lambda region: (
+        init_bedrock_client(
+            region_name=region,
+            aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+            aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        ).meta.endpoint_url
+    ),
     "bedrock_batches": lambda region: BedrockBatchesConfig().get_complete_batch_url(
         api_base=None,
         api_key=None,

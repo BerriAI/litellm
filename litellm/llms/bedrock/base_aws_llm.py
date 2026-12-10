@@ -30,7 +30,12 @@ from litellm.constants import (
     BEDROCK_MAX_POLICY_SIZE,
     STS_CREDENTIAL_EXPIRY_SAFETY_MARGIN_SECONDS,
 )
-from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn, get_aws_dns_suffix
+from litellm.litellm_core_utils.aws_partition import (
+    contains_bedrock_arn,
+    get_aws_dns_suffix,
+    get_bedrock_arn_region,
+    get_bedrock_host_region,
+)
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.llms.bedrock.session_identity import resolve_bedrock_session_identity
@@ -44,6 +49,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams, AwsSessionTag, BearerPreparedRequest
 
 if TYPE_CHECKING:
+    from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSPreparedRequest
     from botocore.credentials import Credentials
     from types_boto3_sts.type_defs import AssumeRoleResponseTypeDef
@@ -738,6 +744,13 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         from litellm.llms.bedrock.common_utils import split_bedrock_region_path
 
         return split_bedrock_region_path(model)[0]
+
+    @staticmethod
+    def _get_unpinned_model_id_region(optional_params: Mapping[str, object]) -> str | None:
+        model_id: Final = optional_params.get("model_id")
+        if optional_params.get("aws_region_name") is not None or not isinstance(model_id, str):
+            return None
+        return get_bedrock_arn_region(model_id)
 
     def _get_aws_region_name(
         self,
@@ -1648,7 +1661,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             # Filter headers for AWS signature calculation
             # AWS SigV4 only includes specific headers in signature calculation
             aws_signature_headers: Final = self._filter_headers_for_aws_signature(headers)
-            sigv4: Final = SigV4Auth(credentials, "bedrock", aws_region_name)
+            sigv4: Final = SigV4Auth(credentials, "bedrock", get_bedrock_host_region(endpoint_url) or aws_region_name)
             request = AWSRequest(
                 method="POST",
                 url=endpoint_url,
@@ -1739,14 +1752,16 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         from botocore.credentials import Credentials
 
         auth_params: Final = AwsAuthParams.model_validate(optional_params)
-        aws_region_name: Final = self._get_aws_region_name(optional_params=optional_params, model=model)
+        aws_region_name: Final = get_bedrock_host_region(api_base) or self._get_aws_region_name(
+            optional_params=optional_params, model=model
+        )
         credentials: Final[Credentials] = self.resolve_credentials(
             auth_params,
             aws_region_name,
             _AWS_REQUEST_PARAMS.validate_python(optional_params) if service_name == "bedrock" else None,
         )
 
-        sigv4: Final = SigV4Auth(credentials, service_name, aws_region_name)
+        sigv4: Final = _trimming_only_ascii_whitespace(SigV4Auth)(credentials, service_name, aws_region_name)
         headers = headers or {}
         if not any(header_name.lower() == "content-type" for header_name in headers):
             headers = {"Content-Type": "application/json", **headers}
@@ -1776,6 +1791,20 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             request_headers_dict["Authorization"] = incoming_authorization
 
         return request_headers_dict, request.body
+
+
+_SIGV4_HEADER_WHITESPACE: Final = re.compile(r"[\t\n\v\f\r ]+")
+
+
+@cache
+def _trimming_only_ascii_whitespace(signer: "type[SigV4Auth]") -> "type[SigV4Auth]":
+    class AsciiWhitespaceSigV4Auth(signer):
+        # AWS trims and collapses only ASCII whitespace in a signed header value, while botocore's str.split() also
+        # drops U+0085 and U+00A0, the latin-1 text of bytes inside many UTF-8 letters such as "à" (c3 a0)
+        def _header_value(self, value: str) -> str:
+            return _SIGV4_HEADER_WHITESPACE.sub(" ", value).strip(" ")
+
+    return AsciiWhitespaceSigV4Auth
 
 
 def sign_aws_request(

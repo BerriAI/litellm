@@ -1,9 +1,9 @@
 import asyncio
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, cast
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -12,12 +12,19 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import VERTEX_BATCH_PREDICTION_JOBS_ROUTE
-from litellm.litellm_core_utils.core_helpers import SupportsGet, as_object_list, iter_items, joined, require_get
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import (
-    InteractionsUsageObjectTransformation,
+from litellm.cost.rerank.calculator import rerank_cost
+from litellm.cost.shared.usage import InteractionsUsageObjectTransformation
+from litellm.litellm_core_utils.core_helpers import (
+    SupportsGet,
+    as_object_list,
+    as_str_mapping,
+    iter_items,
+    joined,
+    loads_json_object,
+    require_get,
 )
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.vertex_ai.common_utils import (
     get_vertex_ai_lyria_generation_cost,
     get_vertex_location_from_url,
@@ -26,6 +33,7 @@ from litellm.llms.vertex_ai.common_utils import (
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     ModelResponseIterator as VertexModelResponseIterator,
 )
+from litellm.llms.vertex_ai.rerank.transformation import VertexAIRerankConfig
 from litellm.llms.vertex_ai.vector_stores.search_api.transformation import (
     VertexSearchAPIVectorStoreConfig,
 )
@@ -71,10 +79,18 @@ else:
     PassThroughEndpointLogging = Any
     LiteLLMBatch = Any
 
+DISCOVERY_RANK_URL: Final = re.compile(
+    r"https://discoveryengine\.googleapis\.com/v1(?:beta|alpha)?/projects/[^/?#]+/locations/[^/?#]+/"
+    r"rankingConfigs/[^/?#]+:rank(?:[?#]|$)"
+)
 _VERTEX_INTERACTIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/interactions/?$")
+_INTERACTION_ITEM_PATH: Final = re.compile(r"/interactions/([^/]+)/?$")
+_PENDING_INTERACTION_STATUSES: Final = frozenset({"queued", "in_progress"})
 _INTERACTIONS_RESPONSE_BODY: Final = TypeAdapter(dict[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
+
+_InteractionsLogging: TypeAlias = tuple[ModelResponse | None, dict[str, object]]
 
 
 def _interactions_model(
@@ -90,6 +106,25 @@ def _interactions_model(
     return None
 
 
+def _stream_events(chunks: Iterable[str]) -> Iterator[Mapping[str, object]]:
+    return filter(None, (loads_json_object(chunk.lstrip().removeprefix("data:")) for chunk in chunks))
+
+
+def _stream_interactions(chunks: Iterable[str]) -> Iterator[Mapping[str, object]]:
+    return filter(None, (as_str_mapping(event.get("interaction")) for event in _stream_events(chunks)))
+
+
+def _last_interaction_with_usage(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
+    return next((item for item in _stream_interactions(reversed(all_chunks)) if item.get("usage")), None)
+
+
+def _record_vertex_location(logging_obj: LiteLLMLoggingObj, url_route: str) -> str | None:
+    vertex_location: Final = get_vertex_location_from_url(url_route)
+    if vertex_location is not None:
+        logging_obj.optional_params["vertex_location"] = vertex_location
+    return vertex_location
+
+
 def _dict_getter(value: object) -> SupportsGet | None:
     """The value's key reader when it is a dict, else None."""
     return require_get(value) if _is_dict(value) else None
@@ -97,6 +132,72 @@ def _dict_getter(value: object) -> SupportsGet | None:
 
 def _is_dict(value: object) -> bool:
     return isinstance(value, dict)
+
+
+def _is_lyria(model: str) -> bool:
+    return get_vertex_ai_lyria_generation_cost(model=model) is not None
+
+
+def _candidate_parts(candidate: object) -> Sequence[object]:
+    candidate_fields: Final = _dict_getter(candidate)
+    content: Final = None if candidate_fields is None else _dict_getter(candidate_fields.get("content"))
+    return (None if content is None else as_object_list(content.get("parts"))) or ()
+
+
+def _is_audio_part(part: object) -> bool:
+    part_fields: Final = _dict_getter(part)
+    inline_data: Final = None if part_fields is None else _dict_getter(part_fields.get("inlineData"))
+    mime_type: Final = None if inline_data is None else inline_data.get("mimeType")
+    return isinstance(mime_type, str) and mime_type.startswith("audio/")
+
+
+def _generate_content_audio_clip_count(response_body: Mapping[str, object]) -> int:
+    candidates: Final = as_object_list(response_body.get("candidates")) or ()
+    return sum(1 for part in chain.from_iterable(map(_candidate_parts, candidates)) if _is_audio_part(part))
+
+
+def _has_audio_payload(output: object) -> bool:
+    fields: Final = as_str_mapping(output)
+    return fields is not None and fields.get("type") == "audio" and bool(fields.get("data") or fields.get("uri"))
+
+
+def _model_output_step_clips(value: object) -> int | None:
+    step: Final = as_str_mapping(value)
+    if step is None or step.get("type") != "model_output":
+        return None
+    return sum(map(_has_audio_payload, as_object_list(step.get("content")) or ()))
+
+
+def _interactions_audio_clip_count(response_body: Mapping[str, object]) -> int:
+    steps: Final = as_object_list(response_body.get("steps"))
+    if steps is not None:
+        return sum(_model_output_step_clips(step) or 0 for step in steps)
+    return sum(map(_has_audio_payload, as_object_list(response_body.get("outputs")) or ()))
+
+
+def _interaction_content_event(event: Mapping[str, object]) -> tuple[object, int | None, int | None]:
+    kind: Final = event.get("event_type")
+    raw_index: Final = event.get("index")
+    index: Final = raw_index if isinstance(raw_index, int) else None
+    if kind == "step.start":
+        return kind, index, _model_output_step_clips(event.get("step"))
+    output: Final = event.get("content" if kind == "content.start" else "delta")
+    return kind, index, int(_has_audio_payload(output))
+
+
+def _completed_interaction_audio_clips(chunks: Iterable[str]) -> Iterator[int]:
+    pending: Final[dict[int | None, int]] = {}  # mutable-ok: interleaved outputs accrue clips until their stop
+    for kind, index, clips in map(_interaction_content_event, _stream_events(chunks)):
+        if kind in ("content.start", "step.start"):
+            if clips is None:
+                pending.pop(index, None)
+            else:
+                pending[index] = clips
+        elif kind in ("content.delta", "step.delta") and clips:
+            if kind == "content.delta" or index in pending:
+                pending[index] = max(pending.get(index, 0), clips)
+        elif kind in ("content.stop", "step.stop"):
+            yield pending.pop(index, 0)
 
 
 class GeminiSseChunkParser(VertexModelResponseIterator):
@@ -122,6 +223,55 @@ class VertexPassthroughLoggingHandler:
         return _VERTEX_INTERACTIONS_PATH.search(urlparse(url_route).path) is not None
 
     @staticmethod
+    def interactions_provider(url_route: str, custom_llm_provider: str | None) -> Literal["vertex_ai", "gemini"] | None:
+        if not VertexPassthroughLoggingHandler.is_interactions_route(url_route):
+            return None
+        if custom_llm_provider == "gemini":
+            return "gemini"
+        return "vertex_ai" if VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route) else None
+
+    @staticmethod
+    def interaction_id_of_item_route(url_route: str) -> str | None:
+        match: Final = _INTERACTION_ITEM_PATH.search(urlparse(url_route).path)
+        return None if match is None else match.group(1)
+
+    @staticmethod
+    def creates_pollable_background_interaction(
+        method: str,
+        url_route: str,
+        request_body: Mapping[str, object],
+        response_body: Mapping[str, object],
+    ) -> bool:
+        return (
+            method == "POST"
+            and VertexPassthroughLoggingHandler.is_interactions_route(url_route)
+            and request_body.get("background") is True
+            and response_body.get("status") in _PENDING_INTERACTION_STATUSES
+            and isinstance(response_body.get("id"), str)
+        )
+
+    @staticmethod
+    def background_interaction_left_unfinished_by_stream(all_chunks: Sequence[str]) -> Mapping[str, object] | None:
+        if _last_interaction_with_usage(all_chunks) is not None:
+            return None
+        return next(
+            (
+                interaction
+                for interaction in _stream_interactions(all_chunks)
+                if interaction.get("status") in _PENDING_INTERACTION_STATUSES
+            ),
+            None,
+        )
+
+    @staticmethod
+    def is_finished_interaction(response_body: Mapping[str, object]) -> bool:
+        return response_body.get(
+            "status"
+        ) not in _PENDING_INTERACTION_STATUSES and InteractionsUsageObjectTransformation.is_interactions_usage_object(
+            response_body.get("usage")
+        )
+
+    @staticmethod
     def interactions_passthrough_handler(
         httpx_response: httpx.Response,
         request_body: Mapping[str, object] | None,
@@ -133,10 +283,75 @@ class VertexPassthroughLoggingHandler:
         vertex_location: str | None,
     ) -> PassThroughEndpointLoggingTypedDict:
         response_body: Final = _INTERACTIONS_RESPONSE_BODY.validate_python(httpx_response.json())
+        result, logging_kwargs = VertexPassthroughLoggingHandler._interactions_logging_result(
+            response_body=response_body,
+            request_body=request_body,
+            logging_obj=logging_obj,
+            kwargs=kwargs,
+            start_time=start_time,
+            end_time=end_time,
+            custom_llm_provider=custom_llm_provider,
+            vertex_location=vertex_location,
+        )
+        model: Final = _interactions_model(response_body, request_body)
+        if custom_llm_provider != "vertex_ai" or model is None or not _is_lyria(model):
+            return {"result": result, "kwargs": logging_kwargs}
+        return {
+            "result": result,
+            "kwargs": VertexPassthroughLoggingHandler._lyria_clip_cost_kwargs(
+                logging_obj=logging_obj,
+                model=model,
+                kwargs=logging_kwargs,
+                clip_count=_interactions_audio_clip_count(response_body),
+            ),
+        }
+
+    @staticmethod
+    def interactions_stream_passthrough_handler(
+        all_chunks: Sequence[str],
+        request_body: Mapping[str, object] | None,
+        logging_obj: LiteLLMLoggingObj,
+        start_time: datetime,
+        end_time: datetime,
+        custom_llm_provider: Literal["vertex_ai", "gemini"],
+        url_route: str,
+    ) -> _InteractionsLogging:
+        vertex_location: Final = _record_vertex_location(logging_obj, url_route)
+        interaction: Final = _last_interaction_with_usage(all_chunks) or {}
+        result, kwargs = VertexPassthroughLoggingHandler._interactions_logging_result(
+            response_body=interaction,
+            request_body=request_body,
+            logging_obj=logging_obj,
+            kwargs={},
+            start_time=start_time,
+            end_time=end_time,
+            custom_llm_provider=custom_llm_provider,
+            vertex_location=vertex_location,
+        )
+
+        model: Final = _interactions_model(interaction, request_body)
+        if custom_llm_provider != "vertex_ai" or model is None or not _is_lyria(model):
+            return result, kwargs
+        clips: Final = sum(_completed_interaction_audio_clips(all_chunks))
+        return result, VertexPassthroughLoggingHandler._lyria_clip_cost_kwargs(
+            logging_obj, model, kwargs, clips, streaming_response=result
+        )
+
+    @staticmethod
+    def _interactions_logging_result(
+        response_body: Mapping[str, object],
+        request_body: Mapping[str, object] | None,
+        logging_obj: LiteLLMLoggingObj,
+        kwargs: Mapping[str, object],
+        start_time: datetime,
+        end_time: datetime,
+        custom_llm_provider: Literal["vertex_ai", "gemini"],
+        vertex_location: str | None,
+    ) -> _InteractionsLogging:
         usage_object: Final = response_body.get("usage")
         model: Final = _interactions_model(response_body, request_body)
         if model is None or not InteractionsUsageObjectTransformation.is_interactions_usage_object(usage_object):
-            return {"result": None, "kwargs": kwargs}
+            return None, {**kwargs}
 
         litellm_model_response: Final = ModelResponse(
             model=model,
@@ -149,7 +364,7 @@ class VertexPassthroughLoggingHandler:
             VertexPassthroughLoggingHandler._create_vertex_response_logging_payload_for_generate_content(
                 litellm_model_response=litellm_model_response,
                 model=model,
-                kwargs=kwargs,
+                kwargs={**kwargs},
                 start_time=start_time,
                 end_time=end_time,
                 logging_obj=logging_obj,
@@ -157,10 +372,7 @@ class VertexPassthroughLoggingHandler:
                 vertex_location=vertex_location,
             )
         )
-        return {
-            "result": litellm_model_response,
-            "kwargs": {**logging_kwargs, "custom_llm_provider": custom_llm_provider},
-        }
+        return litellm_model_response, {**logging_kwargs, "custom_llm_provider": custom_llm_provider}
 
     @staticmethod
     def vertex_passthrough_handler(
@@ -174,9 +386,14 @@ class VertexPassthroughLoggingHandler:
         request_body: dict[str, object] | None = None,
         **kwargs: object,
     ) -> PassThroughEndpointLoggingTypedDict:
-        vertex_location: Final = get_vertex_location_from_url(url_route)
-        if vertex_location is not None:
-            logging_obj.optional_params["vertex_location"] = vertex_location
+        vertex_location: Final = _record_vertex_location(logging_obj, url_route)
+        if DISCOVERY_RANK_URL.match(url_route):
+            if request_body is None or not isinstance(rank_model := request_body.get("model"), str):
+                return {"result": None, "kwargs": kwargs}
+            cost: Final = sum(rerank_cost(rank_model, "vertex_ai", VertexAIRerankConfig.billed_units(request_body)))
+            billing: Final = {"response_cost": cost, "custom_llm_provider": "vertex_ai"}
+            logging_obj.model_call_details.update(billing)
+            return {"result": None, "kwargs": {**kwargs, **billing}}
         if VertexPassthroughLoggingHandler.is_interactions_route(url_route):
             return VertexPassthroughLoggingHandler.interactions_passthrough_handler(
                 httpx_response=httpx_response,
@@ -235,6 +452,9 @@ class VertexPassthroughLoggingHandler:
             litellm_model_response: Final[ModelResponse] = instance_of_vertex_llm.transform_pass_through_response(
                 model=model, raw_response=httpx_response, logging_obj=logging_obj
             )
+            generate_content_provider: Final = VertexPassthroughLoggingHandler._get_custom_llm_provider(
+                url_route, logging_obj
+            )
             kwargs = VertexPassthroughLoggingHandler._create_vertex_response_logging_payload_for_generate_content(
                 litellm_model_response=litellm_model_response,
                 model=model,
@@ -242,13 +462,19 @@ class VertexPassthroughLoggingHandler:
                 start_time=start_time,
                 end_time=end_time,
                 logging_obj=logging_obj,
-                custom_llm_provider=VertexPassthroughLoggingHandler._get_custom_llm_provider(url_route, logging_obj),
+                custom_llm_provider=generate_content_provider,
                 vertex_location=vertex_location,
             )
-
+            if generate_content_provider != "vertex_ai" or not _is_lyria(model):
+                return {"result": litellm_model_response, "kwargs": kwargs}
             return {
                 "result": litellm_model_response,
-                "kwargs": kwargs,
+                "kwargs": VertexPassthroughLoggingHandler._lyria_clip_cost_kwargs(
+                    logging_obj=logging_obj,
+                    model=model,
+                    kwargs=kwargs,
+                    clip_count=_generate_content_audio_clip_count(_JSON_OBJECT.validate_python(httpx_response.json())),
+                ),
             }
 
         elif "embedContent" in url_route or "batchEmbedContents" in url_route:
@@ -453,13 +679,33 @@ class VertexPassthroughLoggingHandler:
         json_response: dict,  # mutable-ok: passthrough logging receives the decoded provider response dictionary
         logging_obj: LiteLLMLoggingObj,
         model: str,
-        kwargs: dict[str, object],  # mutable-ok: passthrough logging enriches the shared callback metadata dictionary
+        kwargs: Mapping[str, object],
     ) -> PassThroughEndpointLoggingTypedDict:
-        prediction_count: Final = VertexPassthroughLoggingHandler._get_audio_prediction_count(
-            json_response=json_response
-        )
-        response_cost: Final = (get_vertex_ai_lyria_generation_cost(model=model) or 0.0) * prediction_count
+        standard_pass_through_response_object: Final[StandardPassThroughResponseObject] = {
+            "response": json_response,
+        }
+        return {
+            "result": standard_pass_through_response_object,
+            "kwargs": VertexPassthroughLoggingHandler._lyria_clip_cost_kwargs(
+                logging_obj=logging_obj,
+                model=model,
+                kwargs=kwargs,
+                clip_count=VertexPassthroughLoggingHandler._get_audio_prediction_count(json_response=json_response),
+            ),
+        }
 
+    @staticmethod
+    def _lyria_clip_cost_kwargs(
+        logging_obj: LiteLLMLoggingObj,
+        model: str,
+        kwargs: Mapping[str, object],
+        clip_count: int,
+        streaming_response: ModelResponse | TextCompletionResponse | None = None,
+    ) -> dict[str, object]:  # mutable-ok: PassThroughEndpointLoggingTypedDict types its kwargs as a dict
+        response_cost: Final = (get_vertex_ai_lyria_generation_cost(model=model) or 0.0) * clip_count
+
+        if streaming_response is not None:
+            set_hidden_param(streaming_response, "response_cost", response_cost)
         logging_obj.model = model  # rebind-ok: passthrough attribution records the resolved Vertex model
         logging_obj.model_call_details[  # rebind-ok: passthrough attribution enriches callback metadata
             "model"
@@ -473,20 +719,7 @@ class VertexPassthroughLoggingHandler:
         logging_obj.model_call_details[  # rebind-ok: passthrough attribution enriches callback metadata
             "response_cost"
         ] = response_cost
-
-        kwargs[  # rebind-ok: callback metadata is enriched for downstream hooks
-            "response_cost"
-        ] = response_cost
-        kwargs["model"] = model  # rebind-ok: callback metadata records the resolved model
-        kwargs["custom_llm_provider"] = "vertex_ai"  # rebind-ok: callback metadata records the resolved provider
-
-        standard_pass_through_response_object: Final[StandardPassThroughResponseObject] = {
-            "response": json_response,
-        }
-        return {
-            "result": standard_pass_through_response_object,
-            "kwargs": kwargs,
-        }
+        return {**kwargs, "response_cost": response_cost, "model": model, "custom_llm_provider": "vertex_ai"}
 
     @staticmethod
     def _is_audio_predict_response(
@@ -612,9 +845,7 @@ class VertexPassthroughLoggingHandler:
         - Logs in litellm callbacks
         """
         kwargs: dict[str, object] = {}
-        vertex_location: Final = get_vertex_location_from_url(url_route)
-        if vertex_location is not None:
-            litellm_logging_obj.optional_params["vertex_location"] = vertex_location
+        vertex_location: Final = _record_vertex_location(litellm_logging_obj, url_route)
         model = model or VertexPassthroughLoggingHandler.extract_model_from_url(url_route)
         complete_streaming_response: Final = VertexPassthroughLoggingHandler._build_complete_streaming_response(
             all_chunks=all_chunks,
@@ -632,22 +863,31 @@ class VertexPassthroughLoggingHandler:
                 "kwargs": kwargs,
             }
 
-        kwargs = VertexPassthroughLoggingHandler._create_vertex_response_logging_payload_for_generate_content(
-            litellm_model_response=complete_streaming_response,
-            model=model,
-            kwargs=kwargs,
-            start_time=start_time,
-            end_time=end_time,
-            logging_obj=litellm_logging_obj,
-            custom_llm_provider=VertexPassthroughLoggingHandler._get_custom_llm_provider(
-                url_route, litellm_logging_obj
-            ),
-            vertex_location=vertex_location,
+        provider: Final = VertexPassthroughLoggingHandler._get_custom_llm_provider(url_route, litellm_logging_obj)
+        logging_kwargs: Final = (
+            VertexPassthroughLoggingHandler._create_vertex_response_logging_payload_for_generate_content(
+                litellm_model_response=complete_streaming_response,
+                model=model,
+                kwargs=kwargs,
+                start_time=start_time,
+                end_time=end_time,
+                logging_obj=litellm_logging_obj,
+                custom_llm_provider=provider,
+                vertex_location=vertex_location,
+            )
         )
 
+        if provider == "vertex_ai" and "streamGenerateContent" in url_route and _is_lyria(model):
+            clips: Final = sum(map(_generate_content_audio_clip_count, _stream_events(all_chunks)))
+            return {
+                "result": complete_streaming_response,
+                "kwargs": VertexPassthroughLoggingHandler._lyria_clip_cost_kwargs(
+                    litellm_logging_obj, model, logging_kwargs, clips, streaming_response=complete_streaming_response
+                ),
+            }
         return {
             "result": complete_streaming_response,
-            "kwargs": kwargs,
+            "kwargs": logging_kwargs,
         }
 
     _handle_logging_vertex_collected_chunks = handle_logging_vertex_collected_chunks
@@ -847,6 +1087,7 @@ class VertexPassthroughLoggingHandler:
         # pretty print standard logging object
         verbose_proxy_logger.debug("kwargs= %s", kwargs)
 
+        set_hidden_param(litellm_model_response, "provider_response_id", litellm_model_response.id)
         # set litellm_call_id to logging response object
         litellm_model_response.id = logging_obj.litellm_call_id
         logging_obj.model = litellm_model_response.model or model

@@ -1581,7 +1581,28 @@ class GeminiMediaSource:
     inline_in_tool_result: bool = False
     document_metadata: Mapping[str, object] | None = None
     spreadsheet_metadata: Mapping[str, object] | None = None
+    audio_metadata: Mapping[str, object] | None = None
     max_download_bytes: int | None = None
+    malformed_slices: tuple[str, ...] = ()
+
+
+def _malformed_slices(fields: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(key for key in keys if fields.get(key) is not None and as_str_mapping(fields.get(key)) is None)
+
+
+def require_well_formed_slices(
+    source: GeminiMediaSource, *, model: str | None, custom_llm_provider: str, drop_params: bool
+) -> GeminiMediaSource:
+    if not source.malformed_slices or drop_params:
+        return source
+    raise litellm.BadRequestError(
+        message=(
+            f"{', '.join(source.malformed_slices)} on media must be an object. "
+            "Fix them, remove them, or set drop_params=True."
+        ),
+        model=model or "",
+        llm_provider=custom_llm_provider,
+    )
 
 
 def gemini_tool_media_needs_download(source: GeminiMediaSource) -> bool:
@@ -1642,6 +1663,8 @@ def _gemini_url_media_source(url: str, fields: Mapping[str, object]) -> GeminiMe
         detail=detail if isinstance(detail, str) else None,
         video_metadata=as_str_mapping(fields.get("video_metadata")),
         inline_in_tool_result=True,
+        audio_metadata=as_str_mapping(fields.get("audio_metadata")),
+        malformed_slices=_malformed_slices(fields, ("video_metadata", "audio_metadata")),
     )
 
 
@@ -1679,11 +1702,14 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         if not isinstance(audio_data, str) or not isinstance(audio_format, str):
             return None
         audio_mime: Final = audio_format if audio_format.startswith("audio/") else f"audio/{audio_format}"
+        audio_fields: Final = {**content, **audio}
         return GeminiMediaSource(
             url=convert_generic_image_chunk_to_openai_image_obj(
                 GenericImageParsingChunk(type="base64", media_type=audio_mime, data=audio_data)
             ),
             format=audio_mime,
+            audio_metadata=as_str_mapping(audio_fields.get("audio_metadata")),
+            malformed_slices=_malformed_slices(audio_fields, ("audio_metadata",)),
         )
     if content_type not in ("file", "input_file"):
         return None
@@ -1707,6 +1733,10 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         inline_in_tool_result=source == file_data,
         document_metadata=as_str_mapping(file.get("document_metadata")),
         spreadsheet_metadata=as_str_mapping(file.get("spreadsheet_metadata")),
+        audio_metadata=as_str_mapping(file.get("audio_metadata")),
+        malformed_slices=_malformed_slices(
+            file, ("video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata")
+        ),
     )
 
 
@@ -1721,7 +1751,10 @@ def _gemini_tool_media_part(
     drop_params: bool = False,
 ) -> VertexPartType | None:
     from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES, gemini_fetches_url_itself
-    from litellm.llms.vertex_ai.gemini.transformation import changes_gemini_media_settings, encode_gemini_media_source
+    from litellm.llms.vertex_ai.gemini.transformation import (
+        encode_gemini_media_source,
+        vertex_supported_media_source,
+    )
 
     source: Final = gemini_media_source(content)
     if source is None:
@@ -1732,21 +1765,23 @@ def _gemini_tool_media_part(
                 llm_provider=custom_llm_provider or "gemini",
             )
         return None
-    vertex_nested: Final = nested and custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
-    drops_video_settings: Final = (
-        vertex_nested
-        and content.get("type") == "video_url"
-        and changes_gemini_media_settings(source.detail, source.video_metadata)
+    checked_source: Final = require_well_formed_slices(
+        source, model=model, custom_llm_provider=custom_llm_provider or "gemini", drop_params=drop_params
     )
-    if drops_video_settings and not drop_params:
-        raise litellm.BadRequestError(
-            message=(
-                "Vertex ignores detail and video_metadata on a video inside a tool result. "
-                "Move the video to a user message, remove them, or set drop_params=True."
-            ),
-            model=model or "",
-            llm_provider=custom_llm_provider or "vertex_ai",
+    vertex: Final = custom_llm_provider in ("vertex_ai", "vertex_ai_beta")
+    vertex_nested: Final = nested and vertex
+    kept_source: Final = (
+        vertex_supported_media_source(
+            checked_source,
+            in_tool_result=nested,
+            is_video_url=content.get("type") == "video_url",
+            model=model,
+            custom_llm_provider=custom_llm_provider or "vertex_ai",
+            drop_params=drop_params,
         )
+        if vertex
+        else checked_source
+    )
     inline_only: Final = nested and not vertex_nested and not source.url.startswith(GEMINI_FILES_API_URI_PREFIXES)
     if inline_only and (source.url.startswith("gs://") or gemini_fetches_url_itself(source.url)):
         if drop_params:
@@ -1760,7 +1795,6 @@ def _gemini_tool_media_part(
             model=model or "",
             llm_provider=custom_llm_provider or "gemini",
         )
-    kept_source: Final = replace(source, detail=None, video_metadata=None) if vertex_nested else source
     try:
         encoded_source: Final = (
             replace(
@@ -1848,7 +1882,11 @@ def _function_response_part(part: VertexPartType, *, include_file_inspection: bo
     )
     selection: Final = (
         FunctionResponsePartType(
-            **gemini_file_inspection_metadata(part.get("document_metadata"), part.get("spreadsheet_metadata"))
+            **gemini_file_inspection_metadata(
+                document_metadata=part.get("document_metadata"),
+                spreadsheet_metadata=part.get("spreadsheet_metadata"),
+                audio_metadata=part.get("audio_metadata"),
+            )
         )
         if include_file_inspection
         else FunctionResponsePartType()
@@ -2013,7 +2051,9 @@ def sanitize_anthropic_tool_use_id(tool_use_id: str) -> str:
     return _replace_invalid_tool_use_id_chars(tool_use_id, _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS)
 
 
-def _callers_tool_use_id(tool_use_id: str) -> str:
+def _callers_tool_use_id(tool_use_id: object) -> str:
+    if not isinstance(tool_use_id, str):
+        raise TypeError(f"expected a string tool_use_id, got {type(tool_use_id).__name__}")
     return tool_use_id or _TOOL_USE_ID_FALLBACK
 
 
@@ -2420,7 +2460,7 @@ def _assistant_turn_indexes(messages: Sequence[object]) -> tuple[int, ...]:
     )
 
 
-def _split_tool_use_ids_by_message(
+def split_tool_use_ids_per_message(
     messages: Sequence[object], object_count: Callable[[object], int], sanitize: Callable[[str], str], infix: str
 ) -> tuple[Mapping[str, tuple[str, ...]], ...]:
     """Per message, the extra tool use ids each tool call of its assistant turn splits into.
@@ -2461,13 +2501,13 @@ def _split_tool_use_ids_by_message(
     return tuple(by_turn.get(turn, _NO_SPLIT_TOOL_USE_IDS) for turn in turns)
 
 
-def _split_tool_use_ids_at(
+def split_tool_use_ids_of_message(
     split_tool_use_ids_by_message: Sequence[Mapping[str, tuple[str, ...]]], message_index: int
 ) -> Mapping[str, tuple[str, ...]]:
     return split_tool_use_ids_by_message[message_index] if split_tool_use_ids_by_message else _NO_SPLIT_TOOL_USE_IDS
 
 
-def _anthropic_argument_object_count(arguments: object) -> int:
+def concatenated_argument_object_count(arguments: object) -> int:
     if not isinstance(arguments, str) or _BACK_TO_BACK_JSON_OBJECTS.search(arguments) is None:
         return 1
     try:
@@ -3541,8 +3581,8 @@ def anthropic_messages_pt(
     replaced_server_tool_answers: Final = server_tool_answers_replaced_by_their_result(messages)
     client_answered_tool_ids: Final = _tool_call_ids_in_tool_messages(messages) - replaced_server_tool_answers
     rename_tool_use_id: Final = sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id
-    split_tool_use_ids_by_message: Final = _split_tool_use_ids_by_message(
-        messages, _anthropic_argument_object_count, rename_tool_use_id, "__concat_"
+    split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
+        messages, concatenated_argument_object_count, rename_tool_use_id, "__concat_"
     )
 
     # add role=tool support to allow function call result/error submission
@@ -3681,7 +3721,7 @@ def anthropic_messages_pt(
                 user_content.extend(
                     _anthropic_tool_results_for_split_ids(
                         _tool_result,
-                        _split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i).get(
+                        split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i).get(
                             str(message_field(user_message_types_block, "tool_call_id")), ()
                         ),
                     )
@@ -3746,7 +3786,7 @@ def anthropic_messages_pt(
                     tool_results=_provider_specific_fields.get("tool_results"),
                     answered_tool_ids=client_answered_tool_ids,
                     server_tool_call_ids=_server_tool_call_ids(assistant_content_block),
-                    split_tool_use_ids=_split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i),
+                    split_tool_use_ids=split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i),
                     rename_tool_use_id=rename_tool_use_id,
                 )
                 if assistant_tool_calls is not None
@@ -5857,7 +5897,7 @@ class BedrockConverseMessagesProcessor:
             messages, model, llm_provider, user_continue_message
         )
         message_objects: Final = cast(Sequence[object], messages)  # cast-ok: the builders take an untyped list
-        split_tool_use_ids_by_message: Final = _split_tool_use_ids_by_message(
+        split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
             messages, _bedrock_argument_object_count, _sanitize_bedrock_tool_use_id, "_"
         )
         message_count: Final = len(messages)
@@ -5963,7 +6003,7 @@ class BedrockConverseMessagesProcessor:
                 tool_content.extend(
                     _bedrock_tool_results_for_split_ids(
                         tool_call_result,
-                        _split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i).get(
+                        split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i).get(
                             str(message_field(current_message, "tool_call_id")), ()
                         ),
                     )
@@ -6098,7 +6138,7 @@ class BedrockConverseMessagesProcessor:
                             model=model,
                             deployment_model=deployment_model,
                             model_info=model_info,
-                            split_tool_use_ids=_split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i),
+                            split_tool_use_ids=split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i),
                         )
                     )
 
@@ -6343,7 +6383,7 @@ def _bedrock_converse_messages_pt(
         messages, model, llm_provider, user_continue_message
     )
     message_objects: Final = cast(Sequence[object], messages)  # cast-ok: the builders take an untyped list
-    split_tool_use_ids_by_message: Final = _split_tool_use_ids_by_message(
+    split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
         messages, _bedrock_argument_object_count, _sanitize_bedrock_tool_use_id, "_"
     )
     message_count: Final = len(messages)
@@ -6449,7 +6489,7 @@ def _bedrock_converse_messages_pt(
             tool_content.extend(
                 _bedrock_tool_results_for_split_ids(
                     tool_call_result,
-                    _split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i).get(
+                    split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i).get(
                         str(message_field(current_message, "tool_call_id")), ()
                     ),
                 )
@@ -6583,7 +6623,7 @@ def _bedrock_converse_messages_pt(
                         model=model,
                         deployment_model=deployment_model,
                         model_info=model_info,
-                        split_tool_use_ids=_split_tool_use_ids_at(split_tool_use_ids_by_message, msg_i),
+                        split_tool_use_ids=split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i),
                     )
                 )
 
@@ -6647,11 +6687,11 @@ def add_cache_point_tool_block(
 ) -> BedrockToolBlock | None:
     from litellm.llms.bedrock.common_utils import (
         bedrock_cache_point_ttl_supported,
-        bedrock_model_accepts_cache_points,
+        bedrock_model_accepts_tool_cache_points,
     )
 
     cache_control: Final = tool.get("cache_control", None)
-    if cache_control is not None and bedrock_model_accepts_cache_points(model, deployment_model, model_info):
+    if cache_control is not None and bedrock_model_accepts_tool_cache_points(model, deployment_model, model_info):
         cache_point: Final = cache_control.get("type", "ephemeral")
         if cache_point == "ephemeral":
             cache_point_block: Final[CachePointBlock] = {"type": "default"}
@@ -7027,6 +7067,16 @@ def _render_custom_prompt_template(template: Mapping[str, object], messages: Seq
     )
 
 
+def _custom_prompt_part_text(part: object) -> str:
+    match part:
+        case str() as text:
+            return text
+        case {"text": str() as text}:
+            return text
+        case _:
+            return ""
+
+
 def custom_prompt(
     role_dict: Mapping[str, Mapping[str, str]],
     messages: list,
@@ -7052,14 +7102,13 @@ def custom_prompt(
         post_message_str = (
             role_dict[role]["post_message"] if role in role_dict and "post_message" in role_dict[role] else ""
         )
-        if isinstance(message["content"], str):
-            prompt += pre_message_str + message["content"] + post_message_str
-        elif isinstance(message["content"], list):
-            text_str = ""
-            for content in message["content"]:
-                if content.get("text", None) is not None and isinstance(content["text"], str):
-                    text_str += content["text"]
-            prompt += pre_message_str + text_str + post_message_str
+        match message.get("content"):
+            case str() as text:
+                prompt += pre_message_str + text + post_message_str
+            case list() as parts:
+                prompt += pre_message_str + "".join(map(_custom_prompt_part_text, parts)) + post_message_str
+            case _:
+                pass
 
         if role == "assistant":
             prompt += eos_token

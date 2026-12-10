@@ -11,6 +11,7 @@ from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from botocore.credentials import Credentials
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict, Unpack
@@ -626,6 +627,19 @@ def stub_aws_sdk_client(monkeypatch):
         monkeypatch.delenv(env_var, raising=False)
 
     return captured
+
+
+class _StaticKeyBoto3Session:
+    def __init__(self, *, aws_access_key_id: str, aws_secret_access_key: str, region_name: str | None) -> None:
+        self._credentials = Credentials(aws_access_key_id, aws_secret_access_key)
+
+    def get_credentials(self) -> Credentials:
+        return self._credentials
+
+
+@pytest.fixture
+def static_key_boto3_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("boto3.Session", _StaticKeyBoto3Session)
 
 
 @pytest.fixture
@@ -2087,9 +2101,7 @@ class TestBedrockRealtimeGuardrails:
         assert any("audioInput" in event for event in events[clean_text_index:]), "the client's response.create runs"
 
     @pytest.mark.asyncio
-    async def test_client_message_the_guardrail_cannot_parse_never_reaches_bedrock(
-        self, stub_aws_models: None
-    ) -> None:
+    async def test_client_message_the_guardrail_cannot_parse_never_reaches_bedrock(self, stub_aws_models: None) -> None:
         lone_surrogate_text: Final = self._user_text(f"{self.BLOCKED_TEXT} \ud800")
 
         stream, _ = await self._forward_client(
@@ -2359,7 +2371,7 @@ class TestBedrockRealtimeGuardrails:
 
     @pytest.mark.asyncio
     async def test_proxy_request_guardrails_and_key_reach_the_bedrock_session(
-        self, stub_aws_sdk_client: dict[str, object], monkeypatch: pytest.MonkeyPatch
+        self, stub_aws_sdk_client: dict[str, object], static_key_boto3_session: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         class ProxyLogging(FakeLogging):
             def update_from_kwargs(self, **kwargs: object) -> None:
@@ -2392,18 +2404,12 @@ class TestBedrockRealtimeGuardrails:
 
     @pytest.mark.asyncio
     async def test_a_key_that_opted_out_of_global_guardrails_is_not_screened(
-        self, stub_aws_sdk_client: dict[str, object], monkeypatch: pytest.MonkeyPatch
+        self, stub_aws_sdk_client: dict[str, object], static_key_boto3_session: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         class ProxyLogging(FakeLogging):
             def update_from_kwargs(self, **kwargs: object) -> None:
                 pass
 
-        frozen_credentials: Final = SimpleNamespace(access_key="k", secret_key="s", token=None)
-        credentials: Final = SimpleNamespace(get_frozen_credentials=lambda: frozen_credentials)
-        monkeypatch.setattr(
-            "litellm.llms.bedrock.realtime.handler.run_aws_signing",
-            AsyncMock(side_effect=[credentials, frozen_credentials]),
-        )
         guardrail: Final = self._guardrail()
         monkeypatch.setattr(litellm, "callbacks", [guardrail])
         stream: Final = ScriptedBedrockStream([], receiver_type=DrainedThenOpenBedrockReceiver)
@@ -2562,7 +2568,6 @@ class TestBedrockRealtimeTurnLimits:
 
         assert limiter.charges == (48, 72)
         assert client_ws.charges_seen_with_done == ((48,), (48, 72))
-
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("client_audio_streamed", [True, False], ids=["audio_started", "text_started"])
