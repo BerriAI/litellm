@@ -202,6 +202,10 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
         return (self._username, password) if self._username else (password,)
 
     @property
+    def username(self) -> str | None:
+        return self._username
+
+    @property
     def refresh_seconds(self) -> float:
         return self._refresh_seconds
 

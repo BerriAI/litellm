@@ -33,8 +33,10 @@ from litellm._redis import (
     get_redis_connection_pool,
     get_redis_url_from_environment,
     merge_redis_kwargs,
+    _sentinel_auth_kwargs,
     password_refresh_enabled,
     resolve_secret_references,
+    secret_manager_cache_warning,
 )
 from litellm._redis_credential_provider import (
     AzureADCredentialProvider,
@@ -3417,6 +3419,13 @@ def test_redis_py_kwargs_catalog_names_the_environment_kwargs_python_reads():
     assert catalogued == frozenset(_get_redis_env_kwarg_mapping().values())
 
 
+_URL_PASSWORD: Final = "-".join(("url", "pass"))
+
+
+def _url_with_credentials(username: str) -> str:
+    return f"rediss://{username}:{_URL_PASSWORD}@cache.example.com:6380"
+
+
 @pytest.fixture
 def password_read_every_connection(monkeypatch):
     """Password refresh with no reuse window, so each read of the provider reaches the secret."""
@@ -3500,13 +3509,45 @@ def test_password_refresh_drops_the_url_userinfo_it_replaces(
     monkeypatch.setenv("CACHE_PASSWORD", "rotating-password")
 
     redis_kwargs = _get_redis_client_logic(
-        url="rediss://url-user:url-pass@cache.example.com:6380",
+        url=_url_with_credentials("url-user"),
         password="os.environ/CACHE_PASSWORD",
         password_refresh=True,
     )
 
     assert redis_kwargs["url"] == "rediss://cache.example.com:6380"
-    assert redis_kwargs["credential_provider"].get_credentials() == ("rotating-password",)
+    assert redis_kwargs["credential_provider"].get_credentials() == ("url-user", "rotating-password")
+
+
+def test_password_refresh_prefers_the_username_setting_over_the_one_in_the_url(
+    clean_redis_environment, password_read_every_connection, monkeypatch
+):
+    monkeypatch.setenv("CACHE_PASSWORD", "rotating-password")
+
+    redis_kwargs = _get_redis_client_logic(
+        url=_url_with_credentials("url%20user"),
+        username="acl-user",
+        password="os.environ/CACHE_PASSWORD",
+        password_refresh=True,
+    )
+
+    assert redis_kwargs["credential_provider"].get_credentials() == ("acl-user", "rotating-password")
+
+
+def test_password_refresh_leaves_a_password_that_only_the_url_holds_fixed_and_says_so(
+    clean_redis_environment, password_read_every_connection, caplog
+):
+    litellm._redis._warn_once.cache_clear()
+    settings = {"url": _url_with_credentials("url-user"), "password_refresh": True}
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        redis_kwargs = _get_redis_client_logic(**settings)
+        _get_redis_client_logic(**settings)
+
+    warnings = [record.getMessage() for record in caplog.records if "inside the Redis url" in record.getMessage()]
+    assert redis_kwargs["url"] == _url_with_credentials("url-user")
+    assert "credential_provider" not in redis_kwargs
+    assert len(warnings) == 1
+    assert _URL_PASSWORD not in caplog.text
 
 
 def test_password_refresh_keeps_a_password_written_in_the_config_fixed(
@@ -3703,3 +3744,62 @@ def test_resolving_a_redis_config_keeps_only_a_refreshed_password_as_a_reference
     resolved = resolve_secret_references(params, keeps_password_reference=password_refresh_enabled(password_refresh))
 
     assert resolved == {"host": "cache.example.com", "port": 6379, "password": expected_password}
+
+
+class _AwsLikeSecretManager:
+    """Answers the way the AWS Secrets Manager client does for a secret it does not hold: None, no exception."""
+
+    def sync_read_secret(self, secret_name: str, primary_secret_name: str | None = None) -> str | None:
+        return None
+
+
+def test_password_refresh_switch_in_the_environment_is_honored_when_the_secret_manager_has_no_such_secret(
+    clean_redis_environment, monkeypatch
+):
+    monkeypatch.setattr(litellm, "secret_manager_client", _AwsLikeSecretManager())
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.AWS_SECRET_MANAGER)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    monkeypatch.setenv("REDIS_PASSWORD_REFRESH", "true")
+
+    assert password_refresh_enabled(None) is True
+
+
+@pytest.mark.parametrize(
+    ("system", "configured_seconds", "names"),
+    [
+        (KeyManagementSystem.HASHICORP_VAULT, None, "HCP_VAULT_REFRESH_INTERVAL"),
+        (KeyManagementSystem.GOOGLE_SECRET_MANAGER, None, "GOOGLE_SECRET_MANAGER_REFRESH_INTERVAL"),
+        (KeyManagementSystem.CYBERARK, None, "CYBERARK_REFRESH_INTERVAL"),
+        (KeyManagementSystem.HASHICORP_VAULT, "20", None),
+        (KeyManagementSystem.AWS_SECRET_MANAGER, None, None),
+        (None, None, None),
+    ],
+)
+def test_a_secret_manager_that_keeps_secrets_longer_than_the_refresh_window_is_called_out(
+    monkeypatch, system, configured_seconds, names
+):
+    for variable in (
+        "HCP_VAULT_REFRESH_INTERVAL",
+        "GOOGLE_SECRET_MANAGER_REFRESH_INTERVAL",
+        "CYBERARK_REFRESH_INTERVAL",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    if configured_seconds is not None:
+        monkeypatch.setenv("HCP_VAULT_REFRESH_INTERVAL", configured_seconds)
+
+    warning = secret_manager_cache_warning(system, refresh_seconds=30.0)
+
+    assert (warning is None) is (names is None)
+    assert names is None or names in str(warning)
+
+
+def test_sentinel_monitors_keep_the_username_a_refreshed_password_moved_into_its_provider():
+    provider = RefreshingPasswordCredentialProvider(
+        secret_name="CACHE_PASSWORD", read=lambda _name: "secret-value", refresh_seconds=30.0, username="acl-user"
+    )
+
+    refreshed = _sentinel_auth_kwargs({"credential_provider": provider, "socket_timeout": 5.0}, "sentinel-secret")
+    other_provider = _sentinel_auth_kwargs({"credential_provider": _StubCredentialProvider()}, "sentinel-secret")
+
+    assert refreshed == {"socket_timeout": 5.0, "password": "sentinel-secret", "username": "acl-user"}
+    assert other_provider == {"password": "sentinel-secret"}

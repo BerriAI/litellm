@@ -387,12 +387,13 @@ def test_refreshing_password_provider_reads_once_for_connections_opened_together
 
 
 def test_refreshing_password_provider_does_not_hold_connections_behind_a_slow_read():
-    release, reading = threading.Event(), threading.Event()
+    release, reading, read_started = threading.Event(), threading.Event(), threading.Event()
     clock = _Clock()
 
     def read(secret_name: str) -> str:
         if not reading.is_set():
             return "last-good"
+        read_started.set()
         release.wait(timeout=5)
         return "rotated"
 
@@ -404,12 +405,12 @@ def test_refreshing_password_provider_does_not_hold_connections_behind_a_slow_re
     reading.set()
     with ThreadPoolExecutor(max_workers=1) as pool:
         slow_refresh = pool.submit(provider.get_credentials)
-        while not provider._lock.locked():
-            threading.Event().wait(0.001)
+        started = read_started.wait(timeout=5)
         meanwhile = provider.get_credentials()
         release.set()
         refreshed = slow_refresh.result(timeout=5)
 
+    assert started, "the slow read never began"
     assert (meanwhile, refreshed, provider.get_credentials()) == (("last-good",), ("rotated",), ("rotated",))
 
 

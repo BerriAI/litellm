@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 from functools import lru_cache, reduce
 from types import MappingProxyType
 from typing import Final
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import redis
 import redis.asyncio as async_redis
@@ -36,9 +36,16 @@ from litellm.constants import (
     REDIS_CONNECTION_POOL_TIMEOUT,
     REDIS_PASSWORD_REFRESH_SECONDS,
     REDIS_SOCKET_TIMEOUT,
+    SECRET_MANAGER_REFRESH_INTERVAL,
 )
+from litellm.litellm_core_utils.env_utils import get_env_int
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
-from litellm.secret_managers.main import read_secret_from_manager, secret_manager_would_be_consulted
+from litellm.secret_managers.main import (
+    configured_key_management_system,
+    read_secret_from_manager,
+    secret_manager_would_be_consulted,
+)
+from litellm.types.secret_managers.main import KeyManagementSystem
 
 from ._logging import verbose_logger
 
@@ -530,7 +537,9 @@ def password_refresh_enabled(setting: object) -> bool:
     configured: Final = (
         get_secret(setting) if isinstance(setting, str) and setting.startswith(_SECRET_REFERENCE_PREFIX) else setting
     )
-    return _coerces_to_true(get_secret("REDIS_PASSWORD_REFRESH") if configured is None else configured)
+    if configured is not None:
+        return _coerces_to_true(configured)
+    return _coerces_to_true(os.environ.get("REDIS_PASSWORD_REFRESH") or get_secret("REDIS_PASSWORD_REFRESH"))
 
 
 def resolve_secret_references(params: Mapping[str, object], keeps_password_reference: bool) -> Mapping[str, object]:
@@ -552,8 +561,46 @@ def _read_refreshed_password(secret_name: str) -> str | None:
     return os.environ.get(secret_name)
 
 
+_SECRET_MANAGER_READ_CACHES: Final = MappingProxyType(
+    {
+        KeyManagementSystem.GOOGLE_SECRET_MANAGER: (
+            "GOOGLE_SECRET_MANAGER_REFRESH_INTERVAL",
+            SECRET_MANAGER_REFRESH_INTERVAL,
+        ),
+        KeyManagementSystem.HASHICORP_VAULT: ("HCP_VAULT_REFRESH_INTERVAL", SECRET_MANAGER_REFRESH_INTERVAL),
+        KeyManagementSystem.CYBERARK: ("CYBERARK_REFRESH_INTERVAL", 300),
+    }
+)
+
+
+def secret_manager_cache_warning(
+    key_management_system: KeyManagementSystem | None, refresh_seconds: float
+) -> str | None:
+    """What to tell the operator when the configured secret manager client keeps a secret longer than the password
+    refresh window, since the refresh then keeps getting the client's cached password."""
+    if key_management_system is None:
+        return None
+    cached: Final = _SECRET_MANAGER_READ_CACHES.get(key_management_system)
+    if cached is None:
+        return None
+    variable, default_seconds = cached
+    kept_seconds: Final = get_env_int(variable, default_seconds)
+    if kept_seconds <= refresh_seconds:
+        return None
+    return (
+        f"Redis password_refresh reads through {key_management_system.value}, which keeps a secret it read for "
+        f"{kept_seconds} seconds. A rotated Redis password is not seen until then. Set {variable} to at most the "
+        "time your rotation keeps the old password valid."
+    )
+
+
 @lru_cache(maxsize=None)
 def _refreshing_password_provider(secret_name: str, username: str | None) -> RefreshingPasswordCredentialProvider:
+    cache_warning: Final = secret_manager_cache_warning(
+        configured_key_management_system(), REDIS_PASSWORD_REFRESH_SECONDS
+    )
+    if cache_warning is not None and secret_manager_would_be_consulted(secret_name):
+        _warn_once(cache_warning)
     return RefreshingPasswordCredentialProvider(
         secret_name=secret_name,
         read=_read_refreshed_password,
@@ -562,24 +609,43 @@ def _refreshing_password_provider(secret_name: str, username: str | None) -> Ref
     )
 
 
+@lru_cache(maxsize=None)
+def _warn_once(message: str) -> None:
+    verbose_logger.warning(message)
+
+
 def _refreshed_secret_name(configured_password: object) -> str | None:
     if configured_password is None:
         return _DEFAULT_PASSWORD_SECRET
     if isinstance(configured_password, str) and configured_password.startswith(_SECRET_REFERENCE_PREFIX):
         return configured_password.removeprefix(_SECRET_REFERENCE_PREFIX)
-    verbose_logger.warning(
-        "Redis password_refresh is on, but the password is written in the config instead of as an "
-        "os.environ/ reference, so it cannot be re-read and stays fixed."
+    _warn_once(
+        "Redis password_refresh is on, but a Redis client was given its password as a fixed value instead of an "
+        "os.environ/ reference, so that password cannot be re-read and stays fixed."
     )
     return None
 
 
+def _url_credentials(merged: Mapping[str, object]) -> tuple[str | None, str | None]:
+    url: Final = _setting_text(merged, "url")
+    parts: Final = None if url is None else urlsplit(url)
+    if parts is None:
+        return None, None
+    return (unquote(parts.username) if parts.username else None, parts.password)
+
+
 def _with_refreshing_password(merged: Mapping[str, object], configured_password: object) -> Mapping[str, object]:
     password: Final = _setting_text(merged, "password")
+    url_username, url_password = _url_credentials(merged)
+    if password is None and url_password:
+        _warn_once(
+            "Redis password_refresh is on, but the password is inside the Redis url, so it cannot be re-read and "
+            "stays fixed. Set the password as its own os.environ/ reference to refresh it."
+        )
     secret_name: Final = None if password is None else _refreshed_secret_name(configured_password)
     if password is None or secret_name is None:
         return merged
-    provider: Final = _refreshing_password_provider(secret_name, _setting_text(merged, "username"))
+    provider: Final = _refreshing_password_provider(secret_name, _setting_text(merged, "username") or url_username)
     provider.seed(password)
     return {**{k: v for k, v in merged.items() if k != "password"}, "credential_provider": provider}
 
@@ -847,7 +913,9 @@ def _sentinel_auth_kwargs(connection_kwargs: Mapping[str, object], sentinel_pass
     data node's token to a monitor, which fails whether the monitor is unauthenticated or has its
     own password."""
     kept: Final = ((k, v) for k, v in connection_kwargs.items() if k != "credential_provider")
-    return dict(kept, password=sentinel_password)
+    provider: Final = connection_kwargs.get("credential_provider")
+    username: Final = provider.username if isinstance(provider, RefreshingPasswordCredentialProvider) else None
+    return dict(kept, password=sentinel_password, **({} if username is None else {"username": username}))
 
 
 def _init_async_redis_sentinel(redis_kwargs) -> async_redis.Redis:

@@ -5267,16 +5267,13 @@ def _str_keyed(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _refreshed_password_reference(section: str, raw_block: object) -> str | None:
+def _refreshed_password_reference(raw_block: Mapping[str, object], refreshes: bool) -> str | None:
     """The `os.environ/` reference a Redis block's password refresh re-reads, or None when the block asks for no
-    refresh. In `cache_params` only the Redis cache refreshes, since the other cache types are handed the value."""
-    block: Final = _str_keyed(raw_block)
-    password: Final = None if block is None else block.get("password")
-    if block is None or not (isinstance(password, str) and password.startswith("os.environ/")):
+    refresh or `refreshes` says its cache type takes the password as a value."""
+    password: Final = raw_block.get("password")
+    if not refreshes or not (isinstance(password, str) and password.startswith("os.environ/")):
         return None
-    if section == "litellm_settings" and block.get("type", "redis") != "redis":
-        return None
-    return password if litellm._redis.password_refresh_enabled(block.get("password_refresh")) else None
+    return password if litellm._redis.password_refresh_enabled(raw_block.get("password_refresh")) else None
 
 
 def _section_keeping_refreshed_password(section: str, settings: object, raw_settings: object) -> object:
@@ -5286,8 +5283,13 @@ def _section_keeping_refreshed_password(section: str, settings: object, raw_sett
     if block_name is None or resolved_settings is None or raw is None:
         return settings
     resolved_block: Final = _str_keyed(resolved_settings.get(block_name))
-    reference: Final = _refreshed_password_reference(section, raw.get(block_name))
-    if reference is None or resolved_block is None:
+    raw_block: Final = _str_keyed(raw.get(block_name))
+    if resolved_block is None or raw_block is None:
+        return settings
+    reference: Final = _refreshed_password_reference(
+        raw_block, refreshes=section != "litellm_settings" or resolved_block.get("type", "redis") == "redis"
+    )
+    if reference is None:
         return settings
     return {**resolved_settings, block_name: {**resolved_block, "password": reference}}
 
@@ -5367,7 +5369,10 @@ def _build_redis_usage_cache_from_environment() -> RedisCache | None:
     """
     if not environment_has_redis_connection_target():
         return None
-    return build_redis_usage_cache(litellm._redis._redis_kwargs_from_environment())
+    from_environment: Final = litellm._redis._redis_kwargs_from_environment()
+    return build_redis_usage_cache(
+        without(from_environment, "password") if litellm._redis.password_refresh_enabled(None) else from_environment
+    )
 
 
 def _attach_redis_usage_cache(redis_cache: RedisCache, enable_redis_auth_cache: bool) -> None:

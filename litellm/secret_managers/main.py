@@ -21,6 +21,7 @@ from litellm.secret_managers.get_azure_ad_token_provider import (
 )
 from litellm.secret_managers.secret_manager_handler import get_secret_from_manager
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.secret_managers.main import KeyManagementSystem
 
 oidc_cache: Final = DualCache()
 
@@ -356,10 +357,14 @@ def get_secret_bool(
         return str_to_bool(_secret_value)
 
 
+def configured_key_management_system() -> KeyManagementSystem | None:
+    return litellm._key_management_system
+
+
 def read_secret_from_manager(secret_name: str) -> str | None:
     """Read `secret_name` from the configured secret manager, raising what the manager raises instead of
     falling back to the environment the way `get_secret` does."""
-    key_management_system: Final = litellm._key_management_system
+    key_management_system: Final = configured_key_management_system()
     key_management_settings: Final = litellm._key_management_settings
     is_hosted: Final = secret_manager_would_be_consulted(secret_name)
     return get_secret_from_manager(
