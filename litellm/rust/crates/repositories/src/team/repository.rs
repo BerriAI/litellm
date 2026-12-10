@@ -76,6 +76,17 @@ impl TeamRepository {
             .await
     }
 
+    pub async fn block_status(&self, team_id: &str) -> Result<Option<bool>, litellm_db::Error> {
+        self.database
+            .run(FIND_TEAM, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::block_status(db, team_id).await
+                    })
+            })
+            .await
+    }
+
     /// Up to two teams named `alias`, so the caller can refuse an alias two teams share.
     pub async fn find_up_to_two_by_alias(
         &self,

@@ -1320,6 +1320,23 @@ async def _check_opaque_team_member_budget(
     check_opaque_inference_controls(default_budget.model_copy(update={"max_budget": effective_budget}).model_dump())
 
 
+async def _team_is_blocked(
+    team_id: str, team: LiteLLM_TeamTable | None, prisma_client: PrismaClient | None, database_configured: bool
+) -> bool:
+    cached: Final = team is not None and team.blocked is True
+    if team_id == UI_TEAM_ID or (prisma_client is None and not database_configured):
+        return cached
+    if prisma_client is None:
+        raise ProxyException(
+            message="Cannot verify whether the team is blocked",
+            type=ProxyErrorTypes.no_db_connection,
+            param="team_id",
+            code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    blocked: Final = await TeamRepository(prisma_client).block_status(team_id)
+    return cached if blocked is None else blocked
+
+
 async def common_checks(
     request_body: dict[str, object],
     team_object: LiteLLM_TeamTable | None,
@@ -1356,7 +1373,7 @@ async def common_checks(
     11. [OPTIONAL] Vector store checks - is the object allowed to access the vector store
     """
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, metadata_variable_name_for_request
-    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+    from litellm.proxy.proxy_server import database_url_configured, prisma_client, user_api_key_cache
 
     _model: Final[str | list[str] | None] = get_model_from_request(
         request_data=request_body,
@@ -1475,9 +1492,9 @@ async def common_checks(
             code=status.HTTP_403_FORBIDDEN,
         )
 
-    # 1. If team is blocked
-    if team_object is not None and team_object.blocked is True:
-        raise Exception(f"Team={team_object.team_id} is blocked. Update via `/team/unblock` if you're an admin.")
+    team_id: Final = team_object.team_id if team_object is not None else (valid_token.team_id if valid_token else None)
+    if team_id is not None and await _team_is_blocked(team_id, team_object, prisma_client, database_url_configured):
+        raise Exception(f"Team={team_id} is blocked. Update via `/team/unblock` if you're an admin.")
 
     # 2. If team can call model (or key's access_group_ids grant it)
     if _model and team_object:

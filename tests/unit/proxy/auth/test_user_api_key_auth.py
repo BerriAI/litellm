@@ -793,7 +793,7 @@ def test_check_valid_ip_sent_with_x_forwarded_for(
 
 
 @pytest.mark.asyncio
-async def test_check_blocked_team():
+async def test_check_blocked_team(rust_auth_stores: RustAuthStores):
     """
     cached valid_token obj has team_blocked = true
 
@@ -816,6 +816,7 @@ async def test_check_blocked_team():
     from litellm.proxy.proxy_server import hash_token, user_api_key_cache
 
     _team_id = "1234"
+    rust_auth_stores.team.rows[_team_id] = {"team_id": _team_id, "blocked": False}
     user_key = "sk-98765678"
 
     valid_token = UserAPIKeyAuth(
@@ -844,6 +845,11 @@ async def test_check_blocked_team():
 
     assert result.team_blocked is False
     assert result.team_tpm_limit == 123
+
+    rust_auth_stores.team.writer = {_team_id: {"team_id": _team_id, "blocked": True}}
+    with pytest.raises(ProxyException) as denied:
+        await user_api_key_auth(request=request, api_key="Bearer " + user_key)
+    assert (denied.value.code, denied.value.type) == ("401", ProxyErrorTypes.auth_error)
 
 
 @pytest.mark.asyncio
@@ -1284,10 +1290,7 @@ def test_is_api_route_allowed(route, user_role, expected_result):
 
 
 @pytest.mark.asyncio
-async def test_auth_not_connected_to_db(monkeypatch: pytest.MonkeyPatch):
-    """
-    ensure requests don't fail when a configured database is not connected
-    """
+async def test_an_unknown_key_needs_its_team_verified_during_a_database_outage(monkeypatch: pytest.MonkeyPatch):
     from fastapi import Request
     from starlette.datastructures import URL
 
@@ -1309,10 +1312,9 @@ async def test_auth_not_connected_to_db(monkeypatch: pytest.MonkeyPatch):
     request = Request(scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
     request._url = URL(url="/chat/completions")
 
-    valid_token = await user_api_key_auth(request=request, api_key="Bearer " + user_key)
-    print("got valid token", valid_token)
-    assert valid_token.key_name == "failed-to-connect-to-db"
-    assert valid_token.token == "failed-to-connect-to-db"
+    with pytest.raises(ProxyException) as outage:
+        await user_api_key_auth(request=request, api_key="Bearer " + user_key)
+    assert (outage.value.code, outage.value.type) == ("503", ProxyErrorTypes.no_db_connection)
 
     monkeypatch.setattr(litellm.proxy.proxy_server, "database_url_configured", False)
     with pytest.raises(ProxyException) as no_database:

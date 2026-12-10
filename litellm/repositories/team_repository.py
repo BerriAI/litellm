@@ -159,6 +159,9 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
     async def find_by_id(self, team_id: str, id_field: str = "team_id") -> LiteLLM_TeamTable | None:
         return await super().find_by_id(team_id, id_field)
 
+    async def block_status(self, team_id: str) -> bool | None:
+        return await rust_database.required_repository(RustTeamRepository).block_status(team_id)
+
     async def find_with_model_aliases(
         self, team_id: str, *, use_writer: bool = False
     ) -> LiteLLM_TeamTableCachedObj | None:

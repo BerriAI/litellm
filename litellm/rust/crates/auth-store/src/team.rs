@@ -33,6 +33,10 @@ impl TeamDatabase {
         }
     }
 
+    pub async fn block_status(&self, team_id: &str) -> Result<Option<bool>, Error> {
+        Ok(self.teams.block_status(team_id).await?)
+    }
+
     /// The team `team_id` with the object permission it points at, as `get_team_object` nests
     /// it, or `None` when no row has that id. `last_refreshed_at` is unset, since the host that
     /// caches the team stamps it.

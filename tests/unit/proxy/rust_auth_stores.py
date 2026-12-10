@@ -523,6 +523,11 @@ class FakeTeamStore:
     writer: dict[str, Mapping[str, object] | BaseModel | Exception] | None = None
     lookups: list[tuple[str, bool]] = field(default_factory=list)
 
+    async def block_status(self, team_id: str) -> bool | None:
+        source: Final = self.writer if self.writer is not None else self.rows
+        row: Final = _answer(source.get(team_id), LiteLLM_TeamTable)
+        return None if row is None else LiteLLM_TeamTable.model_validate_json(row).blocked
+
     async def find_with_model_aliases(self, team_id: str, *, use_writer: bool = False) -> str | None:
         self.lookups.append((team_id, use_writer))
         source = self.writer if use_writer and self.writer is not None else self.rows

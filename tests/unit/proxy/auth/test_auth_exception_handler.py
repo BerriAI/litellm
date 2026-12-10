@@ -86,9 +86,24 @@ async def test_handle_authentication_error_db_unavailable_connectivity(db_error)
             "/test",
             None,
             "test-key",
+            resolved_identity=UserAPIKeyAuth(user_id="verified-user"),
         )
         assert result.key_name == "failed-to-connect-to-db"
         assert result.token == "failed-to-connect-to-db"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [None, UserAPIKeyAuth(team_id="test-team")], ids=["unknown", "team-key"])
+async def test_database_outage_cannot_remove_a_team_block(identity: UserAPIKeyAuth | None) -> None:
+    request: Final = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []})
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"allow_requests_on_db_unavailable": True}),
+        pytest.raises(ProxyException) as denied,
+    ):
+        await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+            httpx.ConnectError("database unreachable"), request, {}, "/v1/chat/completions", None, "key", identity
+        )
+    assert (denied.value.code, denied.value.type) == ("503", ProxyErrorTypes.no_db_connection)
 
 
 @pytest.mark.asyncio

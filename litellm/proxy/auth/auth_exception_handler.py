@@ -202,18 +202,8 @@ class UserAPIKeyAuthExceptionHandler:
         dispatched_call_type: str | None = None,
     ) -> UserAPIKeyAuth:
         """
-        Handles Connection Errors when reading a Virtual Key from LiteLLM DB
-        Use this if you don't want failed DB queries to block LLM API reqiests
-
-        Reliability scenarios this covers:
-        - DB is down and having an outage
-        - Unable to read / recover a key from the DB
-
-        Returns:
-            - UserAPIKeyAuth: If general_settings.allow_requests_on_db_unavailable is True
-
-        Raises:
-            - Original Exception in all other cases
+        A database outage can admit a resolved, teamless identity under
+        allow_requests_on_db_unavailable. An unresolved identity could belong to a blocked team.
         """
         from litellm.proxy.proxy_server import (
             current_general_settings,
@@ -221,10 +211,11 @@ class UserAPIKeyAuthExceptionHandler:
             proxy_logging_obj,
         )
 
-        if (
+        outage: Final = (
             PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
             and PrismaDBExceptionHandler.is_database_connection_error(e)
-        ):
+        )
+        if outage and resolved_identity is not None and resolved_identity.team_id is None:
             # log this as a DB failure on prometheus
             proxy_logging_obj.service_logging_obj.service_failure_hook(
                 service=ServiceTypes.DB,
@@ -331,7 +322,10 @@ class UserAPIKeyAuthExceptionHandler:
                 e = transformed_exception
 
             final_exception: Final = mark_invalid_virtual_key_error(
-                _as_proxy_exception(e, current_general_settings()), is_invalid_virtual_key
+                PrismaDBExceptionHandler.service_unavailable_proxy_exception(e)
+                if outage and isinstance(e, ProxyException) and e.type == ProxyErrorTypes.no_db_connection
+                else _as_proxy_exception(e, current_general_settings()),
+                is_invalid_virtual_key,
             )
             # If a quiet-logged malformed-key transform yields non-401, escalate to ERROR
             if is_quiet_log and str(final_exception.code) != str(status.HTTP_401_UNAUTHORIZED):
