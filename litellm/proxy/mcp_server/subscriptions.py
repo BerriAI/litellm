@@ -473,6 +473,9 @@ class GatewaySubscriptions:
         if ready is not None:
             await ready.wait()
 
+    async def has_targets(self, authorization: SubscriptionAuthorization) -> bool:
+        return bool(await self._resolve_targets(await authorization()))
+
     async def legacy_session(self, ctx: ServerRequestContext, authorization: SubscriptionAuthorization) -> None:
         key: Final = id(ctx.session.client_params)
         if ctx.session.client_params is None or key in self._legacy:

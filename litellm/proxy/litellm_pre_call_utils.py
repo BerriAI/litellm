@@ -3752,8 +3752,6 @@ async def add_litellm_data_to_request(
     if user_api_key_dict.allowed_model_region is not None:
         data["allowed_model_region"] = user_api_key_dict.allowed_model_region
     start_time: Final = time.time()
-    ## [Enterprise Only]
-    # Add User-IP Address
     requester_ip_address: Final = (
         get_request_ip_address(
             request,
