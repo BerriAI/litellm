@@ -253,6 +253,11 @@ class TestFalAIVideoTransformation:
             ("bytedance/seedance-2.5/reference-to-video", {"image_urls": ["https://example.com/image.png"]}),
             ("bytedance/seedance-2.0/fast/reference-to-video", {"image_urls": ["https://example.com/image.png"]}),
             ("bytedance/seedance-2.5/image-to-video", {"image_url": "https://example.com/image.png"}),
+            (
+                "blackforestlabs/flux-3.1/fast/reference-to-video",
+                {"image_urls": ["https://example.com/image.png"]},
+            ),
+            ("blackforestlabs/flux-3.1/fast/image-to-video", {"image_url": "https://example.com/image.png"}),
         ],
     )
     def test_map_openai_params_seedance_input_reference_follows_task(self, model: str, expected: dict[str, object]):
@@ -931,6 +936,36 @@ class TestFalAIVideoTransformation:
             assert default_video_cost_calculator(model, 5, "fal_ai", video_resolution="9999p") == (
                 5 * row["output_cost_per_second"]
             )
+
+    @pytest.mark.parametrize(("resolution", "tier"), [("1440p", "2k"), ("2160p", "4k"), ("1080p", "1080p")])
+    def test_fal_resolution_names_bill_the_matching_cost_map_tier(self, resolution: str, tier: str) -> None:
+        response: Final = Mock(spec=httpx.Response)
+        response.json.return_value = {"request_id": "abc"}
+        row: Final = {
+            "output_cost_per_second": 1.0,
+            "output_cost_per_second_1080p": 2.0,
+            "output_cost_per_second_2k": 3.0,
+            "output_cost_per_second_4k": 4.0,
+        }
+
+        video: Final = self.config.transform_video_create_response(
+            model=MODEL,
+            raw_response=response,
+            logging_obj=self.logging_obj,
+            custom_llm_provider="fal_ai",
+            request_data={"duration": "5", "resolution": resolution},
+        )
+
+        assert video.size == resolution
+        assert video.usage is not None
+        billed: Final = video_generation_cost(
+            MODEL,
+            5,
+            "fal_ai",
+            model_info=row,
+            video_resolution=video.usage["video_resolution"],
+        )
+        assert billed == 5 * row[f"output_cost_per_second_{tier}"]
 
     def test_video_cost_uses_catalog_clip_cells(self) -> None:
         models: Final = tuple(
