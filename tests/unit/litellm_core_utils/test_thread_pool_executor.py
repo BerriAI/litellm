@@ -3,6 +3,8 @@ import threading
 import time
 from typing import Final
 
+import pytest
+
 from litellm._logging import verbose_logger
 from litellm.constants import LOGGING_EXECUTOR_MAX_PENDING_TASKS
 from litellm.litellm_core_utils.thread_pool_executor import (
@@ -122,15 +124,56 @@ def test_each_drop_warning_counts_only_drops_since_the_last_one(caplog):
         pool.shutdown(wait=True)
 
 
-def test_submit_after_shutdown_drops_the_task_instead_of_raising() -> None:
+def test_submit_after_shutdown_drops_the_task_with_a_rate_limited_warning(caplog: pytest.LogCaptureFixture) -> None:
     ran: Final = threading.Event()
-    pool: Final = BoundedLoggingThreadPoolExecutor(max_workers=1, max_pending_tasks=1)
+    refusal_logger: Final = logging.getLogger("test_bounded_logging_executor_shutdown_refusal")
+    pool: Final = BoundedLoggingThreadPoolExecutor(
+        max_workers=1,
+        max_pending_tasks=1,
+        drop_log_interval_seconds=60.0,
+        logger=refusal_logger,
+    )
     pool.shutdown(wait=True)
 
-    refused: Final = pool.submit(ran.set)
+    with caplog.at_level(logging.WARNING, logger=refusal_logger.name):
+        assert pool.submit(ran.set).cancelled()
+        assert pool.submit(ran.set).cancelled()
 
-    assert refused.cancelled()
     assert not ran.is_set()
+    warnings: Final = tuple(record for record in caplog.records if record.name == refusal_logger.name)
+    assert tuple(record.args for record in warnings) == ((1,),)
+
+
+def test_a_logging_thread_that_cannot_start_leaves_the_task_queued_without_a_warning(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release: Final = threading.Event()
+    started: Final = threading.Event()
+    ran_queued: Final = threading.Event()
+
+    def blocking_task() -> None:
+        started.set()
+        release.wait(timeout=10)
+
+    def refuse_to_start(_thread: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    refusal_logger: Final = logging.getLogger("test_bounded_logging_executor_thread_start")
+    pool: Final = BoundedLoggingThreadPoolExecutor(max_workers=2, max_pending_tasks=2, logger=refusal_logger)
+    try:
+        pool.submit(blocking_task)
+        assert started.wait(timeout=10)
+
+        with monkeypatch.context() as patched, caplog.at_level(logging.WARNING, logger=refusal_logger.name):
+            patched.setattr(threading.Thread, "start", refuse_to_start)
+            pool.submit(ran_queued.set)
+
+        release.set()
+        assert ran_queued.wait(timeout=10)
+        assert not tuple(record for record in caplog.records if record.name == refusal_logger.name)
+    finally:
+        release.set()
+        pool.shutdown(wait=True)
 
 
 def test_global_executor_is_bounded():

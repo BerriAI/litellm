@@ -18,6 +18,26 @@ _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
 
+class _RateLimitedCount:
+    def __init__(self, interval_seconds: float) -> None:
+        self._interval_seconds: Final = interval_seconds
+        self._lock: Final = threading.Lock()
+        self._since_last_report = 0
+        self._last_report_time = 0.0
+
+    def add_one(self) -> int | None:
+        """Count one event and return the count since the last report, or None while within the interval."""
+        with self._lock:
+            self._since_last_report += 1
+            now: Final = time.monotonic()
+            if now - self._last_report_time < self._interval_seconds:
+                return None
+            count: Final = self._since_last_report
+            self._since_last_report = 0
+            self._last_report_time = now
+            return count
+
+
 class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
     """ThreadPoolExecutor with a cap on queued-plus-running tasks.
 
@@ -26,8 +46,10 @@ class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
     burst of sync callbacks slower than request arrival grows memory without
     bound. Logging is best-effort: once the cap is reached, new submissions
     are dropped with a rate-limited warning instead of queueing forever.
-    A submission the executor refuses, as it does once it or the interpreter
-    is shutting down, is dropped too, so logging never fails the call it logs.
+    A submission the executor refuses once it or the interpreter is shutting
+    down is dropped too, with its own rate-limited warning, so logging never
+    fails the call it logs. When a new logging thread cannot start, the task
+    is already queued, so a running logging thread still picks it up.
     """
 
     def __init__(
@@ -39,12 +61,10 @@ class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
     ) -> None:
         super().__init__(max_workers=max_workers, thread_name_prefix="litellm-logging")
         self._max_pending_tasks: Final = max_pending_tasks
-        self._drop_log_interval_seconds: Final = drop_log_interval_seconds
         self._logger: Final = logger
         self._pending_slots: Final = threading.Semaphore(max_pending_tasks)
-        self._drop_lock: Final = threading.Lock()
-        self._dropped_since_last_log = 0
-        self._last_drop_log_time = 0.0
+        self._backlog_drops: Final = _RateLimitedCount(drop_log_interval_seconds)
+        self._shutdown_refusals: Final = _RateLimitedCount(drop_log_interval_seconds)
 
     def submit(self, fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> Future[_T]:
         if not self._pending_slots.acquire(blocking=False):
@@ -56,6 +76,8 @@ class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
             future: Final = super().submit(fn, *args, **kwargs)
         except RuntimeError:
             self._pending_slots.release()
+            if self._shutdown or not threading.main_thread().is_alive():
+                self._record_shutdown_refusal()
             refused_future: Final[Future[_T]] = Future()
             refused_future.cancel()
             return refused_future
@@ -66,20 +88,24 @@ class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
         return future
 
     def _record_drop(self) -> None:
-        with self._drop_lock:
-            self._dropped_since_last_log += 1
-            now: Final = time.monotonic()
-            if now - self._last_drop_log_time < self._drop_log_interval_seconds:
-                return
-            dropped_count: Final = self._dropped_since_last_log
-            self._dropped_since_last_log = 0
-            self._last_drop_log_time = now
-
+        dropped_count: Final = self._backlog_drops.add_one()
+        if dropped_count is None:
+            return
         self._logger.warning(
             "litellm logging executor backlog is full (max_pending_tasks=%s); dropped %s logging task(s) "
             "since the last warning. Set LOGGING_EXECUTOR_MAX_PENDING_TASKS to raise the cap.",
             self._max_pending_tasks,
             dropped_count,
+        )
+
+    def _record_shutdown_refusal(self) -> None:
+        refused_count: Final = self._shutdown_refusals.add_one()
+        if refused_count is None:
+            return
+        self._logger.warning(
+            "litellm logging executor refused %s logging task(s) since the last warning because it or the "
+            "interpreter is shutting down. The calls still returned, but those logging callbacks did not run.",
+            refused_count,
         )
 
 
