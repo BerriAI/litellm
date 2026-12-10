@@ -1004,8 +1004,7 @@ def test_render_transcript_past_the_budget_cuts_only_the_lines_the_user_did_not_
     head, tail = json.loads(lines[-2])["user"].split(" [middle truncated] ")
     assert lines[-1] == json.dumps({"user": pasted_config})
     assert reminder.startswith(head) and reminder.endswith(tail)
-    assert 8000 // 4 - 40 < len(lines[-2]) < 8000 // 4
-    assert len(transcript) <= 8000
+    assert 8000 - 8000 // 4 < len(transcript) <= 8000
 
 
 def test_render_transcript_past_the_budget_counts_a_kept_user_message_once_among_the_newest_agent_steps() -> None:
@@ -1055,7 +1054,7 @@ def test_render_transcript_past_the_budget_keeps_the_approval_the_users_share_ho
     assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
 
-def test_render_transcript_past_the_budget_cuts_a_newest_reminder_from_both_ends_to_fit_beside_the_users_notes() -> (
+def test_render_transcript_past_the_budget_cuts_a_newest_reminder_from_both_ends_to_fill_the_room_beside_the_notes() -> (
     None
 ):
     reminder: Final = "<system-reminder>\n" + "\x00" * 900 + "\n</system-reminder>"
@@ -1072,7 +1071,55 @@ def test_render_transcript_past_the_budget_cuts_a_newest_reminder_from_both_ends
     head, tail = json.loads(lines[-1])["user"].split(" [middle truncated] ")
     assert lines[:3] == ['{"user": "start"}', *(json.dumps({"user": note["content"]}) for note in notes)]
     assert reminder.startswith(head) and reminder.endswith(tail)
-    assert 8000 // 4 - 40 < len(lines[-1]) < 8000 // 4
+    assert 8000 - 8000 // 4 < len(transcript) <= 8000
+
+
+@pytest.mark.parametrize(
+    "older_steps",
+    [[], [{"role": "assistant", "content": "I'll read the release notes first."}]],
+    ids=["nothing_before_the_newest_message", "a_short_agent_step_before_it"],
+)
+def test_render_transcript_past_the_budget_gives_the_newest_message_the_room_the_older_lines_leave(
+    older_steps: list[dict[str, str]],
+) -> None:
+    reminders: Final = [
+        {"type": "text", "text": f"<system-reminder>\nfile {index}\n" + "\x00a" * 2500 + "\n</system-reminder>"}
+        for index in range(3)
+    ]
+    request: Final = "Check the release steps. Do not change anything."
+    transcript: Final = render_transcript(
+        [
+            {"role": "user", "content": "start"},
+            *older_steps,
+            {"role": "user", "content": [*reminders, {"type": "text", "text": request}]},
+        ],
+        TranscriptLimits(char_budget=8000),
+    )
+    lines: Final = transcript.splitlines()
+    assert lines[1 : 1 + len(older_steps)] == [json.dumps({"assistant": step["content"]}) for step in older_steps]
+    assert [f"file {index}" in line for index, line in enumerate(lines[-4:-1])] == [True, True, True]
+    assert lines[-1] == json.dumps({"user": request})
+    assert 8000 - 8000 // 4 < len(transcript) <= 8000
+
+
+def test_render_transcript_past_the_budget_keeps_a_newest_reminder_beside_a_pasted_log_too_long_for_the_users_share() -> (
+    None
+):
+    reminder: Final = "<system-reminder>\n" + "\x00" * 1990 + "\n</system-reminder>"
+    pasted_log: Final = "\x1b[1m\x1b[31mE\x1b[0m" * 140
+    transcript: Final = render_transcript(
+        [
+            {"role": "user", "content": "start"},
+            {"role": "user", "content": [{"type": "text", "text": reminder}, {"type": "text", "text": pasted_log}]},
+        ],
+        TranscriptLimits(char_budget=8000),
+    )
+    lines: Final = transcript.splitlines()
+    head, tail = json.loads(lines[1])["user"].split(" [middle truncated] ")
+    assert lines[0] == '{"user": "start"}'
+    assert reminder.startswith(head) and reminder.endswith(tail)
+    assert lines[2:] == [json.dumps({"user": pasted_log})]
+    assert len(transcript) <= 8000
 
 
 def test_render_transcript_under_a_smaller_budget_keeps_an_approval_after_an_opening_paste_that_escapes_long() -> None:

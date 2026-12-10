@@ -3,6 +3,7 @@ import json
 from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
@@ -424,8 +425,8 @@ def render_transcript(
     later: Final = tuple(chain.from_iterable(per_message))
     if _rendered_size(opening) + _rendered_size(later) <= fitting.char_budget:
         return "\n".join(line.text for line in (*opening, *later))
-    newest_cut: Final = _newest_message_cut(messages[1:], per_message, fitting)
-    return "\n".join(_lines_within_budget(opening, later, newest_cut, fitting.char_budget))
+    cut_newest_message: Final = partial(_newest_message_cut, messages[1:], per_message, fitting)
+    return "\n".join(_lines_within_budget(opening, later, cut_newest_message, fitting.char_budget))
 
 
 def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> TranscriptLimits:
@@ -440,18 +441,19 @@ def _limits_with_entries_that_fit_the_budget(limits: TranscriptLimits) -> Transc
 
 
 def _newest_message_cut(
-    messages: Sequence[Mapping[str, object]], per_message: Sequence[Sequence[_TranscriptLine]], limits: TranscriptLimits
+    messages: Sequence[Mapping[str, object]],
+    per_message: Sequence[Sequence[_TranscriptLine]],
+    limits: TranscriptLimits,
+    room: int,
 ) -> Sequence[_TranscriptLine]:
     """The newest message's lines with the ones the user did not type cut, by their JSON-escaped length, to share
-    the room the budget always leaves them. A control character takes six characters in the transcript, so a
-    line within its character limit could otherwise leave no room for the message it is in."""
+    the room. A control character takes six characters in the transcript, so a line within its character limit
+    could otherwise leave no room for the message it is in."""
     newest: Final = max((index for index, lines in enumerate(per_message) if lines), default=None)
     if newest is None:
         return ()
     lines: Final = per_message[newest]
-    share: Final = _largest_share(
-        tuple(len(line.text) + 1 for line in lines if not line.from_user), _newest_message_room(limits.char_budget)
-    )
+    share: Final = _largest_share(tuple(len(line.text) + 1 for line in lines if not line.from_user), room)
     over: Final = tuple(not line.from_user and len(line.text) + 1 > share for line in lines)
     if not any(over):
         return lines
@@ -470,14 +472,15 @@ def _newest_message_room(budget: int) -> int:
 def _lines_within_budget(
     opening: Sequence[_TranscriptLine],
     later: Sequence[_TranscriptLine],
-    newest_cut: Sequence[_TranscriptLine],
+    cut_newest_message: Callable[[int], Sequence[_TranscriptLine]],
     budget: int,
 ) -> Sequence[str]:
     """Keep the opening message's newest lines within half the budget, then the user's own later messages
     within half of what is left, then the newest other lines that fit, with a marker wherever lines were
     dropped. Claude Code puts the user's request after its reminders, so the opening message is cut from its
     start. The user's messages outlive the agent's turns because they carry what the user approved. The newest
-    message is what the agent just did or saw, so when it does not fit whole, its cut lines take its place."""
+    message is what the agent just did or saw, so when it does not fit whole, its cut lines take its place,
+    sharing the room the older lines leave and never less than the room the user's messages always leave."""
     kept_opening: Final = _newest_lines_within(opening, budget // 2)
     marker_size: Final = len(_TRANSCRIPT_OMISSION_MARKER) + 1
     budget_for_later: Final = budget - _rendered_size(kept_opening) - marker_size
@@ -486,8 +489,17 @@ def _lines_within_budget(
     kept_user_count: Final = sum(1 for size in accumulate(user_sizes) if size <= budget_for_later // 2)
     kept_user: Final = frozenset(user_indexes[len(user_indexes) - kept_user_count :])
     budget_for_rest: Final = budget_for_later - sum(user_sizes[:kept_user_count])
-    newest_message_start: Final = len(later) - len(newest_cut)
+    least_room: Final = _newest_message_room(budget)
+    least_cut: Final = cut_newest_message(least_room)
+    newest_message_start: Final = len(later) - len(least_cut)
     keeps_the_newest_message_whole: Final = _newest_start(later, kept_user, budget_for_rest) <= newest_message_start
+    sizes_beside_the_cut: Final = (
+        len(line.text) + 1
+        for index, line in enumerate(later)
+        if index not in kept_user and (index < newest_message_start or line.from_user)
+    )
+    room_left: Final = budget_for_rest - sum(sizes_beside_the_cut)
+    newest_cut: Final = least_cut if room_left <= least_room else cut_newest_message(room_left)
     lines: Final = later if keeps_the_newest_message_whole else (*later[:newest_message_start], *newest_cut)
     newest_start: Final = _newest_start(lines, kept_user, budget_for_rest)
     kept: Final = _KeptLines(
@@ -529,10 +541,9 @@ def _with_cut_calls(
     placeholders: Final = tuple("" if index in calls else line.text for index, line in enumerate(kept.later))
     room: Final = budget - sum(len(text) + 1 for text in _with_omission_markers(kept, placeholders, indexes))
     share: Final = _largest_share(tuple(len(kept.later[index].text) for index in calls), room)
-    cut: Final = tuple((index, _tool_call_within(kept.later[index], share)) for index in calls)
-    if any(text is None for _, text in cut):
+    if any(_shows_too_little(kept.later[index], share) for index in calls):
         return None
-    cut_texts: Final = MappingProxyType({index: text for index, text in cut if text is not None})
+    cut_texts: Final = MappingProxyType({index: _tool_call_within(kept.later[index], share) for index in calls})
     texts: Final = tuple(cut_texts.get(index, line.text) for index, line in enumerate(kept.later))
     return _with_omission_markers(kept, texts, indexes)
 
@@ -546,14 +557,21 @@ def _largest_share(sizes: Sequence[int], room: int) -> int:
     return next((share for size, share in zip(ordered, shares) if size > share), room)
 
 
-def _tool_call_within(line: _TranscriptLine, size: int) -> str | None:
+def _shows_too_little(line: _TranscriptLine, size: int) -> bool:
+    if len(line.text) <= size or line.tool_call is None:
+        return False
+    return size - _cut_tool_call_overhead(line.tool_call) < _FEWEST_INPUT_CHARACTERS_OF_A_CUT_TOOL_CALL
+
+
+def _tool_call_within(line: _TranscriptLine, size: int) -> str:
     if len(line.text) <= size or line.tool_call is None:
         return line.text
-    overhead: Final = len(_tool_call_text(line.tool_call.name, _TRUNCATION_MARKER))
-    if size - overhead < _FEWEST_INPUT_CHARACTERS_OF_A_CUT_TOOL_CALL:
-        return None
-    clipped: Final = _escaped_prefix(line.tool_call.rendered_input, size - overhead)
+    clipped: Final = _escaped_prefix(line.tool_call.rendered_input, size - _cut_tool_call_overhead(line.tool_call))
     return _tool_call_text(line.tool_call.name, clipped + _TRUNCATION_MARKER)
+
+
+def _cut_tool_call_overhead(call: _ToolCall) -> int:
+    return len(_tool_call_text(call.name, _TRUNCATION_MARKER))
 
 
 def _with_omission_markers(kept: _KeptLines, texts: Sequence[str], indexes: Sequence[int]) -> Sequence[str]:
