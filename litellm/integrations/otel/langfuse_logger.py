@@ -77,24 +77,13 @@ class LangfuseOpenTelemetryV2(OpenTelemetryV2):
             self._stamp_trace_attributes(root, stamped)
         super().log_pre_api_call(model, messages, kwargs)
 
-    def _emit_mcp_tool_call(
+    def _emit_mcp_span(
         self,
         kwargs: Mapping[str, object],
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> bool:
-        if not super()._emit_mcp_tool_call(kwargs, start_time, end_time):
-            return False
-        self._stamp_mcp_transport_trace_controls(kwargs)
-        return True
-
-    def _emit_mcp_list_tools(
-        self,
-        kwargs: Mapping[str, object],
-        start_time: datetime | float | None,
-        end_time: datetime | float | None,
-    ) -> bool:
-        if not super()._emit_mcp_list_tools(kwargs, start_time, end_time):
+        if not super()._emit_mcp_span(kwargs, start_time, end_time):
             return False
         self._stamp_mcp_transport_trace_controls(kwargs)
         return True

@@ -399,9 +399,7 @@ class OpenTelemetryV2(CustomLogger):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> None:
-        if self._emit_mcp_tool_call(kwargs, start_time, end_time):
-            return
-        if self._emit_mcp_list_tools(kwargs, start_time, end_time):
+        if self._emit_mcp_span(kwargs, start_time, end_time):
             return
         self._close_llm_call(kwargs, start_time, end_time)
         self._record_metrics(kwargs, response_obj, start_time, end_time)
@@ -447,9 +445,7 @@ class OpenTelemetryV2(CustomLogger):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> None:
-        if self._emit_mcp_tool_call(kwargs, start_time, end_time):
-            return
-        if self._emit_mcp_list_tools(kwargs, start_time, end_time):
+        if self._emit_mcp_span(kwargs, start_time, end_time):
             return
         self._close_llm_call(kwargs, start_time, end_time)
         self._record_failure_metrics(kwargs, start_time, end_time)
@@ -476,95 +472,62 @@ class OpenTelemetryV2(CustomLogger):
         )
         return set_request_baggage(bag, context=context) if bag else context
 
-    def _emit_mcp_tool_call(
+    def _mcp_span_for_payload(
+        self, payload: "StandardLoggingPayload", kwargs: Mapping[str, object]
+    ) -> tuple[SpanRole, MCPToolCallSpanData | MCPListToolsSpanData] | None:
+        mapping: Final = cast(Mapping[str, object], payload)
+        if is_mcp_tool_call(mapping):
+            trace: Final = caller_trace_controls(kwargs)
+            return (
+                SpanRole.MCP_TOOL_CALL,
+                MCPToolCallSpanData.from_standard_logging_payload(
+                    payload,
+                    capture_content=self._capture_span_content(),
+                    trace=trace,
+                    caller_session_id=caller_session_id(kwargs, trace),
+                ),
+            )
+        if is_mcp_list_tools(mapping):
+            return (
+                SpanRole.MCP_LIST_TOOLS,
+                MCPListToolsSpanData.from_standard_logging_payload(
+                    payload,
+                    capture_content=self._capture_span_content(),
+                    trace=caller_trace_controls(kwargs),
+                ),
+            )
+        return None
+
+    def _emit_mcp_span(
         self,
         kwargs: Mapping[str, object],
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> bool:
-        """Emit an MCP tool-call span when the closed request was a tool call.
-
-        MCP tool calls reach the success/failure callbacks like any other request
-        (with ``call_type`` ``call_mcp_tool``), but they are not LLM calls and have
-        no ``pre_call`` carrier — so they get their own CLIENT span here. It nests
-        under the transport span of the request carrying this message, and trace
-        context the client propagated in ``params._meta`` is recorded as a span
-        link (see ``resolve_mcp_span_context``). Returns whether it handled the
-        event, so the caller skips the LLM-call path. The whole span is emitted at
-        once (there is no boundary to open it at), deduped on the call id.
-        """
         raw_payload: Final = kwargs.get("standard_logging_object")
-        if not raw_payload or not is_mcp_tool_call(cast(Mapping[str, object], raw_payload)):
+        if not raw_payload:
             return False
         payload: Final = cast("StandardLoggingPayload", raw_payload)
-        trace: Final = caller_trace_controls(kwargs)
-        data: Final = MCPToolCallSpanData.from_standard_logging_payload(
-            payload,
-            capture_content=self._capture_span_content(),
-            trace=trace,
-            caller_session_id=caller_session_id(kwargs, trace),
-        )
-        # A stray LLM carrier from a ``pre_call`` that mis-fired for this id would
-        # otherwise linger until evicted; drop it so it's neither leaked nor closed
-        # as a phantom LLM span.
+        resolved: Final = self._mcp_span_for_payload(payload, kwargs)
+        if resolved is None:
+            return False
+        role, data = resolved
         if data.identity.call_id:
             self._release_carrier(self._open_llm_calls.pop(data.identity.call_id, None))
         route: Final = self._tenant_tracers.route_for(self.tracer, None, auth_metadata(payload, kwargs))
         try:
-            parent_context, links = resolve_mcp_span_context()
+            parent_context, links = resolve_mcp_span_context(
+                parent_to_propagated=self.config.mcp_parent_to_meta_traceparent
+            )
             seeded: Final = self._seed_identity_baggage(data.identity, None, parent_context)
             with named_trace_scope(_detached_trace_name(route.detached, seeded)):
                 self._emitter.emit(
-                    SpanRole.MCP_TOOL_CALL,
+                    role,
                     data,
                     parent_context=(set_span_in_context(INVALID_SPAN, seeded) if route.detached else seeded),
                     start_time_ns=to_ns(start_time),
                     end_time_ns=to_ns(end_time),
-                    links=((*(links or ()), *(_request_trace_links(seeded) or ())) if route.detached else links),
-                    tracer=route.tracer,
-                )
-        finally:
-            self._tenant_tracers.release(route.provider)
-        return True
-
-    def _emit_mcp_list_tools(
-        self,
-        kwargs: Mapping[str, object],
-        start_time: datetime | float | None,
-        end_time: datetime | float | None,
-    ) -> bool:
-        """Emit an MCP ``tools/list`` span when the closed request was a discovery call.
-
-        Like a tool call, listing reaches the success/failure callbacks (here with
-        ``call_type`` ``list_mcp_tools``) with no ``pre_call`` carrier, so it gets its
-        own CLIENT span, nested under the transport span of the request carrying
-        this message with any ``params._meta`` trace context recorded as a span
-        link (see ``resolve_mcp_span_context``). Returns whether it handled the event so
-        the caller skips the LLM-call path.
-        """
-        raw_payload: Final = kwargs.get("standard_logging_object")
-        if not raw_payload or not is_mcp_list_tools(cast(Mapping[str, object], raw_payload)):
-            return False
-        payload: Final = cast("StandardLoggingPayload", raw_payload)
-        data: Final = MCPListToolsSpanData.from_standard_logging_payload(
-            payload,
-            capture_content=self._capture_span_content(),
-            trace=caller_trace_controls(kwargs),
-        )
-        if data.identity.call_id:
-            self._release_carrier(self._open_llm_calls.pop(data.identity.call_id, None))
-        route: Final = self._tenant_tracers.route_for(self.tracer, None, auth_metadata(payload, kwargs))
-        try:
-            parent_context, links = resolve_mcp_span_context()
-            seeded: Final = self._seed_identity_baggage(data.identity, None, parent_context)
-            with named_trace_scope(_detached_trace_name(route.detached, seeded)):
-                self._emitter.emit(
-                    SpanRole.MCP_LIST_TOOLS,
-                    data,
-                    parent_context=(set_span_in_context(INVALID_SPAN, seeded) if route.detached else seeded),
-                    start_time_ns=to_ns(start_time),
-                    end_time_ns=to_ns(end_time),
-                    links=((*(links or ()), *(_request_trace_links(seeded) or ())) if route.detached else links),
+                    links=((*links, *(_request_trace_links(seeded) or ())) if route.detached else links),
                     tracer=route.tracer,
                 )
         finally:
