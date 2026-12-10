@@ -1072,8 +1072,9 @@ async def acompletion(
             **{**without(request_kwargs, *prompt_overrides), **prompt_management_marker},
         )
 
-        # Add the context to the function
-        ctx: Final = contextvars.copy_context()
+        from litellm.llms.a2a.chat.transformation import a2a_completion_context
+
+        ctx: Final = await a2a_completion_context(model) if custom_llm_provider == "a2a" else contextvars.copy_context()
         func_with_context: Final = partial(ctx.run, func)
 
         init_response: Final = await loop.run_in_executor(None, func_with_context)

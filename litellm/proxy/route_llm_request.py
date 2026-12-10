@@ -5,6 +5,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol
 from uuid import uuid4
@@ -1024,6 +1025,46 @@ async def route_request(
         )
 
 
+async def _route_governed_agent(
+    data: dict[str, object],  # mutable-ok: route_a2a_agent_request owns the typed request copy
+    route_type: RouteType,
+    caller: UserAPIKeyAuth | None,
+    router: LitellmRouter | None,
+) -> Awaitable[object] | None:
+    from litellm.proxy.agent_endpoints.a2a_routing import route_a2a_agent_request
+    from litellm.proxy.agent_endpoints.governed_access import (
+        GovernedAgentAccessError,
+        governed_agent_for_model,
+        hidden_governed_model_aliases,
+    )
+
+    model: Final = data.get("model")
+    if not isinstance(model, str):
+        return None
+    snapshot: Final = await governed_agent_for_model(model, caller) if "a2a/" in model else None
+    if snapshot is None:
+        if router is None:
+            return None
+        registry: Final = router.registry()
+        candidates: Final = (
+            registry.deployments(requested.strip(), source="routable", request=data) for requested in model.split(",")
+        )
+        if await hidden_governed_model_aliases(chain.from_iterable(candidates)):
+            raise GovernedAgentAccessError(status_code=404, detail="Model not found")
+        return None
+    if route_type == "acompletion":
+        result: Final = await route_a2a_agent_request(
+            data, route_type, user_api_key_dict=caller, committed_agent=snapshot
+        )
+        if result is not None:
+            return result
+    raise ProxyModelNotFoundError(
+        route=ROUTE_ENDPOINT_MAPPING.get(route_type, route_type),
+        model_name=model,
+        retryable_with_model_read_through=False,
+    )
+
+
 async def _route_request_single_attempt(
     data: dict,  # mutable-ok: request body is the proxy-wide mutable dict contract shared with route_request
     llm_router: LitellmRouter | None,
@@ -1038,6 +1079,15 @@ async def _route_request_single_attempt(
     await add_shared_session_to_data(data)
 
     raise_if_mock_testing_params_disallowed(data, allowed=mock_testing_params_allowed())
+
+    from litellm.proxy.agent_endpoints.governed_access import governed_agent_access
+
+    if governed_agent_access.get() is not None:
+        committed_route: Final = await _route_governed_agent(
+            JSON_OBJECT_ADAPTER.validate_python(data), route_type, user_api_key_dict, llm_router
+        )
+        if committed_route is not None:
+            return committed_route
 
     def direct_litellm_kwargs() -> Mapping[str, object]:
         return MappingProxyType(

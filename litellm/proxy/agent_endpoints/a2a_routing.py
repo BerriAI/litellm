@@ -6,7 +6,7 @@ Looks up agents in the registry and injects their API base URL.
 """
 
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -20,6 +20,11 @@ from litellm.a2a_protocol.litellm_completion_bridge.handler import (
 from litellm.constants import A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, callable_of, require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.a2a.chat.transformation import (
+    CheckedLegacyA2AAgent,
+    CommittedA2AConfig,
+    a2a_registry_policy,
+)
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.databricks_oauth import (
     resolve_databricks_backend_auth,
@@ -28,6 +33,9 @@ from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.types.agents import AgentResponse
 from litellm.types.utils import CustomPricingLiteLLMParams
 from litellm.utils import get_base_model_from_metadata
+
+if TYPE_CHECKING:
+    from litellm.proxy.agent_endpoints.governed_access import GovernedAgent
 
 _HEADERS: Final = TypeAdapter(Mapping[str, str])
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
@@ -135,6 +143,8 @@ async def route_a2a_agent_request(
     data: dict[str, object],  # mutable-ok: the URL agent path writes api_base into the caller's request
     route_type: str,
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    *,
+    committed_agent: "GovernedAgent | None" = None,
 ) -> Awaitable[object] | None:
     """
     Route A2A agent requests directly to litellm with injected API base.
@@ -144,6 +154,12 @@ async def route_a2a_agent_request(
     # Import here to avoid circular imports
     from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
         AgentRequestHandler,
+    )
+    from litellm.proxy.agent_endpoints.governed_access import (
+        AgentLookup,
+        GovernedAgent,
+        governed_agent_access,
+        resolve_agent_for_use,
     )
     from litellm.proxy.common_utils.registry_read_through import (
         get_agent_with_read_through,
@@ -163,7 +179,10 @@ async def route_a2a_agent_request(
     agent_name: Final = model_name[4:]
 
     # Look up agent in registry
-    agent: Final = await get_agent_with_read_through(agent_name)
+    resolved: Final = committed_agent or await resolve_agent_for_use(
+        AgentLookup.ID_OR_NAME, agent_name, user_api_key_dict, get_agent_with_read_through
+    )
+    agent: Final = resolved.agent if isinstance(resolved, GovernedAgent) else resolved
     if agent is None:
         verbose_proxy_logger.error("[A2A] Agent '%s' not found in registry", agent_name)
         route_name = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
@@ -174,7 +193,7 @@ async def route_a2a_agent_request(
         user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
         or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
     )
-    if not is_admin or agent.identity_managed:
+    if not isinstance(resolved, GovernedAgent) and (not is_admin or agent.identity_managed):
         is_allowed: Final = await AgentRequestHandler.is_agent_allowed(
             agent_id=agent.agent_id,
             user_api_key_auth=user_api_key_dict,
@@ -190,9 +209,12 @@ async def route_a2a_agent_request(
     if litellm_params.get("custom_llm_provider") in A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS:
         _bill_as_agent(data, agent, litellm_params)
         bridge_auth: Final = await resolve_databricks_backend_auth(litellm_params)
+        bridge_data: Final = _bridge_agent_request(
+            data, agent, _agent_params_under_client_prices(bridge_auth.litellm_params, data)
+        )
         return _call_route(
             route_type,
-            _bridge_agent_request(data, agent, _agent_params_under_client_prices(bridge_auth.litellm_params, data)),
+            {**bridge_data, "fallbacks": ()} if isinstance(resolved, GovernedAgent) else bridge_data,
         )
 
     # Get API base URL from agent config
@@ -203,9 +225,35 @@ async def route_a2a_agent_request(
         raise ProxyModelNotFoundError(route=route_name, model_name=model_name, retryable_with_model_read_through=False)
 
     _bill_as_agent(data, agent, litellm_params)
+    if isinstance(resolved, GovernedAgent):
+        url: Final = card_params.get("url")
+        if not isinstance(url, str) or not url:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        data.pop("base_url", None)
+        data.pop("api_key", None)
+        return _call_admitted_a2a(
+            route_type,
+            {
+                **data,
+                **_agent_prices_the_client_left_unset(litellm_params, data),
+                "custom_llm_provider": "a2a",
+                "fallbacks": (),
+            },
+            CommittedA2AConfig(agent_name, url, card_params, litellm_params, agent.static_headers or {}),
+        )
     data["api_base"] = card_params["url"]
     verbose_proxy_logger.debug("[A2A] Routing %s to %s", model_name, data["api_base"])
-    return _call_route(route_type, {**data, **_agent_prices_the_client_left_unset(litellm_params, data)})
+    request: Final = {**data, **_agent_prices_the_client_left_unset(litellm_params, data)}
+    if governed_agent_access.get() is not None:
+        return _call_admitted_a2a(route_type, request, CheckedLegacyA2AAgent(agent_name, agent))
+    return _call_route(route_type, request)
+
+
+async def _call_admitted_a2a(
+    route_type: str, data: Mapping[str, object], config: CommittedA2AConfig | CheckedLegacyA2AAgent
+) -> object:
+    with a2a_registry_policy(config):
+        return await _call_route(route_type, data)
 
 
 def _bridge_agent_request(

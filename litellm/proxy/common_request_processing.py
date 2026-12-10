@@ -5883,6 +5883,8 @@ class ProxyBaseLLMRequestProcessing:
         version: str | None = None,
     ) -> Never:
         """Raises ProxyException (OpenAI API compatible) if an exception is raised"""
+        from litellm.proxy.agent_endpoints.governed_access import GovernedAgentAccessError
+
         answered: Final = with_openai_overload_status(e) if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES else e
         log_llm_api_exception(answered, self.litellm_call_id)
         billing_logging_obj: Final = _REQUEST_FIELDS.validate_python(self.data).get("litellm_logging_obj")
@@ -5934,10 +5936,19 @@ class ProxyBaseLLMRequestProcessing:
         callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
         relayed_headers: Final = _relayed_failure_headers(failure)
         proxy_set_headers: Final = _safe_proxy_set_headers({**custom_headers, **callback_headers})
-        safe_headers: Final = (
+        failure_headers: Final = (
             {**relayed_headers, **proxy_set_headers}
             if isinstance(failure, ProxyException)
             else under_caller_headers(relayed_headers, proxy_set_headers)
+        )
+        safe_headers: Final = (
+            {
+                name: value
+                for name, value in failure_headers.items()
+                if name.lower() not in ("x-litellm-model-id", "x-litellm-model-name", "x-litellm-model-api-base")
+            }
+            if isinstance(e, GovernedAgentAccessError)
+            else failure_headers
         )
 
         self._apply_router_cooldown_retry_after(safe_headers, failure)

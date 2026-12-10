@@ -12884,7 +12884,19 @@ async def _listing_hidden_names(healthy_only: bool | None) -> frozenset[str]:
         general_settings=general_settings_view(),
         llm_router=llm_router,
     )
-    return frozenset(blocked_names | unhealthy_names)
+    return frozenset(blocked_names | unhealthy_names) | await unlisted_governed_model_aliases()
+
+
+async def unlisted_governed_model_aliases(*, published_names: Iterable[str] = ()) -> frozenset[str]:
+    from litellm.proxy.agent_endpoints.governed_access import governed_agent_access, hidden_governed_model_aliases
+
+    if governed_agent_access.get() is None or llm_router is None:
+        return frozenset()
+    registry: Final = llm_router.registry()
+    names: Final = await hidden_governed_model_aliases(
+        chain(registry.all(), registry.deployments(source="alias")), published_names=published_names
+    )
+    return _with_router_aliases_to(names)
 
 
 @dataclass(frozen=True, slots=True)
@@ -13323,7 +13335,7 @@ async def model_info(
         general_settings=settings,
         llm_router=llm_router,
     )
-    hidden_names: Final = blocked_names | unhealthy_names
+    hidden_names: Final = blocked_names | unhealthy_names | await unlisted_governed_model_aliases()
     internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, settings)
     caller_aliases: Final = await request_caller_aliases(user_api_key_dict, team_id)
     offered_entries: Final = TeamModelNameTranslator.listing_entries(
@@ -18911,7 +18923,12 @@ async def model_info_v2(
             sort_order=sortOrder or "asc",
         )
 
-    verbose_proxy_logger.debug("all_models: %s", all_models)
+    from litellm.proxy.agent_endpoints.governed_access import hidden_governed_model_aliases
+
+    private_aliases: Final = await hidden_governed_model_aliases(all_models)
+    listed_models: Final = [row for row in all_models if row.get("model_name") not in private_aliases]
+
+    verbose_proxy_logger.debug("all_models: %s", listed_models)
 
     # Append A2A agents to models list
     from litellm.proxy.agent_endpoints.model_list_helpers import (
@@ -18919,7 +18936,7 @@ async def model_info_v2(
     )
 
     all_models = await append_agents_to_model_info(
-        models=all_models,
+        models=listed_models,
         user_api_key_dict=user_api_key_dict,
     )
 
@@ -19618,8 +19635,14 @@ async def model_info_v1(
 
     if litellm_model_id is not None:
         # user is trying to get specific model from litellm router
+        from litellm.proxy.agent_endpoints.governed_access import hidden_governed_model_aliases
+
         deployment_info: Final = llm_router.registry().deployment(litellm_model_id)
-        if deployment_info is None or await _deployment_hidden_by_listing_callbacks(deployment_info, user_api_key_dict):
+        if (
+            deployment_info is None
+            or await hidden_governed_model_aliases((deployment_info,))
+            or await _deployment_hidden_by_listing_callbacks(deployment_info, user_api_key_dict)
+        ):
             raise HTTPException(
                 status_code=400,
                 detail={"error": f"Model id = {litellm_model_id} not found on litellm proxy"},
@@ -19662,11 +19685,14 @@ async def model_info_v1(
     # expanded model names from get_complete_model_list(). Team-scoped rows
     # use internal routing keys (model_name_{team_id}_{uuid}) and were omitted
     # when v1 resolved models only via public model_name strings.
+    from litellm.proxy.agent_endpoints.governed_access import hidden_governed_model_aliases
+
     registry: Final = llm_router.registry()
     router_rows: Final[Sequence[object]] = copy.deepcopy(registry.all())
-    all_models: list[dict] = list(map(_LITELLM_PARAMS_COPY.validate_python, router_rows))
-    alias_models: Final = copy.deepcopy(registry.deployments(source="alias"))
-    all_models.extend(alias_models)
+    alias_rows: Final[Sequence[object]] = copy.deepcopy(registry.deployments(source="alias"))
+    deployments: Final = tuple(map(_LITELLM_PARAMS_COPY.validate_python, chain(router_rows, alias_rows)))
+    private_alias_names: Final = await hidden_governed_model_aliases(deployments)
+    visible_deployments: Final = [row for row in deployments if row.get("model_name") not in private_alias_names]
 
     allowed_model_names: Final = await _get_v1_model_info_allowed_model_names_with_access_groups(
         user_api_key_dict=user_api_key_dict,
@@ -19679,7 +19705,7 @@ async def model_info_v1(
     all_models = await run_model_listing(
         partial(
             expand_wildcard_deployments_for_model_info,
-            all_models,
+            visible_deployments,
             llm_router,
             allowed_model_names=allowed_model_names,
         )
@@ -20069,6 +20095,7 @@ async def model_group_info(
         all_models_str, llm_router, user_api_key_dict, effective_team_id
     )
     caller_aliases: Final = await request_caller_aliases(user_api_key_dict, requested_team_id)
+    private_model_aliases: Final = await unlisted_governed_model_aliases()
     requested_names: Final = (
         None
         if model_group is None
@@ -20080,6 +20107,7 @@ async def model_group_info(
             name
             for name in all_models_str
             if name not in undiscoverable_group_names
+            and name not in private_model_aliases
             and (requested_names is None or not requested_names.isdisjoint((name, internal_to_public.get(name, name))))
         )
     )
@@ -20117,7 +20145,11 @@ async def model_group_info(
             ),
             caller_aliases,
             _describable_model_groups(
-                kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
+                kept_entries,
+                blocked_names | private_model_aliases,
+                user_api_key_dict,
+                requested_team_id,
+                verdict.kept_alias_targets,
             ),
         )
         if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid

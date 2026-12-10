@@ -96,7 +96,7 @@ from litellm.router_api import (
     RoutingObservers,
 )
 from litellm.router_attempt import for_requested_model, request_from_call
-from litellm.router_config import RouterConfig, RouterDynamicConfig, detached
+from litellm.router_config import RouterConfig, RouterDynamicConfig, detached, expose_safe_router_hints
 from litellm.router_python_host import PythonHost
 from litellm.router_rust.invoke.cache_controls import (
     IGNORED_CACHE_CONTROLS_HEADER,
@@ -5156,13 +5156,18 @@ class _Driver:
     def _explain_no_fallback_group(self, primary: BaseException | None, at: int) -> None:
         """The primary level names the missing fallback group on its error before raising it into
         the ``except``, so the log reads it and no outcome message follows."""
-        if (
-            at == self._base_level == 0
-            and self._core._host.dynamic().expose_router_debug_in_errors  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
-            and primary is not None
-            and hasattr(primary, "message")
-        ):
-            primary.message += self._explanation(primary, str(self._request.get("model")))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # checked above  # rebind-ok: the message is what this explains
+        if at != 0 or self._base_level != 0 or primary is None or not hasattr(primary, "message"):
+            return
+        show_topology: Final = self._core._host.dynamic().expose_router_debug_in_errors  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        hint: Final = (
+            self._explanation(primary, str(self._request.get("model")))
+            if show_topology
+            else "\n\nLiteLLM: No fallback model group matched this request."
+            if expose_safe_router_hints()
+            else ""
+        )
+        if hint:
+            primary.message += hint  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # checked above  # rebind-ok: the message is what this explains
             self._explains_failure = False
 
     def open_route_phase(self, model: object) -> None:
