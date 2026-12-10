@@ -13,9 +13,10 @@ below temporarily clear the database environment and restore the lifespan.
 
 import os
 import sys
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from functools import partial
+from itertools import chain
 from typing import Final, Literal, NoReturn
 
 import pytest
@@ -424,24 +425,25 @@ def test_gateway_serves_the_eu_jev_decision_route_and_no_other_eu_jev_path(path:
     assert _is_gateway_route(Route(path, endpoint, methods=["POST"])) is served
 
 
-def _http_operations(routes: Sequence[BaseRoute]) -> frozenset[tuple[str, str]]:
-    return frozenset(
-        (method, route.path) for route in routes if isinstance(route, APIRoute) for method in route.methods
-    )
+def _http_operations(routes: Sequence[BaseRoute]) -> Iterator[tuple[str, str]]:
+    for route in routes:
+        if isinstance(route, APIRoute):
+            for method in route.methods:
+                yield method, route.path
 
 
 @pytest.mark.asyncio
 async def test_registered_http_routes_survive_split_startup() -> None:
-    on_demand: Final = frozenset(id(route) for group in _lazy_routes(app).values() for route in group)
+    on_demand: Final = frozenset(map(id, chain.from_iterable(_lazy_routes(app).values())))
     routes: Final = tuple(route for route in app.routes if isinstance(route, APIRoute) and id(route) not in on_demand)
-    registered: Final = _http_operations(routes)
+    registered: Final = frozenset(_http_operations(routes))
     backend: Final = FastAPI(routes=list(routes))
     gateway: Final = FastAPI(routes=list(routes))
     async with (
         _backend_lifespan(backend, lifespan=backend.router.lifespan_context),
         _gateway_lifespan(gateway, lifespan=gateway.router.lifespan_context),
     ):
-        unassigned: Final = registered - _http_operations(backend.routes) - _http_operations(gateway.routes)
+        unassigned: Final = registered.difference(_http_operations(backend.routes), _http_operations(gateway.routes))
 
     known_chat_gaps: Final = frozenset((
         ("GET", "/v1/litellm-chat/a2a-agents"),
