@@ -126,7 +126,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
-from litellm.proxy.common_utils.strict_cache_refill import strict_cache_refill
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
@@ -175,6 +174,7 @@ from litellm.repositories.object_permission_repository import ObjectPermissionRe
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import DatabaseClient, RowT_co
 from litellm.repositories.project_repository import ProjectRepository
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import (
     ManagedVectorStoresRepository,
 )

@@ -4171,9 +4171,9 @@ class MCPServerManager:
         one silently renames the tool when a native name happens to begin with
         it (``greyhound_internal_events`` on a server prefixed ``greyhound``).
         """
-        from litellm.proxy.common_utils.strict_cache_refill import strict_cache_refill
         from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
         from litellm.proxy.proxy_server import mcp_state_cache, prisma_client, user_api_key_cache
+        from litellm.repositories.strict_cache_refill import strict_cache_refill
 
         if not toolset_ids or prisma_client is None:
             return {}
