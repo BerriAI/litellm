@@ -301,6 +301,17 @@ async def test_a_deepseek_model_on_another_host_is_left_to_the_estimate_without_
 @pytest.mark.parametrize(
     "reply",
     (
+        httpx.Response(
+            400,
+            json={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Invalid schema for function 'get_weather': at '': null is not of types "
+                    '"boolean", "object"',
+                },
+            },
+        ),
         httpx.Response(408, text="timed out"),
         httpx.Response(422, json={"error": {"message": "Failed to deserialize the JSON body"}}),
         httpx.Response(429, json={"error": {"message": "Rate limit reached"}}),

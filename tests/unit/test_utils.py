@@ -1497,6 +1497,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                         "input_cost_per_token": {"type": "number"},
                         "output_cost_per_token": {"type": "number"},
                         "cache_read_input_token_cost": {"type": "number"},
+                        "explicit_cache_read_input_token_cost": {"type": "number"},
                         "cache_creation_input_token_cost": {"type": "number"},
                         "output_cost_per_reasoning_token": {"type": "number"},
                         "max_results_range": {
@@ -5487,6 +5488,26 @@ class TestVertexEmbeddingEncodingFormat:
             custom_llm_provider="vertex_ai",
         )
         assert optional_params.get("outputDimensionality") == 256
+
+
+@pytest.mark.parametrize("provider", ["triton", "databricks"])
+def test_float_only_embedding_provider_accepts_default_encoding_format(provider: str) -> None:
+    optional_params: Final = litellm.utils.get_optional_params_embeddings(
+        model="my-embedding-model",
+        encoding_format="float",
+        custom_llm_provider=provider,
+    )
+    assert optional_params == {}
+
+
+@pytest.mark.parametrize("provider", ["triton", "databricks"])
+def test_float_only_embedding_provider_rejects_base64_encoding_format(provider: str) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="encoding_format"):
+        litellm.utils.get_optional_params_embeddings(
+            model="my-embedding-model",
+            encoding_format="base64",
+            custom_llm_provider=provider,
+        )
 
 
 class TestBedrockCohereEmbeddingDispatch:

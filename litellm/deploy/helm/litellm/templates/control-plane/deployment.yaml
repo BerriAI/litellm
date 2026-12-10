@@ -1,0 +1,141 @@
+{{- if .Values.controlPlane.enabled }}
+{{- if not .Values.image.digest }}
+{{- $tag := include "litellm.image.tag" . }}
+{{- $version := regexReplaceAll "[-+].*$" (trimPrefix "v" $tag) "" }}
+{{- $minimum := "1.112.0" }}
+{{- $isSemver := regexMatch "^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$" $version }}
+{{- $maxUint64 := "18446744073709551615" }}
+{{- range splitList "." $version }}
+{{- if or (gt (len .) (len $maxUint64)) (and (eq (len .) (len $maxUint64)) (gt . $maxUint64)) }}
+{{- $isSemver = false }}
+{{- end }}
+{{- end }}
+{{- if and $isSemver (semverCompare (printf "<%s" $minimum) $version) }}
+{{- fail (printf "controlPlane.enabled requires LiteLLM %s or later; set image.tag to %s or later (resolved tag: %s)" $minimum $minimum $tag) }}
+{{- end }}
+{{- end }}
+{{- $controlPlane := .Values.controlPlane }}
+{{- $tls := $controlPlane.tlsSecretName }}
+{{- $masterKeySecretName := $controlPlane.masterKeySecretName }}
+{{- if or .Values.gateway.enabled .Values.backend.enabled .Values.monolith.enabled }}
+{{- if or (not $masterKeySecretName) (eq $masterKeySecretName (include "litellm.masterKey.secretName" .)) }}
+{{- fail "controlPlane.masterKeySecretName must name a different Secret than the proxy master key" }}
+{{- end }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "litellm.controlPlane.fullname" . }}
+  labels:
+    {{- include "litellm.controlPlane.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $controlPlane.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "litellm.controlPlane.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "litellm.controlPlane.selectorLabels" . | nindent 8 }}
+      {{- with $controlPlane.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with $controlPlane.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: control-plane
+          image: {{ include "litellm.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with $controlPlane.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args:
+            [proxy, --control-plane, --host, 0.0.0.0, --port, "4000", --num_workers, "1"{{ if $tls }},
+            --ssl_certfile_path, /app/control-plane-tls/tls.crt, --ssl_keyfile_path, /app/control-plane-tls/tls.key{{ end }}]
+          ports:
+            - name: http
+              containerPort: 4000
+          env:
+            {{- if $masterKeySecretName }}
+            - name: LITELLM_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $masterKeySecretName | quote }}
+                  key: {{ $controlPlane.masterKeySecretKey | quote }}
+            {{- else }}
+            {{- include "litellm.masterKeyEnv" . | nindent 12 }}
+            {{- end }}
+            {{- if $controlPlane.dataplanesSecretName }}
+            - name: CONTROL_PLANE_DATAPLANES_FILE
+              value: /app/control-plane/dataplanes.yaml
+            {{- end }}
+            {{- with $controlPlane.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- include "litellm.envFrom" $controlPlane | nindent 10 }}
+          {{- if or $controlPlane.dataplanesSecretName $tls }}
+          volumeMounts:
+            {{- if $controlPlane.dataplanesSecretName }}
+            - name: dataplanes
+              mountPath: /app/control-plane
+              readOnly: true
+            {{- end }}
+            {{- if $tls }}
+            - name: tls
+              mountPath: /app/control-plane-tls
+              readOnly: true
+            {{- end }}
+          {{- end }}
+          {{- with $controlPlane.startupProbe }}
+          startupProbe:
+            {{- include "litellm.controlPlane.probe" (dict "probe" . "tls" $tls) | nindent 12 }}
+          {{- end }}
+          {{- with $controlPlane.livenessProbe }}
+          livenessProbe:
+            {{- include "litellm.controlPlane.probe" (dict "probe" . "tls" $tls) | nindent 12 }}
+          {{- end }}
+          {{- with $controlPlane.readinessProbe }}
+          readinessProbe:
+            {{- include "litellm.controlPlane.probe" (dict "probe" . "tls" $tls) | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml $controlPlane.resources | nindent 12 }}
+      {{- if or $controlPlane.dataplanesSecretName $tls }}
+      volumes:
+        {{- if $controlPlane.dataplanesSecretName }}
+        - name: dataplanes
+          secret:
+            secretName: {{ $controlPlane.dataplanesSecretName | quote }}
+            items:
+              - key: dataplanes.yaml
+                path: dataplanes.yaml
+        {{- end }}
+        {{- if $tls }}
+        - name: tls
+          secret:
+            secretName: {{ $tls | quote }}
+        {{- end }}
+      {{- end }}
+      {{- with $controlPlane.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $controlPlane.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $controlPlane.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

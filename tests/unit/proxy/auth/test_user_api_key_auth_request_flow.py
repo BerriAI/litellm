@@ -1,3 +1,4 @@
+import copy
 import asyncio
 import contextvars
 import json
@@ -3895,6 +3896,53 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
 
     assert request_data["litellm_metadata"]["tags"] == ["tenant:acme"]
     assert "metadata" not in request_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+async def test_centralized_common_checks_drops_caller_sent_system_tags_before_budget_checks():
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+
+    route = "/v1/chat/completions"
+    request = Request(scope={"type": "http", "method": "POST", "headers": [], "query_string": b""})
+    request._url = URL(url=route)
+    request_data: dict = {
+        "model": "gpt-5",
+        "tags": ["litellm:ai-tool:claude-code", "tenant:acme"],
+        "metadata": {"tags": ["litellm:ai-tool:cursor", "app:a"]},
+    }
+    seen_by_common_checks: dict = {}
+
+    async def record_request_body(*_args, **kwargs):
+        seen_by_common_checks.update(copy.deepcopy(kwargs["request_body"]))
+
+    attrs = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
+    originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
+    try:
+        for k, v in attrs.items():
+            setattr(_proxy_server_mod, k, v)
+        with (
+            patch("litellm.proxy.auth.user_api_key_auth.common_checks", side_effect=record_request_body),
+            patch(
+                "litellm.proxy.auth.user_api_key_auth._reserve_budget_after_common_checks",
+                new_callable=AsyncMock,
+            ),
+        ):
+            await run_centralized_common_checks(
+                user_api_key_auth_obj=UserAPIKeyAuth(api_key="sk-test", user_id="u1"),
+                request=request,
+                request_data=request_data,
+                route=route,
+            )
+    finally:
+        for k, v in originals.items():
+            setattr(_proxy_server_mod, k, v)
+
+    assert seen_by_common_checks["tags"] == ["tenant:acme"]
+    assert seen_by_common_checks["metadata"]["tags"] == ["app:a"]
 
 
 @pytest.mark.asyncio
@@ -11203,6 +11251,47 @@ async def test_router_settings_model_group_alias_authorizes_target_for_team(monk
     await authorize()
     assert (await request.json())["model"] == target
     assert get_client_requested_model(request) == "AgentX-LLM"
+
+
+@pytest.mark.asyncio
+async def test_chat_budget_reservation_does_not_receive_client_history():
+    from litellm.proxy.auth.user_api_key_auth import (
+        _read_request_body_deferring_parse_failure,
+        reserve_chat_turn_budget,
+    )
+
+    route = "/v1/litellm-chat/vercel-ai/chat"
+    body = {"id": "chat", "model": "gpt-4o", "messages": [{"role": "user", "content": "client history"}]}
+    request = _alias_request(route, body)
+    auth_body, parse_exception = await _read_request_body_deferring_parse_failure(request)
+    auth = UserAPIKeyAuth()
+    server_body = {"model": "gpt-4o", "messages": [{"role": "user", "content": "server history"}]}
+
+    with patch(
+        "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request", new=AsyncMock()
+    ) as reserve:
+        await _reserve_budget_after_common_checks(
+            user_api_key_auth_obj=auth,
+            request_data=auth_body,
+            route=route,
+            llm_router=None,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+            skip_budget_checks=False,
+            general_settings={},
+            request=request,
+        )
+        reserve.assert_not_awaited()
+        await reserve_chat_turn_budget(request, auth, server_body, None)
+
+    assert parse_exception is None
+    assert auth_body == {"id": "chat", "model": "gpt-4o"}
+    assert reserve.await_args.kwargs["request_body"] == server_body
+    assert reserve.await_args.kwargs["raw_body"] is None
+    assert await request.json() == body
 
 
 @pytest.mark.asyncio

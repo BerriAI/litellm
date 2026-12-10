@@ -863,6 +863,49 @@ async def test_new_project_flag_on_missing_rpm_tpm_returns_400(monkeypatch):
     assert "rpm/tpm quota" in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    ("request_fields", "expects_reset_at"),
+    [
+        ({"max_budget": 5, "budget_duration": "30d"}, True),
+        ({"max_budget": 5}, False),
+        ({"max_budget": 5, "budget_duration": "2mo"}, False),
+        ({"max_budget": 5, "budget_duration": "abc"}, False),
+        ({"max_budget": 5, "budget_duration": "0d"}, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_create_budget_for_project_sets_reset_time_on_new_budget_with_duration(
+    request_fields: Mapping[str, object], expects_reset_at: bool
+) -> None:
+    from litellm_enterprise.proxy.management_endpoints.project_endpoints import _create_budget_for_project
+
+    from litellm.proxy.utils import jsonify_object
+
+    budget_create: Final = mock.AsyncMock(return_value=mock.MagicMock(budget_id="new-budget"))
+    prisma_client: Final = mock.MagicMock()
+    prisma_client.jsonify_object = jsonify_object
+    prisma_client.db.litellm_budgettable.create = budget_create
+    prisma_client.writer_db.litellm_budgettable.create = budget_create
+    created_after: Final = datetime.now(timezone.utc)
+
+    budget_id: Final = await _create_budget_for_project(
+        data=NewProjectRequest.model_validate({"team_id": "test-team", **request_fields}),
+        user_id="admin",
+        litellm_proxy_admin_name="admin",
+        prisma_client=prisma_client,
+    )
+
+    assert budget_id == "new-budget"
+    create_args: Final = budget_create.await_args
+    assert create_args is not None
+    budget_data: Final = create_args.kwargs["data"]
+    if not expects_reset_at:
+        assert "budget_reset_at" not in budget_data
+        return
+    assert isinstance(budget_data["budget_reset_at"], datetime)
+    assert budget_data["budget_reset_at"] > created_after
+
+
 def _answer_budget_queries(
     mock_prisma: mock.MagicMock, project_row: mock.MagicMock, *, named_outside_relations: bool
 ) -> None:

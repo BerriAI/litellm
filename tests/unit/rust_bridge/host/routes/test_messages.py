@@ -4290,7 +4290,56 @@ def test_settings_hand_the_route_the_deployment_facts_its_logging_would_price_wi
 ) -> None:
     logger: Final = _priced_logger(litellm_params)
 
-    settings: Final = messages_host.settings({"litellm_logging_obj": logger}, {**_CALL, "model": model})
+    settings: Final = messages_host.settings(
+        {"litellm_logging_obj": logger}, {**_CALL, **litellm_params, "model": model}
+    )
+
+    assert settings["pricing"] == expected
+
+
+_FAILED_DEPLOYMENT: Final = MappingProxyType(
+    {"litellm_metadata": {"model_info": {"id": "failed-deployment", "base_model": "claude-haiku-4-5"}}}
+)
+
+
+@pytest.mark.parametrize(
+    ("routed", "expected"),
+    [
+        pytest.param(
+            {"litellm_metadata": {"model_info": {"id": "answering-deployment", "base_model": "claude-opus-5-5"}}},
+            {
+                "deployment_id": "answering-deployment",
+                "base_model": "claude-opus-5-5",
+                "region": None,
+                "vertex_location": None,
+                "data_residency": None,
+            },
+            id="another-base-model",
+        ),
+        pytest.param(
+            {
+                "litellm_metadata": {"model_info": {"id": "answering-deployment"}},
+                "input_cost_per_token": 7e-6,
+                "output_cost_per_token": 7e-6,
+            },
+            None,
+            id="a-custom-price-python-prices",
+        ),
+        pytest.param(
+            {"litellm_metadata": {"model_info": {"id": "answering-deployment", "pricing_provider": "bedrock"}}},
+            None,
+            id="a-pricing-provider-python-prices",
+        ),
+    ],
+)
+def test_a_retry_or_fallback_is_priced_as_the_deployment_it_was_routed_to_not_the_one_that_failed(
+    routed: Mapping[str, object], expected: Mapping[str, object] | None
+) -> None:
+    logger: Final = _priced_logger(_FAILED_DEPLOYMENT)
+
+    settings: Final = messages_host.settings(
+        {"litellm_logging_obj": logger}, {**_CALL, **routed, "model": "anthropic/claude-opus-5-5"}
+    )
 
     assert settings["pricing"] == expected
 

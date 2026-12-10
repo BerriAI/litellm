@@ -5524,6 +5524,9 @@ def get_optional_params_image_gen(
     return optional_params
 
 
+_FLOAT_ONLY_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "triton", "databricks"})
+
+
 def get_optional_params_embeddings(
     # 2 optional params
     model: str,
@@ -5583,6 +5586,9 @@ def get_optional_params_embeddings(
         additional_drop_params=additional_drop_params,
         model=model,
     )
+
+    if custom_llm_provider in _FLOAT_ONLY_EMBEDDING_PROVIDERS and non_default_params.get("encoding_format") == "float":
+        non_default_params.pop("encoding_format")
 
     provider_config: BaseEmbeddingConfig | None = None
 
@@ -5669,12 +5675,6 @@ def get_optional_params_embeddings(
             non_default_params=non_default_params, optional_params={}, kwargs=provider_kwargs
         )
     elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "gemini":
-        # OpenAI SDKs send encoding_format="float" by default; float lists are
-        # exactly what the vertex API returns, so the param is a no-op and the
-        # provider default is not rejected. Other values (e.g. "base64") stay
-        # on the unsupported-param path below.
-        if non_default_params.get("encoding_format") == "float":
-            non_default_params.pop("encoding_format")
         supported_params = get_supported_openai_params(
             model=model,
             custom_llm_provider="vertex_ai",
