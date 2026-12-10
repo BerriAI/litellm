@@ -446,7 +446,7 @@ def _expires_slots(rows: Sequence[object] | None) -> Iterator[_ExpiresSlot]:
 
 
 _ROOTED_STREAM_LOGGING_TASKS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong refs keep tasks alive
-_DETACHED_FAILURE_REPORTS: Final[set[asyncio.Future[HTTPException | None]]] = set()  # mutable-ok: strong refs
+_DETACHED_FAILURE_REPORTS: Final[set[Awaitable[object]]] = set()  # mutable-ok: strong refs
 _MAX_BACKGROUND_SERVED_OUTPUT_REBUILDS: Final = 64
 _VIEW_SETUP_POLL_INTERVAL_SECONDS: Final = 5.0
 _VIEW_SETUP_DEADLINE_SECONDS: Final = 15 * 60.0
@@ -4971,10 +4971,8 @@ class ProxyLogging:
             team_id=user_api_key_dict.team_id,
             stream_refused=_is_refused_stream(logging_obj),
         ):
-            if isinstance(logging_obj, Logging):
-                await logging_obj.stream_success_logged()
-            await self._handle_logging_proxy_only_error(
-                request_data=request_data,
+            log_failure: Final = partial(
+                self._handle_logging_proxy_only_error,
                 user_api_key_dict=user_api_key_dict,
                 route=route,
                 original_exception=original_exception,
@@ -4982,6 +4980,22 @@ class ProxyLogging:
                 dispatched_call_type=dispatched_call_type,
                 logging_safe_proxy_server_request=logging_safe_proxy_server_request,
             )
+            if isinstance(logging_obj, Logging) and logging_obj.stream_success_log_in_flight:
+                request_fields: Final = cast(  # cast-ok: request bodies are str-keyed JSON
+                    Mapping[str, object], request_data
+                )
+                request_snapshot: Final = {
+                    key: dict(value) if is_str_keyed_dict(value) else value for key, value in request_fields.items()
+                }
+                ProxyLogging._detach_failure_report(
+                    asyncio.ensure_future(
+                        ProxyLogging._log_failure_after_stream_success(
+                            logging_obj, log_failure(request_data=request_snapshot)
+                        )
+                    )
+                )
+            else:
+                await log_failure(request_data=request_data)
 
         request_data.update(
             await offload_token_count(_failure_fields_to_lift)(
@@ -5105,7 +5119,7 @@ class ProxyLogging:
         error_type: ProxyErrorTypes | None = None,
         dispatched_call_type: str | None = None,
         logging_safe_proxy_server_request: Mapping[str, object] | None = None,
-    ):
+    ) -> None:
         """
         Handle logging for proxy only errors by calling `litellm_logging_obj.async_failure_handler`
 
@@ -6410,6 +6424,13 @@ class ProxyLogging:
         return assembled if isinstance(assembled, ModelResponse) else None
 
     @staticmethod
+    def _assemble_relayed_chat_stream(provider_stream: object, logging_obj: Logging) -> ModelResponse | None:
+        chunks: Final = object_items(getattr(provider_stream, "chunks", None))
+        if not chunks or not all(isinstance(chunk, ModelResponseStream) for chunk in chunks):
+            return None
+        return ProxyLogging._assemble_cut_off_chat_stream(provider_stream, logging_obj)
+
+    @staticmethod
     async def _bill_read_messages_stream(
         request_data: Mapping[str, object],
         logging_obj: Logging,
@@ -6431,6 +6452,12 @@ class ProxyLogging:
                 "Closing a refused /v1/messages stream failed: %s(%s)", type(exc).__name__, exc
             )
         if ProxyLogging._record_relayed_responses_usage(logging_obj, relayed_responses_output):
+            return
+        relayed_chat_output: Final = await offload_token_count(ProxyLogging._assemble_relayed_chat_stream)(
+            provider_stream, logging_obj
+        )
+        if relayed_chat_output is not None:
+            logging_obj.record_assembled_response_for_failure(relayed_chat_output)
             return
         pricing_request: Final[Mapping[str, object]] = (
             {"speed": request_data["speed"]} if "speed" in request_data else {}
@@ -6482,7 +6509,7 @@ class ProxyLogging:
             raise
 
     @staticmethod
-    def _detach_failure_report(reported: "asyncio.Future[HTTPException | None]") -> None:
+    def _detach_failure_report(reported: "asyncio.Future[_T]") -> None:
         from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
         _DETACHED_FAILURE_REPORTS.add(reported)
@@ -6492,9 +6519,14 @@ class ProxyLogging:
         )
 
     @staticmethod
-    async def _finish_detached_failure_report(reported: "asyncio.Future[HTTPException | None]") -> None:
+    async def _finish_detached_failure_report(reported: "asyncio.Future[_T]") -> None:
         await asyncio.wait((reported,))
         reported.result()
+
+    @staticmethod
+    async def _log_failure_after_stream_success(logging_obj: Logging, log_failure: Awaitable[None]) -> None:
+        await logging_obj.stream_success_logged()
+        await log_failure
 
     async def arelease_max_parallel_requests(
         self,

@@ -15,6 +15,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.utils import get_docs_url, get_openapi_url
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.openai import ChatCompletionUsageBlock
 from litellm.types.utils import GenericStreamingChunk
 
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -4622,6 +4623,76 @@ async def test_chat_stream_a_callback_crashes_after_its_last_chunk_answers_the_e
 
 
 @pytest.mark.asyncio
+async def test_chat_stream_a_callback_rejects_after_its_last_chunk_answers_before_its_success_log_and_logs_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_log_started: Final = asyncio.Event()
+    success_log_released: Final = asyncio.Event()
+    failure_hook_ran: Final = asyncio.Event()
+
+    class RejectingAfterTheLastChunk(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+            raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
+
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            failure_hook_ran.set()
+
+    class SlowSuccessLog(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            success_log_started.set()
+            await success_log_released.wait()
+
+    class SpendRowsByRequest(_SpendRows):
+        def __init__(self) -> None:
+            super().__init__()
+            self.request_ids: Final[list[str]] = []
+
+        def _row(self, status: str, kwargs: dict) -> tuple[str, int, int, float]:
+            self.request_ids.append(kwargs["litellm_call_id"])
+            return super()._row(status, kwargs)
+
+    spend_rows: Final = SpendRowsByRequest()
+    relayed: Final = await _priced_chat_stream(
+        monkeypatch,
+        _PricedChatProvider(),
+        [RejectingAfterTheLastChunk(), SlowSuccessLog(), spend_rows],
+        drained_on_disconnect=False,
+    )
+    client: Final = asyncio.ensure_future(_read_all(relayed))
+    try:
+        await asyncio.wait_for(success_log_started.wait(), timeout=10)
+        frames: Final = await asyncio.wait_for(client, timeout=5)
+        failure_hook_ran_while_the_success_log_is_held: Final = failure_hook_ran.is_set()
+        await asyncio.sleep(0.2)
+        rows_while_the_success_log_is_held: Final = list(spend_rows.rows)
+    finally:
+        success_log_released.set()
+    await _eventually(lambda: len(spend_rows.rows) == 2)
+
+    data_frames: Final = [frame for frame in frames if frame != "data: [DONE]\n\n"]
+    assert json.loads(data_frames[-1].removeprefix("data: "))["error"]["code"] == "400"
+    assert failure_hook_ran_while_the_success_log_is_held
+    assert all(row[0] != "failure" for row in rows_while_the_success_log_is_held)
+    assert [row[0] for row in spend_rows.rows] == ["success", "failure"]
+    assert len(set(spend_rows.request_ids)) == 1
+    billed: Final = {status: cost for status, _, _, cost in spend_rows.rows}
+    assert billed["success"] > 0
+    assert billed["failure"] == 0
+
+
+@pytest.mark.asyncio
 async def test_drained_chat_stream_blocked_partway_logs_only_its_failure_when_the_client_disconnects_while_it_is_logged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4920,7 +4991,7 @@ async def test_refused_messages_stream_bridged_to_the_responses_api_bills_its_pr
         messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
         stream=True,
         call_type="anthropic_messages",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id="refused-bridged-stream",
         function_id="refused-bridged-stream",
         dynamic_async_success_callbacks=[spend_rows],
@@ -4945,7 +5016,7 @@ async def test_refused_messages_stream_bridged_to_the_responses_api_bills_its_pr
         responses_stream=responses_stream, model="gpt-4o-mini", litellm_logging_obj=logging_obj
     ).async_anthropic_sse_wrapper()
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
-    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages")
     request_data: Final = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
     relayed: Final = proxy_logging.async_post_call_streaming_iterator_hook(
         response=served, user_api_key_dict=user_api_key_dict, request_data=request_data
@@ -4966,6 +5037,172 @@ async def test_refused_messages_stream_bridged_to_the_responses_api_bills_its_pr
     assert response_cost == pytest.approx(
         sum(litellm.cost_per_token(model="gpt-4o-mini", prompt_tokens=prompt_tokens, completion_tokens=completion_tokens))
     )
+
+
+class _ChatProviderThatHoldsAfterItsText(litellm.CustomLLM):
+    def __init__(self, usage: ChatCompletionUsageBlock | None) -> None:
+        super().__init__()
+        self.usage: Final = usage
+
+    async def astreaming(self, *args: object, **kwargs: object) -> AsyncIterator[GenericStreamingChunk]:
+        for text in ("Call ", "212-", "555-", "0187"):
+            yield {
+                "text": text,
+                "is_finished": False,
+                "finish_reason": "",
+                "usage": self.usage,
+                "index": 0,
+                "tool_use": None,
+            }
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_hangs_up", [pytest.param(False, id="read-to-end"), pytest.param(True, id="hang-up")])
+@pytest.mark.parametrize(
+    "provider_usage",
+    [
+        pytest.param(None, id="no-provider-usage"),
+        pytest.param({"prompt_tokens": 2000, "completion_tokens": 4, "total_tokens": 2004}, id="provider-usage"),
+    ],
+)
+async def test_refused_messages_stream_bridged_to_chat_completions_bills_its_prompt_on_the_failure_row(
+    monkeypatch: pytest.MonkeyPatch,
+    client_hangs_up: bool,
+    provider_usage: ChatCompletionUsageBlock | None,
+) -> None:
+    import threading
+
+    from litellm.caching.caching import DualCache
+    from litellm.constants import TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
+    from litellm.litellm_core_utils.token_counter import offload_token_count
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    refusal_raised: Final = asyncio.Event()
+
+    class RefusingAfterTheText(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for frame in response:
+                yield frame
+                if isinstance(frame, bytes) and b"0187" in frame:
+                    refusal_raised.set()
+                    raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+
+    monkeypatch.setattr(
+        litellm,
+        "custom_provider_map",
+        [{"provider": "held", "custom_handler": _ChatProviderThatHoldsAfterItsText(provider_usage)}],
+    )
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list, "held"])
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers, "held"])
+    monkeypatch.setattr(litellm, "callbacks", [RefusingAfterTheText()])
+    spend_rows: Final = _SpendRows()
+    prompt: Final = [{"role": "user", "content": _BRIDGED_PROMPT}]
+    logging_obj: Final = Logging(
+        model="held/m",
+        messages=prompt,
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="refused-chat-bridged-stream",
+        function_id="refused-chat-bridged-stream",
+        dynamic_async_success_callbacks=[spend_rows],
+        dynamic_async_failure_callbacks=[spend_rows],
+    )
+    served: Final = await litellm.anthropic_messages(
+        model="held/m",
+        messages=prompt,
+        max_tokens=64,
+        stream=True,
+        litellm_logging_obj=logging_obj,
+        input_cost_per_token=1e-6,
+        output_cost_per_token=4e-6,
+    )
+    relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        response=served,
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
+        request_data={"model": "held/m", "litellm_logging_obj": logging_obj},
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+    client: Final = asyncio.ensure_future(_read_all(relayed))
+    if client_hangs_up:
+        counting_released: Final = threading.Event()
+        counts_in_flight: Final = [
+            asyncio.ensure_future(offload_token_count(counting_released.wait)())
+            for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
+        ]
+        try:
+            await asyncio.wait_for(refusal_raised.wait(), timeout=10)
+            await asyncio.sleep(0.1)
+            client.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await client
+        finally:
+            counting_released.set()
+            await asyncio.gather(*counts_in_flight)
+    else:
+        await asyncio.wait_for(client, timeout=10)
+    await _eventually(lambda: bool(spend_rows.rows))
+
+    assert [row[0] for row in spend_rows.rows] == ["failure"]
+    _, prompt_tokens, completion_tokens, response_cost = spend_rows.rows[0]
+    assert prompt_tokens == (
+        litellm.token_counter(model="m", messages=prompt) if provider_usage is None else provider_usage["prompt_tokens"]
+    )
+    assert completion_tokens >= 1
+    assert response_cost == pytest.approx(prompt_tokens * 1e-6 + completion_tokens * 4e-6)
+
+
+@pytest.mark.asyncio
+async def test_refused_messages_stream_replayed_from_a_native_answer_bills_the_usage_it_carries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
+    from litellm.proxy.utils import ProxyLogging
+
+    class RefusingAfterTheFirstText(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for frame in response:
+                yield frame
+                if isinstance(frame, bytes) and b"text_delta" in frame:
+                    raise BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+
+    monkeypatch.setattr(litellm, "callbacks", [RefusingAfterTheFirstText()])
+    spend_rows: Final = _SpendRows()
+    logging_obj: Final = _refused_stream_logging_obj(spend_rows)
+    served: Final = FakeAnthropicMessagesStreamIterator(
+        response={
+            "id": "msg_replayed",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [{"type": "text", "text": "Call 212-555-0187"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 30, "output_tokens": 20},
+        }
+    )
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages")
+    request_data: Final = {"model": "claude-sonnet-4-5", "litellm_logging_obj": logging_obj}
+    relayed: Final = proxy_logging.async_post_call_streaming_iterator_hook(
+        response=served, user_api_key_dict=user_api_key_dict, request_data=request_data
+    )
+
+    with pytest.raises(BlockedPiiEntityError) as raised:
+        _ = await asyncio.wait_for(_read_all(relayed), timeout=10)
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data, original_exception=raised.value, user_api_key_dict=user_api_key_dict
+    )
+
+    assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
+    assert spend_rows.rows[0][3] > 0
 
 
 @pytest.mark.asyncio

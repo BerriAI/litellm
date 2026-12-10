@@ -3794,6 +3794,10 @@ class Logging(LiteLLMLoggingBaseClass):
     def track_stream_success_log(self, success_log: asyncio.Task[object]) -> None:
         self._stream_success_log = success_log
 
+    @property
+    def stream_success_log_in_flight(self) -> bool:
+        return self._stream_success_log is not None and not self._stream_success_log.done()
+
     async def stream_success_logged(self) -> None:
         """A failure log rewrites the payload an in-flight success log is still delivering, so it waits for that
         log first, bounded like any logging coroutine."""
