@@ -5,22 +5,26 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Final, TypeAlias, TypeVar
+from urllib.parse import urlencode, urlsplit
 
 import click
 import requests
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from litellm.proxy.common_utils.codex_model_catalog import (
     CODEX_BASE_INSTRUCTIONS_PATH,
     CodexCatalogRow,
+    CodexServiceTier,
     CodexStockCatalog,
     CodexStockModel,
     codex_models_response_json,
+    generic_service_tier,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -319,6 +323,190 @@ def _fetch_model_listing(
     return listing.data
 
 
+class _DeploymentParams(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model: str
+    custom_llm_provider: str | None = None
+    api_base: str | None = None
+    litellm_credential_name: str | None = None
+
+
+class _DeploymentInfo(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    blocked: bool | None = None
+    team_public_model_name: str | None = None
+    team_id: str | None = None
+    service_tiers: JsonValue = None
+    display_name: JsonValue = None
+
+
+class _Deployment(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model_name: str
+    litellm_params: _DeploymentParams | None = None
+    model_info: _DeploymentInfo | None = None
+
+
+class _DeploymentListing(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    data: tuple[_Deployment, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConfiguredModelInfo:
+    """The service tiers and display name the proxy's own Codex catalog serves the caller for a public name, each
+    kept only where the operator configured it: `service_tiers` holds that catalog's tiers as the one configured
+    value, and is empty to keep Codex's own."""
+
+    service_tiers: tuple[JsonValue, ...] = ()
+    display_name: str | None = None
+
+
+_UNCONFIGURED: Final = ConfiguredModelInfo()
+_NO_CONFIGURED: Final[Mapping[str, ConfiguredModelInfo]] = MappingProxyType({})
+_ALL_PROXY_MODELS: Final = "all-proxy-models"
+_Fetched: Final = TypeVar("_Fetched", bound=LiteLLMBaseModel)
+
+
+def _public_name(deployment: _Deployment) -> str:
+    team_name: Final = deployment.model_info.team_public_model_name if deployment.model_info is not None else None
+    return team_name or deployment.model_name
+
+
+def _fetch_validated(
+    url: str,
+    api_key: str,
+    shape: type[_Fetched],
+    *,
+    get: Callable[..., requests.Response],
+) -> _Fetched | None:
+    try:
+        resp: Final = get(url, headers=MappingProxyType({"Authorization": f"Bearer {api_key}"}), timeout=10)
+    except requests.RequestException:
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        return shape.model_validate_json(resp.content)
+    except ValidationError:
+        return None
+
+
+def _is_team_row(deployment: _Deployment) -> bool:
+    return deployment.model_info is not None and deployment.model_info.team_id is not None
+
+
+def _configured_names(
+    deployments: Sequence[_Deployment], field: Callable[[_DeploymentInfo], JsonValue]
+) -> frozenset[str]:
+    shared: Final = frozenset(_public_name(d) for d in deployments if not _is_team_row(d))
+    deciding: Final = tuple(d for d in deployments if not _is_team_row(d) or _public_name(d) not in shared)
+    return frozenset(_public_name(d) for d in deciding if d.model_info is not None and field(d.model_info) is not None)
+
+
+def _openai_upstream(params: _DeploymentParams | None) -> str | None:
+    if params is None or params.custom_llm_provider not in (None, "openai"):
+        return None
+    if params.api_base is None:
+        if params.litellm_credential_name:
+            return None
+    else:
+        try:
+            host: Final = urlsplit(params.api_base).hostname or ""
+        except ValueError:
+            return None
+        if host != "api.openai.com" and not host.endswith(".api.openai.com"):
+            return None
+    provider, slash, name = params.model.partition("/")
+    if not slash:
+        return params.model
+    return name if provider == "openai" else None
+
+
+def _tier_models(deployments: Sequence[_Deployment]) -> Mapping[str, str]:
+    candidates: Final = frozenset(
+        (_public_name(d), _openai_upstream(d.litellm_params))
+        for d in deployments
+        if d.model_info is None or d.model_info.blocked is not True
+    )
+    counts: Final = Counter(name for name, _ in candidates)
+    return MappingProxyType({name: model for name, model in candidates if model is not None and counts[name] == 1})
+
+
+def _served_tier(tier: CodexServiceTier, stock: CodexStockModel | None) -> JsonValue:
+    if tier == generic_service_tier(tier.id):
+        known: Final = next((t for t in stock.service_tiers if t.id == tier.id), None) if stock else None
+        if known is None:
+            return tier.id
+        return {"id": known.id, "name": known.name, "description": known.description}
+    return {"id": tier.id, "name": tier.name, "description": tier.description}
+
+
+def _served_info(
+    model: CodexStockModel, named: frozenset[str], tiered: frozenset[str], stock: CodexStockModel | None
+) -> ConfiguredModelInfo:
+    return ConfiguredModelInfo(
+        service_tiers=([_served_tier(tier, stock) for tier in model.service_tiers],) if model.slug in tiered else (),
+        display_name=model.display_name if model.slug in named else None,
+    )
+
+
+def _fetch_configured(
+    base_url: str,
+    api_key: str,
+    models: Sequence[ListedModel],
+    deployments: Sequence[_Deployment] | None,
+    stock: Sequence[CodexStockModel],
+    read_version: Callable[[], str | None],
+    *,
+    get: Callable[..., requests.Response],
+    warn: Callable[[str], None],
+) -> Mapping[str, ConfiguredModelInfo]:
+    if deployments is None:
+        return _NO_CONFIGURED
+    named: Final = _configured_names(deployments, lambda info: info.display_name)
+    tiered: Final = _configured_names(deployments, lambda info: info.service_tiers)
+    undeployed: Final = frozenset(m.id for m in models if m.id != _ALL_PROXY_MODELS) - frozenset(
+        _public_name(d) for d in deployments
+    )
+    if not named | tiered | undeployed:
+        return _NO_CONFIGURED
+    client_version: Final = read_version()
+    if client_version is None:
+        return _keep_codex_values(named | tiered, "`codex --version` printed no version", warn)
+    url: Final = f"{base_url.rstrip('/')}/v1/models?{urlencode({'client_version': client_version})}"
+    served: Final = _fetch_validated(url, api_key, CodexStockCatalog, get=get)
+    if served is None:
+        return _keep_codex_values(named | tiered, f"{url} served no Codex catalog", warn)
+    tier_models: Final = _tier_models(deployments)
+    named_entries: Final = named | undeployed
+    tiered_entries: Final = tiered | undeployed
+    installed: Final = MappingProxyType({m.slug: m for m in stock})
+    return MappingProxyType(
+        {
+            m.slug: _served_info(
+                m,
+                named_entries,
+                tiered_entries,
+                installed.get(m.slug) or installed.get(tier_models.get(m.slug, "")),
+            )
+            for m in served.models
+        }
+    )
+
+
+def _keep_codex_values(
+    configured: frozenset[str], reason: str, warn: Callable[[str], None]
+) -> Mapping[str, ConfiguredModelInfo]:
+    if configured:
+        warn(f"litellm: Codex keeps its own display names and service tiers: {reason}")
+    return _NO_CONFIGURED
+
+
 class _OpenCodeLimit(LiteLLMBaseModel):
     context: int
     output: int
@@ -399,7 +587,10 @@ def opencode_model_sync_env(
 
 
 def codex_model_catalog(
-    models: Sequence[ListedModel], stock: Sequence[CodexStockModel], instructions: str
+    models: Sequence[ListedModel],
+    stock: Sequence[CodexStockModel],
+    instructions: str,
+    configured: Mapping[str, ConfiguredModelInfo] = _NO_CONFIGURED,
 ) -> str | None:
     """The `model_catalog_json` body listing the proxy's chat models, or None if there are none.
 
@@ -413,7 +604,16 @@ def codex_model_catalog(
     runs without a system prompt. The catalog is the one `/v1/models?client_version=...`
     serves, built from the installed Codex's own entries instead of the proxy's vendored ones.
     """
-    rows: Final = tuple(CodexCatalogRow(id=m.id, mode=m.mode, max_input_tokens=m.max_input_tokens) for m in models)
+    rows: Final = tuple(
+        CodexCatalogRow(
+            id=m.id,
+            mode=m.mode,
+            max_input_tokens=m.max_input_tokens,
+            display_name=configured.get(m.id, _UNCONFIGURED).display_name,
+            service_tiers=configured.get(m.id, _UNCONFIGURED).service_tiers,
+        )
+        for m in models
+    )
     body: Final = codex_models_response_json(
         rows, stock=MappingProxyType({m.slug: m for m in stock}), instructions=instructions, byte_limit=None
     )
@@ -484,6 +684,25 @@ def _stock_codex_models(
         return ModelSyncSkipped(f"`{name} debug models` printed no model catalog: {e.errors()[0]['msg']}")
 
 
+def _codex_version(
+    binary: str, env: Mapping[str, str], *, run: Callable[..., subprocess.CompletedProcess[str]]
+) -> str | None:
+    """The version `codex --version` prints (`codex-cli 0.165.0`), or None when it cannot be read."""
+    try:
+        completed: Final = run(
+            _windows_command(binary, (binary, "--version")),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=_CODEX_PREFLIGHT_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return None
+    words: Final = completed.stdout.split()
+    return words[-1] if completed.returncode == 0 and words else None
+
+
 def codex_model_sync_args(
     base_env: Mapping[str, str],
     base_url: str,
@@ -494,6 +713,7 @@ def codex_model_sync_args(
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     home: Callable[[], Path] = Path.home,
     instructions_path: Path = CODEX_BASE_INSTRUCTIONS_PATH,
+    warn: Callable[[str], None] = _warn,
 ) -> ModelSyncArgs | ModelSyncSkipped:
     """`-c model_catalog_json=...` pointing Codex at the proxy's model list, or why it was skipped.
 
@@ -522,7 +742,18 @@ def codex_model_sync_args(
     stock: Final = _stock_codex_models(binary, base_env, run=run)
     if isinstance(stock, ModelSyncSkipped):
         return stock
-    catalog: Final = codex_model_catalog(listing, stock, instructions)
+    model_info: Final = _fetch_validated(base_url.rstrip("/") + "/v1/model/info", api_key, _DeploymentListing, get=get)
+    configured: Final = _fetch_configured(
+        base_url,
+        api_key,
+        listing,
+        model_info.data if model_info else None,
+        stock,
+        lambda: _codex_version(binary, base_env, run=run),
+        get=get,
+        warn=warn,
+    )
+    catalog: Final = codex_model_catalog(listing, stock, instructions, configured)
     if catalog is None:
         return ModelSyncSkipped(f"{base_url.rstrip('/')}/v1/models lists no chat models")
     try:

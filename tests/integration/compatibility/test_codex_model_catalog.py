@@ -476,10 +476,10 @@ def test_wildcard_deployment_never_listed(gateway: Gateway) -> None:
 
 
 def test_a_tiered_model_listed_last_survives_the_byte_cut(gateway: Gateway) -> None:
-    """Codex 0.159.3 rejects a `model_catalog_url` body over `MAX_MODEL_CATALOG_BYTES` (1 MiB,
-    `codex-rs/model-provider/src/models_endpoint.rs`, read on 2026-10-03), so the proxy keeps the
+    """Codex up to 0.165.0 rejects a `model_catalog_url` body over `MAX_MODEL_CATALOG_BYTES` (1 MiB,
+    `codex-rs/model-provider/src/models_endpoint.rs`, removed by openai/codex#56525), so for it the proxy keeps the
     entries offering a tier first and then listing order; fallback entries carry Codex's base
-    prompt, so some fifty of them overrun the limit."""
+    prompt, so some fifty of them overrun the limit. A newer Codex gets every entry."""
     with gateway.scenario() as scenario:
         plain: Final = tuple(scenario.model() for _ in range(52))
         tiered: Final = scenario.model(model_info={"service_tiers": ["ultrafast"]})
@@ -501,6 +501,9 @@ def test_a_tiered_model_listed_last_survives_the_byte_cut(gateway: Gateway) -> N
         assert slugs[-1] == tiered and _tier_ids(entries[-1]) == ("ultrafast",), entries[-1]
         assert slugs[:-1] == list(plain[: len(slugs) - 1]), slugs
         assert [entry["priority"] for entry in entries] == [listing.index(slug) for slug in slugs], slugs
+        whole: Final = _catalog_response(gateway, key=key, params={"client_version": "0.166.0-alpha.1"})
+        assert len(whole.content) > 1024 * 1024, len(whole.content)
+        assert [string_value(entry["slug"]) for entry in _entries(whole)] == listing
 
 
 def test_an_oversized_tiered_model_is_left_out_alone(gateway: Gateway) -> None:
