@@ -98,6 +98,12 @@ _SEEDANCE_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
     reference_key="image_urls",
     reference_as_list=True,
 )
+_INTEGER_DURATION_PROFILE: Final[_ModelProfile] = replace(
+    _SEEDANCE_PROFILE,
+    integer_duration=True,
+    default_duration="5",  # https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=<model> (2026-12-10)
+)
+_INTEGER_DURATION_MODEL_PREFIXES: Final[tuple[str, ...]] = ("alibaba/happy-wan/", "blackforestlabs/flux-3-max/")
 _QUEUE_NAMESPACES: Final[frozenset[str]] = frozenset(("workflows", "comfy"))
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -140,6 +146,8 @@ def _profile_for_model(model: str) -> _ModelProfile:
         return _H3_MAX_PROFILE
     if model.startswith("luma/agent/ray/"):
         return _LUMA_RAY_PROFILE
+    if model.startswith(_INTEGER_DURATION_MODEL_PREFIXES):
+        return _INTEGER_DURATION_PROFILE
     is_seedance_reference: Final = model.startswith("bytedance/seedance-") and model.endswith("/reference-to-video")
     return _SEEDANCE_REFERENCE_PROFILE if is_seedance_reference else _SEEDANCE_PROFILE
 
@@ -399,8 +407,14 @@ class FalAIVideoConfig(BaseVideoConfig):
         duration: Final[str | None] = _duration_value(seconds)
         if duration is None:
             raise ValueError("fal.ai seconds must be a numeric value")
+        if duration == "auto" and not profile.integer_duration:
+            return MappingProxyType({"duration": duration})
         if duration == "auto":
-            return MappingProxyType({}) if profile.integer_duration else MappingProxyType({"duration": duration})
+            return (
+                MappingProxyType({})
+                if profile.default_duration is None
+                else MappingProxyType({"duration": int(profile.default_duration)})
+            )
         return MappingProxyType({"duration": int(duration) if profile.integer_duration else duration})
 
     def validate_environment(
