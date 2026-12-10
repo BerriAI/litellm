@@ -2329,7 +2329,14 @@ class DatabaseEndpoint:
         client_identity: NativeClientIdentity | None = None,
     ) -> Future[DatabaseEndpoint]: ...
 
-def quaint_url(url: str, setting: str, resolve_root_cert: Callable[[str, str, int], str]) -> str: ...
+def quaint_url(
+    url: str,
+    setting: str,
+    resolve_root_cert: Callable[[str, str, int], str],
+    *,
+    config: tuple[Sequence[tuple[str, Sequence[str]]], Sequence[tuple[str, int]] | None] | None = None,
+    defaults: Sequence[tuple[str, str]] = ...,
+) -> str: ...
 def libpq_url(url: str) -> str: ...
 
 @final

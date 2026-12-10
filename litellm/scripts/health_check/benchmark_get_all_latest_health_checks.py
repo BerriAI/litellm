@@ -146,11 +146,11 @@ async def _amain() -> int:
         sys.path.insert(0, repo_root)
 
     from litellm.caching.caching import DualCache
-    from litellm.proxy.proxy_cli import append_query_params
+    from litellm.proxy.db.db_url_settings import UrlConfig, translate_libpq_ssl_params
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
-    db_url = append_query_params(
-        database_url, {"connection_limit": 100, "pool_timeout": 60}
+    db_url = translate_libpq_ssl_params(
+        database_url, "DATABASE_URL", config=UrlConfig({"connection_limit": 100, "pool_timeout": 60})
     )
     prisma = PrismaClient(
         database_url=db_url,
