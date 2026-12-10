@@ -2,6 +2,7 @@ import aiohttp as aiohttp_aiohttp_handler, asyncio, importlib, litellm
 import concurrent.futures
 import datetime
 import gc
+import select
 import socket
 import ssl
 import sys
@@ -1628,3 +1629,28 @@ def test_closing_a_tls_stream_mid_body_on_uvloop_drops_the_connection_at_once(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _socket_the_peer_reset() -> socket.socket:
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        client: Final = socket.create_connection(listener.getsockname())
+        peer, _ = listener.accept()
+    peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    peer.close()
+    readable, _, _ = select.select([client], [], [], 5)
+    assert readable, "the reset never reached the client"
+    return client
+
+
+def test_a_tls_connect_over_a_socket_the_peer_reset_on_uvloop_leaves_no_fd_to_close_twice() -> None:
+    async def scenario() -> socket.socket:
+        sock: Final = _socket_the_peer_reset()
+        with pytest.raises(ConnectionError):
+            await asyncio.get_running_loop().create_connection(
+                asyncio.Protocol, sock=sock, ssl=ssl.create_default_context(), server_hostname="127.0.0.1"
+            )
+        return sock
+
+    reset_socket: Final = uvloop.run(scenario())
+    # uvloop < 0.24.0 closed the fd but left the socket holding it (MagicStack/uvloop#786, released 2026-12-08)
+    assert reset_socket.fileno() == -1, "the socket still holds the fd its failed transport already closed"
