@@ -3,7 +3,7 @@
  */
 
 import i18n from "@/i18n/i18n";
-import { groupText, labelText, menuGroups } from "./LeftNav";
+import { groupText, labelText, menuGroups, ORG_ADMIN_PAGE_KEYS } from "./LeftNav";
 import { pageDescriptions, PageMetadata } from "./page_metadata";
 import { internalUserRoles } from "@/utils/roles";
 
@@ -28,7 +28,8 @@ const isPageAccessibleToInternalUsers = (pageRoles?: string[]): boolean => {
  *
  * IMPORTANT: Only returns pages that internal users can access.
  * Pages restricted to admin-only roles are excluded because internal users
- * cannot see them regardless of the UI visibility setting.
+ * cannot see them regardless of the UI visibility setting. The exception is
+ * ORG_ADMIN_PAGE_KEYS: org admins see those pages through this same list.
  */
 export const getAvailablePages = (): PageMetadata[] => {
   const pages: PageMetadata[] = [];
@@ -42,7 +43,7 @@ export const getAvailablePages = (): PageMetadata[] => {
         item.page !== "tools" &&
         item.page !== "experimental" &&
         item.page !== "settings" &&
-        isPageAccessibleToInternalUsers(item.roles)
+        (isPageAccessibleToInternalUsers(item.roles) || ORG_ADMIN_PAGE_KEYS.has(item.page))
       ) {
         pages.push({
           page: item.page,

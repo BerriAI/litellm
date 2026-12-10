@@ -202,6 +202,12 @@ describe("Page Utils - LeftNav Sync", () => {
     });
   });
 
+  it("offers Organizations and Internal Users in the internal-user page picker so org admins can be granted them", () => {
+    const pageKeys = getAvailablePages().map((page) => page.page);
+    expect(pageKeys).toContain("organizations");
+    expect(pageKeys).toContain("users");
+  });
+
   it("should match the structure expected by PageVisibilitySettings component", () => {
     const availablePages = getAvailablePages();
 
