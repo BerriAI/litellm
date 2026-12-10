@@ -2503,23 +2503,23 @@ def get_response_cost_from_hidden_params(
     return None
 
 
-def _cost_map_input_share(model: str, usage: object, call_type: CallTypesLiteral) -> float:
+def _cost_map_input_share(model: str, usage: object, call_type: CallTypesLiteral) -> float | None:
     chat_usage: Final = (
         ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
         if isinstance(usage, ResponseAPIUsage)
         else usage
     )
     if not isinstance(chat_usage, Usage):
-        return 0.0
+        return None
     try:
         priced_input, priced_output = cost_per_token(
             model=model, custom_llm_provider="fireworks_ai", usage_object=chat_usage, call_type=call_type
         )
     except Exception as pricing_error:  # noqa: BLE001  # cost_per_token raises plain Exception for an unmapped model
         verbose_logger.debug("No cost map price for reported-cost split of %s: %s", model, pricing_error)
-        return 0.0
+        return None
     priced_total: Final = priced_input + priced_output
-    return priced_input / priced_total if priced_total > 0 else 0.0
+    return priced_input / priced_total if priced_total > 0 else None
 
 
 def _fireworks_reported_cost(
@@ -2543,9 +2543,8 @@ def _fireworks_reported_cost(
         )
         if isinstance(name, str)
     )
-    input_share: Final = next(
-        filter(None, (_cost_map_input_share(name, usage, call_type) for name in priced_models)), 0.0
-    )
+    shares: Final = (_cost_map_input_share(name, usage, call_type) for name in priced_models)
+    input_share: Final = next((share for share in shares if share is not None), 0.0)
     input_cost: Final = reported_cost * input_share
     _store_cost_breakdown_in_logging_obj(
         litellm_logging_obj=litellm_logging_obj,
