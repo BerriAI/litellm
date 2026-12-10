@@ -813,7 +813,9 @@ async def async_inline_remote_images(
                 0 if per_image_max_bytes <= 0 else min(per_image_max_bytes, remaining_bytes // occurrences)
             )
             data_url: Final = await async_convert_url_to_base64(url, max_bytes=fetch_cap)
-            expanded_bytes += _data_url_decoded_bytes(data_url) * occurrences
+            expanded_bytes += (  # rebind-ok: accumulates decoded bytes across fetches
+                _data_url_decoded_bytes(data_url) * occurrences
+            )
             if expanded_bytes > max_total_bytes:
                 raise litellm.ImageFetchError(
                     f"Aggregate inlined remote image size exceeds the maximum allowed ({max_total_bytes} bytes)."
