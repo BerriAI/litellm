@@ -80,6 +80,7 @@ from litellm.proxy._types import *
 from litellm.proxy._types import Litellm_EntityType, LiteLLM_VerificationToken, hash_token
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _delete_cache_key_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    can_object_call_model,
     can_team_access_model,
     delete_cache_key_object,
     delete_cache_key_objects,
@@ -88,6 +89,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_org_object,
     get_project_object,
     get_team_object,
+    is_concrete_model_name,
 )
 from litellm.proxy.auth.auth_utils import (
     BUDGET_THROTTLE_METADATA_KEY,
@@ -135,6 +137,7 @@ from litellm.proxy.common_utils.timezone_utils import (
     keeps_budget_reset,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
+from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.db.master_key_migration import reencrypt_auth_profile_secrets, reencrypt_stored_values
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
@@ -238,6 +241,7 @@ from litellm.redis.stores.spend_counters import (
     key_counter,
     key_window_counter,
 )
+from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.base_repository import BaseRepository, SupportsDict, SupportsModelDump, record_to_dict
 from litellm.repositories.budget_limits_repository import (
     BudgetLimitsTransaction,
@@ -1766,6 +1770,14 @@ def customer_key_actor(value: object) -> UserAPIKeyAuth | None:
     return value if isinstance(value, UserAPIKeyAuth) else None
 
 
+def _uses_key_generation_default(data: GenerateKeyRequest, field: str, caller: UserAPIKeyAuth) -> bool:
+    return (
+        field not in data.model_fields_set
+        or (field != "budget_duration" and caller.user_role != LitellmUserRoles.PROXY_ADMIN)
+        or field not in {"budget_duration", "user_id", "team_id"}
+    )
+
+
 async def _common_key_generation_helper(
     data: GenerateKeyRequest,
     user_api_key_dict: UserAPIKeyAuth,
@@ -1874,12 +1886,7 @@ async def _common_key_generation_helper(
             key, value = elem
             if (
                 value is None
-                and (key != "budget_duration" or key not in data.model_fields_set)
-                and (
-                    key not in {"user_id", "team_id"}
-                    or key not in data.model_fields_set
-                    or user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
-                )
+                and _uses_key_generation_default(data, key, user_api_key_dict)
                 and key
                 in [
                     "max_budget",
@@ -2466,17 +2473,54 @@ _INHERITED_MODEL_SENTINELS: Final = frozenset(
 )
 
 
+def _project_key_matches_team_models(
+    model: str,
+    models: list[str],  # mutable-ok: the shared model matcher takes a list
+    team_id: str,
+    llm_router: Router | None,
+) -> bool:
+    if model in models:
+        return True
+    if not is_concrete_model_name(model):
+        return False
+    try:
+        return can_object_call_model(
+            model=model, llm_router=llm_router, models=models, team_id=team_id, object_type="team"
+        )
+    except ModelAccessDeniedProxyException:
+        return False
+
+
+async def _project_key_team_models_with_groups(
+    team: LiteLLM_TeamTable, prisma_client: PrismaClient
+) -> list[str]:  # mutable-ok: the shared model matcher takes a list
+    if not team.access_group_ids:
+        return []
+    try:
+        groups: Final = await bounded_db_lookup(
+            AccessGroupRepository(prisma_client).find_by_access_group_ids(team.access_group_ids),
+            name="access_group",
+        )
+    except Exception:  # noqa: BLE001  # unavailable access-group grants must not authorize the model
+        verbose_proxy_logger.debug("Could not fetch project key team access-group grants", exc_info=True)
+        return []
+    group_models: Final = tuple(chain.from_iterable(group.access_model_names or () for group in groups.values()))
+    return list(dict.fromkeys(chain(team.models, group_models))) if group_models else []
+
+
 async def _check_project_key_limits(
     project_id: str,
     data: GenerateKeyRequest | UpdateKeyRequest,
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
+    *,
+    key_team_id: str | None,
 ) -> None:
     """
     Validate that key's models and budget respect its project's limits.
 
-    - Key models must be a subset of project models, except the all-team-models / all-proxy-models
-      sentinels, which inherit a parent scope and are narrowed by the project at request time
+    - Concrete key models must be allowed by the project, including its inherited team scope.
+      Key sentinels inherit a parent scope and are narrowed by the project at request time.
     - Key max_budget must be <= project max_budget
     """
     project_obj: Final = await get_project_object(
@@ -2491,16 +2535,41 @@ async def _check_project_key_limits(
             detail={"error": f"Project not found, project_id={project_id}"},
         )
 
-    # Validate key models are a subset of project models
     if data.models and len(project_obj.models) > 0:
-        for m in as_object_list(data.models) or ():
-            if m not in project_obj.models and m not in _INHERITED_MODEL_SENTINELS:
-                raise HTTPException(
-                    status_code=400,
-                    detail={
-                        "error": f"Model '{m}' not in project's allowed models. Project allowed models={project_obj.models}. Project: {project_id}"
-                    },
-                )
+        from litellm.proxy.proxy_server import llm_router
+
+        remaining_models: Final = dict.fromkeys(
+            m
+            for m in (as_object_list(data.models) or ())
+            if m not in project_obj.models and m not in _INHERITED_MODEL_SENTINELS
+        )
+        project_team_id: Final = (
+            await _check_key_project_team(project_id, key_team_id, prisma_client)
+            if remaining_models and SpecialModelNames.all_team_models.value in project_obj.models
+            else None
+        )
+        team: Final = (
+            await get_team_object(
+                team_id=project_team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+            )
+            if project_team_id is not None
+            else None
+        )
+        group_scope: list[str] | None = None  # mutable-ok: matcher takes list  # rebind-ok: lazy load
+        for m in remaining_models:
+            if team is not None and isinstance(m, str):
+                if _project_key_matches_team_models(m, team.models, team.team_id, llm_router):
+                    continue
+                if group_scope is None:
+                    group_scope = await _project_key_team_models_with_groups(team, prisma_client)
+                if group_scope and _project_key_matches_team_models(m, group_scope, team.team_id, llm_router):
+                    continue
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": f"Model '{m}' not in project's allowed models. Project allowed models={project_obj.models}. Project: {project_id}"
+                },
+            )
 
     # Validate key max_budget <= project max_budget
     project_max_budget = None
@@ -2521,10 +2590,10 @@ async def _validate_project_assignment(
     existing_key_row: LiteLLM_VerificationToken,
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
-) -> None:
+) -> bool:
     """Validate assigning a project to a key that does not have one yet."""
     if data.project_id is None or data.project_id == existing_key_row.project_id:
-        return
+        return False
     if existing_key_row.project_id is not None:
         raise HTTPException(
             status_code=400, detail="Project reassignment is not supported. Use null to detach the key."
@@ -2563,7 +2632,9 @@ async def _validate_project_assignment(
         ),
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
+        key_team_id=team,
     )
+    return True
 
 
 async def _check_key_project_team(
@@ -2980,11 +3051,20 @@ async def generate_key_fn(
 
         # Validate key against project limits if project_id is set
         if data.project_id is not None:
+            default_params: Final = _as_object_dict(
+                litellm.default_key_generate_params or {}  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # public settings use a bare Dict
+            )
+            default_team_id: Final = (
+                default_params.get("team_id")
+                if data.team_id is None and _uses_key_generation_default(data, "team_id", user_api_key_dict)
+                else None
+            )
             await _check_project_key_limits(
                 project_id=data.project_id,
                 data=data,
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
+                key_team_id=default_team_id if isinstance(default_team_id, str) else data.team_id,
             )
 
         return await _common_key_generation_helper(
@@ -4442,7 +4522,22 @@ async def _validate_update_key_data(
             user_api_key_cache=user_api_key_cache,
             route=("/key/update (max_budget/spend)" if _is_budget_change else "/key/update"),
         )
-    await _validate_project_assignment(
+    team_changed: Final = is_different_team(data=data, existing_key_row=existing_key_row)
+    _team_id_to_check: Final = data.team_id or existing_key_row.team_id
+    destination_team: Final = (
+        await get_team_object(
+            team_id=_team_id_to_check,
+            prisma_client=checked_prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            check_db_only=True,
+        )
+        if team_changed and _team_id_to_check is not None
+        else None
+    )
+    if destination_team is not None:
+        await _authorize_key_team_change(existing_key_row, destination_team, user_api_key_dict)
+
+    project_assignment_validated: Final = await _validate_project_assignment(
         data=data,
         existing_key_row=existing_key_row,
         prisma_client=checked_prisma_client,
@@ -4461,30 +4556,27 @@ async def _validate_update_key_data(
         license_first=True,
     )
 
-    # Check team limits if key has a team_id (from request or existing key)
-    team_obj: LiteLLM_TeamTableCachedObj | None = None
-    _team_id_to_check: Final = data.team_id or getattr(existing_key_row, "team_id", None)
-    if _team_id_to_check is not None:
-        team_obj = await get_team_object(
+    team_obj: Final = (
+        await get_team_object(
             team_id=_team_id_to_check,
             prisma_client=checked_prisma_client,
             user_api_key_cache=user_api_key_cache,
             check_db_only=True,
         )
-
-        # Validate team exists when non-admin sets a new team_id (LIT-1884)
-        if team_obj is None and data.team_id is not None and not _is_proxy_admin:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Team not found for team_id={data.team_id}. Non-admin users cannot set keys to non-existent teams.",
-            )
-
-        if team_obj is not None:
-            await _check_team_key_limits(
-                team_table=team_obj,
-                data=data,
-                prisma_client=checked_prisma_client,
-            )
+        if not team_changed and _team_id_to_check is not None
+        else destination_team
+    )
+    if team_obj is None and data.team_id is not None and not _is_proxy_admin:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Team not found for team_id={data.team_id}. Non-admin users cannot set keys to non-existent teams.",
+        )
+    if team_obj is not None:
+        await _check_team_key_limits(
+            team_table=team_obj,
+            data=data,
+            prisma_client=checked_prisma_client,
+        )
 
     TeamMemberPermissionChecks.enforce_member_can_assign_access_groups(
         user_api_key_dict=user_api_key_dict,
@@ -4492,16 +4584,21 @@ async def _validate_update_key_data(
         access_group_ids=data.access_group_ids,
     )
 
-    # Validate key against project limits if project_id is being set
+    # A new assignment already checked the effective models and budget above.
     _project_id_to_check: Final = (
         data.project_id if "project_id" in data.model_fields_set else existing_key_row.project_id
     )
-    if _project_id_to_check is not None and (data.models is not None or data.max_budget is not None):
+    if (
+        not project_assignment_validated
+        and _project_id_to_check is not None
+        and (data.models is not None or data.max_budget is not None)
+    ):
         await _check_project_key_limits(
             project_id=_project_id_to_check,
             data=data,
             prisma_client=checked_prisma_client,
             user_api_key_cache=user_api_key_cache,
+            key_team_id=data.team_id if "team_id" in data.model_fields_set else existing_key_row.team_id,
         )
 
     # When the caller asks to change the key's organization_id, require that
@@ -4545,7 +4642,7 @@ async def _validate_update_key_data(
         )
 
     # if team change - check if this is possible
-    if is_different_team(data=data, existing_key_row=existing_key_row):
+    if team_changed:
         if llm_router is None:
             raise HTTPException(
                 status_code=400,
@@ -4558,10 +4655,9 @@ async def _validate_update_key_data(
                 status_code=500,
                 detail={"error": "Team object not found for team change validation"},
             )
-        await validate_key_team_change(
+        await _validate_key_team_change_limits(
             key=existing_key_row,
             team=team_obj,
-            change_initiated_by=user_api_key_dict,
             llm_router=llm_router,
         )
 
@@ -5523,20 +5619,11 @@ async def bulk_update_team_keys(
     )
 
 
-async def validate_key_team_change(
+async def _validate_key_team_change_limits(
     key: LiteLLM_VerificationToken,
     team: LiteLLM_TeamTable,
-    change_initiated_by: UserAPIKeyAuth,
     llm_router: Router,
-):
-    """
-    Validate that a key can be moved to a new team.
-
-    - The team must have access to the key's models
-    - The key's user_id must be a member of the team
-    - The key's tpm/rpm limit must be less than the team's tpm/rpm limit
-    - The person initiating the change must be either Proxy Admin or Team Admin
-    """
+) -> None:
     # Check if the team has access to the key's models
     if len(key.models) > 0:
         for model in key.models:
@@ -5563,10 +5650,14 @@ async def validate_key_team_change(
                 detail=f"Key={key.token} has a rpm_limit={key.rpm_limit} which is greater than the team's rpm_limit={team.rpm_limit}.",
             )
 
-    team_table: Final = cast(LiteLLM_TeamTableCachedObj, team)
 
+async def _authorize_key_team_change(
+    key: LiteLLM_VerificationToken,
+    team: LiteLLM_TeamTableCachedObj,
+    change_initiated_by: UserAPIKeyAuth,
+) -> None:
     # Check if the key's user_id is a member of the team
-    member_object: Final = _get_user_in_team(team_table=team_table, user_id=key.user_id)
+    member_object: Final = _get_user_in_team(team_table=team, user_id=key.user_id)
     if key.user_id is not None:
         if not member_object:
             raise HTTPException(
@@ -5578,7 +5669,7 @@ async def validate_key_team_change(
     initiator_is_admin: Final = await get_team_access().allows(change_initiated_by, team, TEAM_ADMIN_ONLY)
     if initiator_is_admin or TeamMemberPermissionChecks.does_team_member_have_permissions_for_endpoint(
         team_member_role=None if member_object is None else member_object.role,
-        team_table=team_table,
+        team_table=team,
         route=KeyManagementRoutes.KEY_UPDATE.value,
     ):
         return

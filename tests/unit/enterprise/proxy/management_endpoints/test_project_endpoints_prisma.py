@@ -1412,7 +1412,7 @@ async def test_update_project_sets_reset_time_on_its_copy_of_a_shared_budget_whe
     assert copied["budget_reset_at"] == datetime(2026, 1, 19, tzinfo=timezone.utc)
 
 
-@pytest.mark.parametrize("entry", ["all-proxy-models", "*", "azure/*"])
+@pytest.mark.parametrize("entry", ["all-proxy-models", "all-team-models", "*", "azure/*"])
 def test_enforce_project_model_quota_rejects_entries_that_expand_at_request_time(entry):
     """A quota keyed on a wildcard entry is never applied by the limiter, so it fails loudly."""
     from litellm_enterprise.proxy.management_endpoints.project_endpoints import (

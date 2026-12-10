@@ -645,10 +645,6 @@ def _deleted_team_db(prisma_client: PrismaClient | None) -> "TableActions[prisma
     return DeletedTeamRepository(prisma_client).table
 
 
-def _access_group_db(prisma_client: PrismaClient | None) -> "TableActions[prisma_models.LiteLLM_AccessGroupTable]":
-    return AccessGroupRepository(prisma_client).table
-
-
 def _tokens_db(prisma_client: PrismaClient | None) -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
     return VerificationTokenRepository(prisma_client).table
 
@@ -6369,9 +6365,9 @@ async def _build_team_list_where_conditions(
 
 async def _batch_resolve_access_group_resources(
     all_access_group_ids: Sequence[str],
-) -> "dict[str, prisma_models.LiteLLM_AccessGroupTable]":
+) -> "Mapping[str, prisma_models.LiteLLM_AccessGroupTable]":
     """
-    Batch-fetch access groups in a single DB query and return them keyed by
+    Batch-fetch access groups and return them keyed by
     access_group_id. Missing/invalid groups are silently omitted.
     """
     from litellm.proxy.proxy_server import prisma_client as _prisma_client
@@ -6379,11 +6375,7 @@ async def _batch_resolve_access_group_resources(
     if not all_access_group_ids or _prisma_client is None:
         return {}
 
-    unique_ids: Final = tuple(frozenset(all_access_group_ids))
-    rows: Final = await _access_group_db(_prisma_client).find_many(
-        where={"access_group_id": {"in": unique_ids}},
-    )
-    return {row.access_group_id: row for row in rows}
+    return await AccessGroupRepository(_prisma_client).find_by_access_group_ids(all_access_group_ids)
 
 
 def _convert_teams_to_response_models(
@@ -6874,7 +6866,7 @@ async def list_team_v2(
         sorted_teams, use_deleted_table, keys_count_by_team=keys_count_by_team
     )
 
-    # Resolve resources inherited from access groups (single batch query)
+    # Resolve resources inherited from access groups in batches
     if not use_deleted_table:
         team_items_with_ag: Final = [t for t in team_list if isinstance(t, TeamListItem) and t.access_group_ids]
         if team_items_with_ag:

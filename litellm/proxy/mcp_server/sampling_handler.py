@@ -866,7 +866,7 @@ async def _check_model_access(model: str, user_api_key_auth: "UserAPIKeyAuth | N
                 project_obj = None
 
             if project_obj:
-                can_project_access_model(
+                await can_project_access_model(
                     model=model,
                     project_object=project_obj,
                     llm_router=_llm_router,

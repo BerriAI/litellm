@@ -49,7 +49,7 @@ _CONNECTION_BUDGET: Final = re.compile(
 _OWNERSHIP_MARKER: Final = re.compile(rb"ownership-[0-9a-f]{32}")
 
 
-def _ownership_config(directory: Path) -> Path:
+def _project_config(directory: Path, **general_overrides: JsonValue) -> Path:
     source: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
     settings: Final = CONFIGURATION.validate_python(yaml.safe_load(source.read_text()))
     general: Final = CONFIGURATION.validate_python(settings["general_settings"])
@@ -58,9 +58,10 @@ def _ownership_config(directory: Path) -> Path:
         "general_settings": {
             **general,
             "database_connection_pool_limit": pool_limit_for_prisma(_OWNERSHIP_PRISMA_CONNECTIONS),
+            **general_overrides,
         },
     }
-    destination: Final = directory / "ownership-proxy-config.yaml"
+    destination: Final = directory / "project-proxy-config.yaml"
     destination.write_text(yaml.safe_dump(configured, sort_keys=False))
     return destination
 
@@ -1026,7 +1027,7 @@ def ownership_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[OwnedP
             gateway,
             directory,
             {"LITELLM_SALT_KEY": _OWNED_PROXY_SALT_KEY},
-            config=_ownership_config(directory),
+            config=_project_config(directory),
             workers=2,
         ) as owned:
             yield owned
@@ -1102,6 +1103,278 @@ def test_project_update_persists_real_state(gateway: Gateway) -> None:
         assert object_value(blocked.json()["error"])["type"] == "auth_error"
         gateway.post("/project/update", {"project_id": project, "blocked": False})
         assert object_value(gateway.chat(model, key=key)["usage"])["total_tokens"] == 40
+
+
+@pytest.mark.parametrize("operation", ["new", "update"])
+@pytest.mark.parametrize(
+    ("team_has_direct_model", "selection", "status"),
+    [
+        (False, "inherit", 200),
+        (True, "inherit", 200),
+        (False, "group", 200),
+        (True, "direct-and-group", 200),
+        (False, "outside", 400),
+        (False, "inherit-and-outside", 400),
+    ],
+)
+def test_project_save_uses_effective_team_models(
+    gateway: Gateway, operation: str, team_has_direct_model: bool, selection: str, status: int
+) -> None:
+    with gateway.scenario() as scenario:
+        group_model: Final = scenario.model()
+        direct_model: Final = scenario.model()
+        direct_models: Final = [direct_model] if team_has_direct_model else ["no-default-models"]
+        team_id: Final = scenario.team(models=direct_models)
+        group: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {
+                "access_group_name": f"project-models-{uuid4().hex}",
+                "access_model_names": [group_model],
+                "assigned_team_ids": [team_id],
+            },
+        )
+        assert group.status_code == 201, group.text
+        group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
+        try:
+            team: Final = gateway.get("/team/info", params={"team_id": team_id})
+            assert object_value(team["team_info"])["access_group_models"] == [group_model]
+            models: Final = {
+                "inherit": ["all-team-models"],
+                "group": [group_model],
+                "direct-and-group": [direct_model, group_model],
+                "outside": [direct_model],
+                "inherit-and-outside": ["all-team-models", direct_model],
+            }[selection]
+            existing_id: Final = scenario.project(team_id) if operation == "update" else None
+            payload: Final[dict[str, JsonValue]] = {
+                "team_id": team_id,
+                "models": models,
+                **({"project_id": existing_id} if existing_id is not None else {"project_alias": f"test-{uuid4().hex}"}),
+            }
+            response: Final = gateway.request("POST", f"/project/{operation}", payload)
+            if response.status_code == 200 and existing_id is None:
+                scenario.cleanups.callback(
+                    scenario.delete_project, string_value(JSON_OBJECT.validate_json(response.content)["project_id"])
+                )
+            assert response.status_code == status, response.text
+            if status == 200:
+                project_id: Final = string_value(JSON_OBJECT.validate_json(response.content)["project_id"])
+                assert _project_rows(project_id)[0]["models"] == models
+            else:
+                error: Final = object_value(JSON_OBJECT.validate_json(response.content)["error"])
+                assert f"Model '{direct_model}' not in team's allowed models" in string_value(error["message"])
+                if existing_id is not None:
+                    assert _project_rows(existing_id)[0]["models"] == []
+        finally:
+            deleted: Final = gateway.request("DELETE", f"/v1/access_group/{group_id}")
+            assert deleted.status_code == 204, deleted.text
+
+
+@pytest.fixture(scope="module")
+def quota_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("project-model-quota")
+    with (
+        gateway_from_environment() as gateway,
+        owned_proxy(
+            gateway, directory, {}, config=_project_config(directory, enforce_project_model_quota=True), workers=2
+        ) as quota,
+    ):
+        yield quota
+
+
+@pytest.mark.parametrize("operation", ["new", "update"])
+@pytest.mark.parametrize(
+    ("inherit", "has_quota", "message"),
+    [
+        (False, True, None),
+        (False, False, "without a positive rpm/tpm quota"),
+        (True, False, "expand to multiple models"),
+        (True, True, "expand to multiple models"),
+    ],
+)
+def test_project_save_with_quota_requires_concrete_granted_models(
+    quota_gateway: Gateway, operation: str, inherit: bool, has_quota: bool, message: str | None
+) -> None:
+    with quota_gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        team: Final = scenario.team(models=["no-default-models"])
+        group: Final = quota_gateway.request(
+            "POST",
+            "/v1/access_group",
+            {
+                "access_group_name": model,
+                "access_model_names": [model],
+                "assigned_team_ids": [team],
+            },
+        )
+        assert group.status_code == 201, group.text
+        group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
+        scenario.cleanups.callback(quota_gateway.request, "DELETE", f"/v1/access_group/{group_id}")
+        project: Final = scenario.project(team) if operation == "update" else None
+        selected: Final = "all-team-models" if inherit else model
+        params: Final[dict[str, JsonValue]] = {"team_id": team, "models": [selected]}
+        if project is not None:
+            params["project_id"] = project
+        if has_quota:
+            params.update({"model_rpm_limit": {selected: 20}, "model_tpm_limit": {selected: 2000}})
+        response: Final = quota_gateway.request("POST", f"/project/{operation}", params)
+        if response.status_code == 200 and project is None:
+            created: Final = string_value(JSON_OBJECT.validate_json(response.content)["project_id"])
+            scenario.cleanups.callback(scenario.delete_project, created)
+        if message is not None:
+            assert response.status_code == 400, response.text
+            assert message in response.text
+            if project is not None:
+                assert _project_rows(project)[0]["models"] == []
+            return
+        assert response.status_code == 200, response.text
+        saved: Final = string_value(JSON_OBJECT.validate_json(response.content)["project_id"])
+        assert _project_rows(saved)[0]["models"] == [model]
+
+
+def test_project_create_rejects_non_admin_before_model_validation(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team(models=["no-default-models"])
+        member: Final = scenario.member(team)
+        key: Final = scenario.key(team_id=team, user_id=member)
+        granted: Final = scenario.model()
+        group: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {"access_group_name": granted, "access_model_names": [granted], "assigned_team_ids": [team]},
+        )
+        assert group.status_code == 201, group.text
+        group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
+        try:
+            for model in (granted, f"outside-{uuid4().hex}"):
+                response: Final = gateway.request("POST", "/project/new", {"team_id": team, "models": [model]}, key=key)
+                assert response.status_code == 403, response.text
+                error: Final = object_value(JSON_OBJECT.validate_json(response.content)["error"])
+                assert "Only admins or team admins can create projects" in string_value(error["message"])
+        finally:
+            assert gateway.request("DELETE", f"/v1/access_group/{group_id}").status_code == 204
+
+
+@pytest.mark.parametrize("operation", ["new", "update"])
+@pytest.mark.parametrize("group_grant", [False, True])
+def test_project_save_matches_team_model_wildcards(gateway: Gateway, operation: str, group_grant: bool) -> None:
+    with gateway.scenario() as scenario:
+        prefix: Final = uuid4().hex
+        allowed: Final = scenario.model(name=f"{prefix}/allowed")
+        outside: Final = scenario.model()
+        pattern: Final = f"{prefix}/*"
+        team: Final = scenario.team(models=["no-default-models"] if group_grant else [pattern])
+        if group_grant:
+            group: Final = gateway.request(
+                "POST",
+                "/v1/access_group",
+                {"access_group_name": prefix, "access_model_names": [pattern], "assigned_team_ids": [team]},
+            )
+            assert group.status_code == 201, group.text
+            group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
+            scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group_id}")
+        project: Final = scenario.project(team) if operation == "update" else None
+        fields: Final[dict[str, JsonValue]] = {"team_id": team, "project_id": project} if project else {"team_id": team}
+        assert gateway.chat(allowed, key=scenario.key(team_id=team))["model"] == allowed
+        rejected: Final = gateway.request("POST", f"/project/{operation}", {**fields, "models": [outside]})
+        assert rejected.status_code == 400, rejected.text
+        response: Final = gateway.request("POST", f"/project/{operation}", {**fields, "models": [allowed]})
+        assert response.status_code == 200, response.text
+        body: Final = JSON_OBJECT.validate_json(response.content)
+        if project is None:
+            scenario.cleanups.callback(scenario.delete_project, string_value(body["project_id"]))
+        assert body["models"] == [allowed]
+        for entry, status in ((pattern, 200), (f"{prefix}/.*", 400), (f"{prefix}/[ab]", 400)):
+            candidate: Final = gateway.request("POST", f"/project/{operation}", {**fields, "models": [entry]})
+            if candidate.status_code == 200 and project is None:
+                scenario.cleanups.callback(
+                    scenario.delete_project, string_value(JSON_OBJECT.validate_json(candidate.content)["project_id"])
+                )
+            assert candidate.status_code == status, candidate.text
+
+
+@pytest.mark.parametrize("operation", ["generate", "update"])
+@pytest.mark.parametrize("group_grant", [False, True])
+@pytest.mark.parametrize("wildcard_grant", [False, True])
+def test_project_key_uses_inherited_team_models(
+    gateway: Gateway, operation: str, group_grant: bool, wildcard_grant: bool
+) -> None:
+    with gateway.scenario() as scenario:
+        prefix: Final = uuid4().hex
+        allowed: Final = scenario.model(name=f"{prefix}/allowed")
+        grant: Final = f"{prefix}/*" if wildcard_grant else allowed
+        outside: Final = scenario.model()
+        team: Final = scenario.team(models=["no-default-models"] if group_grant else [grant])
+        if group_grant:
+            group: Final = gateway.request(
+                "POST",
+                "/v1/access_group",
+                {"access_group_name": allowed, "access_model_names": [grant], "assigned_team_ids": [team]},
+            )
+            assert group.status_code == 201, group.text
+            group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
+            scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group_id}")
+        project: Final = scenario.project(team, models=["all-team-models"])
+        fields: Final[dict[str, JsonValue]] = (
+            {"key": scenario.key(team_id=team, project_id=project)}
+            if operation == "update"
+            else {"team_id": team, "project_id": project}
+        )
+        rejected: Final = gateway.request("POST", f"/key/{operation}", {**fields, "models": [outside]})
+        if operation == "generate":
+            _discard_unexpected_key(gateway, rejected)
+        assert rejected.status_code == 400, rejected.text
+        response: Final = gateway.request("POST", f"/key/{operation}", {**fields, "models": [allowed]})
+        assert response.status_code == 200, response.text
+        body: Final = JSON_OBJECT.validate_json(response.content)
+        if operation == "generate":
+            scenario.cleanups.callback(scenario.delete_key, string_value(body["key"]))
+        assert body["models"] == [allowed]
+        if wildcard_grant:
+            for model, status in ((grant, 200), (f"{prefix}/[ab]", 400)):
+                candidate: Final = gateway.request("POST", f"/key/{operation}", {**fields, "models": [model]})
+                if operation == "generate":
+                    _discard_unexpected_key(gateway, candidate)
+                assert candidate.status_code == status, candidate.text
+
+
+@pytest.mark.parametrize("team_models", [["no-default-models"], [], ["all-proxy-models"]])
+def test_project_inheritance_does_not_expand_team_scope(gateway: Gateway, team_models: list[str]) -> None:
+    with gateway.scenario() as scenario:
+        allowed: Final = scenario.model()
+        outside: Final = scenario.model()
+        team: Final = scenario.team(models=list(team_models))
+        project: Final = scenario.project(team, models=["all-team-models"])
+        key: Final = scenario.key(team_id=team, project_id=project)
+        group: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {"access_group_name": allowed, "access_model_names": [allowed], "assigned_team_ids": [team]},
+        )
+        assert group.status_code == 201, group.text
+        group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
+        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group_id}")
+        own_group: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {
+                "access_group_name": outside,
+                "access_model_names": [outside],
+                "assigned_key_ids": [sha256(key.encode()).hexdigest()],
+            },
+        )
+        assert own_group.status_code == 201, own_group.text
+        own_group_id: Final = string_value(JSON_OBJECT.validate_json(own_group.content)["access_group_id"])
+        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{own_group_id}")
+        assert gateway.chat(allowed, key=key)["model"] == allowed
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": outside, "messages": [{"role": "user", "content": "control"}]},
+            key=key,
+        )
+        assert response.status_code == (403 if team_models == ["no-default-models"] else 200), response.text
 
 
 def test_project_update_copies_budget_row_shared_with_another_project(gateway: Gateway) -> None:
@@ -1241,6 +1514,57 @@ def test_key_generate_rejects_foreign_team_project(ownership_gateway: Gateway) -
             )
             == []
         )
+
+
+def test_key_generate_rejects_foreign_inherited_project_before_model_validation(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        allowed: Final = scenario.model()
+        outside: Final = scenario.model()
+        caller_team: Final = scenario.team(models=[allowed, outside])
+        owner_team: Final = scenario.team(models=[allowed])
+        project_id: Final = scenario.project(owner_team, models=["all-team-models"])
+        for model in (allowed, outside):
+            response: Final = gateway.request(
+                "POST", "/key/generate", {"team_id": caller_team, "project_id": project_id, "models": [model]}
+            )
+            _discard_unexpected_key(gateway, response)
+            assert response.status_code == 400, response.text
+            error: Final = object_value(JSON_OBJECT.validate_json(response.content)["error"])
+            assert (
+                f"Project {project_id} belongs to team {owner_team}, but the key belongs to {caller_team}. "
+                "A key can only be attached to a project owned by its own team."
+            ) in string_value(error["message"])
+
+
+def test_key_update_requires_destination_team_membership_before_inherited_project_validation(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        granted: Final = scenario.model()
+        outside: Final = scenario.model()
+        source: Final = scenario.team()
+        admin: Final = scenario.member(source, role="admin")
+        destination: Final = scenario.team(models=["no-default-models"])
+        group: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {"access_group_name": granted, "access_model_names": [granted], "assigned_team_ids": [destination]},
+        )
+        assert group.status_code == 201, group.text
+        group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
+        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group_id}")
+        project: Final = scenario.project(destination, models=["all-team-models"])
+        key: Final = scenario.key(team_id=source, user_id=admin)
+        before: Final = _key_rows(key)
+        expected: Final = f"User={admin} is not a member of the team={destination}. Check team members via `/team/info`."
+        for model in (granted, outside):
+            response: Final = gateway.request(
+                "POST",
+                "/key/update",
+                {"key": key, "team_id": destination, "project_id": project, "models": [model]},
+                key=key,
+            )
+            assert response.status_code == 403, f"Expected destination membership denial, got {response.status_code}"
+            assert object_value(JSON_OBJECT.validate_json(response.content)["error"])["message"] == expected
+        assert _key_rows(key) == before
 
 
 def test_key_generate_rejects_missing_team_for_owned_project(ownership_gateway: Gateway) -> None:
