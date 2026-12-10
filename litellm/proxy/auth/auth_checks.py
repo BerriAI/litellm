@@ -1336,16 +1336,18 @@ async def _any_candidate_allowed(
     candidates: tuple[str, ...],
     check: Callable[[str], Awaitable[None]],
 ) -> None:
-    first_error: ProxyException | None = None
-    for candidate in candidates:
-        try:
-            await check(candidate)
-        except ProxyException as exc:
-            if first_error is None:
-                first_error = exc
-            continue
+    if not candidates:
         return
-    if first_error is not None:
+    try:
+        await check(candidates[0])
+        return
+    except ProxyException as first_error:
+        for candidate in candidates[1:]:
+            try:
+                await check(candidate)
+                return
+            except ProxyException:
+                continue
         raise first_error
 
 
