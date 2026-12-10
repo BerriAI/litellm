@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy._types import LitellmTableNames, UserAPIKeyAuth
-from litellm.proxy.budget_approval.lens_insights import BudgetApprovalLensInsightsService
+from litellm.proxy.budget_approval.lens_insights import BudgetApprovalLensInsightsClient
 from litellm.proxy.budget_approval.models import (
     ApprovalSource,
     BudgetApprovalAuditRecord,
@@ -144,7 +144,7 @@ class KeyBudgetApprovalService:
         self._user_api_key_cache: Final = user_api_key_cache
         self._chart_generator: Final = chart_generator or BudgetUsageChartGenerator()
         self._slack_blocks: Final = slack_blocks or SlackBudgetApprovalBlocks()
-        self._lens_insights: Final = BudgetApprovalLensInsightsService(prisma_client=prisma_client)
+        self._lens_insights: Final = BudgetApprovalLensInsightsClient(http_client=http_client)
         self._http_client: Final = http_client
         self._is_enterprise_override: Final = is_enterprise
 
@@ -304,13 +304,13 @@ class KeyBudgetApprovalService:
             }
         )
         created_raw: Final = _REQUEST_ADAPTER.validate_python(row)
-        insights: Final = await self._lens_insights.get_insights_for_key(
-            token=created_raw.token,
-            current_spend=created_raw.current_spend,
-            current_max_budget=created_raw.current_max_budget,
-            public_base_url=config.public_base_url,
+        key_meta: Final = valid_token.metadata if isinstance(valid_token.metadata, Mapping) else {}
+        team_meta: Final = valid_token.team_metadata if isinstance(valid_token.team_metadata, Mapping) else {}
+        justification: Final = _safe_str(key_meta.get("budget_approval_justification")) or _safe_str(
+            team_meta.get("budget_approval_justification")
         )
-        created: Final = created_raw.model_copy(update={"lens_insights": insights})
+        insights: Final = await self._lens_insights.fetch_key_insights(key_id=created_raw.token)
+        created: Final = created_raw.model_copy(update={"lens_insights": insights, "justification": justification})
         chart_url: Final = f"{config.public_base_url}/budget_approval/requests/{created.request_id}/chart.png"
         slack_meta: Final = await self._deliver_slack_approval_card(
             request=created,
@@ -327,13 +327,9 @@ class KeyBudgetApprovalService:
         return created
 
     async def _attach_lens_insights(self, req: KeyBudgetApprovalRequest) -> KeyBudgetApprovalRequest:
-        public_base_url: Final = (_safe_str(os.getenv("PROXY_BASE_URL")) or "http://localhost:4000").rstrip("/")
-        insights: Final = await self._lens_insights.get_insights_for_key(
-            token=req.token,
-            current_spend=req.current_spend,
-            current_max_budget=req.current_max_budget,
-            public_base_url=public_base_url,
-        )
+        insights: Final = await self._lens_insights.fetch_key_insights(key_id=req.token)
+        if insights is None:
+            return req
         return req.model_copy(update={"lens_insights": insights})
 
     async def list_requests(

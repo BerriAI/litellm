@@ -46,10 +46,16 @@ class SlackBudgetApprovalBlocks:
             f"{_format_usd(request.current_spend)} / {_format_usd(request.current_max_budget)}"
         )
 
+        requester: Final = request.requested_by or request.user_id or "auto-threshold"
+        justification: Final = (
+            request.justification or f"Auto-triggered at {request.threshold_pct}% of virtual-key budget cap"
+        )
         summary_line: Final = (
-            f"*Budget Approval* · `{key_label}` ({team_label})\n"
-            f"{_format_usd(request.current_spend)} / {_format_usd(request.current_max_budget)}  "
-            f"{_utilization_bar(request.current_spend, request.current_max_budget)}"
+            f"*Budget Approval* · Key: `{key_label}` ({team_label})\n"
+            f"*Requested by:* `{requester}` · *Spend:* {_format_usd(request.current_spend)} / "
+            f"{_format_usd(request.current_max_budget)}  "
+            f"{_utilization_bar(request.current_spend, request.current_max_budget)}\n"
+            f"*Justification:* {justification}"
         )
 
         blocks: Final[list[dict[str, object]]] = [  # mutable-ok: optional Lens section appended

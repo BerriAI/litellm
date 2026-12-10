@@ -70,6 +70,7 @@ class KeyBudgetApprovalRequest(BaseModel):
     slack_message_ts: str | None = None
     requested_by: str
     requested_at: datetime
+    justification: str | None = None
     reviewed_by: str | None = None
     reviewed_by_source: str | None = None
     reviewed_at: datetime | None = None

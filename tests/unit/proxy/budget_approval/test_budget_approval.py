@@ -302,50 +302,54 @@ async def test_oss_quota_enforces_ten_all_time_requests_and_enterprise_is_unlimi
         assert await enterprise_service.maybe_trigger_for_key(eleventh) is not None
 
 
-def test_lens_insights_detects_anomaly_and_optimization() -> None:
+@pytest.mark.asyncio
+async def test_lens_insights_client_consumes_lens_spend_insights_api() -> None:
+    from litellm.integrations.lens.remote import LensConnection
     from litellm.proxy.budget_approval.lens_insights import (
-        BudgetApprovalLensInsightsService,
+        BudgetApprovalLensInsightsClient,
         format_lens_slack_line,
     )
 
-    svc = BudgetApprovalLensInsightsService(prisma_client=SimpleNamespace())
-    anomaly_rows = [
-        SimpleNamespace(
-            date="2026-12-08",
-            model="gpt-4.1-mini",
-            spend=80.0,
-            api_requests=100,
-            failed_requests=25,
-            prompt_tokens=200_000,
-            completion_tokens=40_000,
-            cache_read_input_tokens=0,
-        ),
-    ]
-    anomaly = svc.summarize_from_rows(
-        daily_rows=anomaly_rows,
-        current_spend=92.0,
-        current_max_budget=100.0,
-    )
-    assert anomaly.verdict == "anomaly_detected"
-    assert anomaly.error_rate_pct == 25.0
-    assert "Anomaly Detected" in format_lens_slack_line(anomaly)
+    seen_urls: list[str] = []  # mutable-ok: test capture
+    seen_auth: list[str] = []  # mutable-ok: test capture
 
-    opt_rows = [
-        SimpleNamespace(
-            date="2026-12-08",
-            model="claude-sonnet-4-5",
-            spend=70.0,
-            api_requests=100,
-            failed_requests=0,
-            prompt_tokens=500_000,
-            completion_tokens=50_000,
-            cache_read_input_tokens=5_000,
-        ),
-    ]
-    opt = svc.summarize_from_rows(
-        daily_rows=opt_rows,
-        current_spend=92.0,
-        current_max_budget=100.0,
-    )
-    assert opt.verdict == "optimize_available"
-    assert opt.top_model == "claude-sonnet-4-5"
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        seen_auth.append(request.headers.get("authorization", ""))
+        return httpx.Response(
+            200,
+            json={
+                "entity_type": "key",
+                "entity_id": "tok-hash-123",
+                "scope": "key:tok-hash-123",
+                "total_spend_usd": 92.5,
+                "sessions": 148,
+                "ai_utilization_score": 79,
+                "avoidable_waste_usd": 16.65,
+                "avoidable_waste_pct": 18,
+                "cache_hit_pct": 42,
+                "avg_difficulty": 6.4,
+                "work_mix": [{"label": "Coding", "pct": 72, "spend_usd": 66.6}],
+                "model_mix": [{"model": "claude-sonnet-4-5", "pct": 59, "spend_usd": 54.6}],
+                "waste_drivers": [],
+                "spike_session": None,
+                "recommendation": "approve",
+                "recommendation_reason": "Low avoidable waste (18%) and 42% prompt cache efficiency across 148 sessions.",
+            },
+        )
+
+    service_token = "t" * 32
+    conn = LensConnection(url="https://lens.internal", token=service_token)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        insights_client = BudgetApprovalLensInsightsClient(connection=conn, http_client=client)
+        insights = await insights_client.fetch_key_insights(key_id="tok-hash-123")
+
+    assert insights is not None
+    assert seen_urls == ["https://lens.internal/lens/insights/keys/tok-hash-123"]
+    assert seen_auth == [f"Bearer {service_token}"]
+    assert insights.ai_utilization_score == 79
+    assert insights.recommendation == "approve"
+    line = format_lens_slack_line(insights)
+    assert "Lens AI Utilization: 79/100" in line
+    assert "Approve increase" in line
+    assert "claude-sonnet-4-5 (59%)" in line
