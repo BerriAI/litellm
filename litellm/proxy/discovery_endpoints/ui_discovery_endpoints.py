@@ -3,9 +3,10 @@ import os
 import re
 from typing import Final
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request, Response
 
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy.auth.user_api_key_auth import has_iap_jwt
 from litellm.proxy.common_utils.claude_code_marketplace_auth import marketplace_auth_required
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
 from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_enabled
@@ -14,6 +15,8 @@ from litellm.types.proxy.discovery_endpoints.ui_discovery_endpoints import (
 )
 
 router: Final = APIRouter()
+
+SSO_FALLBACK_COOKIE: Final = "litellm_sso_fallback"
 
 DEFAULT_UI_CURRENCY: Final = "USD"
 
@@ -34,9 +37,9 @@ def _ui_currency() -> str:
 
 @router.get("/.well-known/litellm-ui-config", response_model=UiDiscoveryEndpoints)
 @router.get("/litellm/.well-known/litellm-ui-config", response_model=UiDiscoveryEndpoints)  # if mounted at root path
-async def get_ui_config():
+async def get_ui_config(request: Request, response: Response) -> UiDiscoveryEndpoints:
     from litellm.proxy.auth.auth_utils import has_user_setup_sso
-    from litellm.proxy.proxy_server import general_settings
+    from litellm.proxy.proxy_server import general_settings, general_settings_view
     from litellm.proxy.utils import get_proxy_base_url, get_server_root_path
 
     auto_redirect_ui_login_to_sso: Final = (
@@ -47,7 +50,11 @@ async def get_ui_config():
     use_si_terminology: Final = os.getenv("LITELLM_UI_USE_SI_TERMINOLOGY", "false").lower() == "true"
     hide_default_credentials_hint: Final = should_hide_default_credentials_hint(general_settings)
 
-    sso_configured: Final = has_user_setup_sso()
+    settings: Final = general_settings_view()
+    iap_request: Final = not admin_ui_disabled and has_iap_jwt(request, settings)
+    if settings.get("enable_jwt_auth") is True and settings.get("litellm_key_header_name") is not None:
+        response.headers.update({"Cache-Control": "no-store"})
+    sso_configured: Final = iap_request or has_user_setup_sso()
 
     from litellm.proxy.proxy_server import proxy_config
 
@@ -62,7 +69,9 @@ async def get_ui_config():
         server_root_path=get_server_root_path(),
         proxy_base_url=get_proxy_base_url(),
         gateway_base_url=gateway_base_url,
-        auto_redirect_to_sso=sso_configured and auto_redirect_ui_login_to_sso,
+        auto_redirect_to_sso=sso_configured
+        and (iap_request or auto_redirect_ui_login_to_sso)
+        and request.cookies.get(SSO_FALLBACK_COOKIE) != "1",
         admin_ui_disabled=admin_ui_disabled,
         sso_configured=sso_configured,
         hide_default_credentials_hint=hide_default_credentials_hint,

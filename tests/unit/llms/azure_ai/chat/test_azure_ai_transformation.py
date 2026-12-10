@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import respx
 from httpx import Response
+from requests_mock import Mocker
 
 import litellm
 from litellm import Router
@@ -183,9 +184,69 @@ CHAT_COMPLETION_PAYLOAD: Final = {
 
 
 @pytest.mark.parametrize(
+    ("model", "max_tokens", "max_completion_tokens", "wire_limit"),
+    (
+        pytest.param("gpt-5-chat", 256, None, {"max_completion_tokens": 256}, id="gpt-5-chat"),
+        pytest.param("gpt-5-chat-latest", 64, None, {"max_completion_tokens": 64}, id="gpt-5-chat-suffix"),
+        pytest.param("gpt-5-chat", 32, 64, {"max_completion_tokens": 64}, id="explicit-limit-wins"),
+        pytest.param("gpt-5-chat", None, 64, {"max_completion_tokens": 64}, id="explicit-limit-only"),
+        pytest.param("gpt-5-chat", None, None, {}, id="no-limit"),
+        pytest.param("gpt-4o", 256, None, {"max_tokens": 256}, id="legacy-model"),
+        pytest.param("gpt-5", 256, None, {"max_completion_tokens": 256}, id="reasoning-model"),
+    ),
+)
+def test_foundry_chat_sends_the_expected_token_limit(
+    respx_mock: respx.MockRouter,
+    model: str,
+    max_tokens: int | None,
+    max_completion_tokens: int | None,
+    wire_limit: Mapping[str, int],
+) -> None:
+    route: Final = respx_mock.post(f"{FOUNDRY_RESOURCE_BASE}/models/chat/completions").mock(
+        return_value=Response(200, json=CHAT_COMPLETION_PAYLOAD)
+    )
+    messages: Final = [{"role": "user", "content": "Reply with 42."}]
+    temperature: Final = {} if model == "gpt-5" else {"temperature": 0.25}
+
+    litellm.completion(
+        model=f"azure_ai/{model}",
+        messages=messages,
+        api_key="azure-ai-test-key",
+        api_base=FOUNDRY_RESOURCE_BASE,
+        max_tokens=max_tokens,
+        max_completion_tokens=max_completion_tokens,
+        **temperature,
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": model,
+        "messages": messages,
+        **temperature,
+        **wire_limit,
+    }
+
+
+@pytest.mark.parametrize(
     ("api_base", "api_version", "expected_path", "expected_query"),
     [
         pytest.param(FOUNDRY_RESOURCE_BASE, None, "/models/chat/completions", b"", id="resource-root"),
+        pytest.param(
+            f"{FOUNDRY_RESOURCE_BASE}/openai/", None, "/openai/v1/chat/completions", b"", id="resource-openai-base"
+        ),
+        pytest.param(
+            f"{FOUNDRY_RESOURCE_BASE}/openai",
+            "preview",
+            "/openai/v1/chat/completions",
+            b"api-version=preview",
+            id="resource-openai-base-preview",
+        ),
+        pytest.param(
+            f"{FOUNDRY_RESOURCE_BASE}/openai/",
+            "2024-10-21",
+            "/openai/deployments/gpt-4.1-mini/chat/completions",
+            b"api-version=2024-10-21",
+            id="resource-openai-base-dated-version",
+        ),
         pytest.param(
             f"{FOUNDRY_RESOURCE_BASE}/openai/deployments/gpt-4.1-mini/chat/completions?api-version=2023-03-15-preview",
             None,
@@ -234,6 +295,13 @@ CHAT_COMPLETION_PAYLOAD: Final = {
             "/gateway/openai/v1/chat/completions",
             b"",
             id="prefixed-openai-v1-chat-url",
+        ),
+        pytest.param(
+            f"{FOUNDRY_RESOURCE_BASE}/openai/v1/responses",
+            None,
+            "/openai/v1/chat/completions",
+            b"",
+            id="openai-v1-responses-url",
         ),
         pytest.param(
             f"{FOUNDRY_RESOURCE_BASE}/gateway/api/projects/team-x/azure-openai",
@@ -304,6 +372,130 @@ def test_azure_ai_completion_sends_the_key_in_the_header_the_base_accepts(
         "api-key": None,
         **expected_headers,
     }
+
+
+AZURE_OPENAI_RESOURCE_HOST: Final = "example-resource.openai.azure.com"
+AZURE_COGNITIVE_SERVICES_HOST: Final = "example-resource.cognitiveservices.azure.com"
+API_KEY_HEADER: Final = ("api-key", "azure-ai-test-key")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("host", "base_path", "api_version", "expected_path", "expected_query", "expected_auth"),
+    [
+        pytest.param(
+            AZURE_OPENAI_RESOURCE_HOST, "", None, "/openai/v1/chat/completions", b"", API_KEY_HEADER, id="resource-root"
+        ),
+        pytest.param(
+            AZURE_OPENAI_RESOURCE_HOST,
+            "/openai/",
+            None,
+            "/openai/v1/chat/completions",
+            b"",
+            API_KEY_HEADER,
+            id="openai-base",
+        ),
+        pytest.param(
+            AZURE_OPENAI_RESOURCE_HOST,
+            "/openai/v1?api-version=v1",
+            None,
+            "/openai/v1/chat/completions",
+            b"api-version=v1",
+            API_KEY_HEADER,
+            id="explicit-v1-base",
+        ),
+        pytest.param(
+            AZURE_OPENAI_RESOURCE_HOST,
+            "?api-version=preview",
+            None,
+            "/openai/v1/chat/completions",
+            b"api-version=preview",
+            API_KEY_HEADER,
+            id="preview-version-in-base",
+        ),
+        pytest.param(
+            AZURE_OPENAI_RESOURCE_HOST,
+            "/openai",
+            "latest",
+            "/openai/v1/chat/completions",
+            b"api-version=latest",
+            API_KEY_HEADER,
+            id="latest-version-param",
+        ),
+        pytest.param(
+            AZURE_OPENAI_RESOURCE_HOST,
+            "/openai/",
+            "v1",
+            "/openai/v1/chat/completions",
+            b"api-version=v1",
+            API_KEY_HEADER,
+            id="v1-version-param",
+        ),
+        pytest.param(
+            AZURE_OPENAI_RESOURCE_HOST,
+            "/openai?api-version=2024-10-21",
+            None,
+            "/openai/deployments/chat-deployment/chat/completions",
+            b"api-version=2024-10-21",
+            API_KEY_HEADER,
+            id="dated-version-in-base",
+        ),
+        pytest.param(
+            AZURE_COGNITIVE_SERVICES_HOST,
+            "",
+            "2024-10-21",
+            "/openai/deployments/chat-deployment/chat/completions",
+            b"api-version=2024-10-21",
+            ("authorization", "Bearer azure-ai-test-key"),
+            id="cognitive-services-dated-version",
+        ),
+        pytest.param(
+            AZURE_COGNITIVE_SERVICES_HOST,
+            "",
+            None,
+            "/openai/v1/chat/completions",
+            b"",
+            ("authorization", "Bearer azure-ai-test-key"),
+            id="cognitive-services-root",
+        ),
+    ],
+)
+async def test_azure_ai_chat_health_check_routes_openai_resource_base(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    base_path: str,
+    api_version: str | None,
+    expected_path: str,
+    expected_query: bytes,
+    expected_auth: tuple[str, str],
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    deployment: Final = "chat-deployment"
+    route: Final = respx_mock.post(host=host).mock(
+        return_value=Response(200, json={**CHAT_COMPLETION_PAYLOAD, "model": deployment})
+    )
+
+    result: Final = await litellm.ahealth_check(
+        model_params={
+            "model": deployment,
+            "custom_llm_provider": "azure_ai",
+            "api_base": f"https://{host}{base_path}",
+            "api_version": api_version,
+            "api_key": "azure-ai-test-key",
+            "max_retries": 0,
+        },
+        mode="chat",
+        prompt="Reply with OK",
+    )
+
+    assert "error" not in result, result
+    assert route.call_count == 1
+    request: Final = route.calls.last.request
+    assert request.url.path == expected_path
+    assert request.url.query == expected_query
+    assert request.headers[expected_auth[0]] == expected_auth[1]
+    assert json.loads(request.content)["model"] == deployment
 
 
 @pytest.mark.parametrize("api_version", ["preview", None])
@@ -414,6 +606,128 @@ def test_azure_ai_completion_mints_the_service_principal_token_for_the_base_scop
 
 
 @pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("provider", ("azure", "azure_ai"))
+@pytest.mark.parametrize("ambient_env", ("AZURE_AI_API_KEY", "AZURE_API_KEY"))
+def test_azure_chat_service_principal_wins_over_the_process_api_key(
+    respx_mock: respx.MockRouter,
+    requests_mock: Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    ambient_env: str,
+) -> None:
+    monkeypatch.setenv(ambient_env, "ambient-key")
+    monkeypatch.delenv("AZURE_AUTHORITY_HOST", raising=False)
+    tenant_id: Final = "5b3e1c7a-2f4d-4e8b-9a61-0c2d7f8e9b14"
+    authority: Final = f"https://login.microsoftonline.com/{tenant_id}"
+    token_url: Final = f"{authority}/oauth2/v2.0/token"
+    requests_mock.get(
+        f"{authority}/v2.0/.well-known/openid-configuration",
+        json={
+            "token_endpoint": token_url,
+            "authorization_endpoint": f"{authority}/oauth2/v2.0/authorize",
+            "issuer": f"{authority}/v2.0",
+        },
+    )
+    token_route: Final = requests_mock.post(
+        token_url, json={"access_token": "sp-token", "expires_in": 3600, "token_type": "Bearer"}
+    )
+    route: Final = respx_mock.post(host="example-resource.services.ai.azure.com", path="/openai/v1/chat/completions").mock(
+        return_value=Response(200, json=CHAT_COMPLETION_PAYLOAD)
+    )
+
+    litellm.completion(
+        model=f"{provider}/gpt-4.1-mini",
+        api_base=f"{FOUNDRY_RESOURCE_BASE}/openai/v1",
+        tenant_id=tenant_id,
+        client_id=f"{provider}-{ambient_env}",
+        client_secret="secret",
+        messages=[{"role": "user", "content": "What is 2+2?"}],
+    )
+
+    sent: Final = route.calls.last.request.headers
+    assert (sent.get("Authorization"), sent.get("api-key")) == ("Bearer sp-token", None)
+    assert token_route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("provider", "api_version", "expected_api_key", "expected_authorization"),
+    (
+        ("azure", "2025-01-01-preview", "deployment-key", "Bearer deployment-key"),
+        ("azure", None, None, "Bearer deployment-key"),
+        ("azure_ai", None, "deployment-key", None),
+    ),
+)
+def test_azure_chat_uses_deployment_api_key_before_explicit_entra_token(
+    respx_mock: respx.MockRouter,
+    provider: str,
+    api_version: str | None,
+    expected_api_key: str | None,
+    expected_authorization: str | None,
+) -> None:
+    route: Final = respx_mock.post(host="example-resource.services.ai.azure.com").mock(
+        return_value=Response(200, json=CHAT_COMPLETION_PAYLOAD)
+    )
+    litellm.completion(
+        model=f"{provider}/gpt-4.1-mini",
+        api_base=FOUNDRY_RESOURCE_BASE if api_version else f"{FOUNDRY_RESOURCE_BASE}/openai/v1",
+        api_version=api_version,
+        api_key="deployment-key",
+        azure_ad_token="deployment-token",
+        messages=[{"role": "user", "content": "What is 2+2?"}],
+    )
+    sent: Final = route.calls.last.request.headers
+    assert (sent.get("Authorization"), sent.get("api-key")) == (expected_authorization, expected_api_key)
+
+
+def test_azure_chat_consumes_extra_body_token_without_changing_the_callers_body(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(host="example-resource.services.ai.azure.com").mock(
+        return_value=Response(200, json=CHAT_COMPLETION_PAYLOAD)
+    )
+    extra_body: Final = {"azure_ad_token": "request-token", "metadata": {"purpose": "test"}}
+    litellm.completion(
+        model="azure/gpt-4.1-mini",
+        api_base=f"{FOUNDRY_RESOURCE_BASE}/openai/v1",
+        api_key="deployment-key",
+        extra_body=extra_body,
+        messages=[{"role": "user", "content": "What is 2+2?"}],
+    )
+
+    request: Final = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer deployment-key"
+    assert "azure_ad_token" not in json.loads(request.content)
+    assert json.loads(request.content)["metadata"] == {"purpose": "test"}
+    assert extra_body == {"azure_ad_token": "request-token", "metadata": {"purpose": "test"}}
+
+
+@pytest.mark.parametrize(
+    ("provider", "ambient_env", "expected_api_key", "expected_authorization"),
+    (
+        ("azure", "AZURE_API_KEY", None, "Bearer ambient-key"),
+        ("azure_ai", "AZURE_AI_API_KEY", "ambient-key", None),
+    ),
+)
+def test_azure_chat_keeps_process_key_for_key_only_deployments(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    ambient_env: str,
+    expected_api_key: str | None,
+    expected_authorization: str | None,
+) -> None:
+    monkeypatch.setenv(ambient_env, "ambient-key")
+    route: Final = respx_mock.post(host="example-resource.services.ai.azure.com", path="/openai/v1/chat/completions").mock(
+        return_value=Response(200, json=CHAT_COMPLETION_PAYLOAD)
+    )
+    litellm.completion(
+        model=f"{provider}/gpt-4.1-mini",
+        api_base=f"{FOUNDRY_RESOURCE_BASE}/openai/v1",
+        messages=[{"role": "user", "content": "What is 2+2?"}],
+    )
+    sent: Final = route.calls.last.request.headers
+    assert (sent.get("Authorization"), sent.get("api-key")) == (expected_authorization, expected_api_key)
+
+
+@pytest.mark.respx(assert_all_called=True)
 def test_azure_model_router_stream_chunks_report_selected_model(respx_mock: respx.MockRouter) -> None:
     api_url: Final = "https://example-resource.services.ai.azure.com/models/chat/completions"
     stream_body: Final = (
@@ -446,6 +760,59 @@ def test_azure_model_router_stream_chunks_report_selected_model(respx_mock: resp
     assert route.call_count == 1
     assert request_body["model"] == "test-router"
     assert [chunk.model for chunk in chunks] == ["gpt-4.1-nano-2025-04-14", "gpt-4.1-nano-2025-04-14"]
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_azure_model_router_dated_version_on_resource_base_calls_router_deployment(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(
+        "https://example-resource.openai.azure.com/openai/deployments/test-router/chat/completions",
+        params={"api-version": "2024-10-21"},
+    ).mock(
+        return_value=Response(
+            200,
+            json={
+                "id": "chatcmpl-router",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "gpt-4.1-nano-2025-04-14",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="azure_ai/model_router/test-router",
+        messages=[{"role": "user", "content": "hello"}],
+        api_base="https://example-resource.openai.azure.com/openai/",
+        api_key="azure-ai-test-key",
+        api_version="2024-10-21",
+    )
+
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content)["model"] == "test-router"
+    assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.parametrize("deployment", ["public-test/../private", "..", "public%2F..%2Fprivate", "model_router/../private"])
+@pytest.mark.respx(assert_all_called=False)
+def test_azure_ai_dated_version_rejects_deployment_names_that_leave_their_path_segment(
+    respx_mock: respx.MockRouter, deployment: str
+) -> None:
+    upstream: Final = respx_mock.route(host="example-resource.openai.azure.com").mock(return_value=Response(200))
+
+    with pytest.raises(litellm.BadRequestError, match="one URL path segment"):
+        litellm.completion(
+            model=f"azure_ai/{deployment}",
+            messages=[{"role": "user", "content": "hello"}],
+            api_base="https://example-resource.openai.azure.com/openai/",
+            api_key="azure-ai-test-key",
+            api_version="2024-10-21",
+        )
+
+    assert upstream.call_count == 0
 
 
 @pytest.mark.parametrize("model", ["gpt-4.1-mini", "DeepSeek-V4.1-Flash-1017"])
@@ -2411,3 +2778,146 @@ def test_translate_developer_role_hoists_a_later_developer_message_for_a_model_t
 
     assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
     assert messages[0]["content"] == "You are terse.\n\nAnswer with exactly one word."
+
+
+@pytest.mark.parametrize("base_model", ["azure_ai/gpt-chat-latest", "gpt-chat-latest"])
+def test_a_custom_named_foundry_deployment_takes_its_base_models_request_shape(
+    local_model_cost_map: None, base_model: str
+) -> None:
+    params: Final = litellm.get_optional_params(
+        model="prod-chat",
+        custom_llm_provider="azure_ai",
+        base_model=base_model,
+        max_tokens=50,
+        reasoning_effort="high",
+        drop_params=True,
+    )
+    assert params["max_completion_tokens"] == 50
+    assert "max_tokens" not in params
+    assert "reasoning_effort" not in params
+
+
+_GET_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+}
+
+
+_FOUNDRY_REQUEST_PARAMS: Final = (
+    MappingProxyType({"stop": ["END"]}),
+    MappingProxyType({"presence_penalty": 0.5}),
+    MappingProxyType({"top_p": 0.5}),
+    MappingProxyType({"temperature": 0.2}),
+    MappingProxyType({"user": "u-1"}),
+    MappingProxyType({"tools": [_GET_WEATHER_TOOL], "tool_choice": "auto"}),
+    MappingProxyType({"max_tokens": 50, "reasoning_effort": "high"}),
+)
+
+
+def _foundry_outcome(
+    model: str, base_model: str | None, request_params: MappingProxyType[str, object], drop_params: bool
+) -> dict[str, object] | str:
+    try:
+        return litellm.get_optional_params(
+            model=model,
+            custom_llm_provider="azure_ai",
+            base_model=base_model,
+            drop_params=drop_params,
+            **request_params,
+        )
+    except litellm.UnsupportedParamsError as refusal:
+        return refusal.message
+
+
+def _foundry_optional_params(
+    model: str, base_model: str | None, request_params: MappingProxyType[str, object], drop_params: bool
+) -> dict[str, object] | None:
+    outcome: Final = _foundry_outcome(model, base_model, request_params, drop_params)
+    return outcome if isinstance(outcome, dict) else None
+
+
+@pytest.mark.parametrize(
+    "base_model", ["azure_ai/gpt-5.5", "gpt-5.5", "openai/gpt-5.5", "azure/gpt-5.5", "azure_ai/gpt-chat-latest"]
+)
+@pytest.mark.parametrize("request_params", _FOUNDRY_REQUEST_PARAMS)
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_a_custom_named_foundry_deployment_answers_like_the_deployment_its_base_model_names(
+    local_model_cost_map: None, base_model: str, request_params: MappingProxyType[str, object], drop_params: bool
+) -> None:
+    assert _foundry_optional_params("prod-deployment", base_model, request_params, drop_params) == (
+        _foundry_optional_params(base_model.rsplit("/", 1)[-1], None, request_params, drop_params)
+    )
+
+
+@pytest.mark.parametrize("deployment", ["gpt-5.6-qa-name", "prod-gpt-chat-latest"])
+@pytest.mark.parametrize("base_model", ["azure_ai/gpt-5.5", "azure_ai/gpt-chat-latest"])
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_a_foundry_deployment_named_after_a_gpt_5_model_takes_reasoning_effort_by_its_own_name(
+    local_model_cost_map: None, deployment: str, base_model: str, drop_params: bool
+) -> None:
+    request_params: Final = MappingProxyType({"max_tokens": 50, "reasoning_effort": "high"})
+
+    assert _foundry_outcome(deployment, base_model, request_params, drop_params) == (
+        _foundry_outcome(deployment, None, request_params, drop_params)
+    )
+
+
+_KNOWN_NAME_WITH_GPT_5_BASE_MODEL: Final = (
+    ("gpt-5.5", "openai/gpt-5.5"),
+    ("gpt-5.5", "azure/gpt-5.5"),
+    ("model-router", "azure_ai/gpt-5.5"),
+    ("Phi-4", "gpt-5.5"),
+)
+
+
+@pytest.mark.parametrize(("model", "base_model"), _KNOWN_NAME_WITH_GPT_5_BASE_MODEL)
+@pytest.mark.parametrize("request_params", _FOUNDRY_REQUEST_PARAMS)
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_a_gpt_5_base_model_keeps_what_a_known_foundry_deployment_name_accepts(
+    local_model_cost_map: None,
+    model: str,
+    base_model: str,
+    request_params: MappingProxyType[str, object],
+    drop_params: bool,
+) -> None:
+    by_name: Final = _foundry_optional_params(model, None, request_params, drop_params)
+    with_base_model: Final = _foundry_optional_params(model, base_model, request_params, drop_params) or {}
+    assert by_name is None or by_name.items() <= with_base_model.items()
+
+
+@pytest.mark.parametrize(("model", "base_model"), _KNOWN_NAME_WITH_GPT_5_BASE_MODEL)
+def test_a_gpt_5_base_model_keeps_the_params_a_known_foundry_deployment_name_lists(
+    local_model_cost_map: None, model: str, base_model: str
+) -> None:
+    by_name: Final = litellm.get_supported_openai_params(model=model, custom_llm_provider="azure_ai")
+    with_base_model: Final = litellm.get_supported_openai_params(
+        model=model, custom_llm_provider="azure_ai", base_model=base_model
+    )
+    assert by_name is not None and with_base_model is not None
+    assert set(by_name) <= set(with_base_model)
+
+
+_GET_TIME_TOOL: Final = {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}
+
+
+@pytest.mark.parametrize(
+    ("tool_params", "expected_tool_choice"),
+    [
+        ({"tool_choice": "none"}, None),
+        ({"tools": [], "tool_choice": "auto"}, None),
+        ({"tools": [_GET_TIME_TOOL], "tool_choice": "none"}, "none"),
+        ({"functions": [_GET_TIME_TOOL["function"]], "tool_choice": "auto"}, "auto"),
+    ],
+)
+def test_azure_ai_sends_tool_choice_only_with_tools(
+    _local_model_cost_map, tool_params: Mapping[str, object], expected_tool_choice: str | None
+):
+    request: Final = AzureAIStudioConfig().transform_request(
+        model="grok-4.7",
+        messages=[{"role": "user", "content": "What time is it?"}],
+        optional_params=dict(tool_params),
+        litellm_params={},
+        headers={},
+    )
+
+    assert request.get("tool_choice") == expected_tool_choice

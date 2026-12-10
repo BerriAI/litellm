@@ -5,6 +5,7 @@ import pytest
 from fastapi import HTTPException, Request
 
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyException
+from litellm.proxy.auth.auth_utils import enforce_key_ip_allowlist
 from litellm.proxy.auth.impersonation import (
     IMPERSONATE_EMAIL_HEADER,
     IMPERSONATE_ENCODING_HEADER,
@@ -250,6 +251,18 @@ async def test_subject_does_not_inherit_the_service_keys_route_allowlist() -> No
 
 
 @pytest.mark.asyncio
+async def test_impersonated_key_rejects_a_client_outside_the_actors_ip_allowlist() -> None:
+    actor: Final = _service_key({"impersonate": True}).model_copy(update={"allowed_ips": ["192.0.2.0/24"]})
+    result: Final = await impersonate(actor, ImpersonationRequest("alice", None), _directory)
+
+    assert isinstance(result, UserAPIKeyAuth)
+    request: Final = Request({"type": "http", "client": ("198.51.100.7", 8000), "headers": []})
+    with pytest.raises(HTTPException) as denial:
+        enforce_key_ip_allowlist(result.allowed_ips, request)
+    assert denial.value.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_scim_deactivated_subject_is_forbidden() -> None:
     inactive: Final = ALICE.model_copy(update={"metadata": {"scim_active": False}})
 
@@ -307,6 +320,25 @@ async def test_admin_subject_stays_within_the_service_keys_route_ceiling() -> No
             llm_router=None,
             model_max_budget_limiter=_BudgetLimiter(),
             route="/user/new",
+        )
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/spend/logs", "/spend/logs/v2"])
+async def test_service_key_cannot_impersonate_on_spend_logs_outside_its_route_ceiling(route: str) -> None:
+    actor: Final = _service_key({"impersonate": True}).model_copy(update={"allowed_routes": ["/user/info"]})
+
+    with pytest.raises(HTTPException) as exc:
+        await _impersonate_or_raise(
+            actor=actor,
+            impersonation=ImpersonationRequest("alice", None),
+            lookup=_directory,
+            request=Request(scope={"type": "http", "method": "GET", "path": route, "headers": []}),
+            request_data={},
+            llm_router=None,
+            model_max_budget_limiter=_BudgetLimiter(),
+            route=route,
         )
     assert exc.value.status_code == 403
 

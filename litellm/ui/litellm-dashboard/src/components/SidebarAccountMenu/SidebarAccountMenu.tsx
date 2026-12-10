@@ -10,6 +10,7 @@ import LanguageField from "./LanguageField";
 import { emitLocalStorageChange, removeLocalStorageItem, setLocalStorageItem } from "@/utils/localStorageUtils";
 import { navAccountDisplayName } from "@/components/Navbar/navDisplayName";
 import CopyButton from "@/components/shared/CopyButton";
+import { LensPrivacyPreference } from "@/components/lens/LensPrivacyPreference";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -92,6 +93,7 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
   const {
     userId,
     userEmail,
+    userAlias,
     userRole: role,
     userRoleLabel: userRole,
     isViewOnly,
@@ -110,6 +112,7 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
   const disableShowNewBadge = useDisableShowNewBadge();
   const [disableLiteAdmin, setDisableLiteAdmin] = useDisableLiteAdmin(userId);
   const canUseLiteAdmin = userId && !isViewOnly && isProxyAdminRole(role);
+  const lensPrivacyUserId = open && accessToken ? userId : null;
 
   const setFlag = (key: string, checked: boolean) => {
     if (checked) {
@@ -152,12 +155,12 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
   ];
 
   const seed = userEmail || userId || "user";
-  const initials = initialsFromIdentity(userEmail, userId);
+  const initials = initialsFromIdentity(userEmail?.trim() || userAlias, userId);
   const hue = hueFromString(seed);
-  const displayName = navAccountDisplayName(userEmail, userId);
+  const displayName = navAccountDisplayName(userEmail, userId, userAlias);
   const triggerLabel = t("shell.sidebarAccountMenu.triggerLabel", {
     role: userRole ?? t("shell.sidebarAccountMenu.unknownRole"),
-    identity: userEmail || userId || t("shell.sidebarAccountMenu.unknownIdentity"),
+    identity: displayName,
   });
 
   return (
@@ -245,6 +248,7 @@ const SidebarAccountMenu: React.FC<SidebarAccountMenuProps> = ({ onLogout, colla
         <Separator />
 
         <div className="py-1">
+          {lensPrivacyUserId && <LensPrivacyPreference key={lensPrivacyUserId} userId={lensPrivacyUserId} />}
           {toggles.map((toggle) => (
             <div key={toggle.key} className="flex h-[38px] items-center justify-between gap-3 px-3">
               <span className="text-[13px] text-foreground">{toggle.label}</span>
