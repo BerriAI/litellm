@@ -60,12 +60,19 @@ async def test_team_savings_adjustment_names_the_unique_key_that_is_live(
 
 
 class _NineColumnKeyDatabase(_RecordingDatabase):
+    in_transaction: bool = False
+
     async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
+        assert not self.in_transaction, "a read on the pool while the transaction holds a connection can starve"
         return [{"present": 1}] if "pg_indexes" in sql else []
 
     @asynccontextmanager
     async def tx(self, timeout: object = None) -> AsyncIterator["_NineColumnKeyDatabase"]:
-        yield self
+        self.in_transaction = True
+        try:
+            yield self
+        finally:
+            self.in_transaction = False
 
 
 @dataclass

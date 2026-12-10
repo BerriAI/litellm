@@ -435,15 +435,15 @@ class BaselineAccountingStore:
     def for_client(cls, client: PrismaClient) -> BaselineAccountingStore:
         @asynccontextmanager
         async def transaction() -> AsyncGenerator[SupportsRawQueries]:
-            async with (
-                db_span("baseline_accounting", "LiteLLM_AutoRouterBaselineComparison"),
-                _primary_transaction(client) as db,
-            ):
-                try:
+            try:
+                async with (
+                    db_span("baseline_accounting", "LiteLLM_AutoRouterBaselineComparison"),
+                    _primary_transaction(client) as db,
+                ):
                     yield db
-                except Exception as write_error:
-                    await destructive_migration_runner.refresh_after_key_mismatch(write_error, client)
-                    raise
+            except Exception as write_error:
+                await destructive_migration_runner.refresh_after_key_mismatch(write_error, client)
+                raise
 
         return cls(transaction)
 
