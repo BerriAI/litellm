@@ -174,11 +174,25 @@ def test_vendor_integration_submodule_is_reachable_as_an_attribute_after_a_bare_
         "import sys, litellm\n"
         "assert 'litellm.integrations.openmeter' not in sys.modules\n"
         "print(litellm.integrations.openmeter.OpenMeterLogger.__name__)\n"
-        "print(hasattr(litellm.integrations, 'no_such_integration'))\n",
+        "print(hasattr(litellm.integrations, 'no_such_integration'))\n"
+        "print(litellm.integrations.langfuse.langfuse.LangFuseLogger.__name__)\n"
+        "print(hasattr(litellm.integrations.langfuse, 'no_such_module'))\n"
+        "import litellm.integrations.datadog\n"
+        "print(litellm.integrations.datadog.datadog.DataDogLogger.__name__)\n"
+        "print(litellm.types.integrations.langfuse.__name__)\n"
+        "print(litellm.lago is litellm.integrations.lago, hasattr(litellm, 'no_such_integration'))\n",
         timeout=180,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-2:] == ["OpenMeterLogger", "False"]
+    assert result.stdout.splitlines()[-7:] == [
+        "OpenMeterLogger",
+        "False",
+        "LangFuseLogger",
+        "False",
+        "DataDogLogger",
+        "litellm.types.integrations.langfuse",
+        "True False",
+    ]
 
 
 def test_disable_lazy_loading_loads_every_vendor_logging_integration_at_import():
