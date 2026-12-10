@@ -488,6 +488,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         json_logs: _,
         set_verbose: _,
         require_auth_for_metrics_endpoint: _,
+        prometheus_callback_execution_metrics: _,
         prometheus_emit_stream_label,
         enable_redis_auth_cache: _,
         store_audit_logs: _,

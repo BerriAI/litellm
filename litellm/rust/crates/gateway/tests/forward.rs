@@ -464,13 +464,21 @@ async fn python_answers_what_the_rust_app_would_not_answer_the_same(
 }
 
 #[rstest]
+#[case::unset("")]
+#[case::timing_enabled("  prometheus_callback_execution_metrics: true\n")]
+#[case::timing_disabled("  prometheus_callback_execution_metrics: false\n")]
 #[tokio::test]
-async fn with_the_metrics_logger_a_call_stays_rust_and_python_answers_the_scrape() {
+async fn with_the_metrics_logger_a_call_stays_rust_and_python_answers_the_scrape(
+    #[case] timing: &str,
+) {
     let (python, mut received) = python().await;
     let provider = provider().await;
     let gateway = configured_gateway(
         python,
-        &serving(&provider, "litellm_settings:\n  callbacks: [prometheus]\n"),
+        &serving(
+            &provider,
+            &format!("litellm_settings:\n  callbacks: [prometheus]\n{timing}"),
+        ),
     )
     .await;
 
