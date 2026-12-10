@@ -5,6 +5,7 @@ Helper functions to handle images passed in messages
 import asyncio
 import base64
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -20,7 +21,11 @@ from httpx import USE_CLIENT_DEFAULT, Response
 import litellm
 from litellm import verbose_logger
 from litellm.caching.caching import InMemoryCache
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, NON_LLM_CONNECTION_TIMEOUT
+from litellm.constants import (
+    MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
+    MAX_INLINE_REMOTE_IMAGES_TOTAL_SIZE_MB,
+    NON_LLM_CONNECTION_TIMEOUT,
+)
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     infer_content_type_from_url_and_content,
 )
@@ -622,12 +627,18 @@ async def async_fetch_urls_to_base64(
     return MappingProxyType(dict(zip(remote_urls[: len(outcomes)], outcomes, strict=True)))
 
 
+def _remote_url_counts(
+    messages: Iterable[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
+) -> Mapping[str, int]:
+    parts: Final = chain.from_iterable(_content_parts(message) for message in messages)
+    remotes: Final = (remote for part in parts if (remote := _parse_remote_part(part)) is not None)
+    return Counter(remote.url for remote in remotes if should_inline(_remote_media(remote)))
+
+
 def _remote_urls_to_inline(
     messages: Iterable[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
 ) -> tuple[str, ...]:
-    parts: Final = chain.from_iterable(_content_parts(message) for message in messages)
-    remotes: Final = (remote for part in parts if (remote := _parse_remote_part(part)) is not None)
-    return tuple(dict.fromkeys(remote.url for remote in remotes if should_inline(_remote_media(remote))))
+    return tuple(_remote_url_counts(messages, should_inline))
 
 
 def _message_parts(messages: Iterable[AllMessageValues]) -> Iterator[object]:
@@ -757,6 +768,7 @@ def _inline_tool_results(
 
 
 _MAX_INLINE_REMOTE_IMAGES_PER_REQUEST: Final = 20
+_MAX_CONCURRENT_INLINE_IMAGE_FETCHES: Final = 5
 
 
 def _data_url_decoded_bytes(data_url: str) -> int:
@@ -776,27 +788,40 @@ async def async_inline_remote_images(
     def should_inline(media: RemoteMedia) -> bool:
         return media.part_type in allowed_types
 
-    remote_urls: Final = _remote_urls_to_inline((*messages, *_tool_results(messages)), should_inline)  # pyright: ignore[reportArgumentType]  # tool_result blocks parse like messages
-    if not remote_urls:
+    url_counts: Final = _remote_url_counts((*messages, *_tool_results(messages)), should_inline)  # pyright: ignore[reportArgumentType]  # tool_result blocks parse like messages
+    if not url_counts:
         return messages
-    if len(remote_urls) > _MAX_INLINE_REMOTE_IMAGES_PER_REQUEST:
+    if len(url_counts) > _MAX_INLINE_REMOTE_IMAGES_PER_REQUEST:
         raise litellm.ImageFetchError(
-            f"Request references {len(remote_urls)} distinct remote images, which exceeds "
+            f"Request references {len(url_counts)} distinct remote images, which exceeds "
             f"the maximum allowed per request ({_MAX_INLINE_REMOTE_IMAGES_PER_REQUEST})."
         )
-    max_total_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
-    remaining_bytes = max_total_bytes
-    fetched: Final[dict[str, str]] = {}  # mutable-ok: builds mapping of remote url to inlined data url
-    for url in remote_urls:
-        if remaining_bytes <= 0:
-            raise litellm.ImageFetchError(
-                "Aggregate remote image download size exceeds the maximum allowed "
-                f"({max_total_bytes} bytes)."
-            )
-        data_url = await async_convert_url_to_base64(url, max_bytes=remaining_bytes)
-        remaining_bytes -= _data_url_decoded_bytes(data_url)
-        fetched[url] = data_url
-    data_urls: Final = MappingProxyType(fetched)
+    per_image_max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
+    max_total_bytes: Final = int(MAX_INLINE_REMOTE_IMAGES_TOTAL_SIZE_MB * 1024 * 1024)
+    in_flight: Final = asyncio.Semaphore(_MAX_CONCURRENT_INLINE_IMAGE_FETCHES)
+    expanded_bytes = 0
+
+    async def _fetch_one(url: str, occurrences: int) -> tuple[str, str]:
+        nonlocal expanded_bytes
+        async with in_flight:
+            remaining_bytes = max_total_bytes - expanded_bytes
+            if remaining_bytes <= 0 or remaining_bytes // occurrences <= 0:
+                raise litellm.ImageFetchError(
+                    f"Aggregate inlined remote image size exceeds the maximum allowed ({max_total_bytes} bytes)."
+                )
+            fetch_cap = 0 if per_image_max_bytes <= 0 else min(per_image_max_bytes, remaining_bytes // occurrences)
+            data_url = await async_convert_url_to_base64(url, max_bytes=fetch_cap)
+            expanded_bytes += _data_url_decoded_bytes(data_url) * occurrences
+            if expanded_bytes > max_total_bytes:
+                raise litellm.ImageFetchError(
+                    f"Aggregate inlined remote image size exceeds the maximum allowed ({max_total_bytes} bytes)."
+                )
+            return url, data_url
+
+    results: Final = await _gather_or_cancel_all(
+        tuple(asyncio.create_task(_fetch_one(url, count)) for url, count in url_counts.items())
+    )
+    data_urls: Final = MappingProxyType(dict(results))
     return [
         _inline_tool_results(_inline_message(message, data_urls, should_inline), data_urls, should_inline)
         for message in messages

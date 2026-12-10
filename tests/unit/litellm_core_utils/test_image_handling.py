@@ -856,7 +856,9 @@ async def test_serves_pdf_is_false_when_the_host_refuses_the_connection(probe_se
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
-async def test_serves_pdf_is_false_without_a_request_when_the_ssrf_check_blocks_the_link(probe_server, monkeypatch, mode):
+async def test_serves_pdf_is_false_without_a_request_when_the_ssrf_check_blocks_the_link(
+    probe_server, monkeypatch, mode
+):
     monkeypatch.setattr(litellm, "user_url_validation", True)
     url = probe_server.serve("/report.pdf", _Served(content_type="application/pdf"))
 
@@ -947,7 +949,11 @@ async def test_format_pdf_links_marks_only_links_that_serve_a_pdf(probe_server, 
             "role": "user",
             "content": [
                 {"type": "text", "text": "compare"},
-                {"type": "image_url", "image_url": {"url": pdf_link, "detail": "high"}, "cache_control": {"type": "ephemeral"}},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": pdf_link, "detail": "high"},
+                    "cache_control": {"type": "ephemeral"},
+                },
                 {"type": "image_url", "image_url": query_link},
                 {"type": "image_url", "image_url": {"url": png_at_pdf_link}},
                 {"type": "image_url", "image_url": {"url": png_link}},
@@ -978,9 +984,16 @@ async def test_format_pdf_links_marks_only_links_that_serve_a_pdf(probe_server, 
                 {"type": "image_url", "image_url": {"url": pdf_link, "format": "image/png"}},
             ],
         },
-        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": pdf_link, "format": "application/pdf"}}]},
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": pdf_link, "format": "application/pdf"}}],
+        },
     )
-    assert sorted(path for path, _ in probe_server.seen) == ["/a/download?file=summary.pdf", "/a/page.pdf?fm=png", "/a/report.pdf"]
+    assert sorted(path for path, _ in probe_server.seen) == [
+        "/a/download?file=summary.pdf",
+        "/a/page.pdf?fm=png",
+        "/a/report.pdf",
+    ]
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
@@ -998,13 +1011,14 @@ async def test_format_pdf_links_probes_every_link_at_once(probe_server, mode):
 async def test_format_pdf_links_leaves_messages_without_pdf_links_alone(probe_server, mode):
     messages = [
         {"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"{probe_server.base_url}/a.png"}}]},
-        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:application/pdf;base64,JVBERi0="}}]},
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:application/pdf;base64,JVBERi0="}}],
+        },
     ]
 
     assert await _format_pdf_links(mode, messages) == tuple(messages)
     assert probe_server.seen == []
-
-
 
 
 async def test_async_inline_remote_images_inlines_only_the_given_part_type_at_the_top_level_and_inside_tool_results(
@@ -1118,18 +1132,35 @@ async def test_async_inline_remote_images_bounds_aggregate_download_size_and_url
         )
     )
     monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 2048 / (1024 * 1024))
+    monkeypatch.setattr(image_handling, "MAX_INLINE_REMOTE_IMAGES_TOTAL_SIZE_MB", 4096 / (1024 * 1024))
     monkeypatch.setattr(litellm.module_level_aclient, "client", async_client)
     monkeypatch.setattr(litellm, "user_url_validation", False)
     two_urls: Final = [
         {"type": "image_url", "image_url": {"url": f"https://img.example/{uuid.uuid4()}.png"}},
         {"type": "image_url", "image_url": {"url": f"https://img.example/{uuid.uuid4()}.png"}},
     ]
+    repeated_url: Final = f"https://img.example/dup-{uuid.uuid4()}.png"
+    repeated_refs: Final = [{"type": "image_url", "image_url": {"url": repeated_url}} for _ in range(3)]
     too_many_urls: Final = [
         {"type": "image_url", "image_url": {"url": f"https://img.example/{i}-{uuid.uuid4()}.png"}}
         for i in range(image_handling._MAX_INLINE_REMOTE_IMAGES_PER_REQUEST + 1)
     ]
 
     try:
+        # Two images each under per-image cap whose sum exceeds per-image cap succeed within aggregate cap.
+        inlined: Final = await async_inline_remote_images(
+            [{"role": "user", "content": two_urls}],  # pyright: ignore[reportArgumentType]
+            "image_url",
+        )
+        assert len(inlined) == 1
+        # Repeated references to one URL count toward the aggregate expanded budget.
+        with pytest.raises(litellm.ImageFetchError, match="exceeds"):
+            await async_inline_remote_images(
+                [{"role": "user", "content": repeated_refs}],  # pyright: ignore[reportArgumentType]
+                "image_url",
+            )
+        # Tight aggregate cap rejects multiple distinct URLs exceeding it.
+        monkeypatch.setattr(image_handling, "MAX_INLINE_REMOTE_IMAGES_TOTAL_SIZE_MB", 2048 / (1024 * 1024))
         with pytest.raises(litellm.ImageFetchError, match="exceeds"):
             await async_inline_remote_images(
                 [{"role": "user", "content": two_urls}],  # pyright: ignore[reportArgumentType]
@@ -1142,3 +1173,40 @@ async def test_async_inline_remote_images_bounds_aggregate_download_size_and_url
             )
     finally:
         await async_client.aclose()
+
+
+async def test_async_inline_remote_images_fetches_distinct_urls_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload: Final = b"\x89PNG\r\n\x1a\n" + b"b" * 16
+    in_flight = 0
+    max_in_flight = 0
+    both_started: Final = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> Response:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight >= 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=2.0)
+        in_flight -= 1
+        return Response(200, content=payload, headers={"content-type": "image/png"})
+
+    async_client: Final = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(litellm.module_level_aclient, "client", async_client)
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    two_urls: Final = [
+        {"type": "image_url", "image_url": {"url": f"https://img.example/par-a-{uuid.uuid4()}.png"}},
+        {"type": "image_url", "image_url": {"url": f"https://img.example/par-b-{uuid.uuid4()}.png"}},
+    ]
+
+    try:
+        await async_inline_remote_images(
+            [{"role": "user", "content": two_urls}],  # pyright: ignore[reportArgumentType]
+            "image_url",
+        )
+    finally:
+        await async_client.aclose()
+
+    assert max_in_flight >= 2
