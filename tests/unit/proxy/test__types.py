@@ -1,5 +1,5 @@
-import importlib.util
 import json
+import subprocess
 import sys
 from typing import Final
 
@@ -773,16 +773,35 @@ def test_require_key_mcp_access_defined_is_a_validated_bool_setting() -> None:
         ConfigGeneralSettings.model_validate({"require_key_mcp_access_defined": "not-a-bool"})
 
 
-def test_key_request_types_load_and_validate_allowed_ips_without_fastapi(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.types.proxy.management_endpoints import key_requests
+_IMPORT_PRESIDIO_GUARDRAIL_WITHOUT_FASTAPI: Final = """
+import sys
 
-    monkeypatch.setitem(sys.modules, "fastapi", None)
-    spec: Final = importlib.util.spec_from_file_location("key_requests_without_fastapi", key_requests.__file__)
-    assert spec is not None and spec.loader is not None
-    sdk_only: Final = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(sdk_only)
+sys.modules["fastapi"] = None
 
-    assert sdk_only.KeyRequestBase(allowed_ips=["192.0.2.0/24", "2001:db8::1"]).allowed_ips == [
-        "192.0.2.0/24",
-        "2001:db8::1",
+from pydantic import ValidationError
+
+import litellm.proxy.guardrails.guardrail_hooks.presidio
+from litellm.types.proxy.management_endpoints.key_requests import KeyRequestBase
+
+print(KeyRequestBase(allowed_ips=["192.0.2.0/24", "2001:db8::1"]).allowed_ips)
+try:
+    KeyRequestBase(allowed_ips=["not-an-ip"])
+except ValidationError as exc:
+    print(exc.errors()[0]["msg"])
+"""
+
+
+def test_presidio_guardrail_imports_and_key_requests_validate_allowed_ips_without_fastapi() -> None:
+    result: Final = subprocess.run(
+        [sys.executable, "-c", _IMPORT_PRESIDIO_GUARDRAIL_WITHOUT_FASTAPI],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "['192.0.2.0/24', '2001:db8::1']",
+        "Value error, allowed_ips must be a list of valid IP addresses or CIDR ranges",
     ]

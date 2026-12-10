@@ -53,9 +53,12 @@ class KeyRequestBase(GenerateRequestBase):
             for entry in entries or ():
                 ip_network(entry, strict=False)
         except (ValidationError, ValueError) as exc:
-            from fastapi import HTTPException
-
-            raise HTTPException(400, "allowed_ips must be a list of valid IP addresses or CIDR ranges") from exc
+            message: Final = "allowed_ips must be a list of valid IP addresses or CIDR ranges"
+            try:
+                from fastapi import HTTPException
+            except ImportError:
+                raise ValueError(message) from exc
+            raise HTTPException(400, message) from exc
         return entries
 
     allowed_passthrough_routes: list[object] | None = None
