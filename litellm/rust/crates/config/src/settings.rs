@@ -436,7 +436,7 @@ pub struct LiteLlmSettings {
 mod tests {
     use rstest::rstest;
 
-    use std::{collections::BTreeSet, num::NonZeroUsize, time::Duration};
+    use std::{num::NonZeroUsize, time::Duration};
 
     use super::{GeneralSettings, IsTrueFlag, LiteLlmSettings, RetentionPeriod};
     use crate::{Config, JwtAuthSettings, RouteList};

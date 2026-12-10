@@ -1881,6 +1881,7 @@ async def common_checks(
             team_object=team_object,
             valid_token=valid_token,
             user_object=user_object,
+            project_object=project_object,
             deny_by_default=_vector_store_deny_by_default(_typed_request_body(general_settings)),
             llm_router=llm_router,
         )
@@ -8943,6 +8944,7 @@ async def vector_store_access_check(
     valid_token: UserAPIKeyAuth | None,
     *,
     user_object: LiteLLM_UserTable | None = None,
+    project_object: LiteLLM_ProjectTableCachedObj | None = None,
     deny_by_default: bool = False,
     llm_router: Router | None = None,
 ):
@@ -8994,8 +8996,30 @@ async def vector_store_access_check(
         )
     )
     if isinstance(requested_ids, _UnreadableVectorStoreIds):
-        if _restricts_vector_stores(
-            await _vector_store_grants(valid_token, team_object, None, prisma_client, user_api_key_cache)
+        project_grant_on_unreadable: Final = (
+            await _cached_object_permission(
+                project_object.object_permission_id,
+                project_object.object_permission,
+                prisma_client,
+                user_api_key_cache,
+            )
+            if project_object is not None
+            else None
+        )
+        project_restricts_on_unreadable: Final = (
+            project_object is None and valid_token is not None and valid_token.project_id is not None
+        ) or (
+            project_object is not None
+            and (
+                (project_grant_on_unreadable is not None and bool(project_grant_on_unreadable.vector_stores))
+                or (project_object.object_permission_id is not None and project_grant_on_unreadable is None)
+            )
+        )
+        if (
+            _restricts_vector_stores(
+                await _vector_store_grants(valid_token, team_object, None, prisma_client, user_api_key_cache)
+            )
+            or project_restricts_on_unreadable
         ):
             raise _malformed_vector_store_ids()
         return True
@@ -9026,6 +9050,36 @@ async def vector_store_access_check(
                 vector_store_ids_to_run=vector_store_ids_to_run,
                 object_permissions=grant,
             )
+    if project_object is not None:
+        project_grant: Final = await _cached_object_permission(
+            project_object.object_permission_id,
+            project_object.object_permission,
+            prisma_client,
+            user_api_key_cache,
+        )
+        if project_grant is not None:
+            _can_object_call_vector_stores(
+                object_type="project",
+                vector_store_ids_to_run=vector_store_ids_to_run,
+                object_permissions=project_grant,
+            )
+        elif project_object.object_permission_id is not None:
+            raise ProxyException(
+                message=(
+                    f"Project={project_object.project_id} permission "
+                    f"{project_object.object_permission_id} could not be loaded for vector store access check."
+                ),
+                type=ProxyErrorTypes.project_vector_store_access_denied,
+                param="vector_store",
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
+    elif valid_token is not None and valid_token.project_id is not None:
+        raise ProxyException(
+            message=(f"Project={valid_token.project_id} could not be loaded for vector store access check."),
+            type=ProxyErrorTypes.project_vector_store_access_denied,
+            param="vector_store",
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
     return True
 
 
@@ -9075,11 +9129,22 @@ async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], calle
         if prisma_client is not None and "user" in _strict_grant_layers(deny_by_default, caller, team)
         else None
     )
+    project: Final = (
+        await get_project_object(
+            project_id=caller.project_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        if prisma_client is not None and caller.project_id is not None
+        else None
+    )
     await vector_store_access_check(
         request_body={"vector_store_ids": list(store_ids)},
         team_object=team,
         valid_token=caller,
         user_object=user,
+        project_object=project,
         deny_by_default=deny_by_default,
         llm_router=llm_router,
     )
@@ -9092,12 +9157,12 @@ def _provider_vector_store_id(vector_store_id: str) -> str:
 
 
 def _can_object_call_vector_stores(
-    object_type: Literal["key", "team", "org", "user"],
+    object_type: Literal["key", "team", "org", "user", "project"],
     vector_store_ids_to_run: Sequence[str],
     object_permissions: _VectorStorePermissionsRow | None,
 ):
     """
-    Raises ProxyException if the object (key, team, org) cannot access the specific vector store.
+    Raises ProxyException if the object (key, team, org, project) cannot access the specific vector store.
     """
     if object_permissions is None:
         return True
