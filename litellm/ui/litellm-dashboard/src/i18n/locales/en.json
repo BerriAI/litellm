@@ -2009,12 +2009,14 @@
     "visibility": {
       "private": "Private",
       "team": "Team",
+      "org": "Organization",
       "everyone": "Everyone on this gateway",
       "public": "Public link"
     },
     "visibilityHelp": {
       "private": "Only you and the people you invite can open it.",
       "team": "Members of the artifact's team can open it.",
+      "org": "Signed-in members of the artifact's organization who have the link can open it.",
       "everyone": "Every signed-in user of this gateway can open it, in any team or organization.",
       "public": "Anyone with the link can open it, without signing in."
     },

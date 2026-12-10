@@ -60,14 +60,19 @@ export function ArtifactShareDialog({
   };
   const users = useQuery(userSearch);
 
-  const visibilityItems = useMemo(
-    () =>
-      selectableVisibilities(
-        { publicLinks: allowPublicLinks, everyone: allowSharingWithEveryone, team: !!artifact?.team_id },
-        artifact?.visibility ?? "private",
-      ).map((value) => ({ value, label: t(`artifacts.visibility.${value}`) })),
-    [allowPublicLinks, allowSharingWithEveryone, artifact, t],
-  );
+  const visibilityItems = useMemo(() => {
+    const allowed = {
+      publicLinks: allowPublicLinks,
+      everyone: allowSharingWithEveryone,
+      team: !!artifact?.team_id,
+      org: !!artifact?.organization_id,
+      maxAudience: artifact?.max_audience,
+    };
+    return selectableVisibilities(allowed, artifact?.visibility ?? "private").map((value) => ({
+      value,
+      label: t(`artifacts.visibility.${value}`),
+    }));
+  }, [allowPublicLinks, allowSharingWithEveryone, artifact, t]);
   const known = useMemo(
     () => new Map([...(users.data ?? []), ...recipients].map((user) => [user.user_id, user])),
     [users.data, recipients],

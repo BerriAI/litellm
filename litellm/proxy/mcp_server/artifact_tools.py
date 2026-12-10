@@ -63,8 +63,9 @@ _ARTIFACT_TOOLS: Final = (
                     "type": "string",
                     "enum": [visibility.value for visibility in ArtifactVisibility],
                     "description": "private: only you and the people in share_with. team: the team of the key in "
-                    "use. everyone: every signed-in user of this gateway. public: anyone with the link, when the "
-                    "gateway admin allows public links.",
+                    "use. org: signed-in members of the page's organization who have the link. everyone: every "
+                    "signed-in user of this gateway. public: anyone with the link, when the gateway admin allows "
+                    "public links. An admin can limit which of these a page may use.",
                 },
                 "share_with": {
                     "type": "array",

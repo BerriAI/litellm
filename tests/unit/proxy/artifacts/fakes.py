@@ -189,6 +189,65 @@ class FakeUsers:
         return None if user is None else {"user_id": where["user_id"], **user}
 
 
+class FakeTeams:
+    def __init__(self, organizations: dict[str, str | None]) -> None:
+        self.organizations = organizations
+
+    async def find_many(self, where: Mapping[str, object] | None = None) -> list[SimpleNamespace]:
+        teams = [SimpleNamespace(team_id=team, organization_id=org) for team, org in self.organizations.items()]
+        return [team for team in teams if matches(team, where)]
+
+
+class FakeMemberships:
+    """A user's ``orgs`` are the organizations the user is a member of."""
+
+    def __init__(self, users: dict[str, dict[str, object]]) -> None:
+        self.users = users
+
+    async def find_many(self, where: Mapping[str, object] | None = None) -> list[SimpleNamespace]:
+        memberships = [
+            SimpleNamespace(user_id=user_id, organization_id=org)
+            for user_id, user in self.users.items()
+            for org in user.get("orgs", ())
+        ]
+        return [membership for membership in memberships if matches(membership, where)]
+
+
+class FakeLimits:
+    """Sharing limits, each for the gateway or for one organization, team, user or artifact that has to exist."""
+
+    def __init__(self, exists: Callable[[str, str], bool]) -> None:
+        self.rows: list[SimpleNamespace] = []
+        self.exists = exists
+
+    async def find_many(
+        self,
+        where: Mapping[str, object] | None = None,
+        order: object = None,
+        skip: int | None = None,
+        take: int | None = None,
+    ) -> list[SimpleNamespace]:
+        found = [row for row in self.rows if matches(row, where)][skip or 0 :]
+        return found if take is None else found[:take]
+
+    async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]) -> SimpleNamespace:
+        current = next((row for row in self.rows if matches(row, where)), None)
+        if current is not None:
+            vars(current).update(data["update"], updated_at=UPDATED_AT)
+            return current
+        empty = {"limit_id": None, "organization_id": None, "team_id": None, "user_id": None, "artifact_id": None}
+        row = SimpleNamespace(**{**empty, **data["create"], "updated_at": UPDATED_AT})
+        if any(value is not None and not self.exists(column, value) for column, value in where.items()):
+            raise ForeignKeyViolationError({"user_facing_error": {"message": "limit target", "meta": {}}})
+        self.rows.append(row)
+        return row
+
+    async def delete_many(self, where: Mapping[str, object] | None = None) -> int:
+        kept = [row for row in self.rows if not matches(row, where)]
+        deleted, self.rows = len(self.rows) - len(kept), kept
+        return deleted
+
+
 class FakeUISettings:
     def __init__(self) -> None:
         self.ui_settings: dict[str, object] = {}
@@ -228,22 +287,46 @@ class FakeTransaction:
         ]
 
 
-def fake_prisma(users: Mapping[str, Mapping[str, object]] | None = None) -> SimpleNamespace:
+def fake_prisma(
+    users: Mapping[str, Mapping[str, object]] | None = None, team_organizations: Mapping[str, str] | None = None
+) -> SimpleNamespace:
     people = {user_id: dict(user) for user_id, user in (USERS if users is None else users).items()}
+    organizations = {"team-a": None, "team-b": None, **(team_organizations or {})}
+    artifacts = FakeArtifacts(people, set(organizations))
+
+    def exists(column: str, value: str) -> bool:
+        return {
+            "limit_id": True,
+            "organization_id": value in organizations.values()
+            or any(value in user.get("orgs", ()) for user in people.values()),
+            "team_id": value in organizations,
+            "user_id": value in people,
+            "artifact_id": value in artifacts.rows,
+        }[column]
+
     database = SimpleNamespace(
-        litellm_artifacttable=FakeArtifacts(people, {"team-a", "team-b"}),
+        litellm_artifacttable=artifacts,
         litellm_usertable=FakeUsers(people),
         litellm_uisettings=FakeUISettings(),
+        litellm_teamtable=FakeTeams(organizations),
+        litellm_organizationmembership=FakeMemberships(people),
+        litellm_artifactsharinglimittable=FakeLimits(exists),
     )
     transaction = partial(FakeTransaction, database.litellm_artifacttable, people)
     return SimpleNamespace(db=database, writer_db=database, tx=transaction, users=people)
 
 
 def delete_user(prisma: SimpleNamespace, user_id: str) -> None:
-    """What the database does when a user row is deleted: the user's artifacts and invites go with it."""
+    """What the database does when a user row is deleted: the user's artifacts, invites and limits go with it."""
     del prisma.users[user_id]
     table = prisma.db.litellm_artifacttable
     table.rows = {artifact_id: row for artifact_id, row in table.rows.items() if row.user_id != user_id}
+    limits = prisma.db.litellm_artifactsharinglimittable
+    limits.rows = [
+        row
+        for row in limits.rows
+        if row.user_id != user_id and (row.artifact_id is None or row.artifact_id in table.rows)
+    ]
     for row in table.rows.values():
         row.shares = [share for share in row.shares if share.user_id != user_id]
 

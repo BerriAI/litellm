@@ -463,6 +463,8 @@ async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma)
         "shared_with": [{"user_id": "guest", "user_email": "Guest@Example.com"}],
         "updated_at": published["updated_at"],
         "can_edit": True,
+        "max_audience": None,
+        "organization_id": None,
         "url": f"https://gateway.example/ui/artifact?id={published['artifact_id']}",
     }
 

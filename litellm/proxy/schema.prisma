@@ -364,6 +364,7 @@ model LiteLLM_OrganizationTable {
     users LiteLLM_UserTable[]
     keys LiteLLM_VerificationToken[]
     members LiteLLM_OrganizationMembership[] @relation("OrganizationToMembership")
+    artifact_sharing_limit LiteLLM_ArtifactSharingLimitTable?
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
 }
 
@@ -417,6 +418,7 @@ model LiteLLM_TeamTable {
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
     projects LiteLLM_ProjectTable[]
     artifacts LiteLLM_ArtifactTable[]
+    artifact_sharing_limit LiteLLM_ArtifactSharingLimitTable?
 
     @@index([organization_id])
     @@index([team_alias])
@@ -542,6 +544,7 @@ model LiteLLM_UserTable {
     invitations_user    LiteLLM_InvitationLink[] @relation("UserId")
     artifacts LiteLLM_ArtifactTable[]
     artifact_shares LiteLLM_ArtifactShareTable[]
+    artifact_sharing_limit LiteLLM_ArtifactSharingLimitTable?
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
 }
 
@@ -2059,6 +2062,7 @@ model LiteLLM_ArtifactTable {
   team   LiteLLM_TeamTable?           @relation(fields: [team_id], references: [team_id], onDelete: SetNull)
   shares LiteLLM_ArtifactShareTable[]
   pages  LiteLLM_ArtifactPageTable[]
+  sharing_limit LiteLLM_ArtifactSharingLimitTable?
 
   @@index([user_id])
   @@index([team_id])
@@ -2083,6 +2087,25 @@ model LiteLLM_ArtifactShareTable {
 
   @@id([artifact_id, user_id])
   @@index([user_id])
+}
+
+// The widest audience artifact pages may be shared with. The row with limit_id "gateway" is the gateway's own
+// limit, and every other row is an exception for the one organization, team, user or artifact it names, which
+// goes away with it.
+model LiteLLM_ArtifactSharingLimitTable {
+  limit_id        String   @id @default(uuid())
+  organization_id String?  @unique
+  team_id         String?  @unique
+  user_id         String?  @unique
+  artifact_id     String?  @unique
+  max_audience    String
+  updated_by      String?
+  updated_at      DateTime @default(now()) @updatedAt
+
+  organization LiteLLM_OrganizationTable? @relation(fields: [organization_id], references: [organization_id], onDelete: Cascade)
+  team         LiteLLM_TeamTable?         @relation(fields: [team_id], references: [team_id], onDelete: Cascade)
+  user         LiteLLM_UserTable?         @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+  artifact     LiteLLM_ArtifactTable?     @relation(fields: [artifact_id], references: [artifact_id], onDelete: Cascade)
 }
 
 // Per-(router, request_type, model) Beta posterior for the adaptive router.
