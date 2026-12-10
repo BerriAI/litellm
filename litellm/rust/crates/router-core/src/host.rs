@@ -57,8 +57,8 @@ pub struct RouterRequest {
     /// `_router_weights` as the request passed it: model group to deployment id to weight,
     /// validated when simple-shuffle picks ([`crate::weights::validate`]).
     pub router_weights: Option<Value>,
-    /// The deployment a call on an existing resource (a video id) names: picked whenever the
-    /// filters keep it (`_narrow_to_video_deployment`).
+    /// The deployment a call on an existing resource (a video id) names: picked even while it cools
+    /// down, fails its health check, or lacks the request's tags, whenever the other filters keep it.
     pub pinned_deployment_id: Option<String>,
     /// A per-request `routing_strategy` override, as Python normalizes it.
     pub routing_strategy: Option<RoutingStrategy>,

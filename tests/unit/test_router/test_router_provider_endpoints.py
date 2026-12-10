@@ -706,7 +706,9 @@ async def test_video_status_on_a_wildcard_polls_the_deployment_that_created_the_
 
 
 @pytest.mark.asyncio
-async def test_video_status_never_pins_to_a_deployment_in_cooldown(respx_mock: respx.MockRouter) -> None:
+async def test_video_status_polls_the_deployment_that_created_the_video_while_it_cools_down(
+    respx_mock: respx.MockRouter,
+) -> None:
     router: Final = _two_account_sora_router()
     router.cooldown_cache.add_deployment_to_cooldown(
         model_id="dep-b",
@@ -717,7 +719,29 @@ async def test_video_status_never_pins_to_a_deployment_in_cooldown(respx_mock: r
 
     keys: Final = await _poll_status_keys(router, "sora", "dep-b", respx_mock)
 
-    assert keys == {"Bearer key-a"}
+    assert keys == {"Bearer key-b"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("created_on", ["dep-a", "dep-b"])
+async def test_video_status_without_tags_polls_the_tag_only_deployment_that_created_the_video(
+    created_on: str, respx_mock: respx.MockRouter
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "sora",
+                "litellm_params": {"model": "openai/sora-2", "api_key": key, "tags": tags},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, key, tags in (("dep-a", "key-a", ["default"]), ("dep-b", "key-b", ["tokenhub"]))
+        ],
+        enable_tag_filtering=True,
+    )
+
+    keys: Final = await _poll_status_keys(router, "sora", created_on, respx_mock)
+
+    assert keys == {f"Bearer key-{created_on[-1]}"}
 
 
 @pytest.mark.asyncio

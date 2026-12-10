@@ -299,6 +299,23 @@ fn without_batch_only_deployments(
         .collect()
 }
 
+/// An upstream object (a video, a vector store file, a realtime call) lives on the account of the
+/// deployment that created it, which is the only one that can answer a call on it, so cooldowns,
+/// health checks and tags never drop that deployment from `pool`.
+fn keeping_pinned(
+    request: &RouterRequest,
+    pool: &[Arc<Deployment>],
+    mut kept: Vec<Arc<Deployment>>,
+) -> Vec<Arc<Deployment>> {
+    if let Some(pinned) = request.pinned_deployment_id.as_deref()
+        && !kept.iter().any(|d| d.id == pinned)
+        && let Some(deployment) = pool.iter().find(|d| d.id == pinned)
+    {
+        kept.push(Arc::clone(deployment));
+    }
+    kept
+}
+
 impl<H: RouterHost> Call<'_, H> {
     fn context<'a>(
         &'a self,
@@ -491,11 +508,15 @@ impl<H: RouterHost> Call<'_, H> {
                 .health_check_filter(settings, unpaused, when_all_unhealthy)
                 .await
         };
-        let mut healthy: Vec<Arc<Deployment>> = checked
-            .iter()
-            .filter(|d| !cooling.iter().any(|(id, _)| *id == d.id))
-            .cloned()
-            .collect();
+        let mut healthy: Vec<Arc<Deployment>> = keeping_pinned(
+            request,
+            &all,
+            checked
+                .iter()
+                .filter(|d| !cooling.iter().any(|(id, _)| *id == d.id))
+                .cloned()
+                .collect(),
+        );
         // The safety net when health-check routing drives cooldowns (an allowed_fails_policy):
         // never on a listed pass-through pick or the healthy count.
         if healthy.is_empty()
@@ -672,7 +693,11 @@ impl<H: RouterHost> Call<'_, H> {
                 StrategyScope::Default,
             );
             ctx.pool = &all;
-            healthy = self.host.select(&SelectStage::Tags, &ctx, healthy).await?;
+            let tagged = self
+                .host
+                .select(&SelectStage::Tags, &ctx, healthy.clone())
+                .await?;
+            healthy = keeping_pinned(request, &healthy, tagged);
         }
 
         if !resolution.kind.is_single() {
