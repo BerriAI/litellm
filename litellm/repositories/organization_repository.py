@@ -78,6 +78,7 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
         table: Final = _OrganizationTable(self._prisma_client, use_writer=True).table
         pages: Final = [
             await table.find_many(
+                # bounded-ok: each slice contains at most IN_LIST_CHUNK_SIZE organization IDs
                 where={"organization_id": {"in": organization_ids[start : start + IN_LIST_CHUNK_SIZE]}},
                 include={"litellm_budget_table": True},
             )

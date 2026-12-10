@@ -3,6 +3,7 @@ Base class for sending emails to user after creating keys or invite links
 
 """
 
+import hashlib
 import html
 import json
 import os
@@ -761,16 +762,6 @@ class BaseEmailLogger(CustomLogger):
                     _id,
                 )
                 continue
-            recipient_emails = list(set(emails))
-
-            send_count = await _cache.async_increment_cache(
-                key=_cache_key,
-                value=1,
-                ttl=_threshold_claim_ttl(user_info),
-            )
-            if send_count is not None and send_count > 1:
-                continue
-
             if user_info.event_group == Litellm_EntityType.TEAM_MEMBER:
                 event_message = f"Team Member Budget Alert - {threshold_pct}% of Team Member Budget Reached"
             elif user_info.event_group == Litellm_EntityType.TEAM:
@@ -799,18 +790,30 @@ class BaseEmailLogger(CustomLogger):
                 event_group=user_info.event_group,
             )
 
-            try:
-                await self.send_max_budget_alert_email(
-                    webhook_event,
-                    threshold_pct=threshold_pct,
-                    recipient_emails=recipient_emails,
+            ttl: Final = _threshold_claim_ttl(user_info)
+            if user_info.event_group == Litellm_EntityType.ORGANIZATION:
+                for recipient in dict.fromkeys(emails):
+                    digest: Final = hashlib.sha256(recipient.encode()).hexdigest()
+                    await self._send_claimed_threshold(
+                        _cache, f"{_cache_key}:{digest}", ttl, webhook_event, threshold_pct, [recipient]
+                    )
+            else:
+                await self._send_claimed_threshold(
+                    _cache, _cache_key, ttl, webhook_event, threshold_pct, list(set(emails))
                 )
-            except Exception as e:
-                verbose_proxy_logger.error(
-                    f"Error sending multi-threshold max budget alert email for {threshold_pct}%: {e}",
-                    exc_info=True,
-                )
-                await self._release_budget_alert_claim(_cache, _cache_key)
+
+    @with_service_target(_BUDGET_ALERT_CLAIMS_TARGET)
+    async def _send_claimed_threshold(
+        self, cache: DualCache, key: str, ttl: int, event: WebhookEvent, percentage: int, recipients: list[str]
+    ) -> None:
+        count: Final = await cache.async_increment_cache(key=key, value=1, ttl=ttl)
+        if count is not None and count > 1:
+            return
+        try:
+            await self.send_max_budget_alert_email(event, threshold_pct=percentage, recipient_emails=recipients)
+        except Exception:
+            verbose_proxy_logger.exception("Error sending max budget alert email for %d%%", percentage)
+            await self._release_budget_alert_claim(cache, key)
 
     @with_service_target(_BUDGET_ALERT_CLAIMS_TARGET)
     async def _release_budget_alert_claim(self, cache: DualCache, cache_key: str) -> None:

@@ -1209,6 +1209,31 @@ async def test_team_budget_alert_names_the_team_and_goes_only_to_the_configured_
 
 
 @pytest.mark.asyncio
+async def test_organization_retries_only_the_recipient_who_refused_delivery(base_email_logger: BaseEmailLogger) -> None:
+    alert: Final = CallInfo(
+        event_group=Litellm_EntityType.ORGANIZATION,
+        organization_id="operations",
+        spend=50,
+        max_budget=100,
+        max_budget_alert_emails={"50": ["accounting@example.com", "finance@example.com"]},
+    )
+    attempts: Final[list[str]] = []  # mutable-ok: record attempts by the email provider
+
+    async def deliver(*, to_email: list[str], **_: str) -> None:
+        for recipient in to_email:
+            attempts.append(recipient)
+            if recipient == "finance@example.com" and attempts.count(recipient) == 1:
+                raise ValueError("temporary refusal")
+
+    with mock.patch.object(base_email_logger, "send_email_and_confirm", side_effect=deliver):
+        await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert)
+        assert sorted(attempts) == ["accounting@example.com", "finance@example.com"]
+        await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert)
+        await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert)
+    assert sorted(attempts) == ["accounting@example.com", "finance@example.com", "finance@example.com"]
+
+
+@pytest.mark.asyncio
 async def test_organization_threshold_can_alert_again_after_budget_resets(
     base_email_logger: BaseEmailLogger, mock_send_email: mock.AsyncMock
 ) -> None:
