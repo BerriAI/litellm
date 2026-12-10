@@ -1982,6 +1982,7 @@
     "view": {
       "title": "Artifacts",
       "intro": "Pages your agents published through the gateway. You see your own artifacts and the ones shared with you (admins see all).",
+      "quickStart": "Artifacts quick start",
       "loadMore": "Load more",
       "toasts": {
         "shared": "Updated sharing for {{name}}",

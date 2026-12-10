@@ -103,7 +103,17 @@ export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
             <FileCode2 />
             {t("artifacts.view.title")}
           </PageHeaderTitle>
-          <PageHeaderDescription>{t("artifacts.view.intro")}</PageHeaderDescription>
+          <PageHeaderDescription>
+            {t("artifacts.view.intro")}{" "}
+            <a
+              className="text-primary underline underline-offset-4"
+              href="https://docs.litellm.ai/docs/mcp_artifacts#quick-start"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {t("artifacts.view.quickStart")}
+            </a>
+          </PageHeaderDescription>
         </PageHeader>
 
         {error ? (

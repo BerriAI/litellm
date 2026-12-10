@@ -124,6 +124,10 @@ describe("Artifacts page", () => {
     renderPage();
 
     expect(await screen.findByText("Artifacts are off on this gateway")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Artifacts quick start" })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/mcp_artifacts#quick-start",
+    );
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list"]);
