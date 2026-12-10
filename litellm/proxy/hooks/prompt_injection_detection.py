@@ -22,7 +22,7 @@ from litellm.constants import (
     PROMPT_INJECTION_HEURISTICS_MAX_THREADS,
 )
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
+from litellm.integrations.lens.policy import lens_calls_owned_by
 from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_injection_detection_default_pt,
 )
@@ -254,17 +254,17 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             and self.llm_router is not None
         ):
             # make a call to the llm api
-            response: Final = await self.llm_router.acompletion(
-                model=self.prompt_injection_params.llm_api_name,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": prompt_injection_system_prompt,
-                    },
-                    {"role": "user", "content": formatted_prompt},
-                ],
-                metadata={LENS_LOGGING_POLICY_PARAM: lens_policy_for_auth(user_api_key_dict)},
-            )
+            with lens_calls_owned_by(user_api_key_dict):
+                response: Final = await self.llm_router.acompletion(
+                    model=self.prompt_injection_params.llm_api_name,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": prompt_injection_system_prompt,
+                        },
+                        {"role": "user", "content": formatted_prompt},
+                    ],
+                )
 
             self.print_verbose(f"Received LLM Moderation response: {response}")
             self.print_verbose(f"llm_api_fail_call_string: {self.prompt_injection_params.llm_api_fail_call_string}")

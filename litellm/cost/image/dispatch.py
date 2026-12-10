@@ -7,8 +7,8 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.cost.shared.constants import IMAGE_CALL_TYPES
-from litellm.cost.shared.image_pricing import default_image_cost_calculator
-from litellm.cost.shared.image_token_cost import ImageTokenCostReporter
+from litellm.cost.shared.image_pricing import default_image_cost_calculator, prices_image_units
+from litellm.cost.shared.image_token_cost import ImageTokenCostReporter, prices_tokens
 from litellm.cost.shared.rate_keys import deployment_pricing
 from litellm.types.utils import CallTypes, ImageResponse, ModelInfo
 
@@ -26,6 +26,38 @@ def _deployment_prices_images_without_an_output_price(
     return pricing is not None and (
         "input_cost_per_pixel" in pricing or ("input_cost_per_image" in pricing and output_prices.isdisjoint(pricing))
     )
+
+
+def _deployment_prices_image_from_usage(pricing: ModelInfo | None, image_response: ImageResponse) -> bool:
+    return (
+        pricing is not None
+        and image_response.usage is not None
+        and prices_tokens(pricing)
+        and not prices_image_units(pricing)
+    )
+
+
+def _openai_image_cost_from_usage(
+    model: str,
+    image_response: ImageResponse,
+    custom_llm_provider: str,
+    pricing: ModelInfo | None,
+    report_token_cost: ImageTokenCostReporter | None,
+) -> float | None:
+    from litellm.cost.image.providers.openai import cost_calculator as openai_gpt_image_cost_calculator
+
+    bill_usage: Final = partial(
+        openai_gpt_image_cost_calculator,
+        model=model,
+        image_response=image_response,
+        custom_llm_provider=custom_llm_provider,
+        model_info=pricing,
+    )
+    if "gpt-image" in model.lower() or (
+        _deployment_prices_image_from_usage(pricing, image_response) and bill_usage() > 0
+    ):
+        return bill_usage(report_token_cost=report_token_cost)
+    return None
 
 
 _IMAGE_SIZE_PATTERN: Final = re.compile(r"\d+(?:x|-x-|\*)\d+")
@@ -264,21 +296,11 @@ class CostCalculatorUtils:
             custom_llm_provider == litellm.LlmProviders.OPENAI.value
             or custom_llm_provider == litellm.LlmProviders.AZURE.value
         ):
-            # gpt-image models use token-based pricing.
-            model_lower: Final = model.lower()
-            if "gpt-image" in model_lower:
-                from litellm.cost.image.providers.openai import (
-                    cost_calculator as openai_gpt_image_cost_calculator,
-                )
-
-                return openai_gpt_image_cost_calculator(
-                    model=model,
-                    image_response=completion_response,
-                    custom_llm_provider=custom_llm_provider,
-                    model_info=pricing,
-                    report_token_cost=report_token_cost,
-                )
-            # Fall through to default for DALL-E models
+            usage_cost: Final = _openai_image_cost_from_usage(
+                model, completion_response, custom_llm_provider, pricing, report_token_cost
+            )
+            if usage_cost is not None:
+                return usage_cost
             return default_image_cost_calculator(
                 model=model,
                 quality=resolved_quality,

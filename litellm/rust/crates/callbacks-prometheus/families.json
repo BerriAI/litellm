@@ -20,6 +20,7 @@
         "user_agent",
         "model_id",
         "api_provider",
+        "service_tier",
         "org_id",
         "org_alias"
       ]
@@ -744,6 +745,7 @@
         "error_type",
         "hook_type"
       ],
+      "fixed_labels": true,
       "buckets": [
         0.005,
         0.01,
@@ -772,7 +774,8 @@
         "guardrail_name",
         "error_type",
         "hook_type"
-      ]
+      ],
+      "fixed_labels": true
     },
     {
       "declared": "litellm_guardrail_requests_total",
@@ -782,7 +785,8 @@
         "guardrail_name",
         "status",
         "hook_type"
-      ]
+      ],
+      "fixed_labels": true
     },
     {
       "declared": "litellm_provider_remaining_budget_metric",
@@ -790,7 +794,8 @@
       "kind": "gauge",
       "labelnames": [
         "api_provider"
-      ]
+      ],
+      "fixed_labels": true
     },
     {
       "declared": "litellm_deployment_state",
@@ -1019,7 +1024,8 @@
       "kind": "counter",
       "labelnames": [
         "callback_name"
-      ]
+      ],
+      "fixed_labels": true
     },
     {
       "declared": "litellm_llm_api_failed_requests_metric",
@@ -1186,7 +1192,8 @@
         "user",
         "user_email",
         "api_key_alias"
-      ]
+      ],
+      "fixed_labels": true
     },
     {
       "declared": "litellm_managed_file_size_bytes",
@@ -1198,7 +1205,8 @@
         "model",
         "api_provider",
         "user"
-      ]
+      ],
+      "fixed_labels": true
     },
     {
       "declared": "litellm_managed_batch_duration_seconds",
@@ -1208,6 +1216,7 @@
         "model",
         "api_provider"
       ],
+      "fixed_labels": true,
       "buckets": [
         60.0,
         120.0,
@@ -1233,7 +1242,8 @@
         "user",
         "user_email",
         "api_key_alias"
-      ]
+      ],
+      "fixed_labels": true
     },
     {
       "declared": "litellm_managed_file_deleted_total",
@@ -1241,7 +1251,8 @@
       "kind": "counter",
       "labelnames": [
         "result"
-      ]
+      ],
+      "fixed_labels": true
     },
     {
       "declared": "litellm_check_batch_cost_jobs_polled",
@@ -1256,7 +1267,8 @@
       "labelnames": [
         "model",
         "api_provider"
-      ]
+      ],
+      "fixed_labels": true
     },
     {
       "declared": "litellm_check_batch_cost_errors_total",
@@ -1264,7 +1276,8 @@
       "kind": "counter",
       "labelnames": [
         "error_type"
-      ]
+      ],
+      "fixed_labels": true
     },
     {
       "declared": "litellm_check_batch_cost_last_run_timestamp",
@@ -1422,6 +1435,7 @@
       "user_agent",
       "model_id",
       "api_provider",
+      "service_tier",
       "org_id",
       "org_alias"
     ],
@@ -1940,6 +1954,7 @@
     "litellm_callback_logging_failures_metric": [
       "callback_name"
     ],
+    "litellm_in_flight_requests": [],
     "litellm_managed_batch_created_total": [
       "model",
       "api_provider",
@@ -1987,5 +2002,53 @@
       "user",
       "end_user"
     ]
-  }
+  },
+  "valid_labels": [
+    "api_base",
+    "api_key_alias",
+    "api_provider",
+    "callback_name",
+    "client_ip",
+    "customer_org_alias",
+    "customer_org_id",
+    "end_user",
+    "error_type",
+    "exception_class",
+    "exception_status",
+    "fallback_model",
+    "file_type",
+    "guardrail_name",
+    "hashed_api_key",
+    "hook_type",
+    "input_sequence_length",
+    "litellm_model_name",
+    "mcp_server_name",
+    "mcp_tool_name",
+    "model",
+    "model_group",
+    "model_id",
+    "org_alias",
+    "org_id",
+    "priority",
+    "project_alias",
+    "project_id",
+    "purpose",
+    "rate_limit_category",
+    "rate_limit_type",
+    "reason",
+    "requested_model",
+    "result",
+    "route",
+    "service_tier",
+    "status",
+    "status_code",
+    "stream",
+    "tag",
+    "team",
+    "team_alias",
+    "user",
+    "user_agent",
+    "user_alias",
+    "user_email"
+  ]
 }
