@@ -1,11 +1,13 @@
 import json
 import math
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import date
+from itertools import accumulate
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal
@@ -89,34 +91,43 @@ def _config(directory: Path, flag: bool | None) -> Path:
     return path
 
 
+def _configure_one_worker(gateway: Gateway) -> frozenset[int]:
+    with httpx.Client(
+        base_url=str(gateway.client.base_url),
+        timeout=15,
+        trust_env=False,
+        limits=httpx.Limits(max_connections=1),
+    ) as client:
+        pinned: Final = replace(gateway, client=client)
+        before: Final = pinned.request("GET", "/health/integration-readiness")
+        assert before.status_code == 200, before.text
+        response: Final = pinned.request("PUT", "/lens/collection", {"mode": "everyone"})
+        assert response.status_code == 200, response.text
+        assert _JSON_OBJECT.validate_json(response.content)["mode"] == "everyone", response.text
+        after: Final = pinned.request("GET", "/health/integration-readiness")
+        assert after.status_code == 200, after.text
+    pid: Final = before.headers["x-integration-worker-pid"]
+    return frozenset((int(pid),)) if pid == after.headers["x-integration-worker-pid"] else frozenset()
+
+
+def _configuration_attempts(gateway: Gateway) -> Iterator[frozenset[int]]:
+    deadline: Final = time.monotonic() + graceful_stop_seconds()
+    while True:
+        yield _configure_one_worker(gateway)
+        assert time.monotonic() < deadline, "Lens collection did not reach every proxy worker"
+        time.sleep(0.1)
+
+
 def _configure_lens_workers(proxy: OwnedProxy) -> None:
-    configured: Final[set[int]] = set()  # mutable-ok: accumulates successful configuration calls by worker
-
-    def configure_worker() -> frozenset[int]:
-        with httpx.Client(
-            base_url=str(proxy.gateway.client.base_url),
-            timeout=15,
-            trust_env=False,
-            limits=httpx.Limits(max_connections=1),
-        ) as client:
-            gateway: Final = replace(proxy.gateway, client=client)
-            before: Final = gateway.request("GET", "/health/integration-readiness")
-            assert before.status_code == 200, before.text
-            response: Final = gateway.request("PUT", "/lens/collection", {"mode": "everyone"})
-            assert response.status_code == 200, response.text
-            assert _JSON_OBJECT.validate_json(response.content)["mode"] == "everyone", response.text
-            after: Final = gateway.request("GET", "/health/integration-readiness")
-            assert after.status_code == 200, after.text
-            pid: Final = before.headers["x-integration-worker-pid"]
-            if pid == after.headers["x-integration-worker-pid"]:
-                configured.add(int(pid))
-        return frozenset(configured)
-
     def all_workers_configured(pids: frozenset[int]) -> bool:
         active: Final = proxy.worker_pids()
         return len(active) == proxy.gateway.workers and active <= pids
 
-    eventually(configure_worker, all_workers_configured, seconds=graceful_stop_seconds())
+    next(
+        pids
+        for pids in accumulate(_configuration_attempts(proxy.gateway), frozenset[int].union)
+        if all_workers_configured(pids)
+    )
 
 
 @pytest.fixture(scope="module")
