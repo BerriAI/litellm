@@ -80,8 +80,9 @@ async def model_selected_teams(
     sent, as `claimed_team` and `db_team_fallback` in gateway-auth-core do: the token's plural team claim, or
     under `fallback_to_db_teams` the user's own teams for a token that names no team. Empty when the token
     names its team whatever the model: a singular team claim, `team_id_default`, a team alias, or an object
-    id that RBAC does not read as the user's."""
-    if not auth.jwt_claims or auth.agent_id is not None:
+    id that RBAC does not read as the user's. Empty too for a JWT that maps to a virtual key, which acts as
+    that key."""
+    if not auth.jwt_claims or auth.token is not None or auth.agent_id is not None:
         return ()
     mapped: Final = claims(auth.jwt_claims, litellm_jwtauth)
     names_rbac_team: Final = bool(mapped.object_id) and (

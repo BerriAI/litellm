@@ -469,6 +469,10 @@ async def test_model_selected_teams_are_the_ones_auth_picks_between_by_model(
     "auth",
     [
         pytest.param(UserAPIKeyAuth(user_id="u", team_id="a"), id="virtual_key"),
+        pytest.param(
+            UserAPIKeyAuth(token="mapped-key-hash", user_id="u", team_id="a", jwt_claims={"sub": "u"}),
+            id="jwt_mapped_to_a_virtual_key",
+        ),
         pytest.param(UserAPIKeyAuth(user_id="u", team_id="a", jwt_claims={"sub": "u"}, agent_id="agent"), id="agent"),
         pytest.param(UserAPIKeyAuth(user_id="u", team_id="c", jwt_claims={"sub": "u"}), id="team_outside_the_users"),
         pytest.param(UserAPIKeyAuth(user_id="u", jwt_claims={"sub": "u"}), id="no_team"),
