@@ -617,34 +617,59 @@ def test_responses_websocket_bills_completed_svg_authoring(
 @pytest.mark.parametrize("websocket", [False, True])
 @pytest.mark.parametrize("custom_author_rates", [False, True])
 @pytest.mark.parametrize("routing_prefix", ["", "responses/"], ids=["bare", "responses-prefix"])
+@pytest.mark.parametrize(
+    ("provider_prefix", "reported_prefix", "unpriced_sibling"),
+    [
+        ("openai/", "", False),
+        ("", "", False),
+        ("openai/", "openai/responses/", False),
+        ("openai/", "responses/", False),
+        ("openai/", "", True),
+    ],
+    ids=["provider", "explicit-provider", "provider-prefixed-usage", "routing-prefixed-usage", "unpriced-sibling"],
+)
 def test_responses_svg_author_uses_deployment_rates_before_list_price(
-    local_model_cost_map: None, websocket: bool, custom_author_rates: bool, routing_prefix: str
+    local_model_cost_map: None,
+    websocket: bool,
+    custom_author_rates: bool,
+    routing_prefix: str,
+    provider_prefix: str,
+    reported_prefix: str,
+    unpriced_sibling: bool,
 ) -> None:
     author: Final = "gpt-6-luna"
     author_group: Final = "svg-author"
     model_info: Final = litellm.get_model_info(author, custom_llm_provider="openai")
-    router: Final = litellm.Router(
-        model_list=[
-            {
-                "model_name": author_group,
-                "litellm_params": {"model": f"openai/{routing_prefix}{author}"},
-                "model_info": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.003}
-                if custom_author_rates
-                else {},
-            }
-        ]
-    )
+    deployments: Final = [
+        {
+            "model_name": author_group,
+            "litellm_params": {
+                "model": f"{provider_prefix}{routing_prefix}{author}",
+                **({"custom_llm_provider": "openai"} if not provider_prefix else {}),
+            },
+            "model_info": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.003} if custom_author_rates else {},
+        }
+    ]
+    if unpriced_sibling:
+        deployments.append({"model_name": "svg-author-unpriced", "litellm_params": {"model": f"openai/{author}"}})
+    router: Final = litellm.Router(model_list=deployments)
     output: Final = {
         "type": "image_generation_call",
         "id": "ig_1",
         "status": "completed",
-        "svg_usage": {"input_tokens": 5, "output_tokens": 7, "reasoning_tokens": 3, "model": author},
+        "svg_usage": {
+            "input_tokens": 5,
+            "output_tokens": 7,
+            "reasoning_tokens": 3,
+            "model": f"{reported_prefix}{author}",
+        },
     }
+    requested_author: Final = author if unpriced_sibling else author_group
     payload: Final = {
         "id": "resp_svg_author_rates",
         "created_at": 1754900000,
         "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14},
-        "tools": [{"type": "image_generation", "output_format": "svg", "svg": {"model": author_group}}],
+        "tools": [{"type": "image_generation", "output_format": "svg", "svg": {"model": requested_author}}],
     }
 
     def cost(items: list[dict[str, object]]) -> float:
@@ -662,7 +687,7 @@ def test_responses_svg_author_uses_deployment_rates_before_list_price(
 
     expected: Final = (
         7 * 0.003
-        if custom_author_rates
+        if custom_author_rates and not unpriced_sibling
         else 5 * (model_info.get("input_cost_per_token") or 0) + 7 * (model_info.get("output_cost_per_token") or 0)
     )
     assert cost([output]) - cost([]) == pytest.approx(expected)
@@ -1194,16 +1219,18 @@ def _register_priced_deployment(
             {
                 "model_name": "priced-deployment",
                 "litellm_params": {"model": model, "api_key": "k", "vertex_project": "p", "vertex_location": "global"},
-                "model_info": {**token_rates, **search_rates, **({} if deployment_id is None else {"id": deployment_id})},
+                "model_info": {
+                    **token_rates,
+                    **search_rates,
+                    **({} if deployment_id is None else {"id": deployment_id}),
+                },
             }
         ]
     )
     return router.model_list[0]["model_info"]["id"]
 
 
-def _claude_chat_response(
-    web_search_requests: int, model: str = "claude-sonnet-5-5"
-) -> tuple[object, Usage | None]:
+def _claude_chat_response(web_search_requests: int, model: str = "claude-sonnet-5-5") -> tuple[object, Usage | None]:
     usage: Final = Usage(
         prompt_tokens=1840,
         completion_tokens=412,

@@ -81,17 +81,21 @@ def _unanimous_deployment_rates(
     }
 
 
+def _svg_author_model_name(model: str, provider: str) -> str:
+    return model.removeprefix(f"{provider}/").removeprefix("responses/")
+
+
 def _deployment_serves_svg_author(deployment: Mapping[str, object], reported_model: str, provider: str) -> bool:
     params: Final = deployment.get("litellm_params")
     model: Final = _output_item_field(params, "model")
     explicit_provider: Final = _output_item_field(params, "custom_llm_provider")
     if not isinstance(model, str) or (explicit_provider is not None and explicit_provider != provider):
         return False
-    prefix, slash, upstream_model = model.partition("/")
-    if slash and prefix != provider:
+    prefix, slash, _ = model.partition("/")
+    if slash and prefix != provider and not (prefix == "responses" and explicit_provider == provider):
         return False
-    author: Final = upstream_model.removeprefix("responses/") if slash else model
-    reported: Final = reported_model.removeprefix(f"{provider}/")
+    author: Final = _svg_author_model_name(model, provider)
+    reported: Final = _svg_author_model_name(reported_model, provider)
     return re.fullmatch(rf"{re.escape(author)}(-\d{{4}}-\d{{2}}-\d{{2}})?", reported) is not None
 
 
@@ -111,7 +115,7 @@ def _svg_author_deployment_rates(
 def _svg_author_list_costs(svg_usage: ImageSVGUsage, provider: str) -> tuple[float, float]:
     try:
         return generic_cost_per_token(
-            model=svg_usage.model,
+            model=_svg_author_model_name(svg_usage.model, provider),
             usage=Usage(
                 prompt_tokens=svg_usage.input_tokens,
                 completion_tokens=svg_usage.output_tokens,
