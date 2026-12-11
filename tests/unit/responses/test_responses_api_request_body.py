@@ -1176,6 +1176,197 @@ async def test_positional_points_address_the_input_item_the_caller_indexed(instr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["string", "block", "client", "last"])
+async def test_deferred_one_hour_point_promotes_only_an_earlier_injected_position(case: str) -> None:
+    one_hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    short: Final = {"type": "ephemeral", "ttl": "5m"}
+    block: Final = {"type": "input_text", "text": "Remember OK."}
+    first: Final = (
+        "Remember OK."
+        if case in ("string", "last")
+        else [{**block, "cache_control": short} if case == "client" else block]
+    )
+    body: Final = await _bridged_body(
+        AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200)),
+        points=[{"location": "message", "index": -1 if case == "last" else 0}, {**_USER_POINT, "control": one_hour}],
+        input=[
+            {"role": "user", "content": first},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "Reply only with OK."},
+        ],
+    )
+
+    assert [message["content"] for message in body["messages"]] == [
+        [{"type": "text", "text": "Remember OK.", "cache_control": short if case == "client" else one_hour}],
+        [{"type": "text", "text": "OK"}],
+        [
+            {
+                "type": "text",
+                "text": "Reply only with OK.",
+                "cache_control": {"type": "ephemeral"} if case in ("last", "client") else one_hour,
+            }
+        ],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_converse_tool_result_inherits_ttl_from_the_reminder_moved_after_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    bedrock: Final = respx_mock.post(host="bedrock-runtime.us-east-1.amazonaws.com").respond(
+        200,
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "OK"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 5, "outputTokens": 1, "totalTokens": 6},
+        },
+    )
+    one_hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    await litellm.aresponses(
+        model="bedrock/converse/us.anthropic.claude-sonnet-4-6",
+        aws_region_name="us-east-1",
+        aws_access_key_id="<API_KEY>",
+        aws_secret_access_key="<API_SECRET>",
+        cache_control_injection_points=[_SYSTEM_POINT, {"location": "message", "role": "tool"}, _USER_POINT],
+        input=[
+            {"role": "user", "content": "Check the weather."},
+            {"type": "function_call", "call_id": "call_weather", "name": "weather", "arguments": "{}"},
+            {
+                "role": "system",
+                "content": [{"type": "input_text", "text": "Be concise.", "cache_control": one_hour}],
+            },
+            {"type": "function_call_output", "call_id": "call_weather", "output": "Sunny."},
+            {"role": "user", "content": "Reply only with OK."},
+        ],
+        tools=[{"type": "function", "name": "weather", "parameters": {"type": "object", "properties": {}}}],
+    )
+
+    body: Final = json.loads(bedrock.calls.last.request.content)
+    assert [
+        (list(message["content"][0]), [block["cachePoint"] for block in message["content"] if "cachePoint" in block])
+        for message in body["messages"]
+    ] == [
+        (["text"], [{"type": "default", "ttl": "1h"}]),
+        (["toolUse"], []),
+        (["toolResult"], [{"type": "default", "ttl": "1h"}, {"type": "default", "ttl": "1h"}, {"type": "default"}]),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["system", "developer"])
+async def test_tool_role_point_inherits_ttl_from_the_reminder_between_tool_outputs(role: str) -> None:
+    one_hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    body: Final = await _bridged_body(
+        AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200)),
+        points=[{"location": "message", "role": "tool"}],
+        input=[
+            {"role": "user", "content": "Check the weather."},
+            {"type": "function_call", "call_id": "call_first", "name": "weather", "arguments": "{}"},
+            {"type": "function_call", "call_id": "call_second", "name": "weather", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_first", "output": "Sunny."},
+            {"role": role, "content": [{"type": "input_text", "text": "Be concise.", "cache_control": one_hour}]},
+            {"type": "function_call_output", "call_id": "call_second", "output": "Rain."},
+            {"role": "user", "content": "Reply only with OK."},
+        ],
+        instructions=None,
+    )
+
+    assert [(part["type"], part.get("cache_control")) for part in body["messages"][2]["content"]] == [
+        ("tool_result", one_hour),
+        ("tool_result", one_hour),
+        ("text", None),
+        ("text", one_hour),
+        ("text", None),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["input_text", "output_text"])
+async def test_positional_point_on_system_reminder_inherits_later_user_ttl(content_type):
+    one_hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    mock_post: Final = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
+    body: Final = await _bridged_body(
+        mock_post,
+        points=[{"location": "message", "index": 1}],
+        input=[
+            {"role": "user", "content": "Read the reminder."},
+            {"role": "system", "content": [{"type": content_type, "text": "Reply briefly."}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "Say OK.", "cache_control": one_hour}]},
+        ],
+        instructions=None,
+    )
+
+    assert [part for message in body["messages"] for part in message["content"] if "cache_control" in part] == [
+        {"type": "text", "text": "Reply briefly.", "cache_control": one_hour},
+        {"type": "text", "text": "Say OK.", "cache_control": one_hour},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_positional_point_inherits_the_ttl_of_a_later_input_image_the_bridge_keeps():
+    one_hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    mock_post: Final = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
+    body: Final = await _bridged_body(
+        mock_post,
+        points=[{"location": "message", "index": 0}],
+        input=[
+            {"role": "user", "content": "Read the picture."},
+            {"role": "assistant", "content": "Send it."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Here."},
+                    {
+                        "type": "input_image",
+                        "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                        "cache_control": one_hour,
+                    },
+                ],
+            },
+        ],
+        instructions=None,
+    )
+
+    assert [
+        part["cache_control"] for message in body["messages"] for part in message["content"] if "cache_control" in part
+    ] == [one_hour, one_hour]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index", [0, 1])
+async def test_positional_point_inherits_a_later_tool_output_ttl_but_not_an_earlier_one(index):
+    one_hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    mock_post: Final = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
+    body: Final = await _bridged_body(
+        mock_post,
+        points=[{"location": "message", "index": index}],
+        input=[
+            {"role": "user", "content": "Check the weather."},
+            {
+                "type": "function_call",
+                "call_id": "call_weather",
+                "name": "weather",
+                "arguments": "{}",
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_weather",
+                "output": "Sunny.",
+                "cache_control": one_hour,
+            },
+            {"role": "user", "content": "What should I wear?"},
+        ],
+    )
+    first: Final = body["messages"][0]["content"][0]
+    result, last = body["messages"][2]["content"]
+    assert result["type"] == "tool_result"
+    assert result["cache_control"] == one_hour
+    assert first.get("cache_control") == (one_hour if index == 0 else None)
+    assert last.get("cache_control") == ({"type": "ephemeral"} if index == 1 else None)
+
+
+@pytest.mark.asyncio
 async def test_out_of_bounds_positional_points_are_not_revived_by_a_longer_list():
     """An ordinal addresses the list in front of the pass that reads it.
 

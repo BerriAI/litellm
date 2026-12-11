@@ -30,7 +30,7 @@ prompt cache readable across turns. Messages are handled in OpenAI format; the
 Anthropic wire shape is built later by ``anthropic_messages_pt``.
 """
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import accumulate, chain, dropwhile, groupby, takewhile
 from operator import itemgetter
 from types import MappingProxyType
@@ -229,19 +229,25 @@ def _in_tool_result_segment(message: object) -> bool:
     return _kind(message) in _TOOL_RESULT_SEGMENT_KINDS
 
 
-def _tool_results_first(segment: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+def _tool_results_first(
+    segment: Sequence[AllMessageValues],
+    render_systems: Callable[[Sequence[AllMessageValues]], Sequence[AllMessageValues]],
+) -> tuple[AllMessageValues, ...]:
     reminders: Final = tuple(message for message in segment if is_system_message(message))
-    return (*(message for message in segment if not is_system_message(message)), *_converted_user_turns(reminders))
+    return (*(message for message in segment if not is_system_message(message)), *render_systems(reminders))
 
 
-def _converted_for_unflagged_model(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+def _converted_for_unflagged_model(
+    messages: Sequence[AllMessageValues],
+    render_systems: Callable[[Sequence[AllMessageValues]], Sequence[AllMessageValues]] = _converted_user_turns,
+) -> tuple[AllMessageValues, ...]:
     """Convert every system message to a user turn in place.
 
     System messages mixed into one tool call turn's results are emitted after the last of those
     results: every ``tool_result`` block has to open the merged user turn.
     """
     segments: Final = (tuple(group) for _, group in groupby(messages, key=_in_tool_result_segment))
-    return tuple(chain.from_iterable(map(_tool_results_first, segments)))
+    return tuple(chain.from_iterable(_tool_results_first(segment, render_systems) for segment in segments))
 
 
 def _user_type_blocks(messages: Sequence[AllMessageValues]) -> tuple[tuple[bool, tuple[int, ...]], ...]:
@@ -370,36 +376,38 @@ def _answered_ids_by_index(messages: Sequence[object]) -> Mapping[int, frozenset
     )
 
 
-def _unresolved_tool_search_id(tool_call: object, message: object) -> str | None:
+def _tool_search_id(tool_call: object) -> str | None:
     tool_id: Final = message_field(tool_call, "id")
     tool_name: Final = message_field(message_field(tool_call, "function"), "name")
     if not isinstance(tool_id, str) or not isinstance(tool_name, str):
         return None
     if not is_anthropic_tool_search_use(tool_id, tool_name):
         return None
+    return tool_id
+
+
+def _server_result_id(result: object) -> object:
+    result_id: Final = message_field(result, "tool_use_id")
+    return result_id if isinstance(result, dict) else None
+
+
+def _server_result_ids(message: object) -> frozenset[str]:
     provider_fields: Final = message_field(message, "provider_specific_fields")
-    server_result: Final = find_anthropic_server_tool_result(
-        tool_id,
+    results: Final = chain(
         parts_of(message_field(provider_fields, "web_search_results")),
         parts_of(message_field(provider_fields, "tool_results")),
     )
-    return tool_id if server_result is None else None
-
-
-def _unresolved_tool_search_ids(message: object) -> tuple[str, ...]:
-    return tuple(
-        tool_id
-        for tool_call in parts_of(message_field(message, "tool_calls"))
-        if (tool_id := _unresolved_tool_search_id(tool_call, message)) is not None
-    )
+    return frozenset(result_id for result in results if isinstance(result_id := _server_result_id(result), str))
 
 
 def _tool_calls_render(message: object, answered: frozenset[str]) -> bool:
     tool_calls: Final = parts_of(message_field(message, "tool_calls"))
-    search_ids: Final = _unresolved_tool_search_ids(message)
-    if len(search_ids) < len(tool_calls):
+    search_ids: Final = tuple(
+        tool_id for tool_call in tool_calls if (tool_id := _tool_search_id(tool_call)) is not None
+    )
+    if len(search_ids) < len(tool_calls) or not answered.isdisjoint(search_ids):
         return True
-    return bool(search_ids) and not answered.isdisjoint(search_ids)
+    return bool(search_ids) and not _server_result_ids(message).isdisjoint(search_ids)
 
 
 def _assistant_renders(message: object, answered: frozenset[str]) -> bool:
@@ -505,7 +513,11 @@ def _runs_by_anchor(
     )
 
 
-def _placed_for_flagged_model(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+def _placed_for_flagged_model(
+    messages: Sequence[AllMessageValues],
+    render_systems: Callable[[Sequence[AllMessageValues]], Sequence[AllMessageValues]] = _converted_user_turns,
+    merge_systems: Callable[[Sequence[AllMessageValues]], Sequence[AllMessageValues]] = _merged_system_message,
+) -> tuple[AllMessageValues, ...]:
     """Keep system messages as ``role: "system"`` at a placement Anthropic accepts.
 
     A run already sitting after a user-type message stays with that user turn. A
@@ -529,8 +541,8 @@ def _placed_for_flagged_model(messages: Sequence[AllMessageValues]) -> tuple[All
     def anchored_to(block_index: int) -> tuple[AllMessageValues, ...]:
         return tuple(chain.from_iterable(map(messages_of, runs_by_anchor.get(block_index, ()))))
 
-    def converted_after(message_index: int) -> tuple[ChatCompletionUserMessage, ...]:
-        return _converted_user_turns(messages_of(converted_run_after.get(message_index, ())))
+    def converted_after(message_index: int) -> Sequence[AllMessageValues]:
+        return render_systems(messages_of(converted_run_after.get(message_index, ())))
 
     def emit(block_index: int) -> Iterator[AllMessageValues]:
         is_user, indices = blocks[block_index]
@@ -538,7 +550,7 @@ def _placed_for_flagged_model(messages: Sequence[AllMessageValues]) -> tuple[All
             yield messages[index]
             yield from converted_after(index)
         if is_user:
-            yield from _merged_system_message(anchored_to(block_index))
+            yield from merge_systems(anchored_to(block_index))
 
     return tuple(chain.from_iterable(emit(block_index) for block_index in range(len(blocks))))
 
@@ -554,3 +566,21 @@ def place_mid_conversation_system(
     if supports_mid_conversation_system:
         return _placed_for_flagged_model(messages)
     return _converted_for_unflagged_model(messages)
+
+
+def anthropic_cache_message_order(
+    messages: Sequence[AllMessageValues], *, supports_mid_conversation_system: bool
+) -> tuple[AllMessageValues, ...]:
+    leading, rest = split_leading_system_run(messages)
+    if not any(map(is_system_message, rest)):
+        return tuple(messages)
+
+    def retained_systems(run: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+        return tuple(message for message in run if _text_parts(message))
+
+    placed: Final = (
+        _placed_for_flagged_model(rest, retained_systems, retained_systems)
+        if supports_mid_conversation_system
+        else _converted_for_unflagged_model(rest, retained_systems)
+    )
+    return (*leading, *placed)
