@@ -24,6 +24,9 @@ from litellm.litellm_core_utils.exception_mapping_utils import with_deployment_d
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import ANTHROPIC_ERROR_STATUS_CODE_MAP
+from litellm.llms.anthropic.messages.native.detached_stream_reader import (
+    DetachedAwareUpstreamReader,
+)
 from litellm.llms.anthropic.messages.native.utils import (
     INCOMPLETE_STREAM_ERROR_MESSAGE,
     MESSAGE_DELTA_OPTIONAL_KEYS,
@@ -878,28 +881,31 @@ class BaseAnthropicMessagesStreamingIterator:
 
         collected_chunks: Final[list[bytes]] = []  # mutable-ok: SSE billing buffer appended to across the drain
         saw_terminal_event = False  # rebind-ok: accumulates across the upstream loop
-        draining_detached = False  # rebind-ok: set once this pump claims a detached-drain slot
         over_drain_cap = False  # rebind-ok: set when no detached-drain slot is free
+        upstream_reads: Final = DetachedAwareUpstreamReader(
+            completion_stream, client_detached, _try_claim_detached_drain_slot
+        )
         try:
             with drain_deadline:
-                async for chunk in completion_stream:
+                while True:
+                    chunk = await upstream_reads.next_chunk()
+                    if chunk is None:
+                        over_drain_cap = upstream_reads.drain_cap_hit
+                        break
                     if self.completion_start_time is None:
                         self.completion_start_time = datetime.now()
                     saw_terminal_event = saw_terminal_event or _is_terminal_stream_chunk(chunk)
                     encoded_chunk = self._convert_chunk_to_sse_format(chunk)
                     collected_chunks.append(encoded_chunk)
-                    if not client_detached.is_set():
-                        if not await self._enqueue_for_client(queue, client_detached, encoded_chunk):
-                            _start_detached_drain_deadline(drain_deadline)
-                        continue
-                    if not draining_detached:
-                        if not _try_claim_detached_drain_slot():
-                            over_drain_cap = True
-                            break
-                        draining_detached = True
+                    if not client_detached.is_set() and not await self._enqueue_for_client(
+                        queue, client_detached, encoded_chunk
+                    ):
+                        _start_detached_drain_deadline(drain_deadline)
         except Exception as exc:  # noqa: BLE001  # upstream errors are handled/forwarded by _handle_pump_upstream_error
             await self._handle_pump_upstream_error(queue, client_detached, collected_chunks, exc)
             return
+        finally:
+            await upstream_reads.aclose()
 
         if over_drain_cap or drain_deadline.cancelled_caught:
             verbose_proxy_logger.warning(
