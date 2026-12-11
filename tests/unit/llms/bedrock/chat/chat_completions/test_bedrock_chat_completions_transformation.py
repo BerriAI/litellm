@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from collections.abc import Mapping
 from typing import Final
 
 import httpx
@@ -27,6 +28,7 @@ from litellm.llms.bedrock.common_utils import (
     get_bedrock_chat_config,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.types.llms.openai import AllMessageValues
 
 APPLICATION_INFERENCE_PROFILE_ARN = "arn:aws:bedrock:us-west-2:123412341234:application-inference-profile/a1b2c3"
 
@@ -299,7 +301,7 @@ EXPLICIT_BREAKPOINT: Final = {"mode": "explicit"}
 PROMPT_CACHE_OPTIONS: Final = {"mode": "explicit", "ttl": "30m"}
 
 
-def _messages_with_a_marked_prefix(breakpoint):
+def _messages_with_a_marked_prefix(breakpoint: Mapping[str, str]) -> list[AllMessageValues]:
     return [
         {
             "role": "user",
@@ -311,7 +313,13 @@ def _messages_with_a_marked_prefix(breakpoint):
     ]
 
 
-async def _transformed_body(model, messages, litellm_params, is_async, optional_params=None):
+async def _transformed_body(
+    model: str,
+    messages: list[AllMessageValues],
+    litellm_params: dict[str, object],
+    is_async: bool,
+    optional_params: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     cfg: Final = AmazonBedrockRuntimeChatCompletionsConfig()
     request: Final = {
         "model": model,
@@ -408,9 +416,7 @@ async def test_native_chat_reads_breakpoint_support_from_the_catalog_for_any_mod
     local_cost_map, supported, is_async
 ):
     model: Final = "vendor.native-model-v1:0"
-    litellm.register_model(
-        {model: {"litellm_provider": "bedrock", "supports_prompt_cache_breakpoint": supported}}
-    )
+    litellm.register_model({model: {"litellm_provider": "bedrock", "supports_prompt_cache_breakpoint": supported}})
 
     body: Final = await _transformed_body(
         model, _messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT), {"drop_params": True}, is_async
