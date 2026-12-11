@@ -3,13 +3,14 @@ import inspect
 import json
 import os
 import ssl
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 import redis
 import redis.asyncio as async_redis
@@ -3428,7 +3429,7 @@ def _url_with_credentials(username: str) -> str:
 
 
 @pytest.fixture
-def password_read_every_connection(monkeypatch):
+def password_read_every_connection() -> Iterator[None]:
     """Password refresh with no reuse window, so each read of the provider reaches the secret."""
     litellm._redis._refreshing_password_provider.cache_clear()
     with patch.dict(os.environ, {"REDIS_PASSWORD_REFRESH_SECONDS": "0"}):
@@ -3833,7 +3834,12 @@ class _RotatingSecretManager(CustomSecretManager):
         self.is_down = False
         self.reads = 0
 
-    def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+    def sync_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict[str, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
         if secret_name != "CACHE_PASSWORD":
             return None
         self.reads += 1
@@ -3841,12 +3847,17 @@ class _RotatingSecretManager(CustomSecretManager):
             raise RuntimeError("secret manager is down")
         return self.value
 
-    async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+    async def async_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
         return self.sync_read_secret(secret_name)
 
 
 @pytest.fixture
-def rotating_secret_manager(monkeypatch):
+def rotating_secret_manager(monkeypatch: pytest.MonkeyPatch) -> _RotatingSecretManager:
     manager = _RotatingSecretManager("before-rotation")
     monkeypatch.setattr(litellm, "secret_manager_client", manager)
     monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
@@ -3930,11 +3941,21 @@ class _RecordingSecretManager(CustomSecretManager):
         super().__init__()
         self.reads: Final[list[str]] = []
 
-    def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+    def sync_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict[str, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
         self.reads.append(secret_name)
         return "true"
 
-    async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+    async def async_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
         return self.sync_read_secret(secret_name)
 
 
@@ -3962,12 +3983,22 @@ class _CachingSecretManager(CustomSecretManager):
     def forget_cached_secret(self, secret_name: str) -> None:
         self.cached.pop(secret_name, None)
 
-    def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+    def sync_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict[str, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
         if secret_name != "CACHE_PASSWORD":
             return None
         return self.cached.setdefault(secret_name, self.value)
 
-    async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+    async def async_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
         return self.sync_read_secret(secret_name)
 
 

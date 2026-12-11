@@ -11,6 +11,7 @@ from queue import SimpleQueue
 from typing import Final
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 import respx
 
@@ -536,10 +537,20 @@ def test_secret_manager_would_be_consulted_is_false_without_a_client(monkeypatch
 
 
 class _FailingSecretManager(CustomSecretManager):
-    def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+    def sync_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict[str, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
         raise RuntimeError("secret manager is down")
 
-    async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+    async def async_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
         raise RuntimeError("secret manager is down")
 
 

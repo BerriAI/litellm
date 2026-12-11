@@ -263,7 +263,9 @@ class _Secret:
         return self.value
 
 
-def _refreshing_provider(secret: _Secret, clock: _Clock, username: str | None = None):
+def _refreshing_provider(
+    secret: _Secret, clock: _Clock, username: str | None = None
+) -> RefreshingPasswordCredentialProvider:
     return RefreshingPasswordCredentialProvider(
         secret_name="CACHE_PASSWORD",
         read=secret,
