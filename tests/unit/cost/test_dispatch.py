@@ -7513,8 +7513,9 @@ def _azure_served_model_rows(monkeypatch: pytest.MonkeyPatch) -> Mapping[str, fl
     return rates
 
 
+@pytest.mark.parametrize("route", ["", "gpt5_series/", "o_series/", "responses/"])
 def test_azure_responses_deployment_name_is_priced_from_the_served_model_header(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
     """Azure's Responses API echoes the deployment name as `model`, so a deployment named unlike any cost-map
     row must bill at the rates of the model Azure reports serving, as the same deployment does on chat"""
@@ -7522,7 +7523,7 @@ def test_azure_responses_deployment_name_is_priced_from_the_served_model_header(
 
     cost: Final = response_cost_calculator(
         response_object=_azure_responses_result("team-suffixed-deployment", "served-cost-sol-2026-01-01"),
-        model="azure/team-suffixed-deployment",
+        model=f"azure/{route}team-suffixed-deployment",
         custom_llm_provider="azure",
         call_type="aresponses",
         optional_params={},

@@ -243,6 +243,15 @@ def pricing_provider_for_cost_candidate(
 
 
 _AZURE_SERVED_MODEL_HEADER: Final = "x-ms-served-model"
+_AZURE_DEPLOYMENT_ROUTES: Final = ("responses/", "o_series/", "gpt5_series/")
+
+
+def _azure_deployment_name(requested_model: str) -> str:
+    deployment: Final = requested_model.removeprefix("azure/")
+    return next(
+        (deployment.removeprefix(route) for route in _AZURE_DEPLOYMENT_ROUTES if deployment.startswith(route)),
+        deployment,
+    )
 
 
 def _azure_served_model(
@@ -252,7 +261,8 @@ def _azure_served_model(
     response_model: Final[object] = _get_response_model(completion_response)
     if custom_llm_provider != "azure" or not isinstance(response_model, str) or requested_model is None:
         return None
-    if response_model != requested_model.removeprefix("azure/") or _resolves_to_rates(requested_model, "azure"):
+    deployment: Final = _azure_deployment_name(requested_model)
+    if response_model != deployment or any(_resolves_to_rates(name, "azure") for name in {requested_model, deployment}):
         return None
     hidden_params: Final[object] = getattr(completion_response, "_hidden_params", None)
     headers: Final = _str_keyed(_str_keyed(hidden_params).get("headers"))
