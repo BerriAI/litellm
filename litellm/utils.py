@@ -8357,6 +8357,7 @@ def _look_up_model_info(
                 fedramp_uplift_multiplier=_model_info.get("fedramp_uplift_multiplier", None),
                 regional_endpoint_uplift_multiplier=_model_info.get("regional_endpoint_uplift_multiplier", None),
                 output_cost_per_audio_token=_model_info.get("output_cost_per_audio_token", None),
+                realtime_audio_output_includes_transcript=_model_info.get("realtime_audio_output_includes_transcript"),
                 output_cost_per_character=_model_info.get("output_cost_per_character", None),
                 output_cost_per_reasoning_token=_model_info.get("output_cost_per_reasoning_token", None),
                 output_cost_per_reasoning_token_flex=_model_info.get("output_cost_per_reasoning_token_flex", None),

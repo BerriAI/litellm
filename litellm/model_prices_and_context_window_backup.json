@@ -20885,6 +20885,38 @@
             "/v1/audio/speech"
         ]
     },
+    "dashscope/qwen-audio-3.1-realtime-flash": {
+        "input_cost_per_audio_token": 8.48e-07,
+        "input_cost_per_token": 2.12e-07,
+        "litellm_provider": "dashscope",
+        "mode": "realtime",
+        "output_cost_per_audio_token": 1.696e-06,
+        "output_cost_per_token": 6.36e-07,
+        "realtime_audio_output_includes_transcript": true,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing#voice-chat",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true
+    },
+    "dashscope/qwen-audio-3.1-realtime-plus": {
+        "input_cost_per_audio_token": 5.653e-06,
+        "input_cost_per_token": 7.07e-07,
+        "litellm_provider": "dashscope",
+        "mode": "realtime",
+        "output_cost_per_audio_token": 2.12e-05,
+        "output_cost_per_token": 5.653e-06,
+        "realtime_audio_output_includes_transcript": true,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing#voice-chat",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true
+    },
     "dashscope/qwen-audio-3.1-tts-flash": {
         "input_cost_per_token": 2.3e-07,
         "output_cost_per_token": 1.87e-06,

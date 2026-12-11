@@ -457,6 +457,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     ]  # Vertex AI non-global (regional) endpoint uplift multiplier applied to all token costs (e.g. 1.10 = +10%)
     output_cost_per_character: float | None  # only for vertex ai models
     output_cost_per_audio_token: float | None
+    realtime_audio_output_includes_transcript: ReadOnly[bool | None]
     output_cost_per_token_above_128k_tokens: float | None  # only for vertex ai models
     output_cost_per_token_above_200k_tokens: float | None  # only for vertex ai gemini-2.5-pro models
     output_cost_per_token_above_100k_tokens: ReadOnly[float | None]
