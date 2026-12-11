@@ -135,6 +135,7 @@ LITE_COMMANDS: Final = LazyCommands(
         **{name: _agent_command(name) for name in AGENT_COMMAND_NAMES},
         "up": _command_in(".commands.up", "up"),
         "down": _command_in(".commands.up", "down"),
+        "forward": _command_in(".commands.forward", "forward"),
         "model-groups": _command_in(".commands.model_groups", "model_groups"),
         "autoroute": _command_in(".commands.autoroute.commands", "autoroute_group"),
         "config": _command_in(".commands.config", "config_commands"),
