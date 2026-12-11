@@ -147,15 +147,13 @@ _guardrail_parent_call_left_unlogged: Final[contextvars.ContextVar[bool]] = cont
 )
 
 
-class _ParentCallError(NamedTuple):
+class _LoggedError(NamedTuple):
     error: Exception
-    recorded_by_parent: bool
-    start_time: float
-    end_time: float
+    request_data_id: int | None
 
 
-_guardrail_parent_call_errors: Final[contextvars.ContextVar[tuple[_ParentCallError, ...]]] = contextvars.ContextVar(
-    "litellm_guardrail_parent_call_errors", default=()
+_guardrail_errors_logged_for_the_run: Final[contextvars.ContextVar[tuple[_LoggedError, ...]]] = contextvars.ContextVar(
+    "litellm_guardrail_errors_logged_for_the_run", default=()
 )
 
 
@@ -173,15 +171,26 @@ def _is_or_was_raised_from(error: Exception, earlier_error: Exception) -> bool:
     return False
 
 
-def _parent_call_recorded_this_error_itself(error: Exception) -> bool:
-    return any(
-        parent_call.error is error and parent_call.recorded_by_parent
-        for parent_call in _guardrail_parent_call_errors.get()
-    )
+def _infer_event_type_from_function_name(
+    func_name: str,
+) -> GuardrailEventHooks | None:
+    """Infer the actual event type from the function name"""
+    if func_name == "async_pre_call_hook":
+        return GuardrailEventHooks.pre_call
+    elif func_name == "async_moderation_hook":
+        return GuardrailEventHooks.during_call
+    elif func_name in (
+        "async_post_call_success_hook",
+        "async_post_call_streaming_hook",
+    ):
+        return GuardrailEventHooks.post_call
+    return None
 
 
 @contextlib.contextmanager
-def _leaving_the_logging_to_the_child_call() -> Generator[None]:
+def _leaving_the_logging_to_the_child_call(
+    guardrail: "CustomGuardrail", method_name: str, kwargs: Mapping[str, object]
+) -> Generator[None]:
     _guardrail_parent_call_left_unlogged.set(True)
     self_recorded_token: Final = _guardrail_self_recorded.set(False)
     start_time: Final = time.time()
@@ -190,14 +199,18 @@ def _leaving_the_logging_to_the_child_call() -> Generator[None]:
     except Exception as e:
         raised_after_recording: Final = _guardrail_self_recorded.get()
         _guardrail_self_recorded.reset(self_recorded_token)
-        earlier_calls: Final = _guardrail_parent_call_errors.get()
-        deeper_call: Final = next((call for call in earlier_calls if call.error is e), None)
-        this_call: Final = (
-            _ParentCallError(e, raised_after_recording, start_time, time.time())
-            if deeper_call is None
-            else deeper_call._replace(recorded_by_parent=raised_after_recording or deeper_call.recorded_by_parent)
-        )
-        _guardrail_parent_call_errors.set((*(call for call in earlier_calls if call.error is not e), this_call))
+        request_data: Final = _request_data_handed_to(kwargs)
+        if raised_after_recording:
+            _guardrail_errors_logged_for_the_run.set(
+                (*_guardrail_errors_logged_for_the_run.get(), _LoggedError(e, None))
+            )
+        elif request_data is not None:
+            guardrail.log_error_once_for_the_run(
+                e,
+                request_data,
+                (start_time, time.time()),
+                _infer_event_type_from_function_name(method_name),
+            )
         raise
     except BaseException:
         _guardrail_self_recorded.reset(self_recorded_token)
@@ -208,6 +221,16 @@ def _leaving_the_logging_to_the_child_call() -> Generator[None]:
         _guardrail_parent_call_recorded_and_returned.set(True)
 
 
+def _request_data_handed_to(
+    kwargs: Mapping[str, object],
+) -> dict[str, object] | None:  # mutable-ok: the hook's own request data, which the entry is appended to
+    for name in ("data", "request_data"):
+        request_data = kwargs.get(name)
+        if isinstance(request_data, dict):
+            return cast("dict[str, object]", request_data)  # cast-ok: request data is a JSON object
+    return None
+
+
 async def _await_logging_unless_the_child_call_does(
     func: Callable[..., Awaitable[object]],
     logged_func: Callable[..., Awaitable[object]],
@@ -216,7 +239,8 @@ async def _await_logging_unless_the_child_call_does(
     kwargs: Mapping[str, object],
 ) -> object:
     if _is_parent_implementation_of_logged_call(args[0], *method):
-        with _leaving_the_logging_to_the_child_call():
+        guardrail: Final = cast("CustomGuardrail", args[0])  # cast-ok: only CustomGuardrail methods are decorated
+        with _leaving_the_logging_to_the_child_call(guardrail, method[1], kwargs):
             return await func(*args, **kwargs)
     return await logged_func(*args, **kwargs)
 
@@ -229,7 +253,8 @@ def _call_logging_unless_the_child_call_does(
     kwargs: Mapping[str, object],
 ) -> object:
     if _is_parent_implementation_of_logged_call(args[0], *method):
-        with _leaving_the_logging_to_the_child_call():
+        guardrail: Final = cast("CustomGuardrail", args[0])  # cast-ok: only CustomGuardrail methods are decorated
+        with _leaving_the_logging_to_the_child_call(guardrail, method[1], kwargs):
             return func(*args, **kwargs)
     return logged_func(*args, **kwargs)
 
@@ -2008,31 +2033,31 @@ class CustomGuardrail(CustomLogger):
     def _error_status(self, e: Exception) -> GuardrailStatus:
         return "guardrail_intervened" if self._is_guardrail_intervention(e) else "guardrail_failed_to_respond"
 
-    def log_parent_call_errors_the_run_did_not_end_with(
+    def error_was_logged_for_the_run(self, e: Exception, request_data: Mapping[str, object]) -> bool:
+        status: Final = self._error_status(e)
+        return any(
+            logged.request_data_id in (None, id(request_data))
+            and _is_or_was_raised_from(e, logged.error)
+            and self._error_status(logged.error) == status
+            for logged in _guardrail_errors_logged_for_the_run.get()
+        )
+
+    def log_error_once_for_the_run(
         self,
-        final_error: Exception | None,
-        request_data: dict[str, object],  # mutable-ok: the entries are appended to the request's metadata
+        e: Exception,
+        request_data: dict[str, object],  # mutable-ok: the entry is appended to the request's metadata
+        timing: tuple[float, float],
         event_type: GuardrailEventHooks | None,
     ) -> None:
-        final_status: Final = None if final_error is None else self._error_status(final_error)
+        if self.error_was_logged_for_the_run(e, request_data):
+            return
+        _guardrail_errors_logged_for_the_run.set(
+            (*_guardrail_errors_logged_for_the_run.get(), _LoggedError(e, id(request_data)))
+        )
         run_recorded_its_own_entry: Final = _guardrail_self_recorded.get()
-        parent_errors: Final = _guardrail_parent_call_errors.get()
-        for position, parent_call in enumerate(parent_errors):
-            status = self._error_status(parent_call.error)
-            re_raised_with_the_same_status = any(
-                _is_or_was_raised_from(later_call.error, parent_call.error)
-                and self._error_status(later_call.error) == status
-                for later_call in parent_errors[position + 1 :]
-            )
-            if not parent_call.recorded_by_parent and not re_raised_with_the_same_status and status != final_status:
-                self._log_error(
-                    parent_call.error,
-                    request_data,
-                    start_time=parent_call.start_time,
-                    end_time=parent_call.end_time,
-                    duration=parent_call.end_time - parent_call.start_time,
-                    event_type=event_type,
-                )
+        start_time, end_time = timing
+        with contextlib.suppress(Exception):
+            self._process_error(e, request_data, start_time, end_time, end_time - start_time, event_type)
         _guardrail_self_recorded.set(run_recorded_its_own_entry)
 
     def _log_error(
@@ -2364,21 +2389,6 @@ def log_guardrail_information(func):
     import functools
     import inspect
 
-    def _infer_event_type_from_function_name(
-        func_name: str,
-    ) -> GuardrailEventHooks | None:
-        """Infer the actual event type from the function name"""
-        if func_name == "async_pre_call_hook":
-            return GuardrailEventHooks.pre_call
-        elif func_name == "async_moderation_hook":
-            return GuardrailEventHooks.during_call
-        elif func_name in (
-            "async_post_call_success_hook",
-            "async_post_call_streaming_hook",
-        ):
-            return GuardrailEventHooks.post_call
-        return None
-
     method: Final = object()
     method_name: Final = cast("str", func.__name__)  # cast-ok: a function name is always a str
 
@@ -2412,7 +2422,7 @@ def log_guardrail_information(func):
         )
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
         parent_recorded_token: Final = _guardrail_parent_call_recorded_and_returned.set(False)
-        parent_errors_token: Final = _guardrail_parent_call_errors.set(())
+        parent_errors_token: Final = _guardrail_errors_logged_for_the_run.set(())
         parent_unlogged_token: Final = _guardrail_parent_call_left_unlogged.set(False)
         inputs_given_positionally: Final = (
             method_name == "apply_guardrail"
@@ -2420,7 +2430,6 @@ def log_guardrail_information(func):
         )
         try:
             response: Final = await func(*args, **kwargs)
-            self.log_parent_call_errors_the_run_did_not_end_with(None, logged_request_data, event_type)
             if (
                 self.records_own_guardrail_information
                 or _guardrail_self_recorded.get()
@@ -2437,8 +2446,7 @@ def log_guardrail_information(func):
                 original_inputs=_baseline_for_the_logged_response(original_inputs, inputs_given_positionally),
             )
         except Exception as e:
-            self.log_parent_call_errors_the_run_did_not_end_with(e, logged_request_data, event_type)
-            if _guardrail_self_recorded.get() or _parent_call_recorded_this_error_itself(e):
+            if _guardrail_self_recorded.get() or self.error_was_logged_for_the_run(e, logged_request_data):
                 raise
             return self._process_error(
                 e=e,
@@ -2450,7 +2458,7 @@ def log_guardrail_information(func):
             )
         finally:
             _guardrail_parent_call_left_unlogged.reset(parent_unlogged_token)
-            _guardrail_parent_call_errors.reset(parent_errors_token)
+            _guardrail_errors_logged_for_the_run.reset(parent_errors_token)
             _guardrail_parent_call_recorded_and_returned.reset(parent_recorded_token)
             _guardrail_self_recorded.reset(self_recorded_token)
             _guardrail_being_logged.reset(being_logged_token)
@@ -2486,7 +2494,7 @@ def log_guardrail_information(func):
         )
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
         parent_recorded_token: Final = _guardrail_parent_call_recorded_and_returned.set(False)
-        parent_errors_token: Final = _guardrail_parent_call_errors.set(())
+        parent_errors_token: Final = _guardrail_errors_logged_for_the_run.set(())
         parent_unlogged_token: Final = _guardrail_parent_call_left_unlogged.set(False)
         inputs_given_positionally: Final = (
             method_name == "apply_guardrail"
@@ -2494,7 +2502,6 @@ def log_guardrail_information(func):
         )
         try:
             response: Final = func(*args, **kwargs)
-            self.log_parent_call_errors_the_run_did_not_end_with(None, logged_request_data, event_type)
             if (
                 self.records_own_guardrail_information
                 or _guardrail_self_recorded.get()
@@ -2509,8 +2516,7 @@ def log_guardrail_information(func):
                 original_inputs=_baseline_for_the_logged_response(original_inputs, inputs_given_positionally),
             )
         except Exception as e:
-            self.log_parent_call_errors_the_run_did_not_end_with(e, logged_request_data, event_type)
-            if _guardrail_self_recorded.get() or _parent_call_recorded_this_error_itself(e):
+            if _guardrail_self_recorded.get() or self.error_was_logged_for_the_run(e, logged_request_data):
                 raise
             return self._process_error(
                 e=e,
@@ -2520,7 +2526,7 @@ def log_guardrail_information(func):
             )
         finally:
             _guardrail_parent_call_left_unlogged.reset(parent_unlogged_token)
-            _guardrail_parent_call_errors.reset(parent_errors_token)
+            _guardrail_errors_logged_for_the_run.reset(parent_errors_token)
             _guardrail_parent_call_recorded_and_returned.reset(parent_recorded_token)
             _guardrail_self_recorded.reset(self_recorded_token)
             _guardrail_being_logged.reset(being_logged_token)
