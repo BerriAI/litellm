@@ -124,8 +124,6 @@ const renderHome = () => {
   return client;
 };
 
-const updatesFeedPost = () => within(screen.getByTestId("home-updates")).getByRole("link", { name: /post one/i });
-
 const expectNoBlogContentOnceSettled = async (client: QueryClient) => {
   expect(await within(screen.getByTestId("home-leaderboard")).findByText("gpt-6.1-sol")).toBeInTheDocument();
   await waitFor(() => expect(client.isFetching()).toBe(0));
@@ -319,19 +317,9 @@ describe("HomePage", () => {
     expect(await within(await screen.findByTestId("home-whats-new")).findByText("mid")).toBeVisible();
   });
 
-  it("keeps showing blog content when the deployment setting cannot be loaded, including while it is retried", async () => {
+  it("shows no blog content and requests no blog posts when the deployment setting cannot be loaded", async () => {
     uiSettings.respond = () => Promise.resolve(Response.json({ detail: "Database not connected" }, { status: 500 }));
-    const client = renderHome();
-    expect(await screen.findByTestId("home-updates")).toBeVisible();
-    await waitFor(() => expect(updatesFeedPost()).toBeVisible());
-    const retried = Promise.withResolvers<Response>();
-    uiSettings.respond = () => retried.promise;
-    act(() => void client.refetchQueries());
-    await waitFor(() => expect(client.isFetching()).toBeGreaterThan(0));
-    expect(updatesFeedPost()).toBeVisible();
-    retried.resolve(Response.json({ values: { disable_blog_posts: false } }));
-    await waitFor(() => expect(client.isFetching()).toBe(0));
-    expect(updatesFeedPost()).toBeVisible();
+    await expectNoBlogContentOnceSettled(renderHome());
   });
 
   it("removes What's new and the Updates feed once the user hides blog posts in their browser", async () => {
