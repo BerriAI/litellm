@@ -21,7 +21,7 @@ from litellm.integrations.prometheus_helpers.otlp_push_metrics import (
 
 
 class RecordingExporter:
-    def __init__(self, result: MetricExportResult = MetricExportResult.SUCCESS, error: Exception | None = None):
+    def __init__(self, result: MetricExportResult = MetricExportResult.SUCCESS, error: Exception | None = None) -> None:
         self.pushes: Final[list[dict]] = []
         self.result: Final = result
         self.error: Final = error
