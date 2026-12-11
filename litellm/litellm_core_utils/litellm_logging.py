@@ -5661,7 +5661,11 @@ class Logging(LiteLLMLoggingBaseClass):
         return _LogHookRun(
             details={
                 **self._model_call_details_with_request_messages(),
-                **({"async_complete_streaming_response": raw_streaming_response} if raw_streaming_response else {}),
+                **(
+                    {"async_complete_streaming_response": raw_streaming_response}
+                    if raw_streaming_response is not None
+                    else {}
+                ),
             },
             result=self._with_full_tool_names(result),
         )
