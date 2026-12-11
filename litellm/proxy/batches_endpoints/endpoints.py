@@ -66,6 +66,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     batch_cost_already_charged,
     batch_cost_poller_is_active,
     batch_cost_poller_owns_unmanaged_batch,
+    batch_was_created_by,
     cost_poller_accounts_for_managed_batch,
     created_batch_endpoint,
     decode_model_from_file_id,
@@ -212,6 +213,7 @@ async def _batch_cost_reported_elsewhere(
     model_from_id: str | None,
     managed_counterpart_id: str | None,
     requested_provider: str | None,
+    reader: UserAPIKeyAuth,
     llm_router: Router | None,
     prisma_client: PrismaClient | None,
 ) -> bool:
@@ -221,6 +223,10 @@ async def _batch_cost_reported_elsewhere(
     if unified_batch_id:
         return await batch_cost_already_charged(batch_id, counterpart_ids, prisma_client)
     if managed_counterpart_id is not None and await cost_poller_accounts_for_managed_batch(batch_id, prisma_client):
+        return True
+    if managed_counterpart_id is not None and not await batch_was_created_by(
+        managed_counterpart_id, reader, prisma_client
+    ):
         return True
     return await batch_charged_under_any_id(
         batch_id,
@@ -249,9 +255,14 @@ async def _managed_counterpart_of_read(
 
 
 def _batch_cost_row_metadata(
-    batch_id: str, unified_batch_id: str | Literal[False], managed_counterpart_id: str | None
+    batch_id: str,
+    unified_batch_id: str | Literal[False],
+    managed_counterpart_id: str | None,
+    raw_reads_rebuild_model_encoded_id: bool,
 ) -> Mapping[str, object]:
-    proxy_batch_id: Final = batch_id if unified_batch_id else managed_counterpart_id
+    proxy_batch_id: Final = (
+        batch_id if unified_batch_id or raw_reads_rebuild_model_encoded_id else managed_counterpart_id
+    )
     if _deployment_of_managed_batch(proxy_batch_id) is None:
         return MappingProxyType({})
     return MappingProxyType({BATCH_COST_SETTLED_UNDER_METADATA_KEY: proxy_batch_id})
@@ -300,7 +311,7 @@ async def _batch_read_accounting(
     model_from_id: str | None,
     managed_counterpart_id: str | None,
     accounting_provider: str | None,
-    team_id: str | None,
+    reader: UserAPIKeyAuth,
     llm_router: Router | None,
     prisma_client: PrismaClient | None,
 ) -> tuple[Mapping[str, object], RecordedBatchCost | None]:
@@ -308,7 +319,7 @@ async def _batch_read_accounting(
     if accounting_metadata:
         return accounting_metadata, None
     recorded_cost: Final = (
-        None if unified_batch_id else await recorded_unmanaged_batch_cost(batch_id, prisma_client, team_id)
+        None if unified_batch_id else await recorded_unmanaged_batch_cost(batch_id, prisma_client, reader.team_id)
     )
     if recorded_cost is not None:
         return accounting_metadata, recorded_cost
@@ -318,6 +329,7 @@ async def _batch_read_accounting(
         model_from_id,
         managed_counterpart_id,
         accounting_provider,
+        reader,
         llm_router,
         prisma_client,
     ):
@@ -840,13 +852,18 @@ async def retrieve_batch(
             model_from_id,
             managed_counterpart_id,
             accounting_provider,
-            user_api_key_dict.team_id,
+            user_api_key_dict,
             llm_router,
             prisma_client,
         )
+        raw_reads_rebuild_model_encoded_id: Final = model_from_id is not None and model_from_id in (
+            model_names_served_for_provider(llm_router, None)
+        )
         read_metadata: Final = {
             **accounting_metadata,
-            **_batch_cost_row_metadata(batch_id, unified_batch_id, managed_counterpart_id),
+            **_batch_cost_row_metadata(
+                batch_id, unified_batch_id, managed_counterpart_id, raw_reads_rebuild_model_encoded_id
+            ),
         }
         if read_metadata:
             _litellm_metadata_of(data).update(read_metadata)
@@ -941,7 +958,7 @@ async def retrieve_batch(
                     **data,
                 ),
                 model_from_id,
-                raw_reads_rebuild_its_id=model_from_id in model_names_served_for_provider(llm_router, None),
+                raw_reads_rebuild_its_id=raw_reads_rebuild_model_encoded_id,
             )
 
             verbose_proxy_logger.debug(

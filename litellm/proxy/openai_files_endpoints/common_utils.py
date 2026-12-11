@@ -2180,6 +2180,39 @@ async def model_encoded_id_batch_was_created_as(
     return next((row.request_id for row in create_rows), None)
 
 
+async def batch_was_created_by(
+    proxy_batch_id: str, reader: "UserAPIKeyAuth", prisma_client: "PrismaClient | None"
+) -> bool:
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.spend_tracking.spend_tracking_utils import redact_logged_api_key
+
+    logged_api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(reader)
+    if prisma_client is None or not logged_api_key:
+        return False
+    try:
+        managed_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(
+            where={"unified_object_id": proxy_batch_id, "file_purpose": "batch", "api_key": logged_api_key}
+        )
+        create_row: Final = (
+            None
+            if managed_row is not None or is_base64_encoded_unified_file_id(proxy_batch_id)
+            else await SpendLogsRepository(prisma_client).table.find_first(
+                where={
+                    "request_id": proxy_batch_id,
+                    "call_type": {"in": [CallTypes.acreate_batch.value, CallTypes.create_batch.value]},
+                    "status": "success",
+                    "api_key": redact_logged_api_key(logged_api_key, already_redacted=True, key_alias=reader.key_alias),
+                }
+            )
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable record leaves the charge to the read by the batch's proxy id
+        verbose_proxy_logger.warning(
+            "Could not read who created batch %s, so this read bills nothing: %s", proxy_batch_id, e
+        )
+        return False
+    return managed_row is not None or create_row is not None
+
+
 async def keep_batch_create_receipt(batch_id: str, prisma_client: "PrismaClient | None") -> None:
     if prisma_client is None:
         return
