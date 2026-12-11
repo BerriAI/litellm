@@ -15,13 +15,14 @@ Reading it from the outer body passed ``logging_obj=None`` to
 """
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncGenerator, Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from starlette.types import Message
 
@@ -33,6 +34,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyRespons
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import PassthroughBlockNotStreamed
 from litellm.proxy.proxy_server import chat_completion, completion
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
@@ -125,6 +127,7 @@ async def test_streaming_rejected_request_uses_request_data_logging_obj():
 
 _BLOCK_TEXT: Final = "blocked by guardrail"
 _PING: Final = ": ping"
+_ADMIN_REPLACEMENT: Final = "sanitized by the admin failure hook"
 
 
 class _BlockEveryRequestOnceReleased(CustomGuardrail):
@@ -147,6 +150,29 @@ class _BlockEveryRequestOnceReleased(CustomGuardrail):
         traceback_str: str | None = None,
     ) -> None:
         self.failures = (*self.failures, original_exception)
+
+
+class _BlockWithRequestDataTheChatStreamCannotBeBuiltFrom(_BlockEveryRequestOnceReleased):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        await self.released.wait()
+        self.raise_passthrough_exception(
+            violation_message=_BLOCK_TEXT,
+            request_data={key: value for key, value in data.items() if key != "litellm_logging_obj"},
+        )
+
+
+class _BlockWithAnAdminHookThatReplacesTheBlockError(_BlockWithRequestDataTheChatStreamCannotBeBuiltFrom):
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> HTTPException:
+        self.failures = (*self.failures, original_exception)
+        return HTTPException(status_code=503, detail=_ADMIN_REPLACEMENT)
 
 
 class _BlockEveryRequestAskingToBeLogged(CustomGuardrail):
@@ -179,6 +205,24 @@ class _BlockEveryRequestAskingToBeLogged(CustomGuardrail):
     ) -> None:
         self.logged = (*self.logged, "success")
         self.first_logged.set()
+
+
+class _BlockAskingToBeLoggedWithRequestDataTheChatStreamCannotBeBuiltFrom(_BlockEveryRequestAskingToBeLogged):
+    def __init__(self, released: asyncio.Event) -> None:
+        super().__init__()
+        self.released: Final = released
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        await self.released.wait()
+        raise ModifyResponseException(
+            message=_BLOCK_TEXT,
+            model="gpt-4o",
+            request_data={key: value for key, value in data.items() if key != "litellm_logging_obj"},
+            guardrail_name=self.guardrail_name,
+            log_as_failure=True,
+        )
 
 
 class _RejectEveryRequest(CustomLogger):
@@ -299,6 +343,37 @@ async def test_a_blocked_text_completion_stream_gets_the_block_message(keepalive
 
 
 @pytest.mark.asyncio
+async def test_a_chat_stream_blocked_after_a_keepalive_ping_is_audited_once_when_its_block_stream_fails() -> None:
+    released: Final = asyncio.Event()
+    blocker: Final = _BlockWithRequestDataTheChatStreamCannotBeBuiltFrom(released)
+
+    _, frames = await _reply(
+        "/v1/chat/completions", {"model": "gpt-4o", "messages": [], "stream": True}, blocker, released, 0.05
+    )
+
+    assert frames[0] == _PING
+    assert '"error"' in frames[-2]
+    assert frames[-1] == "data: [DONE]"
+    assert [type(failure) for failure in blocker.failures] == [ModifyResponseException]
+
+
+@pytest.mark.asyncio
+async def test_a_keepalive_chat_stream_whose_block_stream_fails_ends_with_the_admin_hooks_replacement_error() -> None:
+    released: Final = asyncio.Event()
+    blocker: Final = _BlockWithAnAdminHookThatReplacesTheBlockError(released)
+
+    _, frames = await _reply(
+        "/v1/chat/completions", {"model": "gpt-4o", "messages": [], "stream": True}, blocker, released, 0.05
+    )
+
+    error: Final = json.loads(frames[-2].removeprefix("data: "))["error"]
+    assert frames[0] == _PING
+    assert (error["message"], error["code"]) == (_ADMIN_REPLACEMENT, "503")
+    assert frames[-1] == "data: [DONE]"
+    assert [type(failure) for failure in blocker.failures] == [ModifyResponseException]
+
+
+@pytest.mark.asyncio
 async def test_a_blocked_chat_request_without_streaming_gets_the_block_message_and_a_content_filter_finish() -> None:
     response, _, blocker = await _blocked_reply(
         "/v1/chat/completions", {"model": "gpt-4o", "messages": [], "stream": False}, None
@@ -348,6 +423,27 @@ async def test_a_blocked_prompt_that_asks_to_be_logged_reaches_the_logging_callb
     await GLOBAL_LOGGING_WORKER.flush()
 
     assert blocker.logged == logged
+
+
+@pytest.mark.asyncio
+@KEEPALIVE_INTERVALS
+async def test_a_blocked_chat_stream_that_asks_to_be_logged_is_logged_once_when_its_reply_cannot_be_built(
+    keepalive_interval: float | None,
+) -> None:
+    released: Final = asyncio.Event()
+    if keepalive_interval is None:
+        released.set()
+    blocker: Final = _BlockAskingToBeLoggedWithRequestDataTheChatStreamCannotBeBuiltFrom(released)
+    path: Final = "/v1/chat/completions"
+
+    with contextlib.suppress(PassthroughBlockNotStreamed):
+        await _reply(
+            path, {"model": "gpt-4o", "messages": [], "stream": True}, blocker, released, keepalive_interval, route=path
+        )
+    await asyncio.wait_for(blocker.first_logged.wait(), timeout=10)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert blocker.logged == ("failure",)
 
 
 @pytest.mark.asyncio

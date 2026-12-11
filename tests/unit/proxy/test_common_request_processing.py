@@ -17,7 +17,7 @@ from functools import partial
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal, TypeAlias, TypeVar
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from urllib.parse import unquote_plus
 
 import anthropic
@@ -70,6 +70,7 @@ from litellm.proxy.common_request_processing import (
     RESPONSES_LATE_SSE_FRAMING,
     CostBreakdownHeaderValues,
     FirstChunkSseFraming,
+    PassthroughBlockReply,
     ProxyBaseLLMRequestProcessing,
     ProxyConfig,
     _anthropic_messages_cache_key_header,
@@ -16150,20 +16151,25 @@ async def _drain_releasing(response: StreamingResponse, release: asyncio.Event) 
 async def test_a_late_passthrough_block_streams_the_routes_block_response_instead_of_an_error_frame():
     block_frames: Final = ('data: {"choices": [{"delta": {"content": "blocked by policy"}}]}\n\n', "data: [DONE]\n\n")
     release: Final = asyncio.Event()
-    stream_block: Final = AsyncMock(side_effect=lambda _block: _sse_response(block_frames))
+    audit_block: Final = AsyncMock(return_value=None)
     record_failure: Final = AsyncMock(return_value=None)
+
+    async def build_reply() -> Response:
+        return _sse_response(block_frames)
 
     response: Final = await open_sse_before_first_byte(
         _block_once_released(release),
         ping_interval_seconds=0.05,
         on_late_failure=record_failure,
-        on_passthrough_block=stream_block,
+        on_passthrough_block=lambda block: PassthroughBlockReply(
+            build=build_reply, audit=lambda *, reply_built: audit_block(block.message, reply_built=reply_built)
+        ),
     )
     collected: Final = await _drain_releasing(response, release)
 
     assert collected[0] == TTFT_PING
     assert [chunk for chunk in collected if chunk != TTFT_PING] == [frame.encode() for frame in block_frames]
-    assert [call.args[0].message for call in stream_block.await_args_list] == ["blocked by policy"]
+    assert audit_block.await_args_list == [call("blocked by policy", reply_built=True)]
     record_failure.assert_not_awaited()
 
 
@@ -16179,18 +16185,98 @@ async def test_a_late_passthrough_block_on_a_route_without_a_block_stream_still_
 
 
 @pytest.mark.asyncio
-async def test_a_late_passthrough_block_whose_block_stream_fails_still_ends_the_stream():
+@pytest.mark.parametrize(
+    ("audit_failure", "relay_hook_answer", "expected_frame"),
+    [
+        pytest.param(
+            RuntimeError("block audit unavailable"), None, ("Error processing stream start", "500"), id="runtime_error"
+        ),
+        pytest.param(
+            HTTPException(status_code=403, detail={"error": "block audit unavailable", "deployment": "eu-internal-2"}),
+            None,
+            ("Error processing stream start", "500"),
+            id="http_exception_with_structured_detail",
+        ),
+        pytest.param(
+            RuntimeError("block audit unavailable"),
+            HTTPException(status_code=503, detail="sanitized by the admin failure hook"),
+            ("sanitized by the admin failure hook", "503"),
+            id="relay_hook_replaces_the_block_error",
+        ),
+    ],
+)
+async def test_a_late_block_whose_own_audit_raises_is_audited_once_by_the_relay_without_leaking_the_failure(
+    audit_failure: Exception, relay_hook_answer: HTTPException | None, expected_frame: tuple[str, str]
+):
     release: Final = asyncio.Event()
-    broken_block_stream: Final = AsyncMock(side_effect=RuntimeError("block stream unavailable"))
+    failing_audit: Final = AsyncMock(side_effect=audit_failure)
+    record_failure: Final = AsyncMock(return_value=relay_hook_answer)
+
+    async def build_reply() -> Response:
+        return _sse_response(('data: {"choices": [{"delta": {"content": "blocked by policy"}}]}\n\n',))
 
     response: Final = await open_sse_before_first_byte(
-        _block_once_released(release), ping_interval_seconds=0.05, on_passthrough_block=broken_block_stream
+        _block_once_released(release),
+        ping_interval_seconds=0.05,
+        on_late_failure=record_failure,
+        on_passthrough_block=lambda block: PassthroughBlockReply(
+            build=build_reply, audit=lambda *, reply_built: failing_audit(block)
+        ),
     )
     collected: Final = await _drain_releasing(response, release)
 
     assert collected[0] == TTFT_PING
-    assert "error" in json.loads(collected[-2].decode().removeprefix("data: ").strip())
+    error_frame: Final = collected[-2].decode()
+    error: Final = json.loads(error_frame.removeprefix("data: ").strip())["error"]
+    assert (error["message"], error["code"]) == expected_frame
+    assert "block audit unavailable" not in error_frame
+    assert "eu-internal-2" not in error_frame
     assert collected[-1] == b"data: [DONE]\n\n"
+    assert [recorded.args[0].message for recorded in record_failure.await_args_list] == ["blocked by policy"]
+    assert b"blocked by policy" not in b"".join(collected)
+
+
+async def _raise_block_stream_unavailable() -> Response:
+    raise RuntimeError("block stream unavailable on eu-internal-2")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hook_answer", "expected_frame"),
+    [
+        pytest.param(
+            HTTPException(status_code=503, detail="sanitized by the admin failure hook"),
+            ("sanitized by the admin failure hook", "503"),
+            id="hook_replaces_the_block_error",
+        ),
+        pytest.param(None, ("Error processing stream start", "500"), id="hook_keeps_the_block_error"),
+    ],
+)
+async def test_a_late_block_whose_reply_fails_after_its_audit_ends_with_that_audits_answer(
+    hook_answer: HTTPException | None, expected_frame: tuple[str, str]
+):
+    release: Final = asyncio.Event()
+    audit_block: Final = AsyncMock(return_value=hook_answer)
+    record_failure: Final = AsyncMock(return_value=None)
+
+    response: Final = await open_sse_before_first_byte(
+        _block_once_released(release),
+        ping_interval_seconds=0.05,
+        on_late_failure=record_failure,
+        on_passthrough_block=lambda block: PassthroughBlockReply(
+            build=_raise_block_stream_unavailable,
+            audit=lambda *, reply_built: audit_block(block.message, reply_built=reply_built),
+        ),
+    )
+    collected: Final = await _drain_releasing(response, release)
+
+    error_frame: Final = collected[-2].decode()
+    error: Final = json.loads(error_frame.removeprefix("data: ").strip())["error"]
+    assert (error["message"], error["code"]) == expected_frame
+    assert "eu-internal-2" not in error_frame
+    assert collected[-1] == b"data: [DONE]\n\n"
+    assert audit_block.await_args_list == [call("blocked by policy", reply_built=False)]
+    record_failure.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

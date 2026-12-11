@@ -1892,6 +1892,9 @@ def _client_disconnected_response(headers: Mapping[str, str] | None) -> JSONResp
     )
 
 
+STREAM_START_FAILURE_DETAIL: Final = "Error processing stream start"
+
+
 def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
     """Build the ProxyException-shaped ``{"error": ...}`` body used in SSE error frames.
 
@@ -1900,7 +1903,7 @@ def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
     """
     # Preserve status code from HTTPException (e.g. guardrail blocks)
     error_status: Final = error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    raw_detail: Final = attribute_of(exc, "detail", "Error processing stream start")
+    raw_detail: Final = attribute_of(exc, "detail", STREAM_START_FAILURE_DETAIL)
     message, structured_fields = serialize_http_exception_detail(raw_detail)
 
     existing_fields: Final = getattr(exc, "provider_specific_fields", None) or {}
@@ -2308,16 +2311,64 @@ async def _relay_late_response(produced: object, framing: LateSseFraming) -> Asy
             await aclose_streaming_response(produced)
 
 
+class PassthroughBlockNotStreamed(Exception):
+    def __init__(self, client_error: HTTPException | None) -> None:
+        super().__init__("the guardrail block was audited but its reply could not be built")
+        self.client_error: Final = client_error
+
+
+class AuditPassthroughBlock(Protocol):
+    def __call__(self, *, reply_built: bool) -> Awaitable[HTTPException | None]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PassthroughBlockReply:
+    build: Callable[[], Awaitable[Response]]
+    audit: AuditPassthroughBlock
+
+    async def send(self) -> Response:
+        try:
+            reply: Final = await self.build()
+        except Exception as build_failure:  # noqa: BLE001  # the unsent block is audited once here, so the relay frames that audit's answer instead of auditing again
+            raise PassthroughBlockNotStreamed(await self.audit(reply_built=False)) from build_failure
+        _ = await self.audit(reply_built=True)
+        return reply
+
+
 async def _late_block_or_failure(
     exc: Exception,
-    on_passthrough_block: Callable[[ModifyResponseException], Awaitable[Response]] | None,
+    on_passthrough_block: Callable[[ModifyResponseException], PassthroughBlockReply] | None,
+    on_late_failure: "Callable[[Exception], Awaitable[HTTPException | None]] | None",
 ) -> Response | Exception:
     if not isinstance(exc, ModifyResponseException) or on_passthrough_block is None:
-        return exc
+        if _is_client_disconnect(exc):
+            verbose_proxy_logger.info("client disconnected after its SSE keepalive had opened the response")
+        else:
+            verbose_proxy_logger.exception("request failed after its SSE keepalive had opened the response: %s", exc)
+        # The caller's own `except` never sees this, so its failure hook would
+        # never fire and the failure would go unaudited.
+        return await _sanitized_late_failure(exc, on_late_failure)
     try:
-        return await on_passthrough_block(exc)
-    except Exception as block_failure:  # noqa: BLE001  # the client still needs a frame that ends the stream
-        return block_failure
+        return await on_passthrough_block(exc).send()
+    except PassthroughBlockNotStreamed as block_not_streamed:
+        verbose_proxy_logger.exception(
+            "the guardrail block could not be streamed after its SSE keepalive had opened the response: %s",
+            block_not_streamed.__cause__,
+        )
+        return _hook_answer_or_stream_start_failure(block_not_streamed.client_error)
+    except Exception as audit_failure:  # noqa: BLE001  # the block's own audit never finished, so the relay records the block and still ends the stream
+        verbose_proxy_logger.exception(
+            "the guardrail block could not be audited after its SSE keepalive had opened the response: %s",
+            audit_failure,
+        )
+        relay_answer: Final = await _sanitized_late_failure(exc, on_late_failure)
+        return _hook_answer_or_stream_start_failure(relay_answer if isinstance(relay_answer, HTTPException) else None)
+
+
+def _hook_answer_or_stream_start_failure(hook_answer: HTTPException | None) -> HTTPException:
+    if hook_answer is not None:
+        return hook_answer
+    return HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=STREAM_START_FAILURE_DETAIL)
 
 
 async def _sanitized_late_failure(
@@ -2350,7 +2401,7 @@ async def open_sse_before_first_byte(
     media_type: str = "text/event-stream",
     on_late_failure: Callable[[Exception], Awaitable[HTTPException | None]] | None = None,
     late_framing: LateSseFraming = OPENAI_LATE_SSE_FRAMING,
-    on_passthrough_block: Callable[[ModifyResponseException], Awaitable[Response]] | None = None,
+    on_passthrough_block: Callable[[ModifyResponseException], PassthroughBlockReply] | None = None,
 ) -> _LateResponseT | StreamingResponse:
     """Write SSE keepalive comments while the upstream LLM call is still in flight.
 
@@ -2368,7 +2419,11 @@ async def open_sse_before_first_byte(
     as an HTTP error status, and LiteLLM's own `x-litellm-*` response headers are
     not yet known. Both are why this stays off until an operator sets an interval.
     A passthrough guardrail block is not a failure: when the route passes
-    `on_passthrough_block`, the stream it builds for the block is relayed.
+    `on_passthrough_block`, the reply it describes for the block is sent, which
+    builds the reply and then audits the block once. A reply that cannot be built
+    ends the stream with the failure hook's answer for the block, or a generic 500
+    error frame, and no second `on_late_failure` audit. Only when the block's own
+    audit raised does `on_late_failure` record the block.
     """
     interval: Final = coerce_keepalive_interval(ping_interval_seconds)
     if interval is None:
@@ -2403,22 +2458,12 @@ async def open_sse_before_first_byte(
             try:
                 produced: Final = produce_task.result()
             except Exception as exc:  # noqa: BLE001  # the status line is already sent; surface it as a frame
-                late: Final = await _late_block_or_failure(exc, on_passthrough_block)
+                late: Final = await _late_block_or_failure(exc, on_passthrough_block, on_late_failure)
                 if isinstance(late, Response):
                     async for chunk in _relay_late_response(late, late_framing):
                         yield chunk
                     return
-                if _is_client_disconnect(late):
-                    verbose_proxy_logger.info("client disconnected after its SSE keepalive had opened the response")
-                else:
-                    verbose_proxy_logger.exception(
-                        "request failed after its SSE keepalive had opened the response: %s", late
-                    )
-                # The caller's own `except` never sees this, so its failure hook
-                # would never fire and the failure would go unaudited. The hook
-                # also gets to sanitize what reaches the client, by returning or
-                # raising a replacement, so its answer decides the frame.
-                for frame in late_framing.failure(await _sanitized_late_failure(late, on_late_failure)):
+                for frame in late_framing.failure(late):
                     yield frame.encode()
                 return
             async for chunk in _relay_late_response(produced, late_framing):
@@ -4359,7 +4404,7 @@ class ProxyBaseLLMRequestProcessing:
         skip_pre_call_logic: bool = False,
         read_stream_on_after_disconnect: bool = True,
         sse_framing: SseFraming = OPENAI_SSE_FRAMING,
-        on_passthrough_block: Callable[[ModifyResponseException], Awaitable[Response]] | None = None,
+        on_passthrough_block: Callable[[ModifyResponseException], PassthroughBlockReply] | None = None,
     ) -> object:
         """Run the request, sending SSE keepalives while the upstream is still silent.
 
