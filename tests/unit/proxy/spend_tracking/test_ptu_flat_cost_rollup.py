@@ -1446,6 +1446,29 @@ async def test_backfill_never_prices_a_day_whose_daily_rows_the_spend_retention_
 
 
 @pytest.mark.asyncio
+async def test_backfill_never_reprices_days_a_cleanup_prunes_while_their_sentinel_rows_are_looked_up():
+    table = _FakeSentinelTable()
+    for offset in range(-9, 1):
+        table.seed("t", _day(offset), "m1", 240.0)
+    prisma = _prisma_for([_windowed_row(effective_from=_midnight(_day(-9)), cost_per_ptu_per_hour=5.0)], table)
+    rows_after_the_cleanup = table.find_many
+
+    async def cleanup_lands_before_the_rows_are_read(where=None):
+        for offset in range(-9, -4):
+            del table.rows[("t", _day(offset).isoformat(), PTU_SENTINEL_API_KEY, "m1")]
+        prisma.read_db.tx.return_value.daily_rows_pruned_before = _day(-4).isoformat()
+        return await rows_after_the_cleanup(where)
+
+    table.find_many = cleanup_lands_before_the_rows_are_read
+
+    result = await run_ptu_flat_cost_backfill(prisma, today=TODAY)
+
+    assert table.upsert_keys == []
+    assert _priced_dates(table) == [_day(offset).isoformat() for offset in range(-4, 1)]
+    assert result.rows_written == 0
+
+
+@pytest.mark.asyncio
 async def test_backfill_prices_nothing_when_every_elapsed_day_was_pruned():
     table = _FakeSentinelTable()
     prisma = _prisma_for(
