@@ -558,8 +558,13 @@ async def get_litellm_blog_posts() -> BlogPostsResponse:
 
     Fetches the docs RSS feed with a 1-hour in-process cache.
     Falls back to the bundled local backup on any failure.
+    Returns no posts and fetches nothing when the deployment sets ``disable_blog_posts``.
     """
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import blog_posts_disabled
+
     try:
+        if await blog_posts_disabled():
+            return BlogPostsResponse(posts=())
         return BlogPostsResponse(
             posts=await GetBlogPosts.aget_blog_posts(url=litellm.blog_posts_url, fetch=_fetch_remote_bytes)
         )

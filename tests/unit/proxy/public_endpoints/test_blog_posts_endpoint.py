@@ -234,3 +234,36 @@ async def test_cancelled_blog_refresh_does_not_wedge_waiters() -> None:
         release.set()
         await asyncio.gather(first, second, return_exceptions=True)
         GetBlogPosts._cached_posts = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "saved", "fetches"),
+    [
+        ({"disable_blog_posts": True}, {}, False),
+        ({}, {"disable_blog_posts": True}, False),
+        ({"disable_blog_posts": False}, {"disable_blog_posts": True}, True),
+        ({}, {"disable_blog_posts": False}, True),
+    ],
+)
+async def test_disable_blog_posts_stops_the_outbound_fetch(
+    config: dict[str, bool], saved: dict[str, bool], fetches: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY
+
+    rss: Final = b"<rss><channel><item><title>Live</title><link>https://example.test/post</link></item></channel></rss>"
+    fetcher: Final = AsyncMock(return_value=rss)
+    await proxy_server.ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=saved)
+    GetBlogPosts._cached_posts = None
+    try:
+        with (
+            patch.dict(proxy_server.general_settings, config, clear=True),
+            patch("litellm.proxy.public_endpoints.public_endpoints._fetch_remote_bytes", fetcher),
+        ):
+            response: Final = await get_litellm_blog_posts()
+        assert fetcher.await_count == (1 if fetches else 0)
+        assert response.posts == (GetBlogPosts.parse_rss_to_posts(rss) if fetches else ())
+    finally:
+        await proxy_server.ui_settings_cache.async_delete_cache(key=UI_SETTINGS_CACHE_KEY)
+        GetBlogPosts._cached_posts = None
