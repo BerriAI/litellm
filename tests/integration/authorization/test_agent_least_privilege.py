@@ -2,16 +2,18 @@ import json
 import os
 import uuid
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from typing import Final
 
 import httpx
 import pytest
 import yaml
-from integration._support.client import Gateway, eventually, object_value, string_value
+from integration._support.client import JSON_OBJECT, Gateway, eventually, object_value, string_value
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
 
+from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
@@ -108,6 +110,33 @@ def _create_agent(candidate: Gateway, wire: Wire, agent_name: str, cleanups: Exi
     return agent_id
 
 
+def _create_agent_with_credentials(
+    candidate: Gateway, wire: Wire, agent_name: str, secret: str, cleanups: ExitStack
+) -> str:
+    created: Final = candidate.post(
+        "/v1/agents",
+        {
+            "agent_name": agent_name,
+            "agent_card_params": {
+                "protocolVersion": "0.3",
+                "name": agent_name,
+                "description": "Synthetic permission peer",
+                "version": "1.0.0",
+                "url": wire.url + "/",
+                "capabilities": {"streaming": False},
+                "defaultInputModes": ["text"],
+                "defaultOutputModes": ["text"],
+                "skills": [],
+            },
+            "litellm_params": {"api_key": secret, "make_public": False},
+            "static_headers": {"Authorization": f"Bearer {secret}"},
+        },
+    )
+    agent_id: Final = string_value(created["agent_id"])
+    cleanups.callback(_delete_agent, candidate, agent_id)
+    return agent_id
+
+
 def _delete_agent(candidate: Gateway, agent_id: str) -> None:
     deleted: Final = candidate.request("DELETE", f"/v1/agents/{agent_id}")
     assert deleted.status_code == 200, deleted.text
@@ -175,6 +204,10 @@ def _listed_agent_ids(candidate: Gateway, key: str) -> frozenset[str]:
     return frozenset(string_value(object_value(agent)["agent_id"]) for agent in response.json())
 
 
+def _repeated_listings(candidate: Gateway, key: str) -> tuple[frozenset[str], ...]:
+    return tuple(_listed_agent_ids(candidate, key) for _ in range(6))
+
+
 def _dashboard_ui_session_token(user_id: str) -> str:
     user: Final = LiteLLM_UserTable(user_id=user_id, user_role="internal_user", models=[])
     return ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(user)
@@ -190,6 +223,15 @@ def _assert_successful_send(response: httpx.Response, marker: str) -> None:
     assert body["jsonrpc"] == "2.0" and body["id"] == marker and "error" not in body, response.text
     assert body["result"]["messageId"] == marker + "-in-out", response.text
     assert body["result"]["parts"] == [{"kind": "text", "text": "synthetic pong"}], response.text
+
+
+def _assert_redacted_detail(response: httpx.Response, agent_id: str, secret: str) -> None:
+    assert response.status_code == 200, response.text
+    assert secret not in response.text, response.text
+    body: Final = JSON_OBJECT.validate_json(response.content)
+    assert body["agent_id"] == agent_id, response.text
+    assert body.get("static_headers") is None, response.text
+    assert object_value(body["litellm_params"])["api_key"] == REDACTED_BY_LITELM_STRING, response.text
 
 
 def _assert_denial(response: httpx.Response, agent_id: str) -> None:
@@ -373,18 +415,25 @@ def test_agent_access_default_deny_dashboard_detail_admits_who_the_list_shows(
         candidate.scenario() as scenario,
     ):
         agent_id: Final = _create_agent(candidate, wire, agent_name, scenario.cleanups)
+        ungranted_agent_id: Final = _create_agent(candidate, wire, "ungranted-" + agent_name, scenario.cleanups)
         granted_team: Final = scenario.team(object_permission={"agents": [agent_id]})
         team_member: Final = _dashboard_ui_session_token(scenario.member(granted_team))
         directly_granted: Final = _dashboard_ui_session_token(
             scenario.user(user_role="internal_user", object_permission={"agents": [agent_id]})
         )
         outsider: Final = _dashboard_ui_session_token(scenario.member(scenario.team()))
+        eventually(
+            partial(_repeated_listings, candidate, candidate.key),
+            lambda listings: all({agent_id, ungranted_agent_id} <= listed for listed in listings),
+            seconds=40,
+        )
 
         for session in (team_member, directly_granted):
-            assert _listed_agent_ids(candidate, session) == frozenset({agent_id})
+            eventually(partial(_listed_agent_ids, candidate, session), lambda listed: listed == frozenset({agent_id}))
             detail: Final = _agent_detail(candidate, agent_id, session)
             assert detail.status_code == 200, detail.text
             assert detail.json()["agent_id"] == agent_id, detail.text
+            _assert_denial(_agent_detail(candidate, ungranted_agent_id, session), ungranted_agent_id)
 
         assert _listed_agent_ids(candidate, outsider) == frozenset()
         _assert_denial(_agent_detail(candidate, agent_id, outsider), agent_id)
@@ -392,3 +441,78 @@ def test_agent_access_default_deny_dashboard_detail_admits_who_the_list_shows(
         team_key_detail: Final = _agent_detail(candidate, agent_id, scenario.key(team_id=granted_team))
         assert team_key_detail.status_code == 200, team_key_detail.text
         assert team_key_detail.json()["agent_id"] == agent_id, team_key_detail.text
+
+
+def test_agent_access_default_deny_dashboard_detail_keeps_agent_credentials_admin_only(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    agent_name: Final = "dashboard-redaction-" + uuid.uuid4().hex
+    secret: Final = "sk-agent-" + uuid.uuid4().hex
+    config: Final = _write_access_config(
+        tmp_path, default_deny=True, model_name="listing-" + agent_name, api_base=gateway.upstream_url + "/v1"
+    )
+
+    def upstream(request: Request) -> Reply:
+        return _peer_response(request, wire, agent_name)
+
+    with (
+        wire_server(upstream) as wire,
+        owned_proxy(gateway, tmp_path, {}, config=config, workers=2) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        agent_id: Final = _create_agent_with_credentials(candidate, wire, agent_name, secret, scenario.cleanups)
+        granted_team: Final = scenario.team(object_permission={"agents": [agent_id]})
+        session: Final = _dashboard_ui_session_token(scenario.member(granted_team))
+
+        for detail in tuple(_agent_detail(candidate, agent_id, session) for _ in range(6)):
+            _assert_redacted_detail(detail, agent_id, secret)
+
+        stored: Final = candidate.rows(
+            "SELECT static_headers->>'Authorization' AS header FROM \"LiteLLM_AgentsTable\" WHERE agent_id=%s",
+            (agent_id,),
+        )
+        assert stored == [{"header": f"Bearer {secret}"}], stored
+
+
+def test_agent_access_default_deny_detail_widens_only_the_dashboard_session_not_the_users_keys(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    agent_name: Final = "detail-widening-" + uuid.uuid4().hex
+    config: Final = _write_access_config(
+        tmp_path, default_deny=True, model_name="listing-" + agent_name, api_base=gateway.upstream_url + "/v1"
+    )
+
+    def upstream(request: Request) -> Reply:
+        return _peer_response(request, wire, agent_name)
+
+    with (
+        wire_server(upstream) as wire,
+        owned_proxy(gateway, tmp_path, {}, config=config, workers=2) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        agent_id: Final = _create_agent(candidate, wire, agent_name, scenario.cleanups)
+        granted_team: Final = scenario.team(object_permission={"agents": [agent_id]})
+        ungranted_team: Final = scenario.team()
+
+        row_granted_user: Final = scenario.user(user_role="internal_user", object_permission={"agents": [agent_id]})
+        personal_key: Final = scenario.key(user_id=row_granted_user)
+
+        team_granted_user: Final = scenario.member(granted_team)
+        candidate.post(
+            "/team/member_add", {"team_id": ungranted_team, "member": {"role": "user", "user_id": team_granted_user}}
+        )
+        other_team_key: Final = scenario.key(user_id=team_granted_user, team_id=ungranted_team)
+
+        for session in tuple(map(_dashboard_ui_session_token, (row_granted_user, team_granted_user))):
+            eventually(
+                partial(_repeated_listings, candidate, session),
+                lambda listings: all(listed == frozenset({agent_id}) for listed in listings),
+                seconds=40,
+            )
+
+        for key in (personal_key, other_team_key):
+            assert _listed_agent_ids(candidate, key) == frozenset()
+            for response in tuple(_agent_detail(candidate, agent_id, key) for _ in range(6)):
+                _assert_denial(response, agent_id)
