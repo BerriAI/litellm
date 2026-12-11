@@ -1533,7 +1533,9 @@ class ComplexityRouter(CustomLogger):
         # requests share one build task so they don't each construct the index and
         # fire duplicate embedding calls.
         self._semantic_routelayer: SemanticRouter | None = None
-        self._semantic_routelayer_build: asyncio.Task[None] | None = None
+        self._semantic_routelayer_builds: dict[  # mutable-ok: each event loop adds and removes its own build
+            asyncio.AbstractEventLoop, asyncio.Task[None]
+        ] = {}
 
         # Pre-compile regex patterns for efficiency
         # Use non-greedy .*? to prevent ReDoS on pathological inputs
@@ -4243,14 +4245,21 @@ class ComplexityRouter(CustomLogger):
     async def _build_semantic_routelayer(self) -> None:
         await asyncio.to_thread(self._get_or_create_semantic_routelayer)
 
+    def _forget_semantic_routelayer_build(self, build: asyncio.Task[None]) -> None:
+        _mark_build_failure_retrieved(build)
+        loop: Final = build.get_loop()
+        if self._semantic_routelayer_builds.get(loop) is build:
+            del self._semantic_routelayer_builds[loop]
+
     async def _wait_for_semantic_routelayer_build(self) -> None:
-        running: Final = self._semantic_routelayer_build
-        if running is not None and not running.done() and running.get_loop() is asyncio.get_running_loop():
+        loop: Final = asyncio.get_running_loop()
+        running: Final = self._semantic_routelayer_builds.get(loop)
+        if running is not None and not running.done():
             _ = await asyncio.wait({running})
             return
-        own: Final = asyncio.create_task(self._build_semantic_routelayer())
-        own.add_done_callback(_mark_build_failure_retrieved)
-        self._semantic_routelayer_build = own
+        own: Final = loop.create_task(self._build_semantic_routelayer())
+        self._semantic_routelayer_builds[loop] = own
+        own.add_done_callback(self._forget_semantic_routelayer_build)
         await asyncio.shield(own)
 
     async def _ensure_semantic_routelayer(self) -> SemanticRouter:
@@ -4261,8 +4270,7 @@ class ComplexityRouter(CustomLogger):
         (e.g. `cancel_on_disconnect`) can't stop the worker thread, so the build is a shielded
         task that later callers wait for instead of starting a duplicate. A caller that waited
         on a build that failed runs its own, so only the caller that started a failed build
-        falls back. A build task is bound to its event loop, so a caller on another loop
-        builds for itself.
+        falls back. A build task is bound to its event loop, so each loop tracks its own.
         """
         while self._semantic_routelayer is None:
             await self._wait_for_semantic_routelayer_build()

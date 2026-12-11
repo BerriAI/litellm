@@ -6795,6 +6795,71 @@ class TestSemanticKeywordTierRules:
 
         assert routed_models == {"first": "o1-preview", "second": "o1-preview"}
 
+    @requires_semantic_router
+    def test_cold_start_build_on_another_event_loop_does_not_make_a_loop_build_twice(self, basic_config):
+        import threading
+
+        class BlockedEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.build_attempts = 0
+                self.two_builds_started = threading.Event()
+                self.release = threading.Event()
+                self._count_lock = threading.Lock()
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                if not self.release.is_set():
+                    with self._count_lock:
+                        self.build_attempts += 1
+                        if self.build_attempts == 2:
+                            self.two_builds_started.set()
+                    self.release.wait(timeout=30)
+                return super().embedding(input, model, **kwargs)
+
+        fake_router: Final = BlockedEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+
+        async def route() -> str:
+            result: Final = await router.async_pre_routing_hook(
+                model="test-model",
+                request_kwargs={},
+                messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+            )
+            assert result is not None
+            return result.model
+
+        other_loop_models: Final[List[str]] = []
+        other_loop: Final = threading.Thread(target=lambda: other_loop_models.append(asyncio.run(route())))
+        attempts_while_blocked: Final[List[int]] = []
+
+        async def two_callers_around_the_other_loop() -> List[str]:
+            first_call: Final = asyncio.ensure_future(route())
+            await asyncio.sleep(0)
+            other_loop.start()
+            assert await asyncio.to_thread(fake_router.two_builds_started.wait, 30), "the other loop never built"
+            second_call: Final = asyncio.ensure_future(route())
+            await asyncio.sleep(0.5)
+            attempts_while_blocked.append(fake_router.build_attempts)
+            fake_router.release.set()
+            return list(await asyncio.gather(first_call, second_call))
+
+        models: Final = asyncio.run(two_callers_around_the_other_loop())
+        other_loop.join(60)
+
+        assert attempts_while_blocked == [2], "a loop started a second build while its first was still running"
+        assert models == ["o1-preview", "o1-preview"]
+        assert other_loop_models == ["o1-preview"]
+
 
 class TestSemanticConfigValidation:
     """Test config validation for semantic_keyword_matching."""
