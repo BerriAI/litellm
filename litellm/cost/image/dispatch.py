@@ -66,6 +66,11 @@ def _openai_image_cost_from_usage(
 
 
 _IMAGE_SIZE_PATTERN: Final = re.compile(r"\d+(?:x|-x-|\*)\d+")
+_DEFAULT_IMAGE_SIZE: Final = "1024-x-1024"
+
+
+def _dimensions_or_default(size: str) -> str:
+    return size if _IMAGE_SIZE_PATTERN.fullmatch(size) else _DEFAULT_IMAGE_SIZE
 
 
 def _requested_image_param(optional_params: Mapping[str, object] | None, key: str) -> str | None:
@@ -195,7 +200,7 @@ class CostCalculatorUtils:
         )
 
         resolved_size: Final = (
-            size or completion_response.size or _requested_image_size(optional_params) or "1024-x-1024"
+            size or completion_response.size or _requested_image_size(optional_params) or _DEFAULT_IMAGE_SIZE
         )
         resolved_quality: Final = (
             quality or completion_response.quality or _requested_image_param(optional_params, "quality") or "standard"
@@ -311,7 +316,7 @@ class CostCalculatorUtils:
                 quality=resolved_quality,
                 custom_llm_provider=custom_llm_provider,
                 n=resolved_n,
-                size=resolved_size,
+                size=_dimensions_or_default(resolved_size),
                 optional_params=optional_params,
                 model_info=pricing,
             )

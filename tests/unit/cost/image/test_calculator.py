@@ -2,6 +2,7 @@ from typing import Final
 
 import pytest
 
+import litellm
 from litellm.cost.image.calculator import (
     ImageGenerationCostCalculator,
     ImageGenerationCostRequest,
@@ -79,4 +80,31 @@ def test_gpt_image_deployment_without_prices_is_billed_from_cost_map_token_rates
 
     cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
 
-    assert cost.total_cost == pytest.approx(11 * 5e-06 + 196 * 3e-05)
+    rates: Final = litellm.get_model_info(model="gpt-image-2", custom_llm_provider="openai")
+    assert cost.total_cost == pytest.approx(
+        11 * rates["input_cost_per_token"] + 196 * rates["output_cost_per_image_token"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("deployment_prices", "expected_cost"),
+    [
+        ({"output_cost_per_image": 0.123}, 0.123),
+        ({"input_cost_per_pixel": 1e-7}, 1024 * 1024 * 1e-7),
+    ],
+)
+def test_gpt_image_deployment_unit_price_is_billed_when_the_only_known_size_is_auto(
+    deployment_prices: ModelInfo, expected_cost: float
+) -> None:
+    response: Final = _gpt_image_2_response()
+    response.size = "auto"
+    request: Final = ImageGenerationCostRequest(
+        model="gpt-image-2",
+        custom_llm_provider="openai",
+        completion_response=response,
+        model_info=deployment_prices,
+    )
+
+    cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
+
+    assert cost.total_cost == pytest.approx(expected_cost)
