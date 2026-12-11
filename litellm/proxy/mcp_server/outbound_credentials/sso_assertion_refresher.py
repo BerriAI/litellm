@@ -42,7 +42,6 @@ recorded. On the refusal path, the loser pays for one retry before that challeng
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from collections.abc import Callable, Mapping
@@ -86,7 +85,7 @@ from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
     is_saml_assertion,
     persist_sso_identity_assertion,
 )
-from litellm.secret_managers.main import get_secret_str_with_env_fallback
+from litellm.secret_managers.main import async_get_secret_str_with_env_fallback, get_secret_str_with_env_fallback
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.mcp import MCPTokenEndpointAuthMethod
 
@@ -174,6 +173,30 @@ def sso_client_config(env: Mapping[str, str]) -> SSOClientConfig | None:
             or (_MICROSOFT_TOKEN_ENDPOINT_TEMPLATE.format(tenant=tenant) if tenant else None),
             env.get("MICROSOFT_CLIENT_ID"),
             get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=env),
+            "client_secret_basic",
+        )
+    includes_client_id: Final = env.get("GENERIC_INCLUDE_CLIENT_ID", "false").lower() == "true"
+    return _confidential_client(
+        env.get("GENERIC_TOKEN_ENDPOINT"),
+        env.get("GENERIC_CLIENT_ID"),
+        env.get("GENERIC_CLIENT_SECRET"),
+        "client_secret_post" if includes_client_id else "client_secret_basic",
+    )
+
+
+async def async_sso_client_config(env: Mapping[str, str]) -> SSOClientConfig | None:
+    """Async counterpart to ``sso_client_config`` using async secret manager reads."""
+    if env.get("GOOGLE_CLIENT_ID") is not None:
+        return _confidential_client(
+            _GOOGLE_TOKEN_ENDPOINT, env.get("GOOGLE_CLIENT_ID"), env.get("GOOGLE_CLIENT_SECRET"), "client_secret_basic"
+        )
+    if env.get("MICROSOFT_CLIENT_ID") is not None:
+        tenant: Final = env.get("MICROSOFT_TENANT")
+        return _confidential_client(
+            env.get("MICROSOFT_TOKEN_ENDPOINT")
+            or (_MICROSOFT_TOKEN_ENDPOINT_TEMPLATE.format(tenant=tenant) if tenant else None),
+            env.get("MICROSOFT_CLIENT_ID"),
+            await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=env),
             "client_secret_basic",
         )
     includes_client_id: Final = env.get("GENERIC_INCLUDE_CLIENT_ID", "false").lower() == "true"
@@ -289,7 +312,7 @@ class SSOAssertionRefresher:
         self,
         transport: TokenEndpointTransport,
         *,
-        client_config: Callable[[], SSOClientConfig | None] = lambda: sso_client_config(os.environ),
+        client_config: Callable[[], SSOClientConfig | None] | None = None,
         read: AssertionRead = fetch_sso_identity_assertion,
         write: AssertionWrite = persist_sso_identity_assertion,
     ) -> None:
@@ -317,7 +340,9 @@ class SSOAssertionRefresher:
                 user_id,
             )
             return Error(RefreshFailure.of_rejected("no refresh token was captured at sign-in"))
-        config: Final = await asyncio.to_thread(self._client_config)
+        config: Final = (
+            await async_sso_client_config(os.environ) if self._client_config is None else self._client_config()
+        )
         if config is None:
             verbose_proxy_logger.warning(
                 "ID-JAG: the stored IdP identity assertion for user_id=%s has expired and cannot be renewed "

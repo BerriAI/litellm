@@ -53,7 +53,10 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     safe_get_request_parsed_body,
 )
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
-from litellm.secret_managers.main import get_secret_str_with_env_fallback
+from litellm.secret_managers.main import (
+    async_get_secret_str_with_env_fallback,
+    get_secret_str_with_env_fallback,
+)
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
 )
@@ -2412,6 +2415,12 @@ def _is_microsoft_ready() -> bool:
     )
 
 
+async def _async_is_microsoft_ready() -> bool:
+    if not (bool(os.getenv("MICROSOFT_CLIENT_ID")) and bool(os.getenv("MICROSOFT_TENANT"))):
+        return False
+    return bool(await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"))
+
+
 def _is_generic_oauth_ready() -> bool:
     return (
         bool(os.getenv("GENERIC_CLIENT_ID"))
@@ -2455,6 +2464,11 @@ def is_sso_provider_fully_configured() -> bool:
     configured provider that would otherwise satisfy this gate.
     """
     return _is_google_ready() or _is_microsoft_ready() or _is_generic_oauth_ready() or _is_saml_ready()
+
+
+async def async_is_sso_provider_fully_configured() -> bool:
+    """Async counterpart to ``is_sso_provider_fully_configured`` for request handlers."""
+    return _is_google_ready() or await _async_is_microsoft_ready() or _is_generic_oauth_ready() or _is_saml_ready()
 
 
 def get_customer_user_header_from_mapping(user_id_mapping: object) -> list | None:

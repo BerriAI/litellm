@@ -1,5 +1,4 @@
 import ast
-import asyncio
 import base64
 import os
 import time
@@ -20,8 +19,9 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
 )
-from litellm.secret_managers.secret_manager_handler import get_secret_from_manager
+from litellm.secret_managers.secret_manager_handler import async_get_secret_from_manager, get_secret_from_manager
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.secret_managers.main import KeyManagementSettings
 
 oidc_cache: Final = DualCache()
 
@@ -168,22 +168,25 @@ def get_secret_str(
     return value
 
 
-def _read_secret_from_manager(secret_name: str, fallback_env: Mapping[str, str]) -> str | None:
+def _resolve_secret_manager_request(
+    secret_name: str,
+) -> tuple[object, str, KeyManagementSettings | None]:
     key_management_system: Final = litellm._key_management_system
     key_management_settings: Final = litellm._key_management_settings
+    client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
+    base_manager: Final = key_management_system.value if key_management_system is not None else "local"
+    if (
+        key_management_settings is not None
+        and key_management_settings.hosted_keys is not None
+        and secret_name not in key_management_settings.hosted_keys
+    ):
+        return client, "local", key_management_settings
+    return client, base_manager, key_management_settings
+
+
+def _read_secret_from_manager(secret_name: str, fallback_env: Mapping[str, str]) -> str | None:
     try:
-        client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
-        key_manager = "local"
-        if key_management_system is not None:
-            key_manager = key_management_system.value
-
-        if key_management_settings is not None:
-            if (
-                key_management_settings.hosted_keys is not None
-                and secret_name not in key_management_settings.hosted_keys
-            ):
-                key_manager = "local"
-
+        client, key_manager, key_management_settings = _resolve_secret_manager_request(secret_name)
         return get_secret_from_manager(
             client=client,
             key_manager=key_manager,
@@ -219,15 +222,36 @@ def get_secret_str_with_env_fallback(
     return env_map.get(env_key)
 
 
+async def _async_read_secret_from_manager(secret_name: str, fallback_env: Mapping[str, str]) -> str | None:
+    try:
+        client, key_manager, key_management_settings = _resolve_secret_manager_request(secret_name)
+        return await async_get_secret_from_manager(
+            client=client,
+            key_manager=key_manager,
+            secret_name=secret_name,
+            key_management_settings=key_management_settings,
+        )
+    except Exception as e:  # noqa: BLE001  # mirrors _read_secret_from_manager fallback on any manager failure
+        verbose_logger.error(
+            "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
+            secret_name,
+            e,
+            traceback.format_exc(),
+        )
+        return fallback_env.get(secret_name)
+
+
 async def async_get_secret_str_with_env_fallback(
     secret_name: str,
     env: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Async counterpart to ``get_secret_str_with_env_fallback`` that runs manager reads off the event loop."""
+    """Async counterpart to ``get_secret_str_with_env_fallback`` using async secret manager reads."""
     env_key: Final = secret_name.removeprefix("os.environ/")
     env_map: Final = os.environ if env is None else env
     if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
-        return await asyncio.to_thread(get_secret_str_with_env_fallback, secret_name, env_map)
+        secret: Final = await _async_read_secret_from_manager(secret_name=env_key, fallback_env=env_map)
+        if isinstance(secret, str) and secret:
+            return secret
     return env_map.get(env_key)
 
 

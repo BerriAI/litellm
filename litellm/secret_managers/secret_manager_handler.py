@@ -4,6 +4,7 @@ Secret Manager Handler
 Handles retrieving secrets from different secret management systems.
 """
 
+import asyncio
 import base64
 import os
 from collections.abc import Mapping
@@ -43,6 +44,16 @@ class _GoogleSecretManagerClient(Protocol):
 
 class _SyncSecretReader(Protocol):
     def sync_read_secret(self, secret_name: str) -> str | None: ...
+
+
+class _AsyncSecretReader(Protocol):
+    async def async_read_secret(self, secret_name: str) -> str | None: ...
+
+
+class _AsyncOptionalParamsSecretReader(Protocol):
+    async def async_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None
+    ) -> str | None: ...
 
 
 class _InfisicalSecret(Protocol):
@@ -214,3 +225,82 @@ def get_secret_from_manager(
         secret = infisical_client.get_secret(secret_name).secret_value
 
     return secret
+
+
+async def async_get_secret_from_manager(
+    client: object,
+    key_manager: str,
+    secret_name: str,
+    key_management_settings: KeyManagementSettings | None = None,
+) -> str | None:
+    """Async counterpart to ``get_secret_from_manager``.
+
+    Uses native ``async_read_secret`` on async-capable secret managers (avoiding both
+    event-loop blocking and cross-thread reuse of the shared sync httpx client), and
+    falls back to ``asyncio.to_thread`` only for sync-only SDK clients.
+    """
+    if key_manager == KeyManagementSystem.AWS_SECRET_MANAGER.value:
+        from litellm.secret_managers.aws_secret_manager_v2 import AWSSecretsManagerV2
+
+        if isinstance(client, AWSSecretsManagerV2):
+            primary_secret_name: Final = (
+                key_management_settings.primary_secret_name if key_management_settings is not None else None
+            )
+            aws_secret: Final = await client.async_read_secret(
+                secret_name=secret_name,
+                primary_secret_name=primary_secret_name,
+            )
+            print_verbose(f"get_secret_value_response: [set={aws_secret is not None}]")
+            return aws_secret
+        return None
+
+    if key_manager == KeyManagementSystem.GOOGLE_SECRET_MANAGER.value and hasattr(client, "async_read_secret"):
+        google_async_client: Final = require_attributes(client, _AsyncSecretReader, "async_read_secret")
+        google_secret: Final = await google_async_client.async_read_secret(secret_name=secret_name)
+        print_verbose(f"secret from google secret manager: [set={google_secret is not None}]")
+        if google_secret is None:
+            raise ValueError(f"No secret found in Google Secret Manager for {secret_name}")
+        return google_secret
+
+    if key_manager == KeyManagementSystem.HASHICORP_VAULT.value:
+        hashicorp_async_client: Final = require_attributes(client, _AsyncSecretReader, "async_read_secret")
+        hashicorp_secret: Final = await hashicorp_async_client.async_read_secret(secret_name=secret_name)
+        if hashicorp_secret is None:
+            raise ValueError(f"No secret found in Hashicorp Secret Manager for {secret_name}")
+        return hashicorp_secret
+
+    if key_manager == KeyManagementSystem.CYBERARK.value:
+        cyberark_async_client: Final = require_attributes(client, _AsyncSecretReader, "async_read_secret")
+        cyberark_secret: Final = await cyberark_async_client.async_read_secret(secret_name=secret_name)
+        if cyberark_secret is None:
+            raise ValueError(f"No secret found in CyberArk Secret Manager for {secret_name}")
+        return cyberark_secret
+
+    if key_manager == KeyManagementSystem.CUSTOM.value:
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+
+        if isinstance(client, CustomSecretManager):
+            custom_async_client: Final = require_attributes(
+                client, _AsyncOptionalParamsSecretReader, "async_read_secret"
+            )
+            custom_secret: Final = await custom_async_client.async_read_secret(
+                secret_name=secret_name,
+                optional_params=(key_management_settings.model_dump() if key_management_settings else None),
+            )
+            if custom_secret is None:
+                raise ValueError(f"No secret found in Custom Secret Manager for {secret_name}")
+            return custom_secret
+        raise ValueError(
+            f"Custom secret manager client must be an instance of CustomSecretManager, got {type(client).__name__}"
+        )
+
+    if key_manager == "local":
+        return os.getenv(secret_name)
+
+    return await asyncio.to_thread(
+        get_secret_from_manager,
+        client=client,
+        key_manager=key_manager,
+        secret_name=secret_name,
+        key_management_settings=key_management_settings,
+    )
