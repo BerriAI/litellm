@@ -17719,6 +17719,10 @@
         "softBudget": "预算预警阈值：",
         "budgetReset": "预算重置：",
         "never": "永不",
+        "budgetWindow": {
+          "line": "预算周期（{{duration}}）：${{limit}}",
+          "lineWithSpent": "预算周期（{{duration}}）：${{limit}}，已产生费用 ${{spent}}"
+        },
         "perModelBudget": {
           "line": "单模型预算（{{model}}）：${{limit}} / {{period}}",
           "lineWithSpent": "单模型预算（{{model}}）：${{limit}} / {{period}}，已产生费用 ${{spent}}"
@@ -21736,6 +21740,16 @@
         "lastUpdated": "最近更新时间",
         "maxBudget": "预算上限",
         "budgetReset": "预算重置",
+        "budgetWindows": "预算周期",
+        "budgetWindow": {
+          "line": "${{limit}} / {{duration}}",
+          "lineWithSpent": "${{limit}} / {{duration}}，已产生费用 ${{spent}}"
+        },
+        "perModelBudgets": "单模型预算",
+        "perModelBudget": {
+          "line": "{{model}}：${{limit}} / {{period}}",
+          "lineWithSpent": "{{model}}：${{limit}} / {{period}}，已产生费用 ${{spent}}"
+        },
         "metadata": "元数据",
         "mcpPermissions": "MCP 权限",
         "notSet": "未设置",

@@ -17859,6 +17859,10 @@
         "softBudget": "Soft Budget:",
         "budgetReset": "Budget Reset: ",
         "never": "Never",
+        "budgetWindow": {
+          "line": "Budget Window ({{duration}}): ${{limit}}",
+          "lineWithSpent": "Budget Window ({{duration}}): ${{limit}}, spent ${{spent}}"
+        },
         "perModelBudget": {
           "line": "Per-Model Budget ({{model}}): ${{limit}} per {{period}}",
           "lineWithSpent": "Per-Model Budget ({{model}}): ${{limit}} per {{period}}, spent ${{spent}}"
@@ -21885,6 +21889,16 @@
         "lastUpdated": "Last Updated",
         "maxBudget": "Max Budget",
         "budgetReset": "Budget Reset",
+        "budgetWindows": "Budget Windows",
+        "budgetWindow": {
+          "line": "${{limit}} per {{duration}}",
+          "lineWithSpent": "${{limit}} per {{duration}}, spent ${{spent}}"
+        },
+        "perModelBudgets": "Per-Model Budgets",
+        "perModelBudget": {
+          "line": "{{model}}: ${{limit}} per {{period}}",
+          "lineWithSpent": "{{model}}: ${{limit}} per {{period}}, spent ${{spent}}"
+        },
         "metadata": "Metadata",
         "mcpPermissions": "MCP Permissions",
         "notSet": "Not Set",

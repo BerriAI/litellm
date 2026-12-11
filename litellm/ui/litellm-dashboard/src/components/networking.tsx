@@ -104,6 +104,7 @@ import type {
   SkillUploadMetadata,
 } from "./claude_code_plugins/types";
 import type { ModelBudgetUsage, ModelMaxBudget } from "./key_team_helpers/ModelMaxBudgetEditor";
+import type { BudgetLimitUsage, StoredBudgetLimit } from "./key_team_helpers/budgetLimitsPayload";
 import type { StoredModelMaxBudget } from "./key_team_helpers/modelMaxBudgetPayload";
 import type { ObjectPermission } from "./object_permission_types";
 import type { components } from "@/lib/http/schema";
@@ -1177,6 +1178,8 @@ export interface UserInfoV2Response {
   models: string[];
   budget_duration: string | null;
   budget_reset_at: string | null;
+  budget_limits?: StoredBudgetLimit[] | null;
+  budget_limits_usage?: Record<string, BudgetLimitUsage> | null;
   metadata: Record<string, any> | null;
   created_at: string | null;
   updated_at: string | null;

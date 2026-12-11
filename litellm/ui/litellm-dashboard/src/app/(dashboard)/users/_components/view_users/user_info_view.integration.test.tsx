@@ -286,6 +286,42 @@ describe("UserInfoView add-to-team form", () => {
       await openEditor(user);
       expect(screen.getByRole("combobox", { name: "Reset Budget" })).toHaveTextContent("Never resets");
     });
+
+    it("renders configured budget_limits and model_max_budget in Details and persists budget_limits edits and clears", async () => {
+      mockUserGetInfoV2.mockResolvedValue({
+        ...MOCK_USER_DATA,
+        budget_limits: [{ budget_duration: "24h", max_budget: 15, reset_at: "2026-12-12T00:00:00Z" }],
+        budget_limits_usage: { "24h": { current_spend: 1.5 } },
+        model_max_budget: { "gpt-4": { budget_limit: 5, time_period: "30d" } },
+        model_max_budget_usage: { "gpt-4": { current_spend: 0.75, budget_limit: 5, time_period: "30d" } },
+      });
+
+      const user = setup();
+      render(<UserInfoView {...budgetProps} />);
+
+      await user.click(await screen.findByRole("tab", { name: "Details" }));
+      expect(await screen.findByText(/\$15 per 24h, spent \$1\.5/i)).toBeVisible();
+      expect(screen.getByText(/gpt-4: \$5 per 30d, spent \$0\.75/i)).toBeVisible();
+
+      await user.click(screen.getByRole("button", { name: /edit settings/i }));
+      const inputs = await screen.findAllByPlaceholderText("Max Budget");
+      expect(inputs[0]).toHaveValue(15);
+
+      fireEvent.change(inputs[0], { target: { value: "30" } });
+      await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(1));
+      expect(mockUserUpdateUserCall.mock.calls[0][1].budget_limits).toEqual([{ budget_duration: "24h", max_budget: 30 }]);
+      expect(await screen.findByText(/\$30 per 24h/i)).toBeVisible();
+
+      await user.click(screen.getByRole("button", { name: /edit settings/i }));
+      await user.click(await screen.findByRole("button", { name: "✕" }));
+      await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(2));
+      expect(mockUserUpdateUserCall.mock.calls[1][1].budget_limits).toEqual([]);
+      expect(screen.queryByText(/\$30 per 24h/i)).not.toBeInTheDocument();
+    });
   });
 
   it("offers only the teams the user is not already a member of", async () => {
