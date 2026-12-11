@@ -115,6 +115,40 @@ function ArtifactHeader({
   );
 }
 
+function ConfirmArtifactDeletion({
+  artifact,
+  deleting,
+  onClose,
+  onConfirm,
+}: {
+  artifact: Artifact;
+  deleting: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <DeleteResourceModal
+      isOpen
+      title={t("artifacts.view.deleteModal.title")}
+      message={t("artifacts.view.deleteModal.message")}
+      resourceInformationTitle={t("artifacts.view.deleteModal.infoTitle")}
+      resourceInformation={[
+        { label: t("artifacts.view.deleteModal.fields.title"), value: artifact.title },
+        { label: t("artifacts.view.deleteModal.fields.artifactId"), value: artifact.artifact_id, code: true },
+        {
+          label: t("artifacts.view.deleteModal.fields.owner"),
+          value: artifact.owner_user_email ?? artifact.owner_user_id,
+          code: !artifact.owner_user_email,
+        },
+      ]}
+      onCancel={onClose}
+      onOk={onConfirm}
+      confirmLoading={deleting}
+    />
+  );
+}
+
 function useArtifactList(scope: string, collection: ArtifactSection | "shared", titleSearch: string, enabled: boolean) {
   const listQuery = {
     queryKey: [ARTIFACT_LIST_KEY, scope, collection, titleSearch],
@@ -188,12 +222,12 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
       toast.error(t("artifacts.view.toasts.deleteFailed", { error: error.message }));
     },
   });
-  const deleting = deleteMutation.isPending;
+  const firstPage = data?.pages[0];
 
   const rows = useMemo(() => (enabled ? data?.pages.flatMap((page) => page.artifacts) ?? [] : []), [data, enabled]);
 
   function renderContent() {
-    if (section === "manage" && !isAdmin) return <p role="status">{t("artifacts.browse.adminOnly")}</p>;
+    if (!permitted) return <p role="status">{t("artifacts.browse.adminOnly")}</p>;
     if (error)
       return (
         <div role="status" className="rounded-lg border bg-muted/40 p-6 text-sm">
@@ -257,10 +291,10 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
 
       <ArtifactShareDialog
         scope={scope}
-        key={sharing?.artifact_id ?? "closed"}
+        key={sharing?.artifact_id}
         artifact={sharing}
-        allowPublicLinks={data?.pages[0]?.allow_public_links ?? false}
-        allowSharingWithEveryone={data?.pages[0]?.allow_sharing_with_everyone ?? false}
+        allowPublicLinks={Boolean(firstPage?.allow_public_links)}
+        allowSharingWithEveryone={Boolean(firstPage?.allow_sharing_with_everyone)}
         isSaving={shareMutation.isPending}
         onClose={() => setSharing(null)}
         onSave={(nextVisibility, shareWith) => {
@@ -270,34 +304,14 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
         }}
       />
 
-      <DeleteResourceModal
-        isOpen={!!artifactToDelete}
-        title={t("artifacts.view.deleteModal.title")}
-        message={t("artifacts.view.deleteModal.message")}
-        resourceInformationTitle={t("artifacts.view.deleteModal.infoTitle")}
-        resourceInformation={
-          artifactToDelete
-            ? [
-                { label: t("artifacts.view.deleteModal.fields.title"), value: artifactToDelete.title },
-                {
-                  label: t("artifacts.view.deleteModal.fields.artifactId"),
-                  value: artifactToDelete.artifact_id,
-                  code: true,
-                },
-                {
-                  label: t("artifacts.view.deleteModal.fields.owner"),
-                  value: artifactToDelete.owner_user_email ?? artifactToDelete.owner_user_id,
-                  code: !artifactToDelete.owner_user_email,
-                },
-              ]
-            : []
-        }
-        onCancel={() => setArtifactToDelete(null)}
-        onOk={() => {
-          if (artifactToDelete) deleteMutation.mutate(artifactToDelete);
-        }}
-        confirmLoading={deleting}
-      />
+      {artifactToDelete && (
+        <ConfirmArtifactDeletion
+          artifact={artifactToDelete}
+          deleting={deleteMutation.isPending}
+          onClose={() => setArtifactToDelete(null)}
+          onConfirm={() => deleteMutation.mutate(artifactToDelete)}
+        />
+      )}
     </>
   );
 }

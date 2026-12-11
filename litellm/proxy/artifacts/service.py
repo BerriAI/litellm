@@ -340,6 +340,7 @@ def _listed_for(
     if scope in {"accessible", "manage"} and viewer.is_admin:
         return None
     invited: Final = {"shares": {"some": {"user_id": viewer.user_id}}}
+    # bounded-ok: the teams on one user row
     team: Final = {"visibility": ArtifactVisibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}}
     if scope == "shared":
         return {"user_id": {"not": viewer.user_id}, "OR": [invited, team]}
