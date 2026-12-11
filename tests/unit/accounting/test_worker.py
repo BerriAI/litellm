@@ -167,6 +167,45 @@ async def test_delivery_charges_the_creating_key_despite_an_orphaned_maintenance
         sync_redis.close()
 
 
+@dataclass
+class _LedgerWhoseRetryClaimTimesOut:
+    pending_count: int
+    cleanups: int = 0
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT delivery_id, attempts"):
+            if args[1]:
+                raise OSError("retry claim did not answer before the transaction timed out")
+            return ()
+        if "pending_count" in query:
+            return ({"pending_count": self.pending_count, "parked_count": 0, "oldest_pending_seconds": 0},)
+        return ({"batch_count": 0, "table_bytes": 0},)
+
+    async def execute(self, query: str, *args: object) -> int:
+        self.cleanups += query.startswith('DELETE FROM "LiteLLM_SpendLogDelivery"')
+        return 0
+
+    def update_key(self, *, where: object, data: object) -> None:
+        raise AssertionError("no delivery was claimed, so no key may be charged")
+
+
+@pytest.mark.asyncio
+async def test_a_flush_whose_retry_claim_times_out_still_cleans_up_applied_rows_and_reports_the_backlog() -> None:
+    ledger: Final = _LedgerWhoseRetryClaimTimesOut(pending_count=4_800_000)
+    instruments: Final = metrics._instruments()
+    assert instruments is not None
+    instruments.pending.set(0)
+
+    with pytest.raises(OSError, match="retry claim did not answer"):
+        await flush_accounting_deliveries(
+            DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+            _database_over(ledger),
+            ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        )
+
+    assert (ledger.cleanups, instruments.pending.collect()[0].samples[0].value) == (1, 4_800_000)
+
+
 class _CustomerLedger:
     def __init__(self, fail_acknowledgement: bool) -> None:
         self.pending = True

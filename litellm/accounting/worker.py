@@ -127,14 +127,31 @@ async def flush_accounting_deliveries(
             )
         return result
 
-    fresh_deadline: Final = time.monotonic() + 5
-    for _ in range(batch_size):
-        if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
-            break
-    retry_deadline: Final = time.monotonic() + 5
-    for _ in range(batch_size):
-        if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
-            break
+    async def drain() -> None:
+        fresh_deadline: Final = time.monotonic() + 5
+        for _ in range(batch_size):
+            if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
+                break
+        retry_deadline: Final = time.monotonic() + 5
+        for _ in range(batch_size):
+            if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
+                break
+
+    try:
+        await drain()
+    except Exception:
+        await _clean_up_and_report(writer, repository, proxy_logging_obj, batch_size, started)
+        raise
+    await _clean_up_and_report(writer, repository, proxy_logging_obj, batch_size, started)
+
+
+async def _clean_up_and_report(
+    writer: "DBSpendUpdateWriter",
+    repository: AccountingDeliveryRepository,
+    proxy_logging_obj: "ProxyLogging",
+    batch_size: int,
+    started: float,
+) -> None:
     acquired: Final = await writer.pod_lock_manager.acquire_lock(cronjob_id=_JOB, allow_reentrant=False)
     if acquired is False:
         return
