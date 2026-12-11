@@ -296,6 +296,16 @@ async def test_completion_by_deployment_id_calls_that_deployment(
             "T",
             "azure/x*y",
         ),
+        (
+            deployment(
+                "gpt-*",
+                "gpt-4o-mini",
+                model="azure/*",
+                model_info={"team_id": "T", "team_public_model_name": "openai/*"},
+            ),
+            "T",
+            "azure/gpt-4o-mini",
+        ),
     ],
 )
 async def test_a_wildcard_deployment_named_by_its_id_is_filled_from_its_own_pattern(

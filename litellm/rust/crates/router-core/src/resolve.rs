@@ -302,19 +302,17 @@ fn filled_from_own_patterns(
         .collect()
 }
 
-fn misses_own_patterns(deployment: &Deployment, name: &str) -> bool {
-    let patterns: Vec<&str> = own_patterns(deployment).collect();
+fn misses_first_own_pattern(deployment: &Deployment, name: &str) -> bool {
     deployment.params.model.contains('*')
-        && !patterns.is_empty()
-        && patterns
-            .iter()
-            .all(|pattern| regex_match(&pattern_to_regex(pattern), name).is_none())
+        && own_patterns(deployment)
+            .next()
+            .is_some_and(|pattern| regex_match(&pattern_to_regex(pattern), name).is_none())
 }
 
 /// The name resolution would look for under its provider (`get_pattern`'s second spelling), which
 /// only the host can infer: one that reaches the pattern routers and that no pattern matches as
 /// spelled, or one that names (by id, group, routing group, or an alias to either) a wildcard
-/// deployment none of its own patterns match as spelled.
+/// deployment whose first own pattern misses it as spelled.
 pub(crate) fn wildcard_name<'a>(
     registry: &'a Registry,
     name: &'a str,
@@ -327,7 +325,7 @@ pub(crate) fn wildcard_name<'a>(
     if !registry.has_name(name)
         && let Some(deployment) = registry.deployment(name)
     {
-        return misses_own_patterns(&deployment, name).then_some(name);
+        return misses_first_own_pattern(&deployment, name).then_some(name);
     }
     let lookup = crate::lookup::Lookup::new(registry);
     let team_patterns = team_id.is_some_and(|team| lookup.has_team_wildcards(team));
@@ -342,7 +340,7 @@ pub(crate) fn wildcard_name<'a>(
     if !listed.is_empty() {
         return listed
             .iter()
-            .any(|deployment| misses_own_patterns(deployment, name))
+            .any(|deployment| misses_first_own_pattern(deployment, name))
             .then_some(name);
     }
     let team_misses = || team_id.is_none_or(|team| lookup.team_wildcard(model, team).is_empty());
@@ -855,6 +853,36 @@ mod tests {
         .unwrap();
         assert_eq!(resolution.kind, ResolveKind::Id);
         assert_eq!(resolution.deployments[0].params.model, expected_model);
+    }
+
+    #[rstest]
+    fn a_team_pattern_matching_under_the_provider_fills_before_the_deployments_own_name() {
+        let registry = registry(json!([
+            {"model_name": "gpt-*", "litellm_params": {"model": "azure/*"},
+             "model_info": {"id": "gpt-4o-mini", "team_id": "T", "team_public_model_name": "openai/*"}},
+        ]));
+        assert_eq!(
+            wildcard_name(&registry, "gpt-4o-mini", false, Some("T")),
+            Some("gpt-4o-mini")
+        );
+        let caller = Caller {
+            team_id: Some("T"),
+            wildcard_request: Some("openai/gpt-4o-mini"),
+            ..Caller::default()
+        };
+        let resolution = resolve_request(
+            &registry,
+            "gpt-4o-mini",
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolution.kind, ResolveKind::Id);
+        assert_eq!(resolution.deployments[0].params.model, "azure/gpt-4o-mini");
     }
 
     fn wildcard_with_its_own_cache_flags(aliases: &[(&str, &str)]) -> Registry {
