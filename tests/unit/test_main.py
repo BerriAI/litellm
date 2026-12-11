@@ -4251,6 +4251,7 @@ def provider_config_defaults() -> Iterator[None]:
             *_TOKEN_LIMIT_FIELDS,
             *_UNLISTED_DEFAULT_FIELDS,
             "n",
+            "stop",
             "temperature",
             _KEY_COMPLETION_DOES_NOT_TAKE,
         ):
@@ -4397,16 +4398,32 @@ def test_a_provider_config_default_keeps_the_reasoning_effort_drop_warning_to_on
 
 
 @pytest.mark.usefixtures("provider_config_defaults")
-@pytest.mark.parametrize("drop_params", [{}, {"drop_params": True}], ids=["no-drop-params", "drop-params"])
 @pytest.mark.parametrize("field", _UNLISTED_DEFAULT_FIELDS)
-def test_an_openai_config_default_litellm_does_not_list_for_the_model_is_still_sent(
-    field: str, drop_params: Mapping[str, bool], openai_chat_route: respx.Route
+def test_an_openai_config_default_litellm_does_not_list_for_the_model_is_still_sent_without_drop_params(
+    field: str, openai_chat_route: respx.Route
 ):
     litellm.OpenAIConfig(**{field: 0.1})
 
-    _openai_chat("gpt-5.4-mini", **drop_params)
+    _openai_chat("gpt-5.4-mini")
 
     assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)[field] == 0.1
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize("drop_switch", ["request", "global"])
+@pytest.mark.parametrize("field, value", [("stop", ["."]), ("frequency_penalty", 0.1)], ids=["stop", "penalty"])
+def test_drop_params_treats_an_openai_config_default_litellm_does_not_list_like_the_same_call_value(
+    field: str, value: object, drop_switch: str, openai_chat_route: respx.Route, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "drop_params", drop_switch == "global")
+    request_drop: Final = {"drop_params": True} if drop_switch == "request" else {}
+    _openai_chat("gpt-5.4-mini", **request_drop, **{field: value})
+    sent_from_call: Final = field in _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)
+    litellm.OpenAIConfig(**{field: value})
+
+    _openai_chat("gpt-5.4-mini", **request_drop)
+
+    assert (field in _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)) == sent_from_call
 
 
 @pytest.mark.usefixtures("provider_config_defaults")

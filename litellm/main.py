@@ -6076,6 +6076,7 @@ def _with_config_defaults(
     custom_llm_provider: str,
     base_model: str | None,
     allowed_openai_params: object,
+    drops_unsupported: bool,
 ) -> _CallParams:
     config: Final = _chat_config_defaults(chat_handler, azure_detection_model)
     unset: Final = _unset_config_defaults(config, requested_args)
@@ -6091,13 +6092,13 @@ def _with_config_defaults(
         if unset
         else frozenset[str]()
     )
-    unaccepted: Final = unset.keys() - accepted
+    sent_raw: Final = frozenset[str]() if drops_unsupported else unset.keys() - accepted
     return _CallParams(
         mapping_args=MappingProxyType(
             {**requested_args, **{name: value for name, value in unset.items() if name in accepted}}
         ),
         raw_config_defaults=MappingProxyType(
-            {name: value for name, value in config.items() if name not in requested_args or name in unaccepted}
+            {name: value for name, value in config.items() if name not in requested_args or name in sent_raw}
         ),
     )
 
@@ -6900,6 +6901,7 @@ def completion(
             custom_llm_provider=custom_llm_provider,
             base_model=deployment_base_model,
             allowed_openai_params=allowed_openai_params,
+            drops_unsupported=drop_unsupported_reasoning,
         )
         mapping_special_params: Final = MappingProxyType(dict(provider_params))
 
