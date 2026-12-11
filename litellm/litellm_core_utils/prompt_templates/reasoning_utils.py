@@ -113,7 +113,7 @@ def encrypted_content_of_block(block: Mapping[str, object]) -> str | None:
 
 
 _UNVERIFIED_ENCRYPTED_CONTENT: Final = re.compile(
-    r"encrypted content \S+ could not be verified|invalid encrypted protected value", re.IGNORECASE
+    r"encrypted content \S+ could not be verified|invalid encrypted (?:protected value|reasoning)", re.IGNORECASE
 )
 
 

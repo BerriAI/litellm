@@ -9219,16 +9219,28 @@ def _carries_foreign_sub_agent_content(sent_input: _SentInput) -> bool:
     return _FOREIGN_REASONING_BLOB in json.dumps(sent_input)
 
 
-_BEDROCK_ENCRYPTED_CONTENT_REJECTION: Final[Mapping[str, object]] = MappingProxyType(
-    {
-        "error": {
-            "message": "invalid encrypted protected value",
-            "type": "invalid_request_error",
-            "param": None,
-            "code": "validation_error",
-        }
-    }
-)
+def _bedrock_rejection(message: str) -> Mapping[str, object]:
+    return {"error": {"message": message, "type": "invalid_request_error", "param": None, "code": "validation_error"}}
+
+
+_BEDROCK_ENCRYPTED_CONTENT_REJECTION: Final = _bedrock_rejection("invalid encrypted protected value")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_a_thread_switched_to_bedrock_resends_once_without_the_reasoning_it_cannot_decrypt(
+    is_async: bool,
+) -> None:
+    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning(
+        rejection=_bedrock_rejection("invalid encrypted reasoning")
+    )
+
+    answer: Final = await _switched_thread_answer(
+        upstream, _SwitchedThreadCall("openai", False, _switched_thread()), is_async=is_async
+    )
+
+    assert answer == "hello"
+    assert upstream.inputs == (tuple(_switched_thread()), _STRIPPED_SWITCHED_THREAD)
 
 
 @pytest.mark.asyncio
