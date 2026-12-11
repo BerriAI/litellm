@@ -108294,12 +108294,12 @@
     },
     "fal_ai/minimax/h3-max-turbo/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 768p rate"},
+        "metadata": {"comment":"per second of generated video by resolution, $0.025 at 480p, $0.04 at 768p, and $0.08 at 1080p on the page, and fal billed 2.5 x-fal-billable-units for 5 seconds at 480P and 4.0 at 768P at the pricing API unit price $0.05 on 2026-12-11; output_cost_per_second is the default resolution 768p rate; reference tokens beyond the included 4,096 cost $0.024 per 1K and are not tracked"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.08,
-        "output_cost_per_second_1080p": 0.16,
-        "output_cost_per_second_480p": 0.05,
-        "output_cost_per_second_768p": 0.08,
+        "output_cost_per_second": 0.04,
+        "output_cost_per_second_1080p": 0.08,
+        "output_cost_per_second_480p": 0.025,
+        "output_cost_per_second_768p": 0.04,
         "source": "https://fal.ai/models/minimax/h3-max-turbo/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
