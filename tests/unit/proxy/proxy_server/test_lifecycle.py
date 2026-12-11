@@ -1103,10 +1103,10 @@ async def test_proxy_shutdown_commits_spend_before_waiting_on_a_slow_logging_tas
                 scheduler.shutdown(wait=False)
 
     assert flushes == [
-        ("spend counters", False),
         ("spend logs", False),
-        ("spend counters", True),
+        ("spend counters", False),
         ("spend logs", True),
+        ("spend counters", True),
     ]
 
 

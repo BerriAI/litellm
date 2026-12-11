@@ -668,6 +668,15 @@ def _logged_spend(call_id: str) -> float:
     return rows[0]["spend"]
 
 
+def _logged_spend_by_status(call_id: str) -> Mapping[JsonValue, JsonValue]:
+    rows: Final = read_rows(
+        'SELECT status, spend FROM "LiteLLM_SpendLogs" WHERE litellm_call_id=%s OR request_id=%s '
+        "OR metadata->>'litellm_call_id'=%s",
+        (call_id, call_id, call_id),
+    )
+    return {row["status"]: row["spend"] for row in rows}
+
+
 def _key_spend(key: str) -> float:
     rows: Final = read_rows(
         'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=%s', (hashlib.sha256(key.encode()).hexdigest(),)
@@ -1041,9 +1050,10 @@ def test_guardrail_vendor_outage_during_a_burst_fails_closed_then_recovers(rig: 
         assert body == b"".join(rig.scripts[marker].chunks or ()), (marker, decode(body))
     for marker, (_, _, _, call_id) in after:
         assert _spend_statuses(call_id, 1) == ["success"], marker
-    for marker, (_, _, _, call_id) in during:
-        assert len(_spend_statuses(call_id, 1)) == 1, marker
     stream_cost: Final = 9 * INPUT_COST_PER_TOKEN + 4 * OUTPUT_COST_PER_TOKEN
+    for marker, (_, _, _, call_id) in during:
+        assert _spend_statuses(call_id, 2) == ["failure", "success"], marker
+        assert _logged_spend_by_status(call_id) == {"failure": 0.0, "success": pytest.approx(stream_cost)}, marker
     costs: Final = [_logged_spend(call_id) for _, (_, _, _, call_id) in after]
     assert costs == [pytest.approx(stream_cost)] * len(after), costs
     charged: Final = eventually(

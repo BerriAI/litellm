@@ -2420,6 +2420,13 @@ def _attribution_to_the_fallback_that_answered_without_an_image(
     )
 
 
+def _success_payload_not_built_yet(failure_logging_obj: object, lifted: Mapping[str, object]) -> Mapping[str, object]:
+    if not isinstance(failure_logging_obj, Logging) or "standard_logging_object" in lifted:
+        return _EMPTY_LIFT
+    payload: Final = failure_logging_obj.success_payload_so_far()
+    return _EMPTY_LIFT if payload is None else MappingProxyType({"standard_logging_object": payload})
+
+
 def _logged_under_the_failed_call(payload: object, call_id: str | None) -> object:
     logged: Final = _as_str_mapping(payload)
     if call_id is None or logged.get("status") != "success":
@@ -5062,6 +5069,11 @@ class ProxyLogging:
         )
         lifted_at_failure: Final = await lift_failure_fields(failure_request)
         failure_request.update(lifted_at_failure)
+        failure_request.update(
+            _EMPTY_LIFT
+            if in_flight_logging_obj is None
+            else _success_payload_not_built_yet(failure_logging_obj, lifted_at_failure)
+        )
 
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)

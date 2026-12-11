@@ -1497,10 +1497,10 @@ async def _flush_spend_on_shutdown() -> None:
     from litellm.proxy.utils import update_daily_tag_spend
 
     with background_job_span("shutdown_spend_flush"):
+        await _flush_spend_logs_queue_on_shutdown()
         await flush_spend_counters_on_shutdown()
         if prisma_client is not None:
             await update_daily_tag_spend(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
-        await _flush_spend_logs_queue_on_shutdown()
 
 
 async def flush_rust_callbacks_on_shutdown() -> None:

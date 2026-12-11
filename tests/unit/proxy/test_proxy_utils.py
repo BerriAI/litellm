@@ -6100,6 +6100,203 @@ async def test_native_messages_stream_a_callback_crashes_after_its_last_event_fi
     assert failure_cost == 0
 
 
+_LOGGED_FIELDS: Final = TypeAdapter(Mapping[str, object])
+
+
+class _LoggedPayloads(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.at_failure: tuple[object, ...] = ()
+        self.at_success: tuple[object, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.at_failure = (*self.at_failure, request_data.get("standard_logging_object"))
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.at_success = (*self.at_success, kwargs.get("standard_logging_object"))
+
+
+def _served_native_messages(logging_obj: Logging) -> AsyncIterator[bytes]:
+    from litellm.llms.anthropic.messages.native.streaming_iterator import BaseAnthropicMessagesStreamingIterator
+
+    async def upstream() -> AsyncIterator[bytes]:
+        for frame in _native_messages_sse(input_tokens=30, output_tokens=20):
+            yield frame
+
+    return BaseAnthropicMessagesStreamingIterator(
+        litellm_logging_obj=logging_obj, request_body={"model": logging_obj.model, "stream": True}
+    ).async_sse_wrapper(upstream())
+
+
+def _served_responses(logging_obj: Logging) -> AsyncIterator[object]:
+    import httpx
+
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+    return ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=_openai_responses_stream_that_completes()),
+        model=logging_obj.model,
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": logging_obj.model, "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+    )
+
+
+def _served_responses_as_messages(logging_obj: Logging) -> AsyncIterator[object]:
+    from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+    responses_stream: Final = _served_responses(logging_obj)
+    assert isinstance(responses_stream, ResponsesAPIStreamingIterator)
+    return AnthropicResponsesStreamWrapper(
+        responses_stream=responses_stream, model=logging_obj.model, litellm_logging_obj=logging_obj
+    ).async_anthropic_sse_wrapper()
+
+
+def _served_chat(logging_obj: Logging) -> AsyncIterator[object]:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+    from litellm.utils import ModelResponseListIterator
+
+    return CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(id="chatcmpl-held", created=1767225600, model=logging_obj.model, choices=choices)
+                for choices in (
+                    [StreamingChoices(index=0, delta=Delta(role="assistant", content="Call 212-555-0187"))],
+                    [StreamingChoices(index=0, delta=Delta(content=""), finish_reason="stop")],
+                )
+            ]
+        ),
+        model=logging_obj.model,
+        custom_llm_provider="openai",
+        logging_obj=logging_obj,
+        stream_options=None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_route", "call_type", "model", "provider", "served"),
+    [
+        pytest.param(
+            "/v1/messages",
+            "anthropic_messages",
+            "claude-sonnet-4-5",
+            "anthropic",
+            _served_native_messages,
+            id="native-messages",
+        ),
+        pytest.param(
+            "/v1/messages",
+            "anthropic_messages",
+            "gpt-5.4-mini",
+            "openai",
+            _served_responses_as_messages,
+            id="responses-backed-messages",
+        ),
+        pytest.param("/chat/completions", "acompletion", "gpt-5.4-mini", "openai", _served_chat, id="chat"),
+        pytest.param("/v1/responses", "aresponses", "gpt-5.4-mini", "openai", _served_responses, id="responses"),
+    ],
+)
+@pytest.mark.parametrize(
+    "success_logged_first", [pytest.param(False, id="success-log-held"), pytest.param(True, id="success-logged")]
+)
+async def test_a_stream_a_callback_crashes_after_gives_failure_hooks_the_deployment_its_success_log_names(
+    monkeypatch: pytest.MonkeyPatch,
+    request_route: str,
+    call_type: str,
+    model: str,
+    provider: str,
+    served: Callable[[Logging], AsyncIterator[object]],
+    success_logged_first: bool,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.responses.mcp.parked_stream_dispatch import DISPATCH_RELEASE, DeferredStreamRelease
+
+    payloads: Final = _LoggedPayloads()
+    monkeypatch.setattr(litellm, "callbacks", [_FailingAfterTheLastChunk(_crash, after=None), payloads])
+    logging_obj: Final = Logging(
+        model=model,
+        messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
+        stream=True,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=f"crashed-{call_type}-stream",
+        function_id=f"crashed-{call_type}-stream",
+        dynamic_async_success_callbacks=[payloads],
+    )
+    logging_obj.update_environment_variables(
+        model=model,
+        user="",
+        optional_params={},
+        litellm_params={
+            "api_base": f"https://{provider}.example.com",
+            "custom_llm_provider": provider,
+            "metadata": {"model_group": "team-model", "model_info": {"id": f"{provider}-deployment"}},
+        },
+        custom_llm_provider=provider,
+    )
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="<API_KEY>", request_route=request_route)
+    request_data: Final[dict[str, object]] = {"model": "team-model", "litellm_logging_obj": logging_obj}
+    response: Final = served(logging_obj)
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        response=response, route_type=call_type, user_api_key_dict=user_api_key_dict, logging_obj=logging_obj
+    )
+    release_the_success_log: Final[DeferredStreamRelease] = getattr(logging_obj, DISPATCH_RELEASE)
+    success_log_released: Final = asyncio.Event()
+
+    async def release_the_success_log_once_allowed(*parked: object) -> None:
+        await success_log_released.wait()
+        await release_the_success_log(*parked)
+
+    logging_obj._on_deferred_stream_complete = release_the_success_log_once_allowed
+    if success_logged_first:
+        success_log_released.set()
+    relayed: Final = proxy_logging.async_post_call_streaming_iterator_hook(
+        response=response, user_api_key_dict=user_api_key_dict, request_data=request_data
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="callback crashed after the last chunk") as raised:
+            _ = await asyncio.wait_for(_read_all(relayed), timeout=10)
+        if success_logged_first:
+            await _eventually(lambda: bool(payloads.at_success))
+        await asyncio.wait_for(
+            proxy_logging.post_call_failure_hook(
+                request_data=request_data, original_exception=raised.value, user_api_key_dict=user_api_key_dict
+            ),
+            timeout=5,
+        )
+        success_logged_before_the_failure_hooks_ran: Final = bool(payloads.at_success)
+    finally:
+        success_log_released.set()
+    await _eventually(lambda: bool(payloads.at_success))
+
+    assert success_logged_before_the_failure_hooks_ran is success_logged_first
+    (given_at_failure,) = payloads.at_failure
+    attribution: Final = ("custom_llm_provider", "model_id", "model_group", "status", "error_str", "error_information")
+    success_payload: Final = _LOGGED_FIELDS.validate_python(payloads.at_success[0])
+    failure_payload: Final = _LOGGED_FIELDS.validate_python(given_at_failure)
+    assert success_payload["model_id"] == f"{provider}-deployment"
+    assert {key: failure_payload.get(key) for key in attribution} == {
+        key: success_payload.get(key) for key in attribution
+    }
+
+
 class _ChatProviderThatHoldsAfterItsText(litellm.CustomLLM):
     def __init__(self, usage: ChatCompletionUsageBlock | None) -> None:
         super().__init__()

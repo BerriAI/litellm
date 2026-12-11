@@ -4312,6 +4312,13 @@ class Logging(LiteLLMLoggingBaseClass):
         self.callback_duration_ms += (time.time() - _start) * 1000
         return payload
 
+    def success_payload_so_far(self) -> StandardLoggingPayload | None:
+        return self._build_standard_logging_payload(
+            init_response_obj=None,
+            start_time=self.start_time,
+            end_time=datetime.datetime.now(self.start_time.tzinfo),
+        )
+
     def _emit_stored_standard_logging_payload(self) -> None:
         stored_payload: Final[StandardLoggingPayload | None] = self.model_call_details.get("standard_logging_object")
         if stored_payload is not None:

@@ -1,13 +1,17 @@
 import os
+import re
 import sys
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, Literal, NoReturn, cast
 from unittest import mock
 
 from dotenv import load_dotenv
+from pydantic import TypeAdapter
 
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
@@ -575,6 +579,162 @@ async def test_shutdown_preserves_persistence_reserve_after_partial_http_drain(
     finally:
         await worker.stop()
         GracefulShutdownManager.reset()
+
+
+_DELIVERIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_DAILY_USER_COUNTS: Final = (
+    "api_requests",
+    "successful_requests",
+    "failed_requests",
+    "prompt_tokens",
+    "completion_tokens",
+    "spend",
+)
+
+
+class _SpendLedgerDatabase:
+    def __init__(self) -> None:
+        self.pending: Mapping[str, str] = MappingProxyType({})
+        self.spend_logs: tuple[Mapping[str, object], ...] = ()
+        self.daily_user_rows: tuple[Mapping[str, object], ...] = ()
+
+    async def query_raw(self, query: str, *args: object) -> list[Mapping[str, object]]:
+        if "pg_try_advisory_xact_lock" in query:
+            return [{"acquired": 1}]
+        if query.startswith('INSERT INTO "LiteLLM_SpendLogDelivery"'):
+            deliveries: Final = _DELIVERIES.validate_json(str(args[0]))
+            self.pending = {
+                **self.pending,
+                **{str(delivery["delivery_id"]): json.dumps(delivery["accounting_payload"]) for delivery in deliveries},
+            }
+            return [{"delivery_id": delivery["delivery_id"]} for delivery in deliveries]
+        if query.startswith('INSERT INTO "LiteLLM_SpendLogs"'):
+            self.spend_logs = (*self.spend_logs, *_DELIVERIES.validate_json(str(args[0])))
+            return []
+        if query.startswith("SELECT COUNT(*) FILTER"):
+            return [{"pending_count": len(self.pending), "parked_count": 0, "oldest_pending_seconds": 0}]
+        if query.startswith("SELECT (SELECT COUNT(*)"):
+            return [{"batch_count": 0, "table_bytes": 0}]
+        if query.startswith("SELECT delivery_id, attempts") and args[1] is False:
+            return [
+                {"delivery_id": delivery_id, "attempts": 0, "accounting_payload": payload}
+                for delivery_id, payload in self.pending.items()
+            ]
+        return []
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        if query.startswith('INSERT INTO "LiteLLM_DailyUserSpend"'):
+            columns: Final = re.findall(r'"([a-z_]+)"', query.split("VALUES", 1)[0])[:-1]
+            self.daily_user_rows = (
+                *self.daily_user_rows,
+                *(dict(zip(columns, args[start : start + len(columns)])) for start in range(0, len(args), len(columns))),
+            )
+            return 1
+        if "SET state = 'applied'" in query:
+            applied: Final = frozenset(cast(list[str], args[0]))
+            self.pending = {delivery_id: payload for delivery_id, payload in self.pending.items() if delivery_id not in applied}
+            return len(applied)
+        return 0
+
+    @asynccontextmanager
+    async def tx(self, *, timeout: object) -> AsyncGenerator["_SpendLedgerDatabase", None]:
+        yield self
+
+    @asynccontextmanager
+    async def batch_(self) -> AsyncGenerator[MagicMock, None]:
+        yield MagicMock()
+
+
+def _prisma_over(ledger: _SpendLedgerDatabase) -> MagicMock:
+    from litellm.proxy.utils import PrismaClient
+
+    prisma: Final = MagicMock()
+    prisma.db = ledger
+    prisma.writer_db = ledger
+    prisma.tx = ledger.tx
+    prisma.get_request_status.side_effect = partial(PrismaClient.get_request_status, prisma)
+    prisma.jsonify_object.side_effect = partial(PrismaClient.jsonify_object, prisma)
+    prisma.spend_logs_queue_monitor_task = None
+    prisma.spend_log_write_lock = asyncio.Lock()
+    prisma.spend_log_transactions = []
+    prisma._spend_log_transactions_lock = asyncio.Lock()
+    prisma.tool_usage_transactions = []
+    prisma._tool_usage_transactions_lock = asyncio.Lock()
+    prisma.model_usage_transactions = []
+    prisma._model_usage_transactions_lock = asyncio.Lock()
+    prisma.baseline_accounting_transactions = []
+    prisma.baseline_accounting_lock = asyncio.Lock()
+    prisma.baseline_accounting_recovery_due_at = 0.0
+    return prisma
+
+
+@pytest.mark.asyncio
+async def test_shutdown_counts_a_failure_still_waiting_on_its_streams_success_log_in_the_daily_spend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import LoggingWorker
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+    from tests.unit.proxy.db.test_db_spend_update_writer import _SuccessLogGate, _with_only_these_callbacks
+
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "30")
+    ledger: Final = _SpendLedgerDatabase()
+    worker: Final = LoggingWorker()
+    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache(), logging_worker=worker)
+    gate: Final = _SuccessLogGate(held=True)
+    monkeypatch.setattr(proxy_logging, "db_spend_update_writer", writer)
+    monkeypatch.setattr(proxy_server, "prisma_client", _prisma_over(ledger))
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(proxy_server, "db_writer_client", None)
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    _with_only_these_callbacks(monkeypatch, [gate, ProxyDBLogger(spend_writer=lambda: writer)])
+    metadata: Final = {"user_api_key": "hashed-key", "user_api_key_user_id": "shutdown-user"}
+    response: Final = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Count from 1 to 20, one number per line"}],
+        mock_response="1 2 3",
+        stream=True,
+        metadata=metadata,
+    )
+    _ = [chunk async for chunk in response]
+    await proxy_logging.post_call_failure_hook(
+        request_data={"model": "gpt-4o-mini", "metadata": dict(metadata), "litellm_logging_obj": response.logging_obj},
+        original_exception=RuntimeError("callback crashed after the last chunk"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="shutdown-user", request_route="/chat/completions"),
+    )
+
+    async def release_the_success_log(timeout: float) -> None:
+        gate.released.set()
+
+    GracefulShutdownManager.start_shutdown(clock=lambda: 100.0)
+    try:
+        await proxy_server._flush_spend_around_logging_drain_on_shutdown(  # pyright: ignore[reportPrivateUsage]  # the shutdown sequence under test
+            worker=worker, clock=lambda: 100.0, drain_deferred_rows=release_the_success_log
+        )
+    finally:
+        gate.released.set()
+        GracefulShutdownManager.reset()
+        await worker.stop()
+
+    logged: Final = {str(row["status"]): row for row in ledger.spend_logs}
+    assert sorted(logged) == ["failure", "success"]
+    assert ledger.pending == {}
+    counted: Final = {
+        column: sum(float(cast(float, row[column])) for row in ledger.daily_user_rows) for column in _DAILY_USER_COUNTS
+    }
+    assert counted == {
+        "api_requests": 2,
+        "successful_requests": 1,
+        "failed_requests": 1,
+        "prompt_tokens": sum(int(cast(int, row["prompt_tokens"])) for row in logged.values()),
+        "completion_tokens": sum(int(cast(int, row["completion_tokens"])) for row in logged.values()),
+        "spend": pytest.approx(sum(float(cast(float, row["spend"])) for row in logged.values())),
+    }
 
 
 headers = {"Authorization": f"Bearer {token}"}
