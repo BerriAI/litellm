@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import traceback
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -648,6 +649,13 @@ def same_attempt_marker(first: object, second: object) -> bool:
 _NO_DISPATCHED_ATTEMPT: Final = object()
 
 
+def _weak_ref_to(exception: Exception) -> weakref.ref[Exception] | None:
+    try:
+        return weakref.ref(exception)
+    except TypeError:
+        return None
+
+
 def _is_async_success_callback(callback: str | Callable[..., object] | CustomLogger) -> bool:
     return coroutine_checker.is_async_callable(callback) or callback in ("dynamodb", "s3")
 
@@ -681,6 +689,7 @@ class Logging(LiteLLMLoggingBaseClass):
     baseline_cache_context: "BaselineCacheContext | None" = None
     baseline_observation: "CapturedBaselineObservation | None" = None
     _failure_dispatched_attempt: object = _NO_DISPATCHED_ATTEMPT
+    _dispatched_stream_failure: weakref.ref[Exception] | None = None
 
     @property
     def _defer_async_logging(self) -> bool:
@@ -2704,7 +2713,12 @@ class Logging(LiteLLMLoggingBaseClass):
         self, exception: Exception, traceback_exception: str
     ) -> Coroutine[None, None, None]:
         self._failure_dispatched_attempt = self.model_call_details.get("api_call_start_time")
+        self._dispatched_stream_failure = _weak_ref_to(exception)
         return self.dispatch_failure_handlers(exception, traceback_exception, prefer_async_handlers=True)
+
+    def _is_dispatched_stream_failure(self, exception: Exception) -> bool:
+        dispatched: Final = self._dispatched_stream_failure
+        return dispatched is not None and dispatched() is exception
 
     def withhold_call_credentials(self) -> None:
         self.model_call_details["api_key"] = ""
@@ -4352,7 +4366,7 @@ class Logging(LiteLLMLoggingBaseClass):
         # on some exceptions, model_call_details is not always initialized, this ensures that we still log those exceptions
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
-        if self._stream_success_refused:
+        if self._stream_success_refused and not self._is_dispatched_stream_failure(exception):
             self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = True
         else:
             self.model_call_details.pop(LITELLM_LOGGING_PROXY_REFUSED_STREAM, None)

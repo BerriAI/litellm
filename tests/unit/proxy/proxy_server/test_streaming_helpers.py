@@ -2676,6 +2676,49 @@ async def test_a_chat_stream_the_provider_cut_and_a_guardrail_refused_bills_its_
     assert sum(outcome.key_charges) == pytest.approx(refusal["response_cost"])
 
 
+@pytest.mark.parametrize(
+    ("deployment", "serve"),
+    [
+        (_TEXT_COMPLETION_DEPLOYMENT, _serve_two_text_completion_events_then_drop_the_connection),
+        (
+            {"model": "openai/gpt-6-luna", "api_key": "<API_KEY>", "api_base": _LUNA_API_BASE},
+            lambda respx_mock: _serve_two_chat_events(respx_mock, then_drops=True),
+        ),
+    ],
+    ids=["text-completion", "chat"],
+)
+@pytest.mark.usefixtures("_a_fresh_prometheus_registry")
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_provider_drop_a_guardrail_turns_into_a_refusal_still_marks_its_deployment_unhealthy(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment: Mapping[str, object],
+    serve: Callable[[respx.MockRouter], None],
+) -> None:
+    serve(respx_mock)
+    prometheus: Final = PrometheusLogger()
+    daily_report: Final = _a_daily_report()
+    marks: Final = _RefusedStreamMarks()
+    router: Final = _luna_router(deployment)
+    handled: Final = _watch_the_sync_failure_callbacks(monkeypatch)
+
+    response, _ = await _open_a_proxy_stream(
+        monkeypatch,
+        router,
+        [_RefusesOnceTheProviderDrops(asyncio.Event(), False), prometheus, daily_report, marks],
+        _LoggedEvents(),
+    )
+    with pytest.raises(HTTPException):
+        async for _ in response.body_iterator:
+            pass
+
+    assert marks.marks == (("failure", {}),)
+    assert [value for _, value in _counted(prometheus.litellm_deployment_failure_responses)] == [1.0]
+    assert await _router_failures_this_minute(router, handled) == 1
+    assert _daily_report_failed_requests(daily_report, router) == 1
+
+
 # ---------------------------------------------------------------------------
 # _format_streaming_sse_chunk
 # ---------------------------------------------------------------------------
