@@ -111,7 +111,12 @@ RUN --mount=type=secret,id=cgr-token \
     openssl-dev \
     nodejs \
     npm \
-    libsndfile
+    libsndfile \
+    clang \
+    cmake \
+    go \
+    make \
+    perl
 
 FROM builder-os-${FLAVOR} AS builder-deps
 
@@ -177,6 +182,8 @@ RUN uv sync --frozen --no-default-groups --no-editable \
     --python python3.13
 
 FROM builder-source AS builder-app-fips
+ENV AWS_LC_FIPS_SYS_CC=clang
+ARG MATURIN_PEP517_ARGS="--features fips"
 RUN uv sync --frozen --no-default-groups --no-editable \
     --no-install-package cryptography --no-install-package grpcio --no-install-package psycopg-binary \
     --extra proxy \
@@ -291,6 +298,8 @@ RUN --mount=type=secret,id=cgr-token \
     HTTP_AUTH="basic:virtualapk.cgr.dev:user:$(cat /run/secrets/cgr-token)" \
     apk add --no-cache binutils
 RUN openssl-fips-test
+RUN grep -aq 'AWS-LC FIPS ' "$(python -c 'from litellm.rust_bridge import _native; print(_native.__file__)')" \
+    || { echo "the Rust bridge was built without its fips feature"; exit 1; }
 RUN python -c "from cryptography.hazmat.bindings._rust import openssl; assert openssl.is_fips_enabled(), openssl.openssl_version_text()"
 RUN for lib in "$(python -c 'import grpc._cython.cygrpc as m; print(m.__file__)')" \
         "$(python -c 'import psycopg; psycopg.pq.version(); print(next(l.split()[-1] for l in open("/proc/self/maps") if "/libpq." in l))')"; do \
