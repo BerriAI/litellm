@@ -30012,6 +30012,19 @@ export interface components {
             visibility?: components["schemas"]["ArtifactVisibility"] | null;
         };
         /**
+         * ArtifactSource
+         * @description What was published, as written. ``format`` names the viewer that renders it.
+         */
+        ArtifactSource: {
+            /** Content */
+            content: string;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "html" | "markdown";
+        };
+        /**
          * ArtifactVisibility
          * @enum {string}
          */
@@ -45441,16 +45454,12 @@ export interface components {
             /** Can Edit */
             can_edit: boolean;
             /** Content Hash */
-            content_hash?: string | null;
-            /** Html */
-            html: string;
+            content_hash: string;
             /**
              * In Explore
              * @default false
              */
             in_explore: boolean;
-            /** Markdown */
-            markdown?: string | null;
             /** Max Audience */
             max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
             /** Organization Id */
@@ -45465,6 +45474,7 @@ export interface components {
             shared_via_team?: string | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
+            source: components["schemas"]["ArtifactSource"];
             /** Team Id */
             team_id: string | null;
             /** Title */

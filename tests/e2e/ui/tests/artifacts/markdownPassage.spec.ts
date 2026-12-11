@@ -15,8 +15,10 @@ test("opening a passage link highlights the selected words in the published docu
           title: "Rollout notes",
           owner_user_id: "author",
           can_edit: false,
-          html: "",
-          markdown: "# Rollout notes\n\nKeep the **canary** at ten percent.",
+          source: {
+            format: "markdown",
+            content: "# Rollout notes\n\nKeep the **canary** at ten percent.",
+          },
           content_hash: "a".repeat(64),
         },
       }),

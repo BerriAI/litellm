@@ -56,7 +56,7 @@ function ArtifactPreview({ artifact, scope, width }: { artifact: Artifact; scope
   };
   const preview = useQuery(query);
   const page = preview.data;
-  const source = page?.in_explore && page.markdown == null ? page.html : "";
+  const source = page?.in_explore && page.source.format === "html" ? page.source.content : "";
   const document = useMemo(() => (source ? staticDocument(source) : null), [source]);
   if (!page?.in_explore)
     return (
@@ -65,12 +65,12 @@ function ArtifactPreview({ artifact, scope, width }: { artifact: Artifact; scope
         {preview.isError && <span>{t("artifacts.browse.previewUnavailable")}</span>}
       </div>
     );
-  if (page.markdown != null)
+  if (page.source.format === "markdown")
     return (
       <div className={styles.paper}>
         <article className={styles.sheet}>
           <Markdown remarkPlugins={[remarkGfm]} allowedElements={documentElements} unwrapDisallowed skipHtml>
-            {page.markdown.slice(0, 2400)}
+            {page.source.content.slice(0, 2400)}
           </Markdown>
         </article>
       </div>
