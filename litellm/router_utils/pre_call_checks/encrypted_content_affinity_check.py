@@ -494,7 +494,9 @@ class EncryptedContentAffinityCheck(CustomLogger):
         encryption boundary with, keeping each item's readable summary. Encrypted reasoning that
         carries no litellm origin marker is attributed to ``unmarked_origin``: the affinity pin
         names the deployment its marker decoded to, a fallback hop names the deployment that just
-        failed, and ``None`` drops it, since no deployment is known to have minted it.
+        failed, and ``None`` drops it, since no deployment is known to have minted it. An encrypted
+        block nested in an item never carries a marker, so with no ``unmarked_origin`` it is kept
+        for the target to accept or reject.
         """
         target_ids: Final = frozenset(
             str(model_info["id"])
@@ -537,7 +539,10 @@ class EncryptedContentAffinityCheck(CustomLogger):
             )
 
         def should_strip_input_item(item: Mapping[str, object]) -> bool:
-            return not target_can_decrypt(EncryptedContentAffinityCheck._model_id_of_input_item(item))
+            marked_origin: Final = EncryptedContentAffinityCheck._model_id_of_input_item(item)
+            if marked_origin is None and unmarked_origin is None and item.get("type") == "encrypted_content":
+                return False
+            return not target_can_decrypt(marked_origin)
 
         def should_strip_anthropic_block(block: Mapping[str, object]) -> bool:
             return not target_can_decrypt(EncryptedContentAffinityCheck._model_id_of_anthropic_block(block))

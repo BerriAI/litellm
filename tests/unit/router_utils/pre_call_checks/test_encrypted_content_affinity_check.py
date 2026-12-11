@@ -3136,6 +3136,27 @@ def test_hop_strip_resolves_a_missing_key_from_the_environment(
     assert request_input[0] == (original_reasoning if target_can_decrypt else SUMMARY_ONLY_REASONING)
 
 
+def test_a_thread_with_no_known_origin_keeps_the_sub_agent_ciphertext_nothing_marks_as_foreign():
+    from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import (
+        EncryptedContentAffinityCheck,
+    )
+
+    sub_agent_report: Final = {
+        "type": "agent_message",
+        "content": [
+            {"type": "input_text", "text": "the build passed"},
+            {"type": "encrypted_content", "encrypted_content": "gAAAAA-sub-agent"},
+        ],
+    }
+    request_input: Final = [dict(sub_agent_report), *_reasoning_input_minted_by("origin")]
+
+    EncryptedContentAffinityCheck.strip_reasoning_the_targets_cannot_decrypt(
+        None, request_input, None, (), unmarked_origin=None
+    )
+
+    assert request_input == [sub_agent_report, SUMMARY_ONLY_REASONING, {"role": "user", "content": "and sunsets?"}]
+
+
 def test_hop_strip_leaves_input_items_that_are_not_objects_as_sent():
     from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import (
         EncryptedContentAffinityCheck,
