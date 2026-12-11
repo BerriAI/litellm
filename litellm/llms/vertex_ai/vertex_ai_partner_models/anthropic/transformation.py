@@ -247,7 +247,12 @@ class VertexAIAnthropicConfig(AnthropicConfig):
         if header_betas:
             headers["anthropic-beta"] = ",".join(sorted(header_betas))
 
-        return data
+        body: Final = _NON_DEFAULT_PARAMS.validate_python(data)
+        # Vertex misses its prompt cache when the growing `messages` precede the stable `system` and `tools`
+        return {
+            **{key: value for key, value in body.items() if key != "messages"},
+            **{key: value for key, value in body.items() if key == "messages"},
+        }
 
     def uses_native_structured_output(self, model: str) -> bool:
         from litellm.llms.anthropic.common_utils import AnthropicModelInfo
