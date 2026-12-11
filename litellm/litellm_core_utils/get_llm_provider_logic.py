@@ -19,8 +19,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
 from litellm.litellm_core_utils.litellm_proxy_default import should_use_litellm_proxy_by_default
 from litellm.litellm_core_utils.model_latest_aliases import resolve_model_latest_alias
 from litellm.secret_managers.main import get_secret, get_secret_str
-
-from ..types.router import GenericLiteLLMParams, LiteLLM_Params
+from litellm.types.generic_litellm_params import GenericLiteLLMParams, LiteLLM_Params
 
 if TYPE_CHECKING:
     from litellm import _providers

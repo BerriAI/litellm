@@ -2037,6 +2037,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         ),
         "litellm.utils": MappingProxyType(
             {
+                "CustomGuardrail": ("litellm.integrations.custom_guardrail", "CustomGuardrail"),
                 "AzureBlobCache": ("litellm.caching.azure_blob_cache", "AzureBlobCache"),
                 "QdrantSemanticCache": ("litellm.caching.qdrant_semantic_cache", "QdrantSemanticCache"),
                 "RedisSemanticCache": ("litellm.caching.redis_semantic_cache", "RedisSemanticCache"),
@@ -2306,6 +2307,9 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "ContainerObject": ("litellm.types.containers.main", "ContainerObject"),
                 "InteractionsAPIResponse": ("litellm.types.interactions", "InteractionsAPIResponse"),
                 "InteractionsAPIStreamingResponse": ("litellm.types.interactions", "InteractionsAPIStreamingResponse"),
+                "GenerateContentResponseBody": ("litellm.types.llms.vertex_ai", "GenerateContentResponseBody"),
+                "UsageMetadata": ("litellm.types.llms.vertex_ai", "UsageMetadata"),
+                "CustomGuardrail": ("litellm.integrations.custom_guardrail", "CustomGuardrail"),
             }
         ),
         "litellm.types.utils": MappingProxyType(
@@ -2333,6 +2337,161 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 ),
                 "realtime_error_event": ("litellm.litellm_core_utils.realtime_errors", "realtime_error_event"),
                 "websocket_close_reason": ("litellm.litellm_core_utils.realtime_errors", "websocket_close_reason"),
+            }
+        ),
+        "litellm.litellm_core_utils.prompt_templates.factory": MappingProxyType(
+            {
+                "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB": ("litellm.constants", "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB"),
+                "as_openai_image_part": (
+                    "litellm.litellm_core_utils.prompt_templates.common_utils",
+                    "as_openai_image_part",
+                ),
+                "FunctionResponsePartType": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "FunctionResponsePartType",
+                ),
+                "GeminiMediaSource": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "GeminiMediaSource",
+                ),
+                "VERTEX_CREDENTIALS_TYPES": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "VERTEX_CREDENTIALS_TYPES",
+                ),
+                "VertexFunctionCall": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "VertexFunctionCall",
+                ),
+                "VertexFunctionResponse": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "VertexFunctionResponse",
+                ),
+                "VertexPartType": ("litellm.litellm_core_utils.prompt_templates.gemini_tool_calls", "VertexPartType"),
+                "_MAX_VIDEO_DOWNLOAD_BYTES": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_MAX_VIDEO_DOWNLOAD_BYTES",
+                ),
+                "_REF_CHAR_ESCAPE": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_REF_CHAR_ESCAPE",
+                ),
+                "_called_tool_name": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_called_tool_name",
+                ),
+                "_contains_part_reference": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_contains_part_reference",
+                ),
+                "_encode_tool_call_id_with_signature": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_encode_tool_call_id_with_signature",
+                ),
+                "_function_response_part": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_function_response_part",
+                ),
+                "_gemini_function_call": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_gemini_function_call",
+                ),
+                "_gemini_inline_url": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_gemini_inline_url",
+                ),
+                "_gemini_media_format": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_gemini_media_format",
+                ),
+                "_gemini_tool_call_invoke_helper": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_gemini_tool_call_invoke_helper",
+                ),
+                "_gemini_tool_media_part": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_gemini_tool_media_part",
+                ),
+                "_gemini_url_media_source": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_gemini_url_media_source",
+                ),
+                "_gemini_video_url_source": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_gemini_video_url_source",
+                ),
+                "_get_thought_signature_from_tool": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_get_thought_signature_from_tool",
+                ),
+                "_is_part_reference": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_is_part_reference",
+                ),
+                "_is_strict_base64": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_is_strict_base64",
+                ),
+                "_json_children": ("litellm.litellm_core_utils.prompt_templates.gemini_tool_calls", "_json_children"),
+                "_malformed_slices": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_malformed_slices",
+                ),
+                "_may_spell_ref_key": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_may_spell_ref_key",
+                ),
+                "_next_json_level": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_next_json_level",
+                ),
+                "_parsed_gemini_function_call": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_parsed_gemini_function_call",
+                ),
+                "_tool_call_id_prefix": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "_tool_call_id_prefix",
+                ),
+                "checked_gemini_video_part": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "checked_gemini_video_part",
+                ),
+                "convert_to_gemini_tool_call_invoke": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "convert_to_gemini_tool_call_invoke",
+                ),
+                "convert_to_gemini_tool_call_result": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "convert_to_gemini_tool_call_result",
+                ),
+                "encode_tool_call_id_with_signature": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "encode_tool_call_id_with_signature",
+                ),
+                "gemini_media_source": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "gemini_media_source",
+                ),
+                "gemini_tool_media_needs_download": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "gemini_tool_media_needs_download",
+                ),
+                "get_dummy_thought_signature": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "get_dummy_thought_signature",
+                ),
+                "get_thought_signature_from_tool": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "get_thought_signature_from_tool",
+                ),
+                "require_well_formed_slices": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "require_well_formed_slices",
+                ),
+                "skip_unfetched_media": (
+                    "litellm.litellm_core_utils.prompt_templates.gemini_tool_calls",
+                    "skip_unfetched_media",
+                ),
             }
         ),
         "litellm.llms.base_llm": MappingProxyType(

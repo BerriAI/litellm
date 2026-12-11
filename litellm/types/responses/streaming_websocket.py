@@ -4,9 +4,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
-from litellm.types.guardrails import PresidioPerRequestConfig
-
 if TYPE_CHECKING:
+    from litellm.types.guardrails import PresidioPerRequestConfig
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 ResponsesWsQuotaRefund: TypeAlias = Callable[[], Awaitable[None]]

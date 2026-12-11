@@ -21,7 +21,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime as dt_object
 from enum import Enum
-from functools import lru_cache
+from functools import cache, lru_cache
 from types import FunctionType, MappingProxyType, MethodType, TracebackType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
 
@@ -114,7 +114,6 @@ from litellm.exceptions import (
     validate_rate_limit_category,
     validate_rate_limit_type,
 )
-from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
@@ -190,6 +189,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     is_unbilled_non_inference_call,
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
+from litellm.litellm_core_utils.loaded_types import is_custom_guardrail
 from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
@@ -226,6 +226,7 @@ from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequest
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
+from litellm.types.generic_litellm_params import RouterRateLimitError, SilentExperimentFlag
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from litellm.types.integrations.s3_v2 import S3PartitionGranularity
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD, STREAM_USAGE_STRIPPED_FIELD
@@ -243,12 +244,10 @@ from litellm.types.llms.openai import (
     ResponseIncompleteEvent,
     ResponsesAPIResponse,
 )
-from litellm.types.llms.vertex_ai import GenerateContentResponseBody, UsageMetadata
 from litellm.types.mcp import MCPPostCallResponseObject
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.rerank import RerankResponse, get_rerank_usage
 from litellm.types.responses.streaming_websocket import ResponsesWsTurnTokenReserver
-from litellm.types.router import RouterRateLimitError, SilentExperimentFlag
 from litellm.types.utils import (
     DEPLOYMENT_SCOPED_PRICING_FIELDS,
     AgenticLoopParams,
@@ -316,6 +315,8 @@ if TYPE_CHECKING:
     from litellm.types.containers.main import ContainerObject as ContainerObject
     from litellm.types.interactions import InteractionsAPIResponse as InteractionsAPIResponse
     from litellm.types.interactions import InteractionsAPIStreamingResponse as InteractionsAPIStreamingResponse
+    from litellm.types.llms.vertex_ai import GenerateContentResponseBody as GenerateContentResponseBody
+    from litellm.types.llms.vertex_ai import UsageMetadata as UsageMetadata
 else:
     _lazy = sys.modules[__name__]
 
@@ -730,7 +731,13 @@ def resolve_mantle_region_for_cost(
 _PER_CALL_LITELLM_PARAM_DICTS: Final = frozenset({"metadata", "litellm_metadata"})
 _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 _SERVED_ANTHROPIC_BODY: Final = TypeAdapter(dict[str, object])
-_GOOGLE_USAGE_FIELDS: Final = frozenset(UsageMetadata.__annotations__)
+
+
+@cache
+def _google_usage_fields() -> frozenset[str]:
+    return frozenset(_lazy.UsageMetadata.__annotations__)
+
+
 _REDACTED_RESULT: Final = TypeAdapter(object)
 _AGENT_PRICE: Final[TypeAdapter[float]] = TypeAdapter(Annotated[NonNegativeFloat, AllowInfNan(False)])
 _DECODED_BODY: Final = TypeAdapter(object)
@@ -3779,7 +3786,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return
         prepared: Final = _LogHookRun(details=self.model_call_details, result=None)
         for callback in self._async_failure_callbacks():
-            if isinstance(callback, CustomGuardrail):
+            if is_custom_guardrail(callback):
                 await self._async_logging_hook(prepared, callback)
 
     def claim_stream_success(self) -> bool:
@@ -4939,7 +4946,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self, prepared: _LogHookRun, for_async_request: bool, callback: object, _kwargs: object
     ) -> Patch | None:
         before: Final = prepared.details
-        if isinstance(callback, CustomGuardrail):
+        if is_custom_guardrail(callback):
             from litellm.types.guardrails import GuardrailEventHooks
 
             if (
@@ -5619,7 +5626,7 @@ class Logging(LiteLLMLoggingBaseClass):
     async def _async_logging_hook(self, prepared: _LogHookRun, callback: CustomLogger) -> Patch | None:
         before: Final = self.model_call_details
         try:
-            if isinstance(callback, CustomGuardrail):
+            if is_custom_guardrail(callback):
                 from litellm.types.guardrails import GuardrailEventHooks
 
                 if (
@@ -5974,7 +5981,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         Currently just for router model group rate limit error
         """
-        from litellm.types.router import RouterErrors
+        from litellm.types.generic_litellm_params import RouterErrors
 
         litellm_params: Final[dict] = self.model_call_details.get("litellm_params") or {}
         metadata: Final = litellm_params.get("metadata") or {}
@@ -8693,10 +8700,10 @@ class StandardLoggingPayloadSetup:
         _raw: Final = response_obj.get("usage", None)
         if _raw is None:
             google_usage: Final[object] = response_obj.get("usageMetadata")
-            if isinstance(google_usage, dict) and _GOOGLE_USAGE_FIELDS.intersection(google_usage):
+            if isinstance(google_usage, dict) and _google_usage_fields().intersection(google_usage):
                 return litellm.VertexGeminiConfig.calculate_usage(
                     cast(  # cast-ok: retain converter-supported modalities and token_count aliases
-                        GenerateContentResponseBody, response_obj
+                        _lazy.GenerateContentResponseBody, response_obj
                     )
                 ).model_dump()
             reported: Final = response_obj.get("usage_info")

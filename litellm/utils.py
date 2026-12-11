@@ -130,6 +130,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     fetch_registration_document,
     model_cost_inputs,
 )
+from litellm.litellm_core_utils.loaded_types import is_custom_guardrail
 from litellm.litellm_core_utils.model_cost_table import (
     AliasedCostEntry,
     FailedLookup,
@@ -163,6 +164,7 @@ from litellm.rust_bridge.configuration import Decision
 
 if TYPE_CHECKING:
     import litellm.utils as _lazy
+    from litellm.integrations.custom_guardrail import CustomGuardrail as CustomGuardrail
     from litellm.llms.base_llm.evals.transformation import BaseEvalsAPIConfig as BaseEvalsAPIConfig
     from litellm.llms.base_llm.skills.transformation import BaseSkillsAPIConfig as BaseSkillsAPIConfig
 else:
@@ -170,7 +172,6 @@ else:
 
 _CachingHandlerResponse = None
 _LLMCachingHandler = None
-_CustomGuardrail = None
 
 
 @lru_cache(maxsize=None)
@@ -208,20 +209,6 @@ def _snapshot_exception_for_hook(exception: Exception) -> Exception:
         return snapshot
     except Exception:  # noqa: BLE001  # any snapshot failure must fall back to the live object, not break the failure path
         return exception
-
-
-def _get_cached_custom_guardrail():
-    """
-    Get cached CustomGuardrail class.
-    Lazy imports on first call to avoid loading custom_guardrail at import time.
-    Subsequent calls use cached class for better performance.
-    """
-    global _CustomGuardrail
-    if _CustomGuardrail is None:
-        from litellm.integrations.custom_guardrail import CustomGuardrail
-
-        _CustomGuardrail = CustomGuardrail
-    return _CustomGuardrail
 
 
 def _get_cached_caching_handler_response():
@@ -566,7 +553,6 @@ if TYPE_CHECKING:
     from litellm import MockException
     from litellm.litellm_core_utils.reasoning_effort_strength import ReasoningEffortRounding
 
-from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.hook_point_fields import ResultFields
 from litellm.integrations.custom_logger_v2.legacy import (
@@ -831,9 +817,8 @@ def get_applied_guardrails(kwargs: dict[str, object]) -> list[str]:
 
     request_guardrails: Final = get_request_guardrails(kwargs)
     applied_guardrails: Final[list[str]] = []
-    CustomGuardrail: Final = _get_cached_custom_guardrail()
     for callback in litellm.callbacks:
-        if callback is not None and isinstance(callback, CustomGuardrail):
+        if is_custom_guardrail(callback):
             if callback.guardrail_name is not None:
                 if callback.default_on is True or json_contains(request_guardrails, callback.guardrail_name):
                     applied_guardrails.append(callback.guardrail_name)
@@ -2212,9 +2197,8 @@ def _unstreamed_when_post_call_guardrails_apply(
     ):
         return kwargs
     streamed_request: Final = _guardrail_view_of_requested_stream(kwargs)
-    custom_guardrail_class: Final = _get_cached_custom_guardrail()
     if not any(
-        isinstance(callback, custom_guardrail_class) and callback.runs_post_call_deployment_hook(streamed_request)
+        is_custom_guardrail(callback) and callback.runs_post_call_deployment_hook(streamed_request)
         for callback in litellm.callbacks
     ):
         return kwargs
@@ -2308,7 +2292,7 @@ async def _post_deployment_success(
             ),
         )
     except Exception:  # noqa: BLE001  # a broken callback must not fail a completed request
-        if isinstance(callback, CustomGuardrail):
+        if is_custom_guardrail(callback):
             raise
         verbose_logger.exception(
             "async_post_call_success_deployment_hook error in %s for call_type=%s",

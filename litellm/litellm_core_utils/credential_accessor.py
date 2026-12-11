@@ -6,7 +6,7 @@ from types import MappingProxyType
 from typing import Final
 
 import litellm
-from litellm.types.router import holds_api_key_secret_reference
+from litellm.types.generic_litellm_params import holds_api_key_secret_reference
 from litellm.types.utils import (
     API_KEY_SECRET_REFERENCE_REJECTION,
     CredentialItem,

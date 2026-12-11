@@ -18,7 +18,7 @@ from typing import Final
 from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
 
 from litellm.secret_managers.main import get_secret_bool, secret_manager_would_be_consulted, str_to_bool
-from litellm.types.router import ModelInfo
+from litellm.types.generic_litellm_params import ModelInfo
 from litellm.types.utils import AzureSpillover, CustomPricingLiteLLMParams, MirroredPricingParams
 
 PTU_COST_ATTRIBUTION_ENV_VAR: Final = "LITELLM_ENABLE_PTU_COST_ATTRIBUTION"

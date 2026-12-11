@@ -10,8 +10,8 @@ from litellm._providers import BoundProviders
 from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm.constants import CONTROL_OPTIONS_KEY, SESSION_ID_FROM_TRACE_ID_PARAM_KEY
 from litellm.litellm_core_utils.core_helpers import SupportsGet, normalize_drop_params, require_get
+from litellm.types.generic_litellm_params import CustomPricingLiteLLMParams
 from litellm.types.litellm_params import MAX_CONTROL_INT_DIGITS, ControlOptions
-from litellm.types.router import CustomPricingLiteLLMParams
 from litellm.types.utils import provider_oauth_litellm_params
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 

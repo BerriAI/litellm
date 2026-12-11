@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     from litellm.llms.databricks.common_utils import DatabricksBase as DatabricksBase
     from litellm.llms.databricks.embed.handler import DatabricksEmbeddingHandler as DatabricksEmbeddingHandler
     from litellm.llms.deprecated_providers import aleph_alpha as aleph_alpha
+    from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model as get_fireworks_served_model
     from litellm.llms.gdc.chat.transformation import GDCGeminiConfig as GDCGeminiConfig
     from litellm.llms.gemini.common_utils import get_api_key_from_env as get_api_key_from_env
     from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache as chat_usage_with_copilot_cache
@@ -241,6 +242,7 @@ if TYPE_CHECKING:
 PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
     {
         "BaseLLMHTTPHandler": ("litellm.llms.custom_httpx.llm_http_handler", "BaseLLMHTTPHandler"),
+        "get_fireworks_served_model": ("litellm.llms.fireworks_ai.common_utils", "get_fireworks_served_model"),
         "AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY": (
             "litellm.llms.azure_ai.common_utils",
             "AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY",

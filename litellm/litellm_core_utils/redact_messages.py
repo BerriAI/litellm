@@ -39,11 +39,11 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
 )
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
-from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
+from litellm.llms.base_llm.guardrail_translation.stream_items import stream_item_field, stream_item_items
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
-from litellm.types.router import BaselineRouteStamp
+from litellm.types.generic_litellm_params import BaselineRouteStamp
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
     StandardCallbackDynamicParams,
