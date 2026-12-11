@@ -3351,6 +3351,13 @@ async def run_centralized_common_checks(
             request_data=tag_target,
             user_api_key_dict=user_api_key_auth_obj,
         )
+    await LiteLLMProxyRequestSetup.apply_ai_tool_budget_tags_pre_auth(
+        request=request,
+        request_data=request_data,
+        user_api_key_dict=user_api_key_auth_obj,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    )
 
     bind_admission_counter_keys(user_api_key_auth_obj, end_user_id=end_user_id)
     bind_committed_admission_counters(user_api_key_auth_obj, end_user_id=end_user_id)

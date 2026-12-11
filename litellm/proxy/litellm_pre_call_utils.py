@@ -108,7 +108,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
+from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, is_system_tag
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
@@ -198,6 +198,7 @@ def _response_cache_fields(request: object, auth: UserAPIKeyAuth) -> Mapping[str
 
 
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
+_STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _CREDENTIAL_HEADER_NAMES: Final = SpecialHeaders.litellm_credential_header_names() | frozenset(
     {"cookie", "proxy-authorization", "x-amz-security-token"}
 )
@@ -646,6 +647,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "client_side_timeout",
     # Recomputed from the TTFT request field so clients cannot forge a cooldown exemption.
     "client_side_stream_ttft_timeout",
+    "keepalive_timeout",
 )
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
@@ -2634,7 +2636,10 @@ class LiteLLMProxyRequestSetup:
         key_tags: Final = (user_api_key_dict.metadata or MappingProxyType({})).get("tags") or ()  # pyright: ignore[reportUnknownMemberType]  # key metadata is an untyped dict
         team_tags: Final = (user_api_key_dict.team_metadata or {}).get("tags") or ()
         project_tags: Final = (user_api_key_dict.project_metadata or {}).get("tags") or ()
-        return tuple(dict.fromkeys((*key_tags, *team_tags, *project_tags)))
+        inherited: Final = _OBJECT_LIST_ADAPTER.validate_python(
+            [*dict.fromkeys((*key_tags, *team_tags, *project_tags))]
+        )
+        return tuple(tag for tag in inherited if isinstance(tag, str) and not is_system_tag(tag))
 
     @staticmethod
     def caller_metadata(value: object) -> dict[str, object]:
@@ -3152,8 +3157,11 @@ class LiteLLMProxyRequestSetup:
         if not key_metadata:
             return
 
-        key_tags: Final = key_metadata.get("tags")
-        if not key_tags or not isinstance(key_tags, list):
+        raw_key_tags: Final = key_metadata.get("tags")
+        if not isinstance(raw_key_tags, list):
+            return
+        key_tags: Final = [tag for tag in _OBJECT_LIST_ADAPTER.validate_python(raw_key_tags) if not is_system_tag(tag)]
+        if not key_tags:
             return
 
         _metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_data)
@@ -3210,6 +3218,51 @@ class LiteLLMProxyRequestSetup:
         metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
             request_tags=existing_tags if isinstance(existing_tags, list) else None,
             tags_to_add=client_tags,
+        )
+
+    @staticmethod
+    async def apply_ai_tool_budget_tags_pre_auth(
+        request: Request,
+        request_data: dict[str, object],  # mutable-ok: auth's request body, which the tag budget gate reads
+        user_api_key_dict: UserAPIKeyAuth,
+        prisma_client: "PrismaClient | None",
+        user_api_key_cache: "UserApiKeyCache",
+    ) -> None:
+        from litellm.proxy.auth.auth_checks import get_tag_objects_batch
+
+        candidates: Final = ai_tool_budget_tags(
+            request.headers.get("user-agent") if "headers" in request.scope else None,
+            user_api_key_dict.team_id,
+            user_api_key_dict.user_id,
+        )
+        if not candidates or prisma_client is None:
+            return
+        configured: Final = await get_tag_objects_batch(
+            tag_names=candidates, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+        )
+        tags: Final = tuple(tag for tag in candidates if tag in configured)
+        request.state.litellm_ai_tool_budget_tags = tags  # rebind-ok: add_litellm_data_to_request re-adds these
+        if tags:
+            if not isinstance(getattr(request.state, "litellm_baggage_client_metadata_tags", None), bool):
+                client_metadata: Final = request_data.get("metadata")
+                request.state.litellm_baggage_client_metadata_tags = (  # rebind-ok: request input flag
+                    isinstance(client_metadata, dict) and "tags" in client_metadata
+                )
+            LiteLLMProxyRequestSetup.add_ai_tool_budget_tags(
+                normalized_metadata_slot(request_data, get_metadata_variable_name_from_kwargs(request_data)), tags
+            )
+
+    @staticmethod
+    def add_ai_tool_budget_tags(
+        metadata: MutableMapping[str, object],  # mutable-ok: the trusted metadata slot the spend path reads
+        tags: Sequence[str],
+    ) -> None:
+        existing_tags: Final = metadata.get("tags")
+        metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(  # rebind-ok: matches the other tag merges
+            request_tags=_OBJECT_LIST_ADAPTER.validate_python(existing_tags)
+            if isinstance(existing_tags, list)
+            else None,
+            tags_to_add=list(tags),
         )
 
 
@@ -3836,6 +3889,11 @@ async def add_litellm_data_to_request(
         "dict[str, object]", data[_metadata_variable_name]
     )
     _strip_system_tags(trusted_metadata)
+    ai_tool_tags: Final[object] = getattr(request.state, "litellm_ai_tool_budget_tags", ())
+    if ai_tool_tags:
+        LiteLLMProxyRequestSetup.add_ai_tool_budget_tags(
+            trusted_metadata, _STR_TUPLE_ADAPTER.validate_python(ai_tool_tags)
+        )
 
     data.update(
         {

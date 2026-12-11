@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, MockResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.custom_httpx.http_handler import normalize_keepalive_timeout
 from litellm.types.utils import (
     EmbeddingResponse,
     ImageResponse,
@@ -101,6 +102,7 @@ from .common_utils import (
     is_openai_backed_api_base,
     is_output_token_limit_error,
     model_dump_provider_response,
+    rejected_resend_error,
     send_create_without_duplicates,
     upstream_error_response,
 )
@@ -534,6 +536,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         workload_identity_config: Final = resolve_openai_workload_identity_config(
             api_key=api_key, api_base=api_base, litellm_params=litellm_params
         )
+        keepalive_timeout: Final = (
+            normalize_keepalive_timeout(litellm_params.get("keepalive_timeout")) if litellm_params is not None else None
+        )
         client_initialization_params: Final[dict[str, object]] = locals()
         if client is None:
             if not isinstance(max_retries, int):
@@ -550,7 +555,10 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 if isinstance(cached_client, OpenAI) or isinstance(cached_client, AsyncOpenAI):
                     return cached_client
             if is_async:
-                async_http_client: Final = OpenAIChatCompletion._get_async_http_client(shared_session=shared_session)
+                async_http_client: Final = OpenAIChatCompletion._get_async_http_client(
+                    shared_session=shared_session,
+                    keepalive_timeout=keepalive_timeout,
+                )
                 http_client: httpx.Client | httpx.AsyncClient | None = async_http_client
                 _new_client: OpenAI | AsyncOpenAI = (
                     AsyncOpenAI(
@@ -868,7 +876,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             if custom_llm_provider is not None and custom_llm_provider != "openai":
                 model_response.model = f"{custom_llm_provider}/{model}"
 
-            for _ in range(2):  # if call fails due to alternating messages, retry with reformatted message
+            for attempt in range(2):  # if call fails due to alternating messages, retry with reformatted message
                 try:
                     max_retries = inference_params.pop("max_retries", 2)
                     if acompletion is True:
@@ -1002,16 +1010,19 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                         return final_response_obj
                 except openai.UnprocessableEntityError as e:
                     ## check if body contains unprocessable params - related issue https://github.com/BerriAI/litellm/issues/4800
-                    if litellm.drop_params is True or drop_params is True:
-                        inference_params = drop_params_from_unprocessable_entity_error(
-                            e, inference_params, model=model, drop_params_gated=True
-                        )
-                    else:
+                    if litellm.drop_params is not True and drop_params is not True:
                         raise e
+                    if attempt > 0:
+                        raise rejected_resend_error(e) from e
+                    inference_params = drop_params_from_unprocessable_entity_error(
+                        e, inference_params, model=model, drop_params_gated=True
+                    )
                     # e.message
                 except Exception as e:
                     if print_verbose is not None:
                         print_verbose(f"openai.py: Received openai error - {e}")
+                    if attempt > 0:
+                        raise
                     if (
                         "Conversation roles must alternate user/assistant" in str(e)
                         or "user and assistant roles should be alternating" in str(e)
@@ -1042,7 +1053,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         except Exception as e:
             status_code: Final = getattr(e, "status_code", 500)
             error_headers = getattr(e, "headers", None)
-            error_text: Final = getattr(e, "text", str(e))
+            error_text: Final = getattr(e, "text", getattr(e, "message", str(e)))
             error_response: Final[object] = getattr(e, "response", None)
             error_body: Final = getattr(e, "body", None)
             if error_headers is None and error_response:
@@ -1085,7 +1096,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             litellm_params=litellm_params,
             headers=headers or {},
         )
-        for _ in range(2):  # if call fails due to alternating messages, retry with reformatted message
+        for attempt in range(2):  # if call fails due to alternating messages, retry with reformatted message
             try:
                 openai_aclient: AsyncOpenAI = self._get_openai_client(
                     is_async=True,
@@ -1136,10 +1147,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     _response_headers=headers,
                 )
             except openai.UnprocessableEntityError as e:
-                if litellm.drop_params is True or drop_params is True:
-                    data = drop_params_from_unprocessable_entity_error(e, data, model=model, drop_params_gated=True)
-                else:
+                if litellm.drop_params is not True and drop_params is not True:
                     raise e
+                if attempt > 0:
+                    raise rejected_resend_error(e) from e
+                data = drop_params_from_unprocessable_entity_error(e, data, model=model, drop_params_gated=True)
             except Exception as e:
                 exception_response: object = getattr(e, "response", None)
                 status_code = getattr(e, "status_code", 500)
@@ -1269,7 +1281,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         )
         data["stream"] = True
         data.update(self.get_stream_options(stream_options=stream_options, api_base=api_base))
-        for _ in range(2):
+        for attempt in range(2):
             try:
                 openai_aclient: AsyncOpenAI = self._get_openai_client(
                     is_async=True,
@@ -1313,10 +1325,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 return streamwrapper
             except openai.UnprocessableEntityError as e:
                 ## check if body contains unprocessable params - related issue https://github.com/BerriAI/litellm/issues/4800
-                if litellm.drop_params is True or drop_params is True:
-                    data = drop_params_from_unprocessable_entity_error(e, data, model=model, drop_params_gated=True)
-                else:
+                if litellm.drop_params is not True and drop_params is not True:
                     raise e
+                if attempt > 0:
+                    raise rejected_resend_error(e) from e
+                data = drop_params_from_unprocessable_entity_error(e, data, model=model, drop_params_gated=True)
             except (
                 Exception
             ) as e:  # need to exception handle here. async exceptions don't get caught in sync functions.

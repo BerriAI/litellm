@@ -239,10 +239,7 @@ mod tests {
 
     async fn session(pool: &PgPool) -> Result<super::Session<'static>, sqlx::Error> {
         Ok(super::Session::new(
-            litellm_db::Checkout {
-                connection: pool.acquire().await?,
-                schema: None,
-            },
+            litellm_db::Checkout::unpooled(pool.acquire().await?),
             true,
         ))
     }
