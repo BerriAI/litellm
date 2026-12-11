@@ -374,9 +374,12 @@ def test_native_routes_carry_key_team_project_and_caller_tags_and_key_over_team_
             lambda values: len(values) == 1,
             seconds=70,
         )
-        assert _policy_tags(rows[0]) == [f"key-{marker}", f"team-{marker}", f"project-{marker}", f"caller-{marker}"], (
-            rows
-        )
+        assert _policy_tags(rows[0]) == [
+            f"key-{marker}",
+            f"team-{marker}",
+            f"project-{marker}",
+            f"caller-{marker}",
+        ], rows
         assert _spend_logs_metadata(rows[0]) == {"cost_center": marker, "team_field": marker}, rows
 
 
@@ -660,10 +663,13 @@ def test_renaming_a_subpath_endpoint_moves_both_routes_keeps_stored_fields_and_n
             "include_subpath": True,
             "cost_per_request": 0.0,
             "timeout": None,
+            "preserve_trace_context": False,
             "auth": True,
             "guardrails": None,
             "is_from_config": False,
             "methods": ["POST"],
+            "display_name": None,
+            "show_in_model_hub": False,
         }
         assert created == expected, created
         assert _readback(candidate, endpoint_id) == [expected]

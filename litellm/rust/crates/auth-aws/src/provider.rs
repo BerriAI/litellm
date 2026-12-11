@@ -16,7 +16,7 @@ pub struct AwsCredentialsProvider {
 
 impl AwsCredentialsProvider {
     /// Explicit keys in `config` as given, otherwise LiteLLM's `AWS_*` settings read through `environment`
-    pub fn configured(
+    pub fn new(
         auth: AwsAuthService,
         config: AwsAuthConfig,
         environment: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
@@ -28,7 +28,7 @@ impl AwsCredentialsProvider {
         }
     }
 
-    async fn credentials(&self) -> Result<Credentials, crate::Error> {
+    async fn resolve_credentials(&self) -> Result<Credentials, crate::Error> {
         match (&self.config.access_key_id, &self.config.secret_access_key) {
             (Some(access_key_id), Some(secret_access_key)) => Ok(Credentials::new(
                 access_key_id.expose(),
@@ -58,7 +58,7 @@ impl ProvideCredentials for AwsCredentialsProvider {
         Self: 'a,
     {
         future::ProvideCredentials::new(async {
-            self.credentials()
+            self.resolve_credentials()
                 .await
                 .map_err(CredentialsError::provider_error)
         })
@@ -119,7 +119,7 @@ mod tests {
         #[case] expected: (&str, &str, Option<&str>),
     ) {
         let credentials =
-            AwsCredentialsProvider::configured(AwsAuthService::default(), config, environment)
+            AwsCredentialsProvider::new(AwsAuthService::default(), config, environment)
                 .provide_credentials()
                 .await
                 .unwrap();

@@ -14,6 +14,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { v4 as uuidv4 } from "uuid";
 import {
   buildMcpOAuthAuthorizeUrl,
   exchangeMcpOAuthToken,
@@ -121,7 +122,7 @@ export const useUserMcpOAuthFlow = ({
 
       const verifier = generateCodeVerifier();
       const challenge = await generateCodeChallenge(verifier);
-      const state = crypto.randomUUID();
+      const state = uuidv4();
       const redirectUri = buildCallbackUrl();
       const scopeString = scopes?.filter((s) => s.trim()).join(" ");
 
@@ -226,12 +227,14 @@ export const useUserMcpOAuthFlow = ({
 
       // Persist the token for this user via the backend.
       // accessToken comes from props — it is never stored in sessionStorage.
-      await storeMCPOAuthUserCredential(accessToken, flowState.serverId, {
-        access_token: token.access_token,
-        refresh_token: token.refresh_token,
-        expires_in: token.expires_in,
-        scopes: grantedScopes(token.scope, flowState.scopes),
-      });
+      if (token.litellm_credential_stored !== true) {
+        await storeMCPOAuthUserCredential(accessToken, flowState.serverId, {
+          access_token: token.access_token,
+          refresh_token: token.refresh_token,
+          expires_in: token.expires_in,
+          scopes: grantedScopes(token.scope, flowState.scopes),
+        });
+      }
 
       setStatus("success");
       setError(null);

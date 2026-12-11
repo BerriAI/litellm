@@ -8,6 +8,7 @@ from litellm.proxy._types import (
     ROLES_WITHIN_ORG,
     BudgetNewRequest,
     ChangePasswordRequest,
+    ConfigGeneralSettings,
     GenerateKeyRequest,
     GenerateKeyResponse,
     KeyRequest,
@@ -49,6 +50,7 @@ SERVER_ONLY_MARKERS = (
     "mcp_session_resource_server_ids",
     "via_virtual_key",
 )
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 
 def _server_only_marker_value(marker: str, value: str) -> str | tuple[str, ...]:
@@ -375,6 +377,22 @@ def test_an_audit_log_stores_a_list_of_changes_as_json_text_with_keys_masked(fie
 
 
 @pytest.mark.parametrize("field", ("before_value", "updated_values"))
+def test_an_audit_log_stores_a_double_encoded_value_as_an_object_with_keys_masked(field: str) -> None:
+    sent: Final = {"team_id": "team-1", "key": SECRET, "key_alias": None}
+
+    log: Final = _audit_log(**{field: json.dumps(json.dumps(sent))})
+
+    assert json.loads(getattr(log, field)) == {**sent, "key": SECRET_MASKED}
+
+
+@pytest.mark.parametrize("field", ("before_value", "updated_values"))
+def test_an_audit_log_keeps_a_plain_string_value(field: str) -> None:
+    log: Final = _audit_log(**{field: json.dumps("rotated by admin")})
+
+    assert json.loads(getattr(log, field)) == "rotated by admin"
+
+
+@pytest.mark.parametrize("field", ("before_value", "updated_values"))
 def test_an_audit_log_leaves_a_change_it_has_no_record_of_alone(field):
     assert getattr(_audit_log(**{field: None}), field) is None
 
@@ -461,6 +479,33 @@ def test_virtual_key_mapping_counts_as_configured_when_any_issuer_sets_the_claim
     )
 
     assert jwt_auth.is_virtual_key_mapping_configured() is is_configured
+
+
+@pytest.mark.parametrize("value", ["", None], ids=["empty", "null"])
+@pytest.mark.parametrize("field", ["audience", "public_key_url"])
+def test_litellm_jwtauth_refuses_an_empty_or_null_global_audience_or_jwks_url(field: str, value: str | None) -> None:
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    with pytest.raises(ValidationError, match=field):
+        _ = LiteLLM_JWTAuth(**{field: value})
+
+
+@pytest.mark.parametrize("public_key_url", [" ", ",", " , ", ",,", "\t,\n"])
+def test_litellm_jwtauth_refuses_a_jwks_url_list_that_names_no_url(public_key_url: str) -> None:
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    with pytest.raises(ValidationError, match="public_key_url"):
+        _ = LiteLLM_JWTAuth(public_key_url=public_key_url)
+
+
+@pytest.mark.parametrize(
+    "public_key_url",
+    ["https://a.example/keys", "https://a.example/keys, https://b.example/keys", "https://a.example/keys, ,"],
+)
+def test_litellm_jwtauth_keeps_a_jwks_url_list_that_names_a_url(public_key_url: str) -> None:
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    assert LiteLLM_JWTAuth(public_key_url=public_key_url).public_key_url == public_key_url
 
 
 def test_new_user_request_loudly_rejects_a_password():
@@ -717,3 +762,40 @@ def test_a_customer_request_with_only_known_fields_is_accepted(
     request_type: type[BaseModel], body: dict[str, object]
 ) -> None:
     assert request_type.model_validate(body).model_dump(exclude_unset=True) == body
+
+
+def test_require_key_mcp_access_defined_is_a_validated_bool_setting() -> None:
+    assert ConfigGeneralSettings().require_key_mcp_access_defined is None
+    parsed: Final = ConfigGeneralSettings.model_validate({"require_key_mcp_access_defined": True})
+    assert parsed.require_key_mcp_access_defined is True
+    with pytest.raises(ValidationError):
+        ConfigGeneralSettings.model_validate({"require_key_mcp_access_defined": "not-a-bool"})
+
+
+_IMPORT_SDK_CALLERS_OF_PROXY_TYPES_WITHOUT_FASTAPI: Final = """
+import sys
+
+sys.modules["fastapi"] = None
+
+from pydantic import ValidationError
+
+import litellm.llms.anthropic.messages.native.response_cache
+import litellm.proxy.guardrails.guardrail_hooks.presidio
+from litellm.types.proxy.management_endpoints.key_requests import KeyRequestBase
+
+print(KeyRequestBase(allowed_ips=["192.0.2.0/24", "2001:db8::1"]).allowed_ips)
+try:
+    KeyRequestBase(allowed_ips=["not-an-ip"])
+except ValidationError as exc:
+    print(exc.errors()[0]["msg"])
+"""
+
+
+def test_sdk_callers_of_proxy_types_import_and_validate_allowed_ips_without_fastapi() -> None:
+    result: Final = run_child_interpreter(_IMPORT_SDK_CALLERS_OF_PROXY_TYPES_WITHOUT_FASTAPI, timeout=120)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "['192.0.2.0/24', '2001:db8::1']",
+        "Value error, allowed_ips must be a list of valid IP addresses or CIDR ranges",
+    ]

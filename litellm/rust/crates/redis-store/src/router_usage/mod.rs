@@ -50,7 +50,7 @@ pub struct DeclaredUsage {
 
 /// One router's usage counters: memory per router, Redis shared by every pod. The router core's
 /// `global_router:` counters and the per-deployment ones its strategies and pre-call checks count
-/// share one `DualCache`, as they shared the router's on `main`.
+/// share one `DualCache`, as they shared the router's in Python.
 pub struct RouterUsage {
     usage: DualCache<Number, BatchReads>,
 }
@@ -138,7 +138,7 @@ impl RouterUsage {
     /// `get_many` declared on the batch `send` picks, so a pick's usage read can ride the request's
     /// pre-call pipeline, with the refreshes it reserved. On a request it settles when its batch
     /// answers, whoever awaits it, so a prefetch the pick never takes still backfills memory or gives
-    /// its reservation back, as the settled hook of `main`'s prefetch does.
+    /// its reservation back, as the settled hook of Python's prefetch does.
     pub fn declare_get_many(
         self: &Arc<Self>,
         send: Send<'_>,
@@ -153,7 +153,7 @@ impl RouterUsage {
                 reservation,
             });
         };
-        let (settled, answer) = oneshot::channel();
+        let (settled, settled_rx) = oneshot::channel();
         let settling = Arc::clone(self);
         request.detach(async move {
             drop(settled.send(settling.usage.settle_batch_get(read).await));
@@ -162,7 +162,7 @@ impl RouterUsage {
         Ok(DeclaredUsage {
             read: Box::pin(async move {
                 batch.flush().await;
-                match answer.await {
+                match settled_rx.await {
                     Ok(read) => read,
                     Err(_) => store.get_local_many(&counters),
                 }
@@ -241,7 +241,7 @@ impl RouterUsage {
         if local.is_some_and(|local| local.as_f64() >= limit.as_f64()) {
             return Ok(local);
         }
-        Ok(match self.shared(counter).await {
+        Ok(match self.get_shared(counter).await {
             Shared::Unasked => local,
             Shared::Failed => None,
             Shared::Read(count) => count,
@@ -252,7 +252,7 @@ impl RouterUsage {
     /// count when Redis has none, is absent, refuses or fails.
     pub async fn shared_or_local(&self, counter: &Counter) -> Result<Option<Number>, Error> {
         let local = self.get_local(counter)?;
-        Ok(match self.shared(counter).await {
+        Ok(match self.get_shared(counter).await {
             Shared::Read(Some(count)) => Some(count),
             Shared::Unasked | Shared::Failed | Shared::Read(None) => local,
         })
@@ -260,6 +260,12 @@ impl RouterUsage {
 
     pub fn flush_local_counters(&self) -> Result<(), Error> {
         Ok(self.usage.memory().flush()?)
+    }
+
+    /// Drops everything this process holds in memory, the refresh throttle's read history
+    /// included, and leaves Redis alone.
+    pub fn flush_local(&self) -> Result<(), Error> {
+        self.usage.flush_local()
     }
 
     /// The memory tier keyed as Python's `InMemoryCache` was, for the fuzz probe that reads
@@ -270,7 +276,7 @@ impl RouterUsage {
 
     /// `redis_cache.get_cache` of one counter, which `RedisCache` answers with `None` on a failure
     /// and its breaker refuses.
-    async fn shared(&self, counter: &Counter) -> Shared {
+    async fn get_shared(&self, counter: &Counter) -> Shared {
         let Some(client) = self.usage.redis().client() else {
             return Shared::Unasked;
         };

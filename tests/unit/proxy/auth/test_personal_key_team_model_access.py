@@ -20,23 +20,26 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, common_checks
-from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
 from litellm.proxy.auth.fallback_model_access import RouterFallbackAccessCheck
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, move_guardrails_to_metadata
+from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request, reserve_chat_turn_budget
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     _check_dashboard_request_billing,
     _fallback_grant,
     global_then_key_alias_target,
 )
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, move_guardrails_to_metadata
 from litellm.proxy.policy_engine import policy_registry
-from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.spend_tracking.budget_reservation import get_reserved_counter_keys, release_budget_reservation
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.proxy.utils import get_available_models_for_user
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.router_api import RoutingContext
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.utils import get_available_models_for_user
+from tests.unit.proxy._prisma import prisma_with_empty_config
+from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 
 _TEAMS: Final[Mapping[str, LiteLLM_TeamTableCachedObj]] = {
     UI_TEAM_ID: LiteLLM_TeamTableCachedObj(team_id=UI_TEAM_ID, models=[]),
@@ -289,7 +292,12 @@ async def test_resolved_model_check_denies_when_personal_key_owner_lookup_fails(
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     token: Final = UserAPIKeyAuth(token="k1", user_id="u-no-db")
     await proxy_server.user_api_key_cache.async_delete_cache("u-no-db")
-    assert await proxy_server.user_api_key_cache.async_get_cache(key="u-no-db", model_type=LiteLLM_UserTable) is None
+    assert (
+        await proxy_server.user_api_key_cache.async_get_cache(
+            key=AuthObject.user("u-no-db"), model_type=LiteLLM_UserTable
+        )
+        is None
+    )
 
     with pytest.raises(ModelAccessDeniedProxyException) as exc_info:
         await can_key_call_resolved_model(model="gpt-a", llm_model_list=None, valid_token=token, llm_router=_ROUTER)
@@ -331,21 +339,29 @@ async def _list_models(
 async def test_dashboard_listing_respects_wildcard_exclusion(
     monkeypatch: pytest.MonkeyPatch, teams: None, return_wildcard_routes: bool
 ) -> None:
-    router: Final = litellm.Router(model_list=[
-        {"model_name": name, "litellm_params": {"model": name, "api_key": "test-key"}}
-        for name in ("openai/gpt-5.6", "openai/*")
-    ])
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": name, "api_key": "test-key"}}
+            for name in ("openai/gpt-5.6", "openai/*")
+        ]
+    )
     owner: Final = LiteLLM_UserTable(user_id="u1", models=[], teams=[])
     token: Final = UserAPIKeyAuth(
-        token="dashboard-key", user_id="u1", team_id=UI_TEAM_ID, models=[],
+        token="dashboard-key",
+        user_id="u1",
+        team_id=UI_TEAM_ID,
+        models=[],
         user_role=LitellmUserRoles.INTERNAL_USER,
     )
     listed: Final = await _list_models(
         monkeypatch, owner, token, llm_router=router, return_wildcard_routes=return_wildcard_routes
     )
     ordinary: Final = await _list_models(
-        monkeypatch, owner, token.model_copy(update={"team_id": None, "user_role": LitellmUserRoles.PROXY_ADMIN}),
-        llm_router=router, return_wildcard_routes=return_wildcard_routes,
+        monkeypatch,
+        owner,
+        token.model_copy(update={"team_id": None, "user_role": LitellmUserRoles.PROXY_ADMIN}),
+        llm_router=router,
+        return_wildcard_routes=return_wildcard_routes,
     )
     assert set(listed) == set(ordinary)
     assert ("openai/*" in listed) is return_wildcard_routes
@@ -377,7 +393,7 @@ async def test_dashboard_lists_and_calls_own_and_team_models(
     expected: set[str],
 ) -> None:
     monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", flag)
-    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
     owner: Final = LiteLLM_UserTable(user_id="u1", models=own_models, teams=owner_teams)
     token: Final = UserAPIKeyAuth(
         token="dashboard-key",
@@ -508,7 +524,7 @@ async def test_dashboard_lists_and_calls_team_access_group_models(
     teams: None,
 ) -> None:
     monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
-    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
     monkeypatch.setattr(auth_checks, "get_models_from_access_groups", AsyncMock(return_value=["gpt-b"]))
     owner: Final = LiteLLM_UserTable(user_id="u1", models=["no-default-models"], teams=["team-group"])
     token: Final = UserAPIKeyAuth(
@@ -629,11 +645,11 @@ async def test_model_listing_empty_without_database(monkeypatch: pytest.MonkeyPa
 
 def _billing_database(monkeypatch: pytest.MonkeyPatch, owner: LiteLLM_UserTable) -> None:
     cache: Final = UserApiKeyCache()
-    cache.set_cache(owner.user_id, owner, model_type=LiteLLM_UserTable)
+    cache.set_cache(AuthObject.user(owner.user_id), owner, model_type=LiteLLM_UserTable)
     for team in _TEAMS.values():
-        cache.set_cache(f"team_id:{team.team_id}", team, model_type=LiteLLM_TeamTableCachedObj)
-    database: Final = MagicMock()
-    database.db.litellm_teammembership.find_unique = AsyncMock(return_value=None)
+        cache.set_cache(AuthObject.team(team.team_id), team, model_type=LiteLLM_TeamTableCachedObj)
+    database: Final = prisma_with_empty_config()
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore(rows=dict(_TEAMS))))
 
     async def team_row(where: Mapping[str, object], **_: object) -> LiteLLM_TeamTableCachedObj | None:
         return _TEAMS.get(str(where["team_id"]))
@@ -663,7 +679,10 @@ async def test_dashboard_batches_require_own_model_grants(
     owner: Final = LiteLLM_UserTable(user_id="u1", models=own_models, teams=["team-a"])
     _billing_database(monkeypatch, owner)
     token: Final = UserAPIKeyAuth(
-        api_key="dashboard-key", user_id="u1", team_id=UI_TEAM_ID, models=[],
+        api_key="dashboard-key",
+        user_id="u1",
+        team_id=UI_TEAM_ID,
+        models=[],
         user_role=LitellmUserRoles.INTERNAL_USER,
     )
     request: Final = Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
@@ -671,13 +690,21 @@ async def test_dashboard_batches_require_own_model_grants(
         if denied:
             with pytest.raises(HTTPException) as error:
                 await _authorize_authenticated_request(
-                    token, request, {"model": "gpt-a,shared"}, "/chat/completions", "dashboard-key",
+                    token,
+                    request,
+                    {"model": "gpt-a,shared"},
+                    "/chat/completions",
+                    "dashboard-key",
                     force_virtual_key_checks=True,
                 )
             assert error.value.status_code == 403
         else:
             billed: Final = await _authorize_authenticated_request(
-                token, request, {"model": "gpt-a,shared"}, "/chat/completions", "dashboard-key",
+                token,
+                request,
+                {"model": "gpt-a,shared"},
+                "/chat/completions",
+                "dashboard-key",
                 force_virtual_key_checks=True,
             )
             assert (billed or token).team_id == UI_TEAM_ID
@@ -702,8 +729,13 @@ async def test_dashboard_admitted_team_reservation_does_not_deny_same_team_fallb
     proxy_server.prisma_client.db.litellm_spendlogs.group_by = AsyncMock(return_value=[])
     proxy_server.spend_counter_store.set_local(counter, 0.0)
     token: Final = UserAPIKeyAuth(
-        api_key="dashboard-key", user_id="u1", team_id=UI_TEAM_ID, models=[],
-        user_role=LitellmUserRoles.INTERNAL_USER, max_budget=20, spend=0,
+        api_key="dashboard-key",
+        user_id="u1",
+        team_id=UI_TEAM_ID,
+        models=[],
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        max_budget=20,
+        spend=0,
     )
     request: Final = Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
     billed: Final = await _authorize_authenticated_request(
@@ -714,9 +746,12 @@ async def test_dashboard_admitted_team_reservation_does_not_deny_same_team_fallb
     assert reservation["reserved_cost"] == pytest.approx(window_limit)
     assert proxy_server.spend_counter_store.get_local(counter) == pytest.approx(window_limit)
     try:
-        assert await RouterFallbackAccessCheck(is_enforced=lambda: True)(
-            model="gpt-b", request_kwargs={"metadata": {"user_api_key_auth": billed}}, ctx=RoutingContext(_ROUTER)
-        ) is True
+        assert (
+            await RouterFallbackAccessCheck(is_enforced=lambda: True)(
+                model="gpt-b", request_kwargs={"metadata": {"user_api_key_auth": billed}}, ctx=RoutingContext(_ROUTER)
+            )
+            is True
+        )
         await _check_dashboard_request_billing(
             SimpleNamespace(data={"model": "gpt-b"}, dashboard_fallback_model="gpt-b"), billed, _ROUTER
         )
@@ -735,7 +770,10 @@ async def test_dashboard_own_primary_alias_keeps_its_admitted_billing_identity(
     owner: Final = LiteLLM_UserTable(user_id="u1", models=["caller-alias"], teams=["team-billing-a"])
     _billing_database(monkeypatch, owner)
     token: Final = UserAPIKeyAuth(
-        api_key="dashboard-key", user_id="u1", team_id=UI_TEAM_ID, models=[],
+        api_key="dashboard-key",
+        user_id="u1",
+        team_id=UI_TEAM_ID,
+        models=[],
         user_role=LitellmUserRoles.INTERNAL_USER,
     )
     request: Final = Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
@@ -751,13 +789,17 @@ async def test_dashboard_own_primary_alias_keeps_its_admitted_billing_identity(
     )
     await _check_dashboard_request_billing(prepared, billed, _ROUTER)
     assert billed.team_id == UI_TEAM_ID
-    proxy_server.user_api_key_cache.set_cache(owner.user_id, owner, model_type=LiteLLM_UserTable)
-    assert await RouterFallbackAccessCheck(is_enforced=lambda: True)(
-        model="shared", request_kwargs={"metadata": {"user_api_key_auth": billed}}, ctx=RoutingContext(_ROUTER)
-    ) is True
+    proxy_server.user_api_key_cache.set_cache(AuthObject.user(owner.user_id), owner, model_type=LiteLLM_UserTable)
+    assert (
+        await RouterFallbackAccessCheck(is_enforced=lambda: True)(
+            model="shared", request_kwargs={"metadata": {"user_api_key_auth": billed}}, ctx=RoutingContext(_ROUTER)
+        )
+        is True
+    )
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/chat/completions", "/v1/litellm-chat/vercel-ai/chat"])
 @pytest.mark.parametrize(
     "own_models, owner_teams, model, expected_team",
     [
@@ -775,6 +817,7 @@ async def test_dashboard_spend_row_and_budget_use_the_same_granting_team(
     owner_teams: list[str],
     model: str,
     expected_team: str,
+    route: str,
 ) -> None:
     owner: Final = LiteLLM_UserTable(user_id="u1", models=own_models, teams=owner_teams)
     _billing_database(monkeypatch, owner)
@@ -787,11 +830,16 @@ async def test_dashboard_spend_row_and_budget_use_the_same_granting_team(
         max_budget=20,
         spend=0,
     )
-    request: Final = Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
+    request: Final = Request({"type": "http", "method": "POST", "path": route, "headers": []})
     admitted: Final = await _authorize_authenticated_request(
-        token, request, {"model": model}, "/chat/completions", "dashboard-key", force_virtual_key_checks=True
+        token, request, {"model": model}, route, "dashboard-key", force_virtual_key_checks=True
     )
     billed: Final = admitted or token
+    if route == "/v1/litellm-chat/vercel-ai/chat":
+        assert billed.budget_reservation is None
+        await reserve_chat_turn_budget(
+            request, billed, {"model": model, "messages": [{"role": "user", "content": "Hello"}]}, _ROUTER
+        )
     metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(billed)
     timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
     row: Final = get_logging_payload(
@@ -959,7 +1007,7 @@ async def test_dashboard_primary_call_inherits_team_guardrails_and_policies_like
     )
     guarded_team: Final = _TEAMS["team-billing-a"].model_copy(update={"metadata": team_config})
     proxy_server.user_api_key_cache.set_cache(
-        "team_id:team-billing-a", guarded_team, model_type=LiteLLM_TeamTableCachedObj
+        AuthObject.team("team-billing-a"), guarded_team, model_type=LiteLLM_TeamTableCachedObj
     )
     registry: Final = policy_registry.PolicyRegistry()
     registry.load_policies({"team-policy": {"guardrails": {"add": ["policy-input"]}}})
@@ -988,3 +1036,221 @@ async def test_dashboard_primary_call_inherits_team_guardrails_and_policies_like
     assert dashboard_data == team_data
     assert frozenset(dashboard_data["metadata"].get("guardrails", [])) == expected_guardrails
     await release_budget_reservation(billed.budget_reservation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner_models", "aliases", "include_groups", "expected"),
+    [
+        (["gpt-c"], {}, False, ["gpt-c"]),
+        ([], {}, False, ["gpt-a", "gpt-b", "shared", "gpt-c"]),
+        (["*"], {}, False, ["gpt-a", "gpt-b", "shared", "gpt-c"]),
+        (["gpt-*"], {}, False, ["gpt-a", "gpt-b", "gpt-c"]),
+        (["gpt-?"], {}, False, []),
+        (["missing-*"], {}, False, []),
+        (["no-default-models", "gpt-a"], {}, False, []),
+        (["all-proxy-models"], {}, False, ["gpt-a", "gpt-b", "shared", "gpt-c"]),
+        (["all-proxy-models", "gpt-a"], {}, False, ["gpt-a", "gpt-b", "shared", "gpt-c"]),
+        (["all-team-models"], {}, False, []),
+        (["team-access"], {}, False, ["gpt-a"]),
+        (["team-access"], {}, True, ["gpt-a", "team-access"]),
+        (["gpt-c"], {"gpt-a": "gpt-c"}, False, ["gpt-a", "gpt-c"]),
+        (["gpt-a"], {"gpt-a": "gpt-c"}, False, []),
+    ],
+    ids=[
+        "restricted-owner",
+        "unrestricted-owner",
+        "star-wildcard",
+        "prefix-wildcard",
+        "question-mark-not-wildcard",
+        "unmatched-wildcard",
+        "no-default-models-overrides-siblings",
+        "all-proxy-models",
+        "all-proxy-plus-exact",
+        "all-team-models-without-team",
+        "access-group-members",
+        "access-group-with-group-name",
+        "caller-alias-to-allowed-model",
+        "caller-alias-to-denied-model",
+    ],
+)
+async def test_empty_model_personal_key_listing_matches_inference_owner_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+    teams: None,
+    owner_models: list[str],
+    aliases: dict[str, str],
+    include_groups: bool,
+    expected: list[str],
+) -> None:
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
+    owner: Final = LiteLLM_UserTable(user_id="u1", models=owner_models, teams=[])
+    token: Final = UserAPIKeyAuth(
+        api_key="personal-empty-key",
+        user_id="u1",
+        team_id=None,
+        models=[],
+        aliases=aliases,
+        user_role=LitellmUserRoles.INTERNAL_USER,
+    )
+    token.via_virtual_key = True
+    listed: Final = await _list_models(
+        monkeypatch,
+        owner,
+        token,
+        include_model_access_groups=include_groups,
+    )
+    assert listed == expected
+    assert "all-proxy-models" not in listed
+    assert "all-team-models" not in listed
+
+    catalog: Final = [*_ROUTER.registry().names(), *(["team-access"] if include_groups else [])]
+    for model in catalog:
+        if model in listed:
+            assert (
+                await auth_checks.can_user_call_model(
+                    model=model,
+                    llm_router=_ROUTER,
+                    user_object=owner,
+                    key_model_aliases=auth_checks.key_model_aliases_for_auth_check(token),
+                )
+                is True
+            )
+        else:
+            with pytest.raises(ModelAccessDeniedProxyException):
+                await auth_checks.can_user_call_model(
+                    model=model,
+                    llm_router=_ROUTER,
+                    user_object=owner,
+                    key_model_aliases=auth_checks.key_model_aliases_for_auth_check(token),
+                )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_wildcard_routes", [False, True])
+async def test_empty_model_personal_key_listing_preserves_valid_wildcard_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    teams: None,
+    return_wildcard_routes: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": name, "api_key": "test-key"}}
+            for name in ("openai/*", "anthropic/*")
+        ]
+    )
+    owner: Final = LiteLLM_UserTable(user_id="u1", models=["openai/*"], teams=[])
+    token: Final = UserAPIKeyAuth(
+        api_key="personal-empty-key",
+        user_id="u1",
+        team_id=None,
+        models=[],
+        user_role=LitellmUserRoles.INTERNAL_USER,
+    )
+    token.via_virtual_key = True
+    listed: Final = await _list_models(
+        monkeypatch,
+        owner,
+        token,
+        llm_router=router,
+        return_wildcard_routes=return_wildcard_routes,
+    )
+    assert len(listed) > 0
+    assert all(model.startswith("openai/") for model in listed)
+    assert ("openai/*" in listed) is return_wildcard_routes
+    for model in listed:
+        assert await auth_checks.can_user_call_model(model=model, llm_router=router, user_object=owner) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_key", "user_role", "team_id"),
+    [
+        ("litellm-proxy-master-key", LitellmUserRoles.PROXY_ADMIN, None),
+        ("admin-personal-key", LitellmUserRoles.PROXY_ADMIN, None),
+        ("admin-view-key", LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, None),
+        ("team-scoped-key", LitellmUserRoles.INTERNAL_USER, "team-open"),
+    ],
+    ids=["master-key", "proxy-admin", "proxy-admin-view-only", "team-key"],
+)
+async def test_admin_master_and_team_listings_bypass_personal_owner_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    teams: None,
+    api_key: str,
+    user_role: LitellmUserRoles,
+    team_id: str | None,
+) -> None:
+    from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
+
+    async def _owner_missing(**_: object) -> None:
+        return None
+
+    monkeypatch.setattr(auth_checks, "get_user_object", _owner_missing)
+    token: Final = UserAPIKeyAuth(
+        api_key=LITELLM_PROXY_MASTER_KEY_ALIAS if api_key == "litellm-proxy-master-key" else api_key,
+        user_id="admin",
+        team_id=team_id,
+        models=[],
+        user_role=user_role,
+    )
+    token.via_virtual_key = True
+    listed: Final = await get_available_models_for_user(
+        user_api_key_dict=token,
+        llm_router=_ROUTER,
+        general_settings={},
+        user_model=None,
+        prisma_client=MagicMock(),
+        proxy_logging_obj=MagicMock(),
+        user_api_key_cache=MagicMock(),
+    )
+    assert listed == ["gpt-a", "gpt-b", "shared", "gpt-c"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "owner_outcome",
+    [
+        None,
+        RuntimeError("db down"),
+        LiteLLM_UserTable(user_id="u1", models=[{"not": "a model"}], teams=[]),
+        LiteLLM_UserTable(user_id="u1", models=[123], teams=[]),
+        LiteLLM_UserTable.model_construct(user_id="u1", models=None, teams=[]),
+    ],
+    ids=["missing-owner", "lookup-error", "dict-grant", "int-grant", "none-grant"],
+)
+async def test_empty_model_personal_key_listing_fails_closed_on_unreadable_owner_grants(
+    monkeypatch: pytest.MonkeyPatch,
+    teams: None,
+    owner_outcome: LiteLLM_UserTable | Exception | None,
+) -> None:
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
+
+    async def _load_owner(**_: object) -> LiteLLM_UserTable | None:
+        if isinstance(owner_outcome, Exception):
+            raise owner_outcome
+        return owner_outcome
+
+    monkeypatch.setattr(auth_checks, "get_user_object", _load_owner)
+    token: Final = UserAPIKeyAuth(
+        api_key="personal-empty-key",
+        user_id="u1",
+        team_id=None,
+        models=[],
+        user_role=LitellmUserRoles.INTERNAL_USER,
+    )
+    token.via_virtual_key = True
+    listed: Final = await get_available_models_for_user(
+        user_api_key_dict=token,
+        llm_router=_ROUTER,
+        general_settings={},
+        user_model=None,
+        prisma_client=MagicMock(),
+        proxy_logging_obj=MagicMock(),
+        user_api_key_cache=MagicMock(),
+    )
+    assert listed == []
+    if isinstance(owner_outcome, LiteLLM_UserTable):
+        with pytest.raises(ModelAccessDeniedProxyException):
+            await auth_checks.can_user_call_model(model="gpt-a", llm_router=_ROUTER, user_object=owner_outcome)

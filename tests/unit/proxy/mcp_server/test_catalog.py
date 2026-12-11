@@ -1,5 +1,8 @@
 import asyncio
-from collections.abc import Mapping, Sequence
+import json
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -21,11 +24,14 @@ from mcp.types import (
     Tool,
 )
 from starlette.requests import Request
+from starlette.types import Message, Receive, Scope, Send
 
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server import catalog
 from litellm.proxy.mcp_server import operations as mcp_operations
+from litellm.proxy.mcp_server.auth_profile_selection import resolve_effective_server
+from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 from litellm.proxy.mcp_server.faults.list_outcomes import (
@@ -36,12 +42,79 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
 )
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var, mcp_gateway_server_name
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+from litellm.proxy.mcp_server.operations import prepare_context
 from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthScopeResponse
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests._support.mcp_auth_profiles import tickets_server
+from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
 CatalogKind = Literal["tools", "prompts", "resources", "templates"]
 OptionalCatalogResult = ListPromptsResult | ListResourcesResult | ListResourceTemplatesResult
+
+
+@pytest.mark.asyncio
+async def test_tool_list_rechecks_revision_after_ingress_and_reuses_dispatch_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import db, server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "should_load_db_object", lambda _: True)
+    body_received: Final = asyncio.Event()
+    read_revision: Final = AsyncMock(side_effect=lambda _: 2 if body_received.is_set() else 1)
+    monkeypatch.setattr(db, "get_mcp_catalog_revision", read_revision)
+    manager: Final = MCPServerManager()
+    snapshots: Final = manager.catalog
+    initial: Final = catalog._snapshot(manager, "database")
+    snapshots._applied_revision = 1
+    snapshots._shared_snapshot = initial
+
+    monkeypatch.setattr(db, "get_runtime_mcp_server_rows", AsyncMock(return_value=()))
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(server, "_SESSION_MANAGERS_INITIALIZED", True)
+    monkeypatch.setattr(server, "_preflight_streamable_http_upstream_auth", AsyncMock())
+    scope: Final[Scope] = {"type": "http", "method": "POST", "path": "/mcp", "headers": []}
+
+    async def authenticate(_: Scope, __: str) -> tuple[UserAPIKeyAuth, None, None, None, None, None]:
+        async with snapshots.operation() as ingress:
+            assert ingress.identity == initial.identity
+        return UserAPIKeyAuth(), None, None, None, None, None
+
+    async def receive() -> Message:
+        body_received.set()
+        return {"type": "http.request", "body": b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'}
+
+    async def dispatch(request_scope: Scope, _: Receive, __: Send) -> None:
+        ctx: Final = ServerRequestContext(
+            request_id=1,
+            meta=None,
+            session=SimpleNamespace(client_params=None),
+            lifespan_context={},
+            request=Request(request_scope),
+            method="tools/list",
+            params=None,
+            protocol_version="2025-06-18",
+        )
+        result: Final = await server.handle_list_tools(ctx, PaginatedRequestParams())
+        assert result.tools == []
+
+    async def list_tools(*_: object, **__: object) -> AggregateToolListing:
+        assert (current := snapshots.current()) is not None and current.identity != initial.identity
+        reads_at_dispatch: Final = read_revision.await_count
+        async with snapshots.operation() as nested:
+            assert nested is current
+        assert read_revision.await_count == reads_at_dispatch
+        return AggregateToolListing(tools=[], outcomes={})
+
+    monkeypatch.setattr(server, "extract_mcp_auth_context", authenticate)
+    monkeypatch.setattr(server, "session_manager_stateless", SimpleNamespace(handle_request=dispatch))
+    listing: Final = AsyncMock(side_effect=list_tools)
+    monkeypatch.setattr(mcp_operations, "_list_mcp_tools", listing)
+    await server.handle_streamable_http_mcp(scope, receive, AsyncMock())
+
+    listing.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -88,15 +161,14 @@ async def test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_co
     async def read_toolsets(where: Mapping[str, Mapping[str, Sequence[str]]]) -> tuple[MCPToolset, ...]:
         return tuple(toolset for toolset in toolsets if toolset.toolset_id in where["toolset_id"]["in"])
 
-    tables: Final = SimpleNamespace(
-        litellm_objectpermissiontable=SimpleNamespace(find_unique=AsyncMock(return_value=live_grants)),
-        litellm_mcptoolsettable=SimpleNamespace(find_many=read_toolsets),
-    )
-    database: Final = SimpleNamespace(
-        db=tables,
-        writer_db=tables,
-        get_data=AsyncMock(return_value=UserAPIKeyAuth(object_permission_id=grants.object_permission_id)),
-    )
+    tables: Final = SimpleNamespace(litellm_mcptoolsettable=SimpleNamespace(find_many=read_toolsets))
+    database: Final = SimpleNamespace(db=tables, writer_db=tables)
+    stores: Final = install_rust_auth_stores(monkeypatch)
+    stores.key.rows["catalog-key-hash"] = {
+        "token": "catalog-key-hash",
+        "object_permission_id": grants.object_permission_id,
+    }
+    stores.object_permission.seed(grants.object_permission_id, live_grants)
     cache: Final = DualCache()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
@@ -140,6 +212,76 @@ async def test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_co
         assert tuple(sorted(tool.name for tool in result.tools)) == expected
     assert caller.model_dump() == before
     assert original.object_permission == grants
+
+
+@pytest.mark.asyncio
+async def test_catalog_filters_tools_using_team_policy_after_upstream_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    server_ids: Final = ("alpha", "beta")
+    initial: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="list-policy",
+        mcp_servers=list(server_ids),
+        mcp_tool_permissions={server_id: ["read", "write"] for server_id in server_ids},
+    )
+    updated: Final = initial.model_copy(
+        update={"mcp_tool_permissions": {server_id: ["read"] for server_id in server_ids}}
+    )
+    stores: Final = install_rust_auth_stores(monkeypatch)
+    stores.key.rows["list-key"] = {"token": "list-key", "team_id": "listing-team"}
+    team: Final = LiteLLM_TeamTable(team_id="listing-team", object_permission_id=initial.object_permission_id)
+    stores.team.rows[team.team_id] = team
+    stores.object_permission.seed(initial.object_permission_id, initial)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": []})
+
+    async def upstream(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return httpx2.Response(405)
+        message: Final = json.loads(request.content)
+        if message["method"] == "notifications/initialized":
+            return httpx2.Response(202)
+        if message["method"] == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {
+                        "protocolVersion": message["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "bench", "version": "1"},
+                    },
+                },
+            )
+        assert message["method"] == "tools/list"
+        stores.object_permission.seed(initial.object_permission_id, updated)
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {
+                    "tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("read", "write")],
+                },
+            },
+        )
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    for server_id in server_ids:
+        manager.registry[server_id] = MCPServer(
+            server_id=server_id, name=server_id, url="https://tools.test/mcp", transport=MCPTransport.http
+        )
+    caller: Final = UserAPIKeyAuth(api_key="list-key", team_id=team.team_id)
+    caller.via_virtual_key = True
+    context: Final = mcp_operations.prepare_context(user_api_key_auth=caller)
+    result: Final = await catalog.list_gateway_catalog(context, ListToolsRequest(), log_list_tools_to_spendlogs=False)
+
+    assert isinstance(result, ListToolsResult)
+    assert tuple(sorted(tool.name for tool in result.tools)) == ("alpha-read", "beta-read")
 
 
 def page(name: str, cursor: str | None = None, revision: str = "stable") -> ListToolsResult:
@@ -424,7 +566,6 @@ async def test_page_limit_rejects_an_unending_upstream(monkeypatch):
         {"_caller": None},
         {"mcp_auth_header": "another upstream credential"},
         {"mcp_servers": ("another-scope",)},
-        {"client_ip": "192.0.2.2"},
         {"raw_headers": {"Authorization": "another bearer"}},
         {"oauth2_headers": {"Authorization": "another upstream bearer"}},
         {"mcp_server_auth_headers": {"a": {"Authorization": "another per-server bearer"}}},
@@ -698,6 +839,167 @@ async def test_continuation_rate_limit_raises_without_refetching_completed_serve
     charged_server_ids: Final = [call.args[1].server_id for call in limiter.await_args_list]
     assert charged_server_ids.count("catalog-a") == 2
     assert charged_server_ids.count("catalog-b") == 1
+
+
+def catalog_page_label(server_id: str, cursor: str | None) -> str:
+    return f"{server_id}-page-{1 if cursor is None else 2}"
+
+
+def next_cursor_after(cursor: str | None) -> str | None:
+    return "next" if cursor is None else None
+
+
+def ip_filtered_catalog_setup(monkeypatch: pytest.MonkeyPatch, kind: CatalogKind) -> AsyncMock:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "catalog-ip-test-key")
+    servers: Final = (
+        MCPServer(
+            server_id="catalog-public",
+            name="catalog-public",
+            transport=MCPTransport.http,
+            available_on_public_internet=True,
+        ),
+        MCPServer(
+            server_id="catalog-internal",
+            name="catalog-internal",
+            transport=MCPTransport.http,
+            available_on_public_internet=False,
+        ),
+    )
+    manager: Final = operations.global_mcp_server_manager
+    monkeypatch.setattr(litellm, "public_mcp_servers", [])
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(
+        proxy_server,
+        "proxy_logging_obj",
+        SimpleNamespace(enforce_mcp_server_rate_limits=AsyncMock(return_value=None)),
+    )
+    monkeypatch.setattr(manager, "config_mcp_servers", {})
+    monkeypatch.setattr(manager, "registry", {server.server_id: server for server in servers})
+    monkeypatch.setattr(
+        manager, "get_allowed_mcp_servers", AsyncMock(return_value=[server.server_id for server in servers])
+    )
+    upstream: Final = AsyncMock(return_value=None)
+
+    async def fetch_tools(
+        server: MCPServer,
+        *,
+        context: OperationContext,
+        allowed_mcp_servers: Sequence[MCPServer],
+        prefetched_oauth_creds: Mapping[str, object],
+        params: PaginatedRequestParams | None = None,
+        record_listing: bool = False,
+        listing_updates: ExitStack | None = None,
+        use_tool_list_cache: bool = True,
+    ) -> tuple[ListToolsResult, ServerListOk]:
+        assert server in allowed_mcp_servers
+        cursor: Final = params.cursor if params is not None else None
+        await upstream(server.server_id, cursor)
+        return ListToolsResult(
+            tools=[Tool(name=f"{catalog_page_label(server.server_id, cursor)}-item", input_schema={"type": "object"})],
+            next_cursor=next_cursor_after(cursor),
+        ), ServerListOk(tool_count=1)
+
+    async def fetch_optional(
+        _context: OperationContext,
+        _request: ListPromptsRequest | ListResourcesRequest | ListResourceTemplatesRequest,
+        server: MCPServer,
+        allowed: Sequence[MCPServer],
+        cursor: str | None,
+    ) -> OptionalCatalogResult:
+        assert server in allowed
+        await upstream(server.server_id, cursor)
+        return optional_catalog_page(kind, catalog_page_label(server.server_id, cursor), next_cursor_after(cursor))
+
+    if kind == "tools":
+        monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch_tools)
+    else:
+        monkeypatch.setattr(catalog, "fetch_optional_catalog_page", fetch_optional)
+    return upstream
+
+
+async def list_catalog_from_ip(
+    kind: CatalogKind, api_key: str, client_ip: str, cursor: str | None = None
+) -> ListToolsResult | OptionalCatalogResult:
+    from mcp import types
+
+    from litellm.proxy.mcp_server import operations
+
+    request: Final = {
+        "tools": types.ListToolsRequest,
+        "prompts": types.ListPromptsRequest,
+        "resources": types.ListResourcesRequest,
+        "templates": types.ListResourceTemplatesRequest,
+    }[kind](params=PaginatedRequestParams(cursor=cursor))
+    context: Final = operations.prepare_context(
+        user_api_key_auth=UserAPIKeyAuth(api_key=api_key, user_id="catalog-ip-user"), client_ip=client_ip
+    )
+    return await catalog.list_gateway_catalog(context, request, log_list_tools_to_spendlogs=False)
+
+
+def listed_names(result: ListToolsResult | OptionalCatalogResult) -> list[str]:
+    if isinstance(result, ListToolsResult):
+        return sorted(tool.name for tool in result.tools)
+    if isinstance(result, ListPromptsResult):
+        return sorted(prompt.name for prompt in result.prompts)
+    if isinstance(result, ListResourcesResult):
+        return sorted(resource.name for resource in result.resources)
+    return sorted(template.name for template in result.resource_templates)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+@pytest.mark.parametrize(
+    "first_ip,next_ip,visible",
+    [
+        ("10.0.0.5", "10.0.0.5", ("catalog-internal", "catalog-public")),
+        ("10.0.0.5", "10.0.0.6", ("catalog-internal", "catalog-public")),
+        ("203.0.113.5", "198.51.100.7", ("catalog-public",)),
+    ],
+    ids=["same-client-ip", "another-internal-ip", "another-external-ip"],
+)
+async def test_continuation_returns_the_next_page_while_the_client_ip_keeps_the_same_visible_servers(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind, first_ip: str, next_ip: str, visible: tuple[str, ...]
+) -> None:
+    upstream: Final = ip_filtered_catalog_setup(monkeypatch, kind)
+
+    first: Final = await list_catalog_from_ip(kind, "catalog-ip-key", first_ip)
+    assert listed_names(first) == [f"{server_id}-page-1-item" for server_id in visible]
+    assert first.next_cursor is not None
+    second: Final = await list_catalog_from_ip(kind, "catalog-ip-key", next_ip, first.next_cursor)
+
+    assert listed_names(second) == [f"{server_id}-page-2-item" for server_id in visible]
+    assert second.next_cursor is None
+    assert Counter(call.args for call in upstream.await_args_list) == Counter(
+        [(server_id, None) for server_id in visible] + [(server_id, "next") for server_id in visible]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+@pytest.mark.parametrize(
+    "next_ip,next_api_key",
+    [("203.0.113.9", "catalog-ip-key"), ("10.0.0.6", "another-catalog-ip-key")],
+    ids=["client-ip-hides-a-listed-server", "another-caller"],
+)
+async def test_continuation_rejects_lost_server_visibility_or_another_caller_before_upstream_dispatch(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind, next_ip: str, next_api_key: str
+) -> None:
+    upstream: Final = ip_filtered_catalog_setup(monkeypatch, kind)
+    first: Final = await list_catalog_from_ip(kind, "catalog-ip-key", "10.0.0.5")
+    assert listed_names(first) == ["catalog-internal-page-1-item", "catalog-public-page-1-item"]
+    assert first.next_cursor is not None
+    dispatched: Final = upstream.await_count
+
+    with pytest.raises(MCPError, match="Pagination scope or snapshot changed; start a fresh listing"):
+        await list_catalog_from_ip(kind, next_api_key, next_ip, first.next_cursor)
+
+    assert upstream.await_count == dispatched
+
 
 @pytest.mark.parametrize("kind", ("prompts", "resources", "templates"))
 @pytest.mark.parametrize("ttls,expected", (((9000, 4000), 4000), ((9000, 0), 0)))
@@ -1071,3 +1373,378 @@ async def test_the_challenge_names_the_url_the_client_addressed(request_path: st
     assert dict(start["headers"])[b"www-authenticate"].decode() == (
         f'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/{resource}"'
     )
+
+
+def _server_with_profiles(profiles: Sequence[Mapping[str, object]]) -> MCPServer:
+    parsed: Final = parse_auth_profiles("tickets", profiles)
+    assert isinstance(parsed, tuple)
+    return MCPServer(server_id="tickets", name="tickets", transport=MCPTransport.http, additional_auth=parsed)
+
+
+def _profiled_server(*, token: str, second_token: str = "ops-token-1") -> MCPServer:
+    return _server_with_profiles(
+        [
+            {"id": "build", "auth_type": "basic", "auth_value": token},
+            {"id": "ops", "auth_type": "basic", "auth_value": second_token},
+        ]
+    )
+
+
+def _bare_server(**fields: object) -> MCPServer:
+    return MCPServer.model_validate(
+        {"server_id": "tickets", "name": "tickets", "transport": MCPTransport.http, **fields}
+    )
+
+
+_OAUTH_PROFILE: Final = {
+    "id": "ops",
+    "auth_type": "oauth2",
+    "oauth2_flow": "client_credentials",
+    "client_id": "id-1",
+    "client_secret": "secret-1",
+    "token_url": "https://issuer.example/token",
+}
+_STATIC_PROFILE: Final = {"id": "build", "auth_type": "basic", "auth_value": "token-1"}
+_CHANGED_SERVERS: Final[dict[str, Callable[[], MCPServer]]] = {
+    "rotated secret": lambda: _profiled_server(token="token-2"),
+    "rotated secret of the second profile": lambda: _profiled_server(token="token-1", second_token="ops-token-2"),
+    "stored profiles became unreadable": lambda: _bare_server(auth_profiles_unreadable=True),
+    "profiles removed": _bare_server,
+    "rotated oauth client id": lambda: _server_with_profiles(
+        [_STATIC_PROFILE, {**_OAUTH_PROFILE, "client_id": "id-2"}]
+    ),
+    "rotated oauth client secret": lambda: _server_with_profiles(
+        [_STATIC_PROFILE, {**_OAUTH_PROFILE, "client_secret": "secret-2"}]
+    ),
+    "changed token url": lambda: _server_with_profiles(
+        [_STATIC_PROFILE, {**_OAUTH_PROFILE, "token_url": "https://other.example/token"}]
+    ),
+    "changed scopes": lambda: _server_with_profiles([_STATIC_PROFILE, {**_OAUTH_PROFILE, "scopes": ["read"]}]),
+    "a third profile": lambda: _server_with_profiles(
+        [_STATIC_PROFILE, _OAUTH_PROFILE, {**_STATIC_PROFILE, "id": "extra"}]
+    ),
+}
+
+
+@pytest.mark.parametrize("build_changed", _CHANGED_SERVERS.values(), ids=_CHANGED_SERVERS.keys())
+def test_configuration_identity_changes_with_the_profiles_a_server_carries(
+    build_changed: Callable[[], MCPServer],
+) -> None:
+    baseline: Final = _server_with_profiles([_STATIC_PROFILE, _OAUTH_PROFILE])
+    assert catalog._configuration_identity(build_changed()) != catalog._configuration_identity(baseline)
+
+
+def test_configuration_identity_of_unreadable_profiles_differs_from_a_server_without_profiles() -> None:
+    unreadable: Final = catalog._configuration_identity(_bare_server(auth_profiles_unreadable=True))
+    assert unreadable != catalog._configuration_identity(_bare_server())
+
+
+def test_configuration_identity_never_holds_a_profile_secret() -> None:
+    identity: Final = catalog._configuration_identity(_server_with_profiles([_STATIC_PROFILE, _OAUTH_PROFILE]))
+    assert all(secret not in identity for secret in ("token-1", "id-1", "secret-1"))
+
+
+@pytest.mark.parametrize("profiles", (None, ()), ids=("none", "empty"))
+def test_configuration_identity_of_a_server_without_profiles_is_that_of_a_bare_server(
+    profiles: tuple[object, ...] | None,
+) -> None:
+    identity: Final = catalog._configuration_identity(_bare_server(additional_auth=profiles))
+    assert identity == catalog._configuration_identity(_bare_server())
+    assert (
+        json.loads(identity)
+        .keys()
+        .isdisjoint({"additional_auth", "additional_auth_secrets_digest", "auth_profiles_unreadable"})
+    )
+
+
+class _CountingGrantSource:
+    def __init__(self) -> None:
+        self.reads = 0
+
+    async def __call__(self, caller: UserAPIKeyAuth | None) -> tuple[Mapping[str, str], ...]:
+        self.reads += 1
+        return ({"tickets": "bots"},)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["one-operation", "operations-inside-an-operation"])
+async def test_a_catalog_operation_reads_the_callers_grants_once_however_often_it_resolves_a_server(
+    nested: bool,
+) -> None:
+    manager: Final = MCPServerManager()
+    source: Final = _CountingGrantSource()
+    server: Final = _profiled_server(token="token-1")
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key")
+
+    @catalog.catalog_operation(lambda: manager)
+    async def resolve_twice() -> None:
+        await resolve_effective_server(server, caller, source)
+        await resolve_effective_server(server, caller, source)
+
+    @catalog.catalog_operation(lambda: manager)
+    async def resolve_in_nested_operations() -> None:
+        await resolve_twice()
+        await resolve_twice()
+
+    await (resolve_in_nested_operations() if nested else resolve_twice())
+
+    assert source.reads == 1
+
+
+def test_a_pagination_cursor_is_bound_to_the_profile_it_was_issued_under() -> None:
+    server: Final = tickets_server()
+    context: Final = OperationContext(_caller=None)
+
+    scopes: Final = {
+        catalog._caller_scope(context, [server.model_copy(update={"auth_profile_id": profile_id})])
+        for profile_id in (None, "bots", "ops")
+    }
+
+    assert len(scopes) == 3
+
+
+def test_a_pagination_cursor_issued_without_a_profile_stays_valid() -> None:
+    server: Final = MCPServer(
+        server_id="tickets",
+        name="tickets",
+        alias="tickets",
+        transport=MCPTransport.http,
+        url="https://tickets.example.com/mcp",
+        auth_type=MCPAuth.bearer_token,
+        authentication_token="default-credential",
+        allow_all_keys=True,
+    )
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice", team_id="team-1")
+
+    caller_token: Final = "caller"
+
+    scope: Final = catalog._caller_scope(prepare_context(caller, mcp_auth_header=f"Bearer {caller_token}"), [server])
+
+    assert scope == "e1a99b184ed8c6db96200ef19de63ef4378a13b1512830012c8992156862f3fb", (
+        "a caller without a profile must keep the cursor scope issued before profiles existed"
+    )
+
+
+def _listing_items_and_outcome_status(
+    kind: CatalogKind, result: AggregateToolListing | OptionalCatalogResult, server_key: str
+) -> tuple[list[str], str | None]:
+    if isinstance(result, AggregateToolListing):
+        outcome: Final = result.outcomes.get(server_key)
+        return [tool.name for tool in result.tools], outcome.tag if outcome is not None else None
+    field: Final = {"prompts": "prompts", "resources": "resources", "templates": "resource_templates"}[kind]
+    wire_outcomes: Final = (result.meta or {}).get(SERVER_OUTCOMES_META_KEY, {})
+    entry: Final = wire_outcomes.get(server_key)
+    return [item.name for item in getattr(result, field)], entry["status"] if isinstance(entry, dict) else None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+async def test_aggregate_continuation_isolates_one_failing_server_across_pages(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind
+) -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerOutcome, classify_list_exception
+
+    servers, context, _ = rate_limit_catalog_setup(monkeypatch, frozenset())
+    calls: Final[list[tuple[str, str | None]]] = []
+
+    async def fetch_tools(server: MCPServer, **kwargs: object) -> tuple[ListToolsResult, ServerOutcome]:
+        cursor: Final = PaginatedRequestParams.model_validate(kwargs["params"]).cursor
+        calls.append((server.server_id, cursor))
+        if server.server_id == "catalog-a":
+            if cursor is None:
+                return page("catalog-a-p1", "a2", revision="rev-a"), ServerListOk(tool_count=1)
+            return ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))
+        next_c: Final = {"None": "b2", "b2": "b3", "b3": None}[str(cursor)]
+        return page(f"catalog-b-{cursor or 'p1'}", next_c, revision="rev-b"), ServerListOk(tool_count=1)
+
+    async def fetch_optional(
+        _context: OperationContext,
+        _request: ListPromptsRequest | ListResourcesRequest | ListResourceTemplatesRequest,
+        server: MCPServer,
+        _allowed: Sequence[MCPServer],
+        cursor: str | None,
+    ) -> OptionalCatalogResult:
+        calls.append((server.server_id, cursor))
+        if server.server_id == "catalog-a":
+            if cursor is None:
+                return optional_catalog_page(kind, "catalog-a-p1", "a2").model_copy(
+                    update={"meta": {"revision": "rev-a"}}
+                )
+            raise TimeoutError("upstream secret")
+        next_c: Final = {"None": "b2", "b2": "b3", "b3": None}[str(cursor)]
+        return optional_catalog_page(kind, f"catalog-b-{cursor or 'p1'}", next_c).model_copy(
+            update={"meta": {"revision": "rev-b"}}
+        )
+
+    if kind == "tools":
+        monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch_tools)
+    else:
+        monkeypatch.setattr(catalog, "fetch_optional_catalog_page", fetch_optional)
+
+    page1: Final = await run_catalog_listing(kind, context, servers)
+    assert page1.next_cursor is not None
+    page2: Final = await run_catalog_listing(kind, context, servers, page1.next_cursor)
+    items2, status2 = _listing_items_and_outcome_status(kind, page2, "catalog-a")
+    assert items2 == [f"catalog-b-b2{'' if kind == 'tools' else '-item'}"]
+    assert status2 == "timeout"
+    assert page2.ttl_ms == 0
+    assert page2.next_cursor is not None
+
+    page3: Final = await run_catalog_listing(kind, context, servers, page2.next_cursor)
+    items3, status3 = _listing_items_and_outcome_status(kind, page3, "catalog-a")
+    assert items3 == [f"catalog-b-b3{'' if kind == 'tools' else '-item'}"]
+    assert status3 == "timeout"
+    assert page3.ttl_ms == 0
+    assert page3.next_cursor is None
+    assert calls == [
+        ("catalog-a", None),
+        ("catalog-b", None),
+        ("catalog-a", "a2"),
+        ("catalog-b", "b2"),
+        ("catalog-b", "b3"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+async def test_aggregate_continuation_completes_when_peer_finished_on_page_one(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind
+) -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerOutcome, classify_list_exception
+
+    servers, context, _ = rate_limit_catalog_setup(monkeypatch, frozenset())
+    calls: Final[list[tuple[str, str | None]]] = []
+
+    async def fetch_tools(server: MCPServer, **kwargs: object) -> tuple[ListToolsResult, ServerOutcome]:
+        cursor: Final = PaginatedRequestParams.model_validate(kwargs["params"]).cursor
+        calls.append((server.server_id, cursor))
+        if server.server_id == "catalog-a":
+            if cursor is None:
+                return page("catalog-a-p1", "a2"), ServerListOk(tool_count=1)
+            return ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))
+        return page("catalog-b-p1", None), ServerListOk(tool_count=1)
+
+    async def fetch_optional(
+        _context: OperationContext,
+        _request: ListPromptsRequest | ListResourcesRequest | ListResourceTemplatesRequest,
+        server: MCPServer,
+        _allowed: Sequence[MCPServer],
+        cursor: str | None,
+    ) -> OptionalCatalogResult:
+        calls.append((server.server_id, cursor))
+        if server.server_id == "catalog-a":
+            if cursor is None:
+                return optional_catalog_page(kind, "catalog-a-p1", "a2")
+            raise TimeoutError("upstream secret")
+        return optional_catalog_page(kind, "catalog-b-p1", None)
+
+    if kind == "tools":
+        monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch_tools)
+    else:
+        monkeypatch.setattr(catalog, "fetch_optional_catalog_page", fetch_optional)
+
+    page1: Final = await run_catalog_listing(kind, context, servers)
+    assert page1.next_cursor is not None
+    page2: Final = await run_catalog_listing(kind, context, servers, page1.next_cursor)
+    items2, status2 = _listing_items_and_outcome_status(kind, page2, "catalog-a")
+    assert items2 == []
+    assert status2 == "timeout"
+    assert page2.ttl_ms == 0
+    assert page2.next_cursor is None
+    assert calls == [("catalog-a", None), ("catalog-b", None), ("catalog-a", "a2")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+@pytest.mark.parametrize("failure_pattern", ["both-on-continuation", "one-page1-one-page2"])
+async def test_aggregate_continuation_rejects_when_every_server_fails(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind, failure_pattern: str
+) -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerOutcome, classify_list_exception
+
+    servers, context, _ = rate_limit_catalog_setup(monkeypatch, frozenset())
+
+    async def fetch_tools(server: MCPServer, **kwargs: object) -> tuple[ListToolsResult, ServerOutcome]:
+        cursor: Final = PaginatedRequestParams.model_validate(kwargs["params"]).cursor
+        if cursor is None and not (failure_pattern == "one-page1-one-page2" and server.server_id == "catalog-a"):
+            return page(f"{server.server_id}-p1", f"{server.server_id}-next"), ServerListOk(tool_count=1)
+        return ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))
+
+    async def fetch_optional(
+        _context: OperationContext,
+        _request: ListPromptsRequest | ListResourcesRequest | ListResourceTemplatesRequest,
+        server: MCPServer,
+        _allowed: Sequence[MCPServer],
+        cursor: str | None,
+    ) -> OptionalCatalogResult:
+        if cursor is None and not (failure_pattern == "one-page1-one-page2" and server.server_id == "catalog-a"):
+            return optional_catalog_page(kind, f"{server.server_id}-p1", f"{server.server_id}-next")
+        raise TimeoutError("upstream secret")
+
+    if kind == "tools":
+        monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch_tools)
+    else:
+        monkeypatch.setattr(catalog, "fetch_optional_catalog_page", fetch_optional)
+
+    page1: Final = await run_catalog_listing(kind, context, servers)
+    assert page1.next_cursor is not None
+    with pytest.raises(MCPError, match="Upstream continuation failed; start a fresh listing") as denied:
+        await run_catalog_listing(kind, context, servers, page1.next_cursor)
+    assert "upstream secret" not in str(denied.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+async def test_aggregate_continuation_isolates_failure_when_peers_share_prefix(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind
+) -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerOutcome, classify_list_exception
+
+    servers, context, _ = rate_limit_catalog_setup(monkeypatch, frozenset())
+    shared_servers: Final = [
+        servers[0].model_copy(update={"alias": "shared"}),
+        servers[1].model_copy(update={"alias": "shared"}),
+    ]
+    monkeypatch.setattr(
+        operations.global_mcp_server_manager,
+        "registry",
+        {server.server_id: server for server in shared_servers},
+    )
+
+    async def fetch_tools(server: MCPServer, **kwargs: object) -> tuple[ListToolsResult, ServerOutcome]:
+        cursor: Final = PaginatedRequestParams.model_validate(kwargs["params"]).cursor
+        if server.server_id == "catalog-a":
+            return ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))
+        if cursor is None:
+            return page("b1", "b2"), ServerListOk(tool_count=1)
+        return page("b2"), ServerListOk(tool_count=1)
+
+    async def fetch_optional(
+        _context: OperationContext,
+        _request: ListPromptsRequest | ListResourcesRequest | ListResourceTemplatesRequest,
+        server: MCPServer,
+        _allowed: Sequence[MCPServer],
+        cursor: str | None,
+    ) -> OptionalCatalogResult:
+        if server.server_id == "catalog-a":
+            raise TimeoutError("upstream secret")
+        if cursor is None:
+            return optional_catalog_page(kind, "b1", "b2")
+        return optional_catalog_page(kind, "b2")
+
+    if kind == "tools":
+        monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch_tools)
+    else:
+        monkeypatch.setattr(catalog, "fetch_optional_catalog_page", fetch_optional)
+
+    suffix: Final = "" if kind == "tools" else "-item"
+    page1: Final = await run_catalog_listing(kind, context, shared_servers)
+    items1, _ = _listing_items_and_outcome_status(kind, page1, "shared")
+    assert items1 == [f"b1{suffix}"]
+    assert page1.next_cursor is not None
+
+    page2: Final = await run_catalog_listing(kind, context, shared_servers, page1.next_cursor)
+    items2, _ = _listing_items_and_outcome_status(kind, page2, "shared")
+    assert items2 == [f"b2{suffix}"]
+    assert page2.next_cursor is None

@@ -6,6 +6,14 @@ use reqwest::header::HeaderMap;
 
 static NO_HEADERS: std::sync::LazyLock<HeaderMap> = std::sync::LazyLock::new(HeaderMap::new);
 
+/// What the provider (or the document's host) sent back for a failed OCR call.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UpstreamResponse<'a> {
+    pub status: u16,
+    pub body: &'a str,
+    pub headers: &'a HeaderMap,
+}
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     #[error("upstream OCR error ({status}): {body}")]
@@ -63,6 +71,10 @@ pub enum Error {
         "invalid OCR outputContentFormat, expected text or markdown. To drop unsupported params, set `litellm.drop_params = True`."
     )]
     OutputContentFormat,
+    #[error(
+        "unsupported OCR param {param}: {reason}. To drop unsupported params, set `litellm.drop_params = True`."
+    )]
+    UnsupportedParam { param: String, reason: &'static str },
     #[error("OCR model cannot be a dot segment")]
     DotModel,
     #[error("OCR response exceeds the size limit of {limit} bytes")]
@@ -126,6 +138,8 @@ pub enum Error {
 pub enum PagesFault {
     #[error("page index is out of range")]
     OutOfRange,
+    #[error("page numbers start at 1")]
+    BelowFirstPage,
     #[error("negative page index")]
     Negative,
     #[error("expected only integers or only strings")]
@@ -171,24 +185,36 @@ impl Error {
         }
     }
 
-    pub fn upstream_response(&self) -> Option<(u16, &str, &HeaderMap)> {
+    pub fn upstream_response(&self) -> Option<UpstreamResponse<'_>> {
         match self {
             Self::Provider {
                 status,
                 body,
                 headers,
-            } => Some((*status, body, headers)),
+            } => Some(UpstreamResponse {
+                status: *status,
+                body,
+                headers,
+            }),
             Self::DocumentDownload(error) => error.status().map(|status| {
                 let body = if error.is_timeout() {
                     "OCR document download timed out"
                 } else {
                     "OCR document download failed"
                 };
-                (status, body, &*NO_HEADERS)
+                UpstreamResponse {
+                    status,
+                    body,
+                    headers: &NO_HEADERS,
+                }
             }),
             Self::Http(error) => error
                 .upstream_response()
-                .map(|(status, body)| (status, body, &*NO_HEADERS)),
+                .map(|(status, body)| UpstreamResponse {
+                    status,
+                    body,
+                    headers: &NO_HEADERS,
+                }),
             Self::EmptyFile
             | Self::FileRead { .. }
             | Self::DocumentTask(_)
@@ -205,6 +231,7 @@ impl Error {
             | Self::Pages(_)
             | Self::Features
             | Self::OutputContentFormat
+            | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::TooLarge { .. }
             | Self::ResponseField { .. }
@@ -248,6 +275,7 @@ impl Error {
             | Self::Pages(_)
             | Self::Features
             | Self::OutputContentFormat
+            | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::TooLarge { .. }
             | Self::ResponseField { .. }
@@ -271,8 +299,8 @@ impl Error {
     }
 
     pub fn http_status_code(&self) -> Option<u16> {
-        if let Some((status, ..)) = self.upstream_response() {
-            return Some(status);
+        if let Some(response) = self.upstream_response() {
+            return Some(response.status);
         }
         if let Self::Http(error) = self
             && let Some(status) = error.status()
@@ -280,6 +308,10 @@ impl Error {
             return Some(status);
         }
         self.is_request().then_some(400)
+    }
+
+    pub fn is_unreachable_document(&self) -> bool {
+        matches!(self, Self::DocumentDownload(error) if error.is_unreachable_media())
     }
 
     pub fn is_request(&self) -> bool {
@@ -298,13 +330,15 @@ impl Error {
             | Self::Pages(_)
             | Self::Features
             | Self::OutputContentFormat
+            | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::InvalidProvider(_)
             | Self::InvalidModel { .. }
             | Self::Params(_)
             | Self::Headers(_) => true,
             Self::Auth(error) => error.is_request(),
-            Self::Http(error) | Self::DocumentDownload(error) => error.is_request(),
+            Self::Http(error) => error.is_request(),
+            Self::DocumentDownload(error) => error.is_request() || error.is_unreachable_media(),
             Self::Provider { .. }
             | Self::FileRead { .. }
             | Self::DocumentTask(_)
@@ -335,7 +369,7 @@ impl Error {
             | Self::InvalidPollUrl { .. }
             | Self::PollOrigin
             | Self::PollTimeout => true,
-            Self::Http(error) | Self::DocumentDownload(error) => error.is_response(),
+            Self::Http(error) => error.is_response(),
             Self::Provider { .. }
             | Self::EmptyFile
             | Self::FileRead { .. }
@@ -353,6 +387,7 @@ impl Error {
             | Self::Pages(_)
             | Self::Features
             | Self::OutputContentFormat
+            | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::InvalidProvider(_)
             | Self::InvalidModel { .. }
@@ -362,7 +397,8 @@ impl Error {
             | Self::HostCall
             | Self::Auth(_)
             | Self::Params(_)
-            | Self::Headers(_) => false,
+            | Self::Headers(_)
+            | Self::DocumentDownload(_) => false,
         }
     }
 }

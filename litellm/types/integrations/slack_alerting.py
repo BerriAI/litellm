@@ -317,6 +317,11 @@ class Litellm_EntityType(enum.Enum):
     CUSTOMER_ORG = "customer_org"
     CUSTOMER_TEAM = "customer_team"
     CUSTOMER_MEMBER = "customer_member"
+    APP = "app"
+    APP_CUSTOMER_ORG = "app_customer_org"
+    APP_GROUP = "app_group"
+    APP_GROUP_CUSTOMER_ORG = "app_group_customer_org"
+    APP_CUSTOMER_MEMBER = "app_customer_member"
 
     # global proxy level entity
     PROXY = "proxy"
@@ -334,8 +339,11 @@ class CallInfo(LiteLLMPydanticObjectBase):
     team_id: str | None = None
     team_alias: str | None = None
     organization_id: str | None = None
+    project_id: str | None = None
     user_email: str | None = None
     key_alias: str | None = None
+    tag: str | None = None
+    model_access_group: str | None = None
     projected_exceeded_date: str | None = None
     projected_spend: float | None = None
     event_group: Litellm_EntityType

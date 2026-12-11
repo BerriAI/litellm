@@ -17,6 +17,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
+from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.count_tokens.transformation import ChatCountTranslationError
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.anthropic.messages.context_management import AnthropicContextManagementError
@@ -237,11 +238,20 @@ def _with_chat_text_joins(message: Mapping[str, object]) -> Mapping[str, object]
             return {**message, "content": list(blocks)}
 
 
+def _as_function_call_item(item: Mapping[str, object]) -> Mapping[str, object]:
+    match item:
+        case {"type": "custom_tool_call", "call_id": call_id, "name": name, "input": tool_input}:
+            return {"type": "function_call", "call_id": call_id, "name": name, "arguments": tool_input}
+        case _:
+            return item
+
+
 def _chat_message_items(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     if _is_system_turn(message):
         return ({"role": "system", "content": _system_text(message.get("content"))},)
     joined_message: Final = _with_chat_text_joins(_without_think_chunks(message))
-    items, _ = OpenAICountTokensConfig.messages_to_responses_input((joined_message,))
+    responses_items, _ = OpenAICountTokensConfig.messages_to_responses_input((joined_message,))
+    items: Final = tuple(map(_as_function_call_item, responses_items))
     sent_items: Final = (
         tuple({**item, "content": _user_parts_in_order(joined_message.get("content"))} for item in items)
         if _sends_file_ids(message)
@@ -280,8 +290,9 @@ def _anthropic_options_as_chat_params(
     )
 
 
-def _anthropic_system_as_chat_sends_it(system: object) -> object:
-    return _system_text(system) if system else system
+def _anthropic_system_as_chat_sends_it(system: object) -> str | None:
+    filtered: Final = system_without_claude_code_billing_header(system)
+    return _system_text(filtered) if filtered else None
 
 
 class MistralTokenCounter(BaseTokenCounter):
@@ -302,12 +313,28 @@ class MistralTokenCounter(BaseTokenCounter):
     ) -> ResponsesCountRequestParts:
         match messages_format:
             case "anthropic":
-                return OpenAICountTokensConfig.anthropic_messages_to_responses_input(
+                anthropic_items, _, counted_tools, text = OpenAICountTokensConfig.anthropic_messages_to_responses_input(
                     model=model_to_use,
                     messages=tuple(map(_with_tool_result_text_joins, messages)),
-                    system=system,
+                    system=None,
                     tools=tools,
                     output_format=output_format,
+                )
+                system_text: Final = _anthropic_system_as_chat_sends_it(system)
+                return OpenAICountTokensConfig.count_request_parts(
+                    (
+                        {
+                            "type": "message",
+                            "role": "developer",
+                            "content": [{"type": "input_text", "text": system_text}],
+                        },
+                        *anthropic_items,
+                    )
+                    if system_text
+                    else anthropic_items,
+                    None,
+                    counted_tools,
+                    text,
                 )
             case "openai":
                 replayed_turns: Final = _MISTRAL_CHAT_CONFIG.replayed_turns(messages, model_to_use)
@@ -404,7 +431,7 @@ class MistralTokenCounter(BaseTokenCounter):
             model_to_use=model_to_use,
             messages=sent_messages,
             tools=tools,
-            system=_anthropic_system_as_chat_sends_it(system) if messages_format == "anthropic" else system,
+            system=system,
             messages_format=messages_format,
             output_format=output_format,
         )

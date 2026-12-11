@@ -79,3 +79,47 @@ def test_watsonx_passthrough_uses_the_flagged_deployment_key_and_base(gateway: G
             assert response.json()["results"][0]["generated_text"] == marker
         forwarded: Final = tuple((request.method, request.target.split("?")[0]) for request in wire.drain())
         assert forwarded == (("POST", "/identity/token"), ("POST", "/ml/v1/text/generation")), forwarded
+
+
+def test_watsonx_passthrough_spends_the_proxy_key_only_for_a_virtual_key_granted_the_route(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    def respond(request: Request) -> Reply:
+        if request.method == "POST" and request.target == "/identity/token":
+            return Reply(body=json.dumps({"access_token": _IAM_TOKEN, "expires_in": 3600}).encode())
+        if request.method == "POST" and request.target.startswith("/ml/v1/text/generation?"):
+            return Reply(
+                body=json.dumps(
+                    {"model_id": "ibm/granite-3-8b-instruct", "results": [{"generated_text": "granted"}]}
+                ).encode()
+            )
+        return Reply(status=404)
+
+    body: Final[dict[str, JsonValue]] = {
+        "model_id": "ibm/granite-3-8b-instruct",
+        "input": "route grant",
+        "project_id": "synthetic-project",
+    }
+    with wire_server(respond) as wire:
+        with owned_proxy(
+            gateway,
+            tmp_path,
+            {"WATSONX_IAM_URL": f"{wire.url}/identity/token"},
+            config=_config(tmp_path, wire.url),
+            remove_environment=_WATSONX_ENV,
+        ) as candidate:
+            with candidate.scenario() as scenario:
+                ungranted: Final = candidate.request("POST", "/watsonx/ml/v1/text/generation", body, key=scenario.key())
+                assert ungranted.status_code == 403, ungranted.text
+                assert "allowed_passthrough_routes" in ungranted.text, ungranted.text
+                assert wire.drain() == (), "an ungranted key reached the upstream with the proxy's watsonx key"
+
+                granted: Final = candidate.request(
+                    "POST",
+                    "/watsonx/ml/v1/text/generation",
+                    body,
+                    key=scenario.key(allowed_passthrough_routes=["/watsonx"]),
+                )
+                assert granted.status_code == 200, granted.text
+        forwarded: Final = tuple((request.method, request.target.split("?")[0]) for request in wire.drain())
+        assert forwarded == (("POST", "/identity/token"), ("POST", "/ml/v1/text/generation")), forwarded

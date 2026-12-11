@@ -28,12 +28,9 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth import auth_checks
-from litellm.proxy.common_utils.user_api_key_cache import (
-    UserApiKeyCache,
-    model_access_group_cache_key,
-    tag_cache_key,
-)
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import ProxyLogging
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
@@ -313,7 +310,7 @@ def _project_soft(spend: float, soft_budget: float) -> Check:
 def _organization(max_budget: float) -> Check:
     async def run(alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
         await cache.async_set_cache(
-            key="org_id:org-checks:with_budget",
+            key=AuthObject.org_with_budget("org-checks"),
             value=LiteLLM_OrganizationTable(
                 organization_id="org-checks",
                 budget_id="b",
@@ -334,12 +331,14 @@ def _organization(max_budget: float) -> Check:
     return run
 
 
-def _tag(max_budget: float) -> Check:
+def _tag(max_budget: float, soft_budget: float | None = None, recorded_spend: float = 0.0) -> Check:
     async def run(alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
         await cache.async_set_cache(
-            key=tag_cache_key("tag-checks"),
+            key=AuthObject.tag("tag-checks"),
             value=LiteLLM_TagTable(
-                tag_name="tag-checks", litellm_budget_table=LiteLLM_BudgetTable(max_budget=max_budget)
+                tag_name="tag-checks",
+                spend=recorded_spend,
+                litellm_budget_table=LiteLLM_BudgetTable(max_budget=max_budget, soft_budget=soft_budget),
             ),
             model_type=LiteLLM_TagTable,
         )
@@ -354,10 +353,73 @@ def _tag(max_budget: float) -> Check:
     return run
 
 
+def _tag_refused_before_soft_tag() -> Check:
+    async def run(alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
+        for name, budget in (
+            ("tag-blocked", LiteLLM_BudgetTable(max_budget=3.0)),
+            ("tag-checks", LiteLLM_BudgetTable(soft_budget=1.0)),
+        ):
+            await cache.async_set_cache(
+                key=AuthObject.tag(name),
+                value=LiteLLM_TagTable(tag_name=name, litellm_budget_table=budget),
+                model_type=LiteLLM_TagTable,
+            )
+        await auth_checks.tag_max_budget_check_for_tags(
+            tags=["tag-blocked", "tag-checks"],
+            prisma_client=_NoDatabase(),  # pyright: ignore[reportArgumentType]  # the cached tags mean the DB is never read
+            user_api_key_cache=cache,
+            proxy_logging_obj=alerts,
+            valid_token=_key(),
+        )
+
+    return run
+
+
+def _tag_soft(soft_budget: float, recorded_spend: float = 0.0) -> Check:
+    async def run(alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
+        await cache.async_set_cache(
+            key=AuthObject.tag("tag-checks"),
+            value=LiteLLM_TagTable(
+                tag_name="tag-checks",
+                spend=recorded_spend,
+                litellm_budget_table=LiteLLM_BudgetTable(soft_budget=soft_budget),
+            ),
+            model_type=LiteLLM_TagTable,
+        )
+        await auth_checks.tag_max_budget_check_for_tags(
+            tags=["tag-checks"],
+            prisma_client=_NoDatabase(),  # pyright: ignore[reportArgumentType]  # the cached tag means the DB is never read
+            user_api_key_cache=cache,
+            proxy_logging_obj=alerts,
+            valid_token=_key(),
+        )
+
+    return run
+
+
+def _access_group_soft(soft_budget: float, recorded_spend: float = 0.0) -> Check:
+    async def run(alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
+        await cache.async_set_cache(
+            key=AuthObject.model_access_group("group-checks"),
+            value=ModelAccessGroupBudget(
+                access_group_name="group-checks", spend=recorded_spend, soft_budget=soft_budget
+            ),
+            model_type=ModelAccessGroupBudget,
+        )
+        await auth_checks._model_access_group_soft_budget_check(  # pyright: ignore[reportPrivateUsage]  # the group check has no public alias
+            matched_model_access_groups=["group-checks"],
+            prisma_client=_NoDatabase(),  # pyright: ignore[reportArgumentType]  # the cached group means the DB is never read
+            user_api_key_cache=cache,
+            proxy_logging_obj=alerts,
+        )
+
+    return run
+
+
 def _access_group(max_budget: float) -> Check:
     async def run(_alerts: _RecordedAlerts, cache: UserApiKeyCache) -> None:
         await cache.async_set_cache(
-            key=model_access_group_cache_key("group-checks"),
+            key=AuthObject.model_access_group("group-checks"),
             value=ModelAccessGroupBudget(access_group_name="group-checks", max_budget=max_budget),
             model_type=ModelAccessGroupBudget,
         )
@@ -435,12 +497,33 @@ CASES: Final[Mapping[str, Case]] = {
     "organization_refuses_and_alerts_at_the_boundary": Case({"spend:org:org-checks": 5.0}, _organization(5.0)),
     "organization_zero_budget_refuses": Case({"spend:org:org-checks": 0.0}, _organization(0.0)),
     "tag_passes_at_the_boundary": Case({"spend:tag:tag-checks": 3.0}, _tag(3.0)),
+    "tag_passes_at_the_boundary_when_a_higher_soft_budget_is_set": Case(
+        {"spend:tag:tag-checks": 3.0}, _tag(3.0, soft_budget=10.0, recorded_spend=5.0)
+    ),
     "tag_refuses_over": Case({"spend:tag:tag-checks": 3.5}, _tag(3.0)),
+    "tag_refuses_over_after_alerting_a_later_tag": Case(
+        {"spend:tag:tag-blocked": 3.5, "spend:tag:tag-checks": 2.0}, _tag_refused_before_soft_tag()
+    ),
+    "tag_refuses_over_and_still_sends_the_soft_alert": Case({"spend:tag:tag-checks": 3.5}, _tag(3.0, soft_budget=1.0)),
     "tag_refuses_a_nan_budget": Case({"spend:tag:tag-checks": 1.0}, _tag(NAN)),
+    "tag_soft_stays_quiet_under": Case({"spend:tag:tag-checks": 1.0}, _tag_soft(2.0)),
+    "tag_soft_alerts_at_the_boundary": Case({"spend:tag:tag-checks": 2.0}, _tag_soft(2.0)),
+    "tag_soft_alerts_on_recorded_spend_above_a_stale_counter": Case(
+        {"spend:tag:tag-checks": 1.0}, _tag_soft(2.0, recorded_spend=3.0)
+    ),
     "access_group_passes": Case({"spend:model_access_group:group-checks": 1.0}, _access_group(3.0)),
     "access_group_refuses_at_the_boundary": Case({"spend:model_access_group:group-checks": 3.0}, _access_group(3.0)),
     "access_group_skips_a_non_positive_budget": Case(
         {"spend:model_access_group:group-checks": 9.0}, _access_group(0.0)
+    ),
+    "access_group_soft_stays_quiet_under": Case(
+        {"spend:model_access_group:group-checks": 1.0}, _access_group_soft(2.0)
+    ),
+    "access_group_soft_alerts_at_the_boundary": Case(
+        {"spend:model_access_group:group-checks": 2.0}, _access_group_soft(2.0)
+    ),
+    "access_group_soft_alerts_on_recorded_spend_above_a_stale_counter": Case(
+        {"spend:model_access_group:group-checks": 1.0}, _access_group_soft(2.0, recorded_spend=3.0)
     ),
     "end_user_passes_at_the_boundary": Case({"spend:end_user:customer-checks": 4.0}, _end_user(4.0)),
     "end_user_refuses_over": Case({"spend:end_user:customer-checks": 4.5}, _end_user(4.0)),

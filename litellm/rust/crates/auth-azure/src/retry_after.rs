@@ -6,6 +6,7 @@ use azure_core::http::headers::{
     HeaderName, Headers, RETRY_AFTER, RETRY_AFTER_MS, X_MS_RETRY_AFTER_MS,
 };
 use azure_core::time::{Duration, OffsetDateTime};
+use litellm_python_compat::{BigInt, number};
 use time::{Date, Month, PrimitiveDateTime, Time, UtcOffset};
 
 const HEADERS: [(HeaderName, f64); 3] = [
@@ -75,7 +76,7 @@ pub(crate) fn retry_after(headers: &Headers, now: OffsetDateTime) -> RetryAfter 
     }) else {
         return RetryAfter::Backoff;
     };
-    let Some(seconds) = python_float(value).or_else(|| http_date_delay(value, now)) else {
+    let Some(seconds) = retry_after_seconds(value).or_else(|| http_date_delay(value, now)) else {
         return RetryAfter::Unparseable;
     };
     let seconds = if seconds > 0.0 { seconds * unit } else { 0.0 };
@@ -200,11 +201,11 @@ fn parsedate_tz(data: &str) -> Option<ParsedDate> {
         },
         _ => return None,
     };
-    let mut year = python_int(&yy)?;
-    let day = python_int(&dd)?;
-    let hour = python_int(thh)?;
-    let minute = python_int(tmm)?;
-    let second = python_int(tss)?;
+    let mut year = retry_after_int(&yy)?;
+    let day = retry_after_int(&dd)?;
+    let hour = retry_after_int(thh)?;
+    let minute = retry_after_int(tmm)?;
+    let second = retry_after_int(tss)?;
     if year < 100 {
         year += if year > 68 { 1900 } else { 2000 };
     }
@@ -213,7 +214,7 @@ fn parsedate_tz(data: &str) -> Option<ParsedDate> {
         .iter()
         .find(|(name, _)| *name == tz)
         .map(|(_, offset)| *offset)
-        .or_else(|| python_int(&tz).filter(|offset| *offset != 0 || !tz.starts_with('-')))
+        .or_else(|| retry_after_int(&tz).filter(|offset| *offset != 0 || !tz.starts_with('-')))
         .unwrap_or(0);
     let offset = zone.signum() * ((zone.abs() / 100) * 3600 + (zone.abs() % 100) * 60);
     Some(ParsedDate {
@@ -227,42 +228,23 @@ fn parsedate_tz(data: &str) -> Option<ParsedDate> {
     })
 }
 
-/// Python's `int(text)` for a token without whitespace: an optional sign and decimal digits,
-/// with single underscores between digits. A value too large for `i128` saturates, which every
-/// caller then rejects as Python's `datetime` rejects the big integer.
-fn python_int(text: &str) -> Option<i128> {
-    let (negative, digits) = match text.as_bytes().first()? {
-        b'-' => (true, &text[1..]),
-        b'+' => (false, &text[1..]),
-        _ => (false, text),
-    };
-    let digits = without_underscores(digits)?;
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let magnitude = digits.bytes().fold(0_i128, |value, byte| {
-        value
-            .saturating_mul(10)
-            .saturating_add(i128::from(byte - b'0'))
-    });
-    Some(if negative { -magnitude } else { magnitude })
+/// `int(text)` for a date field, saturating at the `i128` bounds, which every caller then rejects
+/// as Python's `datetime` rejects the big integer.
+fn retry_after_int(text: &str) -> Option<i128> {
+    let value = number::int(text)?;
+    Some(
+        i128::try_from(&value).unwrap_or(if value < BigInt::from(0) {
+            i128::MIN
+        } else {
+            i128::MAX
+        }),
+    )
 }
 
-/// Python's `float(text)`, whose underscores may only sit between digits.
-fn python_float(text: &str) -> Option<f64> {
-    let value = without_underscores(text.trim())?.parse::<f64>().ok()?;
+/// `float(text)` for a delay in seconds, with NaN read as zero.
+fn retry_after_seconds(text: &str) -> Option<f64> {
+    let value = number::float(text)?;
     Some(if value.is_nan() { 0.0 } else { value })
-}
-
-fn without_underscores(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let separated = bytes.iter().enumerate().all(|(i, byte)| {
-        *byte != b'_'
-            || (i > 0
-                && bytes[i - 1].is_ascii_digit()
-                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
-    });
-    separated.then(|| text.replace('_', ""))
 }
 
 #[cfg(test)]
