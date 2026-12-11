@@ -30,8 +30,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.proxy._types import (
     LiteLLM_AccessGroupTable,
-    LiteLLM_TeamTableCachedObj,
     LiteLLM_JWTAuth,
+    LiteLLM_TeamTableCachedObj,
     LiteLLM_UserTable,
     LitellmUserRoles,
     ProxyErrorTypes,
@@ -1118,6 +1118,72 @@ async def test_user_api_key_auth_fails_with_prohibited_params(prohibited_param):
     error_message = str(exc_info.value.message)
     print("error message=", error_message)
     assert "is not allowed in request body" in error_message
+
+
+_WIF_AUDIENCE: Final = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/idp"
+
+
+def _vertex_external_account(credential_source: Mapping[str, str]) -> Mapping[str, object]:
+    return {
+        "type": "external_account",
+        "audience": _WIF_AUDIENCE,
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "token_url": "https://sts.example.com/v1/token",
+        "credential_source": credential_source,
+    }
+
+
+async def _authenticate_as_admin(
+    route: str, body: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> UserAPIKeyAuth:
+    from fastapi import Request
+
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    request: Final = Request(scope={"type": "http", "method": "POST", "path": route, "headers": []})
+    request._url = URL(url=route)
+
+    async def return_body() -> bytes:
+        return bytes(json.dumps(body), "utf-8")
+
+    request.body = return_body
+    return await user_api_key_auth(request=request, api_key="Bearer " + MASTER_KEY)
+
+
+def _admin_write_body(route: str, vertex_credentials: Mapping[str, object] | str) -> Mapping[str, object]:
+    if route == "/credentials":
+        return {"credential_name": "wif", "credential_values": {"vertex_credentials": vertex_credentials}}
+    return {
+        "model_name": "gemini-wif",
+        "litellm_params": {"model": "vertex_ai/gemini-2.5-pro", "vertex_credentials": vertex_credentials},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/model/new", "/credentials"])
+async def test_an_admin_write_cannot_choose_which_proxy_file_a_vertex_credential_reads(
+    route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body: Final = _admin_write_body(route, _vertex_external_account({"file": "/proc/1/environ"}))
+    with pytest.raises(ProxyException) as rejection:
+        await _authenticate_as_admin(route, body, monkeypatch)
+    assert rejection.value.code == "401"
+    assert "credential_source.file" in rejection.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/model/new", "/credentials"])
+@pytest.mark.parametrize(
+    "vertex_credentials",
+    [
+        pytest.param("/etc/litellm/wif-credentials.json", id="credentials_file_path"),
+        pytest.param(_vertex_external_account({"url": "http://metadata.example.com/token"}), id="url_source"),
+    ],
+)
+async def test_an_admin_write_may_still_use_a_credential_that_reads_no_proxy_file(
+    route: str, vertex_credentials: Mapping[str, object] | str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin: Final = await _authenticate_as_admin(route, _admin_write_body(route, vertex_credentials), monkeypatch)
+    assert admin.user_role == LitellmUserRoles.PROXY_ADMIN
 
 
 @pytest.mark.asyncio()

@@ -44,6 +44,7 @@ from litellm.litellm_core_utils.url_utils import (
 )
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
+from litellm.llms.vertex_ai.credentials_source import validate_inline_vertex_credentials
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
@@ -1063,6 +1064,7 @@ def is_request_body_safe(
     team_id: str | None = None,
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
+    check_proxy_file_credentials: bool = True,
 ) -> bool:
     """
     Check if the request body is safe.
@@ -1198,7 +1200,135 @@ def is_request_body_safe(
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
+    _reject_proxy_file_credential_sources(request_body, enabled=check_proxy_file_credentials)  # pyright: ignore[reportUnknownArgumentType]  # request_body is an untyped dict
     return True
+
+
+_CREDENTIAL_KEYS: Final = ("vertex_credentials", "vertex_ai_credentials", "credentials", "gcs_path_service_account")
+_CREDENTIAL_FALLBACK_FIELDS: Final[tuple[str, ...]] = (*_FALLBACK_FIELDS, "default_fallbacks")
+
+
+def _litellm_params_from_entries(entries: object) -> Iterator[Mapping[str, object]]:
+    for entry in _mappings_in(entries):
+        if (params := _coerce_metadata_to_dict(entry.get("litellm_params"))) is not None:
+            yield params
+
+
+def _mapping_or_json_dict(value: object) -> Mapping[str, object] | None:
+    if (coerced := _coerce_metadata_to_dict(value)) is not None:
+        return coerced
+    if isinstance(value, Mapping):
+        try:
+            return _CREDENTIAL_VALUES.validate_python(value)
+        except ValidationError:
+            return None
+    return None
+
+
+def _iter_fallback_target_mappings(raw_fallbacks: object) -> Iterator[Mapping[str, object]]:
+    max_depth: Final = 2 * litellm.ROUTER_MAX_FALLBACKS
+    stack: Final[list[tuple[object, int]]] = [(raw_fallbacks, 0)]  # mutable-ok: iterative stack over fallback chains
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError("Rejected Request: fallback nesting exceeds the allowed validation depth.")
+        if not isinstance(current, list):
+            continue
+        for item in _LIST_ENTRIES.validate_python(current):
+            entry = _mapping_or_json_dict(item)
+            if entry is None:
+                continue
+            values = tuple(entry.values())
+            if not (values and all(isinstance(v, list) for v in values)):
+                yield entry
+                for nested_key in ("extra_body", "litellm_params"):
+                    if (nested := _coerce_metadata_to_dict(entry.get(nested_key))) is not None:
+                        yield nested
+            if isinstance(entry.get("model"), str):
+                stack.extend((entry.get(field), depth + 1) for field in _CREDENTIAL_FALLBACK_FIELDS if field in entry)
+            else:
+                stack.extend((target_list, depth + 1) for target_list in values)
+
+
+def _iter_metadata_credential_mappings(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    for metadata_key in _NESTED_METADATA_KEYS:
+        if any(key.startswith(f"{metadata_key}[") for key in request_body):
+            yield extract_nested_form_metadata(form_data=dict(request_body), prefix=f"{metadata_key}[")
+        if (metadata := _coerce_metadata_to_dict(request_body.get(metadata_key))) is not None:
+            yield metadata
+            for settings_key in ("router_settings", "router_settings_override"):
+                if (nested_settings := _coerce_metadata_to_dict(metadata.get(settings_key))) is not None:
+                    yield nested_settings
+
+
+def _iter_request_config_credential_mappings(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    for nested_key in _NESTED_CONFIG_KEYS:
+        if (nested := _coerce_metadata_to_dict(request_body.get(nested_key))) is not None:
+            yield nested
+
+    if (litellm_params := _coerce_metadata_to_dict(request_body.get("litellm_params"))) is not None:
+        yield litellm_params
+        for sub_key in (*_NESTED_CONFIG_KEYS, *_NESTED_METADATA_KEYS):
+            if (sub := _coerce_metadata_to_dict(litellm_params.get(sub_key))) is not None:
+                yield sub
+
+    for direct_key in ("credential_values", "callback_vars", "default_litellm_params"):
+        if (direct := _coerce_metadata_to_dict(request_body.get(direct_key))) is not None:
+            yield direct
+
+    for wrapper_key in ("guardrail", "search_tool"):
+        if (wrapper := _coerce_metadata_to_dict(request_body.get(wrapper_key))) is not None and (
+            wrapper_params := _coerce_metadata_to_dict(wrapper.get("litellm_params"))
+        ) is not None:
+            yield wrapper_params
+
+    yield from _litellm_params_from_entries(request_body.get("search_tools"))
+
+
+def _iter_router_and_user_config_mappings(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    for settings_key in ("router_settings", "router_settings_override"):
+        if (settings := _coerce_metadata_to_dict(request_body.get(settings_key))) is not None:
+            yield settings
+            if (defaults := _coerce_metadata_to_dict(settings.get("default_litellm_params"))) is not None:
+                yield defaults
+            yield from _litellm_params_from_entries(settings.get("model_list"))
+            yield from _litellm_params_from_entries(settings.get("search_tools"))
+
+    if (user_config := _coerce_metadata_to_dict(request_body.get("user_config"))) is not None:
+        yield user_config
+        yield from _user_config_litellm_params(request_body)
+        if (uc_settings := _coerce_metadata_to_dict(user_config.get("router_settings"))) is not None:
+            yield uc_settings
+            if (uc_defaults := _coerce_metadata_to_dict(uc_settings.get("default_litellm_params"))) is not None:
+                yield uc_defaults
+
+
+def _iter_consumed_credential_mappings(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    direct_containers: Final = (
+        request_body,
+        *_iter_metadata_credential_mappings(request_body),
+        *_iter_request_config_credential_mappings(request_body),
+        *_iter_router_and_user_config_mappings(request_body),
+    )
+    for container in direct_containers:
+        yield container
+        for field in _CREDENTIAL_FALLBACK_FIELDS:
+            if field in container:
+                yield from _iter_fallback_target_mappings(container.get(field))
+
+
+def iter_caller_vertex_credential_fields(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    for mapping in _iter_consumed_credential_mappings(request_body):
+        for key in _CREDENTIAL_KEYS:
+            if key in mapping:
+                yield key, mapping[key]
+
+
+def _reject_proxy_file_credential_sources(request_body: Mapping[str, object], *, enabled: bool = True) -> None:
+    if not enabled or litellm.vertex_file_credential_source_config_only is False:
+        return
+    for field_name, value in iter_caller_vertex_credential_fields(request_body):
+        validate_inline_vertex_credentials(value, field_name=field_name)
 
 
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
