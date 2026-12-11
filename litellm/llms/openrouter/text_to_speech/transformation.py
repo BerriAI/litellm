@@ -106,8 +106,7 @@ class OpenRouterTextToSpeechConfig(BaseTextToSpeechConfig):
         policy: Final = drop_policy(kwargs or {})
         request_params: Final = dict(
             delete_nested_values(
-                {"response_format": "mp3", **_openrouter_request_fields(kwargs), **optional_params},
-                policy.additional_drop_params,
+                {**_openrouter_request_fields(kwargs), **optional_params}, policy.additional_drop_params
             )
         )
         if voice is None or isinstance(voice, str):

@@ -67,12 +67,7 @@ async def test_aspeech_posts_to_openrouter_and_returns_its_audio():
         )
 
     assert response.content == _AUDIO
-    assert _sent_body(route) == {
-        "model": _UPSTREAM_MODEL,
-        "input": "Hello world",
-        "voice": "Kore",
-        "response_format": "mp3",
-    }
+    assert _sent_body(route) == {"model": _UPSTREAM_MODEL, "input": "Hello world", "voice": "Kore"}
 
 
 @pytest.mark.parametrize("env_var", ["OPENROUTER_API_KEY", "OR_API_KEY"])
@@ -142,7 +137,6 @@ def test_speech_forwards_openrouter_routing_preferences(routing_kwargs: dict[str
         "model": _UPSTREAM_MODEL,
         "input": "Hello world",
         "voice": "Kore",
-        "response_format": "mp3",
         "provider": {"only": ["google-vertex"], "allow_fallbacks": False},
     }
 
@@ -191,7 +185,6 @@ def test_speech_leaves_the_deployment_additional_drop_params_out_of_the_openrout
         "model": _UPSTREAM_MODEL,
         "input": "Hello world",
         "voice": "Kore",
-        "response_format": "mp3",
         "provider": {"allow_fallbacks": False},
     }
 
@@ -215,7 +208,6 @@ def test_speech_sends_only_documented_openrouter_fields_from_call_kwargs_and_eve
         "model": _UPSTREAM_MODEL,
         "input": "Hello world",
         "voice": "Kore",
-        "response_format": "mp3",
         "session_id": "session-1",
         "custom_field": "from-extra-body",
     }
@@ -224,13 +216,13 @@ def test_speech_sends_only_documented_openrouter_fields_from_call_kwargs_and_eve
 @pytest.mark.parametrize(
     ("format_kwargs", "sent_format"),
     [
-        ({}, "mp3"),
+        ({}, None),
         ({"response_format": "pcm"}, "pcm"),
         ({"extra_body": {"response_format": "wav"}}, "wav"),
-        ({"additional_drop_params": ["response_format"]}, None),
+        ({"response_format": "wav", "additional_drop_params": ["response_format"]}, None),
     ],
 )
-def test_speech_asks_openrouter_for_mp3_unless_the_caller_or_deployment_decides_the_format(
+def test_speech_leaves_the_format_to_openrouter_unless_the_caller_or_deployment_sets_it(
     format_kwargs: dict[str, object], sent_format: str | None
 ):
     with respx.mock:
@@ -354,7 +346,7 @@ def test_speech_leaves_voice_out_for_models_that_need_none():
 
         litellm.speech(model=_MODEL, input="Hello world", api_key="deployment-key")
 
-    assert _sent_body(route) == {"model": _UPSTREAM_MODEL, "input": "Hello world", "response_format": "mp3"}
+    assert _sent_body(route) == {"model": _UPSTREAM_MODEL, "input": "Hello world"}
 
 
 def test_speech_rejects_a_structured_voice_before_calling_openrouter():
@@ -399,7 +391,7 @@ def test_speech_drops_a_structured_voice_when_the_deployment_drops_params():
             drop_params=True,
         )
 
-    assert _sent_body(route) == {"model": _UPSTREAM_MODEL, "input": "Hello world", "response_format": "mp3"}
+    assert _sent_body(route) == {"model": _UPSTREAM_MODEL, "input": "Hello world"}
 
 
 def test_speech_without_any_openrouter_key_fails_before_calling_openrouter():
