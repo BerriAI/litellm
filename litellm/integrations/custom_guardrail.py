@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets
+import sys
 from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
@@ -96,18 +97,16 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
     "helpfully if the request is legitimate, or decline if it is not."
 )
 
-_guardrail_self_recorded: Final[contextvars.ContextVar[GuardrailStatus | None]] = contextvars.ContextVar(
-    "litellm_guardrail_self_recorded", default=None
+_guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "litellm_guardrail_self_recorded", default=False
 )
-
-
-def _mark_guardrail_self_recorded(guardrail_status: GuardrailStatus) -> None:
-    if guardrail_status != "success" or _guardrail_self_recorded.get() is None:
-        _guardrail_self_recorded.set(guardrail_status)
-
 
 _guardrail_being_logged: Final[contextvars.ContextVar[tuple[object, object, str] | None]] = contextvars.ContextVar(
     "litellm_guardrail_being_logged", default=None
+)
+
+_guardrail_logged_by_parent: Final[contextvars.ContextVar[BaseException | bool]] = contextvars.ContextVar(
+    "litellm_guardrail_logged_by_parent", default=False
 )
 
 
@@ -117,6 +116,15 @@ def _is_parent_implementation_of_logged_call(guardrail: object, method: object, 
         return False
     logged_guardrail, logged_method, logged_method_name = being_logged
     return logged_guardrail is guardrail and logged_method is not method and logged_method_name == method_name
+
+
+def _error_is_already_logged(error: Exception) -> bool:
+    return _guardrail_self_recorded.get() or _guardrail_logged_by_parent.get() is error
+
+
+def _tell_child_call_its_parent_logged(is_parent_call: bool) -> None:
+    if is_parent_call:
+        _guardrail_logged_by_parent.set(sys.exc_info()[1] or True)
 
 
 ScannedTextScope: TypeAlias = Literal["texts", "tool_calls"]
@@ -1764,7 +1772,7 @@ class CustomGuardrail(CustomLogger):
         _append_guardrail_info(metadata_bucket)
         _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"))
 
-        _mark_guardrail_self_recorded(guardrail_status)
+        _guardrail_self_recorded.set(True)
 
         # Emit the otel guardrail span here, where every guardrail execution lands,
         # rather than relying on a post-call hook that does not fire on every path
@@ -2235,11 +2243,17 @@ def log_guardrail_information(func):
         original_inputs: Final = _original_inputs_for(func.__name__, kwargs, request_data, event_type)
 
         logging_obj: Final = kwargs.get("logging_obj") or request_data.get("litellm_logging_obj")
+        is_parent_call: Final = _is_parent_implementation_of_logged_call(self, method, method_name)
         being_logged_token: Final = _guardrail_being_logged.set((self, method, method_name))
-        self_recorded_token: Final = _guardrail_self_recorded.set(None)
+        logged_by_parent_token: Final = _guardrail_logged_by_parent.set(False)
+        self_recorded_token: Final = _guardrail_self_recorded.set(False)
         try:
             response: Final = await func(*args, **kwargs)
-            if self.records_own_guardrail_information or _guardrail_self_recorded.get():
+            if (
+                self.records_own_guardrail_information
+                or _guardrail_self_recorded.get()
+                or _guardrail_logged_by_parent.get() is True
+            ):
                 return response
             return self._process_response(
                 response=response,
@@ -2251,7 +2265,7 @@ def log_guardrail_information(func):
                 original_inputs=original_inputs,
             )
         except Exception as e:
-            if _guardrail_self_recorded.get() not in (None, "success"):
+            if _error_is_already_logged(e):
                 raise
             return self._process_error(
                 e=e,
@@ -2263,7 +2277,9 @@ def log_guardrail_information(func):
             )
         finally:
             _guardrail_self_recorded.reset(self_recorded_token)
+            _guardrail_logged_by_parent.reset(logged_by_parent_token)
             _guardrail_being_logged.reset(being_logged_token)
+            _tell_child_call_its_parent_logged(is_parent_call)
             _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
 
     @functools.wraps(func)
@@ -2283,11 +2299,17 @@ def log_guardrail_information(func):
         original_inputs: Final = _original_inputs_for(func.__name__, kwargs, request_data, event_type)
 
         logging_obj: Final = kwargs.get("logging_obj") or request_data.get("litellm_logging_obj")
+        is_parent_call: Final = _is_parent_implementation_of_logged_call(self, method, method_name)
         being_logged_token: Final = _guardrail_being_logged.set((self, method, method_name))
-        self_recorded_token: Final = _guardrail_self_recorded.set(None)
+        logged_by_parent_token: Final = _guardrail_logged_by_parent.set(False)
+        self_recorded_token: Final = _guardrail_self_recorded.set(False)
         try:
             response: Final = func(*args, **kwargs)
-            if self.records_own_guardrail_information or _guardrail_self_recorded.get():
+            if (
+                self.records_own_guardrail_information
+                or _guardrail_self_recorded.get()
+                or _guardrail_logged_by_parent.get() is True
+            ):
                 return response
             return self._process_response(
                 response=response,
@@ -2297,7 +2319,7 @@ def log_guardrail_information(func):
                 original_inputs=original_inputs,
             )
         except Exception as e:
-            if _guardrail_self_recorded.get() not in (None, "success"):
+            if _error_is_already_logged(e):
                 raise
             return self._process_error(
                 e=e,
@@ -2307,14 +2329,16 @@ def log_guardrail_information(func):
             )
         finally:
             _guardrail_self_recorded.reset(self_recorded_token)
+            _guardrail_logged_by_parent.reset(logged_by_parent_token)
             _guardrail_being_logged.reset(being_logged_token)
+            _tell_child_call_its_parent_logged(is_parent_call)
             _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
 
     @functools.wraps(func)
     def wrapper(*args: object, **kwargs: object):
-        logged_func: Final = async_wrapper if inspect.iscoroutinefunction(func) else sync_wrapper
-        is_parent_call: Final = _is_parent_implementation_of_logged_call(args[0], method, method_name)
-        return (func if is_parent_call else logged_func)(*args, **kwargs)
+        if inspect.iscoroutinefunction(func):
+            return async_wrapper(*args, **kwargs)
+        return sync_wrapper(*args, **kwargs)
 
     vars(wrapper)[LOGS_GUARDRAIL_INFORMATION_MARKER] = True
     return wrapper
