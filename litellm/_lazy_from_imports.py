@@ -342,7 +342,7 @@ class _LazyFromLoader(SourceFileLoader):
         cache_path: Final = os.path.join(directory, "__pycache__", f"{filename[:-3]}.{sys.implementation.cache_tag}.lazy")
         try:
             with open(cache_path, "rb") as cached:
-                saved_stamp, code = marshal.load(cached)
+                saved_stamp, code = marshal.loads(cached.read())
             if saved_stamp == stamp:
                 return code
         except (OSError, ValueError, EOFError, TypeError):

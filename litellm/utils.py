@@ -336,20 +336,6 @@ _BACKFILL_MODES: Final[frozenset[str]] = frozenset({"chat", "responses"})
 #  Thank you users! We ❤️ you! - Krrish & Ishaan
 
 
-try:
-    # Python 3.9+
-    with (
-        resources.files("litellm.litellm_core_utils.tokenizers")
-        .joinpath("anthropic_tokenizer.json")
-        .open("r", encoding="utf-8") as f
-    ):
-        json_data = TypeAdapter(object).validate_python(json.load(f))
-except (ImportError, AttributeError, TypeError):
-    with resources.open_text("litellm.litellm_core_utils.tokenizers", "anthropic_tokenizer.json") as f:
-        json_data = TypeAdapter(object).validate_python(json.load(f))
-
-# Convert to str (if necessary)
-claude_json_str = json.dumps(json_data)
 import importlib.metadata
 from collections.abc import (
     AsyncIterator,
@@ -10723,7 +10709,7 @@ def validate_openai_optional_params(stop: str | list[str] | None = None, **kwarg
 def get_bundled_model_cost_map() -> Mapping[str, Mapping[str, object]]:
     try:
         model_cost_path: Final = resources.files("litellm").joinpath("model_prices_and_context_window_backup.json")
-        bundled_entries: Final = _OPAQUE_VALUE.validate_python(json.loads(model_cost_path.read_text()))
+        bundled_entries: Final = _OPAQUE_VALUE.validate_json(model_cost_path.read_bytes())
     except Exception:
         return {}
     else:
@@ -13078,7 +13064,14 @@ def should_run_mock_completion(
     return False
 
 
+def _load_claude_json_str() -> str:
+    tokenizer_file: Final = resources.files("litellm.litellm_core_utils.tokenizers").joinpath("anthropic_tokenizer.json")
+    return json.dumps(json.loads(tokenizer_file.read_text(encoding="utf-8")))
+
+
 def __getattr__(name: str) -> object:
+    if name == "claude_json_str":
+        return globals().setdefault(name, _load_claude_json_str())
     from litellm._lazy_imports import resolve_lazy_attribute
 
     return resolve_lazy_attribute(__name__, name)
