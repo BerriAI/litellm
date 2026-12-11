@@ -204,6 +204,33 @@ def test_a_long_lived_logger_keeps_no_finalizer_for_entries_the_full_cache_dropp
     assert weakref.getweakrefcount(long_lived) <= held_before + SUBSCRIBERS_CACHE_SIZE
 
 
+def test_a_long_lived_logger_keeps_no_finalizer_when_two_misses_cache_the_same_list() -> None:
+    callbacks: Final[list[object]] = []
+    second_miss: Final = [callbacks]
+
+    class MissesAgainWhileBeingAdapted(CustomGuardrail):
+        @property
+        def run_in_parallel(self) -> bool:
+            if second_miss:
+                _ = hook_subscribers(Hook.pre_call, second_miss.pop())
+            return False
+
+        @run_in_parallel.setter
+        def run_in_parallel(self, value: bool) -> None:
+            return None
+
+    long_lived: Final = PreCallOnly()
+    _ = hook_subscribers(Hook.pre_call, [long_lived])
+    held_before: Final = weakref.getweakrefcount(long_lived)
+
+    callbacks.extend([long_lived, MissesAgainWhileBeingAdapted(guardrail_name="g")])
+    _ = hook_subscribers(Hook.pre_call, callbacks)
+    callbacks.clear()
+    gc.collect()
+
+    assert weakref.getweakrefcount(long_lived) == held_before
+
+
 def test_legacy_kwargs_conflict_with_every_field_so_list_order_is_kept() -> None:
     journal: Final[list[object]] = []
     subscribers: Final = hook_subscribers(Hook.pre_call, [Tagger(journal), PreCallOnly(), Tagger(journal)])
