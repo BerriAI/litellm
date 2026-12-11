@@ -15115,7 +15115,7 @@ async def test_a_router_gemini_stream_rejection_carries_the_masked_provider_body
             json={
                 "error": {
                     "code": 429,
-                    "message": "Quota exceeded for key=AIzaSyEchoedSecret0123456789",
+                    "message": "Quota exceeded for key=AIza" + "SyEchoedSecret0123456789",
                     "status": "RESOURCE_EXHAUSTED",
                 }
             },

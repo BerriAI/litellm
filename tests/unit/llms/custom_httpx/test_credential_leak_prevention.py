@@ -109,10 +109,10 @@ class TestMaskedHTTPStatusError:
             "POST",
             "https://example.com/v1/models",
             headers={
-                "x-goog-api-key": "AIzaSyRawSecret0123456789",
-                "Authorization": "Bearer sk-raw-secret-0123",
-                "x-api-key": "sk-ant-raw-secret",
-                "api-key": "azure-raw-secret-0123",
+                "x-goog-api-key": "AIza" + "SyRawSecret0123456789",
+                "Authorization": "Bearer sk-" + "raw-secret-0123",
+                "x-api-key": "sk-ant-" + "raw-secret",
+                "api-key": "azure-raw-" + "secret-0123",
                 "anthropic-beta": "tools-2024",
             },
         )
@@ -596,7 +596,7 @@ class TestEchoedKeyMasking:
 
 
 class TestEchoedRequestCredentialMasking:
-    secret: Final = "ck_live_shortsecretvalue"
+    secret: Final = "ck_live_" + "shortsecretvalue"
 
     @pytest.mark.parametrize("stream", [True, False])
     @pytest.mark.parametrize(
@@ -605,9 +605,9 @@ class TestEchoedRequestCredentialMasking:
     @pytest.mark.parametrize(
         ("url", "headers"),
         [
-            ("https://example.com/v1/m:generateContent?key=ck_live_shortsecretvalue", {}),
-            ("https://example.com/v1/m:generateContent", {"x-goog-api-key": "ck_live_shortsecretvalue"}),
-            ("https://example.com/v1/chat/completions", {"authorization": "Bearer ck_live_shortsecretvalue"}),
+            (f"https://example.com/v1/m:generateContent?key={secret}", {}),
+            ("https://example.com/v1/m:generateContent", {"x-goog-api-key": secret}),
+            ("https://example.com/v1/chat/completions", {"authorization": f"Bearer {secret}"}),
         ],
     )
     def test_the_credential_the_request_sent_is_masked_in_any_echo_format(

@@ -733,7 +733,7 @@ def test_upstream_failure_headers_match_the_python_clients_rebuilt_response(
     assert dict(_get_response_headers(mapped) or {}) == expected
 
 
-_SENT_KEY: Final = "sk-ant-sent-key-0123456789"
+_SENT_KEY: Final = "sk-ant-" + "sent-key-0123456789"
 
 
 @pytest.mark.parametrize(
