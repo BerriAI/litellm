@@ -954,10 +954,12 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_results: Final[list[MCPToolResult]] = []
         tool_call_id: str | None = None
         rules_obj: Final = Rules()
-        from litellm.proxy.litellm_pre_call_utils import get_session_id_from_headers
+        from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers
 
         logging_safe_headers: Final = logging_safe_mcp_headers(raw_headers)
-        caller_session_id: Final = get_session_id_from_headers(mcp_headers_without_upstream_credentials(raw_headers))
+        caller_session_id: Final = get_chain_id_from_headers(
+            dict(mcp_headers_without_upstream_credentials(raw_headers))
+        )
         typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = user_api_key_auth
         for tool_call in tool_calls:
             logging_request_data: dict[str, object] = {}
