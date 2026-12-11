@@ -9256,6 +9256,10 @@ class TestTeamMemberAutoRouterWrites:
             }}),
             ("adaptive_router", {"adaptive_router_config": {"available_models": ["target"]}}),
             ("quality_router", {"quality_router_config": {"available_models": ["allowed"], "default_model": "target"}}),
+            pytest.param("quality_router", {
+                "quality_router_config": {"available_models": ["allowed"], "default_model": "target"},
+                "auto_router_config_path": "/unused/routes.json",
+            }, id="quality-with-unused-semantic-path"),
             ("switchyard", {"switchyard_router_config": {"models": {"capable": "target", "efficient": "allowed"}}}),
             pytest.param(
                 "switchyard",
@@ -9359,7 +9363,7 @@ class TestTeamMemberAutoRouterWrites:
         table.update.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("config", ["invalid-json", "invalid-routes"])
+    @pytest.mark.parametrize("config", ["{", '{"routes":[{}]}', "[]", "42", '{"routes":[42]}', '{"routes":"x"}'])
     @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
     async def test_team_admin_rejects_unenumerable_semantic_routes(
         self, endpoint: str, config: str
@@ -9370,9 +9374,11 @@ class TestTeamMemberAutoRouterWrites:
             model="auto_router/semantic",
             auto_router_default_model="allowed",
             auto_router_embedding_model="allowed",
-            auto_router_config="{" if config == "invalid-json" else '{"routes":[{}]}',
+            auto_router_config=config,
         )
-        row: Final = self._row().model_copy(update={"litellm_params": params.model_dump(exclude_none=True)})
+        row: Final = self._row().model_copy(update={
+            "litellm_params": {field: encrypt_value_helper(value) for field, value in params.model_dump(exclude_none=True).items()},
+        })
         team: Final = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role="admin")]})
         actor: Final = UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER)
         database: Final = self._database(team, row)
@@ -9436,8 +9442,8 @@ class TestTeamMemberAutoRouterWrites:
         )
         with (
             self._environment(database, row),
-            patch.object(Path, "is_file", autospec=True) as stat_file,
-            patch.object(Path, "read_text", autospec=True) as read_file,
+            patch.object(Path, "is_file", autospec=True, side_effect=Path.is_file) as stat_file,
+            patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read_file,
             pytest.raises((HTTPException, ProxyException)) as denied,
         ):
             await operation
@@ -9445,8 +9451,8 @@ class TestTeamMemberAutoRouterWrites:
         assert (
             (failure.status_code, failure.detail) if isinstance(failure, HTTPException) else (int(failure.code), failure.message)
         ) == (403, "File-backed auto-router configs require a proxy admin.")
-        stat_file.assert_not_called()
-        read_file.assert_not_called()
+        assert all(call.args[0] != Path(path) for call in stat_file.call_args_list)
+        assert all(call.args[0] != Path(path) for call in read_file.call_args_list)
         database.db.litellm_proxymodeltable.create.assert_not_awaited()
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
 

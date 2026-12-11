@@ -143,7 +143,7 @@ def _semantic_route_dependencies(
         names: Final = _SEMANTIC_ROUTE_NAMES.validate_python(
             tuple(attribute_or_none(route, "name") for route in iter_items(routes)), strict=True
         )
-    except (ImportError, RecursionError, TypeError, ValueError):
+    except (AttributeError, ImportError, RecursionError, TypeError, ValueError):
         return StrategyRouterDependencyFailure("invalid_config")
     return tuple(StrategyRouterDependency(name, "tier") for name in names)
 
@@ -195,8 +195,6 @@ def strategy_router_dependencies(
     kind: Final = classify_strategy_router_model(str(litellm_params.get("model", "")))
     if kind is None:
         return ()
-    if include_inline_targets and litellm_params.get("auto_router_config_path"):
-        return StrategyRouterDependencyFailure("file_backed_config")
     if kind == "switchyard":
         config: Final = litellm_params.get("switchyard_router_config")
         if include_inline_targets:
@@ -208,6 +206,8 @@ def strategy_router_dependencies(
             + _named(models.get("judge"), "classifier")
         )
     if kind == "semantic":
+        if include_inline_targets and litellm_params.get("auto_router_config_path"):
+            return StrategyRouterDependencyFailure("file_backed_config")
         routes: Final = (
             _semantic_route_dependencies(litellm_params.get("auto_router_config")) if include_inline_targets else ()
         )

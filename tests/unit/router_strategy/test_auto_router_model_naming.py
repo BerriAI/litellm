@@ -578,6 +578,27 @@ def test_strategy_router_write_dependencies_return_invalid_config_failure(params
 
 
 @pytest.mark.parametrize(
+    ("kind", "config", "expected"),
+    [
+        ("adaptive_router", {"available_models": ["first"]}, (StrategyRouterDependency("first", "tier"),)),
+        ("quality_router", {"available_models": ["first"]}, (StrategyRouterDependency("first", "tier"),)),
+        ("complexity_router", {"tiers": {"SIMPLE": "first"}}, (StrategyRouterDependency("first", "tier"),)),
+        ("switchyard", {"models": {"capable": "first", "efficient": "second"}}, (
+            StrategyRouterDependency("first", "tier"), StrategyRouterDependency("second", "tier"),
+        )),
+    ],
+)
+def test_nonsemantic_write_dependencies_ignore_semantic_config_path(
+    kind: str, config: Mapping[str, object], expected: tuple[StrategyRouterDependency, ...]
+) -> None:
+    config_field: Final = "switchyard_router_config" if kind == "switchyard" else f"{kind}_config"
+    assert strategy_router_dependencies(
+        {"model": f"auto_router/{kind}", config_field: config, "auto_router_config_path": "/unused/routes.json"},
+        include_inline_targets=True,
+    ) == expected
+
+
+@pytest.mark.parametrize(
     "semantic_on, expected",
     [(False, ("t",)), (True, ("t", "emb"))],
 )
