@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import copy
+import hashlib
 import io
 import json
 import logging
@@ -11954,7 +11955,7 @@ def test_add_user_api_key_auth_to_request_metadata_keeps_the_hashed_token_for_vi
     assert metadata["user_api_key_hash"] == hashed
 
 
-_VIRTUAL_KEY_HASH: Final = "5f1f4a0f2f9c6c4b4a7c3f5d8e9b0a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f70"
+_VIRTUAL_KEY_HASH: Final = hashlib.sha256(b"a virtual key").hexdigest()
 
 
 @pytest.mark.parametrize(

@@ -7701,21 +7701,6 @@ _JWT_SESSION_KEY: Final = "jwt-session-alice"
 _JWT_SESSION_LOGGED_KEY: Final = {"user_api_key": _JWT_SESSION_KEY, "user_api_key_hash": _JWT_SESSION_KEY}
 
 
-def _jwt_session_row(request_metadata: Mapping[str, object], **kwargs: object) -> SpendLogsPayload:
-    return get_logging_payload(
-        kwargs={
-            "call_type": "acompletion",
-            "model": "gpt-5.4-nano",
-            "response_cost": 0.00001,
-            "litellm_params": {"metadata": dict(request_metadata)},
-            **kwargs,
-        },
-        response_obj=litellm.ModelResponse(id="jwt-session-1", choices=[], usage=litellm.Usage()),
-        start_time=_ATTRIBUTION_TIME,
-        end_time=_ATTRIBUTION_TIME,
-    )
-
-
 @pytest.mark.usefixtures("spend_log_writer")
 @pytest.mark.parametrize(
     ("request_metadata", "stored_key"),
@@ -7740,7 +7725,17 @@ def _jwt_session_row(request_metadata: Mapping[str, object], **kwargs: object) -
 def test_get_logging_payload_keeps_a_jwt_session_key_readable_only_on_its_own_users_row(
     request_metadata: Mapping[str, object], stored_key: str
 ):
-    payload = _jwt_session_row(request_metadata)
+    payload = get_logging_payload(
+        kwargs={
+            "call_type": "acompletion",
+            "model": "gpt-5.4-nano",
+            "response_cost": 0.00001,
+            "litellm_params": {"metadata": dict(request_metadata)},
+        },
+        response_obj=litellm.ModelResponse(id="jwt-session-1", choices=[], usage=litellm.Usage()),
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
 
     assert payload["api_key"] == stored_key
     assert json.loads(payload["metadata"])["user_api_key"] == stored_key
@@ -7758,16 +7753,15 @@ def test_get_logging_payload_keeps_a_jwt_session_key_readable_only_on_its_own_us
 def test_get_logging_payload_applies_the_jwt_session_rule_to_a_key_only_the_logging_payload_carries(
     payload_user_id: str | None, stored_key: str
 ):
-    standard_logging_object: Final = _make_standard_logging_payload_with_usage_object(usage_object={})
-    payload = _jwt_session_row(
-        {},
-        standard_logging_object={
-            **standard_logging_object,
+    payload_metadata: Final = _make_standard_logging_payload_with_usage_object(usage_object={})["metadata"]
+    payload = _attribution_row(
+        {"user_api_key": None},
+        {
             "metadata": {
-                **standard_logging_object["metadata"],
+                **payload_metadata,
                 "user_api_key_hash": _JWT_SESSION_KEY,
                 "user_api_key_user_id": payload_user_id,
-            },
+            }
         },
     )
 

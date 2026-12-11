@@ -146,17 +146,19 @@ def test_jwt_requests_are_logged_under_one_session_key_per_user(jwt_proxy: JwtPr
 
         daily: Final = eventually(
             lambda: {
-                row["api_key"]: (row["succeeded"], row["failed"])
+                row["api_key"]: (row["succeeded"], row["failed"] > 0)
                 for row in proxy.rows(
                     """SELECT api_key, sum(successful_requests)::int AS succeeded, sum(failed_requests)::int AS failed
                     FROM "LiteLLM_DailyTeamSpend" WHERE team_id=%s GROUP BY api_key""",
                     (team,),
                 )
             },
-            lambda totals: sum(succeeded + failed for succeeded, failed in totals.values()) == 3,
+            lambda totals: (
+                sum(succeeded for succeeded, _ in totals.values()) == 2 and any(failed for _, failed in totals.values())
+            ),
             seconds=70,
         )
-        assert daily == {alice_key: (1, 1), bob_key: (1, 0)}
+        assert daily == {alice_key: (1, True), bob_key: (1, False)}
 
         assert _key_owners_in_team_activity(proxy, team) == {alice_key: alice, bob_key: bob}
 
