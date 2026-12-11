@@ -2,6 +2,8 @@
 Unit tests for OpenAI Audio Transcription Guardrail Translation Handler
 """
 
+import random
+from functools import reduce
 from typing import List, Optional, Tuple
 
 import pytest
@@ -494,6 +496,29 @@ class TestPIIMaskingScenario:
         ]
 
     @pytest.mark.asyncio
+    async def test_a_guardrail_collapsing_whitespace_keeps_its_mask_punctuation_on_unpunctuated_segments(self):
+        class WhitespaceNormalizingInitialMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [" ".join(text.replace("Dana", "D.").split()) for text in inputs["texts"]]}
+
+        segments = ("please call Dana", "she is out")
+        response = TranscriptionResponse(
+            text=" ".join(segments),
+            segments=[
+                {"id": index, "start": float(index), "end": index + 1.0, "text": text}
+                for index, text in enumerate(segments)
+            ],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, WhitespaceNormalizingInitialMask(guardrail_name="ws_initial")
+        )
+
+        assert [segment["text"] for segment in result.segments] == ["please call D.", "she is out"]
+
+    @pytest.mark.asyncio
     async def test_a_guardrail_returning_only_the_masked_first_text_masks_every_segment_and_word(self):
         class FirstTextOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
@@ -882,6 +907,26 @@ class TestPIIMaskingScenario:
         ]
 
     @pytest.mark.asyncio
+    async def test_a_guardrail_deleting_names_side_by_side_leaves_what_remains_on_its_own_word(self):
+        class EveryTextNameDelete(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [text.replace("Whitfield", "").replace("Dana", "") for text in inputs["texts"]]}
+
+        spoken = ["Call", "Whitfield", "Dana's", "line."]
+        response = TranscriptionResponse(
+            text=" ".join(spoken),
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, EveryTextNameDelete(guardrail_name="every_text_delete")
+        )
+
+        assert [word["word"] for word in result.words] == ["Call", "", "'s", "line."]
+
+    @pytest.mark.asyncio
     async def test_a_guardrail_adding_line_breaks_keeps_each_segment_its_own_sentences(self):
         class NameMaskOneSentencePerLine(CustomGuardrail):
             async def apply_guardrail(
@@ -981,28 +1026,22 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("sentences", "named_sentence"),
+        "sentences",
         [
             (
-                (
-                    ("你好,我是王晓明,我打电话是关于我的保险理赔", ("你好", "我是", "王", "晓", "明", "我", "打电话", "是", "关于", "我的", "保险", "理赔")),
-                    ("上周我和你们办公室谈过延误的事", ("上周", "我", "和", "你们", "办公室", "谈过", "延误", "的", "事")),
-                    ("请今天下午给我回电话", ("请", "今天", "下午", "给我", "回", "电话")),
-                ),
-                0,
+                ("你好,我是王晓明,我打电话是关于我的保险理赔", ("你好", "我是", "王", "晓", "明", "我", "打电话", "是", "关于", "我的", "保险", "理赔")),
+                ("上周我和你们办公室谈过延误的事", ("上周", "我", "和", "你们", "办公室", "谈过", "延误", "的", "事")),
+                ("请今天下午给我回电话", ("请", "今天", "下午", "给我", "回", "电话")),
             ),
             (
-                (
-                    ("你好,我打电话是关于我的保险理赔", ("你好", "我", "打电话", "是", "关于", "我的", "保险", "理赔")),
-                    ("上周王晓明和你们办公室谈过延误的事", ("上周", "王", "晓", "明", "和", "你们", "办公室", "谈过", "延误", "的", "事")),
-                    ("请今天下午给我回电话", ("请", "今天", "下午", "给我", "回", "电话")),
-                ),
-                1,
+                ("你好,我打电话是关于我的保险理赔", ("你好", "我", "打电话", "是", "关于", "我的", "保险", "理赔")),
+                ("上周王晓明和你们办公室谈过延误的事", ("上周", "王", "晓", "明", "和", "你们", "办公室", "谈过", "延误", "的", "事")),
+                ("请今天下午给我回电话", ("请", "今天", "下午", "给我", "回", "电话")),
             ),
         ],
     )
     async def test_words_finer_than_the_text_keep_the_unmasked_sentences_when_the_guardrail_returns_one_text(
-        self, sentences: tuple[tuple[str, tuple[str, ...]], ...], named_sentence: int
+        self, sentences: tuple[tuple[str, tuple[str, ...]], ...]
     ):
         class FirstTextOnlyChineseNameMask(CustomGuardrail):
             async def apply_guardrail(
@@ -1024,15 +1063,11 @@ class TestPIIMaskingScenario:
         result = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlyChineseNameMask(guardrail_name="first_text_zh")
         )
-        words = [word["word"] for word in result.words]
-        word_count_before_name = sum(len(words) for _, words in sentences[:named_sentence])
-        word_count_through_name = word_count_before_name + len(sentences[named_sentence][1])
 
-        assert not {"王", "晓", "明"} & set("".join(words))
         assert [segment["text"] for segment in result.segments] == [text.replace("王晓明", "[PERSON]") for text in texts]
-        assert all(word in ("", original) for word, original in zip(words, spoken))
-        assert words[:word_count_before_name] == spoken[:word_count_before_name]
-        assert words[word_count_through_name:] == spoken[word_count_through_name:]
+        assert [word["word"] for word in result.words] == [
+            {"王": "[PERSON]", "晓": "", "明": ""}.get(word, word) for word in spoken
+        ]
 
     @pytest.mark.asyncio
     async def test_a_masked_symbol_only_word_in_words_finer_than_the_text_is_not_left_readable(self):
@@ -1053,6 +1088,204 @@ class TestPIIMaskingScenario:
         )
 
         assert "@#$%" not in result.model_dump_json()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("text", "spoken", "secret", "expected"),
+        [
+            (
+                "My password is abc@#$% today",
+                ("My", "password", "is", "abc", "@#$%", "today"),
+                "abc@#$%",
+                ["My", "password", "is", "[SECRET]", "", "today"],
+            ),
+            (
+                "My password is @#$%abc today",
+                ("My", "password", "is", "@#$%", "abc", "today"),
+                "@#$%abc",
+                ["My", "password", "is", "", "[SECRET]", "today"],
+            ),
+            (
+                "我的密码是abc@#$% 谢谢你",
+                ("我的", "密码", "是", "abc", "@#$%", "谢谢", "你"),
+                "abc@#$%",
+                ["我的", "密码", "是", "[SECRET]", "", "谢谢", "你"],
+            ),
+            (
+                "我的密码是 @#$%abc谢谢你",
+                ("我的", "密码", "是", "@#$%", "abc", "谢谢", "你"),
+                "@#$%abc",
+                ["我的", "密码", "是", "", "[SECRET]", "谢谢", "你"],
+            ),
+            ("Hello, Dana, bye", ("Hello", ",", "Dana", ",", "bye"), "Dana", ["Hello", ",", "[SECRET]", ",", "bye"]),
+            (
+                "รหัสผ่านคือabc@#$% ขอบคุณ",
+                ("รหัส", "ผ่าน", "คือ", "abc", "@#$%", "ขอบคุณ"),
+                "abc@#$%",
+                ["รหัสผ่านคือ[SECRET]", "", "", "", "", "ขอบคุณ"],
+            ),
+            ("รหัสคือ @#$% ขอบคุณ", ("รหัส", "คือ@#$%", "ขอบคุณ"), "@#$%", ["", "", "ขอบคุณ"]),
+        ],
+    )
+    async def test_symbols_split_off_a_masked_word_stay_hidden_when_the_guardrail_returns_one_text(
+        self, text: str, spoken: tuple[str, ...], secret: str, expected: list[str]
+    ):
+        class FirstTextOnlySecretMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [inputs["texts"][0].replace(secret, "[SECRET]")]}
+
+        response = TranscriptionResponse(
+            text=text,
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlySecretMask(guardrail_name="first_text_secret")
+        )
+
+        assert [word["word"] for word in result.words] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("sentences", "spoken", "name", "expected"),
+        [
+            (
+                ("你好我是王晓明", "请回电话谢谢"),
+                ("你好", "我是", "王晓明", "请", "回电话", "谢谢"),
+                "王晓明",
+                ["你好", "我是", "[PERSON]", "请", "回电话", "谢谢"],
+            ),
+            (
+                ("もしもし田中です", "明日また電話します"),
+                ("もしもし", "田中", "です", "明日", "また", "電話", "します"),
+                "田中",
+                ["もしもし", "[PERSON]", "です", "明日", "また", "電話", "します"],
+            ),
+        ],
+    )
+    async def test_unspaced_chinese_and_japanese_keep_the_unmasked_words_when_the_guardrail_returns_one_text(
+        self, sentences: tuple[str, ...], spoken: tuple[str, ...], name: str, expected: list[str]
+    ):
+        class FirstTextOnlyNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [inputs["texts"][0].replace(name, "[PERSON]")]}
+
+        response = TranscriptionResponse(
+            text="".join(sentences),
+            segments=[
+                {"id": index, "start": float(index), "end": index + 1.0, "text": text}
+                for index, text in enumerate(sentences)
+            ],
+            words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyNameMask(guardrail_name="first_text_name")
+        )
+
+        assert [segment["text"] for segment in result.segments] == [
+            text.replace(name, "[PERSON]") for text in sentences
+        ]
+        assert [word["word"] for word in result.words] == expected
+
+    @pytest.mark.asyncio
+    async def test_a_long_chinese_transcript_keeps_its_words_when_the_guardrail_returns_one_text(self):
+        vocabulary = ("你好", "我们", "保险", "理赔", "办公室", "今天", "下午", "电话", "请", "的")
+        choices = random.Random(0)
+        spoken = tuple(
+            "王晓明" if index % 25 == 0 else "嗯" if index % 10 == 3 else choices.choice(vocabulary) for index in range(400)
+        )
+
+        class FirstTextOnlyNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [inputs["texts"][0].replace("王晓明", "[PERSON]")]}
+
+        response = TranscriptionResponse(
+            text="".join(word for word in spoken if word != "嗯"),
+            words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyNameMask(guardrail_name="first_text_name")
+        )
+
+        assert [word["word"] for word in result.words] == [{"王晓明": "[PERSON]"}.get(word, word) for word in spoken]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("text", "spoken", "masks", "expected"),
+        [
+            (
+                "Hello, my name is Dana and I called.",
+                ("Hel", "lo", ",", " my", " name", " is", " Da", "na", " and", " I", " called", "."),
+                {"Dana": "[PERSON]"},
+                ["Hel", "lo", ",", " my", " name", " is", " [PERSON]", "", " and", " I", " called", "."],
+            ),
+            (
+                "Hello, my name is Dana and I called.",
+                ("Hel", "lo", ",", " my", " name", " is", " Da", "na", " and", " I", " called", "."),
+                {"Dana": "[PERSON NAME]"},
+                ["Hel", "lo", ",", " my", " name", " is", " [PERSON NAME]", "", " and", " I", " called", "."],
+            ),
+            (
+                "Hello Dana, thanks for calling.",
+                ("Hel", "lo", " Da", "na", ",", " thanks", " for", " calling", "."),
+                {"Dana": "[PERSON]"},
+                ["Hel", "lo", " [PERSON],", "", "", " thanks", " for", " calling", "."],
+            ),
+            ("Call Dana back today.", ("Call", "Dana", "back", "today"), {"Dana": "???"}, ["Call", "???", "back", "today"]),
+            (
+                "Grab a pan for panda nachos. Call Dana today.",
+                ("Grab", "a", "pan", "for", "pan", "Dana", "chos", "Call", "Dana", "today"),
+                {"Dana": "[PERSON]"},
+                ["Grab", "a", "pan", "for", "pan", "", "chos", "Call", "[PERSON]", "today"],
+            ),
+            (
+                "Call Dana Whitfield today.",
+                ("Call", "Dana-Whitfield", "today"),
+                {"Dana": "[FIRST_NAME]", "Whitfield": "[LAST_NAME]"},
+                ["Call", "[FIRST_NAME] [LAST_NAME]", "today"],
+            ),
+            (
+                "I'm going to call Dana today.",
+                ("I'm", "gonna", "call", "Dana", "today"),
+                {"Dana": "[PERSON]"},
+                ["I'm", "gonna", "call", "[PERSON]", "today"],
+            ),
+            ("We called Dana.", ("We", "called(Dana)", "Dana"), {"Dana": "[PERSON]"}, ["We", "", "[PERSON]"]),
+            (
+                "The code is @#$% and I'm going to hang up.",
+                ("The", "code", "is", "@#$%", "and", "I'm", "gonna", "hang", "up"),
+                {"@#$%": "[SECRET]"},
+                ["The", "code", "is", "[SECRET]", "and", "I'm", "gonna", "hang", "up"],
+            ),
+        ],
+    )
+    async def test_words_keep_the_mask_and_hide_the_name_when_the_guardrail_returns_one_text(
+        self, text: str, spoken: tuple[str, ...], masks: dict[str, str], expected: list[str]
+    ):
+        class FirstTextOnlyNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [reduce(lambda masked, name: masked.replace(*name), masks.items(), inputs["texts"][0])]}
+
+        response = TranscriptionResponse(
+            text=text,
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyNameMask(guardrail_name="first_text_name")
+        )
+
+        assert [word["word"] for word in result.words] == expected
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

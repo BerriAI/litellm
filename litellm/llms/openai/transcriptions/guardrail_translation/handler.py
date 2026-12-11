@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Final
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -33,6 +34,9 @@ _TRANSCRIPT_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _LINE_SEPARATOR: Final = "\n"
 _ENTRY_TEXT_KEYS: Final = (("segments", "text", _LINE_SEPARATOR), ("words", "word", " "))
 _SENTENCE_ENDS: Final = ".,;:!?"
+_UNSPACED_SCRIPTS: Final = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_ANCHOR_WIDTHS: Final = (1, 2, 4, 8, 16, 32)
+_TOKEN: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]|[^\\s{_UNSPACED_SCRIPTS}]+")
 
 
 def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
@@ -65,43 +69,76 @@ def _merged_into_first(originals: tuple[str, ...], guardrailed: tuple[str, ...])
     return tuple(" ".join(guardrailed) if index == 0 else "" for index in range(len(originals)))
 
 
-def _unique_anchors(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
-    original_counts: Final = Counter(originals)
-    guardrailed_counts: Final = Counter(guardrailed)
+def _runs(tokens: tuple[str, ...], width: int) -> tuple[tuple[str, ...], ...]:
+    return tuple(zip(*(tokens[offset:] for offset in range(width))))
+
+
+def _unique_anchors(
+    originals: tuple[str, ...], guardrailed: tuple[str, ...], width: int
+) -> tuple[tuple[int, int], ...]:
+    original_runs: Final = _runs(originals, width)
+    guardrailed_runs: Final = _runs(guardrailed, width)
+    original_counts: Final = Counter(original_runs)
+    guardrailed_counts: Final = Counter(guardrailed_runs)
     guardrailed_positions: Final = MappingProxyType(
-        {text: index for index, text in enumerate(guardrailed) if guardrailed_counts[text] == 1}
+        {run: index for index, run in enumerate(guardrailed_runs) if guardrailed_counts[run] == 1}
     )
     return tuple(
-        (index, guardrailed_positions[text])
-        for index, text in enumerate(originals)
-        if original_counts[text] == 1 and text in guardrailed_positions
+        (index, guardrailed_positions[run])
+        for index, run in enumerate(original_runs)
+        if original_counts[run] == 1 and run in guardrailed_positions
     )
 
 
-def _anchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
-    anchors: Final = _unique_anchors(originals, guardrailed)
-    if not anchors:
-        return guardrailed if len(guardrailed) == len(originals) else _merged_into_first(originals, guardrailed)
-    original_index, guardrailed_index = anchors[len(anchors) // 2]
+def _middle_anchor(
+    first: tuple[str, ...], second: tuple[str, ...], widths: tuple[int, ...]
+) -> tuple[int, int, int] | None:
+    found: Final = next(
+        ((width, anchors) for width in widths if (anchors := _unique_anchors(first, second, width))),
+        None,
+    )
+    if found is None:
+        return None
+    width, matches = found
+    first_index, second_index = matches[len(matches) // 2]
+    return first_index, second_index, width
+
+
+def _anchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
+    same_length: Final = len(guardrailed) == len(originals)
+    anchor: Final = (
+        _middle_anchor(originals, guardrailed, (1,) if same_length else _ANCHOR_WIDTHS)
+        if depth < DEFAULT_MAX_RECURSE_DEPTH
+        else None
+    )
+    if anchor is None:
+        return guardrailed if same_length else _merged_into_first(originals, guardrailed)
+    original_index, guardrailed_index, width = anchor
     return (
-        *_aligned_texts(originals[:original_index], guardrailed[:guardrailed_index]),
-        guardrailed[guardrailed_index],
-        *_aligned_texts(originals[original_index + 1 :], guardrailed[guardrailed_index + 1 :]),
+        *_aligned_texts(originals[:original_index], guardrailed[:guardrailed_index], depth + 1),
+        *guardrailed[guardrailed_index : guardrailed_index + width],
+        *_aligned_texts(originals[original_index + width :], guardrailed[guardrailed_index + width :], depth + 1),
     )
 
 
-def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
+def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int = 0) -> tuple[str, ...]:
     prefix: Final = _common_prefix_length(originals, guardrailed)
     suffix: Final = _common_prefix_length(originals[prefix:][::-1], guardrailed[prefix:][::-1])
     return (
         *guardrailed[:prefix],
-        *_anchored_texts(originals[prefix : len(originals) - suffix], guardrailed[prefix : len(guardrailed) - suffix]),
+        *_anchored_texts(
+            originals[prefix : len(originals) - suffix], guardrailed[prefix : len(guardrailed) - suffix], depth
+        ),
         *guardrailed[len(guardrailed) - suffix :],
     )
 
 
+def _tokens(text: str) -> tuple[str, ...]:
+    return tuple(_TOKEN.findall(text))
+
+
 def _with_tokens(text: str, tokens: Iterator[str]) -> str:
-    return "".join("".join(run) if is_space else next(tokens) for is_space, run in groupby(text, key=str.isspace))
+    return _TOKEN.sub(lambda _: next(tokens), text)
 
 
 def _normalized(tokens: tuple[str, ...]) -> tuple[str, ...]:
@@ -114,8 +151,12 @@ def _punctuation_around(token: str) -> tuple[str, str]:
     return token[:start], token[end:]
 
 
+def _changed(original: str, change: str) -> bool:
+    return _normalized((original,)) != _normalized((change,))
+
+
 def _carried_token(copy: str, original: str, change: str) -> str:
-    if _normalized((original,)) == _normalized((change,)):
+    if not _changed(original, change):
         return copy
     if copy == original:
         return change
@@ -137,36 +178,102 @@ def _letter_spans(tokens: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
     return tuple(zip((0, *ends[:-1]), ends))
 
 
-def _overlaps_any(spans: tuple[tuple[int, int], ...], span_ends: tuple[int, ...], start: int, end: int) -> bool:
+def _first_overlapping(
+    spans: tuple[tuple[int, int], ...], span_ends: tuple[int, ...], start: int, end: int
+) -> int | None:
     index: Final = bisect_right(span_ends, start)
-    return index < len(spans) and spans[index][0] < end
+    return index if index < len(spans) and spans[index][0] < end else None
 
 
-def _resplit_span(copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...]) -> tuple[str, ...]:
+def _touching(start: int, end: int) -> tuple[int, int]:
+    return (start - 1, end + 1) if start == end else (start, end)
+
+
+def _unmasked(copy: str, masked: frozenset[str]) -> str:
+    letters: Final = _letters_and_digits((copy,))
+    return "" if any(word in letters for word in masked) else copy
+
+
+def _resplit_copy(copy: str, owned: str | None, overlaps_change: bool, masked: frozenset[str]) -> str:
+    if owned is not None:
+        return owned
+    return "" if overlaps_change else _unmasked(copy, masked)
+
+
+def _resplit_span(
+    copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], masked: frozenset[str]
+) -> tuple[str, ...]:
     changed: Final = tuple(
-        span
+        (span, change)
         for span, original, change in zip(_letter_spans(originals), originals, changes)
-        if _normalized((original,)) != _normalized((change,))
+        if _changed(original, change)
     )
-    if any(start == end for start, end in changed):
+    if any(start == end for (start, end), _ in changed):
         return tuple("" for _ in copies)
-    changed_ends: Final = tuple(end for _, end in changed)
+    changed_spans: Final = tuple(span for span, _ in changed)
+    changed_ends: Final = tuple(end for _, end in changed_spans)
+    copy_spans: Final = tuple(_touching(*span) for span in _letter_spans(copies))
+    copy_ends: Final = tuple(end for _, end in copy_spans)
+    owners: Final = tuple(_first_overlapping(copy_spans, copy_ends, *span) for span in changed_spans)
+    owned: Final = MappingProxyType(
+        {
+            owner: " ".join(filter(None, (change for _, (_, change) in group)))
+            for owner, group in groupby(zip(owners, changed), key=lambda pair: pair[0])
+        }
+    )
     return tuple(
-        "" if _overlaps_any(changed, changed_ends, start, end) else copy
-        for copy, (start, end) in zip(copies, _letter_spans(copies))
+        _resplit_copy(
+            copy, owned.get(index), _first_overlapping(changed_spans, changed_ends, *span) is not None, masked
+        )
+        for index, (copy, span) in enumerate(zip(copies, copy_spans))
     )
 
 
 def _carried_span(
-    tag: str, copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...]
+    tag: str, copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], masked: frozenset[str]
 ) -> tuple[str, ...]:
-    if originals == changes and (tag == "equal" or _spelled_alike(copies, originals)):
-        return copies
+    if originals == changes:
+        return copies if tag == "equal" else tuple(_unmasked(copy, masked) for copy in copies)
     if tag == "equal":
         return tuple(_carried_token(*token) for token in zip(copies, originals, changes))
     if _spelled_alike(copies, originals):
-        return _resplit_span(copies, originals, changes)
+        return _resplit_span(copies, originals, changes, masked)
     return _merged_into_first(copies, tuple(change for change in changes if change))
+
+
+def _anchored_opcodes(
+    copies: tuple[str, ...], originals: tuple[str, ...], copy_offset: int, original_offset: int, depth: int
+) -> Iterator[tuple[str, int, int, int, int]]:
+    anchor: Final = _middle_anchor(copies, originals, _ANCHOR_WIDTHS) if depth < DEFAULT_MAX_RECURSE_DEPTH else None
+    if anchor is None:
+        return (
+            (tag, i1 + copy_offset, i2 + copy_offset, j1 + original_offset, j2 + original_offset)
+            for tag, i1, i2, j1, j2 in SequenceMatcher(None, copies, originals).get_opcodes()
+        )
+    copy_index, original_index, width = anchor
+    before: Final = _common_prefix_length(copies[:copy_index][::-1], originals[:original_index][::-1])
+    after: Final = _common_prefix_length(copies[copy_index + width :], originals[original_index + width :])
+    copy_start, copy_end = copy_index - before, copy_index + width + after
+    original_start, original_end = original_index - before, original_index + width + after
+    return chain(
+        _anchored_opcodes(copies[:copy_start], originals[:original_start], copy_offset, original_offset, depth + 1),
+        (
+            (
+                "equal",
+                copy_offset + copy_start,
+                copy_offset + copy_end,
+                original_offset + original_start,
+                original_offset + original_end,
+            ),
+        ),
+        _anchored_opcodes(
+            copies[copy_end:],
+            originals[original_end:],
+            copy_offset + copy_end,
+            original_offset + original_end,
+            depth + 1,
+        ),
+    )
 
 
 def _copy_opcodes(copies: tuple[str, ...], originals: tuple[str, ...]) -> Iterator[tuple[str, int, int, int, int]]:
@@ -174,14 +281,47 @@ def _copy_opcodes(copies: tuple[str, ...], originals: tuple[str, ...]) -> Iterat
     normalized_originals: Final = _normalized(originals)
     if normalized_copies == normalized_originals:
         return iter((("equal", 0, len(copies), 0, len(originals)),))
-    return iter(SequenceMatcher(None, normalized_copies, normalized_originals).get_opcodes())
+    return _anchored_opcodes(normalized_copies, normalized_originals, 0, 0, 0)
+
+
+def _exposes_a_change(
+    copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], index: int
+) -> bool:
+    copied: Final = "".join(copies)
+    return any(
+        _changed(originals[i], changes[i]) and copied not in changes[i]
+        for i in (index - 1, index)
+        if 0 <= i < len(originals)
+    )
+
+
+def _carried_opcode(
+    copies: tuple[str, ...],
+    originals: tuple[str, ...],
+    changes: tuple[str, ...],
+    masked: frozenset[str],
+    opcode: tuple[str, int, int, int, int],
+) -> tuple[str, ...]:
+    tag, i1, i2, j1, j2 = opcode
+    if j1 == j2 and _exposes_a_change(copies[i1:i2], originals, changes, j1):
+        return tuple("" for _ in copies[i1:i2])
+    return _carried_span(tag, copies[i1:i2], originals[j1:j2], changes[j1:j2], masked)
 
 
 def _carried_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...]) -> str:
-    copies: Final = tuple(copy.split())
+    copies: Final = _tokens(copy)
+    masked: Final = frozenset(
+        filter(
+            None,
+            (
+                _letters_and_digits((original,))
+                for original, change in zip(originals, changes)
+                if _changed(original, change)
+            ),
+        )
+    )
     carried: Final = chain.from_iterable(
-        _carried_span(tag, copies[i1:i2], originals[j1:j2], changes[j1:j2])
-        for tag, i1, i2, j1, j2 in _copy_opcodes(copies, originals)
+        _carried_opcode(copies, originals, changes, masked, opcode) for opcode in _copy_opcodes(copies, originals)
     )
     return _with_tokens(copy, iter(carried))
 
@@ -198,8 +338,8 @@ def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...])
         return returned_texts
     if len(returned_texts) > len(sent_texts):
         return _aligned_texts(sent_texts, returned_texts)
-    originals: Final = tuple(sent_texts[0].split())
-    returned: Final = tuple(returned_texts[0].split())
+    originals: Final = _tokens(sent_texts[0])
+    returned: Final = _tokens(returned_texts[0])
     changes: Final = _aligned_texts(originals, returned)
     unreturned: Final = sent_texts[len(returned_texts) :]
     if not _mostly_kept(originals, changes, returned):
@@ -212,16 +352,21 @@ def _entry_line_spans(texts: tuple[str, ...], separator: str) -> tuple[tuple[int
     return tuple(zip((0, *ends[:-1]), ends))
 
 
-def _lines_kept(texts: tuple[str, ...], joined: str, separator: str) -> bool:
-    return separator == _LINE_SEPARATOR and joined.count(separator) == separator.join(texts).count(separator)
+def _lines_lost(texts: tuple[str, ...], joined: str, separator: str) -> bool:
+    return separator == _LINE_SEPARATOR and joined.count(separator) != separator.join(texts).count(separator)
 
 
 def _regrouped_entry_texts(texts: tuple[str, ...], joined: str, separator: str) -> Iterator[str]:
-    if not _lines_kept(texts, joined, separator):
-        tokens: Final = iter(_aligned_texts(tuple(separator.join(texts).split()), tuple(joined.split())))
+    if _lines_lost(texts, joined, separator):
+        tokens: Final = iter(_aligned_texts(_tokens(separator.join(texts)), _tokens(joined)))
         return (_with_tokens(text, tokens) for text in texts)
-    lines: Final = tuple(joined.split(separator))
-    return (separator.join(lines[start:end]) for start, end in _entry_line_spans(texts, separator))
+    pieces: Final = tuple(joined.split(separator))
+    aligned: Final = (
+        pieces
+        if separator == _LINE_SEPARATOR
+        else _aligned_texts(tuple(separator.join(texts).split(separator)), pieces)
+    )
+    return (separator.join(aligned[start:end]) for start, end in _entry_line_spans(texts, separator))
 
 
 def _polished_text(response: "TranscriptionResponse") -> tuple[str, ...]:
@@ -234,7 +379,9 @@ def _tidied(original: str, text: str, punctuated: bool) -> str:
         return text
     spaced: Final = re.sub(r" +(?=[,.](?:\s|$))", "", re.sub(" {2,}", " ", text))
     trimmed: Final = spaced if original[-1].isspace() else spaced.rstrip()
-    return trimmed if punctuated or original.rstrip()[-1] in _SENTENCE_ENDS else trimmed.rstrip(_SENTENCE_ENDS)
+    if punctuated or original.rstrip()[-1] in _SENTENCE_ENDS:
+        return trimmed
+    return trimmed.rstrip(_SENTENCE_ENDS) or trimmed
 
 
 def _guardrailed_entry(entry: Mapping[str, object], key: str, guardrailed: Iterator[str]) -> Mapping[str, object]:
@@ -244,7 +391,7 @@ def _guardrailed_entry(entry: Mapping[str, object], key: str, guardrailed: Itera
 
 def _entry_replacements(texts: tuple[str, ...], joined: str, separator: str, derived: bool) -> Iterator[str]:
     replacements: Final = _regrouped_entry_texts(texts, joined, separator)
-    if not derived and _lines_kept(texts, joined, separator):
+    if not derived and not _lines_lost(texts, joined, separator):
         return replacements
     punctuated: Final = not derived or any(text.rstrip().endswith(tuple(_SENTENCE_ENDS)) for text in texts)
     return (_tidied(text, replacement, punctuated) for text, replacement in zip(texts, replacements))
