@@ -192,7 +192,11 @@ async def _scan_each_response_text(
     if input_type != "response" or len(texts) < 2:
         return await scan(inputs)
     scanned: Final = await asyncio.gather(*(scan(GenericGuardrailAPIInputs(texts=[text])) for text in texts))
-    return {**inputs, "texts": ["".join(result.get("texts") or ()) for result in scanned]}
+    return {**inputs, "texts": [_scanned_text(result) for result in scanned]}
+
+
+def _scanned_text(result: GenericGuardrailAPIInputs) -> str:
+    return "".join(text for text in result.get("texts") or () if isinstance(text, str))
 
 
 def is_saas(host: str) -> bool:

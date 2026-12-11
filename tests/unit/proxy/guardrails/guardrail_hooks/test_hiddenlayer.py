@@ -1367,3 +1367,47 @@ async def test_redacts_the_progress_note_and_the_answer_each_in_its_own_field(
 
     assert response.choices[0].message.content == '{"answer": "[REDACTED] A"}'
     assert response.choices[0].message.provider_specific_fields == {"commentary": "checking [REDACTED] B"}
+
+
+def _hiddenlayer_wiping_the_note(request: Request) -> Response:
+    body: Final = json.loads(request.content)
+    if "choices" in body:
+        text: Final = body["choices"][0]["message"]["content"]
+        content: Final = None if "secret" in text else text
+        return Response(
+            200, json={"choices": [{"message": {"role": "assistant", "content": content}}]}, headers={"hl-runtime-action": "allow"}
+        )
+    scanned: Final = body["output"]["messages"][-1]["content"]
+    if "secret" not in scanned:
+        return Response(200, json={"evaluation": {"action": "Allow"}})
+    return Response(
+        200,
+        json={
+            "evaluation": {"action": "Redact"},
+            "modified_data": {"output": {"messages": [{"role": "user", "content": None}]}},
+        },
+    )
+
+
+@pytest.mark.parametrize("guardrail_cls", (HiddenlayerGuardrail, HiddenlayerGuardrailV2))
+async def test_a_note_hiddenlayer_redacts_to_null_is_emptied_and_the_answer_kept(
+    guardrail_cls: type[HiddenlayerGuardrail] | type[HiddenlayerGuardrailV2],
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    respx_mock.route(method="POST", host="my.hiddenlayer").mock(side_effect=_hiddenlayer_wiping_the_note)
+    guardrail: Final = guardrail_cls(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                message=Message(content='{"answer": 42}', provider_specific_fields={"commentary": "checking secret B"})
+            )
+        ]
+    )
+
+    await OpenAIChatCompletionsHandler().process_output_response(response, guardrail, request_data={})
+
+    assert response.choices[0].message.content == '{"answer": 42}'
+    assert "secret" not in str(response.choices[0].message.provider_specific_fields)
