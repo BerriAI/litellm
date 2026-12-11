@@ -4,6 +4,7 @@ Transformation logic from OpenAI /v1/embeddings format to Google AI Studio /batc
 Why separate file? Make it easy to see how transformation works
 """
 
+import functools
 import itertools
 import re
 from collections.abc import Iterator, Mapping, Sequence
@@ -676,7 +677,7 @@ def transform_openai_input_gemini_embed_content(
     input: GeminiEmbeddingInput,
     model: str,
     optional_params: Mapping[str, object],
-    resolved_files: dict[str, dict[str, str]] | None = None,
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
     drop_params: bool = False,
     audio_track_extraction: bool | None = None,
 ) -> dict[str, object]:
@@ -726,6 +727,51 @@ def transform_openai_input_gemini_embed_content(
     }
 
     return request_body
+
+
+def _own_embedding_input(
+    element: GeminiEmbeddingElement | list[str] | list[GeminiEmbeddingElement],
+) -> GeminiEmbeddingInput:
+    if isinstance(element, (str, list)):
+        return element
+    file_block_alone: Final[list[GeminiEmbeddingElement]] = [element]
+    return file_block_alone
+
+
+def inputs_per_embedding(embedding_input: GeminiEmbeddingInput) -> tuple[GeminiEmbeddingInput, ...]:
+    """
+    Split an OpenAI `input` into the elements that each get their own embedding.
+
+    A string or a file content block is one embedding, a flat array is one embedding
+    per element, and a nested array is one combined embedding per inner array,
+    matching the online `batchEmbedContents` path.
+    """
+    if isinstance(embedding_input, list):
+        return tuple(_own_embedding_input(element) for element in embedding_input)
+    return (embedding_input,)
+
+
+def transform_openai_input_gemini_embed_content_requests(
+    input: GeminiEmbeddingInput,
+    model: str,
+    optional_params: Mapping[str, object],
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
+    drop_params: bool = False,
+) -> tuple[Mapping[str, object], ...]:
+    """One embedContent request body per embedding the caller asked for, as `inputs_per_embedding` splits them."""
+    items: Final = inputs_per_embedding(input)
+    if not items:
+        raise _invalid_input("Embedding input must not be empty")
+    return tuple(
+        transform_openai_input_gemini_embed_content(
+            input=item,
+            model=model,
+            optional_params=optional_params,
+            resolved_files=resolved_files,
+            drop_params=drop_params,
+        )
+        for item in items
+    )
 
 
 _Modality: TypeAlias = Literal["text", "image", "audio", "video", "other"]
@@ -868,20 +914,7 @@ def process_embed_content_response(
     Returns:
         EmbeddingResponse with single embedding
     """
-    if not json_contains(response_json, "embedding"):
-        raise ValueError(f"embedContent response missing 'embedding' field: {response_json}")
-
-    embedding_data: Final = subscript(response_json, "embedding")
-
-    openai_embedding: Final = Embedding.model_validate(
-        {
-            "embedding": subscript(embedding_data, "values"),
-            "index": 0,
-            "object": "embedding",
-        }
-    )
-
-    model_response.data = [openai_embedding]
+    model_response.data = [_embed_content_embedding(response_json, index=0)]
     model_response.model = model
     model_response.usage = _usage_from_embed_content_response(
         input=input,
@@ -891,6 +924,82 @@ def process_embed_content_response(
     )
 
     return model_response
+
+
+def _embed_content_embedding(response_json: object, index: int) -> Embedding:
+    if not json_contains(response_json, "embedding"):
+        raise ValueError(f"embedContent response missing 'embedding' field: {response_json}")
+    return Embedding.model_validate(
+        {
+            "embedding": subscript(subscript(response_json, "embedding"), "values"),
+            "index": index,
+            "object": "embedding",
+        }
+    )
+
+
+def _summed_count(left: int | None, right: int | None) -> int | None:
+    return None if left is None and right is None else (left or 0) + (right or 0)
+
+
+def _summed_details(
+    left: PromptTokensDetailsWrapper | None, right: PromptTokensDetailsWrapper | None
+) -> PromptTokensDetailsWrapper | None:
+    if left is None or right is None:
+        return left or right
+    return PromptTokensDetailsWrapper(
+        text_tokens=_summed_count(left.text_tokens, right.text_tokens),
+        audio_tokens=_summed_count(left.audio_tokens, right.audio_tokens),
+        image_tokens=_summed_count(left.image_tokens, right.image_tokens),
+        video_tokens=_summed_count(left.video_tokens, right.video_tokens),
+    )
+
+
+def _summed_usage(left: Usage, right: Usage) -> Usage:
+    return Usage(
+        prompt_tokens=left.prompt_tokens + right.prompt_tokens,
+        total_tokens=left.total_tokens + right.total_tokens,
+        prompt_tokens_details=_summed_details(left.prompt_tokens_details, right.prompt_tokens_details),
+    )
+
+
+def process_embed_content_responses(
+    input: GeminiEmbeddingInput,
+    model_response: EmbeddingResponse,
+    model: str,
+    response_jsons: Sequence[object],
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
+) -> EmbeddingResponse:
+    """
+    Process the responses to the requests `transform_openai_input_gemini_embed_content_requests` built, in order.
+
+    `data[i]` is the embedding of the i-th request, and the usage is the sum of every request's usage.
+    """
+    items: Final = inputs_per_embedding(input)
+    if len(items) == 1:
+        return process_embed_content_response(
+            input=input,
+            model_response=model_response,
+            model=model,
+            response_json=response_jsons[0],
+            resolved_files=resolved_files,
+        )
+    usages: Final = tuple(
+        _usage_from_embed_content_response(
+            input=item,
+            model=model,
+            raw_usage_metadata=require_get(response_json).get("usageMetadata"),
+            resolved_files=resolved_files or {},
+        )
+        for item, response_json in zip(items, response_jsons, strict=True)
+    )
+    return EmbeddingResponse(
+        model=model,
+        data=[_embed_content_embedding(response_json, index) for index, response_json in enumerate(response_jsons)],
+        usage=functools.reduce(_summed_usage, usages),
+        hidden_params={**(get_hidden_params(model_response) or {})},
+        item_usage=usages,
+    )
 
 
 def _locally_counted_usage(input: GeminiEmbeddingInput, model: str) -> Usage:

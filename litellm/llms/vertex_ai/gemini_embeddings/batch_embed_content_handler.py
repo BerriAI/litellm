@@ -2,8 +2,11 @@
 Google AI Studio /batchEmbedContents Embeddings Endpoint
 """
 
+import asyncio
+import functools
 import json
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -35,10 +38,10 @@ from .batch_embed_content_transformation import (
     file_reference_name,
     flatten_media_sources,
     is_file_reference,
-    process_embed_content_response,
+    process_embed_content_responses,
     process_response,
     transform_openai_input_gemini_content,
-    transform_openai_input_gemini_embed_content,
+    transform_openai_input_gemini_embed_content_requests,
 )
 
 if TYPE_CHECKING:
@@ -48,6 +51,7 @@ if TYPE_CHECKING:
 _DECODED_JSON: Final = TypeAdapter(object)
 _HTTPX_RESPONSE: Final = TypeAdapter(httpx.Response, config=ConfigDict(arbitrary_types_allowed=True))
 _OPTIONAL_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_MAX_CONCURRENT_EMBED_CONTENT_REQUESTS: Final = 8
 
 
 class _GeminiFileResource(TypedDict, total=False):
@@ -71,6 +75,85 @@ def _raise_status_errors_as_vertex_errors() -> Generator[None, None, None]:
         raise
     except httpx.HTTPStatusError as err:
         raise _vertex_error(err.response) from err
+
+
+def _embed_content_json(response: httpx.Response) -> object:
+    if response.status_code != 200:
+        raise _vertex_error(response)
+    return _DECODED_JSON.validate_python(response.json())
+
+
+def _logged_embed_content_requests(request_bodies: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
+    return request_bodies[0] if len(request_bodies) == 1 else {"requests": request_bodies}
+
+
+def _log_request(
+    logging_obj: "LiteLLMLoggingObj",
+    input: GeminiEmbeddingInput,
+    request_data: Mapping[str, object],
+    url: str,
+    headers: Mapping[str, str],
+) -> None:
+    logging_obj.pre_call(
+        input=input,
+        api_key="",
+        additional_args={"complete_input_dict": request_data, "api_base": url, "headers": headers},
+    )
+
+
+def _post_embed_content(
+    sync_handler: HTTPHandler, url: str, headers: Mapping[str, str], request_body: Mapping[str, object]
+) -> object:
+    with _raise_status_errors_as_vertex_errors():
+        response: Final[httpx.Response] = sync_handler.post(url=url, headers=headers, data=json.dumps(request_body))
+    return _embed_content_json(response)
+
+
+def _post_embed_content_requests(
+    sync_handler: HTTPHandler, url: str, headers: Mapping[str, str], request_bodies: Sequence[Mapping[str, object]]
+) -> tuple[object, ...]:
+    send: Final = functools.partial(_post_embed_content, sync_handler, url, headers)
+    if len(request_bodies) == 1:
+        return (send(request_bodies[0]),)
+    pool: Final = ThreadPoolExecutor(max_workers=min(len(request_bodies), _MAX_CONCURRENT_EMBED_CONTENT_REQUESTS))
+    try:
+        return tuple(pool.map(send, request_bodies))
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
+async def _async_post_embed_content(
+    async_handler: AsyncHTTPHandler,
+    url: str,
+    headers: Mapping[str, str],
+    request_body: Mapping[str, object],
+    slots: asyncio.Semaphore,
+) -> object:
+    async with slots:
+        with _raise_status_errors_as_vertex_errors():
+            response: Final[httpx.Response] = await async_handler.post(
+                url=url, headers=headers, data=json.dumps(request_body)
+            )
+    return _embed_content_json(response)
+
+
+async def _async_post_embed_content_requests(
+    async_handler: AsyncHTTPHandler,
+    url: str,
+    headers: Mapping[str, str],
+    request_bodies: Sequence[Mapping[str, object]],
+) -> tuple[object, ...]:
+    slots: Final = asyncio.Semaphore(_MAX_CONCURRENT_EMBED_CONTENT_REQUESTS)
+    tasks: Final = tuple(
+        asyncio.ensure_future(_async_post_embed_content(async_handler, url, headers, request_body, slots))
+        for request_body in request_bodies
+    )
+    try:
+        return tuple(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        raise
 
 
 class GoogleBatchEmbeddings(VertexLLM):
@@ -174,7 +257,7 @@ class GoogleBatchEmbeddings(VertexLLM):
         vertex_credentials: VERTEX_CREDENTIALS_TYPES | None = None,
         aembedding: bool | None = False,
         timeout: float | httpx.Timeout | None = 300,
-        client=None,
+        client: HTTPHandler | None = None,
         extra_headers: dict | None = None,
         drop_params: bool = False,
     ) -> EmbeddingResponse:
@@ -252,50 +335,49 @@ class GoogleBatchEmbeddings(VertexLLM):
         audio_track_extraction: Final = not use_embed_content and audio_track_extraction_enabled(
             _OPTIONAL_PARAMS.validate_python(optional_params)
         )
-        request_data: VertexAIBatchEmbeddingsRequestBody | dict[str, object]
         flat_elements, has_file_refs = self._flatten_and_detect_file_refs(input)
         if use_embed_content:
-            resolved_files = {}
-            if api_key:
-                resolved_files = self._resolve_file_references(
-                    input=flat_elements, api_key=api_key, sync_handler=sync_handler
-                )
-            request_data = transform_openai_input_gemini_embed_content(
+            embedded_files: Final[Mapping[str, Mapping[str, str]]] = (
+                self._resolve_file_references(input=flat_elements, api_key=api_key, sync_handler=sync_handler)
+                if api_key
+                else {}
+            )
+            embed_content_requests: Final = transform_openai_input_gemini_embed_content_requests(
                 input=input,
                 model=model,
                 optional_params=optional_params,
-                resolved_files=resolved_files,
+                resolved_files=embedded_files,
                 drop_params=drop_params,
             )
-        else:
-            if has_file_refs and not api_key:
-                raise ValueError(
-                    "An API key is required to resolve Gemini file references (files/...). "
-                    "Pass api_key= or set GEMINI_API_KEY."
-                )
-            resolved_files = {}
-            if api_key and has_file_refs:
-                resolved_files = self._resolve_file_references(
-                    input=flat_elements, api_key=api_key, sync_handler=sync_handler
-                )
-            request_data = transform_openai_input_gemini_content(
+            _log_request(logging_obj, input, _logged_embed_content_requests(embed_content_requests), url, headers)
+            return process_embed_content_responses(
                 input=input,
+                model_response=model_response,
                 model=model,
-                optional_params=optional_params,
-                resolved_files=resolved_files,
-                drop_params=drop_params,
+                response_jsons=_post_embed_content_requests(sync_handler, url, headers, embed_content_requests),
+                resolved_files=embedded_files,
             )
 
-        ## LOGGING
-        logging_obj.pre_call(
+        if has_file_refs and not api_key:
+            raise ValueError(
+                "An API key is required to resolve Gemini file references (files/...). "
+                "Pass api_key= or set GEMINI_API_KEY."
+            )
+        resolved_files = {}
+        if api_key and has_file_refs:
+            resolved_files = self._resolve_file_references(
+                input=flat_elements, api_key=api_key, sync_handler=sync_handler
+            )
+        request_data: Final = transform_openai_input_gemini_content(
             input=input,
-            api_key="",
-            additional_args={
-                "complete_input_dict": request_data,
-                "api_base": url,
-                "headers": headers,
-            },
+            model=model,
+            optional_params=optional_params,
+            resolved_files=resolved_files,
+            drop_params=drop_params,
         )
+
+        ## LOGGING
+        _log_request(logging_obj, input, request_data, url, headers)
 
         with _raise_status_errors_as_vertex_errors():
             response: Final[httpx.Response] = sync_handler.post(
@@ -308,25 +390,15 @@ class GoogleBatchEmbeddings(VertexLLM):
             raise _vertex_error(_HTTPX_RESPONSE.validate_python(response))
 
         _json_response: Final = response.json()
-
-        if use_embed_content:
-            return process_embed_content_response(
-                input=input,
-                model_response=model_response,
-                model=model,
-                response_json=_DECODED_JSON.validate_python(_json_response),
-                resolved_files=resolved_files,
-            )
-        else:
-            _predictions: Final = VertexAIBatchEmbeddingsResponseObject(**_json_response)
-            return process_response(
-                model=model,
-                model_response=model_response,
-                _predictions=_predictions,
-                input=input,
-                resolved_files=resolved_files,
-                audio_track_extraction=audio_track_extraction,
-            )
+        _predictions: Final = VertexAIBatchEmbeddingsResponseObject(**_json_response)
+        return process_response(
+            model=model,
+            model_response=model_response,
+            _predictions=_predictions,
+            input=input,
+            resolved_files=resolved_files,
+            audio_track_extraction=audio_track_extraction,
+        )
 
     async def async_batch_embeddings(
         self,
@@ -367,48 +439,53 @@ class GoogleBatchEmbeddings(VertexLLM):
         )
         flat_elements, has_file_refs = self._flatten_and_detect_file_refs(input)
         if use_embed_content:
-            resolved_files = {}
-            if api_key:
-                resolved_files = await self._async_resolve_file_references(
+            embedded_files: Final[Mapping[str, Mapping[str, str]]] = (
+                await self._async_resolve_file_references(
                     input=flat_elements, api_key=api_key, async_handler=async_handler
                 )
-            data = transform_openai_input_gemini_embed_content(
+                if api_key
+                else {}
+            )
+            embed_content_requests: Final = transform_openai_input_gemini_embed_content_requests(
                 input=input,
                 model=model,
                 optional_params=optional_params or {},
-                resolved_files=resolved_files,
+                resolved_files=embedded_files,
                 drop_params=drop_params,
             )
-        else:
-            if has_file_refs and not api_key:
-                raise ValueError(
-                    "An API key is required to resolve Gemini file references (files/...). "
-                    "Pass api_key= or set GEMINI_API_KEY."
-                )
-            resolved_files = {}
-            if api_key and has_file_refs:
-                resolved_files = await self._async_resolve_file_references(
-                    input=flat_elements, api_key=api_key, async_handler=async_handler
-                )
-            data = transform_openai_input_gemini_content(
+            if logging_obj is not None:
+                _log_request(logging_obj, input, _logged_embed_content_requests(embed_content_requests), url, headers)
+            return process_embed_content_responses(
                 input=input,
+                model_response=model_response,
                 model=model,
-                optional_params=optional_params or {},
-                resolved_files=resolved_files,
-                drop_params=drop_params,
+                response_jsons=await _async_post_embed_content_requests(
+                    async_handler, url, headers, embed_content_requests
+                ),
+                resolved_files=embedded_files,
             )
+
+        if has_file_refs and not api_key:
+            raise ValueError(
+                "An API key is required to resolve Gemini file references (files/...). "
+                "Pass api_key= or set GEMINI_API_KEY."
+            )
+        resolved_files = {}
+        if api_key and has_file_refs:
+            resolved_files = await self._async_resolve_file_references(
+                input=flat_elements, api_key=api_key, async_handler=async_handler
+            )
+        data = transform_openai_input_gemini_content(
+            input=input,
+            model=model,
+            optional_params=optional_params or {},
+            resolved_files=resolved_files,
+            drop_params=drop_params,
+        )
 
         ## LOGGING
         if logging_obj is not None:
-            logging_obj.pre_call(
-                input=input,
-                api_key="",
-                additional_args={
-                    "complete_input_dict": data,
-                    "api_base": url,
-                    "headers": headers,
-                },
-            )
+            _log_request(logging_obj, input, data, url, headers)
 
         with _raise_status_errors_as_vertex_errors():
             response: Final[httpx.Response] = await async_handler.post(
@@ -420,22 +497,13 @@ class GoogleBatchEmbeddings(VertexLLM):
         if response.status_code != 200:
             raise _vertex_error(response)
 
-        if use_embed_content:
-            return process_embed_content_response(
-                input=input,
-                model_response=model_response,
-                model=model,
-                response_json=_DECODED_JSON.validate_python(response.json()),
-                resolved_files=resolved_files,
-            )
-        else:
-            _predictions_json: Final = _DECODED_JSON.validate_python(response.json())
-            _predictions: Final = dict(**keyword_arguments(_predictions_json, VertexAIBatchEmbeddingsResponseObject))
-            return process_response(
-                model=model,
-                model_response=model_response,
-                _predictions=_predictions,
-                input=input,
-                resolved_files=resolved_files,
-                audio_track_extraction=audio_track_extraction,
-            )
+        _predictions_json: Final = _DECODED_JSON.validate_python(response.json())
+        _predictions: Final = dict(**keyword_arguments(_predictions_json, VertexAIBatchEmbeddingsResponseObject))
+        return process_response(
+            model=model,
+            model_response=model_response,
+            _predictions=_predictions,
+            input=input,
+            resolved_files=resolved_files,
+            audio_track_extraction=audio_track_extraction,
+        )

@@ -29,6 +29,7 @@ from litellm.llms.vertex_ai.gemini_embeddings.batch_embed_content_transformation
     _is_multimodal_input,
     file_reference_name,
     process_embed_content_response,
+    process_embed_content_responses,
     process_response,
     transform_openai_input_gemini_content,
     transform_openai_input_gemini_embed_content,
@@ -1834,3 +1835,47 @@ class TestTextContentBlocks:
 
         assert short.prompt_tokens + long.prompt_tokens == 600
         assert short.prompt_tokens * 100 < long.prompt_tokens
+
+
+class TestProcessEmbedContentResponses:
+    MODEL: Final = "gemini-embedding-2"
+
+    def test_each_input_keeps_its_embedding_and_the_usage_is_the_sum_of_every_call(self) -> None:
+        text_response: Final = {
+            "embedding": {"values": [0.1, 0.2]},
+            "usageMetadata": {
+                "promptTokenCount": 3,
+                "totalTokenCount": 3,
+                "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 3}],
+            },
+        }
+        image_response: Final = {
+            "embedding": {"values": [0.3, 0.4]},
+            "usageMetadata": {
+                "promptTokenCount": 258,
+                "totalTokenCount": 258,
+                "promptTokensDetails": [{"modality": "IMAGE", "tokenCount": 258}],
+            },
+        }
+        inputs: Final = ["a red car", IMAGE_DATA_URI]
+        result: Final = process_embed_content_responses(
+            input=inputs,
+            model_response=EmbeddingResponse(),
+            model=self.MODEL,
+            response_jsons=[text_response, image_response],
+        )
+        alone: Final = [
+            process_embed_content_response(
+                input=item, model_response=EmbeddingResponse(), model=self.MODEL, response_json=response_json
+            ).usage
+            for item, response_json in zip(inputs, [text_response, image_response], strict=True)
+        ]
+
+        assert [(row["index"], row["embedding"]) for row in result.data] == [(0, [0.1, 0.2]), (1, [0.3, 0.4])]
+        assert result.item_usage == tuple(alone)
+        assert result.usage.prompt_tokens == sum(usage.prompt_tokens for usage in alone)
+        assert result.usage.prompt_tokens_details.text_tokens == alone[0].prompt_tokens_details.text_tokens
+        assert result.usage.prompt_tokens_details.image_tokens == alone[1].prompt_tokens_details.image_tokens
+        assert _prompt_cost(self.MODEL, result.usage) == pytest.approx(
+            sum(_prompt_cost(self.MODEL, usage) for usage in alone)
+        )
