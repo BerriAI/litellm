@@ -163,7 +163,7 @@ def _is_route_segment(custom_llm_provider: str, segment: str, model_after_segmen
 
 
 def _wildcard_served_models(
-    wildcard: str, custom_llm_provider: str, ranked_models: Sequence["RankedModel"], limit: int, previews_last: bool
+    wildcard: str, custom_llm_provider: str, ranked_models: Sequence["RankedModel"], limit: int, plain_ids_first: bool
 ) -> tuple[str, ...]:
     from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 
@@ -186,7 +186,8 @@ def _wildcard_served_models(
         (ranked for ranked in ranked_model_ids if model_regex.fullmatch(ranked[0])),
         key=lambda ranked: (
             ranked[1].is_past_deprecation_date,
-            previews_last and _PREVIEW_MODEL_ID.search(ranked[0]) is not None,
+            plain_ids_first and ranked[0].count("/"),
+            plain_ids_first and _PREVIEW_MODEL_ID.search(ranked[0]) is not None,
             ranked[1].route_rank,
             ranked[1].cost,
             ranked[0],
@@ -217,7 +218,7 @@ def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tup
                     custom_llm_provider,
                     ranked_models,
                     WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT,
-                    previews_last=False,
+                    plain_ids_first=False,
                 ),
                 *provider_probes,
             )
@@ -237,7 +238,7 @@ def wildcard_mode_health_check_models(wildcard: str, custom_llm_provider: str, h
             custom_llm_provider,
             rank_chat_models_from_llm_provider(custom_llm_provider, _WILDCARD_RESPONSES_PROBE_COST_MAP_MODES),
             WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT,
-            previews_last=False,
+            plain_ids_first=False,
         )
     cost_map_modes: Final = _WILDCARD_PROBE_COST_MAP_MODES.get(handler_mode, frozenset({handler_mode}))
     return _wildcard_served_models(
@@ -245,7 +246,7 @@ def wildcard_mode_health_check_models(wildcard: str, custom_llm_provider: str, h
         custom_llm_provider,
         rank_models_from_llm_provider(custom_llm_provider, cost_map_modes),
         WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT,
-        previews_last=True,
+        plain_ids_first=True,
     )
 
 

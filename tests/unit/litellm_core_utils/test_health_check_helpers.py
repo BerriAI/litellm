@@ -2495,6 +2495,27 @@ async def test_embedding_mode_wildcard_health_check_probes_a_released_model_befo
 
 
 @pytest.mark.asyncio
+async def test_embedding_mode_wildcard_health_check_probes_a_plain_model_id_before_cheaper_nested_price_rows(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "voyage",
+        {
+            "voyage/eu/voyage-fixture-lite": ("embedding", 1e-10),
+            "voyage/add-on/voyage-fixture-keyterms": ("embedding", 2e-10),
+            "voyage/voyage-fixture-lite": ("embedding", 1e-9),
+        },
+    )
+    upstream: Final = respx_mock.post("https://api.voyageai.com/v1/embeddings").mock(side_effect=_embedding)
+
+    response: Final = await ahealth_check({"model": "voyage/*", "api_key": "fake-key"}, mode="embedding")
+
+    assert "error" not in response, response
+    assert _sent_models(upstream) == ["voyage-fixture-lite"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["image_generation", "image_edit", "video_generation"])
 async def test_media_generation_mode_wildcard_health_check_keeps_the_chat_probe(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, mode: str
