@@ -52,6 +52,8 @@ DEFAULT_HOST: Final = CapabilityHost(
 def _key_limits(auth: UserAPIKeyAuth) -> Mapping[str, object]:
     return MappingProxyType(
         {
+            "key": auth.token,
+            "max_parallel_requests": auth.max_parallel_requests,
             "tpm_limit": auth.tpm_limit,
             "rpm_limit": auth.rpm_limit,
             "max_budget": auth.max_budget,
