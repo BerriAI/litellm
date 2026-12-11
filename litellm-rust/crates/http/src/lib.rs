@@ -20,6 +20,8 @@ pub mod transport;
 pub mod websocket;
 
 pub use client::Client;
+#[cfg(any(test, feature = "test-support"))]
+pub use client::install_crypto_provider_for_test;
 pub use config::{ClientIdentity, HttpClientConfig, Resolution, Verify};
 pub use error::{Error, TlsSource};
 pub use pool::{ClientVariant, HttpClientPool};

@@ -8,3 +8,4 @@ repository.workspace = true
 [dependencies]
 serde.workspace = true
 sqlx.workspace = true
+sqlx-core.workspace = true

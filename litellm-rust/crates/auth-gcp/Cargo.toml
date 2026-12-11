@@ -19,7 +19,7 @@ sha2.workspace = true
 tokio.workspace = true
 veil.workspace = true
 
-gcp_auth = "0.12.7"
+gcp_auth = { version = "0.12.7", default-features = false, features = ["aws-lc-rs"] }
 google-cloud-auth = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 

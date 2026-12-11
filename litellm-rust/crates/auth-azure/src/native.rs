@@ -703,4 +703,31 @@ mod tests {
             )
         );
     }
+
+    #[tokio::test]
+    async fn the_default_transport_opens_https_with_a_tls_handshake() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = url::Url::parse(&format!("https://{}/", listener.local_addr().unwrap())).unwrap();
+        let (first_byte, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut byte = [0u8; 1];
+                if std::io::Read::read_exact(&mut stream, &mut byte).is_ok() {
+                    let _ = first_byte.send(byte[0]);
+                }
+            }
+        });
+
+        let request = Request::new(url, azure_core::http::Method::Get);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            azure_core::http::new_http_client(None).execute_request(&request),
+        )
+        .await;
+
+        assert_eq!(
+            received.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(0x16)
+        );
+    }
 }

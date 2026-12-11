@@ -4,6 +4,8 @@ For diagnostic tracing changes, follow [.agents/skills/rust-tracing/SKILL.md](.a
 
 For string-valued enums and their Serde conversions, follow [.agents/skills/rust-string-enums/SKILL.md](.agents/skills/rust-string-enums/SKILL.md)
 
+The process-wide rustls `CryptoProvider` (aws-lc-rs, or its FIPS provider when the bridge is built with `--features fips`) is installed once by the host: python-bridge does it in its module init before it builds any rustls config. Library crates never install it and never pick ring, so no build links ring. Without an installed default the first rustls config a library builds, such as a reqwest client without a preconfigured TLS config, panics
+
 For fieldless enums, derive `strum::VariantArray` and use `VARIANTS` instead of a hand-listed `ALL` array. Derive Strum string conversions instead of hand-written variant-to-string matches
 
 Use the derived conversions directly (`<&'static str>::from(x)` / `.into()`, `str::parse`) with no `as_str`/`parse` wrapper that only delegates, and spell each variant with explicit `#[strum(serialize = "...")]` instead of `serialize_all`

@@ -38,6 +38,7 @@ fn describe(error: reqwest::Error) -> String {
 mod tests {
     #[tokio::test]
     async fn transport_errors_remove_urls_and_keep_dispatch_context() {
+        crate::client::install_crypto_provider_for_test();
         let error = reqwest::Client::builder()
             .no_proxy()
             .build()
@@ -64,6 +65,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
         drop(listener);
+        crate::client::install_crypto_provider_for_test();
         let error = reqwest::Client::builder()
             .no_proxy()
             .build()
@@ -85,6 +87,7 @@ mod tests {
             .await
             .expect("bind");
         let address = listener.local_addr().expect("address");
+        crate::client::install_crypto_provider_for_test();
         let request = reqwest::Client::builder()
             .no_proxy()
             .build()

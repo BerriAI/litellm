@@ -160,6 +160,7 @@ mod tests {
         #[case] auth: bool,
         #[case] trace: bool,
     ) {
+        crate::client::install_crypto_provider_for_test();
         let request = with_headers(
             reqwest::Client::new().get("https://example.com"),
             &[
@@ -182,6 +183,7 @@ mod tests {
 
     #[test]
     fn multipart_policy_leaves_content_headers_to_reqwest() {
+        crate::client::install_crypto_provider_for_test();
         let request = with_headers(
             reqwest::Client::new()
                 .post("https://example.com")

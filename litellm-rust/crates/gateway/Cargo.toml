@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+fips = ["rustls/fips", "litellm-http/fips"]
+
 [dependencies]
+rustls.workspace = true
 axum.workspace = true
 envy = "0.4.2"
 http-body-util = "0.1"

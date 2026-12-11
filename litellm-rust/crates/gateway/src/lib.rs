@@ -70,6 +70,22 @@ pub fn build_inference(config: &Config) -> Result<Arc<Gateway>, Error> {
     )?))
 }
 
+pub fn install_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = process_crypto_provider().install_default();
+    }
+}
+
+#[cfg(feature = "fips")]
+fn process_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::default_fips_provider()
+}
+
+#[cfg(not(feature = "fips"))]
+fn process_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 pub async fn build_mcp(
     config: &Config,
     secrets: Arc<dyn litellm_secrets::source::SecretSource>,

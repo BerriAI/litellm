@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+fips = ["rustls/fips"]
 test-support = []
 mcp = ["dep:rmcp", "dep:reqwest-mcp"]
 

@@ -26,7 +26,7 @@ fn build_tls_config() -> Result<ClientConfig, Box<tokio_tungstenite::tungstenite
             )),
         )));
     }
-    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    ClientConfig::builder_with_provider(Arc::new(crate::tls::base_provider()))
         .with_safe_default_protocol_versions()
         .map(|builder| builder.with_root_certificates(store).with_no_client_auth())
         .map_err(|error| {

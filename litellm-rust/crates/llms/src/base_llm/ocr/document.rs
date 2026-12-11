@@ -185,6 +185,7 @@ mod tests {
             reqwest::header::AUTHORIZATION,
             reqwest::header::HeaderValue::from_static("Bearer provider-secret"),
         );
+        litellm_http::install_crypto_provider_for_test();
         #[expect(
             clippy::disallowed_methods,
             clippy::disallowed_types,

@@ -36,6 +36,7 @@ async fn drive(
     let cache = std::env::var("TESTKIT_CACHE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir().join("litellm-testkit-cache"));
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let installer = Installer::new(HttpFetch::from_env(), cache, Target::host().unwrap());
     let installed = installer
         .install(agent, &Version::parse(&required(version_var)).unwrap())

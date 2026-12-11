@@ -23,6 +23,7 @@ zip.workspace = true
 [dev-dependencies]
 flate2.workspace = true
 rstest.workspace = true
+rustls.workspace = true
 sha2.workspace = true
 tar.workspace = true
 target-lexicon.workspace = true
