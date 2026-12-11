@@ -66273,7 +66273,8 @@
           "summary": "Start Skill Scan",
           "tags": [
             "skill_hub"
-          ]
+          ],
+          "x-litellm-route-category": "runs_caller_input"
         }
       },
       "/skill-hub/submissions/{submission_id}/upload": {

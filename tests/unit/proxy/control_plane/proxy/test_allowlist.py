@@ -223,6 +223,7 @@ def test_management_routes_the_dataplane_serves_are_allowed(method: str, path: s
         ("POST", "/auto_router/test_routing", "run models, guardrails or code"),
         ("POST", "/guardrails/test_custom_code", "run models, guardrails or code"),
         ("POST", "/cost/predict-cache", "run models, guardrails or code"),
+        ("POST", "/skill-hub/submissions/sample/scan", "run models, guardrails or code"),
         ("POST", "/guardrails/apply_guardrail", "run models, guardrails or code"),
         ("GET", "/scim/v2/Users", "SCIM"),
         ("GET", "/lens/login", "Lens"),
