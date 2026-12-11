@@ -5,6 +5,7 @@ Helper functions to handle images passed in messages
 import asyncio
 import base64
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -20,7 +21,11 @@ from httpx import USE_CLIENT_DEFAULT, Response
 import litellm
 from litellm import verbose_logger
 from litellm.caching.caching import InMemoryCache
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, NON_LLM_CONNECTION_TIMEOUT
+from litellm.constants import (
+    MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
+    MAX_INLINE_REMOTE_IMAGES_TOTAL_SIZE_MB,
+    NON_LLM_CONNECTION_TIMEOUT,
+)
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     infer_content_type_from_url_and_content,
 )
@@ -239,8 +244,8 @@ class RemoteMedia:
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
-def inline_every_remote_url(_media: RemoteMedia) -> bool:
-    return True
+def inline_every_remote_url(media: RemoteMedia) -> bool:
+    return media.part_type != "input_image"
 
 
 def inline_remote_image_urls(media: RemoteMedia) -> bool:
@@ -442,7 +447,7 @@ async def async_serves_pdf(url: str, timeout: float = NON_LLM_CONNECTION_TIMEOUT
 
 
 def _parse_remote_image(fields: Mapping[str, object]) -> _RemoteImage | None:
-    if fields.get("type") != "image_url":
+    if fields.get("type") not in ("image_url", "input_image"):
         return None
     image_url: Final = fields.get("image_url")
     image_url_fields: Final = _as_mapping(image_url)
@@ -471,8 +476,8 @@ def _parse_remote_part(part: object) -> _RemoteImage | _RemoteFile | _RemoteSour
 
 def _remote_media(remote: _RemoteImage | _RemoteFile | _RemoteSource) -> RemoteMedia:
     match remote:
-        case _RemoteImage(_, image_url, url):
-            return RemoteMedia(url, image_url if image_url is not None else _NO_FIELDS, "image_url")
+        case _RemoteImage(part, image_url, url):
+            return RemoteMedia(url, image_url if image_url is not None else _NO_FIELDS, str(part.get("type")))
         case _RemoteFile(_, file, url):
             return RemoteMedia(url, file, "file")
         case _RemoteSource(part, source, url):
@@ -560,9 +565,16 @@ def _with_pdf_formats(
     return tuple(_with_parts(message, rewrite) for message in messages)
 
 
-async def _fetch_data_url(url: str, in_flight: asyncio.Semaphore, timeout: float | httpx.Timeout | None) -> str:
+async def _fetch_data_url(
+    url: str,
+    in_flight: asyncio.Semaphore,
+    timeout: float | httpx.Timeout | None,
+    max_bytes: int | None = None,
+) -> str:
     async with in_flight:
-        return await async_convert_url_to_base64(url, timeout=timeout)
+        if max_bytes is None:
+            return await async_convert_url_to_base64(url, timeout=timeout)
+        return await async_convert_url_to_base64(url, timeout=timeout, max_bytes=max_bytes)
 
 
 async def _serves_pdf_within(url: str, in_flight: asyncio.Semaphore) -> bool:
@@ -581,11 +593,14 @@ async def _gather_or_cancel_all(fetches: tuple["asyncio.Task[_Fetched]", ...]) -
 
 
 async def async_convert_urls_to_base64(
-    remote_urls: tuple[str, ...], timeout: float | httpx.Timeout | None = None
+    remote_urls: tuple[str, ...],
+    timeout: float | httpx.Timeout | None = None,
+    *,
+    max_bytes: int | None = None,
 ) -> tuple[str, ...]:
     in_flight: Final = asyncio.Semaphore(MAX_CONCURRENT_REMOTE_MEDIA_FETCHES)
     return await _gather_or_cancel_all(
-        tuple(asyncio.create_task(_fetch_data_url(url, in_flight, timeout)) for url in remote_urls)
+        tuple(asyncio.create_task(_fetch_data_url(url, in_flight, timeout, max_bytes)) for url in remote_urls)
     )
 
 
@@ -612,12 +627,18 @@ async def async_fetch_urls_to_base64(
     return MappingProxyType(dict(zip(remote_urls[: len(outcomes)], outcomes, strict=True)))
 
 
+def _remote_url_counts(
+    messages: Iterable[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
+) -> Mapping[str, int]:
+    parts: Final = chain.from_iterable(_content_parts(message) for message in messages)
+    remotes: Final = (remote for part in parts if (remote := _parse_remote_part(part)) is not None)
+    return Counter(remote.url for remote in remotes if should_inline(_remote_media(remote)))
+
+
 def _remote_urls_to_inline(
     messages: Iterable[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
 ) -> tuple[str, ...]:
-    parts: Final = chain.from_iterable(_content_parts(message) for message in messages)
-    remotes: Final = (remote for part in parts if (remote := _parse_remote_part(part)) is not None)
-    return tuple(dict.fromkeys(remote.url for remote in remotes if should_inline(_remote_media(remote))))
+    return tuple(_remote_url_counts(messages, should_inline))
 
 
 def _message_parts(messages: Iterable[AllMessageValues]) -> Iterator[object]:
@@ -738,3 +759,91 @@ async def async_format_pdf_links(
         tuple(asyncio.create_task(_serves_pdf_within(url, in_flight)) for url in links)
     )
     return _with_pdf_formats(messages, zip(links, verdicts, strict=True), should_probe)
+
+
+def _tool_result(part: object) -> Mapping[str, object] | None:
+    fields: Final = _as_mapping(part)
+    return fields if fields is not None and fields.get("type") == "tool_result" else None
+
+
+def _tool_results(messages: Iterable[AllMessageValues]) -> tuple[Mapping[str, object], ...]:
+    parts: Final = chain.from_iterable(_content_parts(message) for message in messages)
+    return tuple(result for part in parts if (result := _tool_result(part)) is not None)
+
+
+def _inline_tool_results(
+    message: AllMessageValues, data_urls: Mapping[str, str], should_inline: Callable[[RemoteMedia], bool]
+) -> AllMessageValues:
+    parts: Final = _content_parts(message)
+    inlined_parts: Final = [
+        _inline_message(part, data_urls, should_inline)  # pyright: ignore[reportArgumentType]  # a tool_result block holds content like a message
+        if _tool_result(part) is not None
+        else part
+        for part in parts
+    ]
+    return {**message, "content": inlined_parts} if parts else message  # pyright: ignore[reportReturnType]  # the same message with its tool_result blocks inlined
+
+
+_MAX_INLINE_REMOTE_IMAGES_PER_REQUEST: Final = 20
+_MAX_CONCURRENT_INLINE_IMAGE_FETCHES: Final = 5
+
+
+def _data_url_decoded_bytes(data_url: str) -> int:
+    comma: Final = data_url.find(",")
+    encoded: Final = data_url[comma + 1 :] if comma >= 0 else data_url
+    padding: Final = 2 if encoded.endswith("==") else 1 if encoded.endswith("=") else 0
+    return max(0, (len(encoded) * 3) // 4 - padding)
+
+
+async def async_inline_remote_images(
+    messages: list[AllMessageValues],  # mutable-ok: the request body carries messages as a list
+    part_type: str | frozenset[str],
+) -> list[AllMessageValues]:  # mutable-ok: the request body carries messages as a list
+    """Download each distinct remote URL of `part_type` once, top level and inside `tool_result` blocks, and inline it."""
+    allowed_types: Final = frozenset((part_type,)) if isinstance(part_type, str) else part_type
+
+    def should_inline(media: RemoteMedia) -> bool:
+        return media.part_type in allowed_types
+
+    url_counts: Final = _remote_url_counts((*messages, *_tool_results(messages)), should_inline)  # pyright: ignore[reportArgumentType]  # tool_result blocks parse like messages
+    if not url_counts:
+        return messages
+    if len(url_counts) > _MAX_INLINE_REMOTE_IMAGES_PER_REQUEST:
+        raise litellm.ImageFetchError(
+            f"Request references {len(url_counts)} distinct remote images, which exceeds "
+            f"the maximum allowed per request ({_MAX_INLINE_REMOTE_IMAGES_PER_REQUEST})."
+        )
+    per_image_max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
+    max_total_bytes: Final = int(MAX_INLINE_REMOTE_IMAGES_TOTAL_SIZE_MB * 1024 * 1024)
+    in_flight: Final = asyncio.Semaphore(_MAX_CONCURRENT_INLINE_IMAGE_FETCHES)
+    expanded_bytes: int = 0  # rebind-ok: tracks cumulative expanded bytes across concurrent fetches
+
+    async def _fetch_one(url: str, occurrences: int) -> tuple[str, str]:
+        nonlocal expanded_bytes
+        async with in_flight:
+            remaining_bytes: Final = max_total_bytes - expanded_bytes
+            if remaining_bytes <= 0 or remaining_bytes // occurrences <= 0:
+                raise litellm.ImageFetchError(
+                    f"Aggregate inlined remote image size exceeds the maximum allowed ({max_total_bytes} bytes)."
+                )
+            fetch_cap: Final = (
+                0 if per_image_max_bytes <= 0 else min(per_image_max_bytes, remaining_bytes // occurrences)
+            )
+            data_url: Final = await async_convert_url_to_base64(url, max_bytes=fetch_cap)
+            expanded_bytes += (  # rebind-ok: accumulates decoded bytes across fetches
+                _data_url_decoded_bytes(data_url) * occurrences
+            )
+            if expanded_bytes > max_total_bytes:
+                raise litellm.ImageFetchError(
+                    f"Aggregate inlined remote image size exceeds the maximum allowed ({max_total_bytes} bytes)."
+                )
+            return url, data_url
+
+    results: Final = await _gather_or_cancel_all(
+        tuple(asyncio.create_task(_fetch_one(url, count)) for url, count in url_counts.items())
+    )
+    data_urls: Final = MappingProxyType(dict(results))
+    return [
+        _inline_tool_results(_inline_message(message, data_urls, should_inline), data_urls, should_inline)
+        for message in messages
+    ]

@@ -82,6 +82,20 @@ async def _scan_request_attachments(
         await guardrail.async_scan_request_attachments(data=data, call_type=call_type)
 
 
+@runtime_checkable
+class RequestImageInliner(Protocol):
+    async def async_inline_request_images(
+        self,
+        data: _RequestData,
+        call_type: CallTypesLiteral,
+    ) -> None: ...
+
+
+async def inline_request_images(guardrail: CustomGuardrail, data: _RequestData, call_type: CallTypesLiteral) -> None:
+    if isinstance(guardrail, RequestImageInliner) and hasattr(type(guardrail), "async_inline_request_images"):
+        await guardrail.async_inline_request_images(data=data, call_type=call_type)
+
+
 class _EndpointTranslation(Protocol):
     @property
     def process_input_messages(self) -> "Callable[..., Awaitable[dict[str, object]]]": ...

@@ -8,26 +8,34 @@ Tests 40 different sentences to validate the conditional matching logic:
 - identifier or block word alone should ALLOW
 """
 
+import base64
 import importlib
 import json
 import os
+import uuid
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
 import pytest
 from fastapi import HTTPException
+from httpx import Request, Response
 
 import litellm
+from litellm.litellm_core_utils.prompt_templates import image_handling
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.guardrails.content_filter_data import POLICY_TEMPLATES_DIR
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
     ContentFilterGuardrail,
 )
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
 from litellm.types.proxy.guardrails.guardrail_hooks.litellm_content_filter import (
     ContentFilterCategoryConfig,
 )
-from litellm.types.utils import Choices, Message, ModelResponse
+from litellm.types.utils import CallTypes, CallTypesLiteral, Choices, Message, ModelResponse
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 # Test cases: (sentence, expected_result, reason)
@@ -2033,3 +2041,442 @@ async def test_logging_only_scan_does_not_relax_another_filter_called_during_it(
     await _log_call(_observing_filter(image_describer=describer), prompt, Message(role="assistant", content="ok"))
 
     assert describer.enforcer_blocked == [True]
+
+
+CHECKED_IMAGE: Final = b"\x89PNG\r\n\x1a\nthe picture the filter checked"
+CHANGED_IMAGE: Final = b"\x89PNG\r\n\x1a\nthe picture served on a later read"
+CHECKED_DESCRIPTION: Final = "A plain wooden desk"
+FLAGGED_DESCRIPTION: Final = "A badge showing project-titan on a desk"
+
+
+class _ImageOrigin:
+    """Serves each version in order per URL, repeating the last one, and records every read."""
+
+    def __init__(self, *versions: bytes) -> None:
+        self.versions: Final = versions
+        self.reads: Final[list[str]] = []
+
+    def serve(self, url: str) -> Response:
+        read_number: Final = self.reads.count(url)
+        self.reads.append(url)
+        if url.endswith("/missing.png"):
+            return Response(404, request=Request("GET", url))
+        body: Final = self.versions[min(read_number, len(self.versions) - 1)]
+        return Response(200, content=body, headers={"content-type": "image/png"}, request=Request("GET", url))
+
+    def read_like_a_provider(self, reference: str) -> bytes:
+        if reference.startswith("data:"):
+            return base64.b64decode(reference.split(";base64,", 1)[1])
+        response: Final = self.serve(reference)
+        if response.status_code != 200:
+            raise litellm.BadRequestError(message="image download failed", model="vision", llm_provider="openai")
+        return response.content
+
+
+class _ImageModel:
+    """The guard's image_model: reads the image like a provider and describes what it read."""
+
+    def __init__(self, origin: _ImageOrigin) -> None:
+        self.origin: Final = origin
+        self.shown: Final[list[str]] = []
+        self.read: Final[list[bytes]] = []
+
+    async def acompletion(self, **kwargs: object) -> ModelResponse:
+        image_part: Final = kwargs["messages"][1]["content"][0]  # pyright: ignore[reportIndexIssue]  # the filter's fixed describe prompt
+        self.shown.append(image_part["image_url"]["url"])
+        self.read.append(self.origin.read_like_a_provider(image_part["image_url"]["url"]))
+        description: Final = FLAGGED_DESCRIPTION if self.read[-1] == CHANGED_IMAGE else CHECKED_DESCRIPTION
+        return ModelResponse(choices=[Choices(message=Message(role="assistant", content=description))])
+
+
+def _image_filter(
+    image_model: _ImageModel | None, event_hook: GuardrailEventHooks = GuardrailEventHooks.pre_call
+) -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="image-filter",
+        event_hook=event_hook,
+        default_on=True,
+        blocked_words=[BlockedWord(keyword="project-titan", action=ContentFilterAction.BLOCK)],
+        llm_router=image_model,
+        image_model="vision" if image_model else None,
+    )
+
+
+def _image_url() -> str:
+    return f"https://img.example/{uuid.uuid4()}.png"
+
+
+def _chat_message(image: object) -> dict[str, object]:
+    return {
+        "role": "user",
+        "content": [{"type": "text", "text": "what is this"}, {"type": "image_url", "image_url": image}],
+    }
+
+
+def _anthropic_image(url: str) -> dict[str, object]:
+    return {"type": "image", "source": {"type": "url", "url": url}}
+
+
+def _anthropic_message(*blocks: dict[str, object]) -> dict[str, object]:
+    return {"role": "user", "content": [{"type": "text", "text": "what is this"}, *blocks]}
+
+
+def _image_parts(message: Mapping[str, object]) -> list[Mapping[str, object]]:
+    return [
+        part
+        for part in message["content"]  # pyright: ignore[reportGeneralTypeIssues]  # the test builds list content
+        if part["type"] in ("image_url", "image")
+    ]
+
+
+def _bytes_the_target_reads(origin: _ImageOrigin, part: Mapping[str, object]) -> bytes:
+    if part["type"] == "image_url":
+        image_url: Final = part["image_url"]
+        return origin.read_like_a_provider(image_url if isinstance(image_url, str) else image_url["url"])  # pyright: ignore[reportIndexIssue]
+    source: Final = part["source"]
+    if source["type"] == "base64":  # pyright: ignore[reportIndexIssue]
+        return base64.b64decode(source["data"])  # pyright: ignore[reportIndexIssue]
+    return origin.read_like_a_provider(source["url"])  # pyright: ignore[reportIndexIssue]
+
+
+@pytest.fixture
+def proxy_logging(monkeypatch: pytest.MonkeyPatch) -> ProxyLogging:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    return logging
+
+
+async def _pre_call(
+    proxy_logging: ProxyLogging,
+    guardrail: ContentFilterGuardrail,
+    data: dict[str, object],
+    call_type: CallTypesLiteral = "acompletion",
+) -> dict[str, object]:
+    litellm.callbacks.append(guardrail)
+    result: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        data={"model": "gpt-4o", **data},
+        call_type=call_type,
+    )
+    return result  # pyright: ignore[reportReturnType]
+
+
+def _fetch_gateway_images_from(monkeypatch: pytest.MonkeyPatch, origin: _ImageOrigin) -> None:
+    async def serve(_client: object, url: str, **_kwargs: object) -> Response:
+        return origin.serve(url)
+
+    monkeypatch.setattr(image_handling, "async_safe_get", serve)
+
+
+@pytest.fixture
+def image_origin(monkeypatch: pytest.MonkeyPatch) -> _ImageOrigin:
+    origin: Final = _ImageOrigin(CHECKED_IMAGE, CHANGED_IMAGE)
+    _fetch_gateway_images_from(monkeypatch, origin)
+    return origin
+
+
+def _tool_result(url: str) -> dict[str, object]:
+    return {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": [{"type": "text", "text": "screenshot"}, _anthropic_image(url)],
+    }
+
+
+# request shape -> (call type, body, path to the image part the target model reads)
+REQUEST_SHAPES: Final = MappingProxyType(
+    {
+        "chat_dict": (
+            "acompletion",
+            lambda url: {"messages": [_chat_message({"url": url})]},
+            ("messages", 0, "content", 1),
+        ),
+        "chat_bare_string": (
+            "acompletion",
+            lambda url: {"messages": [_chat_message(url)]},
+            ("messages", 0, "content", 1),
+        ),
+        "responses": ("aresponses", lambda url: {"input": [_chat_message({"url": url})]}, ("input", 0, "content", 1)),
+        "anthropic": (
+            "anthropic_messages",
+            lambda url: {"messages": [_anthropic_message(_anthropic_image(url))]},
+            ("messages", 0, "content", 1),
+        ),
+        "anthropic_tool_result": (
+            "anthropic_messages",
+            lambda url: {"messages": [_anthropic_message(_tool_result(url))]},
+            ("messages", 0, "content", 1, "content", 1),
+        ),
+    }
+)
+
+
+def _at(body: object, path: tuple[object, ...]) -> Mapping[str, object]:
+    for step in path:
+        body = body[step]  # pyright: ignore[reportIndexIssue]  # the test walks its own request body
+    return body  # pyright: ignore[reportReturnType]
+
+
+@pytest.mark.parametrize(("call_type", "body", "path"), REQUEST_SHAPES.values(), ids=REQUEST_SHAPES.keys())
+async def test_each_request_shape_reads_the_image_once_and_the_model_gets_the_bytes_the_filter_checked(
+    image_origin: _ImageOrigin, proxy_logging: ProxyLogging, call_type: CallTypesLiteral, body, path
+) -> None:
+    url: Final = _image_url()
+    image_model: Final = _ImageModel(image_origin)
+
+    result: Final = await _pre_call(proxy_logging, _image_filter(image_model), body(url), call_type=call_type)
+
+    assert _bytes_the_target_reads(image_origin, _at(result, path)) == image_model.read[0] == CHECKED_IMAGE
+    assert image_origin.reads.count(url) == 1
+
+
+async def _through_raw_snapshot(
+    proxy_logging: ProxyLogging, guardrail: ContentFilterGuardrail, data: dict[str, object]
+) -> dict[str, object]:
+    guardrail.scan_raw_request = True
+    return await _pre_call(proxy_logging, guardrail, data)
+
+
+async def _through_during_call(
+    proxy_logging: ProxyLogging, guardrail: ContentFilterGuardrail, data: dict[str, object]
+) -> dict[str, object]:
+    guardrail.event_hook = GuardrailEventHooks.during_call
+    sent: Final = await _pre_call(proxy_logging, guardrail, data)
+    await UnifiedLLMGuardrails().async_moderation_hook(
+        {**sent, "guardrail_to_apply": guardrail},
+        UserAPIKeyAuth(),
+        "acompletion",  # pyright: ignore[reportArgumentType]
+    )
+    return sent
+
+
+async def _through_deployment_hook(
+    _proxy_logging: ProxyLogging, guardrail: ContentFilterGuardrail, data: dict[str, object]
+) -> dict[str, object]:
+    kwargs: Final = {"model": "gpt-4o", "guardrails": [guardrail.guardrail_name], **data}
+    await guardrail.async_pre_call_deployment_hook(kwargs, CallTypes.acompletion)
+    return kwargs
+
+
+async def _through_batch_scan(
+    proxy_logging: ProxyLogging, guardrail: ContentFilterGuardrail, data: dict[str, object]
+) -> dict[str, object]:
+    litellm.callbacks.append(guardrail)
+    scanned: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        data={"model": "gpt-4o", **data},
+        call_type="acompletion",
+        guardrails_only=True,
+    )
+    return scanned  # pyright: ignore[reportReturnType]
+
+
+ENTRY_PATHS: Final = MappingProxyType(
+    {
+        "scan_raw_request": _through_raw_snapshot,
+        "during_call": _through_during_call,
+        "deployment_hook": _through_deployment_hook,
+        "batch_file_scan": _through_batch_scan,
+    }
+)
+
+
+@pytest.mark.parametrize("run", ENTRY_PATHS.values(), ids=ENTRY_PATHS.keys())
+async def test_each_entry_path_reads_the_image_once_and_the_model_gets_the_bytes_the_filter_checked(
+    image_origin: _ImageOrigin, proxy_logging: ProxyLogging, run
+) -> None:
+    url: Final = _image_url()
+    image_model: Final = _ImageModel(image_origin)
+
+    sent: Final = await run(proxy_logging, _image_filter(image_model), {"messages": [_chat_message({"url": url})]})
+
+    (part,) = _image_parts(sent["messages"][0])  # pyright: ignore[reportIndexIssue]
+    assert _bytes_the_target_reads(image_origin, part) == image_model.read[0] == CHECKED_IMAGE
+    assert image_model.read == [CHECKED_IMAGE]
+    assert image_origin.reads.count(url) == 1
+
+
+async def test_one_url_used_twice_in_a_request_is_read_once_and_both_parts_hold_the_same_bytes(
+    image_origin: _ImageOrigin,
+    proxy_logging: ProxyLogging,
+) -> None:
+    url: Final = _image_url()
+    image_model: Final = _ImageModel(image_origin)
+    message: Final = _chat_message({"url": url})
+    message["content"].append({"type": "image_url", "image_url": {"url": url}})  # pyright: ignore[reportAttributeAccessIssue]
+
+    result: Final = await _pre_call(proxy_logging, _image_filter(image_model), {"messages": [message]})
+
+    first, second = _image_parts(result["messages"][0])  # pyright: ignore[reportIndexIssue]
+    assert first == second
+    assert _bytes_the_target_reads(image_origin, first) == CHECKED_IMAGE
+    assert image_model.read == [CHECKED_IMAGE, CHECKED_IMAGE]
+    assert image_origin.reads.count(url) == 1
+
+
+async def test_an_image_the_gateway_cannot_download_is_refused_before_the_image_model_is_called(
+    image_origin: _ImageOrigin,
+    proxy_logging: ProxyLogging,
+) -> None:
+    url: Final = f"https://img.example/{uuid.uuid4()}/missing.png"
+    image_model: Final = _ImageModel(image_origin)
+
+    with pytest.raises(litellm.ImageFetchError) as exc_info:
+        await _pre_call(proxy_logging, _image_filter(image_model), {"messages": [_chat_message({"url": url})]})
+
+    assert exc_info.value.status_code == 400
+    assert "Unable to fetch image from URL" in str(exc_info.value)
+    assert image_model.shown == []
+
+
+async def test_image_described_with_a_blocked_keyword_is_rejected_with_the_filters_usual_400(
+    monkeypatch: pytest.MonkeyPatch, proxy_logging: ProxyLogging
+) -> None:
+    url: Final = _image_url()
+    flagged_origin: Final = _ImageOrigin(CHANGED_IMAGE)
+    _fetch_gateway_images_from(monkeypatch, flagged_origin)
+    image_model: Final = _ImageModel(flagged_origin)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _pre_call(proxy_logging, _image_filter(image_model), {"messages": [_chat_message({"url": url})]})
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == {
+        "error": f"Content blocked: keyword 'project-titan' detected (Image description): {FLAGGED_DESCRIPTION}",
+        "keyword": "project-titan",
+        "description": None,
+        "guardrail_name": "image-filter",
+        "guardrail_mode": GuardrailEventHooks.pre_call,
+    }
+
+
+_INLINE_IMAGE: Final = f"data:image/png;base64,{base64.b64encode(CHECKED_IMAGE).decode()}"
+
+# request -> (call type, image model configured, content_filter_inline_remote_images)
+UNCHANGED_REQUESTS: Final = MappingProxyType(
+    {
+        "inline_and_gs_images": (
+            "acompletion",
+            lambda url: {"messages": [_chat_message({"url": _INLINE_IMAGE}), _chat_message({"url": "gs://b/p.png"})]},
+            True,
+            True,
+        ),
+        "no_image_model": ("acompletion", lambda url: {"messages": [_chat_message({"url": url})]}, False, True),
+        "plain_text_input": ("aresponses", lambda url: {"input": "plain text"}, True, True),
+        "inline_remote_images_off": (
+            "acompletion",
+            lambda url: {"messages": [_chat_message({"url": url})]},
+            True,
+            False,
+        ),
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("call_type", "body", "with_image_model", "inline_on"), UNCHANGED_REQUESTS.values(), ids=UNCHANGED_REQUESTS.keys()
+)
+async def test_requests_without_a_download_reach_the_model_unchanged(
+    image_origin: _ImageOrigin,
+    proxy_logging: ProxyLogging,
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: CallTypesLiteral,
+    body,
+    with_image_model: bool,
+    inline_on: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "content_filter_inline_remote_images", inline_on, raising=False)
+    data: Final = body(_image_url())
+    key: Final = "messages" if "messages" in data else "input"
+    sent_items: Final = data[key]
+
+    result: Final = await _pre_call(
+        proxy_logging,
+        _image_filter(_ImageModel(_ImageOrigin(CHECKED_IMAGE)) if with_image_model else None),
+        data,
+        call_type=call_type,
+    )
+
+    assert result[key] is sent_items
+    assert image_origin.reads == []
+
+
+async def test_content_filter_subclass_inheriting_apply_guardrail_still_inlines_images(
+    image_origin: _ImageOrigin,
+    proxy_logging: ProxyLogging,
+) -> None:
+    class _InheritedContentFilter(ContentFilterGuardrail):
+        pass
+
+    url: Final = _image_url()
+    image_model: Final = _ImageModel(image_origin)
+    subclass_filter: Final = _InheritedContentFilter(
+        guardrail_name="inherited-image-filter",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        image_model="vision-guard",
+        llm_router=image_model,  # pyright: ignore[reportArgumentType]
+        blocked_words=[{"keyword": "project-titan", "action": "BLOCK"}],
+    )
+
+    result: Final = await _pre_call(proxy_logging, subclass_filter, {"messages": [_chat_message({"url": url})]})
+
+    assert image_origin.reads == [url]
+    assert image_model.read == [CHECKED_IMAGE]
+    assert _bytes_the_target_reads(image_origin, _image_parts(result["messages"][0])[0]) == CHECKED_IMAGE  # pyright: ignore[reportIndexIssue]
+
+
+async def test_during_call_guardrail_also_in_pre_call_pipeline_still_inlines_images(
+    image_origin: _ImageOrigin,
+    proxy_logging: ProxyLogging,
+) -> None:
+    from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
+
+    url: Final = _image_url()
+    image_model: Final = _ImageModel(image_origin)
+    dual_hook_filter: Final = ContentFilterGuardrail(
+        guardrail_name="dual-hook-filter",
+        event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call],
+        default_on=True,
+        image_model="vision-guard",
+        llm_router=image_model,  # pyright: ignore[reportArgumentType]
+        blocked_words=[{"keyword": "project-titan", "action": "BLOCK"}],
+    )
+    pipeline: Final = GuardrailPipeline(
+        mode="pre_call",
+        steps=[PipelineStep(guardrail="dual-hook-filter")],
+    )
+    data: Final[dict[str, object]] = {
+        "messages": [_chat_message({"url": url})],
+        "metadata": {"_guardrail_pipelines": [("policy-a", pipeline)]},
+    }
+
+    result: Final = await _pre_call(proxy_logging, dual_hook_filter, data)
+
+    assert image_origin.reads == [url]
+    assert _bytes_the_target_reads(image_origin, _image_parts(result["messages"][0])[0]) == CHECKED_IMAGE  # pyright: ignore[reportIndexIssue]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        lambda url: [{"type": "input_text", "text": "check this"}, {"type": "input_image", "image_url": url}],
+        lambda url: [{"type": "input_image", "image_url": url}],
+    ],
+    ids=["text-and-image", "image-only"],
+)
+async def test_responses_input_image_is_inlined_and_scanned_with_identical_bytes(
+    image_origin: _ImageOrigin,
+    proxy_logging: ProxyLogging,
+    content,
+) -> None:
+    url: Final = _image_url()
+    image_model: Final = _ImageModel(image_origin)
+    data: Final[dict[str, object]] = {"input": [{"role": "user", "content": content(url)}]}
+
+    result: Final = await _pre_call(proxy_logging, _image_filter(image_model), data, call_type="aresponses")
+
+    assert image_origin.reads == [url]
+    assert image_model.read == [CHECKED_IMAGE]
+    image_part: Final = [p for p in result["input"][0]["content"] if p.get("type") == "input_image"][0]  # pyright: ignore[reportIndexIssue]
+    assert image_part["image_url"] == _INLINE_IMAGE
