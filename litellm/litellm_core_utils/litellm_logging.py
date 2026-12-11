@@ -1069,6 +1069,23 @@ class _HeldSyncSuccess:
     end_time: datetime.datetime
     cache_hit: bool | None
     request_snapshot: Mapping[str, object]
+    logging_payload: StandardLoggingPayload | None = None
+
+
+def _held_logging_payload(
+    before_hooks: StandardLoggingPayload | None, after_hooks: StandardLoggingPayload | None
+) -> StandardLoggingPayload | None:
+    if before_hooks is None or after_hooks is None:
+        return _isolated_copy(after_hooks)
+    after_payload: Final[Mapping[str, object]] = after_hooks
+    after_metadata: Final = as_str_mapping(after_payload.get("metadata")) or {}
+    spend_logs_metadata: Final = as_str_mapping(after_metadata.get("spend_logs_metadata"))
+    if spend_logs_metadata is None:
+        return before_hooks
+    return {
+        **before_hooks,
+        "metadata": {**before_hooks["metadata"], "spend_logs_metadata": dict(_isolated_copy(spend_logs_metadata))},
+    }
 
 
 @dataclass(slots=True, eq=False)
@@ -6462,6 +6479,7 @@ class Logging(LiteLLMLoggingBaseClass):
         held: Final = self._held_sync_success
         if held is None:
             return
+        payload: Final[StandardLoggingPayload | None] = self.model_call_details.get("standard_logging_object")
         self._held_sync_success = _HeldSyncSuccess(
             result=_isolated_copy(held.result),
             start_time=held.start_time,
@@ -6472,6 +6490,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 if "messages" in self._model_call_details_view
                 else _NO_REQUEST_SNAPSHOT
             ),
+            logging_payload=_isolated_copy(payload),
         )
 
     def release_held_sync_success(self) -> None:
@@ -6480,7 +6499,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if held is None or not self.claim_sync_success_log():
             return
         payload: Final[StandardLoggingPayload | None] = self.model_call_details.get("standard_logging_object")
-        self._submit_held_sync_success(held, _isolated_copy(payload))
+        self._submit_held_sync_success(held, _held_logging_payload(held.logging_payload, payload))
 
     def _submit_held_sync_success(
         self, held: _HeldSyncSuccess, standard_logging_object: StandardLoggingPayload | None

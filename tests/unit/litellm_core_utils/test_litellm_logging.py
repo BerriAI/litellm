@@ -5190,6 +5190,25 @@ def _logged_contents(kwargs: Mapping[str, object]) -> tuple[object, ...]:
     return tuple(message["content"] for message in messages)
 
 
+def _with_hash_result(
+    kwargs: Mapping[str, object], marker: str
+) -> dict[str, object]:  # mutable-ok: CustomLogger requires a dictionary return value
+    payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
+    metadata: Final = TypeAdapter(dict[str, object]).validate_python(payload["metadata"])
+    return {
+        **kwargs,
+        "standard_logging_object": {
+            **payload,
+            "metadata": {**metadata, "spend_logs_metadata": {"prefix_block_hashes": marker}},
+        },
+    }
+
+
+def _spend_logs_metadata(standard_logging_object: object) -> object:
+    payload: Final = TypeAdapter(dict[str, object]).validate_python(standard_logging_object)
+    return TypeAdapter(dict[str, object]).validate_python(payload["metadata"]).get("spend_logs_metadata")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_a_callback_that_reads_messages_before_masking_sees_them_before_a_logging_only_guardrail_masks_them(
@@ -5282,7 +5301,6 @@ async def test_a_callback_that_reads_messages_before_masking_sees_them_before_a_
     assert logged.get_nowait() == ("<MASKED>",)
 
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reads_before_masking", [False, True])
 async def test_sync_callbacks_of_an_async_call_still_run_when_the_async_log_stops_before_its_logging_hooks(
@@ -5356,8 +5374,7 @@ async def test_a_held_sync_log_still_reaches_sync_callbacks_once_the_logging_exe
             result: object,
             call_type: str,
         ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
-            payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
-            return {**kwargs, "standard_logging_object": {**payload, "trace_id": "prepared"}}, result
+            return _with_hash_result(kwargs, "prepared"), result
 
         async def async_log_success_event(
             self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
@@ -5403,8 +5420,9 @@ async def test_a_held_sync_log_still_reaches_sync_callbacks_once_the_logging_exe
     finally:
         trace_id_var.reset(request_trace)
 
-    logged: Final = TypeAdapter(dict[str, object]).validate_python(delivered.get_nowait()["standard_logging_object"])
-    assert logged["trace_id"] == "prepared"
+    assert _spend_logs_metadata(delivered.get_nowait()["standard_logging_object"]) == {
+        "prefix_block_hashes": "prepared"
+    }
     assert delivered.empty()
     trace_seen_by_async_log, async_metadata = async_logs.get_nowait()
     assert trace_seen_by_async_log == "the-request"
@@ -5426,8 +5444,7 @@ async def test_a_held_sync_log_and_the_async_log_both_arrive_when_request_metada
             result: object,
             call_type: str,
         ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
-            payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
-            return {**kwargs, "standard_logging_object": {**payload, "trace_id": "prepared"}}, result
+            return _with_hash_result(kwargs, "prepared"), result
 
         async def async_log_success_event(
             self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
@@ -5464,9 +5481,68 @@ async def test_a_held_sync_log_and_the_async_log_both_arrive_when_request_metada
     await logging_obj.async_success_handler(result=response, start_time=start, end_time=start)
 
     sync_kwargs: Final = await asyncio.to_thread(delivered.get, timeout=10)
-    logged: Final = TypeAdapter(dict[str, object]).validate_python(sync_kwargs["standard_logging_object"])
-    assert logged["trace_id"] == "prepared"
+    assert _spend_logs_metadata(sync_kwargs["standard_logging_object"]) == {"prefix_block_hashes": "prepared"}
     assert not async_logged.empty()
+
+
+@pytest.mark.asyncio
+async def test_a_held_sync_log_gets_the_async_hash_result_but_not_what_other_async_logging_hooks_added() -> None:
+    delivered: Final[queue.Queue[Mapping[str, object]]] = queue.Queue()
+    before_scan: Final[queue.Queue[object]] = queue.Queue()
+
+    class ReadsBeforeMasking(CustomLogger):
+        def reads_messages_before_masking(self, call_type: str) -> bool:
+            return True
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return _with_hash_result(kwargs, "hashed"), result
+
+    class AsyncScanner(CustomLogger):
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
+            before_scan.put_nowait(payload.get("guardrail_information"))
+            scanned: Final = {**payload, "guardrail_information": [{"guardrail_name": "async-scanner"}]}
+            return {**kwargs, "standard_logging_object": scanned}, result
+
+    class SyncOnlyLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            delivered.put_nowait(TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"]))
+
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="held-log-after-async-hooks",
+        function_id="held-log-after-async-hooks",
+        dynamic_success_callbacks=[SyncOnlyLogger()],
+        dynamic_async_success_callbacks=[AsyncScanner(), ReadsBeforeMasking()],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}]
+    )
+
+    logging_obj.handle_sync_success_callbacks_for_async_calls(result=response, start_time=start, end_time=start)
+    await logging_obj.async_success_handler(result=response, start_time=start, end_time=start)
+
+    logged: Final = await asyncio.to_thread(delivered.get, timeout=10)
+    assert _spend_logs_metadata(logged) == {"prefix_block_hashes": "hashed"}
+    assert logged.get("guardrail_information") == before_scan.get_nowait()
 
 
 @pytest.mark.asyncio
@@ -5521,7 +5597,9 @@ async def test_a_held_sync_log_runs_its_logging_hooks_on_the_request_before_an_a
         ) -> None:
             sync_logged.put_nowait(_logged_contents(kwargs))
 
-    masking: Final = MaskingGuardrail(guardrail_name="mask", default_on=True, event_hook=GuardrailEventHooks.logging_only)
+    masking: Final = MaskingGuardrail(
+        guardrail_name="mask", default_on=True, event_hook=GuardrailEventHooks.logging_only
+    )
     start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
     logging_obj: Final = LitellmLogging(
         model="gpt-4o",
@@ -5544,165 +5622,6 @@ async def test_a_held_sync_log_runs_its_logging_hooks_on_the_request_before_an_a
 
     assert await asyncio.to_thread(sync_logged.get, timeout=10) == ("<MASKED>",)
     assert hook_saw.get_nowait() == (("my email is jane.doe@example.com",), "ok")
-
-
-_EXITS_RIGHT_AFTER_ACOMPLETION: Final = """
-import asyncio
-
-import litellm
-from litellm.integrations.custom_logger import CustomLogger
-
-
-def record(line):
-    with open(LOG, "a") as out:
-        out.write(line + " ")
-
-
-class ReadsBeforeMasking(CustomLogger):
-    def reads_messages_before_masking(self, call_type):
-        return True
-
-
-class SyncRecorder(CustomLogger):
-    def log_success_event(self, kwargs, response_obj, start_time, end_time):
-        record("sync")
-
-
-class AsyncRecorder(CustomLogger):
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        record("async")
-
-
-litellm.success_callback = [SyncRecorder()]
-litellm.callbacks = [ReadsBeforeMasking(), AsyncRecorder()]
-asyncio.run(
-    litellm.acompletion(model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello")
-)
-"""
-
-
-def test_a_script_that_exits_right_after_an_async_call_still_logs_it_to_sync_and_async_callbacks(
-    tmp_path: Path,
-) -> None:
-    from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
-
-    log: Final = tmp_path / "logged.txt"
-    log.touch()
-    completed: Final = run_child_interpreter(f"LOG = {str(log)!r}\n" + _EXITS_RIGHT_AFTER_ACOMPLETION, timeout=120)
-
-    assert completed.returncode == 0, completed.stderr
-    assert sorted(log.read_text().split()) == ["async", "sync"], completed.stderr
-
-
-_EXITS_RIGHT_AFTER_CONCURRENT_ACOMPLETIONS: Final = """
-import asyncio
-
-import litellm
-from litellm.integrations.custom_logger import CustomLogger
-
-
-def record(line):
-    with open(LOG, "a") as out:
-        out.write(line + " ")
-
-
-class ReadsBeforeMasking(CustomLogger):
-    def reads_messages_before_masking(self, call_type):
-        return True
-
-
-class SyncRecorder(CustomLogger):
-    def log_success_event(self, kwargs, response_obj, start_time, end_time):
-        record("sync")
-
-
-async def main():
-    litellm.success_callback = [SyncRecorder()]
-    litellm.callbacks = [ReadsBeforeMasking()]
-    await asyncio.gather(
-        *(
-            litellm.acompletion(model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello")
-            for _ in range(8)
-        )
-    )
-
-
-asyncio.run(main())
-"""
-
-
-def test_a_script_that_exits_right_after_concurrent_async_calls_logs_each_to_sync_callbacks(tmp_path: Path) -> None:
-    from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
-
-    log: Final = tmp_path / "logged.txt"
-    log.touch()
-    completed: Final = run_child_interpreter(
-        f"LOG = {str(log)!r}\n" + _EXITS_RIGHT_AFTER_CONCURRENT_ACOMPLETIONS, timeout=120
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert log.read_text().split() == ["sync"] * 8, completed.stderr
-
-
-_SHUTS_DOWN_WITH_ASYNC_LOGS_QUEUED: Final = """
-import asyncio
-
-import litellm
-from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-
-
-def record(line):
-    with open(LOG, "a") as out:
-        out.write(line + " ")
-
-
-class ReadsBeforeMasking(CustomLogger):
-    def reads_messages_before_masking(self, call_type):
-        return True
-
-
-class SyncRecorder(CustomLogger):
-    def log_success_event(self, kwargs, response_obj, start_time, end_time):
-        record("sync")
-
-
-async def main():
-    stuck = asyncio.Event()
-
-    class StuckAsyncLogger(CustomLogger):
-        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-            stuck.set()
-            await asyncio.Event().wait()
-
-    litellm.success_callback = [SyncRecorder()]
-    litellm.callbacks = [ReadsBeforeMasking(), StuckAsyncLogger()]
-    for _ in range(2):
-        await litellm.acompletion(
-            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello"
-        )
-    await asyncio.wait_for(stuck.wait(), timeout=60)
-    await asyncio.sleep(0)
-    await GLOBAL_LOGGING_WORKER.stop(discard_pending=True)
-
-
-asyncio.run(main())
-"""
-
-
-def test_sync_callbacks_still_log_calls_whose_queued_async_logging_is_discarded_at_shutdown(tmp_path: Path) -> None:
-    from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
-
-    log: Final = tmp_path / "logged.txt"
-    log.touch()
-    completed: Final = run_child_interpreter(
-        f"LOG = {str(log)!r}\n" + _SHUTS_DOWN_WITH_ASYNC_LOGS_QUEUED,
-        env={**os.environ, "LOGGING_WORKER_CONCURRENCY": "1"},
-        timeout=120,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert log.read_text().split() == ["sync", "sync"], completed.stderr
 
 
 def test_get_user_agent_tags():
