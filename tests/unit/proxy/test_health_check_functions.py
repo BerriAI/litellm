@@ -1550,5 +1550,47 @@ async def test_a_bedrock_deployment_with_a_region_after_its_handler_is_health_ch
     assert unhealthy == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/async_invoke/us-gov-west-1/amazon.nova-2-multimodal-embeddings-v1:0",
+        "bedrock/us-gov-west-1/async_invoke/amazon.nova-2-multimodal-embeddings-v1:0",
+    ],
+)
+@pytest.mark.usefixtures("httpx_transport")
+async def test_an_async_invoke_bedrock_embedding_deployment_is_health_checked_where_embeddings_call(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-gov-east-1")
+    deployment_params: Final = {
+        "model": model,
+        "api_key": "<AWS_BEARER_TOKEN_BEDROCK>",
+        "output_s3_uri": "s3://health-check-bucket/async-invoke-output/",
+    }
+    with respx.mock(assert_all_called=True) as router:
+        started: Final = router.post(
+            url__regex=r"https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/async-invoke$"
+        ).mock(
+            return_value=httpx.Response(
+                200, json={"invocationArn": "arn:aws-us-gov:bedrock:us-gov-west-1:000000000000:async-invoke/job"}
+            )
+        )
+        await litellm.aembedding(input=["hi"], **deployment_params)
+        await perform_health_check(
+            model_list=[
+                {
+                    "model_name": "nova-embed",
+                    "model_info": {"id": "nova-embed-deployment", "mode": "embedding"},
+                    "litellm_params": deployment_params,
+                }
+            ]
+        )
+
+    embedding_host, health_host = (call.request.url.host for call in started.calls)
+    assert health_host == embedding_host
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
