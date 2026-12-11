@@ -1328,6 +1328,14 @@ class RouterRateLimitError(ValueError):
         )
         super().__init__(_message)
 
+    @property
+    def message(self) -> str:
+        return ValueError.__str__(self)
+
+    @message.setter
+    def message(self, value: str) -> None:
+        self.args = (value,)
+
 
 class RouterModelGroupAliasItem(TypedDict):
     model: str
