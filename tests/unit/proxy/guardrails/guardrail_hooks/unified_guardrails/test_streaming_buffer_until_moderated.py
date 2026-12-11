@@ -10,6 +10,7 @@ only the block message is. On a clean response, all original chunks are
 released unchanged after moderation passes.
 """
 
+import asyncio
 import json
 from typing import Any, AsyncGenerator, List, Literal, Optional
 
@@ -27,7 +28,7 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
     UnifiedLLMGuardrails,
     _is_redundant_scan,
 )
-from litellm.proxy.utils import _pipelines_stream_live
+from litellm.proxy.utils import ProxyLogging, _pipelines_stream_live
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
@@ -657,3 +658,85 @@ def test_pipeline_live_streaming_resolves_the_flag_like_the_flat_streaming_path(
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
     assert _pipelines_stream_live(_detect_only_pipeline(guardrail)) is streams_live
+
+
+async def _run_through_proxy_hook(
+    guardrail: CustomGuardrail,
+    content_chunks: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[Any], list[int]]:
+    """Drive the real ProxyLogging streaming hook with the guardrail registered
+    as a proxy callback and no explicit streaming flags, so the hook runs on
+    the defaults the proxy passes to the unified guardrail."""
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    # The hook only uses static helpers off the instance, so skip the heavy
+    # __init__ (caches, alerting) and build a bare instance.
+    logging_obj = ProxyLogging.__new__(ProxyLogging)
+    user_api_key_dict = UserAPIKeyAuth(api_key="test", request_route="/v1/chat/completions")
+    request_data = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "metadata": {"guardrails": [guardrail.guardrail_name]},
+    }
+    collected: list[Any] = []
+    yielded_count: list[int] = []
+    async for chunk in logging_obj.async_post_call_streaming_iterator_hook(
+        response=_windowed_chat_stream(yielded_count, collected, content_chunks),
+        user_api_key_dict=user_api_key_dict,
+        request_data=request_data,
+    ):
+        collected.append(chunk)
+    await asyncio.sleep(0)
+    return collected, yielded_count
+
+
+@pytest.mark.asyncio
+async def test_default_buffering_withholds_chunks_until_block_verdict(monkeypatch: pytest.MonkeyPatch):
+    guardrail = _BlockingGuardrail(guardrail_name="default-block", event_hook="post_call")
+    content_chunks = ["one ", "two ", f"{ORIGINAL_MARKER} ", "four ", "five ", "six "]
+
+    collected, yielded_count = await _run_through_proxy_hook(guardrail, content_chunks, monkeypatch)
+    raw = _decode(collected)
+
+    assert yielded_count == [0, 0, 0, 0, 0, 0, 0]
+    assert ORIGINAL_MARKER not in raw, f"default buffering leaked original content: {raw!r}"
+    assert BLOCK_MESSAGE in raw
+    assert _chat_text(collected) == ""
+
+
+@pytest.mark.asyncio
+async def test_default_buffering_releases_all_chunks_when_guardrail_passes(monkeypatch: pytest.MonkeyPatch):
+    guardrail = _PassingGuardrail(guardrail_name="default-pass", event_hook="post_call")
+    content_chunks = ["one ", "two ", f"{ORIGINAL_MARKER} ", "four ", "five ", "six "]
+
+    collected, yielded_count = await _run_through_proxy_hook(guardrail, content_chunks, monkeypatch)
+
+    assert yielded_count == [0, 0, 0, 0, 0, 0, 0]
+    assert _chat_text(collected) == "".join(content_chunks)
+    assert BLOCK_MESSAGE not in _decode(collected)
+
+
+@pytest.mark.asyncio
+async def test_explicit_buffering_disabled_keeps_live_streaming(monkeypatch: pytest.MonkeyPatch):
+    guardrail = _BlockingGuardrail(guardrail_name="default-optout", event_hook="post_call")
+    guardrail.streaming_buffer_until_moderated = False
+    content_chunks = ["one ", "two ", f"{ORIGINAL_MARKER} ", "four ", "five ", "six "]
+
+    collected, yielded_count = await _run_through_proxy_hook(guardrail, content_chunks, monkeypatch)
+    raw = _decode(collected)
+
+    assert yielded_count[1] >= 1
+    assert ORIGINAL_MARKER in raw, f"opt-out should keep live streaming: {raw!r}"
+    assert BLOCK_MESSAGE in raw
+
+
+@pytest.mark.asyncio
+async def test_masking_guardrail_still_streams_live_by_default(monkeypatch: pytest.MonkeyPatch):
+    guardrail = _PassingGuardrail(guardrail_name="default-masker", event_hook="post_call", mask_response_content=True)
+    content_chunks = ["one ", "two ", f"{ORIGINAL_MARKER} ", "four ", "five ", "six "]
+
+    collected, yielded_count = await _run_through_proxy_hook(guardrail, content_chunks, monkeypatch)
+
+    assert yielded_count[1] >= 1
+    text = _chat_text(collected)
+    assert all(chunk.strip() in text for chunk in content_chunks)
+    assert BLOCK_MESSAGE not in _decode(collected)
