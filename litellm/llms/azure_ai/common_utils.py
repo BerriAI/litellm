@@ -10,6 +10,14 @@ from urllib.parse import urlparse
 import httpx
 
 import litellm
+from litellm.litellm_core_utils.azure_model_router import (
+    AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY as AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY,
+)
+from litellm.litellm_core_utils.azure_model_router import (
+    azure_ai_route,
+    is_model_router_call,
+    model_router_selected_model,
+)
 from litellm.litellm_core_utils.core_helpers import SupportsGet
 from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
@@ -256,9 +264,6 @@ def get_azure_ai_auth_headers(
     )
 
 
-AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY: Final = "azure_model_router_selected_model"
-
-
 FOUNDRY_CLASSIC_AGENT_ID_PREFIX: Final = "asst_"
 
 
@@ -323,18 +328,7 @@ class AzureFoundryModelInfo(BaseLLMModelInfo):
         - model_router: azure_ai/model_router/<actual-model-name> or models with "model-router"/"model_router" in name
         - default: standard models
         """
-        if "agents/" in model:
-            return "agents"
-        # Detect model router by prefix (model_router/<name>) or by name containing "model-router"/"model_router"
-        model_lower: Final = model.lower()
-        if (
-            "model_router/" in model_lower
-            or "model-router/" in model_lower
-            or "model-router" in model_lower
-            or "model_router" in model_lower
-        ):
-            return "model_router"
-        return "default"
+        return azure_ai_route(model)
 
     @staticmethod
     def get_model_router_selected_model(hidden_params: Mapping[str, object] | None) -> str | None:
@@ -343,12 +337,7 @@ class AzureFoundryModelInfo(BaseLLMModelInfo):
         Reading this beats re-deriving the route from a model string: the stamp is set on the
         code path that was actually taken, so it holds no matter what the caller named the model.
         """
-        if not hidden_params:
-            return None
-        selected: Final = hidden_params.get(AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY)
-        if isinstance(selected, str) and selected:
-            return selected
-        return None
+        return model_router_selected_model(hidden_params)
 
     @staticmethod
     def is_model_router_call(
@@ -361,15 +350,7 @@ class AzureFoundryModelInfo(BaseLLMModelInfo):
         caller-supplied name. The last two go through ``get_azure_ai_route`` so the model-router
         name heuristic lives in exactly one place.
         """
-        if AzureFoundryModelInfo.get_model_router_selected_model(hidden_params) is not None:
-            return True
-        deployment_model: Final = (
-            hidden_params.get("litellm_model_name") or hidden_params.get("model") if hidden_params is not None else None
-        )
-        return any(
-            isinstance(candidate, str) and AzureFoundryModelInfo.get_azure_ai_route(candidate) == "model_router"
-            for candidate in (deployment_model, model)
-        )
+        return is_model_router_call(model, hidden_params)
 
     @staticmethod
     def get_api_base(api_base: str | None = None) -> str | None:

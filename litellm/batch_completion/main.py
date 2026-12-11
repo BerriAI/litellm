@@ -2,10 +2,12 @@ from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from concurrent.futures import Future as _Future
 from types import MappingProxyType
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import litellm
 from litellm._logging import print_verbose, verbose_logger
+from litellm._providers import BoundProviders
+from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     length_of,
@@ -16,7 +18,10 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import ModelResponse
 from litellm.utils import get_optional_params
 
-from ..llms.vllm.completion import handler as vllm_handler
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)
 
 
 def batch_completion(
@@ -100,7 +105,7 @@ def batch_completion(
             model=model,
             custom_llm_provider=custom_llm_provider,
         )
-        results = vllm_handler.batch_completions(
+        results = _providers.vllm_handler.batch_completions(
             model=model,
             messages=batch_messages,
             custom_prompt_dict=litellm.custom_prompt_dict,

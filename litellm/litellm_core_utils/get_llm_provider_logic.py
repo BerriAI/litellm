@@ -16,6 +16,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.fallback_generalizations import (
     match_routing_generalization,
 )
+from litellm.litellm_core_utils.litellm_proxy_default import should_use_litellm_proxy_by_default
 from litellm.litellm_core_utils.model_latest_aliases import resolve_model_latest_alias
 from litellm.secret_managers.main import get_secret, get_secret_str
 
@@ -252,9 +253,7 @@ def _get_llm_provider(
         if model is None:
             raise ValueError("model parameter is required but was None. Please provide a valid model name.")
 
-        if litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default(
-            litellm_params=cast(LiteLLM_Params | None, litellm_params)
-        ):
+        if should_use_litellm_proxy_by_default(cast("LiteLLM_Params | None", litellm_params)):
             return litellm.LiteLLMProxyChatConfig.litellm_proxy_get_custom_llm_provider_info(
                 model=model, api_base=api_base, api_key=api_key
             )
@@ -825,7 +824,7 @@ def _get_openai_compatible_provider_info(
             dynamic_api_key,
         ) = litellm.FireworksAIConfig().get_openai_compatible_provider_info(api_base=api_base, api_key=api_key)
     elif custom_llm_provider == "azure_ai":
-        from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
+        from litellm.litellm_core_utils.azure_entra_credentials import has_explicit_azure_entra_credentials
 
         (
             api_base,
@@ -1069,4 +1068,8 @@ def _get_openai_compatible_provider_info(
 
 
 def get_provider_affinity_header(api_base: str | None) -> str | None:
-    return "x-opencode-session" if _providers.is_opencode_api_base(api_base) else None
+    return (
+        "x-opencode-session"
+        if api_base and "opencode.ai" in api_base and _providers.is_opencode_api_base(api_base)
+        else None
+    )

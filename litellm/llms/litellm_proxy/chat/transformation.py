@@ -9,7 +9,8 @@ from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, OPENAI_CHAT_COMPLETION_PARAMS
-from litellm.secret_managers.main import get_secret_bool, get_secret_str
+from litellm.litellm_core_utils.litellm_proxy_default import should_use_litellm_proxy_by_default
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import LiteLLM_Params
 from litellm.utils import add_path_to_api_base
 
@@ -96,15 +97,7 @@ class LiteLLMProxyChatConfig(OpenAIGPTConfig):
         - Allow the model name to be passed in original format and still use litellm proxy:
         "gemini/gemini-1.5-pro", "openai/gpt-4", "mistral/llama-2-70b-chat" etc.
         """
-        import litellm
-
-        if get_secret_bool("USE_LITELLM_PROXY") is True:
-            return True
-        if litellm_params and litellm_params.use_litellm_proxy is True:
-            return True
-        if litellm.use_litellm_proxy is True:
-            return True
-        return False
+        return should_use_litellm_proxy_by_default(litellm_params)
 
     @staticmethod
     def litellm_proxy_get_custom_llm_provider_info(

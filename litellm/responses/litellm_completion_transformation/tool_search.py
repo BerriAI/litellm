@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.loaded_types import is_instance_of_loaded
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import is_anthropic_tool_search_use
 from litellm.types.llms.anthropic import ANTHROPIC_TOOL_SEARCH_TOOL_TYPES, AnthropicToolSearchToolRegex
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -244,10 +245,8 @@ _PROVIDERS_REJECTING_UNANSWERED_TOOL_CALLS: Final = frozenset({LlmProviders.OPEN
 
 
 def chat_route_rejects_unanswered_tool_calls(custom_llm_provider: str | None, chat_config: object) -> bool:
-    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
-
-    return custom_llm_provider in _PROVIDERS_REJECTING_UNANSWERED_TOOL_CALLS or isinstance(
-        chat_config, AmazonConverseConfig
+    return custom_llm_provider in _PROVIDERS_REJECTING_UNANSWERED_TOOL_CALLS or is_instance_of_loaded(
+        chat_config, "litellm.llms.bedrock.chat.converse_transformation", "AmazonConverseConfig"
     )
 
 

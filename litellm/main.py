@@ -92,6 +92,7 @@ from litellm.litellm_core_utils.audio_utils.utils import (
     calculate_request_duration,
     get_audio_file_for_health_check,
 )
+from litellm.litellm_core_utils.azure_entra_credentials import has_explicit_azure_entra_credentials
 from litellm.litellm_core_utils.bridged_audio_output import (
     AudioOnlyModel,
     AudioRequested,
@@ -1570,9 +1571,7 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     )
     litellm_params: Final = (
         {**ctx.litellm_params, "azure_ad_token": None, "azure_ad_token_provider": None}
-        if api_key
-        and not caller_sent_azure_ad_token
-        and _providers.has_explicit_azure_entra_credentials(ctx.litellm_params)
+        if api_key and not caller_sent_azure_ad_token and has_explicit_azure_entra_credentials(ctx.litellm_params)
         else ctx.litellm_params
     )
     logger_fn: Final = ctx.logger_fn
@@ -1608,7 +1607,7 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
         )
     )
 
-    if not api_key and not _providers.has_explicit_azure_entra_credentials(litellm_params):
+    if not api_key and not has_explicit_azure_entra_credentials(litellm_params):
         api_key = (
             litellm.api_key
             or litellm.azure_key
@@ -1739,7 +1738,7 @@ def _complete_azure_text(ctx: CompletionDispatchContext) -> _CompletionDispatchR
     )
     azure_ad_token: Final = request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
 
-    if not api_key and not (request_azure_ad_token or _providers.has_explicit_azure_entra_credentials(litellm_params)):
+    if not api_key and not (request_azure_ad_token or has_explicit_azure_entra_credentials(litellm_params)):
         api_key = _providers.resolve_azure_api_key(api_key)
 
     azure_ad_token_provider_value: Final = litellm_params.get("azure_ad_token_provider", None)
@@ -1871,7 +1870,7 @@ def _complete_azure_ai(
     from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
 
     azure_ai_route: Final = AzureFoundryModelInfo.get_azure_ai_route(model)
-    if azure_ai_route == "agents" or not _providers.has_explicit_azure_entra_credentials(litellm_params):
+    if azure_ai_route == "agents" or not has_explicit_azure_entra_credentials(litellm_params):
         api_key = AzureFoundryModelInfo.get_api_key(api_key)
 
     # Check if this is an agents route - model format: azure_ai/agents/<agent_id>
@@ -6295,7 +6294,7 @@ def completion(
             api_base=api_base,
             api_key=api_key,
             litellm_params=supplemental_params.params,
-            azure_chat_has_explicit_entra=_providers.has_explicit_azure_entra_credentials(supplemental_params.params),
+            azure_chat_has_explicit_entra=has_explicit_azure_entra_credentials(supplemental_params.params),
         )
         _record_agentic_loop_params(
             logging_obj=logging,
@@ -7597,7 +7596,7 @@ def embedding(
                     api_key
                     or request_azure_ad_token
                     or azure_ad_token_provider is not None
-                    or _providers.has_explicit_azure_entra_credentials(litellm_params_dict)
+                    or has_explicit_azure_entra_credentials(litellm_params_dict)
                 )
                 else (litellm.api_key or litellm.azure_key or get_secret_str("AZURE_API_KEY"))
             )
@@ -8285,7 +8284,7 @@ def embedding(
                 api_key
                 or (
                     None
-                    if _providers.has_explicit_azure_entra_credentials(litellm_params_dict)
+                    if has_explicit_azure_entra_credentials(litellm_params_dict)
                     else (litellm.api_key or get_secret_str("AZURE_AI_API_KEY"))
                 )
                 or get_azure_ai_entra_token(litellm_params=litellm_params_dict)
@@ -9296,9 +9295,7 @@ def transcription(
         api_key = (
             api_key
             if (
-                api_key
-                or request_azure_ad_token
-                or _providers.has_explicit_azure_entra_credentials(litellm_params_dict)  # pyright: ignore[reportUnknownArgumentType]  # get_litellm_params returns untyped dict
+                api_key or request_azure_ad_token or has_explicit_azure_entra_credentials(litellm_params_dict)  # pyright: ignore[reportUnknownArgumentType]  # get_litellm_params returns untyped dict
             )
             else (litellm.api_key or litellm.azure_key or get_secret_str("AZURE_API_KEY"))
         )
@@ -9763,8 +9760,8 @@ def speech(
                 request_kwargs, os.environ, litellm.enable_azure_ad_token_refresh is True
             )
 
-            has_explicit_entra: Final = (
-                request_azure_ad_token is not None or _providers.has_explicit_azure_entra_credentials(request_kwargs)
+            has_explicit_entra: Final = request_azure_ad_token is not None or has_explicit_azure_entra_credentials(
+                request_kwargs
             )
             api_key = (
                 api_key

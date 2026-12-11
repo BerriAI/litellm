@@ -141,6 +141,7 @@ from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.agentic_followup_failure import ServedRound
 from litellm.litellm_core_utils.aws_partition import strip_to_bedrock_arn
+from litellm.litellm_core_utils.azure_model_router import is_model_router_call, model_router_selected_model
 from litellm.litellm_core_utils.batch_utils import (
     POLLED_BATCH_COST_IS_FINAL_KWARG,
     POLLED_BATCH_ID_KWARG,
@@ -325,6 +326,7 @@ def __getattr__(name: str) -> object:
     if name in INTEGRATION_ATTRIBUTES:
         return getattr(_integrations, name)
     return provider_attribute(name)
+
 
 if TYPE_CHECKING:
     from litellm import _providers
@@ -9585,17 +9587,14 @@ def get_standard_logging_object_payload(
         if isinstance(final_response_obj, dict):
             response_model_name = final_response_obj.get("model")
 
-        from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
-        from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
-
         requested_model: Final = kwargs.get("model")
-        router_served_model: Final = AzureFoundryModelInfo.get_model_router_selected_model(hidden_params) or (
-            get_fireworks_served_model(hidden_params) if custom_llm_provider == "fireworks_ai" else None
+        router_served_model: Final = model_router_selected_model(hidden_params) or (
+            _providers.get_fireworks_served_model(hidden_params) if custom_llm_provider == "fireworks_ai" else None
         )
         if router_served_model is not None:
             model_name = router_served_model
         elif (
-            AzureFoundryModelInfo.is_model_router_call(model=requested_model, hidden_params=hidden_params)
+            is_model_router_call(model=requested_model, hidden_params=hidden_params)
             and isinstance(response_model_name, str)
             and response_model_name
         ):

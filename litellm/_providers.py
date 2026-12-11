@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     )
     from litellm.llms.anthropic.common_utils import anthropic_server_tool_calls as anthropic_server_tool_calls
     from litellm.llms.anthropic.common_utils import is_claude_tool_target as is_claude_tool_target
+    from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers as merge_anthropic_beta_headers
     from litellm.llms.anthropic.common_utils import supports_anthropic_cache_control as supports_anthropic_cache_control
     from litellm.llms.anthropic.common_utils import validated_object_mapping as validated_object_mapping
     from litellm.llms.anthropic.messages.native.utils import anthropic_stop_reason as anthropic_stop_reason
@@ -54,6 +55,9 @@ if TYPE_CHECKING:
     from litellm.llms.azure_ai.common_utils import is_foundry_project_agent as is_foundry_project_agent
     from litellm.llms.azure_ai.embed import AzureAIEmbedding as AzureAIEmbedding
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM as BaseAWSLLM
+    from litellm.llms.bedrock.base_aws_llm import SignsRequestsWithAWS as SignsRequestsWithAWS
+    from litellm.llms.bedrock.base_aws_llm import run_aws_signing as run_aws_signing
+    from litellm.llms.bedrock.base_aws_llm import run_off_loop_if_aws as run_off_loop_if_aws
     from litellm.llms.bedrock.batches.transformation import (
         titan_embedding_usage_from_batch_output as titan_embedding_usage_from_batch_output,
     )
@@ -311,6 +315,7 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         "PredibaseChatCompletion": ("litellm.llms.predibase.chat.handler", "PredibaseChatCompletion"),
         "SagemakerChatHandler": ("litellm.llms.sagemaker.chat.handler", "SagemakerChatHandler"),
         "SagemakerLLM": ("litellm.llms.sagemaker.completion.handler", "SagemakerLLM"),
+        "SignsRequestsWithAWS": ("litellm.llms.bedrock.base_aws_llm", "SignsRequestsWithAWS"),
         "VertexAIGemmaModels": ("litellm.llms.vertex_ai.vertex_gemma_models.main", "VertexAIGemmaModels"),
         "VertexAIModelGardenModels": ("litellm.llms.vertex_ai.vertex_model_garden.main", "VertexAIModelGardenModels"),
         "VertexAIModelRoute": ("litellm.llms.vertex_ai.common_utils", "VertexAIModelRoute"),
@@ -399,6 +404,7 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         "is_snowflake_claude_model": ("litellm.llms.snowflake.chat.transformation", "is_snowflake_claude_model"),
         "is_vertex_labels_header": ("litellm.llms.vertex_ai.request_labels", "is_vertex_labels_header"),
         "is_vertex_muse_model": ("litellm.llms.vertex_ai.responses.transformation", "is_vertex_muse_model"),
+        "merge_anthropic_beta_headers": ("litellm.llms.anthropic.common_utils", "merge_anthropic_beta_headers"),
         "minimax_safety_error": ("litellm.llms.minimax.common_utils", "minimax_safety_error"),
         "missing_json_provider_key_error": ("litellm.llms.openai_like.common_utils", "missing_json_provider_key_error"),
         "native_vertex_batch_row_model": (
@@ -429,6 +435,8 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         ),
         "replicate_chat_completion": ("litellm.llms.replicate.chat.handler", "completion"),
         "resolve_azure_api_key": ("litellm.llms.azure.common_utils", "resolve_azure_api_key"),
+        "run_aws_signing": ("litellm.llms.bedrock.base_aws_llm", "run_aws_signing"),
+        "run_off_loop_if_aws": ("litellm.llms.bedrock.base_aws_llm", "run_off_loop_if_aws"),
         "supports_anthropic_cache_control": ("litellm.llms.anthropic.common_utils", "supports_anthropic_cache_control"),
         "titan_embedding_usage_from_batch_output": (
             "litellm.llms.bedrock.batches.transformation",

@@ -2629,9 +2629,10 @@ def client(original_function):
 
             ## LOAD CREDENTIALS
             load_credentials_from_list(kwargs, call_type)
-            from litellm.llms.github_copilot.per_user_auth import attach_github_copilot_user_session
+            if "litellm_credential_name" in kwargs or any(str(key).startswith("github_copilot_") for key in kwargs):
+                from litellm.llms.github_copilot.per_user_auth import attach_github_copilot_user_session
 
-            attach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                attach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             kwargs["litellm_logging_obj"] = logging_obj
             LLMCachingHandler: Final = _get_cached_llm_caching_handler()
             _llm_caching_handler: Final[LLMCachingHandler] = LLMCachingHandler(
@@ -6643,7 +6644,9 @@ def get_optional_params(
             drop_params=bool(drop_params),
             allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
-    elif litellm.VertexAIAnthropicConfig.is_supported_model(model=model, custom_llm_provider=custom_llm_provider):
+    elif custom_llm_provider in ("vertex_ai", "vertex_ai_beta") and litellm.VertexAIAnthropicConfig.is_supported_model(
+        model=model, custom_llm_provider=custom_llm_provider
+    ):
         optional_params = litellm.VertexAIAnthropicConfig().map_openai_params(
             model=model,
             non_default_params=non_default_params,
@@ -10847,8 +10850,8 @@ class ProviderConfigManager:
                 lambda: litellm.VercelAIGatewayConfig(),
                 False,
             ),
-            LlmProviders.EDENAI: (litellm.EdenAIChatConfig, False),
-            LlmProviders.FAL_AI: (litellm.FalAIChatConfig, False),
+            LlmProviders.EDENAI: (lambda: litellm.EdenAIChatConfig(), False),
+            LlmProviders.FAL_AI: (lambda: litellm.FalAIChatConfig(), False),
             LlmProviders.COMETAPI: (lambda: litellm.CometAPIConfig(), False),
             LlmProviders.DATAROBOT: (lambda: litellm.DataRobotConfig(), False),
             LlmProviders.GEMINI: (lambda: litellm.GoogleAIStudioGeminiConfig(), False),
