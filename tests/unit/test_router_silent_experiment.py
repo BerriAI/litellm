@@ -863,6 +863,80 @@ def respx_provider_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
 
 
+_SCHEMA_WITH_SETTING_NAMES: Final = {
+    "type": "object",
+    "properties": {
+        "model": {"$ref": "#/$defs/Headers"},
+        "nested": {"type": "object", "properties": {"password": {"type": "string"}, "api_base": True}},
+    },
+    "$defs": {"Headers": {"type": "string"}},
+    "required": ["model"],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
+@pytest.mark.parametrize(
+    ("body_extras", "mirrored"),
+    [
+        pytest.param({}, True, id="schema-names-only"),
+        pytest.param({"model": "overridden-model"}, False, id="model-override-beside-the-schema"),
+        pytest.param({"properties": {"api_base": "https://elsewhere.example.test"}}, False, id="setting-value"),
+        pytest.param({"properties": {"lookup": {"api_base": "https://elsewhere.example.test"}}}, False, id="nested"),
+    ],
+)
+async def test_generic_silent_model_mirrors_tool_schemas_whose_field_names_match_upstream_settings(
+    respx_mock: respx.MockRouter, surface: str, body_extras: dict[str, object], mirrored: bool
+) -> None:
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    provider_model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test{path}").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply(surface, name))
+        )
+        for name in ("primary", "shadow")
+    }
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": provider_model,
+                    "api_base": f"https://{name}.example.test/v1"
+                    if surface == "responses"
+                    else f"https://{name}.example.test",
+                    "api_key": f"{name}-test-key",
+                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                },
+            }
+            for name in routes
+        ],
+        num_retries=0,
+    )
+    tool: Final = (
+        {"type": "function", "name": "lookup", "parameters": _SCHEMA_WITH_SETTING_NAMES}
+        if surface == "responses"
+        else {"name": "lookup", "input_schema": _SCHEMA_WITH_SETTING_NAMES}
+    )
+    extra_body: Final = {"tools": [tool], **body_extras}
+    if surface == "responses":
+        _ = await router.aresponses(model="primary", input="hello", extra_body=extra_body)
+    else:
+        _ = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, extra_body=extra_body
+        )
+    _ = await asyncio.gather(
+        *(task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent"))
+    )
+
+    sent: Final = {
+        name: [json.loads(call.request.content).get("tools") for call in route.calls] for name, route in routes.items()
+    }
+    assert len(sent["primary"]) == 1
+    assert sent["shadow"] == sent["primary"] * mirrored
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("respx_provider_transport")
 @pytest.mark.parametrize("surface", ["responses", "messages"])

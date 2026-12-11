@@ -16,8 +16,8 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from itertools import accumulate, chain, count, product, takewhile
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from itertools import accumulate, chain, count, product, starmap, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
@@ -1564,19 +1564,32 @@ def _configures_stateful(*configured: Mapping[str, object]) -> bool:
     )
 
 
-def _nested_json_values(
-    level: Sequence[JsonValue | Mapping[str, JsonValue]], _depth: int
-) -> tuple[JsonValue | Mapping[str, JsonValue], ...]:
-    return (
-        *chain.from_iterable(node.values() for node in level if isinstance(node, Mapping)),
-        *chain.from_iterable(node for node in level if isinstance(node, list)),
-    )
+_JSON_SCHEMA_NAME_MAPS: Final = frozenset(
+    ("$defs", "definitions", "dependentSchemas", "patternProperties", "properties")
+)
+_MirrorBodyNode: TypeAlias = tuple[JsonValue | Mapping[str, JsonValue], bool]
+
+
+def _child_nodes(node: JsonValue | Mapping[str, JsonValue]) -> Iterator[_MirrorBodyNode]:
+    if isinstance(node, Mapping):
+        return ((value, key in _JSON_SCHEMA_NAME_MAPS) for key, value in node.items())
+    return ((item, False) for item in node) if isinstance(node, list) else iter(())
+
+
+def _nested_json_values(level: Sequence[_MirrorBodyNode], _depth: int) -> tuple[_MirrorBodyNode, ...]:
+    return tuple(chain.from_iterable(_child_nodes(node) for node, _ in level))
+
+
+def _setting_keys(node: JsonValue | Mapping[str, JsonValue], names_schemas: bool) -> Iterator[str]:
+    if not isinstance(node, Mapping):
+        return iter(())
+    return (key for key, named in node.items() if not (names_schemas and isinstance(named, Mapping | bool)))
 
 
 def _has_shadow_body_override(value: JsonValue | Mapping[str, JsonValue]) -> bool:
-    levels: Final = takewhile(bool, accumulate(count(), _nested_json_values, initial=(value,)))
-    mappings: Final = (node for node in chain.from_iterable(levels) if isinstance(node, Mapping))
-    return any(key.lower().replace("-", "_") in _GENERIC_MIRROR_BODY_OVERRIDES for key in chain.from_iterable(mappings))
+    levels: Final = takewhile(bool, accumulate(count(), _nested_json_values, initial=((value, False),)))
+    keys: Final = chain.from_iterable(starmap(_setting_keys, chain.from_iterable(levels)))
+    return any(key.lower().replace("-", "_") in _GENERIC_MIRROR_BODY_OVERRIDES for key in keys)
 
 
 def _generic_shadow_extras(
