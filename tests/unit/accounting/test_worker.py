@@ -75,7 +75,11 @@ class _Ledger:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts"):
-            if not self.pending or (self.attempts > 0) is not args[1] or (self.attempts and not self.retry_due):
+            if (
+                not self.pending
+                or (self.attempts > 0) is not ("attempts > 0" in query)
+                or (self.attempts and not self.retry_due)
+            ):
                 return ()
             return ({"delivery_id": "delivery", "attempts": self.attempts, "accounting_payload": _PAYLOAD},)
         if "SET attempts = attempts + 1" in query:
@@ -176,7 +180,7 @@ class _CustomerLedger:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts"):
-            if not self.pending or (self.attempts > 0) is not args[1]:
+            if not self.pending or (self.attempts > 0) is not ("attempts > 0" in query):
                 return ()
             return (
                 {
@@ -382,7 +386,7 @@ class _TeamLedger:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
-            if args[1] is not (self.retried > 0):
+            if ("attempts > 0" in query) is not (self.retried > 0):
                 return ()
             return tuple(
                 {"delivery_id": delivery_id, "attempts": self.retried, "accounting_payload": self._payload(delivery_id)}
@@ -628,7 +632,7 @@ class _RetryLedger:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
-            if args[1] is not True:
+            if "attempts > 0" not in query:
                 return ()
             due: Final = tuple(delivery_id for delivery_id in self.order if self._due(delivery_id))
             return tuple(
@@ -821,7 +825,7 @@ class _RetryBacklog:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
-            if args[1] is not True:
+            if "attempts > 0" not in query:
                 return ()
             return tuple(
                 {
