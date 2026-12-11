@@ -9,7 +9,7 @@ from typing import Final
 from openai.types.image import Image
 
 from litellm.types.llms.bedrock import (
-    AmazonNovaCanvasImageGenerationConfig,
+    AmazonTitanImageGenerationConfigBody,
     AmazonTitanImageGenerationRequestBody,
     AmazonTitanTextToImageParams,
 )
@@ -127,7 +127,7 @@ class AmazonTitanImageGenerationConfig:
         return AmazonTitanImageGenerationRequestBody(
             taskType=task_type,
             textToImageParams=text_to_image_params,
-            imageGenerationConfig=AmazonNovaCanvasImageGenerationConfig(**image_generation_config),
+            imageGenerationConfig=AmazonTitanImageGenerationConfigBody(**image_generation_config),
         )
 
     @classmethod

@@ -3,6 +3,7 @@ import importlib
 import importlib.util
 import os
 from collections.abc import Callable
+from types import ModuleType
 from typing import Any, Final, Literal, get_type_hints
 
 from typing_extensions import ReadOnly, TypedDict
@@ -10,6 +11,17 @@ from typing_extensions import ReadOnly, TypedDict
 
 class _AttributeView(TypedDict):
     value: ReadOnly[object]
+
+
+def load_local_module(module_name: str, module_file_path: str) -> ModuleType:
+    spec: Final = importlib.util.spec_from_file_location(module_name, module_file_path)
+    if spec is None:
+        raise ImportError(f"Could not find a module specification for {module_file_path}")
+    module: Final = importlib.util.module_from_spec(spec)
+    if spec.loader is None:
+        raise ImportError(f"Could not find a module loader for {module_file_path}")
+    spec.loader.exec_module(module)
+    return module
 
 
 def get_instance_fn(value: str, config_file_path: str | None = None) -> Any:
@@ -47,13 +59,7 @@ def get_instance_fn(value: str, config_file_path: str | None = None) -> Any:
             module_file_path = os.path.join(directory, *module_name.split(".")) + ".py"
 
         if module_file_path is not None and os.path.exists(module_file_path):
-            spec: Final = importlib.util.spec_from_file_location(module_name, module_file_path)
-            if spec is None:
-                raise ImportError(f"Could not find a module specification for {module_file_path}")
-            module = importlib.util.module_from_spec(spec)
-            if spec.loader is None:
-                raise ImportError(f"Could not find a module loader for {module_file_path}")
-            spec.loader.exec_module(module)
+            module = load_local_module(module_name, module_file_path)
         else:
             module = importlib.import_module(module_name)
 

@@ -18,6 +18,8 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.langfuse.langfuse import LangFuseLogger, langfuse_trace_id
+from litellm.integrations.otel.model.metadata import caller_session_id
+from litellm.integrations.otel.model.trace_controls import caller_trace_controls
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.messages.adapters.handler import (
@@ -26,7 +28,7 @@ from litellm.llms.anthropic.messages.adapters.handler import (
 )
 from litellm.llms.anthropic.messages.safeguards import ToolUseUnderReview
 from litellm.proxy._types import LiteLLM_TeamTableCachedObj, SpendLogsPayload, UserAPIKeyAuth
-from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
 from litellm.router import Router
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
@@ -604,6 +606,20 @@ async def _send_parent_request(
             "claude-code-session",
         ),
         (False, {"missing_session_id": "omit"}, {SESSION_ID_OMITTED_METADATA_KEY: True}, {}, None),
+        (
+            False,
+            {"missing_session_id": "generate"},
+            {"session_id": "minted-1", SESSION_ID_GENERATED_METADATA_KEY: True},
+            {"litellm_session_id": "minted-1", "litellm_trace_id": "minted-1"},
+            "minted-1",
+        ),
+        (
+            False,
+            {"missing_session_id": "generate"},
+            {"session_id": "minted-1", SESSION_ID_GENERATED_METADATA_KEY: True},
+            {"litellm_session_id": "minted-1", "litellm_trace_id": ""},
+            "minted-1",
+        ),
     ],
     ids=[
         "claude-code-session-header",
@@ -613,6 +629,8 @@ async def _send_parent_request(
         "session-sent-only-in-litellm-metadata",
         "claude-code-session-header-under-omit",
         "no-session-sent-under-omit",
+        "session-the-proxy-minted-under-generate",
+        "session-the-proxy-minted-beside-an-empty-body-trace-id",
     ],
 )
 async def test_the_classifier_and_summary_spend_rows_land_in_the_parent_requests_session(
@@ -702,6 +720,48 @@ class _LoggedCalls(CustomLogger):
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
         self.calls.append(kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parent_metadata, caller_session",
+    [
+        ({"session_id": "conversation-1"}, "conversation-1"),
+        ({"session_id": "minted-1", SESSION_ID_GENERATED_METADATA_KEY: True}, None),
+    ],
+    ids=["session-the-caller-sent", "session-the-proxy-minted"],
+)
+async def test_the_classifier_and_summary_log_in_the_parents_session_but_count_as_the_callers_only_when_sent(
+    monkeypatch: pytest.MonkeyPatch, parent_metadata: Mapping[str, object], caller_session: str | None
+) -> None:
+    await _drain_logging_worker()
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+    logged: Final = _LoggedCalls()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    monkeypatch.setattr(litellm, "_async_success_callback", [logged])
+    session: Final = str(parent_metadata["session_id"])
+
+    await _send_parent_request(
+        _classifier_and_summarizer_router(),
+        {},
+        {**LITELLM_METADATA, **parent_metadata},
+        {"litellm_session_id": session, "litellm_trace_id": session},
+    )
+
+    assert {_logged_sessions(call)[0]: _logged_sessions(call)[1:] for call in logged.calls} == {
+        "classifier": (session, caller_session, caller_session),
+        "summarizer": (session, caller_session, caller_session),
+    }
+
+
+def _logged_sessions(call: Mapping[str, object]) -> tuple[object, object, str | None, str | None]:
+    payload: Final = cast(Mapping[str, object], call["standard_logging_object"])
+    return (
+        payload["model_group"],
+        payload["session_id"],
+        caller_session_for_accounting(call),
+        caller_session_id(call, caller_trace_controls(call)),
+    )
 
 
 def _langfuse_trace(logged_call: Mapping[str, object]) -> tuple[object, bool]:

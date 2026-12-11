@@ -179,6 +179,7 @@ def test_is_message_stop_chunk():
     assert is_message_stop_chunk({"type": "message_stop"}) is True
     assert is_message_stop_chunk({"type": "message_delta"}) is False
     assert is_message_stop_chunk(b"event: message_stop\ndata: {}\n\n") is True
+    assert is_message_stop_chunk(b"event:message_stop\ndata: {}\n\n") is True
     assert is_message_stop_chunk(b"raw-bytes") is False
     assert is_message_stop_chunk("message_stop") is False
 
@@ -188,6 +189,8 @@ def test_is_message_stop_chunk():
     [
         (b'event: ping\ndata: {"type": "ping"}\n\n', True),
         (b'event: ping\r\ndata: {"type": "ping"}\r\n\r\n', True),
+        (b'event:ping\ndata: {"type": "ping"}\n\n', True),
+        (b'event:ping\ndata: {"type": "ping"}\n\nevent:content_block_delta\ndata: {}\n\n', False),
         (b'event: ping\ndata: {"type": "ping"}\n\nevent: ping\ndata: {"type": "ping"}\n\n', True),
         ({"type": "ping"}, True),
         (b'event: ping\ndata: {"ty', False),

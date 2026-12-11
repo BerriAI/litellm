@@ -1247,6 +1247,12 @@ def _gemini_blank_last_user_turn(
     return ContentType(role="user", parts=[PartType(text=" ")])
 
 
+def _thought_signature_model(model: str | None, base_model: object) -> str | None:
+    if model is None or not model.split("/")[-1].isdigit() or not isinstance(base_model, str):
+        return model
+    return base_model if base_model.split("/")[-1].lower().startswith("gemini-") else model
+
+
 def gemini_convert_messages_with_history(
     messages: list[AllMessageValues],
     model: str | None = None,
@@ -1279,6 +1285,7 @@ def gemini_convert_messages_with_history(
     from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     forward_function_call_id: Final = VertexGeminiConfig.forward_gemini_function_call_id(model or "")
+    signature_model: Final = _thought_signature_model(model, request_settings.get("base_model"))
     supports_multimodal_function_responses: Final = model is None or (
         VertexGeminiConfig.supports_multimodal_function_responses(model, custom_llm_provider)
     )
@@ -1394,7 +1401,7 @@ def gemini_convert_messages_with_history(
                 ):  # support assistant tool invoke conversion
                     gemini_tool_call_parts = convert_to_gemini_tool_call_invoke(
                         assistant_msg,
-                        model=model,
+                        model=signature_model,
                         forward_function_call_id=forward_function_call_id,
                         custom_llm_provider=custom_llm_provider,
                         drop_params=drop_params,

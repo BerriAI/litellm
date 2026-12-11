@@ -8130,6 +8130,63 @@ def test_thought_signatures_are_kept_for_a_gemini_target(model, custom_llm_provi
     )
 
 
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/1234567890", "vertex_ai/gemini-3.8-flash"),
+        ("vertex_ai/1234567890", None),
+        ("vertex_ai/claude-sonnet-4-5", "vertex_ai/gemini-3.8-flash"),
+    ],
+)
+def test_thought_signatures_are_kept_for_a_vertex_target_on_the_gemini_api_without_gemini_in_its_name(
+    model: str, base_model: str | None
+) -> None:
+    assert (
+        messages_without_foreign_thought_signatures(
+            "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/claude-sonnet-4-5", None),
+        ("openai/1234567890", "gemini/gemini-3.8-flash"),
+        ("litellm_proxy/g38flash", None),
+    ],
+)
+def test_thought_signatures_are_cut_for_a_target_not_known_to_reach_gemini(model: str, base_model: str | None) -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+
+
+def test_thought_signatures_are_cut_from_tool_calls_sent_as_a_tuple() -> None:
+    user, assistant, tool = _signed_tool_turn("call_1")
+    messages: Final = [user, {**assistant, "tool_calls": tuple(assistant["tool_calls"])}, tool]
+
+    stripped: Final = messages_without_foreign_thought_signatures("acompletion", "gpt-4", messages, "openai")
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
+def test_thought_signatures_are_cut_from_messages_sent_as_a_tuple() -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", "gpt-4", tuple(_signed_tool_turn("call_1")), "openai"
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
 def test_messages_without_signed_tool_call_ids_are_left_alone_for_a_non_gemini_target():
     messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi there!"}]
 

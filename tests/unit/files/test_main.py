@@ -519,8 +519,15 @@ _AZURE_AUTH_CASES: Final = (
         _CLIENT_SECRET_CREDENTIALS,
         "entra-token-files-tenant-files-client-files-secret",
         _ENV_API_KEY,
-        (False, "env-api-key"),
-        id="env-key-over-client-secret",
+        (True, None),
+        id="client-secret-over-env-key",
+    ),
+    pytest.param(
+        MappingProxyType({**_CLIENT_SECRET_CREDENTIALS, "api_key": "explicit-deployment-key"}),
+        "entra-token-files-tenant-files-client-files-secret",
+        _ENV_API_KEY,
+        (False, "explicit-deployment-key"),
+        id="explicit-api-key-over-client-secret",
     ),
 )
 
@@ -599,7 +606,7 @@ async def _call_azure_files(operation: str, sync_mode: bool, call_kwargs: Mappin
 @pytest.mark.parametrize("credentials, bearer_token, env, expected_auth", _AZURE_AUTH_CASES)
 @pytest.mark.parametrize("operation, method, path, answer", _AZURE_FILE_CALLS)
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
-async def test_azure_file_calls_use_entra_credentials_and_keep_an_env_key_over_a_client_secret(
+async def test_azure_file_calls_prefer_deployment_entra_credentials_over_env_key(
     sync_mode: bool,
     operation: str,
     method: str,

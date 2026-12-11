@@ -44,6 +44,22 @@ impl RedisDeployment {
         }
     }
 
+    /// The last command each client connection on every node ran, from `CLIENT LIST`'s `cmd`,
+    /// leaving out the CLI's own.
+    pub async fn last_commands(&self) -> Result<Vec<String>, Error> {
+        let lists = match self {
+            Self::Standalone(server) => vec![server.cli(&["CLIENT", "LIST"]).await?],
+            Self::Cluster(cluster) => cluster.cli_outputs(&["CLIENT", "LIST"]).await?,
+        };
+        Ok(lists
+            .iter()
+            .flat_map(|list| list.lines())
+            .filter_map(|line| line.split(' ').find_map(|field| field.strip_prefix("cmd=")))
+            .filter(|command| *command != "client|list")
+            .map(str::to_owned)
+            .collect())
+    }
+
     pub async fn restart(&self) -> Result<(), Error> {
         match self {
             Self::Standalone(server) => server.restart().await,

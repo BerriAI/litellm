@@ -60,6 +60,7 @@ from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMExcepti
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
+    decode_streamed_error_body,
     get_async_httpx_client,
     get_httpx_client,
 )
@@ -453,9 +454,24 @@ def malformed_without_output_message(response: ModelResponse) -> str | None:
     return f"Gemini finished with {_native_finish_reason(response.choices[0])} and returned no output"
 
 
-def _malformed_without_output_error(response: ModelResponse, headers: httpx.Headers) -> VertexAIError | None:
+def _malformed_without_output_error(
+    response: ModelResponse, headers: httpx.Headers, response_id: object
+) -> VertexAIError | None:
     message: Final = malformed_without_output_message(response)
-    return None if message is None else VertexAIError(status_code=500, message=message, headers=headers)
+    if message is None:
+        return None
+    request_id: Final = headers.get("x-goog-request-id")
+    return VertexAIError(
+        status_code=500,
+        message=message,
+        headers=headers,
+        body={
+            "message": message,
+            "native_finish_reason": _native_finish_reason(response.choices[0]),
+            **({"response_id": response_id} if isinstance(response_id, str) else {}),
+            **({"request_id": request_id} if request_id else {}),
+        },
+    )
 
 
 def _served_model_name(model_version: object) -> str | None:
@@ -4156,7 +4172,7 @@ async def make_call(
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as e:
-        exception_string: Final = str(await e.response.aread())
+        exception_string: Final = decode_streamed_error_body(await e.response.aread())
         known_cached_contents.forget_rejected(request_body.get("cachedContent"), e.response.status_code)
         raise VertexAIError(
             status_code=e.response.status_code,
@@ -4827,7 +4843,7 @@ def _transform_long_decode_hops(
         else merged_usage
     )
     response: Final = merged if marked is merged_usage else merged.model_copy(update={"usage": marked})
-    failure: Final = _malformed_without_output_error(response, first_response.headers)
+    failure: Final = _malformed_without_output_error(response, first_response.headers, body.get("responseId"))
     if failure is None:
         return response
     failed_attempt: Final = logging_obj.served_round(response)
