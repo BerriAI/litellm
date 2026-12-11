@@ -126,6 +126,20 @@ def _expected_generation(
     return actual
 
 
+def _generation_response_id(route: respx.Route, trace_id: str) -> object:
+    otel_trace_id: Final = resolve_trace_id(trace_id)
+    (response_id,) = tuple(
+        TypeAdapter(dict[str, object])
+        .validate_python(span["attributes"])
+        .get("langfuse.observation.metadata.response_id")
+        for span in _exported_spans(route)
+        if span["trace_id"] == otel_trace_id
+        and TypeAdapter(dict[str, object]).validate_python(span["attributes"]).get("langfuse.observation.type")
+        == "generation"
+    )
+    return response_id
+
+
 def _drain_logging_executor() -> None:
     workers: Final = MAX_THREADS
     gate: Final = threading.Barrier(workers + 1)
@@ -448,6 +462,65 @@ async def test_langfuse_logging_vllm_embedding(
         expected_path.read_text()
     )
     assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_langfuse_logging_openai_decisions(
+    langfuse_export: tuple[respx.Route, str], respx_mock: respx.MockRouter
+) -> None:
+    route, trace_id = langfuse_export
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(
+        json={
+            "model": "gpt-6-luna",
+            "answers": [{"type": "predicate", "name": "is_defect", "probability": 0.9}],
+            "usage": {
+                "input_tokens": 120,
+                "input_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 30},
+                "output_tokens": 4,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 124,
+            },
+        }
+    )
+    response: Final = await litellm.adecisions(
+        model="openai/gpt-6-luna",
+        input="The package arrived broken.",
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        api_key="caller-key",
+        api_base="https://api.openai.com/v1",
+        metadata={"trace_id": trace_id},
+    )
+    await _flush_langfuse()
+    assert upstream.call_count == 1
+    billed: Final = response.hidden_params["response_cost"]
+    assert isinstance(billed, float) and billed > 0
+    _expected_generation(route, "openai_decisions.json", trace_id, cost_total=billed)
+
+
+@pytest.mark.asyncio
+async def test_langfuse_logging_systemone(
+    langfuse_export: tuple[respx.Route, str], respx_mock: respx.MockRouter
+) -> None:
+    route, trace_id = langfuse_export
+    upstream: Final = respx_mock.post("https://openrouter.ai/api/alpha/decisions").respond(
+        json={
+            "id": "decision-1",
+            "model": "typesafe/jev-1.13",
+            "answers": {"urgent": {"type": "noul", "noul": 0.87}},
+            "usage": {"input_tokens": 283, "output_tokens": 20, "cached_tokens": 40, "cache_write_tokens": 10},
+        }
+    )
+    await litellm.asystemone(
+        model="openrouter/typesafe/jev-1.13",
+        state="Customer writes: my payout has failed three days in a row.",
+        questions={"urgent": {"type": "noul", "instructions": "Is this urgent?"}},
+        api_key="caller-key",
+        metadata={"trace_id": trace_id},
+    )
+    await _flush_langfuse()
+    assert upstream.call_count == 1
+    _expected_generation(route, "systemone.json", trace_id)
+    assert _generation_response_id(route, trace_id) == "decision-1"
 
 
 @pytest.mark.asyncio
