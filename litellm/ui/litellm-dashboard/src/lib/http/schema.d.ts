@@ -10469,6 +10469,150 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/management/v1/budget_increase_requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Budget Increase Requests
+         * @description List the admin review queue, optionally filtered by entity type, ID, and status.
+         */
+        get: operations["list_budget_increase_requests_management_v1_budget_increase_requests_get"];
+        put?: never;
+        /**
+         * Submit Budget Increase Request
+         * @description Submit a budget increase request for a user, team, team member, organization, or virtual key.
+         */
+        post: operations["submit_budget_increase_request_management_v1_budget_increase_requests_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/budget_increase_requests/quota": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Budget Increase Quota
+         * @description Return OSS all-time request quota usage (10 free on OSS, unlimited on Enterprise).
+         */
+        get: operations["get_budget_increase_quota_management_v1_budget_increase_requests_quota_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/budget_increase_requests/{request_id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve Budget Increase Request
+         * @description Approve a pending request. Pass null for unlimited unless the member's team has a default budget.
+         */
+        post: operations["approve_budget_increase_request_management_v1_budget_increase_requests__request_id__approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/budget_increase_requests/{request_id}/assign_autorouter": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Assign Budget Request Autorouter
+         * @description Grant access to an existing Autorouter without changing the entity's cap.
+         */
+        post: operations["assign_budget_request_autorouter_management_v1_budget_increase_requests__request_id__assign_autorouter_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/budget_increase_requests/{request_id}/chart.png": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Budget Increase Chart
+         * @description Render an on-demand usage chart PNG for the request without persisting blobs in Postgres.
+         */
+        get: operations["get_budget_increase_chart_management_v1_budget_increase_requests__request_id__chart_png_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/budget_increase_requests/{request_id}/deny": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deny Budget Increase Request
+         * @description Deny a pending request as a proxy admin, with an optional reason.
+         */
+        post: operations["deny_budget_increase_request_management_v1_budget_increase_requests__request_id__deny_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/budget_increase_requests/{request_id}/insights": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Budget Increase Insights
+         * @description Read Lens insights for the entity on this request as a proxy admin.
+         */
+        get: operations["get_budget_increase_insights_management_v1_budget_increase_requests__request_id__insights_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/management/v1/budgets": {
         parameters: {
             query?: never;
@@ -30672,6 +30816,11 @@ export interface components {
              */
             turns: number;
         };
+        /** AutorouterAssignment */
+        AutorouterAssignment: {
+            /** Autorouter Model */
+            autorouter_model: string;
+        };
         /** AwsSessionTag */
         AwsSessionTag: {
             /** Key */
@@ -31676,6 +31825,34 @@ export interface components {
             /** Expected Revision */
             expected_revision: string;
         };
+        /** BudgetIncreaseApproval */
+        BudgetIncreaseApproval: {
+            /** New Max Budget */
+            new_max_budget?: number | null;
+        };
+        /** BudgetIncreaseDenial */
+        BudgetIncreaseDenial: {
+            /** Reason */
+            reason?: string | null;
+        };
+        /** BudgetIncreaseQuota */
+        BudgetIncreaseQuota: {
+            /**
+             * Enterprise Required For Unlimited
+             * @default true
+             */
+            enterprise_required_for_unlimited: boolean;
+            /** Is Enterprise */
+            is_enterprise: boolean;
+            /** Limit All Time */
+            limit_all_time?: number | null;
+            /** Remaining */
+            remaining?: number | null;
+            /** Upgrade Message */
+            upgrade_message?: string | null;
+            /** Used All Time */
+            used_all_time?: number | null;
+        };
         /** BudgetIncreaseRejection */
         BudgetIncreaseRejection: {
             /** Review Notes */
@@ -31724,6 +31901,20 @@ export interface components {
             expires_at: string;
             /** Reason */
             reason?: string | null;
+            /** Requested Max Budget */
+            requested_max_budget: number;
+        };
+        /** BudgetIncreaseSubmission */
+        BudgetIncreaseSubmission: {
+            /** Entity Id */
+            entity_id: string;
+            /**
+             * Entity Type
+             * @enum {string}
+             */
+            entity_type: "user" | "team" | "team_member" | "organization" | "key";
+            /** Justification */
+            justification: string;
             /** Requested Max Budget */
             requested_max_budget: number;
         };
@@ -31786,6 +31977,15 @@ export interface components {
         BudgetRequest: {
             /** Budgets */
             budgets: string[];
+        };
+        /** BudgetRequestInsights */
+        BudgetRequestInsights: {
+            insights?: components["schemas"]["JsonValue"];
+            /**
+             * Lens Connected
+             * @default false
+             */
+            lens_connected: boolean;
         };
         /** BudgetTemplate */
         BudgetTemplate: {
@@ -39110,6 +39310,13 @@ export interface components {
         ListResponse_Organization_: {
             /** Data */
             data: components["schemas"]["Organization"][];
+            links: components["schemas"]["ListLinks"];
+            meta: components["schemas"]["ListMeta"];
+        };
+        /** ListResponse[SmartBudgetIncreaseRequest] */
+        ListResponse_SmartBudgetIncreaseRequest_: {
+            /** Data */
+            data: components["schemas"]["SmartBudgetIncreaseRequest"][];
             links: components["schemas"]["ListLinks"];
             meta: components["schemas"]["ListMeta"];
         };
@@ -52411,6 +52618,46 @@ export interface components {
             reason: string;
             /** User Id */
             user_id: string;
+        };
+        /** SmartBudgetIncreaseRequest */
+        SmartBudgetIncreaseRequest: {
+            /** Autorouter Model */
+            autorouter_model?: string | null;
+            /** Current Max Budget */
+            current_max_budget?: number | null;
+            /** Current Spend */
+            current_spend?: number | null;
+            /** Denial Reason */
+            denial_reason?: string | null;
+            /** Entity Id */
+            entity_id: string;
+            /**
+             * Entity Type
+             * @enum {string}
+             */
+            entity_type: "user" | "team" | "team_member" | "organization" | "key";
+            /** Justification */
+            justification: string;
+            /** Request Id */
+            request_id: string;
+            /** Requested Max Budget */
+            requested_max_budget: number;
+            /** Reviewed At */
+            reviewed_at?: string | null;
+            /** Reviewed By */
+            reviewed_by?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending_review" | "approved" | "denied" | "autorouter_assigned";
+            /**
+             * Submitted At
+             * Format: date-time
+             */
+            submitted_at: string;
+            /** Submitted By */
+            submitted_by: string;
         };
         /** Span */
         Span: {
@@ -74483,6 +74730,261 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AppOrganization"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_budget_increase_requests_management_v1_budget_increase_requests_get: {
+        parameters: {
+            query?: {
+                entity_type?: ("user" | "team" | "team_member" | "organization" | "key") | null;
+                status?: ("pending_review" | "approved" | "denied" | "autorouter_assigned") | null;
+                entity_id?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListResponse_SmartBudgetIncreaseRequest_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_budget_increase_request_management_v1_budget_increase_requests_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BudgetIncreaseSubmission"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SmartBudgetIncreaseRequest"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_budget_increase_quota_management_v1_budget_increase_requests_quota_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetIncreaseQuota"];
+                };
+            };
+        };
+    };
+    approve_budget_increase_request_management_v1_budget_increase_requests__request_id__approve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["BudgetIncreaseApproval"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SmartBudgetIncreaseRequest"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    assign_budget_request_autorouter_management_v1_budget_increase_requests__request_id__assign_autorouter_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutorouterAssignment"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SmartBudgetIncreaseRequest"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_budget_increase_chart_management_v1_budget_increase_requests__request_id__chart_png_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deny_budget_increase_request_management_v1_budget_increase_requests__request_id__deny_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["BudgetIncreaseDenial"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SmartBudgetIncreaseRequest"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_budget_increase_insights_management_v1_budget_increase_requests__request_id__insights_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetRequestInsights"];
                 };
             };
             /** @description Validation Error */
