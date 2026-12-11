@@ -5631,6 +5631,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-ws-relay"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "litellm-error",
+ "litellm-http",
+ "litellm-inference",
+ "litellm-llms",
+ "litellm-redaction",
+ "litellm-secret-value",
+ "parking_lot",
+ "rstest",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "litellm-yaml"
 version = "0.1.0"
 dependencies = [
