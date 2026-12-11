@@ -430,6 +430,7 @@ def _model_contains_known_llm_provider(model: str) -> bool:
 
 
 LOGGED_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_LOGGED_METADATA: Final = TypeAdapter(Mapping[object, object])
 
 
 def configured_search_cost_per_query(call: LoggedCall | None) -> float | None:
@@ -485,7 +486,7 @@ def deployment_model_info(
             cast(ModelInfo, model_info)  # cast-ok: the deployment row the router logged, read as it stands
             for metadata_key in ("metadata", "litellm_metadata")
             if isinstance(metadata := litellm_params.get(metadata_key), Mapping)
-            and (model_info := LOGGED_LITELLM_PARAMS.validate_python(metadata).get("model_info")) is not None
+            and (model_info := _LOGGED_METADATA.validate_python(metadata).get("model_info")) is not None
         ),
         None,
     )
