@@ -23,9 +23,9 @@ use pyo3::{
 use rstest::rstest;
 use support::{
     HookScript, Interpreter, Log, MachineFactory, OpScript, Synthetic, binding, call_options,
-    draining_streaming_machine, draining_streaming_machine_with_limit, failing_machine, handed, hooks, interpreter, lifecycle_module,
-    open_stream, open_stream_from, read_all, run_composed, run_scripted, settled, success_machine,
-    tailed_streaming_machine,
+    draining_streaming_machine, draining_streaming_machine_with_limit, failing_machine, handed,
+    hooks, interpreter, lifecycle_module, open_stream, open_stream_from, read_all, run_composed,
+    run_scripted, settled, success_machine, tailed_streaming_machine,
 };
 
 fn observed(capacity: usize) -> (CallOptions, impl FnMut() -> Vec<CallEvent>) {
