@@ -3518,6 +3518,25 @@ def test_password_refresh_keeps_main_s_rule_that_a_url_password_wins_over_the_pa
     assert redis_kwargs["url"] == "rediss://cache.example.com:6380"
 
 
+def test_password_refresh_re_reads_a_url_held_password_for_a_cluster_too(
+    clean_redis_environment, password_read_every_connection
+):
+    """redis-py's cluster client also takes the password out of a url it is given, so main uses the url's password
+    there as well."""
+    with patch.dict(os.environ, {"CACHE_URL": _url_with_credentials("url-user")}):
+        redis_kwargs = merge_redis_kwargs(
+            {
+                "url": "os.environ/CACHE_URL",
+                "startup_nodes": [{"host": "cache.example.com", "port": 6380}],
+                "password_refresh": True,
+            }
+        )
+        credentials = redis_kwargs["credential_provider"].get_credentials()
+
+    assert credentials == ("url-user", _URL_PASSWORD)
+    assert redis_kwargs["url"] == "rediss://cache.example.com:6380"
+
+
 def test_password_refresh_leaves_a_url_without_a_password_as_main_does(clean_redis_environment):
     with patch.dict(os.environ, {"CACHE_PASSWORD": "ignored-next-to-a-url"}):
         redis_kwargs = _get_redis_client_logic(

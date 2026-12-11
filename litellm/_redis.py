@@ -660,9 +660,8 @@ def _with_refreshing_password(
     password: Final = _setting_text(merged, "password")
     url_username, url_password = _url_credentials(merged)
     username: Final = _setting_text(merged, "username") or url_username
-    if _setting_text(merged, "url") is not None and not merged.get("startup_nodes"):
-        if not url_password:
-            return merged
+    has_url: Final = _setting_text(merged, "url") is not None
+    if has_url and url_password:
         url_secret: Final = _refreshed_secret_name(configured_url, _DEFAULT_URL_SECRET, "Redis url with a password")
         if url_secret is None:
             return merged
@@ -671,6 +670,8 @@ def _with_refreshing_password(
         )
         url_provider.seed(url_password)
         return _with_provider(merged, url_provider)
+    if has_url and not merged.get("startup_nodes"):
+        return merged
     if password is None and _reference_name(configured_password) is None:
         return merged
     secret_name: Final = _refreshed_secret_name(configured_password, _DEFAULT_PASSWORD_SECRET, "password")
