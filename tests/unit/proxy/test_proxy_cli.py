@@ -44,13 +44,25 @@ from litellm.proxy import proxy_cli
 from litellm.proxy.control_plane.main import serve as serve_control_plane
 from litellm.proxy.control_plane.settings import ControlPlaneSettings
 from litellm.proxy.db.connection_budget import RUST_READER_CONNECTIONS_ENV_VAR, RUST_WRITER_CONNECTIONS_ENV_VAR
-from litellm.proxy.db.db_url_settings import PRISMA_APPLICATION_NAME
+from litellm.proxy.db.db_url_settings import PRISMA_APPLICATION_NAME, SessionTimeouts, translate_libpq_ssl_params
 from litellm.proxy.proxy_cli import CliDependencies, ProxyInitializationHelpers, run_server
 from litellm.proxy.rust_forward.mode import Supervised, supervised_environment
 from litellm.proxy.rust_forward.server import Listener, Server
 from litellm.proxy.server_listener import AssignedPort, InheritedFd
 from litellm.proxy.shutdown.graceful_shutdown_manager import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, GracefulShutdownManager
 from tests.unit.proxy.control_plane.support import MASTER_KEY, Licensed
+
+
+def _prisma_url_params() -> dict[str, str]:
+    return dict(urlparse.parse_qsl(urlparse.urlsplit(os.environ.get("DATABASE_URL", "")).query))
+
+
+def _options_after(existing: str, timeouts: SessionTimeouts) -> str:
+    query: Final = f"?{urlparse.urlencode({'options': existing})}" if existing else ""
+    rendered: Final = translate_libpq_ssl_params(
+        f"postgresql://u@db.example.com:5432/litellm{query}", "DATABASE_URL", session_timeouts=timeouts
+    )
+    return dict(urlparse.parse_qsl(urlparse.urlsplit(rendered).query)).get("options", "")
 
 
 @pytest.fixture(autouse=True)
@@ -994,8 +1006,6 @@ class TestProxyInitializationHelpers:
             # This is simulating what happens in the run_server function when database_url is None
             import urllib.parse
 
-            from litellm.proxy.proxy_cli import append_query_params
-
             database_host = os.environ["DATABASE_HOST"]
             database_username = os.environ["DATABASE_USERNAME"]
             database_password = os.environ["DATABASE_PASSWORD"]
@@ -1016,18 +1026,6 @@ class TestProxyInitializationHelpers:
                 "postgresql://user%40with%2Bspecial:test-password-special-chars@localhost:5432/db_name%2Ftest"
             )
             assert database_url == expected_url
-
-            # Test appending query parameters
-            params = {"connection_limit": 10, "pool_timeout": 60}
-            modified_url = append_query_params(database_url, params)
-            assert "connection_limit=10" in modified_url
-            assert "pool_timeout=60" in modified_url
-
-    def test_append_query_params_handles_missing_url(self):
-        from litellm.proxy.proxy_cli import append_query_params
-
-        modified_url = append_query_params(None, {"connection_limit": 10})
-        assert modified_url == ""
 
     @patch("uvicorn.run")
     @patch("atexit.register")  # critical
@@ -1364,12 +1362,6 @@ class TestProxyInitializationHelpers:
                 },
             ),
             patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.get_default_unvicorn_init_args") as mock_get_args,
-            patch(
-                "litellm.proxy.proxy_cli.append_query_params",
-                side_effect=lambda url, params: (
-                    f"{url}?connection_limit={params['connection_limit']}&pool_timeout={params['pool_timeout']}"
-                ),
-            ) as mock_append_query_params,
         ):
             mock_get_args.return_value = {
                 "app": "litellm.proxy.proxy_server:app",
@@ -1383,11 +1375,10 @@ class TestProxyInitializationHelpers:
             )
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
-            mock_append_query_params.assert_called()
-            appended_params = mock_append_query_params.call_args.args[1]
+            appended_params = _prisma_url_params()
             # The writer's limit of 5 is split, 2 of them going to the Rust pool beside Prisma
-            assert appended_params["connection_limit"] == 3
-            assert appended_params["pool_timeout"] == expected_timeout
+            assert appended_params["connection_limit"] == "3"
+            assert appended_params["pool_timeout"] == str(expected_timeout)
 
     def test_build_db_connection_url_params_defaults(self):
         from litellm.proxy.proxy_cli import _build_db_connection_url_params
@@ -1485,10 +1476,6 @@ class TestProxyInitializationHelpers:
                 },
             ),
             patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.get_default_unvicorn_init_args") as mock_get_args,
-            patch(
-                "litellm.proxy.proxy_cli.append_query_params",
-                side_effect=lambda url, params: str(url),
-            ) as mock_append_query_params,
         ):
             mock_get_args.return_value = {
                 "app": "litellm.proxy.proxy_server:app",
@@ -1502,12 +1489,11 @@ class TestProxyInitializationHelpers:
             )
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
-            mock_append_query_params.assert_called()
-            appended_params = mock_append_query_params.call_args.args[1]
-            assert appended_params["connect_timeout"] == 15
-            assert appended_params["socket_timeout"] == 120
+            appended_params = _prisma_url_params()
+            assert appended_params["connect_timeout"] == "15"
+            assert appended_params["socket_timeout"] == "120"
             assert appended_params["pgbouncer"] == "true"
-            assert appended_params["statement_cache_size"] == 0
+            assert appended_params["statement_cache_size"] == "0"
 
     def test_build_db_connection_url_params_disable_prepared_statements(self):
         from litellm.proxy.proxy_cli import _build_db_connection_url_params
@@ -1596,10 +1582,6 @@ class TestProxyInitializationHelpers:
                 },
             ),
             patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.get_default_unvicorn_init_args") as mock_get_args,
-            patch(
-                "litellm.proxy.proxy_cli.append_query_params",
-                side_effect=lambda url, params: str(url),
-            ) as mock_append_query_params,
         ):
             mock_get_args.return_value = {
                 "app": "litellm.proxy.proxy_server:app",
@@ -1613,8 +1595,7 @@ class TestProxyInitializationHelpers:
             )
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
-            mock_append_query_params.assert_called()
-            appended_params = mock_append_query_params.call_args.args[1]
+            appended_params = _prisma_url_params()
             if expect_pgbouncer:
                 assert appended_params["pgbouncer"] == "true"
             else:
@@ -1683,10 +1664,6 @@ class TestProxyInitializationHelpers:
                 },
             ),
             patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.get_default_unvicorn_init_args") as mock_get_args,
-            patch(
-                "litellm.proxy.proxy_cli.append_query_params",
-                side_effect=lambda url, params: str(url),
-            ) as mock_append_query_params,
         ):
             mock_get_args.return_value = {
                 "app": "litellm.proxy.proxy_server:app",
@@ -1700,7 +1677,7 @@ class TestProxyInitializationHelpers:
             )
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
-            appended_params = mock_append_query_params.call_args.args[1]
+            appended_params = _prisma_url_params()
             if expect_pgbouncer:
                 assert appended_params["pgbouncer"] == "true", appended_params
             else:
@@ -1756,10 +1733,6 @@ class TestProxyInitializationHelpers:
                 },
             ),
             patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.get_default_unvicorn_init_args") as mock_get_args,
-            patch(
-                "litellm.proxy.proxy_cli.append_query_params",
-                side_effect=lambda url, params: str(url),
-            ) as mock_append_query_params,
         ):
             mock_get_args.return_value = {
                 "app": "litellm.proxy.proxy_server:app",
@@ -1774,7 +1747,7 @@ class TestProxyInitializationHelpers:
 
             assert isinstance(result.exception, ValueError), f"exit_code={result.exit_code}, output={result.output}"
             assert "DATABASE_DISABLE_PREPARED_STATEMENTS" in str(result.exception), result.exception
-            mock_append_query_params.assert_not_called()
+            assert _prisma_url_params() == {}
 
     @patch("uvicorn.run")
     @patch("atexit.register")
@@ -3725,9 +3698,7 @@ class TestPostgresStatementTimeoutOptions:
         ],
     )
     def test_pg_options_with_timeouts(self, existing, statement_timeout, lock_timeout, expected):
-        from litellm.proxy.proxy_cli import _pg_options_with_timeouts
-
-        assert _pg_options_with_timeouts(existing, statement_timeout, lock_timeout) == expected
+        assert _options_after(existing, SessionTimeouts(statement_timeout, lock_timeout)) == expected
 
     @pytest.mark.parametrize(
         "existing, idle_timeout, expected",
@@ -3751,9 +3722,7 @@ class TestPostgresStatementTimeoutOptions:
         """A transaction that opened and then stalled holds its connection and its
         locks for as long as the client stays silent; ``idle_in_transaction_session_timeout``
         is the only server-side bound on that, so it rides the same ``options`` string."""
-        from litellm.proxy.proxy_cli import _pg_options_with_timeouts
-
-        assert _pg_options_with_timeouts(existing, 60, 15, idle_timeout) == expected
+        assert _options_after(existing, SessionTimeouts(60, 15, idle_timeout)) == expected
 
     def test_timeouts_reach_the_database_url_from_general_settings(self, tmp_path):
         """The whole point of the setting: it has to land on DATABASE_URL."""

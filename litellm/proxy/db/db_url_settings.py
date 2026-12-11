@@ -44,6 +44,7 @@ import sys
 import tempfile
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
@@ -221,16 +222,44 @@ def _replace_file(target: Path, content: str) -> bool:
 DatabaseUrlSetting = Literal["DATABASE_URL", "DIRECT_URL", "DATABASE_URL_READ_REPLICA"]
 
 
-def translate_libpq_ssl_params(
-    url: str, setting: DatabaseUrlSetting, resolve_root_cert: RootCertResolver = pin_bundle_root
-) -> str:
-    """Rewrite libpq's certificate-verification params into Prisma's dialect.
+@dataclass(frozen=True, slots=True)
+class SessionTimeouts:
+    """Server-side bounds, in seconds, that Prisma's url carries in ``options`` unless the url pins them."""
 
-    The rewrite itself lives in Rust (``litellm-db-resolve``), which reads the same URL for the native
-    pool. ``sslrootcert`` becomes ``sslcert`` after ``resolve_root_cert`` narrows a multi-root bundle to
-    the server's root.
+    statement_timeout: float | None = None
+    lock_timeout: float | None = None
+    idle_in_transaction_session_timeout: float | None = None
+
+
+QueryParams: TypeAlias = Mapping[str, str | int | float]
+NO_PARAMS: Final[QueryParams] = MappingProxyType({})
+
+
+def translate_libpq_ssl_params(
+    url: str,
+    setting: DatabaseUrlSetting,
+    resolve_root_cert: RootCertResolver = pin_bundle_root,
+    *,
+    over: QueryParams = NO_PARAMS,
+    under: QueryParams = NO_PARAMS,
+    session_timeouts: SessionTimeouts = SessionTimeouts(),
+) -> str:
+    """The url Prisma connects with for ``url``, rendered in Rust (``litellm-db-resolve``).
+
+    ``over`` replaces what the url pins and ``under`` only fills what it leaves out. libpq's TLS params become
+    Prisma's, with ``sslrootcert`` turned into ``sslcert`` after ``resolve_root_cert`` narrows a multi-root
+    bundle to the server's root.
     """
-    return quaint_url(url, setting, resolve_root_cert)
+    return quaint_url(
+        url,
+        setting,
+        resolve_root_cert,
+        over=tuple((key, str(value)) for key, value in over.items()),
+        under=tuple((key, str(value)) for key, value in under.items()),
+        statement_timeout=session_timeouts.statement_timeout,
+        lock_timeout=session_timeouts.lock_timeout,
+        idle_in_transaction_session_timeout=session_timeouts.idle_in_transaction_session_timeout,
+    )
 
 
 PRISMA_APPLICATION_NAME: Final = "litellm-prisma"
@@ -634,35 +663,30 @@ class DatabaseURLSettings(BaseSettings):
         self._raise_for_unsupported_scheme()
         wrote_writer: Final = self.apply_writer_url_to_env()
 
+        # DATABASE_DISABLE_PREPARED_STATEMENTS maps to Prisma's `pgbouncer=true`
+        # URL param, same as the CLI's `database_disable_prepared_statements`
+        # config key. An explicit `pgbouncer` value already on the URL wins.
+        writer_defaults: Final = MappingProxyType(
+            {
+                **({"pgbouncer": "true"} if self.disable_prepared_statements else {}),
+                **idle_lifetime_params(self.max_idle_connection_lifetime),
+            }
+        )
         writer_settings: Final[tuple[DatabaseUrlSetting, ...]] = ("DATABASE_URL", "DIRECT_URL")
         for env_var in writer_settings:
             url = os.environ.get(env_var)
             if url:
-                os.environ[env_var] = translate_libpq_ssl_params(url, env_var)
-
-        # DATABASE_DISABLE_PREPARED_STATEMENTS maps to Prisma's `pgbouncer=true`
-        # URL param, same as the CLI's `database_disable_prepared_statements`
-        # config key. An explicit `pgbouncer` value already on the URL wins.
-        if self.disable_prepared_statements:
-            for env_var in ("DATABASE_URL", "DIRECT_URL"):
-                url = os.environ.get(env_var)
-                if url:
-                    os.environ[env_var] = add_missing_query_params(url, MappingProxyType({"pgbouncer": "true"}))
-
-        lifetime_params: Final = idle_lifetime_params(self.max_idle_connection_lifetime)
-        for env_var in ("DATABASE_URL", "DIRECT_URL"):
-            url = os.environ.get(env_var)
-            if url:
-                os.environ[env_var] = add_missing_query_params(url, lifetime_params)
+                os.environ[env_var] = translate_libpq_ssl_params(url, env_var, under=writer_defaults)
 
         # The reader inherits the writer's connection params (pool size, timeouts,
         # pgbouncer mode). Without this the reader pool ignores the configured cap
         # and falls back to Prisma's `num_physical_cpus * 2 + 1` default.
         reader_url: Final = self.build_reader_url() or self.database_url_read_replica
         if reader_url is not None:
-            os.environ["DATABASE_URL_READ_REPLICA"] = add_missing_query_params(
-                translate_libpq_ssl_params(reader_url, "DATABASE_URL_READ_REPLICA"),
-                connection_params_from_url(os.environ.get("DATABASE_URL", "")),
+            os.environ["DATABASE_URL_READ_REPLICA"] = translate_libpq_ssl_params(
+                reader_url,
+                "DATABASE_URL_READ_REPLICA",
+                under=connection_params_from_url(os.environ.get("DATABASE_URL", "")),
             )
 
         return wrote_writer

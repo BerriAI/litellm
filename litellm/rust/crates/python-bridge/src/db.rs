@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::UNIX_EPOCH};
 
 use litellm_db::{Call, ClientIdentity, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
-use litellm_db_resolve::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, Setting};
+use litellm_db_resolve::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, Setting, quaint};
 use litellm_host_python::PythonContext;
 use litellm_secret_value::SecretValue;
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -72,13 +72,31 @@ impl Observer for PythonEvents {
 
 /// The url quaint, and so Prisma, connects with for `url`, read from the variable `setting` names: libpq's TLS
 /// settings moved into the keys quaint reads, with each CA `sslrootcert` names handed to
-/// `resolve_root_cert(path, host, port)` first. Text the pool cannot read is returned as written, so the
-/// client that reads it reports what is wrong.
+/// `resolve_root_cert(path, host, port)` first. `over` replaces what the url pins and `under` only fills what
+/// it leaves out, and each timeout, in seconds, reaches the server through `options` unless the url sets it.
+/// Text the pool cannot read is returned as written, so the client that reads it reports what is wrong.
 #[pyfunction]
+#[pyo3(signature = (
+    url,
+    setting,
+    resolve_root_cert,
+    *,
+    over = Vec::new(),
+    under = Vec::new(),
+    statement_timeout = None,
+    lock_timeout = None,
+    idle_in_transaction_session_timeout = None,
+))]
+#[expect(clippy::too_many_arguments, reason = "keyword arguments of one Python call")]
 pub(crate) fn quaint_url(
     url: &str,
     setting: &str,
     resolve_root_cert: &Bound<'_, PyAny>,
+    over: Vec<(String, String)>,
+    under: Vec<(String, String)>,
+    statement_timeout: Option<f64>,
+    lock_timeout: Option<f64>,
+    idle_in_transaction_session_timeout: Option<f64>,
 ) -> PyResult<String> {
     let setting = setting
         .parse::<Setting>()
@@ -86,7 +104,29 @@ pub(crate) fn quaint_url(
     let Ok(parsed) = litellm_db_resolve::DatabaseUrl::parse(setting, url) else {
         return Ok(url.to_owned());
     };
-    let unpinned = litellm_db_resolve::quaint::connect_options(&parsed);
+    let overlay = quaint::Overlay {
+        pairs: over
+            .into_iter()
+            .map(|(name, value)| (name, Rule::OverUrl(value)))
+            .chain(
+                under
+                    .into_iter()
+                    .map(|(name, value)| (name, Rule::UnderUrl(value))),
+            )
+            .collect(),
+        session_timeouts: [
+            ("statement_timeout", statement_timeout),
+            ("lock_timeout", lock_timeout),
+            (
+                "idle_in_transaction_session_timeout",
+                idle_in_transaction_session_timeout,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, seconds)| seconds.map(|seconds| (name, (seconds * 1000.0) as i64)))
+        .collect(),
+    };
+    let unpinned = quaint::connect_options(&parsed, &overlay);
     let sslcerts = unpinned
         .root_certs
         .iter()
