@@ -5,7 +5,9 @@ GET /model_group/info (`model_group_info`). An alias the caller can complete on 
 next to its target and resolves by name.
 """
 
+import asyncio
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from itertools import chain
 from typing import Final
@@ -13,11 +15,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from starlette.requests import Request
 
 import litellm
 from litellm import Router
+from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
 from litellm.integrations.custom_logger_v2.enforcement import DeclaredView
@@ -876,3 +879,79 @@ async def test_anthropic_listing_describes_each_row_as_the_listing_of_the_team_t
 
     assert ("b-chat", "team b's own model") in union, union
     assert union == [*own, *(row for row in other if row[0] not in dict(own))]
+
+
+class _ListingFailureFor(CustomLogger):
+    def __init__(self, team_id: str, failure: BaseException) -> None:
+        super().__init__()
+        self.team_id = team_id
+        self.failure = failure
+
+    async def async_filter_listed_models(
+        self, user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]
+    ) -> Sequence[str]:
+        if user_api_key_dict.team_id == self.team_id:
+            raise self.failure
+        return model_names
+
+
+class _CacheThatCannotRead(UserApiKeyCache):
+    def __init__(self, unreadable: AuthObject) -> None:
+        super().__init__()
+        self.unreadable = unreadable
+
+    async def async_get_cache(
+        self, key: AuthObject, *, local_only: bool = False, model_type: type[BaseModel] | None = None
+    ) -> object:
+        if key.key == self.unreadable.key:
+            raise ConnectionError("the cache cannot be reached")
+        return await super().async_get_cache(key, local_only=local_only, model_type=model_type)
+
+
+@pytest.mark.asyncio
+async def test_v1_models_lists_the_callers_own_team_and_logs_the_team_whose_listing_callback_failed(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ListingFailureFor("team-b", RuntimeError("callback failed"))])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    await _store_teams(team_rows, _team_a(), _team_b())
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+
+    with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
+        listed: Final = await _v1_models(caller, request=_models_request())
+
+    assert listed == _TEAM_A_LISTING
+    assert "Could not list models as team team-b (RuntimeError)" in caplog.messages
+
+
+@pytest.mark.asyncio
+async def test_v1_models_lists_the_callers_own_team_when_the_cache_cannot_read_another_team(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache: Final = _CacheThatCannotRead(AuthObject.team("team-b"))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    await _store_teams(cache, _team_a(), _team_b())
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+
+    assert await _v1_models(caller, request=_models_request()) == _TEAM_A_LISTING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failing_team", "failure"),
+    [
+        pytest.param("team-a", RuntimeError("callback failed"), id="the_callers_own_team_fails"),
+        pytest.param("team-b", asyncio.CancelledError(), id="listing_another_team_is_cancelled"),
+    ],
+)
+async def test_v1_models_still_raises_its_own_teams_failure_and_any_cancellation(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch, failing_team: str, failure: BaseException
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ListingFailureFor(failing_team, failure)])
+    ProxyLogging._callback_capabilities_cache.clear()
+    await _store_teams(team_rows, _team_a(), _team_b())
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+
+    with pytest.raises(type(failure)):
+        await _v1_models(caller, request=_models_request())

@@ -13054,14 +13054,17 @@ async def _model_selected_team_listings(
     team_ids: Final = await proxy_jwt.model_selected_teams(
         user_api_key_dict, litellm_jwtauth, partial(_jwt_user_teams, user_api_key_dict)
     )
-    listings: Final = await asyncio.gather(
-        *(
-            _team_model_listing(user_api_key_dict, team_id, list_models)
-            for team_id in team_ids
-            if team_id != user_api_key_dict.team_id
-        )
+    other_ids: Final = tuple(team_id for team_id in team_ids if team_id != user_api_key_dict.team_id)
+    outcomes: Final = await asyncio.gather(
+        *(_team_model_listing(user_api_key_dict, team_id, list_models) for team_id in other_ids),
+        return_exceptions=True,
     )
-    return tuple(listing for listing in listings if listing is not None)
+    for team_id, outcome in zip(other_ids, outcomes, strict=True):
+        if isinstance(outcome, Exception):
+            verbose_proxy_logger.debug("Could not list models as team %s (%s)", team_id, type(outcome).__name__)
+        elif isinstance(outcome, BaseException):
+            raise outcome
+    return tuple(outcome for outcome in outcomes if isinstance(outcome, tuple))
 
 
 def _added_row_descriptions(
