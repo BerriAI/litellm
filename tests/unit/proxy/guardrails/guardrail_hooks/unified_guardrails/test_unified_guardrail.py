@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -1184,6 +1185,7 @@ class TestStreamingTransform:
         assert _streamed_refusal(out) == "I'M SORRY, I CAN'T HELP."
         assert [choice.finish_reason for item in out for choice in item.choices if choice.finish_reason] == ["stop"]
         assert out[-1].choices[0].finish_reason == "stop"
+        assert [served.refusal for served in served_stream_output_texts(out) or ()] == ["I'M SORRY, I CAN'T HELP."]
 
     @pytest.mark.asyncio
     async def test_incremental_diff_blocked_refusal_never_reaches_the_client(self):
