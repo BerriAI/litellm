@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -81,6 +82,7 @@ class RecordedBatchCost(BaseModel):
 
 
 _DECODED_BATCH_LINE: Final = TypeAdapter(object)
+_USAGE_FIELDS: Final = TypeAdapter(dict[str, JsonValue])
 batch_cost_is_final: Final = core_batch_utils.batch_cost_is_final
 
 
@@ -191,23 +193,8 @@ async def handle_completed_batch(
         batch, custom_llm_provider=custom_llm_provider, litellm_params=litellm_params
     )
 
-    output_file_result: Final = (
-        calculate_vertex_ai_batch_cost_and_usage(
-            _iter_batch_output_entries(file_content),
-            model_name,
-            model_info=model_info,
-            vertex_location=vertex_location,
-        )
-        if _uses_native_vertex_output(
-            custom_llm_provider, model_name, next(_iter_batch_output_entries(file_content), None)
-        )
-        else _aggregate_batch_cost_usage_models(
-            entries=_iter_batch_output_entries(file_content),
-            custom_llm_provider=custom_llm_provider,
-            model_name=model_name,
-            model_info=model_info,
-            vertex_location=vertex_location,
-        )
+    output_file_result: Final = await asyncio.to_thread(
+        _price_batch_output, file_content, custom_llm_provider, model_name, model_info, vertex_location
     )
 
     if not error_file_failed_requests:
@@ -218,6 +205,31 @@ async def handle_completed_batch(
 
 
 _handle_completed_batch = handle_completed_batch
+
+
+def _price_batch_output(
+    file_content: bytes,
+    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic", "mistral"],
+    model_name: str | None,
+    model_info: ModelInfo | None,
+    vertex_location: str | None,
+) -> BatchCostUsageResult:
+    if _uses_native_vertex_output(
+        custom_llm_provider, model_name, next(_iter_batch_output_entries(file_content), None)
+    ):
+        return calculate_vertex_ai_batch_cost_and_usage(
+            _iter_batch_output_entries(file_content),
+            model_name,
+            model_info=model_info,
+            vertex_location=vertex_location,
+        )
+    return _aggregate_batch_cost_usage_models(
+        entries=_iter_batch_output_entries(file_content),
+        custom_llm_provider=custom_llm_provider,
+        model_name=model_name,
+        model_info=model_info,
+        vertex_location=vertex_location,
+    )
 
 
 class _LineOutcome(Enum):
@@ -385,20 +397,13 @@ def _combined_reported_batch_usage(usages: tuple[Usage | None, ...]) -> Mapping[
     reported: Final = [usage for usage in usages if usage is not None]
     if not reported:
         return None
-    fields: Final = tuple(TypeAdapter(dict[str, JsonValue]).validate_python(usage.model_dump()) for usage in reported)
+    fields: Final = tuple(_USAGE_FIELDS.validate_python(usage.model_dump()) for usage in reported)
     quantities: Final = {
         key: sum(value for usage in fields if isinstance(value := usage.get(key), (int, float)))
         for key in OCRUsageInfo.model_fields
         if any(isinstance(usage.get(key), (int, float)) for usage in fields)
     }
     return {**BaseTokenUsageProcessor.combine_usage_objects(usage_objects=reported).model_dump(), **quantities}
-
-
-def _batch_usage_by_request(usages: tuple[tuple[str | None, Usage | None], ...]) -> tuple[Mapping[str, object], ...]:
-    rows: Final = tuple(
-        {"model": model, "usage": usage.model_dump() if usage is not None else None} for model, usage in usages
-    )
-    return tuple(sorted(rows, key=lambda row: json.dumps(row, sort_keys=True)))
 
 
 def _batch_usage_by_model(usages: tuple[tuple[str | None, Usage | None], ...]) -> Mapping[str, object]:
@@ -490,10 +495,11 @@ def _aggregate_batch_cost_usage_models(
         reasoning_tokens=sum(stats.reasoning_tokens for stats in line_stats),
         **cache_token_params,
         batch_usage_by_model=_batch_usage_by_model(tuple((stats.model, stats.usage) for stats in line_stats)),
-        batch_usage_by_request=_batch_usage_by_request(tuple((stats.model, stats.usage) for stats in line_stats)),
         batch_unknown_usage_requests=sum(stats.usage is None for stats in line_stats),
     )
-    batch_models: Final = [model_name] if model_name else [stats.model for stats in line_stats if stats.model]
+    batch_models: Final = (
+        [model_name] if model_name else list(dict.fromkeys(stats.model for stats in line_stats if stats.model))
+    )
     total_prompt_cost: Final = sum((stats.prompt_cost for stats in line_stats), 0.0)
     total_completion_cost: Final = sum((stats.completion_cost for stats in line_stats), 0.0)
     total_cost: Final = total_prompt_cost + total_completion_cost
@@ -571,9 +577,6 @@ def calculate_vertex_ai_batch_cost_and_usage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             batch_usage_by_model=_batch_usage_by_model(
-                tuple((model, stats.usage if stats is not None else None) for model, stats in observations)
-            ),
-            batch_usage_by_request=_batch_usage_by_request(
                 tuple((model, stats.usage if stats is not None else None) for model, stats in observations)
             ),
             batch_unknown_usage_requests=sum(stats is None for stats in row_stats),
