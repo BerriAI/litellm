@@ -19,6 +19,7 @@ import anyio
 from fastapi import HTTPException
 from mcp import MCPError, ReadResourceResult, Resource
 from mcp.types import (
+    INVALID_REQUEST,
     METHOD_NOT_FOUND,
     CallToolRequest,
     CallToolRequestParams,
@@ -4223,20 +4224,23 @@ async def _execute_get_prompt(
     ) = context.legacy_auth()
 
     verbose_logger.debug("MCP mcp_server_tool_call - User API Key Auth from context: %s", user_api_key_auth)
-    return await mcp_get_prompt(
-        name=params.name,
-        arguments=params.arguments,
-        user_api_key_auth=user_api_key_auth,
-        mcp_auth_header=mcp_auth_header,
-        mcp_servers=mcp_servers,
-        mcp_server_auth_headers=mcp_server_auth_headers,
-        oauth2_headers=oauth2_headers,
-        raw_headers=raw_headers,
-        client_ip=_client_ip,
-        input_responses=params.input_responses,
-        request_state=params.request_state,
-        allow_input_required=context.wire_compat is WireCompat.MODERN,
-    )
+    try:
+        return await mcp_get_prompt(
+            name=params.name,
+            arguments=params.arguments,
+            user_api_key_auth=user_api_key_auth,
+            mcp_auth_header=mcp_auth_header,
+            mcp_servers=mcp_servers,
+            mcp_server_auth_headers=mcp_server_auth_headers,
+            oauth2_headers=oauth2_headers,
+            raw_headers=raw_headers,
+            client_ip=_client_ip,
+            input_responses=params.input_responses,
+            request_state=params.request_state,
+            allow_input_required=context.wire_compat is WireCompat.MODERN,
+        )
+    except ProfileUnavailable as error:  # other HTTPExceptions keep main's wire error
+        raise MCPError(code=INVALID_REQUEST, message=_http_detail_message(error.detail)) from error
 
 
 async def _execute_list_resources(
