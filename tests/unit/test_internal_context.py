@@ -40,7 +40,7 @@ _CACHE_PARAMETER_HELPERS: Final = frozenset(
     }
 )
 # Callers whose every cache call hits a process-local ``InMemoryCache`` (a ``DualCache`` built without
-# ``redis_cache``, a ``local_only=True`` call, the client / logger / tool-name caches), so no Redis span exists.
+# ``redis_cache``, a ``local_only=True`` call, the client / logger caches), so no Redis span exists.
 _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
     {
         "litellm/integrations/datadog/datadog_team_handler.py",
@@ -51,7 +51,6 @@ _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
         "litellm/integrations/shadow_eval_logger.py",
         "litellm/litellm_core_utils/litellm_logging.py",
         "litellm/litellm_core_utils/oauth_token_exchange.py",
-        "litellm/litellm_core_utils/prompt_templates/factory.py",
         "litellm/litellm_core_utils/prompt_templates/image_handling.py",
         "litellm/litellm_core_utils/specialty_caches/dynamic_logging_cache.py",
         "litellm/litellm_core_utils/specialty_caches/service_trace_id_cache.py",

@@ -1470,6 +1470,7 @@ class BaseLLMHTTPHandler:
                     client=client,
                     json_mode=json_mode,
                     litellm_params=litellm_params,
+                    optional_params=_OPTIONAL_PARAMS.validate_python(optional_params),
                     timeout=timeout,
                 )
             completion_stream, headers = self.make_sync_call(
@@ -1639,6 +1640,7 @@ class BaseLLMHTTPHandler:
                 json_mode=json_mode,
                 signed_json_body=signed_json_body,
                 litellm_params=litellm_params,
+                optional_params=optional_params,
                 timeout=timeout,
             )
 
