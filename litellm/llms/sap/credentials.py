@@ -191,10 +191,6 @@ def _config_credential(config: object, name: str) -> str | None:
     return _str_or_none(values.get(prefixed) if values.get(prefixed) is not None else values.get(name))
 
 
-def _env_name(name: str) -> str:
-    return f"AICORE_{name.upper()}"
-
-
 def extract_credentials(source: Source) -> dict[str, str]:
     """Extract all credentials from a source."""
     credentials: Final[dict[str, str]] = {}
