@@ -230,20 +230,24 @@ def test_pick_cheapest_chat_models_keeps_the_provider_listing_order_for_equal_pr
     assert pick_cheapest_chat_models_from_llm_provider(PICKER_PROVIDER, n=2) == list(listed_order)
 
 
-def test_pick_cheapest_chat_models_ranks_chat_rows_by_token_price_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pick_cheapest_chat_models_ranks_unpriced_chat_rows_after_every_priced_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     rows: Final = {
-        "deepseek/fake-token-priced-chat": {"input_cost_per_token": 1e-12, "output_cost_per_token": 1e-12},
-        "deepseek/fake-query-priced-chat": {"input_cost_per_query": 1e-3},
         "deepseek/fake-unpriced-chat": {},
+        "deepseek/fake-zero-priced-chat": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+        "deepseek/fake-token-priced-chat": {"input_cost_per_token": 1e-2, "output_cost_per_token": 1e-2},
+        "deepseek/fake-query-priced-chat": {"input_cost_per_query": 1e-3},
     }
     for name, row in rows.items():
         monkeypatch.setitem(litellm.model_cost, name, {**row, "mode": "chat", "litellm_provider": PICKER_PROVIDER})
     monkeypatch.setitem(litellm.models_by_provider, PICKER_PROVIDER, tuple(rows))
 
-    assert pick_cheapest_chat_models_from_llm_provider(PICKER_PROVIDER, n=3) == [
+    assert pick_cheapest_chat_models_from_llm_provider(PICKER_PROVIDER, n=4) == [
         "deepseek/fake-query-priced-chat",
-        "deepseek/fake-unpriced-chat",
         "deepseek/fake-token-priced-chat",
+        "deepseek/fake-unpriced-chat",
+        "deepseek/fake-zero-priced-chat",
     ]
 
 

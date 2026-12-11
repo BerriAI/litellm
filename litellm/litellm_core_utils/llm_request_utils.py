@@ -226,8 +226,6 @@ def _row_price(model_info: "ModelInfo") -> float:
     token_price: Final = (model_info.get("input_cost_per_token") or 0.0) + (
         model_info.get("output_cost_per_token") or 0.0
     )
-    if token_price or model_info.get("mode") == "chat":
-        return token_price
     unit_price: Final = (
         (model_info.get("input_cost_per_query") or 0.0)
         + (model_info.get("input_cost_per_second") or 0.0)
@@ -236,7 +234,7 @@ def _row_price(model_info: "ModelInfo") -> float:
         + (model_info.get("input_cost_per_image") or 0.0)
         + (model_info.get("ocr_cost_per_page") or 0.0)
     )
-    return unit_price or math.inf
+    return token_price or unit_price or math.inf
 
 
 def _route_rank(model: str, custom_llm_provider: str) -> int | None:

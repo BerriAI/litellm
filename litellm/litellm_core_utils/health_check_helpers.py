@@ -36,12 +36,14 @@ ANTHROPIC_MESSAGES_HEALTH_CHECK_MAX_TOKENS: Final = 16
 RESPONSES_HEALTH_CHECK_MIN_OUTPUT_TOKENS: Final = 16
 WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT: Final = 2
 WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT: Final = 3
+WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT: Final = 5
 WILDCARD_HEALTH_CHECK_MAX_TOKENS: Final = 16
 _WILDCARD_PROBE_COST_MAP_MODES: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {"decisions": DECISIONS_MODEL_MODES, "responses": frozenset({"responses", "chat"})}
 )
 _WILDCARD_TOKEN_CAPPED_MODES: Final = frozenset({"completion", "responses"})
 _WILDCARD_CHAT_PROBED_MODES: Final = frozenset({"chat", "image_generation", "image_edit", "video_generation"})
+_PREVIEW_MODEL_ID: Final = re.compile(r"(?<![a-z0-9])(?:preview|exp|experimental)(?![a-z0-9])", re.IGNORECASE)
 _RESPONSE_HEADERS: Final = TypeAdapter(Mapping[str, object])
 BEDROCK_ANY_MODEL_ROUTES: Final = frozenset({"converse", "invoke"})
 EXTRACTION_HEALTH_CHECK_FIELDS: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
@@ -159,7 +161,7 @@ def _is_route_segment(custom_llm_provider: str, segment: str, model_after_segmen
 
 
 def _wildcard_served_models(
-    wildcard: str, custom_llm_provider: str, ranked_models: Sequence["RankedModel"], limit: int | None
+    wildcard: str, custom_llm_provider: str, ranked_models: Sequence["RankedModel"], limit: int
 ) -> tuple[str, ...]:
     from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 
@@ -180,7 +182,13 @@ def _wildcard_served_models(
     )
     served_model_ids: Final = sorted(
         (ranked for ranked in ranked_model_ids if model_regex.fullmatch(ranked[0])),
-        key=lambda ranked: (ranked[1].is_past_deprecation_date, ranked[1].route_rank, ranked[1].cost, ranked[0]),
+        key=lambda ranked: (
+            ranked[1].is_past_deprecation_date,
+            _PREVIEW_MODEL_ID.search(ranked[0]) is not None,
+            ranked[1].route_rank,
+            ranked[1].cost,
+            ranked[0],
+        ),
     )
     return tuple(
         itertools.islice(
@@ -216,7 +224,10 @@ def wildcard_mode_health_check_models(wildcard: str, custom_llm_provider: str, h
 
     cost_map_modes: Final = _WILDCARD_PROBE_COST_MAP_MODES.get(handler_mode, frozenset({handler_mode}))
     return _wildcard_served_models(
-        wildcard, custom_llm_provider, rank_models_from_llm_provider(custom_llm_provider, cost_map_modes), None
+        wildcard,
+        custom_llm_provider,
+        rank_models_from_llm_provider(custom_llm_provider, cost_map_modes),
+        WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT,
     )
 
 
@@ -225,15 +236,17 @@ def _optional_text(value: object) -> str | None:
 
 
 async def _first_answer(probes: Sequence[Callable[[], Awaitable[object]]]) -> object:
-    from litellm.exceptions import AuthenticationError
+    from litellm.exceptions import BadRequestError, NotFoundError, PermissionDeniedError
 
-    for probe in probes[:-1]:
+    try:
+        return await probes[0]()
+    except (BadRequestError, NotFoundError, PermissionDeniedError) as error:
+        if len(probes) == 1:
+            raise
         try:
-            return await probe()
-        except Exception as error:
-            if isinstance(error, AuthenticationError):
-                raise
-    return await probes[-1]()
+            return await _first_answer(probes[1:])
+        except (BadRequestError, NotFoundError, PermissionDeniedError):
+            raise error from None
 
 
 class HealthCheckHelpers:

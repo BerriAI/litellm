@@ -18,6 +18,7 @@ import litellm
 from litellm.constants import LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME
 from litellm.litellm_core_utils.health_check_helpers import (
     IMAGE_EDIT_HEALTH_CHECK_PROMPT,
+    WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT,
     HealthCheckHelpers,
     default_health_check_mode,
     native_health_check_mode,
@@ -2367,11 +2368,14 @@ _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS: Final = (
 )
 
 
+def _model_not_found(request: httpx.Request) -> httpx.Response:
+    model: Final = json.loads(request.content)["model"]
+    return httpx.Response(404, json={"error": {"message": f"{model} does not exist", "type": "invalid_request_error"}})
+
+
 def _embedding_from_the_large_model_only(request: httpx.Request) -> httpx.Response:
     if json.loads(request.content)["model"] != "text-embedding-fixture-large":
-        return httpx.Response(
-            404, json={"error": {"message": "fixture model not found", "type": "invalid_request_error"}}
-        )
+        return _model_not_found(request)
     return _embedding(request)
 
 
@@ -2424,6 +2428,69 @@ async def test_embedding_mode_wildcard_health_check_that_fails_on_every_served_m
     assert "fixture key lacks embedding access" in response["error"], response
     assert tuple(_sent_models(embeddings_route)) == _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS
     assert not chat_route.called
+
+
+@pytest.mark.asyncio
+async def test_failing_embedding_wildcard_health_check_tries_a_bounded_number_of_models_and_reports_the_first_error(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    served_models: Final = tuple(
+        f"text-embedding-fixture-{rank}" for rank in range(1, WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT + 3)
+    )
+    _register_catalog(
+        monkeypatch,
+        "openai",
+        {f"openai/{model}": ("embedding", rank * 1e-9) for rank, model in enumerate(served_models, start=1)},
+    )
+    upstream: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(side_effect=_model_not_found)
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert tuple(_sent_models(upstream)) == served_models[:WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT]
+    assert f"{served_models[0]} does not exist" in response["error"], response
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_embedding_mode_wildcard_health_check_stops_at_the_first_exhausted_quota(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).respond(
+        429, json={"error": {"message": "fixture quota exceeded", "type": "insufficient_quota"}}
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert "fixture quota exceeded" in response["error"], response
+    assert set(_sent_models(upstream)) == {"text-embedding-fixture-small"}
+
+
+@pytest.mark.asyncio
+async def test_embedding_mode_wildcard_health_check_probes_a_released_model_before_cheaper_preview_ones(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "openai",
+        {
+            "openai/text-embedding-fixture-preview-0409": ("embedding", 1e-10),
+            "openai/text-embedding-fixture-exp-03-07": ("embedding", 2e-10),
+            "openai/text-embedding-fixture-experimental": ("embedding", 3e-10),
+            "openai/text-embedding-fixture-released": ("embedding", 1e-9),
+        },
+    )
+    upstream: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(side_effect=_embedding)
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert "error" not in response, response
+    assert _sent_models(upstream) == ["text-embedding-fixture-released"]
 
 
 @pytest.mark.asyncio
