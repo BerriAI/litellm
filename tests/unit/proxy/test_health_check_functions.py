@@ -1457,5 +1457,59 @@ def test_split_by_model_ids_passes_anything_without_a_listed_model_id_to_the_rou
     assert children == (child,)
 
 
+
+_EU_PROFILE_ARN: Final = "arn:aws:bedrock:eu-central-1:000000000000:application-inference-profile/nova"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model,litellm_params,region",
+    [
+        ("bedrock/us-west-2/us.amazon.nova-pro-v1:0", {}, "us-west-2"),
+        ("bedrock/us-west-2/us.amazon.nova-pro-v1:0", {"model_id": "us.amazon.nova-pro-v1:0"}, "us-west-2"),
+        (
+            "bedrock/us-west-2/us.amazon.nova-pro-v1:0",
+            {"model_id": "us.amazon.nova-pro-v1:0", "aws_region_name": "us-east-2"},
+            "us-east-2",
+        ),
+        ("bedrock/us-west-2/us.amazon.nova-pro-v1:0", {"model_id": _EU_PROFILE_ARN}, "eu-central-1"),
+        (f"bedrock/converse/us-west-2/{_EU_PROFILE_ARN}", {}, "eu-central-1"),
+    ],
+)
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_region_path_bedrock_deployment_is_health_checked_in_its_arn_region_or_else_its_path_region(
+    model: str, litellm_params: Mapping[str, str], region: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    deployment: Final = {
+        "model_name": "nova-pro",
+        "model_info": {"id": "nova-pro-deployment"},
+        "litellm_params": {
+            "model": model,
+            "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+            "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+            **litellm_params,
+        },
+    }
+    with respx.mock(assert_all_called=True) as router:
+        served: Final = router.post(
+            url__regex=rf"https://bedrock-runtime\.{region}\.amazonaws\.com/model/[^/]+/converse$"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                },
+            )
+        )
+        healthy, unhealthy, _ = await perform_health_check(model_list=[deployment])
+
+    assert served.call_count == 1
+    assert [endpoint["model_id"] for endpoint in healthy] == ["nova-pro-deployment"]
+    assert unhealthy == []
+
 if __name__ == "__main__":
     pytest.main([__file__])

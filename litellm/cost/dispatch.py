@@ -542,7 +542,7 @@ def _vertex_ai_cost(call: _PricedCall) -> tuple[float, float]:
 
 
 def _bedrock_cost(call: _PricedCall) -> tuple[float, float]:
-    row: Final = call.bedrock_model_info or _bedrock_pricing_info(call.model, None, "bedrock", False)
+    row: Final = call.bedrock_model_info or _bedrock_pricing_info(call.model, None, "bedrock", False, None)
     if row is None:
         return bedrock_pricing.cost_per_token(model=call.model, usage=call.usage, service_tier=call.service_tier)
     return generic_cost_per_token(

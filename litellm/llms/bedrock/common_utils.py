@@ -1324,7 +1324,9 @@ def _bedrock_model_id_price_region(route: BedrockRoute, model: str, params: Mapp
         return None
     path_region, _ = split_bedrock_region_path(model)
     arn_region: Final = get_bedrock_arn_region(model_id)
-    return None if path_region is None or arn_region in (None, path_region) else arn_region
+    if path_region is None or arn_region == path_region:
+        return None
+    return arn_region or path_region
 
 
 def bedrock_price_region(
