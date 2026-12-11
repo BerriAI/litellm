@@ -12,14 +12,20 @@ from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
 from litellm.litellm_core_utils.model_cost_table import FailedLookup
+from litellm.litellm_core_utils.reasoning_effort_strength import nearest_declared_reasoning_effort
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
 _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
-_THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
+_GPT_OSS_ACCEPTED_THINK_LEVELS: Final = ("low", "medium", "high")
+_THINK_ON_EFFORTS: Final = frozenset(_GPT_OSS_ACCEPTED_THINK_LEVELS)
+_GPT_OSS_ROUNDED_EFFORTS: Final = frozenset({"minimal", "xhigh"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
+_GPT_OSS_NEAREST_REASON: Final = (
+    "Ollama gpt-oss takes think only as low, medium, or high, and litellm sends {level} in its place."
+)
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -352,10 +358,32 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
 
+def _requested_effort(reasoning_effort: object) -> object:
+    fields: Final = as_str_mapping(reasoning_effort)
+    return reasoning_effort if fields is None else fields.get("effort")
+
+
+def _gpt_oss_think(model: str, reasoning_effort: object, effort: object) -> object:
+    if effort == "none":
+        return False
+    if not isinstance(effort, str) or effort not in _GPT_OSS_ROUNDED_EFFORTS:
+        return effort
+    accepted: Final = nearest_declared_reasoning_effort(effort, _GPT_OSS_ACCEPTED_THINK_LEVELS)
+    warn_dropped_reasoning(
+        "reasoning_effort",
+        reasoning_effort,
+        model,
+        _GPT_OSS_NEAREST_REASON.format(level=repr(accepted)),
+        drop_params_gated=False,
+    )
+    return accepted
+
+
 def ollama_think(model: str, reasoning_effort: object) -> object:
+    effort: Final = _requested_effort(reasoning_effort)
     if model.startswith("gpt-oss"):
-        return reasoning_effort
-    think: Final = reasoning_effort in _THINK_ON_EFFORTS
-    if isinstance(reasoning_effort, str) and not think and reasoning_effort != "none":
+        return _gpt_oss_think(model, reasoning_effort, effort)
+    think: Final = isinstance(effort, str) and effort in _THINK_ON_EFFORTS
+    if isinstance(effort, str) and not think and effort != "none":
         warn_dropped_reasoning("reasoning_effort", reasoning_effort, model, _THINK_OFF_REASON, drop_params_gated=False)
     return think

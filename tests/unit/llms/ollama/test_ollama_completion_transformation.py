@@ -1088,7 +1088,7 @@ def test_reasoning_effort_mapped_to_think_off_warns_once(effort: str, caplog: py
 
 @pytest.mark.parametrize(
     "model, effort, think",
-    (("qwen3:0.6b", "none", False), ("qwen3:0.6b", "high", True), ("gpt-oss:20b", "xhigh", "xhigh")),
+    (("qwen3:0.6b", "none", False), ("qwen3:0.6b", "high", True), ("gpt-oss:20b", "high", "high")),
 )
 def test_reasoning_effort_ollama_honors_does_not_warn(
     model: str, effort: str, think: object, caplog: pytest.LogCaptureFixture
