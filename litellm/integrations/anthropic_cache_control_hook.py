@@ -117,8 +117,10 @@ def declared_prompt_cache_breakpoint(model_info: Mapping[str, object] | None) ->
 
 
 def _openai_breakpoint_flag(entry: Mapping[str, object]) -> object:
-    dedicated: Final = entry.get("supports_openai_prompt_cache_breakpoint")
-    return entry.get("supports_prompt_cache_breakpoint") if dedicated is None else dedicated
+    flags: Final = (entry.get("supports_openai_prompt_cache_breakpoint"), entry.get("supports_prompt_cache_breakpoint"))
+    if any(flag is False for flag in flags):
+        return False
+    return next((flag for flag in flags if flag is not None), None)
 
 
 def routed_cost_map() -> CostMap:
