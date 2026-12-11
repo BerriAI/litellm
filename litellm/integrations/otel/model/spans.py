@@ -283,6 +283,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_AgentIdentity",
         "LiteLLM_RetiredAgentIdentity",
         "LiteLLM_RetiredAgent",
+        "LiteLLM_ResourceVersion",
         "LiteLLM_VerifiedSubject",
         "LiteLLM_OrganizationBudgetEmail",
         "LiteLLM_OrganizationTable",

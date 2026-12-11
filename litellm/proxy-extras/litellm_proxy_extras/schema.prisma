@@ -282,6 +282,7 @@ model LiteLLM_AgentsTable {
   identity_managed Boolean @default(false)
   enabled Boolean @default(true)
   execution_mode String @default("autonomous")
+  version Int @default(0)
   identity LiteLLM_AgentIdentity?
   retired_identities LiteLLM_RetiredAgentIdentity[]
   tpm_limit  Int?
@@ -292,6 +293,27 @@ model LiteLLM_AgentsTable {
   created_by String
   updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
   updated_by String
+}
+
+model LiteLLM_ResourceVersion {
+  id            String    @id @default(uuid())
+  resource_type String
+  resource_id   String
+  config        Json?
+  made_from     Int
+  is_create     Boolean   @default(false)
+  version       Int?
+  status        String
+  team_id       String?
+  created_by    String
+  decided_by    String?
+  note          String?
+  created_at    DateTime  @default(now())
+  decided_at    DateTime?
+
+  @@unique([resource_type, resource_id, version])
+  @@index([status, resource_type, created_at])
+  @@index([created_by, created_at])
 }
 
 model LiteLLM_AgentIdentity {

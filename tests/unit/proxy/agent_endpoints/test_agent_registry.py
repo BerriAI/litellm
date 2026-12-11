@@ -1304,6 +1304,7 @@ def _stored_agent_row(values: Mapping[str, object] | SimpleNamespace) -> LiteLLM
             "identity_managed": False,
             "enabled": True,
             "execution_mode": "autonomous",
+            "version": 0,
             **{
                 key: json.dumps(value)
                 if key in ("litellm_params", "agent_card_params", "kill_switch", "static_headers")
@@ -1501,6 +1502,7 @@ async def test_agent_listing_preserves_stored_identity_bindings(bound: bool) -> 
         identity=binding if bound else None,
         enabled=True,
         execution_mode="autonomous",
+        version=0,
         spend=0.0,
         agent_access_groups=[],
         access_group_ids=[],
