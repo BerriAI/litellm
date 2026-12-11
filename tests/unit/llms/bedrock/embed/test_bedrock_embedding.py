@@ -314,6 +314,25 @@ def test_bedrock_embedding_model_id_arn_region_wins_over_the_model_path_region_a
     assert route.call_count == 1
 
 
+def test_bedrock_embedding_skips_a_blank_aws_region(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.setenv("AWS_REGION", "")
+    route = respx_mock.post(url__startswith="https://bedrock-runtime.us-east-1.amazonaws.com/model/").mock(
+        return_value=httpx.Response(200, json=titan_embedding_response)
+    )
+
+    litellm.embedding(
+        model="bedrock/amazon.titan-embed-text-v2:0",
+        input=[test_input],
+        api_key="test-bearer-token",
+    )
+
+    assert route.call_count == 1
+
+
 def test_bedrock_embedding_plain_model_id_calls_the_env_region_like_chat(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,

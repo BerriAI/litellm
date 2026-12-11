@@ -46,9 +46,10 @@ pub fn session_identity(
     params: &SessionIdentity,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> AwsParams {
-    if (aws.aws_role_name.is_none() && env("AWS_ROLE_NAME").is_none())
+    let ambient = |key: &str| env(key).filter(|value| !value.is_empty());
+    if (aws.aws_role_name.is_none() && ambient("AWS_ROLE_NAME").is_none())
         || aws.aws_web_identity_token.is_some()
-        || env("AWS_WEB_IDENTITY_TOKEN").is_some()
+        || ambient("AWS_WEB_IDENTITY_TOKEN").is_some()
     {
         return aws.clone();
     }
@@ -244,5 +245,26 @@ mod tests {
             (resolved.aws_session_tags, resolved.aws_session_name),
             (None, None)
         );
+    }
+
+    #[rstest]
+    #[case::blank_role(None, "AWS_ROLE_NAME", false)]
+    #[case::blank_web_identity_token(Some("role"), "AWS_WEB_IDENTITY_TOKEN", true)]
+    fn blank_ambient_settings_count_as_unset(
+        #[case] role: Option<&str>,
+        #[case] blank: &str,
+        #[case] attributed: bool,
+    ) {
+        let aws = AwsParams {
+            aws_role_name: role.map(str::to_owned),
+            ..Default::default()
+        };
+        let identity = SessionIdentity {
+            tag_fields: vec!["user_api_key_alias".into()],
+            metadata: [("user_api_key_alias".into(), "agent".into())].into(),
+            ..Default::default()
+        };
+        let resolved = session_identity(&aws, &identity, &|key| (key == blank).then(String::new));
+        assert_eq!(resolved.aws_session_tags.is_some(), attributed);
     }
 }
