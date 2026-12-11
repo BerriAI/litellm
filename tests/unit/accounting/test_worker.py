@@ -179,7 +179,7 @@ class _LedgerWhoseRetryClaimTimesOut:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts"):
-            if args[1]:
+            if "attempts > 0" in query:
                 raise OSError("retry claim did not answer before the transaction timed out")
             return ()
         if "pending_count" in query:
