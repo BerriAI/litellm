@@ -41,8 +41,10 @@ from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connecti
 from litellm.llms.custom_httpx.http_handler import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
     AsyncHTTPHandler,
+    build_httpx_limits,
     get_ssl_configuration,
     http2_enabled,
+    normalize_keepalive_timeout,
 )
 from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
 
@@ -126,8 +128,12 @@ def _cannot_have_created(error: openai.APIError) -> bool:
     )
 
 
+def _header_value(headers: Mapping[str, str], name: str) -> str | None:
+    return headers.get(name)
+
+
 def _retry_the_provider_asked_for(response: httpx.Response) -> bool | None:
-    match response.headers.get("x-should-retry"):
+    match _header_value(response.headers, "x-should-retry"):
         case "true":
             return True
         case "false":
@@ -376,6 +382,10 @@ class RelayOnlyBodyOpenAIError(OpenAIError, RelayOnlyBodyLLMException):
     pass
 
 
+class OpenAIRejectedResendError(OpenAIError):
+    """The provider answered 422 again after the drop_params resend, so the request itself is invalid."""
+
+
 def upstream_error_response(error: Exception) -> httpx.Response | None:
     if not isinstance(error, (openai.APIStatusError, httpx.HTTPStatusError)):
         return None
@@ -600,6 +610,7 @@ class BaseOpenAILLM:
             "max_retries",
             "organization",
             "api_base",
+            "keepalive_timeout",
             "workload_identity_config",
         )
         openai_client_fields: Final = (
@@ -626,6 +637,7 @@ class BaseOpenAILLM:
     @staticmethod
     def _get_async_http_client(
         shared_session: Optional["ClientSession"] = None,
+        keepalive_timeout: float | None = None,
     ) -> httpx.AsyncClient | DefaultAsyncHttpxClient | None:
         if litellm.aclient_session is not None:
             return litellm.aclient_session
@@ -637,18 +649,28 @@ class BaseOpenAILLM:
 
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration()
+        use_http2: Final = http2_enabled()
+        replaces_aiohttp: Final = use_http2 and AsyncHTTPHandler.should_use_aiohttp_transport()
+        normalized_keepalive: Final = normalize_keepalive_timeout(keepalive_timeout)
+        limits: Final = build_httpx_limits(replaces_aiohttp=replaces_aiohttp, keepalive_timeout=normalized_keepalive)
         transport: Final = AsyncHTTPHandler.create_async_transport(
             ssl_context=(ssl_config if isinstance(ssl_config, ssl.SSLContext) else None),
             ssl_verify=ssl_config if isinstance(ssl_config, bool) else None,
             shared_session=shared_session,
+            http2=use_http2,
+            limits=limits,
+            keepalive_timeout=normalized_keepalive,
         )
 
         return httpx.AsyncClient(
             verify=ssl_config,
             transport=transport,
-            mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_config, cert=None),
+            mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(
+                transport, verify=ssl_config, cert=None, http2=use_http2, limits=limits
+            ),
+            limits=limits,
             follow_redirects=True,
-            http2=http2_enabled(),
+            http2=use_http2,
             headers=ACCEPT_ENCODING_HEADER,
         )
 
@@ -656,8 +678,9 @@ class BaseOpenAILLM:
     def get_async_http_client(
         cls,
         shared_session: Optional["ClientSession"] = None,
+        keepalive_timeout: float | None = None,
     ) -> httpx.AsyncClient | None:
-        return cls._get_async_http_client(shared_session)
+        return cls._get_async_http_client(shared_session, keepalive_timeout)
 
     @staticmethod
     def _get_sync_http_client() -> httpx.Client | DefaultHttpxClient | None:
@@ -712,4 +735,14 @@ def get_openai_credentials(
         api_base=resolved_api_base,
         api_key=resolved_api_key,
         organization=resolved_organization,
+    )
+
+
+def rejected_resend_error(error: openai.UnprocessableEntityError) -> OpenAIRejectedResendError:
+    return OpenAIRejectedResendError(
+        status_code=error.status_code,
+        message=error.message,
+        response=upstream_error_response(error),
+        headers=error.response.headers,
+        body=error.body,
     )

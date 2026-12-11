@@ -11,12 +11,14 @@ pub const STORE_MODEL_IN_DB: &str = "STORE_MODEL_IN_DB";
 const STORE_MODEL_IN_DB_KEY: &str = "store_model_in_db";
 const SUPPORTED_DB_OBJECTS: &str = "supported_db_objects";
 const FIPS_MODE: &str = "fips_mode";
+const FIPS_MODE_ENV_VAR: &str = "LITELLM_FIPS_MODE";
 
-/// `general_settings.fips_mode` as `fips_mode_setting` in `litellm/proxy/common_utils/fips.py`
-/// reads it: off when the key is absent, a bool as written, text through `str_to_bool`, and
-/// anything else, an empty key or an unset `os.environ/` reference included, not a boolean, which
-/// makes the proxy refuse to start. Only the config file sets it: it is no `ConfigGeneralSettings`
-/// field, so the stored `general_settings` row cannot.
+/// Whether fips_mode is on, as `fips_mode_setting` in `litellm/proxy/common_utils/fips.py` reads
+/// it. `general_settings.fips_mode` is off when the key is absent, a bool as written, text through
+/// `str_to_bool`, and anything else, an empty key or an unset `os.environ/` reference included,
+/// not a boolean, which makes the proxy refuse to start. `LITELLM_FIPS_MODE=true` turns on what
+/// the config file leaves off. Only the config file and that variable set it: it is no
+/// `ConfigGeneralSettings` field, so the stored `general_settings` row cannot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FipsMode {
     Off,
@@ -25,8 +27,9 @@ pub enum FipsMode {
 }
 
 impl FipsMode {
-    /// The mode `general` sets, read after its `os.environ/` references are resolved.
-    pub fn of(general: &GeneralSettings) -> Self {
+    /// The mode `general` and `environment` set, read after the `os.environ/` references of
+    /// `general` are resolved.
+    pub fn of(general: &GeneralSettings, environment: &dyn Lookup) -> Self {
         let setting = match general.additional_fields.get(FIPS_MODE) {
             None => Some(false),
             Some(Value::Bool(on)) => Some(*on),
@@ -34,8 +37,8 @@ impl FipsMode {
             Some(_) => None,
         };
         match setting {
-            Some(false) => Self::Off,
-            Some(true) => Self::On,
+            Some(false) if environment.is_enabled(FIPS_MODE_ENV_VAR) != Some(true) => Self::Off,
+            Some(_) => Self::On,
             None => Self::NotABoolean,
         }
     }
@@ -55,7 +58,7 @@ pub fn store_model_in_db(
     rows: &SettingsRows,
 ) -> bool {
     file == Some(true)
-        || environment.enabled(STORE_MODEL_IN_DB) == Some(true)
+        || environment.is_enabled(STORE_MODEL_IN_DB) == Some(true)
         || match rows.general_settings.get(STORE_MODEL_IN_DB_KEY) {
             Some(Value::Bool(on)) => *on,
             Some(Value::String(text)) => lower_is_true(text),
@@ -121,11 +124,11 @@ impl SupportedDbObjects {
     /// The setting in `settings`, which is the config with the database already layered in, since
     /// the proxy reads it from its live `general_settings`.
     pub fn of(settings: &GeneralSettings) -> Self {
-        Self::written(settings.additional_fields.get(SUPPORTED_DB_OBJECTS))
+        Self::from_yaml_value(settings.additional_fields.get(SUPPORTED_DB_OBJECTS))
     }
 
     /// The setting as a config document writes it, before it is typed.
-    pub fn written(value: Option<&Value>) -> Self {
+    pub fn from_yaml_value(value: Option<&Value>) -> Self {
         match value {
             None | Some(Value::Null) => Self::All,
             Some(Value::Sequence(names)) => Self::Only(
@@ -151,7 +154,10 @@ impl SupportedDbObjects {
 mod tests {
     use rstest::rstest;
 
-    use super::{DbObject, FipsMode, STORE_MODEL_IN_DB, SupportedDbObjects, store_model_in_db};
+    use super::{
+        DbObject, FIPS_MODE_ENV_VAR, FipsMode, STORE_MODEL_IN_DB, SupportedDbObjects,
+        store_model_in_db,
+    };
     use crate::{Config, db::settings::SettingsRows};
 
     fn rows(json: &str) -> SettingsRows {
@@ -240,18 +246,40 @@ mod tests {
     }
 
     #[rstest]
-    #[case::absent("{}", FipsMode::Off)]
-    #[case::true_bool("{fips_mode: true}", FipsMode::On)]
-    #[case::false_bool("{fips_mode: false}", FipsMode::Off)]
-    #[case::text_any_case_padded("{fips_mode: ' TRUE '}", FipsMode::On)]
-    #[case::false_text("{fips_mode: 'False'}", FipsMode::Off)]
-    #[case::other_text("{fips_mode: 'yes'}", FipsMode::NotABoolean)]
-    #[case::empty_key("{fips_mode: null}", FipsMode::NotABoolean)]
-    #[case::number("{fips_mode: 1}", FipsMode::NotABoolean)]
-    fn fips_mode_reads_as_python_reads_it(#[case] general: &str, #[case] expected: FipsMode) {
+    #[case::absent("{}", None, FipsMode::Off)]
+    #[case::true_bool("{fips_mode: true}", None, FipsMode::On)]
+    #[case::false_bool("{fips_mode: false}", None, FipsMode::Off)]
+    #[case::text_any_case_padded("{fips_mode: ' TRUE '}", None, FipsMode::On)]
+    #[case::false_text("{fips_mode: 'False'}", None, FipsMode::Off)]
+    #[case::other_text("{fips_mode: 'yes'}", None, FipsMode::NotABoolean)]
+    #[case::empty_key("{fips_mode: null}", None, FipsMode::NotABoolean)]
+    #[case::number("{fips_mode: 1}", None, FipsMode::NotABoolean)]
+    #[case::variable_true_turns_an_absent_key_on("{}", Some(" True "), FipsMode::On)]
+    #[case::variable_true_turns_a_false_key_on("{fips_mode: false}", Some("true"), FipsMode::On)]
+    #[case::variable_one_is_not_true("{}", Some("1"), FipsMode::Off)]
+    #[case::variable_false_does_not_turn_the_file_off(
+        "{fips_mode: true}",
+        Some("false"),
+        FipsMode::On
+    )]
+    #[case::variable_true_does_not_accept_other_text(
+        "{fips_mode: 'yes'}",
+        Some("true"),
+        FipsMode::NotABoolean
+    )]
+    fn fips_mode_reads_as_python_reads_it(
+        #[case] general: &str,
+        #[case] variable: Option<&str>,
+        #[case] expected: FipsMode,
+    ) {
         let general: crate::GeneralSettings = serde_yaml_ng::from_str(general).unwrap();
+        let environment = |name: &str| {
+            variable
+                .filter(|_| name == FIPS_MODE_ENV_VAR)
+                .map(str::to_owned)
+        };
 
-        assert_eq!(FipsMode::of(&general), expected);
+        assert_eq!(FipsMode::of(&general, &environment), expected);
     }
 
     #[rstest]
@@ -264,6 +292,9 @@ mod tests {
         );
         let config = crate::Config::from_value(overlaid.document).unwrap();
 
-        assert_eq!(FipsMode::of(&config.general_settings), FipsMode::Off);
+        assert_eq!(
+            FipsMode::of(&config.general_settings, &|_: &str| None),
+            FipsMode::Off
+        );
     }
 }

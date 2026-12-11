@@ -12,6 +12,7 @@ use litellm_router_types::LitellmParams;
 use litellm_secret_value::SecretValue;
 use serde_json::Value;
 
+use crate::anthropic::messages::handler::shape_anthropic_messages_request;
 use crate::{
     Error,
     anthropic::{
@@ -73,7 +74,7 @@ impl MessagesAuth for AzureAiMessagesConfig {
     /// no exact caller `api-key` and no `azure_ad_token` param, and `AZURE_API_BASE`, which it
     /// reads only when the call's base is empty
     /// (`api_base or get_secret_str("AZURE_API_BASE")`). Without a Python host the call never
-    /// reaches Entra ID auth, so the token is not read, as on main.
+    /// reaches Entra ID auth, so the token is not read, as in Python.
     fn deferred_secret_names(
         &self,
         python_host: bool,
@@ -90,7 +91,7 @@ impl MessagesAuth for AzureAiMessagesConfig {
             .is_some_and(|token| !token.is_empty());
         let reads_token = python_host
             && !(has_exact_header(headers, AZURE_API_KEY_HEADER)
-                || resolve_azure_api_key(api_key, env_lookup).is_some()
+                || resolve_azure_api_key(api_key, litellm_params, env_lookup).is_some()
                 || token_param);
         let reads_base = api_base.is_none_or(str::is_empty);
         match (reads_token, reads_base) {
@@ -105,7 +106,7 @@ impl MessagesAuth for AzureAiMessagesConfig {
     /// `api-key` stops it, otherwise the Azure key is added as `api-key` or, without one, an
     /// Entra ID token as `Authorization`, beside or over the caller's headers as that dict would
     /// hold them. `api-key` is then renamed to `x-api-key` unless `x-api-key` is already there, and
-    /// the client joins names that differ only in case. Without a key or a Python host, main's
+    /// the client joins names that differ only in case. Without a key or a Python host, Python's
     /// key-only check stands: a caller `x-api-key` or bearer is forwarded, else the key is missing.
     fn validate_environment(
         &self,
@@ -125,7 +126,7 @@ impl MessagesAuth for AzureAiMessagesConfig {
         if has_exact_header(&headers, AZURE_API_KEY_HEADER) {
             return forwarded(with_api_key_as_x_api_key(headers));
         }
-        let auth = match resolve_azure_api_key(api_key, env_lookup) {
+        let auth = match resolve_azure_api_key(api_key, litellm_params, env_lookup) {
             Some(key)
                 if has_header(&headers, AZURE_API_KEY_HEADER)
                     || has_header(&headers, API_KEY_PLACEMENT.header_name()) =>
@@ -158,15 +159,27 @@ impl MessagesAuth for AzureAiMessagesConfig {
         };
         Ok(ValidatedEnvironment { headers, auth })
     }
+
+    fn skips_module_api_key(&self, litellm_params: &LitellmParams) -> bool {
+        crate::azure_ai::common_utils::has_explicit_azure_entra_credentials(litellm_params)
+    }
 }
 
 impl MessagesDialect for AzureAiMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
         options: MessagesShapeOptions,
     ) -> Result<MessagesRequest, Error> {
-        ANTHROPIC_MESSAGES_CONFIG.shape_request(request, options)
+        shape_anthropic_messages_request(request, options)
     }
 
     fn tool_custom_field(&self, model: &str) -> ToolCustomField {
@@ -219,6 +232,7 @@ impl MessagesDialect for AzureAiMessagesConfig {
             request,
             &existing_betas(&headers),
             context.drops_unsupported_params,
+            context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::AzureAi,
         );
         let request = normalize_system_role_messages(
@@ -575,7 +589,28 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| value.to_string())
         };
-        assert_eq!(resolve_azure_api_key(api_key, &lookup).as_deref(), expected);
+        assert_eq!(
+            resolve_azure_api_key(api_key, &LitellmParams::default(), &lookup).as_deref(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::static_token(json!({"model": "azure_ai/claude-sonnet-4-5", "azure_ad_token": "entra-token"}))]
+    #[case::token_provider(json!({"model": "azure_ai/claude-sonnet-4-5", "azure_ad_token_provider": "callable"}))]
+    #[case::service_principal(json!({"model": "azure_ai/claude-sonnet-4-5", "tenant_id": "t", "client_id": "c", "client_secret": "s"}))]
+    fn explicit_deployment_entra_skips_ambient_env_keys(#[case] params_json: serde_json::Value) {
+        let params: LitellmParams = serde_json::from_value(params_json).expect("litellm params");
+        let lookup = |name: &str| match name {
+            "AZURE_OPENAI_API_KEY" => Some("ambient-openai-key".to_string()),
+            "AZURE_API_KEY" => Some("ambient-azure-key".to_string()),
+            _ => None,
+        };
+        assert_eq!(resolve_azure_api_key(None, &params, &lookup), None);
+        assert_eq!(
+            resolve_azure_api_key(Some("explicit-key"), &params, &lookup).as_deref(),
+            Some("explicit-key")
+        );
     }
 
     fn validated(forwarded: &[(&str, &str)], api_key: Option<&str>) -> ValidatedEnvironment {
@@ -1548,7 +1583,7 @@ mod tests {
             body.params
                 .temperature
                 .as_ref()
-                .and_then(litellm_llms_types::recognized::Recognized::known)
+                .and_then(litellm_llms_types::recognized::Recognized::as_known)
                 .copied(),
             temperature
         );

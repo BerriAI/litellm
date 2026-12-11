@@ -79,6 +79,7 @@ from litellm.proxy.db.health_check_latest import (
     query_latest_health_checks,
 )
 from litellm.proxy.db.proxy_worker_heartbeat import count_live_proxy_workers
+from litellm.proxy.deps.database import DatabaseDep
 from litellm.proxy.health_check import (  # noqa: F401  # legacy module exports
     ADMIN_ONLY_HEALTH_DISPLAY_PARAMS,
     _clean_endpoint_data,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -98,12 +99,13 @@ from litellm.proxy.middleware.in_flight_requests_middleware import (
     get_in_flight_requests,
 )
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+from litellm.repositories.database import Database
 from litellm.router import Router
 from litellm.router_api import deployment_usable_by_team
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 from litellm.types.router import reject_server_owned_wif_fields
-from litellm.types.utils import AdminApiKeySecretReference, admin_api_key_secret_reference
+from litellm.types.utils import AdminApiKeySecretReference, CustomPricingLiteLLMParams, admin_api_key_secret_reference
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -163,7 +165,9 @@ _CONFIG_CONNECTION_FIELDS: Final[frozenset[str]] = frozenset(
 
 
 _BANNED_CONNECTION_PARAMS: Final[tuple[str, ...]] = tuple(
-    param for param in _BANNED_REQUEST_BODY_PARAMS if param not in VERTEX_TARGET_PARAMS
+    param
+    for param in _BANNED_REQUEST_BODY_PARAMS
+    if param not in VERTEX_TARGET_PARAMS and param not in CustomPricingLiteLLMParams.model_fields
 )
 
 
@@ -1991,6 +1995,9 @@ class DBHealthCache(TypedDict):
 
 
 db_health_cache: DBHealthCache = {"status": "unknown", "last_updated": datetime.now()}
+_db_health_probe: asyncio.Task[DBHealthCache] | None = None  # rebind-ok: each worker tracks its latest probe
+_DB_READY_TTL: Final = timedelta(seconds=15)
+_DB_NOT_READY_TTL: Final = timedelta(seconds=2)
 
 # Bounds each DB round-trip on the probe path so a hung connection during a
 # failover cannot make the probe fail by timeout (k8s default timeoutSeconds: 5).
@@ -2000,56 +2007,45 @@ DB_READINESS_CHECK_TIMEOUT_SECONDS: Final = 2.0
 DB_READINESS_PROBE_DEADLINE_SECONDS: Final = 4.0
 
 
-async def _db_health_readiness_check() -> DBHealthCache:
-    try:
-        return await asyncio.wait_for(
-            _db_health_readiness_check_unbounded(),
-            timeout=DB_READINESS_PROBE_DEADLINE_SECONDS,
-        )
-    except asyncio.TimeoutError:
-        return {"status": "disconnected", "last_updated": db_health_cache["last_updated"]}
+async def _db_health_readiness_check(database: Database) -> DBHealthCache:
+    global _db_health_probe
+
+    cached: Final = db_health_cache
+    age: Final = datetime.now() - cached["last_updated"]
+    if cached["status"] == "connected" and timedelta(0) <= age < _DB_READY_TTL:
+        return cached
+    if cached["status"] == "disconnected" and timedelta(0) <= age < _DB_NOT_READY_TTL:
+        return cached
+
+    if _db_health_probe is None or _db_health_probe.done():
+        _db_health_probe = asyncio.create_task(_refresh_db_health_cache(database))  # rebind-ok: start a fresh probe
+    return await asyncio.shield(_db_health_probe)
 
 
-async def _db_health_readiness_check_unbounded() -> DBHealthCache:
-    from litellm.proxy.proxy_server import prisma_client
-
+async def _refresh_db_health_cache(database: Database) -> DBHealthCache:
     global db_health_cache
 
+    db_health_cache = {  # rebind-ok: each worker keeps its latest readiness result
+        "status": await _database_status_within_probe_deadline(database),
+        "last_updated": datetime.now(),
+    }
+    return db_health_cache
+
+
+async def _database_status_within_probe_deadline(database: Database) -> Literal["connected", "disconnected"]:
     try:
-        time_diff: Final = datetime.now() - db_health_cache["last_updated"]
-        if db_health_cache["status"] == "connected" and time_diff < timedelta(seconds=15):
-            return db_health_cache
+        return await asyncio.wait_for(_database_status(database), timeout=DB_READINESS_PROBE_DEADLINE_SECONDS)
+    except asyncio.TimeoutError:
+        return "disconnected"
 
-        if prisma_client is None:
-            db_health_cache = {"status": "disconnected", "last_updated": datetime.now()}
-            return db_health_cache
 
-        await asyncio.wait_for(prisma_client.health_check(), timeout=DB_READINESS_CHECK_TIMEOUT_SECONDS)
-        db_health_cache = {"status": "connected", "last_updated": datetime.now()}
-        return db_health_cache
-    except Exception as e:
-        db_health_cache = {"status": "disconnected", "last_updated": datetime.now()}
-        if PrismaDBExceptionHandler.is_database_transport_error(e):
-            try:
-                verbose_proxy_logger.warning("_db_health_readiness_check: health_check failed, attempting reconnect")
-                await prisma_client.attempt_db_reconnect(
-                    reason="health_readiness_check",
-                    timeout_seconds=DB_READINESS_CHECK_TIMEOUT_SECONDS,
-                    lock_timeout_seconds=DB_READINESS_CHECK_TIMEOUT_SECONDS,
-                )
-                await asyncio.wait_for(
-                    prisma_client.health_check(),
-                    timeout=DB_READINESS_CHECK_TIMEOUT_SECONDS,
-                )
-                verbose_proxy_logger.info("_db_health_readiness_check: reconnect succeeded")
-                db_health_cache = {
-                    "status": "connected",
-                    "last_updated": datetime.now(),
-                }
-                return db_health_cache
-            except Exception:
-                verbose_proxy_logger.error("_db_health_readiness_check: reconnect failed")
-        return db_health_cache
+async def _database_status(database: Database) -> Literal["connected", "disconnected"]:
+    unreachable: Final = await database.unreachable_pools(DB_READINESS_CHECK_TIMEOUT_SECONDS)
+    for failure in unreachable:
+        verbose_proxy_logger.warning(
+            "_db_health_readiness_check: the %s database pool is unreachable: %s", failure.pool, failure.cause
+        )
+    return "disconnected" if unreachable else "connected"
 
 
 @router.get(
@@ -2197,12 +2193,13 @@ def env_credential_login_enabled() -> bool:
 
 
 async def _get_health_readiness_details(
+    database: Database | None,
     response: Response | None = None,
 ) -> dict[str, object]:
     """
     Detailed health payload for authenticated diagnostics.
     """
-    from litellm.proxy.proxy_server import prisma_client, version
+    from litellm.proxy.proxy_server import version
 
     try:
         # get success callback
@@ -2240,8 +2237,8 @@ async def _get_health_readiness_details(
         show_env_credential_login_warning: Final = env_credential_login_enabled()
 
         # check DB
-        if prisma_client is not None:  # if db passed in, check if it's connected
-            db_status: Final = _readiness_db_status(await _db_health_readiness_check())
+        if database is not None:
+            db_status: Final = _readiness_db_status(await _db_health_readiness_check(database))
             # A configured DB that is not reachable means the worker cannot
             # serve requests that depend on persisted state (keys, budgets,
             # spend logs). Return 503 so orchestrators take this pod out of
@@ -2345,18 +2342,16 @@ def _readiness_db_status(db_health_status: DBHealthCache) -> str:
     return "connected"
 
 
-async def _resolve_public_readiness_db(response: Response) -> str:
+async def _resolve_public_readiness_db(database: Database | None, response: Response) -> str:
     """
     Return the db status string for the public probe and flip the response to
     503 when a configured DB is unreachable or stalled. Mirrors the legacy values:
     "Not connected" (no DB configured), "connected", "disconnected", plus "stalled".
     """
-    from litellm.proxy.proxy_server import prisma_client
-
-    if prisma_client is None:
+    if database is None:
         return "Not connected"
 
-    db_status: Final = _readiness_db_status(await _db_health_readiness_check())
+    db_status: Final = _readiness_db_status(await _db_health_readiness_check(database))
     if db_status != "connected" and not PrismaDBExceptionHandler.should_allow_request_on_db_unavailable():
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     return db_status
@@ -2366,7 +2361,7 @@ async def _resolve_public_readiness_db(response: Response) -> str:
     "/health/readiness",
     tags=["health"],
 )
-async def health_readiness(response: Response):
+async def health_readiness(response: Response, database: DatabaseDep):
     """
     Public readiness probe. Returns a low-detail payload safe to expose to
     unauthenticated load balancers — `status` plus `db` so orchestrators and
@@ -2379,9 +2374,9 @@ async def health_readiness(response: Response):
         return {"status": "shutting_down"}
 
     if _allow_public_health_readiness_details():
-        return await _get_health_readiness_details(response=response)
+        return await _get_health_readiness_details(database, response=response)
 
-    db_status: Final = await _resolve_public_readiness_db(response=response)
+    db_status: Final = await _resolve_public_readiness_db(database, response=response)
     return {"status": "healthy", "db": db_status}
 
 
@@ -2390,11 +2385,11 @@ async def health_readiness(response: Response):
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )
-async def health_readiness_details(response: Response):
+async def health_readiness_details(response: Response, database: DatabaseDep):
     """
     Authenticated readiness diagnostics with DB/cache/callback metadata.
     """
-    return await _get_health_readiness_details(response=response)
+    return await _get_health_readiness_details(database, response=response)
 
 
 @router.get(
@@ -2716,7 +2711,9 @@ async def test_model_connection(
                 allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
                 selected_by_id=selected_by_id,
             ),
-            **request_litellm_params,
+            **CustomPricingLiteLLMParams.strip_custom_pricing_fields(
+                dict(_OBJECT_MAPPING.validate_python(request_litellm_params))
+            ),
         }
 
         resolved_model_info: Final = loaded_model_info if loaded_model_info is not None else model_info

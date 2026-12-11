@@ -35,6 +35,7 @@ from litellm.constants import (
     DEFAULT_REDIS_MAJOR_VERSION,
     REDIS_TIMEOUT_LOG_INTERVAL,
 )
+from litellm.integrations.otel.runtime import background_job_span
 from litellm.litellm_core_utils.core_helpers import as_object_list, get_parent_otel_span_from_kwargs, has_attributes
 from litellm.litellm_core_utils.coroutine_checker import coroutine_checker
 from litellm.redis.store_settings import RedisStoreSettings, breaker_settings
@@ -47,6 +48,7 @@ from litellm.types.services import ServiceTypes
 
 from .base_cache import BaseCache
 from .evicted_client_closer import running_loop_token
+from .loop_scoped_clients import LoopScopedClients
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
@@ -55,7 +57,7 @@ if TYPE_CHECKING:
     from redis.asyncio.cluster import ClusterPipeline
 
     from litellm._service_logger import ServiceLogging
-    from litellm.rust_bridge._native import NativeAdmission, NativeRedisBreaker
+    from litellm.rust_bridge._rust import RedisBreaker, RustAdmission
 
     pipeline = Pipeline[bytes | str]
     cluster_pipeline = ClusterPipeline[bytes | str]
@@ -68,6 +70,8 @@ else:
     async_redis_client = Any
     async_redis_cluster_client = Any
     Span = Any
+
+_KEPT_CLUSTER_CLIENTS: Final[LoopScopedClients[async_redis_cluster_client]] = LoopScopedClients()
 
 
 class _AsyncRedisCommands(Protocol):
@@ -88,6 +92,8 @@ class _AsyncRedisCommands(Protocol):
     def rpush(self, name: str, *values: str | bytes | float) -> Awaitable[int]: ...
 
     def lpop(self, name: str, count: int | None = None) -> Awaitable[object]: ...
+
+    def llen(self, name: str) -> Awaitable[int]: ...
 
     def getrange(self, key: str, start: int, end: int) -> Awaitable[object]: ...
 
@@ -196,6 +202,12 @@ def _caller_frames(first: FrameType) -> Iterator[FrameType]:
         frame = frame.f_back
 
 
+def _get_caller_frame(frame: FrameType | None) -> FrameType | None:
+    if frame is None or frame.f_back is None:
+        return None
+    return frame.f_back.f_back
+
+
 def _get_call_stack_info(num_frames: int = 2) -> str:
     """
     Get the function names of the nearest meaningful callers of the cache method.
@@ -212,15 +224,7 @@ def _get_call_stack_info(num_frames: int = 2) -> str:
         A string with format "caller_function [<- grandparent_function]"
     """
     try:
-        current_frame: Final = inspect.currentframe()
-        if current_frame is None:
-            return "unknown"
-
-        # Skip this function and the immediate caller (which sets call_type)
-        f_back: Final = current_frame.f_back
-        if f_back is None:
-            return "unknown"
-        first: Final = f_back.f_back
+        first: Final = _get_caller_frame(inspect.currentframe())
         if first is None:
             return "unknown"
         frames: Final = _caller_frames(first)
@@ -347,12 +351,12 @@ def is_redis_timeout_failure(exc: BaseException) -> bool:
 class RedisHealth:
     """The breaker a ``RedisCache`` shares with every other cache and native client on its Redis."""
 
-    breaker: "NativeRedisBreaker"
+    breaker: "RedisBreaker"
     service_logger: "ServiceLogging"
 
-    def failed(self, settles: "NativeRedisBreaker | NativeAdmission", exc: BaseException) -> None:
+    def failed(self, settles: "RedisBreaker | RustAdmission", exc: BaseException) -> None:
         timeout: Final = is_redis_timeout_failure(exc)
-        settles.failed(timeout)
+        settles.record_failure(timeout)
         self.service_logger.redis_breaker_hook(
             transitions_to=None, failure_class="timeout" if timeout else "connectivity"
         )
@@ -377,9 +381,9 @@ def redis_breaker_state_counts() -> Mapping[str, int]:
     """How many live Redis circuit breakers sit in each state, for the Prometheus services logger.
 
     Each Redis has one breaker, which every ``RedisCache`` and native client on it shares."""
-    from litellm.rust_bridge._native import native_redis_breaker_states
+    from litellm.rust_bridge._rust import redis_breaker_states
 
-    return MappingProxyType(dict(Counter(native_redis_breaker_states())))
+    return MappingProxyType(dict(Counter(redis_breaker_states())))
 
 
 class RedisCircuitBreakerOpenError(Exception):
@@ -442,7 +446,7 @@ def log_redis_failure(
 
 @dataclass(frozen=True, slots=True)
 class _BreakerAdmission:
-    admission: "NativeAdmission"
+    admission: "RustAdmission"
     swallowed_before: int
 
 
@@ -521,7 +525,7 @@ def _exit_circuit_breaker(admission: _BreakerAdmission | None) -> None:
     """
     if admission is None or _swallowed_redis_failures.get() != admission.swallowed_before:
         return
-    admission.admission.succeeded()
+    admission.admission.record_success()
 
 
 async def _run_under_circuit_breaker(
@@ -658,14 +662,14 @@ class RedisCache(BaseCache):
         except Exception:
             pass
 
-        from litellm.rust_bridge._native import NativeRedisBreaker
+        from litellm.rust_bridge._rust import RedisBreaker
 
         store_kwargs: Final = MappingProxyType(merge_redis_kwargs(redis_kwargs))
         breaker_config: Final = breaker_settings()
         self._health: Final = (
             None
             if breaker_config is None
-            else RedisHealth(NativeRedisBreaker.shared(store_kwargs, breaker_config), self.service_logger_obj)
+            else RedisHealth(RedisBreaker.for_server(store_kwargs, breaker_config), self.service_logger_obj)
         )
         if self._health is not None:
             self._health.service_logger.redis_breaker_hook(transitions_to=None, failure_class=None)
@@ -758,30 +762,42 @@ class RedisCache(BaseCache):
     def init_async_client(
         self,
     ) -> async_redis_client | async_redis_cluster_client:
+        from litellm import in_memory_llm_clients_cache
+
+        cache_key: Final = self._get_async_client_cache_key()
+        kept_client: Final = _KEPT_CLUSTER_CLIENTS.get(cache_key)
+        cached_client: Final = (
+            kept_client if kept_client is not None else in_memory_llm_clients_cache.get_cache(key=cache_key)
+        )
+        redis_async_client: Final = (
+            cast(async_redis_client | async_redis_cluster_client, cached_client)
+            if cached_client is not None
+            else self._new_async_client(cache_key)
+        )
+        self.redis_async_client = redis_async_client
+        return redis_async_client
+
+    def _new_async_client(self, cache_key: str) -> async_redis_client | async_redis_cluster_client:
         from redis.asyncio import RedisCluster
 
         from litellm import in_memory_llm_clients_cache
 
         from .._redis import get_redis_async_client, get_redis_connection_pool
 
-        cache_key: Final = self._get_async_client_cache_key()
-        cached_client: Final = in_memory_llm_clients_cache.get_cache(key=cache_key)
-        if cached_client is not None:
-            redis_async_client = cast(async_redis_client | async_redis_cluster_client, cached_client)
-        else:
-            loop_token: Final = running_loop_token()
-            if loop_token != self._async_pool_loop_token:
-                self.async_redis_conn_pool = get_redis_connection_pool(**self.redis_kwargs)
-                self._async_pool_loop_token = loop_token
-            redis_async_client = get_redis_async_client(connection_pool=self.async_redis_conn_pool, **self.redis_kwargs)
-            in_memory_llm_clients_cache.set_cache(
-                key=cache_key,
-                value=redis_async_client,
-                litellm_owned_client=isinstance(redis_async_client, RedisCluster),
-            )
-
-        self.redis_async_client = redis_async_client
-        return redis_async_client
+        loop_token: Final = running_loop_token()
+        if loop_token != self._async_pool_loop_token:
+            self.async_redis_conn_pool = get_redis_connection_pool(**self.redis_kwargs)
+            self._async_pool_loop_token = loop_token
+        client: Final[async_redis_client | async_redis_cluster_client] = get_redis_async_client(
+            connection_pool=self.async_redis_conn_pool, **self.redis_kwargs
+        )
+        kept_client: Final = _KEPT_CLUSTER_CLIENTS.keep(cache_key, client) if isinstance(client, RedisCluster) else None
+        if kept_client is not None:
+            return kept_client
+        in_memory_llm_clients_cache.set_cache(
+            key=cache_key, value=client, litellm_owned_client=isinstance(client, RedisCluster)
+        )
+        return client
 
     def init_pubsub_client(self) -> async_redis_client:  # pyright: ignore[reportUnknownParameterType]  # redis generics
         from redis.asyncio import RedisCluster
@@ -1092,7 +1108,11 @@ class RedisCache(BaseCache):
                 client: object = None,
             ) -> object:
                 namespaced_keys: Final = tuple(self.check_and_fix_namespace(key=key) for key in keys)
-                return await registered_script(keys=namespaced_keys, args=args, client=client)
+                return await registered_script(
+                    keys=namespaced_keys,
+                    args=args,
+                    client=client if client is not None else self._async_client_object(),
+                )
 
             return standalone_executor
 
@@ -1616,10 +1636,11 @@ class RedisCache(BaseCache):
             self.redis_batch_writing_buffer.clear()
         print_verbose(f"flushing to redis....reached size of buffer {len(entries)}")
         try:
-            if any(ttl is not None for _, _, ttl in entries):
-                await self.async_set_cache_pipeline_with_ttls(entries)
-            else:
-                await self.async_set_cache_pipeline(tuple((key, value) for key, value, _ in entries))
+            with background_job_span("redis_cache_flush"):
+                if any(ttl is not None for _, _, ttl in entries):
+                    await self.async_set_cache_pipeline_with_ttls(entries)
+                else:
+                    await self.async_set_cache_pipeline(tuple((key, value) for key, value, _ in entries))
         except BaseException:
             with self._batch_buffer_lock:
                 self.redis_batch_writing_buffer.extendleft(reversed(entries))
@@ -2224,8 +2245,9 @@ class RedisCache(BaseCache):
         key: str,
         values: Sequence[str | bytes | int | float],
         max_len: int,
+        ttl: int | None = None,
     ) -> int:
-        """Append values and keep only the newest ``max_len`` entries in one MULTI/EXEC.
+        """Append values, keep only the newest ``max_len`` entries, and refresh ``ttl`` in one MULTI/EXEC.
 
         Returns the list length right after the push, so callers can tell how many
         of the oldest entries the trim dropped.
@@ -2234,9 +2256,12 @@ class RedisCache(BaseCache):
         namespaced_key: Final = self.check_and_fix_namespace(key=key)
         start_time: Final = time.time()
         try:
-            async with _redis_client.pipeline(transaction=True) as pipe:
+            async with _transaction_or_cluster_pipeline(_redis_client) as pipe:
                 pipe.rpush(namespaced_key, *values)
-                pipe.ltrim(namespaced_key, -max_len, -1)
+                if max_len > 0:
+                    pipe.ltrim(namespaced_key, -max_len, -1)
+                if ttl is not None and ttl > 0:
+                    pipe.expire(namespaced_key, ttl)
                 results: Final = await pipe.execute()
             for r in results:
                 if isinstance(r, Exception):
@@ -2271,15 +2296,95 @@ class RedisCache(BaseCache):
         rpush_list: Sequence[RedisPipelineRpushOperation],
     ) -> list[int]:
         """Helper function for pipeline rpush operations"""
+        rpush_indices: Final[list[int]] = []  # mutable-ok: local accumulator tracking RPUSH result offsets
+        cmd_index = 0  # rebind-ok: tracks cumulative command count queued on the pipeline
         for rpush_op in rpush_list:
             key = self.check_and_fix_namespace(key=rpush_op["key"])
             pipe.rpush(key, *rpush_op["values"])
-        results: Final = await pipe.execute()
-        # Preserve positional correspondence — raise on per-command errors
+            rpush_indices.append(cmd_index)
+            cmd_index += 1
+            max_len = rpush_op.get("max_len")
+            if max_len is not None and max_len > 0:
+                pipe.ltrim(key, -max_len, -1)
+                cmd_index += 1
+            ttl = rpush_op.get("ttl")
+            if ttl is not None and ttl > 0:
+                pipe.expire(key, ttl)
+                cmd_index += 1
+        results: Final[Sequence[object]] = await pipe.execute()
         for r in results:
             if isinstance(r, Exception):
                 raise r
-        return results
+        return [
+            int(val) if isinstance(val, (int, float, str, bytes)) else 0 for val in (results[i] for i in rpush_indices)
+        ]
+
+    @_redis_circuit_breaker_guard
+    async def async_llen(self, key: str) -> int:
+        _redis_client: Final = self._async_commands()
+        namespaced_key: Final = self.check_and_fix_namespace(key=key)
+        start_time: Final = time.time()
+        try:
+            length: Final = int(await _redis_client.llen(namespaced_key))
+        except Exception as e:
+            asyncio.create_task(
+                self.service_logger_obj.async_service_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # untyped hook kwargs
+                    service=ServiceTypes.REDIS,
+                    duration=time.time() - start_time,
+                    error=e,
+                    call_type="async_llen",
+                    caller=_get_call_stack_info(),
+                )
+            )
+            raise
+        else:
+            asyncio.create_task(
+                self.service_logger_obj.async_service_success_hook(  # pyright: ignore[reportUnknownMemberType]  # untyped hook kwargs
+                    service=ServiceTypes.REDIS,
+                    duration=time.time() - start_time,
+                    call_type="async_llen",
+                    caller=_get_call_stack_info(),
+                )
+            )
+            return length
+
+    @_redis_circuit_breaker_guard
+    async def async_llen_pipeline(self, keys: Sequence[str]) -> tuple[int, ...]:
+        if not keys:
+            return ()
+        _redis_client: Final = self._async_commands()
+        start_time: Final = time.time()
+        try:
+            async with _redis_client.pipeline(transaction=False) as pipe:
+                for key in keys:
+                    pipe.llen(self.check_and_fix_namespace(key=key))
+                results: Final = _PIPELINE_REPLIES.validate_python(
+                    await pipe.execute()  # pyright: ignore[reportUnknownMemberType]  # redis pipeline execute is untyped
+                )
+            for r in results:
+                if isinstance(r, Exception):
+                    raise r
+        except Exception as e:
+            asyncio.create_task(
+                self.service_logger_obj.async_service_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # untyped hook kwargs
+                    service=ServiceTypes.REDIS,
+                    duration=time.time() - start_time,
+                    error=e,
+                    call_type="async_llen_pipeline",
+                    caller=_get_call_stack_info(),
+                )
+            )
+            raise
+        else:
+            asyncio.create_task(
+                self.service_logger_obj.async_service_success_hook(  # pyright: ignore[reportUnknownMemberType]  # untyped hook kwargs
+                    service=ServiceTypes.REDIS,
+                    duration=time.time() - start_time,
+                    call_type="async_llen_pipeline",
+                    caller=_get_call_stack_info(),
+                )
+            )
+            return tuple(int(val) if isinstance(val, (int, float, str, bytes)) else 0 for val in results)
 
     @_redis_circuit_breaker_guard
     async def async_rpush_pipeline(
