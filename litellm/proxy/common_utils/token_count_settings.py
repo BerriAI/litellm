@@ -1,22 +1,35 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Annotated, Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+)
 
 import litellm
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import ProxyException
 from litellm.types.token_count import TokenCountProvider, TokenCountSourceFields, TokenCountTokenizer
-from litellm.types.utils import LlmProviders, TokenCountResponse
+from litellm.types.utils import CustomHuggingfaceTokenizer, LlmProviders, TokenCountResponse
 
 CANNOT_COUNT_MODEL_STATUSES: Final = frozenset({400, 404})
 REGION_DENIED_STATUSES: Final = frozenset({401, 403})
 TOKENIZER_LOAD_WAIT_SECONDS: Final = 5.0
 TOKENIZER_LOAD_REUSE_SECONDS: Final = 60.0
 TOKENIZER_LOAD_MAX_RUNNING: Final = 4
+TOKENIZER_LOAD_MAX_WAITING: Final = DEFAULT_MAX_LRU_CACHE_SIZE
+CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS: Final = 30.0
+CUSTOM_TOKENIZER_LOAD_MAX_RUNNING: Final = DEFAULT_MAX_LRU_CACHE_SIZE
+CUSTOM_TOKENIZER_RETRY_SECONDS: Final = 5
 
 
 class _UpstreamErrorDetail(BaseModel):
@@ -218,6 +231,76 @@ def resolve_token_count_settings(
             "token_count_responses_framing",
             "token_count_tool_framing",
         ),
+    )
+
+
+def _hub_repo_id(value: str) -> str:
+    from huggingface_hub.utils import validate_repo_id
+
+    validate_repo_id(value)
+    return value
+
+
+_HubRepoId: TypeAlias = Annotated[str, AfterValidator(_hub_repo_id)]
+
+
+def _main_when_null(revision: object) -> object:
+    return "main" if revision is None else revision
+
+
+class _CustomTokenizerFields(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    identifier: _HubRepoId
+    revision: Annotated[str, StringConstraints(min_length=1), BeforeValidator(_main_when_null)] = "main"
+    auth_token: str | None = None
+
+
+_CUSTOM_TOKENIZER: Final[TypeAdapter[_HubRepoId | _CustomTokenizerFields | None]] = TypeAdapter(
+    _HubRepoId | _CustomTokenizerFields | None
+)
+
+
+def _invalid_custom_tokenizer(model_group: str) -> ProxyException:
+    return ProxyException(
+        message=(
+            f"model_info.custom_tokenizer of model group {model_group} must be a Hugging Face repo id such as "
+            "deepseek-ai/DeepSeek-V3, or a mapping with identifier and optional revision (default main) and auth_token"
+        ),
+        type="internal_server_error",
+        param="model",
+        code=500,
+    )
+
+
+def custom_tokenizer_not_loaded(identifier: str, still_loading: bool) -> ProxyException:
+    return ProxyException(
+        message=(
+            f"The custom tokenizer {identifier} in model_info.custom_tokenizer is still loading from Hugging Face, "
+            "so try the count again shortly. If this keeps happening, check that the proxy can reach the hub"
+            if still_loading
+            else f"The custom tokenizer {identifier} in model_info.custom_tokenizer could not be loaded from Hugging "
+            f"Face. A count {CUSTOM_TOKENIZER_RETRY_SECONDS} s after this failure loads it again, so check that the "
+            "proxy can reach the hub and that the repo id, revision and auth_token are right"
+        ),
+        type="service_unavailable_error",
+        param="model",
+        code=503,
+        headers={"Retry-After": str(CUSTOM_TOKENIZER_RETRY_SECONDS)},
+    )
+
+
+def configured_custom_tokenizer(value: object, model_group: str) -> CustomHuggingfaceTokenizer | ProxyException | None:
+    try:
+        configured: Final = _CUSTOM_TOKENIZER.validate_python(value)
+    except ValidationError:
+        return _invalid_custom_tokenizer(model_group)
+    fields: Final = _CustomTokenizerFields(identifier=configured) if isinstance(configured, str) else configured
+    return (
+        None
+        if fields is None
+        else CustomHuggingfaceTokenizer(
+            identifier=fields.identifier, revision=fields.revision, auth_token=fields.auth_token
+        )
     )
 
 
