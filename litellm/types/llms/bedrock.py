@@ -1062,9 +1062,7 @@ class BedrockTag(TypedDict):
     value: str
 
 
-class AwsSessionTag(TypedDict):
-    Key: str  # writable-ok: boto3's STS stubs type assume_role Tags as writable TagTypeDef, which rejects ReadOnly
-    Value: str  # writable-ok: boto3's STS stubs type assume_role Tags as writable TagTypeDef, which rejects ReadOnly
+from litellm.types.llms.aws_session_tag import AwsSessionTag as AwsSessionTag  # noqa: E402
 
 
 class AwsAuthParams(LiteLLMBaseModel):

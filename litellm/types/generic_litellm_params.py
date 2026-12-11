@@ -2,7 +2,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from typing import TYPE_CHECKING
 from .utils import AdminApiKeySecretReference as _AdminApiKeySecretReference
 from collections.abc import Sequence
-from .llms.bedrock import AwsSessionTag
+from .llms.aws_session_tag import AwsSessionTag
 from .utils import CustomPricingLiteLLMParams
 from typing_extensions import TypedDict
 from pydantic import Field

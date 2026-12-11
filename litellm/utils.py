@@ -45,9 +45,10 @@ from types import MappingProxyType
 import dotenv
 import httpx
 import openai
+from types import ModuleType
+
 from httpx import Proxy
 from httpx._utils import get_environment_proxies
-from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # OpenAI parser module is private
 from openai.types.chat.completion_create_params import ResponseFormat
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 
@@ -166,6 +167,12 @@ _CustomGuardrail = None
 
 
 @lru_cache(maxsize=None)
+def _openai_parsing() -> "ModuleType":
+    from openai.lib import _parsing  # pyright: ignore[reportPrivateUsage]  # OpenAI parser module is private
+
+    return _parsing
+
+
 def _accepts_fallback_depth_kwarg_for_class(cls: type) -> bool:
     """
     Whether cls's async_post_call_failure_deployment_hook override accepts a
@@ -2466,7 +2473,7 @@ def post_call_processing(
                                             and optional_params["response_format"].get("json_schema") is not None
                                         ):
                                             json_response_format = optional_params["response_format"]
-                                        elif _parsing._completions.is_basemodel_type(  # pyright: ignore[reportPrivateUsage]  # OpenAI parser helper is private
+                                        elif _openai_parsing()._completions.is_basemodel_type(  # pyright: ignore[reportPrivateUsage]  # OpenAI parser helper is private
                                             optional_params["response_format"]
                                         ):
                                             json_response_format = type_to_response_format_param(
@@ -2630,9 +2637,10 @@ def client(original_function):
 
             ## LOAD CREDENTIALS
             load_credentials_from_list(kwargs, call_type)
-            from litellm.llms.github_copilot.per_user_auth import attach_github_copilot_user_session
+            if kwargs.get("litellm_credential_name") or any(key.startswith("github_copilot_") for key in kwargs):
+                from litellm.llms.github_copilot.per_user_auth import attach_github_copilot_user_session
 
-            attach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                attach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             kwargs["litellm_logging_obj"] = logging_obj
             LLMCachingHandler: Final = _get_cached_llm_caching_handler()
             _llm_caching_handler: Final[LLMCachingHandler] = LLMCachingHandler(

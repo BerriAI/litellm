@@ -16,7 +16,6 @@ from types import MappingProxyType
 from typing import Any, ClassVar, Final, TypeAlias
 
 import httpx
-from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # SDK parser internals
 from pydantic import BaseModel, JsonValue, PositiveFloat, TypeAdapter, ValidationError
 from typing_extensions import TypeIs  # noqa: TID251  # narrows a message to its system member by the role literal
 
@@ -526,6 +525,8 @@ def type_to_response_format_param(
     # type checkers don't narrow the negation of a `TypeGuard` as it isn't
     # a safe default behaviour but we know that at this point the `response_format`
     # can only be a `type`
+    from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # SDK parser internals
+
     if not _parsing._completions.is_basemodel_type(response_format):  # pyright: ignore[reportPrivateUsage]  # SDK parser internals
         raise TypeError(f"Unsupported response_format type - {response_format}")
 

@@ -9,7 +9,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
 
-RETRIEVAL_QUERY_PARAMS: Final = ("retrievalQuery", "retrieval_query")
+from litellm.types.retrieval_query_params import RETRIEVAL_QUERY_PARAMS as RETRIEVAL_QUERY_PARAMS  # noqa: E402
 
 
 class SupportedVectorStoreIntegrations(str, Enum):

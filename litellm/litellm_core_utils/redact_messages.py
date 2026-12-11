@@ -53,7 +53,7 @@ from litellm.types.utils import (
     StandardCallbackDynamicParams,
     StandardLoggingRecoveredProviderError,
 )
-from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS
+from litellm.types.retrieval_query_params import RETRIEVAL_QUERY_PARAMS
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import (

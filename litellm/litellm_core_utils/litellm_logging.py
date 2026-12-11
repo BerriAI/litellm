@@ -826,7 +826,13 @@ def resolve_mantle_region_for_cost(
 _PER_CALL_LITELLM_PARAM_DICTS: Final = frozenset({"metadata", "litellm_metadata"})
 _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 _SERVED_ANTHROPIC_BODY: Final = TypeAdapter(dict[str, object])
-_GOOGLE_USAGE_FIELDS: Final = frozenset(UsageMetadata.__annotations__)
+
+
+@functools.cache
+def _google_usage_fields() -> frozenset[str]:
+    return frozenset(UsageMetadata.__annotations__)
+
+
 _REDACTED_RESULT: Final = TypeAdapter(object)
 _AGENT_PRICE: Final[TypeAdapter[float]] = TypeAdapter(Annotated[NonNegativeFloat, AllowInfNan(False)])
 _DECODED_BODY: Final = TypeAdapter(object)
@@ -1009,9 +1015,21 @@ def _holds_v2(callbacks: Iterable[object]) -> bool:
 V2_ASYNC_LOGGING_LINE: Final[ContextVar[bool]] = ContextVar("v2_async_logging_line", default=False)
 
 
-_HOOK_DERIVED_FIELDS: Final[Mapping[Hook, Mapping[Field, FieldSource]]] = MappingProxyType(
-    {Hook.log_prepare: v2_derive.DERIVED_LOGGING_FIELDS, Hook.attempt_ended: v2_derive.DERIVED_ATTEMPT_FIELDS}
-)
+def _used_client_oauth_token(client_sent_oauth_token: object, custom_llm_provider: str | None) -> bool | None:
+    if not isinstance(client_sent_oauth_token, bool):
+        return None
+    from litellm.llms.anthropic.common_utils import (  # noqa: PLC0415  # that module imports this one transitively
+        resolve_used_client_oauth_token,
+    )
+
+    return resolve_used_client_oauth_token(client_sent_oauth_token, custom_llm_provider)
+
+
+@functools.cache
+def _hook_derived_fields() -> Mapping[Hook, Mapping[Field, FieldSource]]:
+    return MappingProxyType(
+        {Hook.log_prepare: v2_derive.DERIVED_LOGGING_FIELDS, Hook.attempt_ended: v2_derive.DERIVED_ATTEMPT_FIELDS}
+    )
 
 
 def _logging_fields(
@@ -1019,7 +1037,7 @@ def _logging_fields(
 ) -> Mapping[Field, object]:
     return _lazy_providers.with_sources(
         _lazy_providers.KwargsFields(kwargs, LOGGING_KEYS),
-        _HOOK_DERIVED_FIELDS.get(hook, _lazy_providers.NO_SOURCES),
+        _hook_derived_fields().get(hook, _lazy_providers.NO_SOURCES),
         args or HookArgs(request=kwargs, logging_obj=owner),
     )
 
@@ -8667,10 +8685,6 @@ class StandardLoggingPayloadSetup:
             - If the input metadata is None or not a dictionary, an empty StandardLoggingMetadata object is returned.
             - If 'user_api_key' is present in metadata and is a valid SHA256 hash, it's stored as 'user_api_key_hash'.
         """
-        from litellm.llms.anthropic.common_utils import (  # noqa: PLC0415  # that module imports this one transitively
-            resolve_used_client_oauth_token,
-        )
-
         prompt_management_metadata: StandardLoggingPromptManagementMetadata | None = None
         if litellm_params is not None:
             prompt_id: Final = cast(str | None, litellm_params.get("prompt_id", None))
@@ -8725,7 +8739,7 @@ class StandardLoggingPayloadSetup:
             team_alias=None,
             team_id=None,
             kubernetes_pod_routing=kubernetes_pod_routing,
-            used_client_oauth_token=resolve_used_client_oauth_token(
+            used_client_oauth_token=_used_client_oauth_token(
                 proxy_stamped_used_client_oauth_token(metadata, litellm_params),
                 custom_llm_provider,
             ),
@@ -8803,7 +8817,7 @@ class StandardLoggingPayloadSetup:
         _raw: Final = response_obj.get("usage", None)
         if _raw is None:
             google_usage: Final[object] = response_obj.get("usageMetadata")
-            if isinstance(google_usage, dict) and _GOOGLE_USAGE_FIELDS.intersection(google_usage):
+            if isinstance(google_usage, dict) and _google_usage_fields().intersection(google_usage):
                 return litellm.VertexGeminiConfig.calculate_usage(
                     cast(  # cast-ok: retain converter-supported modalities and token_count aliases
                         GenerateContentResponseBody, response_obj

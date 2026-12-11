@@ -923,7 +923,9 @@ class ANTHROPIC_HOSTED_TOOLS(str, Enum):
     TOOL_SEARCH_TOOL = "tool_search_tool"
 
 
-ANTHROPIC_UNRENDERED_BLOCK_TYPES: Final = frozenset({"fallback"})
+from litellm.types.llms.anthropic_block_types import (  # noqa: E402
+    ANTHROPIC_UNRENDERED_BLOCK_TYPES as ANTHROPIC_UNRENDERED_BLOCK_TYPES,
+)
 
 
 class ANTHROPIC_BETA_HEADER_VALUES(str, Enum):
