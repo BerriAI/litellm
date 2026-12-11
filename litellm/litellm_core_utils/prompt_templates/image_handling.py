@@ -10,10 +10,10 @@ import zlib
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, reduce
 from itertools import chain, takewhile
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Protocol
 
 import httpx
 from httpx import USE_CLIENT_DEFAULT, Response
@@ -253,9 +253,10 @@ def inline_remote_image_urls(media: RemoteMedia) -> bool:
 
 _DECODED_BODY_HEADERS: Final = frozenset({"content-encoding", "content-length", "transfer-encoding"})
 _BOUNDED_ACCEPT_ENCODING: Final = "gzip"
-_KNOWN_CODINGS: Final = frozenset({"gzip", "x-gzip", "deflate", "br", "zstd", "compress", "x-compress"})
 _GZIP_OR_ZLIB_WINDOW_BITS: Final = zlib.MAX_WBITS | 32
 _RAW_DEFLATE_WINDOW_BITS: Final = -zlib.MAX_WBITS
+_COMPRESSION_HEADER_SIZE: Final = 2
+_MAX_WIRE_BYTES_PER_LIMIT_BYTE: Final = 2
 
 
 def _with_body_prefix(response: Response, prefix: bytes) -> Response:
@@ -267,21 +268,33 @@ def _with_body_prefix(response: Response, prefix: bytes) -> Response:
     )
 
 
-def _identity_prefix(chunk: bytes, limit: int) -> bytes:
-    return chunk[:limit]
+@dataclass(frozen=True, slots=True)
+class _Decoded:
+    data: bytes
+    finished: bool
 
 
-def _inflate(decompress: Callable[[bytes, int], bytes], chunk: bytes, limit: int) -> bytes:
+def _identity_prefix(chunk: bytes, limit: int) -> _Decoded:
+    return _Decoded(chunk[:limit], finished=False)
+
+
+def _invalid_body(error: Exception) -> httpx.DecodingError:
+    return httpx.DecodingError(f"Error: The compressed media body is invalid: {error}")
+
+
+class _Decompressor(Protocol):
+    @property
+    def eof(self) -> bool: ...
+
+    def decompress(self, data: bytes, /, max_length: int) -> bytes: ...
+
+
+def _inflated_within(decompressor: _Decompressor, chunk: bytes, limit: int) -> _Decoded:
     try:
-        return decompress(chunk, limit)
+        data: Final = decompressor.decompress(chunk, limit)
     except zlib.error as e:
-        raise httpx.DecodingError(f"Error: The compressed media body is invalid: {e}") from e
-
-
-def _content_codings(response: Response) -> tuple[str, ...]:
-    labels: Final = response.headers.get_list("content-encoding", split_commas=True)
-    codings: Final = (label.lower() for label in labels)
-    return tuple(coding for coding in codings if coding in _KNOWN_CODINGS)
+        raise _invalid_body(e) from e
+    return _Decoded(data, finished=decompressor.eof)
 
 
 def _deflate_window_bits(first_chunk: bytes) -> int:
@@ -292,24 +305,103 @@ def _deflate_window_bits(first_chunk: bytes) -> int:
     return _GZIP_OR_ZLIB_WINDOW_BITS
 
 
-def _inflater(window_bits: int) -> Callable[[bytes, int], bytes]:
-    return partial(_inflate, zlib.decompressobj(window_bits).decompress)
+def _inflater(window_bits: int) -> Callable[[bytes, int], _Decoded]:
+    return partial(_inflated_within, zlib.decompressobj(window_bits))
 
 
-def _bounded_decoder(codings: tuple[str, ...], first_chunk: bytes) -> Callable[[bytes, int], bytes] | None:
+def _gunzipper(_first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:
+    return _inflater(_GZIP_OR_ZLIB_WINDOW_BITS)
+
+
+def _deflater(first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:
+    return _inflater(_deflate_window_bits(first_chunk))
+
+
+class _BrotliDecompressor(Protocol):
+    def is_finished(self) -> bool: ...
+
+    def process(self, data: bytes, /, output_buffer_limit: int) -> bytes: ...
+
+
+class _Brotli(Protocol):
+    error: type[Exception]
+
+    def Decompressor(self) -> _BrotliDecompressor: ...
+
+
+def _unbrotli(decompressor: _BrotliDecompressor, invalid: type[Exception], chunk: bytes, limit: int) -> _Decoded:
+    try:
+        data: Final = decompressor.process(chunk, output_buffer_limit=limit)[:limit]
+    except invalid as e:
+        raise _invalid_body(e) from e
+    return _Decoded(data, finished=decompressor.is_finished())
+
+
+def _brotli_layer(brotli: _Brotli) -> Callable[[bytes], Callable[[bytes, int], _Decoded]]:
+    return lambda _first_chunk: partial(_unbrotli, brotli.Decompressor(), brotli.error)
+
+
+def _brotli_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | None:
+    try:
+        import brotli  # pyright: ignore[reportMissingTypeStubs]  # brotli ships no type hints
+    except ImportError:
+        return None
+    return _brotli_layer(brotli)
+
+
+_LAYER_DECODERS: Final = MappingProxyType(
+    {
+        coding: decoders
+        for coding, decoders in (
+            ("gzip", _gunzipper),
+            ("x-gzip", _gunzipper),
+            ("deflate", _deflater),
+            ("br", _brotli_decoders()),
+        )
+        if decoders is not None
+    }
+)
+
+
+def _content_codings(response: Response) -> tuple[str, ...]:
+    labels: Final = response.headers.get_list("content-encoding", split_commas=True)
+    codings: Final = (label.lower() for label in labels)
+    return tuple(coding for coding in codings if coding in _LAYER_DECODERS)
+
+
+@dataclass(slots=True)
+class _WireLimited:
+    decode: Callable[[bytes, int], _Decoded]
+    max_wire_bytes: int
+    wire_bytes: int = 0
+
+    def __call__(self, chunk: bytes, limit: int) -> _Decoded:
+        if self.wire_bytes > self.max_wire_bytes:
+            raise litellm.ImageFetchError(
+                f"Error: The compressed media body is larger than {self.max_wire_bytes} bytes"
+            )
+        self.wire_bytes += len(chunk)
+        return self.decode(chunk, limit)
+
+
+def _streaming_decoder(
+    codings: tuple[str, ...], first_chunk: bytes, max_bytes: int
+) -> Callable[[bytes, int], _Decoded]:
     match codings:
-        case ():
-            return _identity_prefix
-        case ("gzip" | "x-gzip",):
-            return _inflater(_GZIP_OR_ZLIB_WINDOW_BITS)
-        case ("deflate",):
-            return _inflater(_deflate_window_bits(first_chunk))
+        case (coding,):
+            return _WireLimited(_LAYER_DECODERS[coding](first_chunk), _MAX_WIRE_BYTES_PER_LIMIT_BYTE * max_bytes)
         case _:
-            return None
+            return _identity_prefix
 
 
-def _refuse_undecodable(codings: tuple[str, ...]) -> bytes:
-    raise litellm.ImageFetchError(f"Error: A download with a size limit cannot decode a {', '.join(codings)} response")
+def _decoded_layer(data: bytes, coding: str, max_bytes: int) -> bytes:
+    return data if len(data) >= max_bytes else _LAYER_DECODERS[coding](data)(data, max_bytes).data
+
+
+def _decoded_layers(codings: tuple[str, ...], body: bytes, max_bytes: int) -> bytes:
+    if len(codings) < 2:
+        return body
+    return reduce(lambda data, coding: _decoded_layer(data, coding, max_bytes), reversed(codings), body)
 
 
 def _deadline_after(timeout: float | httpx.Timeout | None) -> float:
@@ -323,21 +415,24 @@ def _chunks_before(chunks: Iterable[bytes], deadline: float) -> Iterator[bytes]:
         yield chunk
 
 
+def _leading_bytes(chunks: Iterator[bytes]) -> bytes:
+    first: Final = next(chunks, b"")
+    return first + next(chunks, b"") if 0 < len(first) < _COMPRESSION_HEADER_SIZE else first
+
+
 def _body_within(response: Response, max_bytes: int, deadline: float) -> bytes:
     if response.is_stream_consumed:
         return response.content[:max_bytes]
     codings: Final = _content_codings(response)
     chunks: Final = _chunks_before(response.iter_raw(), deadline)
-    first: Final = next(chunks, b"")
-    decode: Final = _bounded_decoder(codings, first)
-    if decode is None:
-        return _refuse_undecodable(codings)
+    first: Final = _leading_bytes(chunks)
+    decode: Final = _streaming_decoder(codings, first, max_bytes)
     body: Final = bytearray()
-    for chunk in chain((first,), chunks):
-        body.extend(decode(chunk, max_bytes - len(body)))
-        if len(body) >= max_bytes:
+    for decoded in (decode(chunk, max_bytes - len(body)) for chunk in chain((first,), chunks)):
+        body.extend(decoded.data)
+        if decoded.finished or len(body) >= max_bytes:
             break
-    return bytes(body)
+    return _decoded_layers(codings, bytes(body), max_bytes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,19 +465,22 @@ async def _starting_with(first: bytes, rest: AsyncIterator[bytes]) -> AsyncItera
         yield chunk
 
 
+async def _async_leading_bytes(chunks: AsyncIterator[bytes]) -> bytes:
+    first: Final = await anext(chunks, b"")
+    return first + await anext(chunks, b"") if 0 < len(first) < _COMPRESSION_HEADER_SIZE else first
+
+
 async def _async_decoded_prefix(response: Response, max_bytes: int) -> bytes:
     codings: Final = _content_codings(response)
     chunks: Final = response.aiter_raw()
-    first: Final = await anext(chunks, b"")
-    decode: Final = _bounded_decoder(codings, first)
-    if decode is None:
-        return _refuse_undecodable(codings)
+    first: Final = await _async_leading_bytes(chunks)
+    decode: Final = _streaming_decoder(codings, first, max_bytes)
     body: Final = bytearray()
-    async for chunk in _starting_with(first, chunks):
-        body.extend(decode(chunk, max_bytes - len(body)))
-        if len(body) >= max_bytes:
+    async for decoded in (decode(chunk, max_bytes - len(body)) async for chunk in _starting_with(first, chunks)):
+        body.extend(decoded.data)
+        if decoded.finished or len(body) >= max_bytes:
             break
-    return bytes(body)
+    return _decoded_layers(codings, bytes(body), max_bytes)
 
 
 @dataclass(frozen=True, slots=True)
