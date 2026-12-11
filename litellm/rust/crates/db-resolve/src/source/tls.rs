@@ -5,11 +5,14 @@ use crate::{
     tls::{CaFile, Requested, Roots, SslAccept, Tls, Verify},
 };
 
+/// The `sslrootcert` that tells libpq to trust the system's roots.
+pub(crate) const SYSTEM_ROOTS: &str = "system";
+
 impl Requested {
     pub(crate) fn read(query: &Query) -> Self {
         let quaint_cert = query.get(Key::Sslcert);
         let libpq_root = query.get(Key::Sslrootcert);
-        let system = quaint_cert.is_none() && libpq_root == Some("system");
+        let system = quaint_cert.is_none() && libpq_root == Some(SYSTEM_ROOTS);
         let mode = match query.ssl_mode() {
             SslModeText::Disable => SslModeText::Disable,
             _ if system => SslModeText::VerifyFull,

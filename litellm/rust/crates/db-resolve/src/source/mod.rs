@@ -8,4 +8,5 @@ mod tls;
 pub use database_url::DatabaseUrl;
 pub(crate) use database_url::{Authority, DEFAULT_PORT, Scheme};
 pub(crate) use query::{Key, Query, SslModeText};
+pub(crate) use tls::SYSTEM_ROOTS;
 pub use setting::Setting;
