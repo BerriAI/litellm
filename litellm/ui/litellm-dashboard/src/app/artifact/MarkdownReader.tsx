@@ -15,7 +15,7 @@ import { markdownSections } from "./markdownSections";
 import { passageFragment, passageRange, revealSection } from "./passage";
 import styles from "./reader.module.css";
 
-const passageHighlight = styles.passage;
+const passageHighlight = "litellm-artifact-passage";
 
 const components: Components = {
   table: ({ children }) => (
