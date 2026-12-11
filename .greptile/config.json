@@ -1,4 +1,31 @@
 {
+  "autoReview": [],
+  "effort": "base",
+  "strictness": 2,
+  "statusCheck": false,
+  "statusCommentsEnabled": false,
+  "fixWithAI": false,
+  "ignorePatterns": "greptile.json\n",
+  "confidenceScoreSection": {
+    "included": true,
+    "collapsible": false,
+    "defaultOpen": false
+  },
+  "issuesTableSection": {
+    "included": true,
+    "collapsible": true,
+    "defaultOpen": false
+  },
+  "summarySection": {
+    "included": true,
+    "collapsible": true,
+    "defaultOpen": false
+  },
+  "sequenceDiagramSection": {
+    "included": true,
+    "collapsible": true,
+    "defaultOpen": false
+  },
   "rules": [
     {
       "id": "sql-work-budget",
@@ -11,5 +38,49 @@
       ],
       "rule": "For new or changed Prisma or SQL queries on large tables (end users, keys, teams, users, organizations, and spend logs), ask for EXPLAIN (ANALYZE, BUFFERS) on representative large data and which indexes support the filters. Flag unindexed filters and full-table reads unless the author shows why the broad scan is appropriate. Apply the same check when schema or migration changes remove or change a supporting index."
     }
-  ]
+  ],
+  "disabledRules": [
+    "48893f0f-655c-46bc-b9aa-a1f8aa94b741"
+  ],
+  "autoApprove": {
+    "enabled": true,
+    "riskCeiling": "medium",
+    "filters": {
+      "includeAuthors": [
+        "yuneng-berri",
+        "mateo-berri",
+        "ryan-crabbe-berri",
+        "tin-berri",
+        "yassin-berriai",
+        "kerry-berri",
+        "yujonglee-berri",
+        "yucheng-berri",
+        "narmstrong-berri",
+        "moe-berri",
+        "shrey-berri",
+        "joshua-berri",
+        "shivamrawat1",
+        "ishaan-j-berri",
+        "mrinal-berri",
+        "jesus-berri",
+        "kenneth-berri",
+        "maciej-berri",
+        "ojensen-berri",
+        "krrish-berri-2",
+        "devin-ai-integration[bot]"
+      ],
+      "labels": [
+        "autoapprove"
+      ],
+      "excludePaths": [
+        ".github/workflows/**",
+        "litellm/**/migrations/**",
+        "litellm/**/schema.prisma",
+        "litellm/schema.prisma"
+      ],
+      "includeRepositories": [
+        "berriai/litellm"
+      ]
+    }
+  }
 }
