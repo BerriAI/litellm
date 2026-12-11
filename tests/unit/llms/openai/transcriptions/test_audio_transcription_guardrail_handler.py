@@ -585,3 +585,106 @@ class TestMultilingualTranscription:
         assert result.text == "Bonjour le monde [GUARDRAILED]"
         # Language metadata should be preserved
         assert result.language == "fr"
+
+
+def _multichannel_response() -> TranscriptionResponse:
+    """ElevenLabs use_multi_channel: an empty top-level text, one transcript per channel."""
+    response = TranscriptionResponse(text="")
+    response["transcripts"] = [
+        {"channel_index": 0, "text": "Hello,", "words": [{"text": "Hello,", "type": "word", "start": 0.1}]},
+        {
+            "channel_index": 1,
+            "text": "Reach me at john@example.com",
+            "words": [
+                {"text": "Reach", "type": "word", "start": 0.2},
+                {"text": " ", "type": "spacing", "start": 0.4},
+                {"text": "me", "type": "word", "start": 0.4},
+                {"text": " ", "type": "spacing", "start": 0.5},
+                {"text": "at", "type": "word", "start": 0.5},
+                {"text": " ", "type": "spacing", "start": 0.6},
+                {"text": "john@example.com", "type": "word", "start": 0.6},
+            ],
+        },
+    ]
+    return response
+
+
+class _EmailGuardrail(CustomGuardrail):
+    """Masks e-mail addresses, or refuses them when ``block`` is set."""
+
+    def __init__(self, block: bool) -> None:
+        super().__init__(guardrail_name="emails")
+        self.block = block
+
+    async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+        texts = inputs.get("texts", [])
+        if self.block and any("@" in text for text in texts):
+            raise ValueError("e-mail address in the transcript")
+        return {"texts": [text.replace("john@example.com", "[EMAIL_REDACTED]") for text in texts]}
+
+
+class TestMultichannelTranscripts:
+    """use_multi_channel leaves the top-level text empty: the channel texts must be screened too."""
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_guardrail_sees_the_channel_texts(self):
+        with pytest.raises(ValueError, match="e-mail address"):
+            await OpenAIAudioTranscriptionHandler().process_output_response(
+                _multichannel_response(), _EmailGuardrail(block=True)
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_masked_channel_masks_its_words_and_the_others_keep_theirs(self):
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            _multichannel_response(), _EmailGuardrail(block=False)
+        )
+
+        caller, callee = result["transcripts"]
+        assert callee["text"] == "Reach me at [EMAIL_REDACTED]"
+        assert [word["text"] for word in callee["words"]] == ["Reach", " ", "me", " ", "at", " ", "[EMAIL_REDACTED]"]
+        assert callee["words"][-1]["start"] == 0.6
+        assert caller == _multichannel_response()["transcripts"][0]
+        assert result.text == ""
+
+    @pytest.mark.asyncio
+    async def test_a_masked_channel_drops_the_text_fields_the_guardrail_did_not_screen(self):
+        """timestamps_granularity=character, entity detection and additional formats all repeat the
+        channel text: on a channel the guardrail changed they would spell out what was masked."""
+        response = TranscriptionResponse(text="")
+        email_word = {
+            "text": "john@example.com",
+            "type": "word",
+            "start": 0.6,
+            "end": 1.4,
+            "characters": [{"text": "j", "start": 0.6, "end": 0.65}],
+        }
+        unscreened = {
+            "entities": [{"text": "john@example.com", "entity_type": "email"}],
+            "additional_formats": [{"requested_format": "txt", "content": "Reach me at john@example.com"}],
+        }
+        response["transcripts"] = [
+            {
+                "channel_index": 0,
+                "text": "Hello,",
+                "words": [{"text": "Hello,", "type": "word", "start": 0.1}],
+                **unscreened,
+            },
+            {
+                "channel_index": 1,
+                "language_code": "eng",
+                "text": "john@example.com",
+                "words": [email_word],
+                **unscreened,
+            },
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(response, _EmailGuardrail(block=False))
+
+        caller, callee = result["transcripts"]
+        assert callee == {
+            "channel_index": 1,
+            "language_code": "eng",
+            "text": "[EMAIL_REDACTED]",
+            "words": [{"text": "[EMAIL_REDACTED]", "type": "word", "start": 0.6, "end": 1.4}],
+        }
+        assert caller["entities"] == unscreened["entities"], "a channel the guardrail left as is keeps its fields"

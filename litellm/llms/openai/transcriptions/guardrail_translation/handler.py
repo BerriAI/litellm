@@ -28,11 +28,15 @@ _TRANSCRIPT_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _ENTRY_TEXT_KEYS: Final = (("segments", "text", "\n"), ("words", "word", " "))
 
 
-def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
+def _entries(value: object) -> tuple[Mapping[str, object], ...]:
     try:
-        return _TRANSCRIPT_ENTRIES.validate_python(getattr(response, field, None) or ())
+        return _TRANSCRIPT_ENTRIES.validate_python(value or ())
     except ValidationError:
         return ()
+
+
+def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
+    return _entries(getattr(response, field, None))
 
 
 def _field_texts(response: "TranscriptionResponse", field: str, key: str) -> tuple[str, ...]:
@@ -149,6 +153,67 @@ def _guardrailed_fields(
     return (*text, *polished_field, *entry_fields)
 
 
+# ElevenLabs use_multi_channel answers with an empty top-level text and one transcript per
+# channel; each channel's text and spoken words go through the same guardrail call.
+# Channel words keep ElevenLabs' shape (``text``, with ``spacing`` entries between words).
+def _is_spoken_word(entry: Mapping[str, object]) -> bool:
+    return entry.get("type", "word") == "word" and isinstance(entry.get("text"), str)
+
+
+def _channel_word_texts(channel: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(str(entry["text"]) for entry in _entries(channel.get("words")) if _is_spoken_word(entry))
+
+
+def _channel_texts(channel: Mapping[str, object]) -> tuple[str, ...]:
+    text: Final = channel.get("text")
+    word_texts: Final = _channel_word_texts(channel)
+    return (*((text,) if isinstance(text, str) else ()), *((" ".join(word_texts),) if word_texts else ()))
+
+
+# A channel the guardrail changed keeps only what was screened and timing metadata: per-character
+# text (timestamps_granularity=character), entities and additional formats would still spell out
+# what was masked.
+_SCREENED_CHANNEL_KEYS: Final = frozenset(
+    {"channel_index", "language_code", "language_probability", "text", "words", "transcription_id"}
+)
+_SCREENED_WORD_KEYS: Final = frozenset({"text", "start", "end", "type", "speaker_id", "logprob"})
+
+
+def _screened_fields(entry: Mapping[str, object], keys: frozenset[str]) -> Mapping[str, object]:
+    return {key: value for key, value in entry.items() if key in keys}
+
+
+def _guardrailed_channel(channel: Mapping[str, object], guardrailed: Iterator[str]) -> Mapping[str, object]:
+    screened: Final = _screened_channel(channel, guardrailed)
+    if screened == channel:
+        return channel
+    return {
+        **_screened_fields(screened, _SCREENED_CHANNEL_KEYS),
+        **(
+            {"words": [_screened_fields(word, _SCREENED_WORD_KEYS) for word in _entries(screened.get("words"))]}
+            if "words" in screened
+            else {}
+        ),
+    }
+
+
+def _screened_channel(channel: Mapping[str, object], guardrailed: Iterator[str]) -> Mapping[str, object]:
+    text: Final = channel.get("text")
+    screened: Final = {**channel, "text": next(guardrailed, text)} if isinstance(text, str) else {**channel}
+    word_texts: Final = _channel_word_texts(channel)
+    joined: Final = next(guardrailed, None) if word_texts else None
+    if joined is None:
+        return screened
+    replacements: Final = _regrouped_entry_texts(word_texts, joined, " ")
+    return {
+        **screened,
+        "words": [
+            {**entry, "text": next(replacements, entry["text"])} if _is_spoken_word(entry) else entry
+            for entry in _entries(channel.get("words"))
+        ],
+    }
+
+
 class OpenAIAudioTranscriptionHandler(BaseTranslation):
     """
     Handler for processing OpenAI audio transcription responses with guardrails.
@@ -224,7 +289,13 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                 if user_metadata:
                     request_data["litellm_metadata"] = user_metadata
 
-            sent_texts: Final = (original_text, *_polished_text(response), *_joined_entry_texts(response))
+            channels: Final = _transcript_entries(response, "transcripts")
+            sent_texts: Final = (
+                original_text,
+                *_polished_text(response),
+                *_joined_entry_texts(response),
+                *chain.from_iterable(map(_channel_texts, channels)),
+            )
             inputs: Final = GenericGuardrailAPIInputs(texts=list(sent_texts))
             # Include model information from the response if available
             if hasattr(response, "model") and response.model:
@@ -236,9 +307,13 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                 logging_obj=litellm_logging_obj,
             )
             returned_texts: Final = tuple(guardrailed_inputs.get("texts") or ())
-            aligned_texts: Final = _applied_texts(sent_texts, returned_texts)
-            for field, value in _guardrailed_fields(response, original_text, iter(aligned_texts)):
+            guardrailed: Final = iter(_applied_texts(sent_texts, returned_texts))
+            for field, value in _guardrailed_fields(response, original_text, guardrailed):
                 response[field] = value
+            if channels:
+                response["transcripts"] = [  # rebind-ok: the guardrail rewrites the provider response in place
+                    _guardrailed_channel(channel, guardrailed) for channel in channels
+                ]
 
             verbose_proxy_logger.debug(
                 "OpenAI Audio Transcription: Applied guardrail to transcribed text. "
