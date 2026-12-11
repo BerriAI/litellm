@@ -1131,6 +1131,8 @@ class LiteLLMRoutes(enum.Enum):
             "/config/field/info",
             "/budget/list",
             "/management/v1/budgets",
+            "/management/v1/applied-budgets",
+            "/management/v1/applied-budgets/counts",
             "/budget/settings",
             # Invitation viewing (admin viewer cannot create/delete; can read).
             "/invitation/info",
