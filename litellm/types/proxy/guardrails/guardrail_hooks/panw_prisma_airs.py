@@ -32,7 +32,9 @@ class PanwPrismaAirsGuardrailConfigModel(GuardrailConfigModel):
 
     mask_request_content: bool = Field(
         default=False,
-        description="Apply masking to prompts that would be blocked. When True, masked content is sent to the LLM instead of blocking the request.",
+        description="Apply masking to prompts that would be blocked. When True, masked content is sent to the LLM "
+        "instead of blocking the request. In mode during_call or during_mcp_call the scan runs beside the LLM or MCP "
+        "tool call, which gets the original prompt either way, so a block is still a block.",
     )
 
     mask_response_content: bool = Field(

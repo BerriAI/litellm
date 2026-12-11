@@ -24,6 +24,7 @@ from litellm.cost.shared.response_usage import infer_call_type
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     clear_masked_entity_counts,
+    during_call_scan,
     guardrail_log_entries,
     guardrail_log_entries_since,
 )
@@ -381,11 +382,12 @@ class UnifiedLLMGuardrails(CustomLogger):
 
         _ensure_litellm_metadata(data, user_api_key_dict)
 
-        return await endpoint_translation.process_input_messages(
-            data=data,
-            guardrail_to_apply=guardrail_to_apply,
-            litellm_logging_obj=data.get("litellm_logging_obj"),
-        )
+        with during_call_scan():
+            return await endpoint_translation.process_input_messages(
+                data=data,
+                guardrail_to_apply=guardrail_to_apply,
+                litellm_logging_obj=data.get("litellm_logging_obj"),
+            )
 
     async def async_post_call_success_hook(
         self,
