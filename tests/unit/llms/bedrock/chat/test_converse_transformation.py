@@ -942,13 +942,50 @@ _ANSWER_SCHEMA: Final = {
 }
 
 
-def _llama_json_schema_reply(reply_text: str, stream: bool, **params: object) -> ModelResponse:
+_PROPERTIES_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "palette",
+        "schema": {
+            "type": "object",
+            "properties": {"properties": {"type": "object", "properties": {"color": {"type": "string"}}}},
+            "required": ["properties"],
+        },
+    },
+}
+_PALETTE_ANSWER: Final = {"properties": {"color": "red"}}
+_USER_TOOL_NAMED_JSON_TOOL_CALL: Final = {
+    "type": "function",
+    "function": {"name": "json_tool_call", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+def _json_tool_use_reply(tool_input: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [{"toolUse": {"toolUseId": "tooluse_1", "name": "json_tool_call", "input": tool_input}}],
+            }
+        },
+        "stopReason": "tool_use",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+    }
+
+
+def _llama_json_schema_reply(
+    reply: str | Mapping[str, object],
+    stream: bool,
+    response_format: Mapping[str, object] | None = _ANSWER_SCHEMA,
+    **params: object,
+) -> ModelResponse:
+    converse_body: Final = _converse_reply(reply) if isinstance(reply, str) else reply
     with respx.mock(assert_all_called=True) as router:
-        router.post(url__regex=r"/converse$").mock(return_value=httpx.Response(200, json=_converse_reply(reply_text)))
+        router.post(url__regex=r"/converse$").mock(return_value=httpx.Response(200, json=converse_body))
         response: Final = litellm.completion(
             model="bedrock/converse/us.meta.llama3-3-70b-instruct-v1:0",
             messages=[{"role": "user", "content": "What is 5 factorial?"}],
-            response_format=_ANSWER_SCHEMA,
+            response_format=response_format,
             aws_access_key_id="placeholder-key-id",
             aws_secret_access_key="placeholder-secret",
             aws_region_name="us-east-1",
@@ -964,11 +1001,11 @@ def _llama_json_schema_reply(reply_text: str, stream: bool, **params: object) ->
 @pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
 @pytest.mark.parametrize(
     "parameters",
-    [{"answer": "120"}, {"properties": {"answer": "120"}}],
-    ids=["plain", "properties_wrapped"],
+    [{"answer": "120"}, {"properties": {"answer": "120"}}, json.dumps({"answer": "120"})],
+    ids=["plain", "properties_wrapped", "encoded_as_a_string"],
 )
 def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_comes_back_as_content(
-    stream: bool, parameters: Mapping[str, object]
+    stream: bool, parameters: Mapping[str, object] | str
 ) -> None:
     reply_text: Final = json.dumps({"type": "function", "name": "json_tool_call", "parameters": parameters})
 
@@ -980,16 +1017,59 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
     assert choice.finish_reason == "stop"
 
 
-def test_bedrock_converse_json_schema_keeps_a_user_tool_written_as_text_as_a_tool_call() -> None:
-    reply_text: Final = json.dumps({"type": "function", "name": "get_weather", "parameters": {"city": "Paris"}})
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        json.dumps({"type": "function", "name": "json_tool_call", "parameters": _PALETTE_ANSWER}),
+        _json_tool_use_reply(_PALETTE_ANSWER),
+    ],
+    ids=["written_as_text", "tool_use_block"],
+)
+def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_schema_declares(
+    stream: bool, reply: str | Mapping[str, object]
+) -> None:
+    response: Final = _llama_json_schema_reply(reply, stream, response_format=_PROPERTIES_FIELD_SCHEMA)
 
-    response: Final = _llama_json_schema_reply(reply_text, False, tools=[_WEATHER_TOOL])
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert json.loads(choice.message.content) == _PALETTE_ANSWER
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [{"type": "function", "name": "json_tool_call"}, {"type": "function", "name": "json_tool_call", "parameters": "120"}],
+    ids=["no_parameters", "parameters_not_an_object"],
+)
+def test_bedrock_converse_json_schema_keeps_the_model_text_when_json_tool_call_text_holds_no_answer_object(
+    envelope: Mapping[str, object],
+) -> None:
+    reply_text: Final = json.dumps(envelope)
+
+    response: Final = _llama_json_schema_reply(reply_text, False)
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert choice.message.content == reply_text
+
+
+@pytest.mark.parametrize(
+    ("tool", "tool_name", "response_format"),
+    [(_WEATHER_TOOL, "get_weather", _ANSWER_SCHEMA), (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", None)],
+    ids=["beside_a_json_schema", "named_json_tool_call_without_a_json_schema"],
+)
+def test_bedrock_converse_keeps_a_user_tool_written_as_text_as_a_tool_call(
+    tool: Mapping[str, object], tool_name: str, response_format: Mapping[str, object] | None
+) -> None:
+    reply_text: Final = json.dumps({"type": "function", "name": tool_name, "parameters": {"city": "Paris"}})
+
+    response: Final = _llama_json_schema_reply(reply_text, False, response_format=response_format, tools=[tool])
 
     choice: Final = response.choices[0]
     assert choice.finish_reason == "tool_calls"
     assert choice.message.content is None
     assert [(call.function.name, json.loads(call.function.arguments)) for call in choice.message.tool_calls] == [
-        ("get_weather", {"city": "Paris"})
+        (tool_name, {"city": "Paris"})
     ]
 
 
