@@ -35,7 +35,7 @@ from litellm.proxy.health_endpoints._health_endpoints import (
     test_model_connection as probe_model_connection,
 )
 from litellm.proxy.utils import PrismaClient
-from litellm.types.utils import StandardLoggingPayload
+from litellm.types.utils import CredentialItem, StandardLoggingPayload
 
 
 @pytest.fixture
@@ -1590,6 +1590,64 @@ async def test_an_async_invoke_bedrock_embedding_deployment_is_health_checked_wh
 
     embedding_host, health_host = (call.request.url.host for call in started.calls)
     assert health_host == embedding_host
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential_region", [{"aws_region_name": "us-east-1"}, {}])
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_region_path_bedrock_deployment_with_a_named_credential_is_health_checked_where_chat_calls(
+    credential_region: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-west-1")
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="bedrock-credential",
+                credential_values={
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+                    **credential_region,
+                },
+                credential_info={},
+            )
+        ],
+    )
+    deployment_params: Final = {
+        "model": "bedrock/eu-central-1/us.amazon.nova-lite-v1:0",
+        "model_id": "us.amazon.nova-lite-v1:0",
+        "litellm_credential_name": "bedrock-credential",
+    }
+    with respx.mock(assert_all_called=True) as router:
+        served: Final = router.post(
+            url__regex=r"https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/model/[^/]+/converse$"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                },
+            )
+        )
+        await litellm.acompletion(messages=[{"role": "user", "content": "hi"}], max_tokens=1, **deployment_params)
+        healthy, unhealthy, _ = await perform_health_check(
+            model_list=[
+                {
+                    "model_name": "nova-lite",
+                    "model_info": {"id": "nova-lite-deployment"},
+                    "litellm_params": deployment_params,
+                }
+            ]
+        )
+
+    chat_host, health_host = (call.request.url.host for call in served.calls)
+    assert health_host == chat_host
+    assert [endpoint["model_id"] for endpoint in healthy] == ["nova-lite-deployment"]
+    assert unhealthy == []
 
 
 if __name__ == "__main__":
