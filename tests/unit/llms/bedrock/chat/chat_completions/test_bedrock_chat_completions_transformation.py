@@ -412,7 +412,7 @@ EXPLICIT_BREAKPOINT: Final = {"mode": "explicit"}
 PROMPT_CACHE_OPTIONS: Final = {"mode": "explicit", "ttl": "30m"}
 
 
-def _messages_with_a_marked_prefix(breakpoint):
+def _messages_with_a_marked_prefix(breakpoint: dict[str, object]) -> list[dict[str, object]]:
     return [
         {
             "role": "user",
@@ -424,7 +424,13 @@ def _messages_with_a_marked_prefix(breakpoint):
     ]
 
 
-async def _transformed_body(model, messages, litellm_params, is_async, optional_params=None):
+async def _transformed_body(
+    model: str,
+    messages: list[dict[str, object]],
+    litellm_params: dict[str, object],
+    is_async: bool,
+    optional_params: dict[str, object] | None = None,
+) -> dict[str, object]:
     cfg: Final = AmazonBedrockRuntimeChatCompletionsConfig()
     request: Final = {
         "model": model,
@@ -532,6 +538,27 @@ async def test_native_chat_reads_breakpoint_support_from_the_catalog_for_any_mod
     marker: Final = {"prompt_cache_breakpoint": EXPLICIT_BREAKPOINT} if supported else {}
     assert body["messages"][0]["content"] == [
         {"type": "text", "text": "stable prefix", **marker},
+        {"type": "text", "text": "variable suffix"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "model, litellm_params",
+    [
+        ("custom/gpt-6.1-sol", {"drop_params": True}),
+        ("custom-bedrock-model", {"drop_params": True, "base_model": "gpt-6.1-sol"}),
+        ("custom-bedrock-model", {"drop_params": True, "base_model": "azure_ai/gpt-6.1-sol"}),
+    ],
+)
+async def test_native_chat_does_not_inherit_non_bedrock_catalog_breakpoint_support(
+    local_cost_map: None, model: str, litellm_params: dict[str, object]
+) -> None:
+    body: Final = await _transformed_body(
+        model, _messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT), litellm_params, False
+    )
+
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": "stable prefix"},
         {"type": "text", "text": "variable suffix"},
     ]
 
@@ -1461,7 +1488,12 @@ def test_reasoning_tag_splitter_handles_tags_split_across_chunks():
 
 
 def test_reasoning_tag_splitter_joins_reasoning_wrapped_per_chunk():
-    chunks = ["<reasoning>91 is 7</reasoning>", "<reasoning> times 1</reasoning>", "<reasoning>3</reasoning>", "\n\nNo."]
+    chunks = [
+        "<reasoning>91 is 7</reasoning>",
+        "<reasoning> times 1</reasoning>",
+        "<reasoning>3</reasoning>",
+        "\n\nNo.",
+    ]
     assert _run_splitter(chunks) == ("91 is 7 times 13", "No.")
 
 

@@ -66,6 +66,9 @@ POSITIONAL_TOOL_CALL_ID: Final = re.compile(r"call_\d+")
 _PARAMS_DICT_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
+_BEDROCK_CATALOG_PROVIDERS: Final = frozenset({"bedrock", "bedrock_converse"})
+
+
 def _openai_breakpoint_flag(entry: Mapping[str, object]) -> bool | None:
     dedicated: Final = entry.get("supports_openai_prompt_cache_breakpoint")
     flag: Final = entry.get("supports_prompt_cache_breakpoint") if dedicated is None else dedicated
@@ -76,11 +79,16 @@ def _bedrock_catalog_breakpoint_flag(key: str) -> bool | None:
     raw: Final[object] = litellm.model_cost.get(key)
     if not isinstance(raw, Mapping):
         return None
-    return _openai_breakpoint_flag(_PARAMS_DICT_ADAPTER.validate_python(raw))
+    entry: Final = _PARAMS_DICT_ADAPTER.validate_python(raw)
+    if entry.get("litellm_provider") not in _BEDROCK_CATALOG_PROVIDERS:
+        return None
+    flag: Final = entry.get("supports_openai_prompt_cache_breakpoint")
+    return flag if isinstance(flag, bool) else None
 
 
-def _bedrock_catalog_keys(name: str) -> tuple[str, str, str]:
-    return (name, name.rsplit("/", 1)[-1], f"bedrock/{name}")
+def _bedrock_catalog_keys(name: str) -> tuple[str, str]:
+    bare: Final = name.removeprefix("bedrock/")
+    return (f"bedrock/{bare}", bare)
 
 
 def _bedrock_catalog_breakpoint_flag_for_model(name: str) -> bool | None:
