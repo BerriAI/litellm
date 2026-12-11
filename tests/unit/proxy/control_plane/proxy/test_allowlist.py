@@ -215,6 +215,7 @@ def test_management_routes_the_dataplane_serves_are_allowed(method: str, path: s
         ("POST", "/cache/settings/test", "connection tests"),
         ("POST", "/config_overrides/hashicorp_vault/test_connection", "connection tests"),
         ("POST", "/upload/logo", "multipart"),
+        ("POST", "/upload/ui_theme_asset", "multipart"),
         ("PUT", "/skill-hub/skills/my-skill/upload", "multipart"),
         ("POST", "/prompts/test", "run models, guardrails or code"),
         ("POST", "/policy/templates/enrich", "run models, guardrails or code"),

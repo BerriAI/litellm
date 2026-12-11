@@ -1,7 +1,7 @@
 from typing import Final
 
 import litellm
-from litellm.cost.shared.utils import resolve_image_model_info
+from litellm.cost.shared.image_token_cost import resolve_image_model_info
 from litellm.types.utils import ImageResponse, ModelInfo
 
 

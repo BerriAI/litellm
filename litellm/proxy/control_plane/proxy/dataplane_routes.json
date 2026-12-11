@@ -817,6 +817,7 @@
 {"path": "/update/user_banner", "methods": ["PATCH"], "category": "management"},
 {"path": "/update/websearch_interception_settings", "methods": ["PATCH"], "category": "management"},
 {"path": "/upload/logo", "methods": ["POST"], "category": "file_upload"},
+{"path": "/upload/ui_theme_asset", "methods": ["POST"], "category": "file_upload"},
 {"path": "/user/available_roles", "methods": ["GET"], "category": "management"},
 {"path": "/user/available_users", "methods": ["GET"], "category": "management"},
 {"path": "/user/bulk_update", "methods": ["POST"], "category": "management"},
