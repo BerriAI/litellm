@@ -3,14 +3,15 @@ post-call guardrail rewrote rather than the provider response the proxy assemble
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.utils import Message, ModelResponse, ModelResponseStream, TextCompletionResponse
+from litellm.types.utils import Message, ModelResponse, ModelResponseStream, StreamingChoices, TextCompletionResponse
 
 SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
@@ -29,6 +30,13 @@ ServedText: TypeAlias = str | ServedRefusal | None
 ServedTexts: TypeAlias = tuple[ServedText, ...]
 
 _TEXTS: Final = TypeAdapter(ServedTexts)
+
+
+@dataclass(frozen=True, slots=True)
+class _ChoiceDelta:
+    index: int
+    content: str | None
+    refusal: str | None = None
 
 
 class _TextBlock(LiteLLMBaseModel):
@@ -138,10 +146,10 @@ def served_output_texts(response: object) -> ServedTexts | None:
 def served_stream_output_texts(chunks: Sequence[object]) -> ServedTexts | None:
     chat_chunks: Final = tuple(chunk for chunk in chunks if isinstance(chunk, ModelResponseStream))
     if chunks and len(chat_chunks) == len(chunks):
-        return _indexed_texts_by_choice(tuple(chain.from_iterable(_chat_chunk_texts(chunk) for chunk in chat_chunks)))
+        return _served_texts_by_choice(tuple(chain.from_iterable(_chat_chunk_deltas(chunk) for chunk in chat_chunks)))
     if chunks and all(isinstance(chunk, TextCompletionResponse) for chunk in chunks):
-        return _indexed_texts_by_choice(
-            tuple(chain.from_iterable(_text_completion_chunk_texts(chunk) for chunk in chunks))
+        return _served_texts_by_choice(
+            tuple(chain.from_iterable(_text_completion_chunk_deltas(chunk) for chunk in chunks))
         )
     from litellm.llms.anthropic.messages.stream_assembly import (
         assemble_anthropic_sse_stream,
@@ -154,26 +162,40 @@ def served_stream_output_texts(chunks: Sequence[object]) -> ServedTexts | None:
     return _chat_texts(assembled) if assembled is not None else None
 
 
-def _chat_chunk_texts(chunk: ModelResponseStream) -> tuple[tuple[int, str | None], ...]:
-    return tuple(
-        (choice.index or 0, content if isinstance(content := choice.delta.content, str) else None)
-        for choice in chunk.choices
+def _streaming_choice_delta(choice: StreamingChoices) -> _ChoiceDelta:
+    content: Final = choice.delta.content
+    refusal: Final[object] = getattr(choice.delta, "refusal", None)
+    return _ChoiceDelta(
+        index=choice.index or 0,
+        content=content if isinstance(content, str) else None,
+        refusal=refusal if isinstance(refusal, str) else None,
     )
 
 
-def _text_completion_chunk_texts(chunk: object) -> tuple[tuple[int, str | None], ...]:
+def _chat_chunk_deltas(chunk: ModelResponseStream) -> tuple[_ChoiceDelta, ...]:
+    return tuple(_streaming_choice_delta(choice) for choice in chunk.choices)
+
+
+def _text_completion_chunk_deltas(chunk: object) -> tuple[_ChoiceDelta, ...]:
     parsed: Final = _TextCompletionChunk.model_validate(_as_json_object(chunk))
-    return tuple((choice.index or 0, choice.text) for choice in parsed.choices)
+    return tuple(_ChoiceDelta(index=choice.index or 0, content=choice.text) for choice in parsed.choices)
 
 
-def _joined_choice_text(indexed_texts: Sequence[tuple[int, str | None]], index: int) -> str | None:
-    texts: Final = tuple(text for text_index, text in indexed_texts if text_index == index and text is not None)
-    return "".join(texts) if texts else None
+def _joined(texts: Iterable[str | None]) -> str | None:
+    present: Final = tuple(text for text in texts if text is not None)
+    return "".join(present) if present else None
 
 
-def _indexed_texts_by_choice(indexed_texts: Sequence[tuple[int, str | None]]) -> ServedTexts | None:
-    choice_count: Final = max((index + 1 for index, _ in indexed_texts), default=0)
-    texts: Final = tuple(_joined_choice_text(indexed_texts, index) for index in range(choice_count))
+def _served_choice_text(deltas: Sequence[_ChoiceDelta], index: int) -> ServedText:
+    choice_deltas: Final = tuple(delta for delta in deltas if delta.index == index)
+    content: Final = _joined(delta.content for delta in choice_deltas)
+    refusal: Final = _joined(delta.refusal for delta in choice_deltas)
+    return ServedRefusal(content=content, refusal=refusal) if refusal else content
+
+
+def _served_texts_by_choice(deltas: Sequence[_ChoiceDelta]) -> ServedTexts | None:
+    choice_count: Final = max((delta.index + 1 for delta in deltas), default=0)
+    texts: Final = tuple(_served_choice_text(deltas, index) for index in range(choice_count))
     return texts if any(text is not None for text in texts) else None
 
 
