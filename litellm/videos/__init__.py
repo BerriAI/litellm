@@ -3,6 +3,7 @@
 from .main import (
     avideo_content,
     avideo_create_character,
+    avideo_delete,
     avideo_edit,
     avideo_extension,
     avideo_generation,
@@ -12,6 +13,7 @@ from .main import (
     avideo_status,
     video_content,
     video_create_character,
+    video_delete,
     video_edit,
     video_extension,
     video_generation,
@@ -24,6 +26,7 @@ from .main import (
 __all__ = [
     "avideo_content",
     "avideo_create_character",
+    "avideo_delete",
     "avideo_edit",
     "avideo_extension",
     "avideo_generation",
@@ -33,6 +36,7 @@ __all__ = [
     "avideo_status",
     "video_content",
     "video_create_character",
+    "video_delete",
     "video_edit",
     "video_extension",
     "video_generation",

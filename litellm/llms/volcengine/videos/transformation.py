@@ -3,6 +3,7 @@ from collections.abc import Mapping, Sequence
 from math import log
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
+from urllib.parse import unquote
 
 import httpx
 from httpx._types import RequestFiles
@@ -532,6 +533,59 @@ def _video_url_from_task(task: _Task, raw_response: httpx.Response) -> str:
     raise _video_error(raw_response, 502, "Video URL not found in task response.")
 
 
+def _delete_payload(raw_response: httpx.Response) -> Mapping[str, object]:
+    if not raw_response.content.strip():
+        return _EMPTY_PARAMS
+    try:
+        return _FIELDS_ADAPTER.validate_python(raw_response.json())
+    except (json.JSONDecodeError, ValidationError) as e:
+        raise _video_error(raw_response, 502, f"Unexpected Volcengine video response: {e}") from e
+
+
+def _delete_task_id(payload: Mapping[str, object], raw_response: httpx.Response, logging_obj: object) -> str:
+    payload_id: Final = payload.get("id")
+    if isinstance(payload_id, str) and payload_id:
+        return payload_id
+    try:
+        litellm_params: Mapping[str, object] = _FIELDS_ADAPTER.validate_python(
+            getattr(logging_obj, "litellm_params", None)
+        )
+    except ValidationError:
+        litellm_params = _EMPTY_PARAMS
+    video_id: Final = litellm_params.get("video_id")
+    if isinstance(video_id, str) and video_id:
+        return extract_original_video_id(video_id)
+    try:
+        path: Final = unquote(raw_response.request.url.path.rstrip("/"))
+    except RuntimeError:
+        return ""
+    return path.rsplit("/", 1)[-1] if path else ""
+
+
+def _delete_task_status(payload: Mapping[str, object], raw_response: httpx.Response) -> str:
+    error_payload: Final = payload.get("error")
+    if error_payload is not None:
+        try:
+            task_error: Final = _TaskError.model_validate(error_payload)
+        except ValidationError as e:
+            raise _video_error(raw_response, 502, f"Unexpected Volcengine video response: {e}") from e
+        raise _video_error(
+            raw_response,
+            400,
+            task_error.message or task_error.code or "Volcengine video delete failed",
+        )
+    raw_status: Final = payload.get("status")
+    if isinstance(raw_status, str):
+        normalized: Final = raw_status.strip().lower()
+        status: Final = "deleted" if normalized == "deleted" else _STATUS_MAP.get(normalized)
+        if status is None:
+            raise _video_error(raw_response, 502, f"Unknown Volcengine task status: {raw_status}")
+        return status
+    if raw_status is not None:
+        raise _video_error(raw_response, 502, f"Unexpected Volcengine video response: invalid status {raw_status!r}")
+    return "deleted"
+
+
 class VolcEngineVideoConfig(BaseVideoConfig):
     """Volcengine Ark (Doubao-Seedance) on Ark's async task API: create, poll, download from the signed
     ``content.video_url``, and list."""
@@ -906,14 +960,19 @@ class VolcEngineVideoConfig(BaseVideoConfig):
         litellm_params: GenericLiteLLMParams,
         headers: dict[str, str],  # mutable-ok: BaseVideoConfig contract
     ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseVideoConfig contract
-        raise NotImplementedError("Video delete is not supported by Volcengine.")
+        return self._task_url(video_id, api_base), _EMPTY_PARAMS
 
     def transform_video_delete_response(
         self,
         raw_response: httpx.Response,
         logging_obj: "Logging",
     ) -> VideoObject:
-        raise NotImplementedError("Video delete is not supported by Volcengine.")
+        payload: Final = _delete_payload(raw_response)
+        return VideoObject(
+            id=_delete_task_id(payload, raw_response, logging_obj),
+            object="video",
+            status=_delete_task_status(payload, raw_response),
+        )
 
     def get_error_class(
         self,

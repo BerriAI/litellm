@@ -1118,6 +1118,176 @@ def video_status(
         )
 
 
+##### Video Delete #######################
+@client
+async def avideo_delete(
+    video_id: str,
+    timeout: float = 600,
+    custom_llm_provider: str | None = None,
+    extra_headers: dict[str, object] | None = None,
+    extra_query: dict[str, object] | None = None,
+    extra_body: dict[str, object] | None = None,
+    **kwargs: object,
+) -> VideoObject:
+    """
+    Asynchronously delete or cancel a video generation task.
+    """
+    local_vars: Final = locals()
+    try:
+        loop: Final = asyncio.get_event_loop()
+        kwargs["async_call"] = True
+
+        func: Final = partial(
+            video_delete,
+            video_id=video_id,
+            timeout=timeout,
+            custom_llm_provider=custom_llm_provider,
+            extra_headers=extra_headers,
+            extra_query=extra_query,
+            extra_body=extra_body,
+            **kwargs,
+        )
+
+        ctx: Final = contextvars.copy_context()
+        func_with_context: Final = partial(ctx.run, func)
+        init_response: Final = await loop.run_in_executor(None, func_with_context)
+
+        if asyncio.iscoroutine(init_response):
+            response = await init_response
+        else:
+            response = init_response
+
+        return response
+    except Exception as e:
+        raise litellm.exception_type(
+            model="",
+            custom_llm_provider=custom_llm_provider,
+            original_exception=e,
+            completion_kwargs=local_vars,
+            extra_kwargs=kwargs,
+        )
+
+
+# fmt: off
+
+# Overload for when avideo_delete=True (returns Coroutine)
+@overload
+def video_delete(
+    video_id: str,
+    timeout: float = 600,
+    custom_llm_provider: str | None = None,
+    extra_headers: dict[str, object] | None = None,
+    extra_query: dict[str, object] | None = None,
+    extra_body: dict[str, object] | None = None,
+    *,
+    avideo_delete: Literal[True],
+    **kwargs: object,
+) -> Coroutine[object, object, VideoObject]:
+    ...
+
+
+# Overload for when avideo_delete=False (returns VideoObject)
+@overload
+def video_delete(
+    video_id: str,
+    timeout: float = 600,
+    custom_llm_provider: str | None = None,
+    extra_headers: dict[str, object] | None = None,
+    extra_query: dict[str, object] | None = None,
+    extra_body: dict[str, object] | None = None,
+    *,
+    avideo_delete: Literal[False] = False,
+    **kwargs: object,
+) -> VideoObject:
+    ...
+
+# fmt: on
+
+
+@client
+def video_delete(
+    video_id: str,
+    timeout: float = 600,
+    custom_llm_provider: str | None = None,
+    extra_headers: dict[str, object] | None = None,
+    extra_query: dict[str, object] | None = None,
+    extra_body: dict[str, object] | None = None,
+    **kwargs: object,
+) -> VideoObject | Coroutine[object, object, VideoObject]:
+    """
+    Delete or cancel a video generation task.
+    """
+    local_vars: Final = locals()
+    try:
+        litellm_logging_obj: Final = kwargs.get("litellm_logging_obj")
+        litellm_call_id: Final = kwargs.get("litellm_call_id", None)
+        _is_async: Final = kwargs.pop("async_call", False) is True
+
+        mock_response = kwargs.get("mock_response", None)
+        if mock_response is not None:
+            if isinstance(mock_response, str):
+                mock_response = _DECODED_JSON.validate_python(json.loads(mock_response))
+
+            response: Final = VideoObject.model_validate(
+                _VideoObjectFields(**keyword_arguments(mock_response, VideoObject))
+            )
+            return response
+
+        if custom_llm_provider is None:
+            decoded: Final = decode_video_id_with_provider(video_id)
+            custom_llm_provider = decoded.get("custom_llm_provider") or "openai"
+
+        litellm_params: Final = GenericLiteLLMParams(**kwargs)
+
+        video_delete_provider_config: Final[BaseVideoConfig | None] = ProviderConfigManager.get_provider_video_config(
+            model=None,
+            provider=custom_llm_provider,
+        )
+
+        if video_delete_provider_config is None:
+            raise _unsupported_video_call("video delete", custom_llm_provider)
+
+        local_vars.update(kwargs)
+        video_delete_request_params: Final[Mapping[str, object]] = {
+            "video_id": video_id,
+        }
+
+        logging_obj_of(litellm_logging_obj).update_from_kwargs(
+            kwargs=kwargs,
+            model="",
+            user=optional_str(kwargs.get("user")),
+            optional_params=dict(video_delete_request_params),
+            litellm_params={
+                "litellm_call_id": litellm_call_id,
+                **video_delete_request_params,
+            },
+            custom_llm_provider=custom_llm_provider,
+        )
+
+        logging_obj_of(litellm_logging_obj).call_type = CallTypes.video_delete.value
+
+        return base_llm_http_handler.video_delete_handler(
+            video_id=video_id,
+            video_delete_provider_config=video_delete_provider_config,
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=litellm_params,
+            logging_obj=logging_obj_of(litellm_logging_obj),
+            extra_headers=extra_headers,
+            timeout=timeout or DEFAULT_REQUEST_TIMEOUT,
+            _is_async=_is_async,
+            client=http_client_of(kwargs.get("client")),
+        )
+
+    except Exception as e:
+        raise litellm.exception_type(
+            model="",
+            custom_llm_provider=custom_llm_provider,
+            original_exception=e,
+            completion_kwargs=local_vars,
+            extra_kwargs=kwargs,
+        )
+
+
 @client
 async def avideo_create_character(
     name: str,

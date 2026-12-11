@@ -584,7 +584,10 @@ _HOST_GENERIC: Final[Mapping[str, str]] = MappingProxyType(
         "adecisions": "decisions.adecisions",
         "asystemone": "systemone.asystemone",
         "aextraction": "extraction.aextraction",
-        **{f"avideo_{name}": f"videos.avideo_{name}" for name in ("generation", "list", "status", "content", "remix")},
+        **{
+            f"avideo_{name}": f"videos.avideo_{name}"
+            for name in ("generation", "list", "status", "content", "remix", "delete")
+        },
         **{
             name: f"containers.{name}"
             for name in ("acreate_container", "alist_containers", "aretrieve_container", "adelete_container")
@@ -631,7 +634,10 @@ _SYNC_GENERIC: Final[Mapping[str, str]] = MappingProxyType(
         "decisions": "decisions.decisions",
         "systemone": "systemone.systemone",
         "extraction": "extraction.extraction",
-        **{f"video_{name}": f"videos.video_{name}" for name in ("generation", "list", "status", "content", "remix")},
+        **{
+            f"video_{name}": f"videos.video_{name}"
+            for name in ("generation", "list", "status", "content", "remix", "delete")
+        },
         **{
             name: f"containers.{name}"
             for name in ("create_container", "list_containers", "retrieve_container", "delete_container")

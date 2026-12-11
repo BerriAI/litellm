@@ -9916,6 +9916,94 @@ class BaseLLMHTTPHandler:
                 provider_config=video_list_provider_config,
             )
 
+    def video_delete_handler(
+        self,
+        video_id: str,
+        video_delete_provider_config: BaseVideoConfig,
+        custom_llm_provider: str,
+        litellm_params: GenericLiteLLMParams,
+        logging_obj: LiteLLMLoggingObj,
+        extra_headers: dict[str, object] | None = None,
+        timeout: float | None = None,
+        _is_async: bool = False,
+        client: object | None = None,
+        api_key: str | None = None,
+    ):
+        """
+        Handler for video delete requests.
+        When _is_async=True, returns a coroutine instead of making the call directly.
+        """
+        if _is_async:
+            return self.async_video_delete_handler(
+                video_id=video_id,
+                video_delete_provider_config=video_delete_provider_config,
+                custom_llm_provider=custom_llm_provider,
+                litellm_params=litellm_params,
+                logging_obj=logging_obj,
+                extra_headers=extra_headers,
+                timeout=timeout,
+                client=client,
+                api_key=api_key,
+            )
+
+        if client is None or not isinstance(client, HTTPHandler):
+            sync_httpx_client = get_httpx_client(params={"ssl_verify": litellm_params.get("ssl_verify", None)})
+        else:
+            sync_httpx_client = client
+
+        headers: Final = video_delete_provider_config.validate_environment(
+            api_key=api_key,
+            headers=dict(extra_headers) if extra_headers else {},
+            model="",
+            litellm_params=litellm_params,
+        )
+
+        if extra_headers:
+            headers.update(extra_headers)
+
+        api_base: Final = video_delete_provider_config.get_complete_url(
+            model="",
+            api_base=str_param(litellm_params, "api_base"),
+            litellm_params=dict(litellm_params),
+        )
+
+        url, _ = video_delete_provider_config.transform_video_delete_request(
+            video_id=video_id,
+            api_base=api_base,
+            litellm_params=litellm_params,
+            headers=headers,
+        )
+
+        ## LOGGING
+        logging_obj.pre_call(
+            input="",
+            api_key="",
+            additional_args={
+                "api_base": url,
+                "headers": headers,
+                "video_id": video_id,
+            },
+        )
+
+        try:
+            response: Final = sync_httpx_client.delete(
+                url=url,
+                headers=headers,
+                timeout=timeout,
+            )
+
+            self._raise_for_provider_error_status(response=response, provider_config=video_delete_provider_config)
+            return video_delete_provider_config.transform_video_delete_response(
+                raw_response=response,
+                logging_obj=logging_obj,
+            )
+
+        except Exception as e:
+            raise self._handle_error(
+                e=e,
+                provider_config=video_delete_provider_config,
+            )
+
     async def async_video_delete_handler(
         self,
         video_id: str,
@@ -9942,7 +10030,7 @@ class BaseLLMHTTPHandler:
         headers: Final = await asyncio.to_thread(
             video_delete_provider_config.validate_environment,
             api_key=api_key,
-            headers=extra_headers or {},
+            headers=dict(extra_headers) if extra_headers else {},
             model="",
             litellm_params=litellm_params,
         )
@@ -9982,6 +10070,7 @@ class BaseLLMHTTPHandler:
                 timeout=timeout,
             )
 
+            self._raise_for_provider_error_status(response=response, provider_config=video_delete_provider_config)
             return video_delete_provider_config.transform_video_delete_response(
                 raw_response=response,
                 logging_obj=logging_obj,

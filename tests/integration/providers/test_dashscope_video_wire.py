@@ -459,13 +459,14 @@ def test_storage_refusing_the_download_reaches_the_caller_as_an_error_and_the_pr
         ]
 
 
-def test_the_proxy_has_no_video_delete_route_so_a_dashscope_task_is_never_touched(gateway: Gateway) -> None:
+def test_a_dashscope_video_delete_answers_an_error_and_never_touches_the_task(gateway: Gateway) -> None:
     with wire_server(task_api()) as wire, gateway.scenario() as scenario:
         model: Final = deployed(gateway, scenario, model=f"dashscope/{MODEL}", api_base=wire.url, api_key=API_KEY)
         video_id: Final = created_id(create(gateway, {"model": model, "seconds": "5", "size": "1280x720"}))
         wire.drain()
         response: Final = gateway.request("DELETE", f"/v1/videos/{video_id}")
-        assert response.status_code == 405, response.text
+        assert response.status_code >= 400, response.text
+        assert "Video delete is not supported by DashScope" in error_message(response), response.text
         assert wire.drain() == ()
         assert gateway.get(f"/v1/videos/{video_id}")["status"] == "completed"
 
