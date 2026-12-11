@@ -1,6 +1,7 @@
-"""Resolve the attributes of the modules in `LAZY_ATTRIBUTES` that are imported on first access."""
+"""Resolve the attributes of the modules in `LAZY_ATTRIBUTES` and `LAZY_MODULES` that are imported on first access."""
 
 import importlib
+import importlib.util
 import sys
 from collections.abc import Callable, Mapping
 from types import MappingProxyType, ModuleType
@@ -8,7 +9,7 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
 
-from ._lazy_imports_registry import LAZY_ATTRIBUTES
+from ._lazy_imports_registry import LAZY_ATTRIBUTES, LAZY_MODULES
 
 if TYPE_CHECKING:
     import httpx
@@ -123,6 +124,7 @@ def _provider_list() -> object:
 
 _LITELLM_FACTORIES: Final[Mapping[str, Callable[[], object]]] = MappingProxyType(
     {
+        "vertexAITextEmbeddingConfig": _instance_of("VertexAITextEmbeddingConfig"),
         "in_memory_llm_clients_cache": _instance_of("LLMClientCache"),
         "module_level_aclient": _module_level_aclient,
         "module_level_client": _module_level_client,
@@ -173,6 +175,12 @@ def resolve_lazy_attribute(module_name: str, name: str) -> object:
         location = LAZY_ATTRIBUTES.get(host, {}).get(name)
         if location is not None:
             return _import(host, name, location)
+    module_path: Final = LAZY_MODULES.get(module_name, {}).get(name)
+    if module_path is not None:
+        cached_module: Final = _cached(module_name, name)
+        if cached_module is not _NOT_LOADED:
+            return cached_module
+        return _cache(module_name, name, importlib.import_module(module_path))
     factory: Final = _LITELLM_FACTORIES.get(name) if module_name == "litellm" else None
     if factory is None:
         raise AttributeError(f"module {module_name!r} has no attribute {name!r}")
@@ -180,10 +188,66 @@ def resolve_lazy_attribute(module_name: str, name: str) -> object:
     return cached if cached is not _NOT_LOADED else _cache("litellm", name, factory())
 
 
+def lazy_names(module_name: str) -> frozenset[str]:
+    """Every name `module_name.__getattr__` resolves, for its `__dir__` and `__all__`."""
+    factories: Final = _LITELLM_FACTORIES if module_name == "litellm" else {}
+    return frozenset(
+        name
+        for host in (module_name, *_FALLBACK_HOSTS.get(module_name, ()))
+        for name in (*LAZY_ATTRIBUTES.get(host, ()), *LAZY_MODULES.get(host, ()))
+    ) | frozenset(factories)
+
+
+_ABSENT_SUBMODULES: Final[set[str]] = set()  # mutable-ok: remembers the submodule names that do not exist
+
+
+class PackageWithLazySubmodules(ModuleType):
+    """A package whose submodules are importable as attributes without an `import` statement, as they were when
+    `import litellm` imported them all. A subpackage bound to it gets the same behavior."""
+
+    def __getattr__(self, name: str) -> object:
+        full_name: Final = f"{self.__name__}.{name}"
+        if name.startswith("__") or full_name in _ABSENT_SUBMODULES:
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+        if importlib.util.find_spec(full_name) is None:
+            _ABSENT_SUBMODULES.add(full_name)
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+        return importlib.import_module(full_name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        _give_lazy_submodules(value, f"{self.__name__}.{name}")
+        super().__setattr__(name, value)
+
+
+def _give_lazy_submodules(value: object, full_name: str) -> None:
+    if (
+        isinstance(value, ModuleType)
+        and type(value) is ModuleType
+        and value.__name__ == full_name
+        and hasattr(value, "__path__")
+    ):
+        value.__class__ = PackageWithLazySubmodules
+
+
+class LitellmModule(PackageWithLazySubmodules):
+    """The `litellm` package. A lazily exported attribute keeps its name when a submodule of the same name is
+    imported, as `litellm.ocr` stays the function after `import litellm.ocr.dispatch`."""
+
+    def __setattr__(self, name: str, value: object) -> None:
+        full_name: Final = f"{self.__name__}.{name}"
+        if isinstance(value, ModuleType) and value.__name__ == full_name and name in LAZY_ATTRIBUTES["litellm"]:
+            _give_lazy_submodules(value, full_name)
+            return
+        super().__setattr__(name, value)
+
+
 def load_all() -> None:
-    """Resolve every lazy attribute and factory now, for LITELLM_DISABLE_LAZY_LOADING."""
+    """Resolve every lazy attribute, module and factory now, for LITELLM_DISABLE_LAZY_LOADING."""
     for host, attributes in LAZY_ATTRIBUTES.items():
         for name in attributes:
+            _ = resolve_lazy_attribute(host, name)
+    for host, modules in LAZY_MODULES.items():
+        for name in modules:
             _ = resolve_lazy_attribute(host, name)
     for name in _LITELLM_FACTORIES:
         _ = resolve_lazy_attribute("litellm", name)

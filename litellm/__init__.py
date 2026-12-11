@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc as _gc
+import sys as _sys
 import threading as _threading
 from typing import Final as _Final
 
@@ -17,12 +18,11 @@ _apply_process_defaults()
 import threading
 import os
 
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from itertools import groupby
 from types import MappingProxyType
 from typing import (
     Any,
-    Callable,
     Dict,
     Final,
     get_args,
@@ -37,11 +37,13 @@ from typing import (
     Union,
 )
 from collections.abc import Mapping
-from litellm.types.integrations.datadog import DatadogInitParams
-from litellm.types.integrations.newrelic import NewRelicInitParams
+if TYPE_CHECKING:
+    from litellm.types.integrations.datadog import DatadogInitParams
+    from litellm.types.integrations.newrelic import NewRelicInitParams
 from litellm.litellm_core_utils.core_helpers import drop_params_env_flag, env_flag
-from litellm.types.integrations.pointfive import PointFiveInitParams
-from litellm.types.integrations.zerobus import ZerobusInitParams
+if TYPE_CHECKING:
+    from litellm.types.integrations.pointfive import PointFiveInitParams
+    from litellm.types.integrations.zerobus import ZerobusInitParams
 from litellm._logging import (
     set_verbose,
     turn_on_debug,
@@ -51,7 +53,8 @@ from litellm._logging import (
     log_level,
 )
 from litellm._logging import suppress_startup_output as suppress_startup_output
-from litellm.integrations.agent_tracing import trace_agent as trace_agent
+if TYPE_CHECKING:
+    from litellm.integrations.agent_tracing import trace_agent as trace_agent
 import re
 from litellm.constants import (
     DEFAULT_BATCH_SIZE,
@@ -91,8 +94,9 @@ from litellm.constants import (
     DEFAULT_SOFT_BUDGET,
     DEFAULT_ALLOWED_FAILS,
 )
-import httpx
-from openai import DefaultAsyncHttpxClient, DefaultHttpxClient
+if TYPE_CHECKING:
+    import httpx
+    from openai import DefaultAsyncHttpxClient, DefaultHttpxClient
 
 
 litellm_mode = os.getenv("LITELLM_MODE", "DEV")  # "PRODUCTION", "DEV"
@@ -374,7 +378,8 @@ include_cost_in_streaming_usage: bool = False
 reasoning_auto_summary: bool = False
 reasoning_effort_rounding: Literal["up", "down"] = "up"
 ### PROMPTS ####
-from litellm.types.prompts.init_prompts import PromptSpec
+if TYPE_CHECKING:
+    from litellm.types.prompts.init_prompts import PromptSpec
 
 prompt_name_config_map: Dict[str, PromptSpec] = {}
 
@@ -399,7 +404,6 @@ require_managed_files: bool = False  # proxy only - require target_model_names o
 enable_caching_on_provider_specific_optional_params: bool = (
     False  # feature-flag for caching on optional params - e.g. 'top_k'
 )
-caching: bool = False  # Not used anymore, will be removed in next MAJOR release - https://github.com/BerriAI/litellm/discussions/648
 caching_with_models: bool = False  # # Not used anymore, will be removed in next MAJOR release - https://github.com/BerriAI/litellm/discussions/648
 cache: Optional["Cache"] = None  # cache object <- use this - https://docs.litellm.ai/docs/caching
 default_in_memory_ttl: Optional[float] = None
@@ -1492,214 +1496,218 @@ from litellm.types.secret_managers.main import KeyManagementSettings
 _key_management_settings: KeyManagementSettings = KeyManagementSettings()
 
 # client must be imported immediately as it's used as a decorator at function definition time
-from .utils import client
+if TYPE_CHECKING:
+    from .utils import client
 
 
-from .llms.custom_llm import CustomLLM
-from .llms.anthropic.common_utils import AnthropicModelInfo
-from .llms.ai21.chat.transformation import AI21ChatConfig, AI21ChatConfig as AI21Config
-from .llms.deprecated_providers.palm import (
-    PalmConfig,
-)  # here to prevent breaking changes
-from .llms.deprecated_providers.aleph_alpha import AlephAlphaConfig
-from .llms.gemini.common_utils import GeminiModelInfo
+    from .llms.custom_llm import CustomLLM
+    from .llms.anthropic.common_utils import AnthropicModelInfo
+    from .llms.ai21.chat.transformation import AI21ChatConfig, AI21ChatConfig as AI21Config
+    from .llms.deprecated_providers.palm import (
+        PalmConfig,
+    )  # here to prevent breaking changes
+    from .llms.deprecated_providers.aleph_alpha import AlephAlphaConfig
+    from .llms.gemini.common_utils import GeminiModelInfo
 
 
-from .llms.vertex_ai.vertex_embeddings.transformation import (
-    VertexAITextEmbeddingConfig,
-)
+    from .llms.vertex_ai.vertex_embeddings.transformation import (
+        VertexAITextEmbeddingConfig,
+    )
 
-vertexAITextEmbeddingConfig = VertexAITextEmbeddingConfig()
+    vertexAITextEmbeddingConfig: VertexAITextEmbeddingConfig
 
 
-from .llms.bedrock.embed.amazon_titan_v2_transformation import (
-    AmazonTitanV2Config,
-)
-from .llms.topaz.common_utils import TopazModelInfo
+if TYPE_CHECKING:
+    from .llms.bedrock.embed.amazon_titan_v2_transformation import (
+        AmazonTitanV2Config,
+    )
+    from .llms.topaz.common_utils import TopazModelInfo
 
-from .llms.xai.common_utils import XAIModelInfo
+    from .llms.xai.common_utils import XAIModelInfo
 
-# PublicAI now uses JSON-based configuration (see litellm/llms/openai_like/providers.json)
+    # PublicAI now uses JSON-based configuration (see litellm/llms/openai_like/providers.json)
 
-# Import LlmProviders here (before main import) because it's imported during import time
-# in multiple places including openai.py (via main import)
-from litellm.types.utils import LlmProviders
+    # Import LlmProviders here (before main import) because it's imported during import time
+    # in multiple places including openai.py (via main import)
+    from litellm.types.utils import LlmProviders
 
-## Lazy loading this is not straightforward, will leave it here for now.
-from .main import *
-from .compression import compress
+    ## Lazy loading this is not straightforward, will leave it here for now.
+    from .main import *
+    from .compression import compress
 
-# Skills API
-from .skills.main import (
-    create_skill,
-    acreate_skill,
-    list_skills,
-    alist_skills,
-    get_skill,
-    aget_skill,
-    delete_skill,
-    adelete_skill,
-)
-from .evals.main import (
-    create_eval,
-    acreate_eval,
-    list_evals,
-    alist_evals,
-    get_eval,
-    aget_eval,
-    delete_eval,
-    adelete_eval,
-    cancel_eval,
-    acancel_eval,
-    create_run,
-    acreate_run,
-    list_runs,
-    alist_runs,
-    get_run,
-    aget_run,
-    delete_run,
-    adelete_run,
-    cancel_run,
-    acancel_run,
-)
-from .integrations import *
-from .llms.custom_httpx.async_client_cleanup import close_litellm_async_clients
-from .exceptions import (
-    AuthenticationError,
-    CallerCredentialAuthenticationError as CallerCredentialAuthenticationError,
-    CallerCredentialRateLimitError as CallerCredentialRateLimitError,
-    InvalidRequestError,
-    BadRequestError,
-    DocumentFetchError as DocumentFetchError,
-    ImageFetchError,
-    MalformedRequestFieldError as MalformedRequestFieldError,
-    MissingMessageRoleError as MissingMessageRoleError,
-    VectorStoreSearchError,
-    NotFoundError,
-    PermissionDeniedError,
-    RateLimitError,
-    RateLimitErrorCategory,
-    RateLimitType,
-    RequestOverDeploymentTpmError as RequestOverDeploymentTpmError,
-    ServiceUnavailableError,
-    BadGatewayError,
-    OpenAIError,
-    ContextWindowExceededError,
-    PaymentRequiredError as PaymentRequiredError,
-    ContentPolicyViolationError,
-    BudgetExceededError,
-    APIError,
-    Timeout,
-    APIConnectionError,
-    UnsupportedParamsError,
-    UnsupportedEndpointError as UnsupportedEndpointError,
-    APIResponseValidationError,
-    UnprocessableEntityError,
-    InternalServerError,
-    JSONSchemaValidationError,
-    LITELLM_EXCEPTION_TYPES,
-    MockException,
-    ModelNotMappedError as ModelNotMappedError,
-)
-from .budget_manager import BudgetManager
-from .assistants.main import *
-from .batches.main import *
-from .images.main import *
-from .videos.main import *
-from .batch_completion.main import *
-from .rerank_api.main import *
-from .responses.dispatch import *
-from .responses.main import (
-    acancel_responses,
-    acompact_responses,
-    adelete_responses,
-    aget_responses,
-    alist_input_items,
-    aresponses_api_with_mcp,
-    cancel_responses,
-    compact_responses,
-    delete_responses,
-    get_responses,
-    list_input_items,
-    mock_responses_api_response,
-)
+    # Skills API
+    from .skills.main import (
+        create_skill,
+        acreate_skill,
+        list_skills,
+        alist_skills,
+        get_skill,
+        aget_skill,
+        delete_skill,
+        adelete_skill,
+    )
+    from .evals.main import (
+        create_eval,
+        acreate_eval,
+        list_evals,
+        alist_evals,
+        get_eval,
+        aget_eval,
+        delete_eval,
+        adelete_eval,
+        cancel_eval,
+        acancel_eval,
+        create_run,
+        acreate_run,
+        list_runs,
+        alist_runs,
+        get_run,
+        aget_run,
+        delete_run,
+        adelete_run,
+        cancel_run,
+        acancel_run,
+    )
+    from .integrations import *
+    from .llms.custom_httpx.async_client_cleanup import close_litellm_async_clients
+    from .exceptions import (
+        AuthenticationError,
+        CallerCredentialAuthenticationError as CallerCredentialAuthenticationError,
+        CallerCredentialRateLimitError as CallerCredentialRateLimitError,
+        InvalidRequestError,
+        BadRequestError,
+        DocumentFetchError as DocumentFetchError,
+        ImageFetchError,
+        MalformedRequestFieldError as MalformedRequestFieldError,
+        MissingMessageRoleError as MissingMessageRoleError,
+        VectorStoreSearchError,
+        NotFoundError,
+        PermissionDeniedError,
+        RateLimitError,
+        RateLimitErrorCategory,
+        RateLimitType,
+        RequestOverDeploymentTpmError as RequestOverDeploymentTpmError,
+        ServiceUnavailableError,
+        BadGatewayError,
+        OpenAIError,
+        ContextWindowExceededError,
+        PaymentRequiredError as PaymentRequiredError,
+        ContentPolicyViolationError,
+        BudgetExceededError,
+        APIError,
+        Timeout,
+        APIConnectionError,
+        UnsupportedParamsError,
+        UnsupportedEndpointError as UnsupportedEndpointError,
+        APIResponseValidationError,
+        UnprocessableEntityError,
+        InternalServerError,
+        JSONSchemaValidationError,
+        LITELLM_EXCEPTION_TYPES,
+        MockException,
+        ModelNotMappedError as ModelNotMappedError,
+    )
+    from .budget_manager import BudgetManager
+    from .assistants.main import *
+    from .batches.main import *
+    from .images.main import *
+    from .videos.main import *
+    from .batch_completion.main import *
+    from .rerank_api.main import *
+    from .responses.dispatch import *
+    from .responses.main import (
+        acancel_responses,
+        acompact_responses,
+        adelete_responses,
+        aget_responses,
+        alist_input_items,
+        aresponses_api_with_mcp,
+        cancel_responses,
+        compact_responses,
+        delete_responses,
+        get_responses,
+        list_input_items,
+        mock_responses_api_response,
+    )
 
-# Interactions API is available as litellm.interactions module
-# Usage: litellm.interactions.create(), litellm.interactions.get(), etc.
-from . import interactions
-from .interactions.agents.main import (
-    acreate as acreate_agent,
-    create as create_agent,
-    alist as alist_agents,
-    list as list_agents,
-    aget as aget_agent,
-    get as get_agent,
-    adelete as adelete_agent,
-    delete as delete_agent,
-    alist_versions as alist_agent_versions,
-    list_versions as list_agent_versions,
-)
-from .skills.main import (
-    create_skill,
-    acreate_skill,
-    list_skills,
-    alist_skills,
-    get_skill,
-    aget_skill,
-    delete_skill,
-    adelete_skill,
-)
-from .containers.main import *
-from .ocr.dispatch import *
-from .chat_completions.dispatch import *
-from .embeddings.dispatch import *
-from .rust_bridge import rust
-from .rag.main import *
-from .sandbox.main import *
-from .decisions.main import *
-from .systemone.main import *
-from .extraction.main import *
-from .tool_loop import ToolLoopMaxRoundsExceeded, arun_tool_loop, run_tool_loop
-from .search.main import *
-from .responses.main import _aresponses_websocket
+    # Interactions API is available as litellm.interactions module
+    # Usage: litellm.interactions.create(), litellm.interactions.get(), etc.
+    from . import interactions
+    from .interactions.agents.main import (
+        acreate as acreate_agent,
+        create as create_agent,
+        alist as alist_agents,
+        list as list_agents,
+        aget as aget_agent,
+        get as get_agent,
+        adelete as adelete_agent,
+        delete as delete_agent,
+        alist_versions as alist_agent_versions,
+        list_versions as list_agent_versions,
+    )
+    from .skills.main import (
+        create_skill,
+        acreate_skill,
+        list_skills,
+        alist_skills,
+        get_skill,
+        aget_skill,
+        delete_skill,
+        adelete_skill,
+    )
+    from .containers.main import *
+    from .ocr.dispatch import *
+    from .chat_completions.dispatch import *
+    from .embeddings.dispatch import *
+    from .rust_bridge import rust
+    from .rag.main import *
+    from .sandbox.main import *
+    from .decisions.main import *
+    from .systemone.main import *
+    from .extraction.main import *
+    from .tool_loop import ToolLoopMaxRoundsExceeded, arun_tool_loop, run_tool_loop
+    from .search.main import *
+    from .responses.main import _aresponses_websocket
 
-from .vector_store_files.main import (
-    acreate as avector_store_file_create,
-    adelete as avector_store_file_delete,
-    alist as avector_store_file_list,
-    aretrieve as avector_store_file_retrieve,
-    aretrieve_content as avector_store_file_content,
-    aupdate as avector_store_file_update,
-    create as vector_store_file_create,
-    delete as vector_store_file_delete,
-    list as vector_store_file_list,
-    retrieve as vector_store_file_retrieve,
-    retrieve_content as vector_store_file_content,
-    update as vector_store_file_update,
-)
-from .scheduler import *
+    from .vector_store_files.main import (
+        acreate as avector_store_file_create,
+        adelete as avector_store_file_delete,
+        alist as avector_store_file_list,
+        aretrieve as avector_store_file_retrieve,
+        aretrieve_content as avector_store_file_content,
+        aupdate as avector_store_file_update,
+        create as vector_store_file_create,
+        delete as vector_store_file_delete,
+        list as vector_store_file_list,
+        retrieve as vector_store_file_retrieve,
+        retrieve_content as vector_store_file_content,
+        update as vector_store_file_update,
+    )
+    from .scheduler import *
 
-### ADAPTERS ###
-from .types.adapter import AdapterItem
+    ### ADAPTERS ###
+    from .types.adapter import AdapterItem
 
 adapters: List[AdapterItem] = []
 
 ### Vector Store Registry ###
-from .vector_stores.vector_store_registry import (
-    VectorStoreRegistry,
-    VectorStoreIndexRegistry,
-)
-from .types.vector_stores import VectorStoreSearchFailureMode
+if TYPE_CHECKING:
+    from .vector_stores.vector_store_registry import (
+        VectorStoreRegistry,
+        VectorStoreIndexRegistry,
+    )
+    from .types.vector_stores import VectorStoreSearchFailureMode
 
 vector_store_registry: Optional[VectorStoreRegistry] = None
 vector_store_index_registry: Optional[VectorStoreIndexRegistry] = None
 vector_store_search_failure_mode: VectorStoreSearchFailureMode = "annotate"
 
 ### RAG ###
-from . import rag
+if TYPE_CHECKING:
+    from . import rag
 
-### CUSTOM LLMs ###
-from .types.llms.custom_llm import CustomLLMItem
+    ### CUSTOM LLMs ###
+    from .types.llms.custom_llm import CustomLLMItem
 
 _turn_on_debug = turn_on_debug
 _turn_on_json = turn_on_json
@@ -1712,12 +1720,13 @@ disable_hf_tokenizer_download: Optional[bool] = (
 global_disable_no_log_param: bool = False
 
 ### CLI UTILITIES ###
-from litellm.litellm_core_utils.cli_token_utils import get_litellm_gateway_api_key
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.cli_token_utils import get_litellm_gateway_api_key
 
-### PASSTHROUGH ###
-from .passthrough import allm_passthrough_route, llm_passthrough_route
-from .google_genai import agenerate_content
-from .google_genai import generate_content as generate_content  # pyright: ignore[reportUnknownVariableType]  # native request types require the optional google-genai SDK
+    ### PASSTHROUGH ###
+    from .passthrough import allm_passthrough_route, llm_passthrough_route
+    from .google_genai import agenerate_content
+    from .google_genai import generate_content as generate_content  # pyright: ignore[reportUnknownVariableType]  # native request types require the optional google-genai SDK
 
 ### GLOBAL CONFIG ###
 global_bitbucket_config: Optional[Mapping[str, object]] = None
@@ -2622,12 +2631,22 @@ def _register_async_client_cleanup_once() -> None:
         _async_client_cleanup_registered = True
 
 
+from ._lazy_imports import LitellmModule as _LitellmModule, lazy_names as _lazy_names, resolve_lazy_attribute
+
+_sys.modules[__name__].__class__ = _LitellmModule
+__all__ = sorted({name for name in globals() if not name.startswith("_")} | _lazy_names(__name__))  # pyright: ignore[reportUnsupportedDunderAll]  # the lazy names come from the registry
+
+
 def __getattr__(name: str) -> Any:
     _register_async_client_cleanup_once()
+    try:
+        return resolve_lazy_attribute(__name__, name)
+    except AttributeError:
+        return _LitellmModule.__getattr__(_sys.modules[__name__], name)
 
-    from ._lazy_imports import resolve_lazy_attribute
 
-    return resolve_lazy_attribute(__name__, name)
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _lazy_names(__name__))
 
 
 # LITELLM_DISABLE_LAZY_LOADING resolves every lazy attribute of `litellm` and `litellm.utils` at `import litellm`, so
