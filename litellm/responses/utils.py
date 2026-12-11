@@ -4,7 +4,7 @@ import os
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cache, reduce
+from functools import reduce
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -159,12 +159,95 @@ def _token_count(value: object) -> int | None:
         return None
 
 
-def _filled_count(reported: int | None, total: int | None, other: int | None, estimated: Callable[[], int]) -> int:
+def _valid_total(total: int | None, reported: tuple[int | None, int | None]) -> int | None:
+    if total is None or any(count is not None and count > total for count in reported):
+        return None
+    return total
+
+
+def _reported_or_derived(reported: int | None, total: int | None, other: int | None) -> int | None:
     if reported is not None:
         return reported
-    if total is not None and other is not None and total >= other:
-        return total - other
-    return estimated()
+    if total is None or other is None:
+        return None
+    return total - other
+
+
+def _reasoning_tokens(usage: Mapping[str, object]) -> int:
+    details: Final = as_str_mapping(_token_details(usage).get("output_tokens_details"))
+    return (None if details is None else _token_count(details.get("reasoning_tokens"))) or 0
+
+
+@dataclass(frozen=True, slots=True)
+class _KnownCounts:
+    input_tokens: int | None
+    output_tokens: int | None
+    total_tokens: int | None
+    reasoning_tokens: int
+
+
+def _known_counts(usage: Mapping[str, object]) -> _KnownCounts:
+    reported_input: Final = _token_count(usage.get("input_tokens"))
+    reported_output: Final = _token_count(usage.get("output_tokens"))
+    total: Final = _valid_total(_token_count(usage.get("total_tokens")), (reported_input, reported_output))
+    return _KnownCounts(
+        _reported_or_derived(reported_input, total, reported_output),
+        _reported_or_derived(reported_output, total, reported_input),
+        total,
+        _reasoning_tokens(usage),
+    )
+
+
+def _counts(input_tokens: int, output_tokens: int, total: int | None) -> Mapping[str, int]:
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens if total is None else total,
+    }
+
+
+def _filled_counts(known: _KnownCounts, estimate: Callable[[], ResponseAPIUsage]) -> Mapping[str, int]:
+    match known:
+        case _KnownCounts(input_tokens=int() as input_tokens, output_tokens=int() as output_tokens):
+            return _counts(input_tokens, output_tokens, known.total_tokens)
+        case _KnownCounts(input_tokens=None, output_tokens=None, total_tokens=int() as total):
+            estimated_input: Final = min(estimate().input_tokens, total)
+            return _counts(estimated_input, total - estimated_input, total)
+        case _KnownCounts(input_tokens=input_tokens, output_tokens=output_tokens, reasoning_tokens=reasoning_tokens):
+            estimated: Final = estimate()
+            return _counts(
+                estimated.input_tokens if input_tokens is None else input_tokens,
+                estimated.output_tokens + reasoning_tokens if output_tokens is None else output_tokens,
+                known.total_tokens,
+            )
+
+
+def _usage_or_invalid_paths(fields: Mapping[str, object]) -> ResponseAPIUsage | tuple[tuple[int | str, ...], ...]:
+    try:
+        return ResponseAPIUsage.model_validate(fields)
+    except ValidationError as invalid:
+        return tuple(error["loc"] for error in invalid.errors())
+
+
+def _without_path(fields: Mapping[str, object], path: Sequence[int | str]) -> Mapping[str, object]:
+    match path:
+        case (str() as key, str() as inner, *_) if (nested := as_str_mapping(fields.get(key))) is not None and (
+            inner in nested
+        ):
+            return {**fields, key: _without_path(nested, path[1:])}
+        case _:
+            return {name: value for name, value in fields.items() if name not in path[:1]}
+
+
+def _usage_keeping_valid_fields(fields: Mapping[str, object], counts: Mapping[str, int]) -> ResponseAPIUsage:
+    match _usage_or_invalid_paths(fields):
+        case ResponseAPIUsage() as usage:
+            return usage
+        case invalid_paths:
+            kept: Final = reduce(_without_path, invalid_paths, fields)
+            if kept == fields:
+                return ResponseAPIUsage.model_validate(counts)
+            return _usage_keeping_valid_fields(kept, counts)
 
 
 @runtime_checkable
@@ -1529,25 +1612,16 @@ class ResponseAPILoggingUtils:
         fields: Final = as_str_mapping(usage)
         if fields is None or not ResponseAPILoggingUtils.is_response_api_usage(fields):
             return None
-        estimated: Final = cache(estimate)
-        reported_input: Final = _token_count(fields.get("input_tokens"))
-        reported_output: Final = _token_count(fields.get("output_tokens"))
-        reported_total: Final = _token_count(fields.get("total_tokens"))
-        input_tokens: Final = _filled_count(
-            reported_input, reported_total, reported_output, lambda: estimated().input_tokens
-        )
-        output_tokens: Final = _filled_count(
-            reported_output, reported_total, reported_input, lambda: estimated().output_tokens
-        )
-        counts: Final = {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "total_tokens": input_tokens + output_tokens if reported_total is None else reported_total,
-        }
-        try:
-            return ResponseAPIUsage.model_validate({**fields, **_token_details(fields), **counts})
-        except ValidationError:
-            return ResponseAPIUsage.model_validate(counts)
+        counts: Final = _filled_counts(_known_counts(fields), estimate)
+        return _usage_keeping_valid_fields({**fields, **_token_details(fields), **counts}, counts)
+
+    @staticmethod
+    def usage_counts_need_estimate(usage: object) -> bool:
+        fields: Final = as_str_mapping(usage)
+        if fields is None or not ResponseAPILoggingUtils.is_response_api_usage(fields):
+            return False
+        known: Final = _known_counts(fields)
+        return known.input_tokens is None or known.output_tokens is None
 
     @staticmethod
     def transform_response_api_usage_to_chat_usage(

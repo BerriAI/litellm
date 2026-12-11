@@ -310,6 +310,15 @@ class TestResponsesAPIRequestUtils:
         assert decoded.get("response_id") == "cntr_x"
 
 
+class _CountedEstimate:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self) -> ResponseAPIUsage:
+        self.calls += 1
+        return ResponseAPIUsage(input_tokens=5, output_tokens=7, total_tokens=12)
+
+
 class TestResponseAPILoggingUtils:
     def test_is_response_api_usage_true(self):
         """Test identification of Response API usage format"""
@@ -398,7 +407,28 @@ class TestResponseAPILoggingUtils:
             ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30, "cost": 0.0042}, (12, 18, 30, 0, 0.0042)),
             ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30, "cost": 0.0042}, (24, 6, 30, 0, 0.0042)),
             ({"input_tokens": None, "output_tokens": 30, "total_tokens": None, "cost": 0.0042}, (5, 30, 35, 0, 0.0042)),
-            ({"input_tokens": 12, "output_tokens": 2.5, "total_tokens": 10, "cost": 0.0042}, (12, 7, 10, 0, 0.0042)),
+            ({"input_tokens": 12, "output_tokens": 2.5, "total_tokens": 10, "cost": 0.0042}, (12, 7, 19, 0, 0.0042)),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": 5, "cost": 0.0042}, (12, 7, 19, 0, 0.0042)),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 30}, (5, 25, 30, 0, None)),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 3}, (3, 0, 3, 0, None)),
+            (
+                {
+                    "input_tokens": 12,
+                    "output_tokens": None,
+                    "output_tokens_details": {"reasoning_tokens": 500},
+                    "total_tokens": None,
+                },
+                (12, 507, 519, 0, None),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "output_tokens": None,
+                    "output_tokens_details": {"reasoning_tokens": 500},
+                    "total_tokens": 30,
+                },
+                (12, 18, 30, 0, None),
+            ),
             ({"input_tokens": None, "output_tokens": None, "total_tokens": None}, (5, 7, 12, 0, None)),
             ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30, "cost": "lots"}, (12, 18, 30, 0, None)),
             (
@@ -422,6 +452,60 @@ class TestResponseAPILoggingUtils:
                 },
                 (12, 7, 19, 4, 0.0042),
             ),
+            (
+                {
+                    "input_tokens": 12,
+                    "input_tokens_details": {"cached_tokens": 8, "cached_tokens_details": "x"},
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "cost": 0.12345,
+                },
+                (12, 7, 19, 8, 0.12345),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "input_tokens_details": {"cached_tokens": 8},
+                    "output_tokens": None,
+                    "output_tokens_details": "x",
+                    "total_tokens": None,
+                    "cost": 0.12345,
+                },
+                (12, 7, 19, 8, 0.12345),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "input_tokens_details": "x",
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "cost": 0.12345,
+                },
+                (12, 7, 19, 0, 0.12345),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "input_tokens_details": {"cached_tokens": 8, "cache_write_tokens_details": {"ttl_30m_tokens": 5}},
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "cost": 0.12345,
+                },
+                (12, 7, 19, 8, 0.12345),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "input_tokens_details": {
+                        "cached_tokens": 8,
+                        "cache_write_tokens_details": {"ttl_30m_tokens": "x", "ttl_12h_tokens": 1},
+                    },
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "cost": 0.12345,
+                },
+                (12, 7, 19, 8, 0.12345),
+            ),
         ],
         ids=[
             "null_output_and_total",
@@ -429,10 +513,20 @@ class TestResponseAPILoggingUtils:
             "unparseable_input_with_total",
             "null_input_and_total",
             "fractional_output_above_the_total",
+            "total_below_the_reported_input",
+            "both_counts_null_with_total",
+            "both_counts_null_with_total_below_the_estimated_input",
+            "null_output_with_reasoning_tokens",
+            "null_output_with_reasoning_tokens_and_total",
             "every_count_null",
             "unparseable_cost",
             "null_cached_tokens",
             "null_output_with_realtime_details",
+            "malformed_cached_tokens_details",
+            "malformed_output_tokens_details",
+            "malformed_input_tokens_details",
+            "cache_write_details_missing_a_required_count",
+            "cache_write_details_with_a_malformed_required_count",
         ],
     )
     def test_usage_with_missing_counts_filled_keeps_every_reported_count_and_cost(
@@ -453,6 +547,34 @@ class TestResponseAPILoggingUtils:
         chat_usage: Final = {"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42}
 
         assert ResponseAPILoggingUtils.usage_with_missing_counts_filled(chat_usage, no_estimate) is None
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            {"input_tokens": 12, "output_tokens": 30, "total_tokens": 42},
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": 30},
+            {"input_tokens": "x", "output_tokens": 30, "total_tokens": 42},
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": 5},
+            {"input_tokens": None, "output_tokens": None, "total_tokens": 30},
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": None},
+            {"prompt_tokens": 12, "completion_tokens": None, "total_tokens": None},
+        ],
+        ids=[
+            "every_count",
+            "output_derivable_from_the_total",
+            "input_derivable_from_the_total",
+            "total_below_the_reported_input",
+            "both_counts_null_with_total",
+            "null_output_and_total",
+            "chat_shaped",
+        ],
+    )
+    def test_usage_counts_need_estimate_exactly_when_the_fill_estimates(self, usage: dict[str, object]) -> None:
+        estimate: Final = _CountedEstimate()
+
+        ResponseAPILoggingUtils.usage_with_missing_counts_filled(usage, estimate)
+
+        assert ResponseAPILoggingUtils.usage_counts_need_estimate(usage) is (estimate.calls > 0)
 
     def test_video_output_tokens_keep_their_own_detail_instead_of_counting_as_text(self) -> None:
         """Gemini Live Avatar bills video output at its own rate, so the tokens must not fold into text."""

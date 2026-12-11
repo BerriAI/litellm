@@ -1699,7 +1699,11 @@ def _estimated_counts() -> tuple[int, int]:
 
 
 async def _stream_terminal_event(
-    usage: Mapping[str, object], logging_obj: LiteLLMLoggingObj, *, guarded: bool = False
+    usage: Mapping[str, object],
+    logging_obj: LiteLLMLoggingObj,
+    *,
+    guarded: bool = False,
+    terminal_type: Literal["response.completed", "response.incomplete"] = "response.completed",
 ) -> object:
     message: Final = {
         "type": "message",
@@ -1712,7 +1716,7 @@ async def _stream_terminal_event(
         "id": "resp_guarded",
         "object": "response",
         "created_at": 1,
-        "status": "completed",
+        "status": terminal_type.removeprefix("response."),
         "model": "gpt-4o-mini",
         "output": [message],
         "usage": usage,
@@ -1728,7 +1732,7 @@ async def _stream_terminal_event(
                     "content_index": 0,
                 }
             ),
-            _sse_event({"type": "response.completed", "response": completed}),
+            _sse_event({"type": terminal_type, "response": completed}),
         ],
         logging_obj=logging_obj,
         config=OpenAIResponsesAPIConfig(),
@@ -1767,6 +1771,24 @@ async def _stream_terminal_event(
             lambda estimated_input, estimated_output: (12, 30, 42, 0.0042),
         ),
         (
+            {"input_tokens": None, "output_tokens": None, "total_tokens": 30, "cost": 0.0042},
+            lambda estimated_input, estimated_output: (estimated_input, 30 - estimated_input, 30, 0.0042),
+        ),
+        (
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": 5, "cost": 0.0042},
+            lambda estimated_input, estimated_output: (12, estimated_output, 12 + estimated_output, 0.0042),
+        ),
+        (
+            {
+                "input_tokens": 12,
+                "output_tokens": None,
+                "output_tokens_details": {"reasoning_tokens": 500},
+                "total_tokens": None,
+                "cost": 0.0042,
+            },
+            lambda estimated_input, estimated_output: (12, estimated_output + 500, 512 + estimated_output, 0.0042),
+        ),
+        (
             {
                 "input_tokens": 12,
                 "input_tokens_details": {"cached_tokens": None},
@@ -1787,6 +1809,9 @@ async def _stream_terminal_event(
         "null_input_and_total",
         "unparseable_output",
         "null_total_only",
+        "null_counts_with_total",
+        "total_below_the_reported_input",
+        "null_output_with_reasoning_tokens",
         "null_cached_tokens",
         "chat_shaped",
     ],
@@ -1827,6 +1852,207 @@ async def test_stream_with_missing_usage_counts_serves_them_as_sent_and_bills_th
         failure_usage.total_tokens,
         blocked.model_call_details["response_cost"],
     ) == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
+@pytest.mark.parametrize(
+    ("output_tokens", "billed_output"),
+    [(None, lambda estimated_output: estimated_output), (0, lambda estimated_output: 0)],
+    ids=["null_output", "zero_output"],
+)
+async def test_completed_and_incomplete_streams_estimate_only_a_missing_output_count(
+    terminal_type: Literal["response.completed", "response.incomplete"],
+    output_tokens: int | None,
+    billed_output: Callable[[int], int],
+) -> None:
+    estimated_output: Final = _estimated_counts()[1]
+    recorder: Final = _SuccessRecordingLogger()
+    await _stream_terminal_event(
+        {"input_tokens": 15, "output_tokens": output_tokens, "total_tokens": None},
+        _openai_logging_obj(callbacks=(recorder,)),
+        terminal_type=terminal_type,
+    )
+
+    await _wait_until(lambda: len(recorder.logged_payloads) == 1)
+    payload: Final = recorder.logged_payloads[0]
+    assert isinstance(payload, dict)
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (
+        15,
+        billed_output(estimated_output),
+        15 + billed_output(estimated_output),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"input_tokens_details": {"cached_tokens": 8, "cached_tokens_details": "x"}},
+        {"input_tokens_details": {"cached_tokens": 8}, "output_tokens_details": "x"},
+    ],
+    ids=["malformed_cached_tokens_details", "malformed_output_tokens_details"],
+)
+async def test_stream_usage_with_one_malformed_detail_still_bills_its_reported_cost_and_cached_split(
+    details: Mapping[str, object],
+) -> None:
+    recorder: Final = _SuccessRecordingLogger()
+    await _stream_terminal_event(
+        {"input_tokens": 12, "output_tokens": None, "total_tokens": None, "cost": 0.12345, **details},
+        _openai_logging_obj(callbacks=(recorder,)),
+    )
+
+    await _wait_until(lambda: len(recorder.logged_payloads) == 1)
+    payload: Final = recorder.logged_payloads[0]
+    assert isinstance(payload, dict)
+    assert payload["response_cost"] == pytest.approx(0.12345)
+    assert payload["metadata"]["usage_object"]["prompt_tokens_details"]["cached_tokens"] == 8
+
+
+class _RecordingEstimator:
+    def __init__(self) -> None:
+        self.threads: tuple[int, ...] = ()
+        self.default_image_token_counts: tuple[bool, ...] = ()
+
+    def __call__(
+        self,
+        model: str,
+        request_input: object,
+        responses_api_request: Mapping[str, object],
+        generated_text: str,
+        *,
+        use_default_image_token_count: bool,
+    ) -> ResponseAPIUsage:
+        self.threads = (*self.threads, threading.get_ident())
+        self.default_image_token_counts = (*self.default_image_token_counts, use_default_image_token_count)
+        return ResponseAPIUsage(input_tokens=9, output_tokens=4, total_tokens=13)
+
+
+def _openai_stream_of(*events: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=b"".join(_sse_event(dict(event)) for event in events),
+    )
+
+
+def _off_loop_stream(terminal_type: str, usage: Mapping[str, object] | None) -> httpx.Response:
+    return _openai_stream_of(
+        {
+            "type": "response.output_text.delta",
+            "delta": _GUARDED_REPLY,
+            "item_id": "msg_off_loop",
+            "output_index": 0,
+            "content_index": 0,
+        },
+        {
+            "type": terminal_type,
+            "response": {
+                "id": "resp_off_loop",
+                "object": "response",
+                "created_at": 1,
+                "status": terminal_type.removeprefix("response."),
+                "model": "gpt-4o-mini",
+                "output": [],
+                "error": {"code": "server_error", "message": "boom"} if terminal_type == "response.failed" else None,
+                "usage": usage,
+            },
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terminal_type", "usage", "estimates"),
+    [
+        ("response.completed", {"input_tokens": 12, "output_tokens": None, "total_tokens": None}, 1),
+        ("response.incomplete", {"input_tokens": None, "output_tokens": None, "total_tokens": 30}, 1),
+        ("response.failed", {"input_tokens": 12, "output_tokens": None, "total_tokens": None}, 1),
+        ("response.completed", None, 1),
+        ("response.failed", None, 0),
+        ("response.completed", {"input_tokens": 12, "output_tokens": None, "total_tokens": 30}, 0),
+        ("response.completed", {"input_tokens": 12, "output_tokens": 30, "total_tokens": 42}, 0),
+    ],
+    ids=[
+        "completed_null_output",
+        "incomplete_null_counts",
+        "failed_null_output",
+        "completed_without_usage",
+        "failed_without_usage",
+        "derivable_output",
+        "every_count",
+    ],
+)
+async def test_async_stream_estimates_missing_usage_counts_once_and_off_the_event_loop(
+    terminal_type: str, usage: Mapping[str, object] | None, estimates: int
+) -> None:
+    estimator: Final = _RecordingEstimator()
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=_off_loop_stream(terminal_type, usage),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_openai_logging_obj(),
+        custom_llm_provider="openai",
+        request_data={"input": _GUARDED_PROMPT},
+        estimate_usage=estimator,
+    )
+
+    with suppress(MidStreamFallbackError):
+        async for _event in iterator:
+            pass
+    bridged: Final = iterator.usage_with_missing_counts_filled(usage)
+
+    assert len(estimator.threads) == estimates
+    assert threading.get_ident() not in estimator.threads
+    assert estimator.default_image_token_counts == (terminal_type == "response.failed",) * estimates
+    assert bridged is None or bridged.total_tokens == bridged.input_tokens + bridged.output_tokens
+
+
+@pytest.mark.asyncio
+async def test_replayed_stream_fills_missing_usage_counts_without_estimating() -> None:
+    estimator: Final = _RecordingEstimator()
+    usage: Final = {"input_tokens": 12, "output_tokens": None, "total_tokens": None}
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=_off_loop_stream("response.completed", usage),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_openai_logging_obj(),
+        custom_llm_provider="openai",
+        request_data={"input": _GUARDED_PROMPT},
+        replays_stored_stream=True,
+        estimate_usage=estimator,
+    )
+
+    async for _event in iterator:
+        pass
+    filled: Final = iterator.usage_with_missing_counts_filled(usage)
+
+    assert estimator.threads == ()
+    assert filled is not None
+    assert (filled.input_tokens, filled.output_tokens, filled.total_tokens) == (12, 0, 12)
+
+
+def test_sync_stream_estimates_missing_usage_counts_once_for_every_fill() -> None:
+    estimator: Final = _RecordingEstimator()
+    usage: Final = {"input_tokens": 12, "output_tokens": None, "total_tokens": None}
+    iterator: Final = SyncResponsesAPIStreamingIterator(
+        response=_off_loop_stream("response.completed", usage),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_openai_logging_obj(),
+        custom_llm_provider="openai",
+        request_data={"input": _GUARDED_PROMPT},
+        estimate_usage=estimator,
+    )
+
+    for _event in iterator:
+        pass
+    fills: Final = (iterator.usage_with_missing_counts_filled(usage), iterator.usage_with_missing_counts_filled(usage))
+
+    assert len(estimator.threads) == 1
+    assert fills[0] is not None
+    assert fills[0] == fills[1]
+    assert (fills[0].input_tokens, fills[0].output_tokens) == (12, 4)
 
 
 @pytest.mark.asyncio

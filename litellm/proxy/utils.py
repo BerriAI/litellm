@@ -240,6 +240,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
@@ -5926,7 +5927,7 @@ class ProxyLogging:
                 request_data, e
             ):
                 await ProxyLogging._record_served_stream_output(request_data, served_chunks)
-                ProxyLogging.fire_deferred_stream_logging(request_data)
+                ProxyLogging._fire_deferred_stream_logging_after_error(request_data, upstream)
                 raise
             await ProxyLogging._bill_refused_stream(
                 request_data,
@@ -6267,6 +6268,18 @@ class ProxyLogging:
     _fire_deferred_stream_logging = fire_deferred_stream_logging
 
     @staticmethod
+    def _fire_deferred_stream_logging_after_error(request_data: Mapping[str, object], provider_stream: object) -> None:
+        """A chat stream bridged to the Responses API that an error ends before its wrapper finished holds only the
+        inner Responses stream's success log, which a plain chat stream ended the same way never parks."""
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        parked: Final[tuple[object, ...] | None] = getattr(logging_obj, "_deferred_stream_complete_args", None)
+        match parked:
+            case (BilledRoundsDispatch(dispatch=inner_dispatch),) if isinstance(provider_stream, CustomStreamWrapper):
+                inner_dispatch.close()
+            case _:
+                ProxyLogging.fire_deferred_stream_logging(request_data)
+
+    @staticmethod
     def _discard_deferred_stream_logging_for_failure(request_data: Mapping[str, object], error: Exception) -> bool:
         """Drop the parked success dispatch for an assembled chat stream or a stream that billed several rounds when it
         ends in an error ``post_call_failure_hook`` logs as a failure, billing its usage on the failure row instead.
@@ -6386,14 +6399,14 @@ class ProxyLogging:
 
     @staticmethod
     async def _bill_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> None:
-        partial_response: Final = await offload_token_count(ProxyLogging.assemble_cut_off_chat_stream)(
+        partial_response: Final = await offload_token_count(ProxyLogging._assemble_cut_off_chat_stream)(
             provider_stream, logging_obj
         )
         if partial_response is not None:
             logging_obj.record_assembled_response_for_failure(partial_response)
 
     @staticmethod
-    def assemble_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> ModelResponse | None:
+    def _assemble_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> ModelResponse | None:
         from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 
         chunks: Final = list(object_items(getattr(provider_stream, "chunks", None)))

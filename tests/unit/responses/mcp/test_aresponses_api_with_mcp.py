@@ -2960,6 +2960,39 @@ async def test_stream_auto_execute_logs_the_final_response_billed_for_both_round
     _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events))
 
 
+def _with_null_output_tokens(body: Mapping[str, object]) -> Mapping[str, object]:
+    return {**body, "usage": {**cast(Mapping[str, object], body["usage"]), "output_tokens": None}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("final_round_ending", "terminal"),
+    [({}, "response.completed"), ({"status": "incomplete"}, "response.incomplete")],
+    ids=["completed", "incomplete"],
+)
+async def test_stream_auto_execute_with_null_output_counts_bills_both_rounds_filled_on_one_row(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    final_round_ending: Mapping[str, object],
+    terminal: str,
+):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (
+            _streamed(_with_null_output_tokens(_ROUND_ONE_BODY)),
+            _streamed(_with_null_output_tokens(_ROUND_TWO_BODY), **final_round_ending),
+        ),
+    )
+    recorder: Final = _RoundRecorder()
+
+    events: Final = await _stream_auto_execute(_rounds_logging_obj(recorder, "mcp-stream-null-output-rounds"))
+    await _settle(lambda: len(recorder.logged) > 0)
+
+    _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events, terminal))
+
+
 @pytest.mark.asyncio
 async def test_stream_auto_execute_deferred_for_a_post_call_guardrail_logs_both_rounds_once_when_the_proxy_releases(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch

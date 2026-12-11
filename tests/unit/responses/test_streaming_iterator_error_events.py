@@ -23,7 +23,7 @@ import asyncio
 import json
 from datetime import datetime
 from importlib import import_module
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final, cast
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -740,7 +740,19 @@ async def test_failed_stream_bills_only_its_own_usage_over_an_earlier_attempts_s
 
 
 @pytest.mark.asyncio
-async def test_failed_stream_with_null_output_tokens_bills_its_input_tokens_the_streamed_text_and_its_cost() -> None:
+@pytest.mark.parametrize(
+    ("output_tokens", "total_tokens", "billed_output"),
+    [
+        (None, None, lambda estimated_output: estimated_output),
+        (None, 20, lambda estimated_output: 5),
+        (None, 5, lambda estimated_output: estimated_output),
+        (0, None, lambda estimated_output: 0),
+    ],
+    ids=["null_output", "null_output_with_total", "null_output_with_total_below_the_input", "zero_output"],
+)
+async def test_failed_stream_with_missing_output_tokens_bills_its_input_tokens_the_streamed_text_and_its_cost(
+    output_tokens: int | None, total_tokens: int | None, billed_output: Callable[[int], int]
+) -> None:
     streamed_text: Final = "The answer was cut off before"
     recorder: Final = _FailureRecorder()
     logging_obj: Final = LiteLLMLoggingObj(
@@ -775,7 +787,7 @@ async def test_failed_stream_with_null_output_tokens_bills_its_input_tokens_the_
             "model": "gpt-5.6",
             "output": [],
             "error": {"code": "server_error", "message": "boom"},
-            "usage": {"input_tokens": 15, "output_tokens": None, "total_tokens": None, "cost": 0.0042},
+            "usage": {"input_tokens": 15, "output_tokens": output_tokens, "total_tokens": total_tokens, "cost": 0.0042},
         },
     }
     iterator: Final = ResponsesAPIStreamingIterator(
@@ -801,8 +813,8 @@ async def test_failed_stream_with_null_output_tokens_bills_its_input_tokens_the_
     assert estimated_output > 0
     assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (
         15,
-        estimated_output,
-        15 + estimated_output,
+        billed_output(estimated_output),
+        15 + billed_output(estimated_output),
     )
     assert row["response_cost"] == pytest.approx(0.0042)
 

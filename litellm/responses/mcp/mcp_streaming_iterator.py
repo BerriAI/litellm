@@ -500,6 +500,15 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):
             self.base_iterator._restore_provider_response_headers(logged_event)
 
+    def _with_billed_usage(self, response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        base: Final = self.base_iterator
+        filled: Final = (
+            base.usage_with_missing_counts_filled(response.usage)
+            if isinstance(base, BaseResponsesAPIStreamingIterator)
+            else None
+        )
+        return response if filled is None else response.model_copy(update={"usage": filled})
+
     def _round_billed_early(self) -> bool:
         return self._bridged_round_billed is not None and self._bridged_round_billed is self.base_iterator
 
@@ -722,7 +731,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             if self._round_billing is not None and not self._round_billed_early():
                 self._round_billing.complete_round(
                     chunk,
-                    response_obj,
+                    self._with_billed_usage(response_obj),
                     (*self._composed_output, *_output_items(response_obj)),
                     self._restore_round_headers,
                 )
@@ -757,7 +766,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             return chunk
         if not self._round_billed_early():
             self._round_billing.complete_round(
-                chunk, response_obj, _output_items(response_obj), self._restore_round_headers
+                chunk, self._with_billed_usage(response_obj), _output_items(response_obj), self._restore_round_headers
             )
         client_response: Final = self._round_billing.charge_final_round(
             chunk, response_obj, self._restore_round_headers
