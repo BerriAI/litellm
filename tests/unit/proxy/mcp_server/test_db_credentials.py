@@ -512,6 +512,10 @@ def _prisma_map_row(data: dict[str, object], quoted: bool = False) -> PrismaMCPS
             "forward_client_meta": False,
             "is_byok": False,
             "byok_description": [],
+            "accepted_audiences": [],
+            "accepted_scopes": [],
+            "required_scopes": [],
+            "scopes_jwt_field": None,
             **data,
             **{field: json.dumps(data[field]) for field in ("static_headers", "env") if quoted and data.get(field)},
         }
