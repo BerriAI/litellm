@@ -2689,6 +2689,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     "Hyperparameters",
                     "LiteLLMFineTuningJobCreate",
                 ),
+                **_from("litellm.types.llms.openai_responses", "_ModelDumpable", "_as_json_array"),
             }
         ),
         "litellm.litellm_core_utils.health_check_utils": MappingProxyType(
