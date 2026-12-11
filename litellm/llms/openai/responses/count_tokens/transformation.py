@@ -13,7 +13,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.attribute_shapes import has_attributes
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, iter_items, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, require_attributes
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_custom_tool_format_to_responses_shape,
 )
@@ -24,7 +24,7 @@ from litellm.llms.anthropic.messages.native.utils import normalize_native_messag
 from litellm.llms.anthropic.messages.responses_adapters.transformation import (
     LiteLLMAnthropicToResponsesAPIAdapter,
 )
-from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
+from litellm.llms.vertex_ai.gemini.web_search_calls import without_gemini_web_search_calls
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.anthropic import AnthropicMessagesRequest, AnthropicOutputSchema
 from litellm.types.llms.openai import ResponsesAPIRequestParams, replayable_responses_input
@@ -446,20 +446,13 @@ def _forwards(field: str, policy: DropPolicy) -> bool:
     return field in _COUNT_REQUEST_FIELDS or (not policy.drop_params and field in _INFERENCE_REQUEST_FIELDS)
 
 
-def _sendable_input(value: object) -> object:
-    items: Final = as_object_list(value)
-    if items is None:
-        return value
-    return [item for item in items if not is_gemini_web_search_call(item)]
-
-
 def _restored(field: str, value: object, model: str, policy: DropPolicy) -> object:
     match field, value:
         case "input", _:
             return replayable_responses_input(
                 responses_input_without_foreign_thought_signatures(
                     ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(
-                        copy.deepcopy(_sendable_input(value))
+                        copy.deepcopy(without_gemini_web_search_calls(value))
                     ),
                     model,
                     LlmProviders.OPENAI.value,

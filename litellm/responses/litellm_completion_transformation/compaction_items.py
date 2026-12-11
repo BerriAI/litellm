@@ -324,9 +324,7 @@ def billable_input_since_newest_compaction(input: object) -> object:
         items: Final = _OBJECT_LIST.validate_python(input)
     except ValidationError:
         return input
-    return [
-        _summary_or_item(item) for item in _items_from_newest_compaction(items) if not is_gemini_web_search_call(item)
-    ]
+    return [_summary_or_item(item) for item in _items_from_newest_compaction(items)]
 
 
 def _as_summary_message(item: _Item) -> _Item | EasyInputMessageParam:

@@ -18,6 +18,7 @@ import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.perplexity.responses.transformation import PerplexityResponsesConfig
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
@@ -360,6 +361,29 @@ class TestPerplexityResponsesTransformation:
         assert isinstance(data["input"], list)
         assert data["input"][0]["type"] == "message"
         assert data["input"][0]["role"] == "user"
+
+    @pytest.mark.parametrize("model", ["preset/pro-search", "perplexity/openai/gpt-6.2-sol"])
+    def test_resent_gemini_web_searches_are_not_sent(self, model: str):
+        config: Final = PerplexityResponsesConfig()
+        follow_up: Final = {"type": "message", "role": "user", "content": "Which fruit?"}
+        search: Final = gemini_web_search_calls("resp_1", ["persimmon tree"])[0].model_dump()
+
+        with_search: Final = config.transform_responses_api_request(
+            model=model,
+            input=[search, follow_up],
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        text_only: Final = config.transform_responses_api_request(
+            model=model,
+            input=[follow_up],
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert with_search == text_only
 
     def test_preset_drops_a_set_created_by_under_drop_params(self):
         tool_output: Final = {"type": "function_call_output", "call_id": "call_1", "output": "sunny"}

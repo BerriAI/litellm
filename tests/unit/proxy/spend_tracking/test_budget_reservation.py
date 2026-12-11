@@ -21,6 +21,7 @@ from fastapi import Request
 import litellm
 from litellm.caching import DualCache
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
 from litellm.models.credentials import CredentialItem
 from litellm.proxy import proxy_server
@@ -1274,6 +1275,42 @@ async def test_an_extra_body_generation_config_replaces_an_output_cap_sent_as_co
     assert reservation is not None
     assert reservation["reserved_cost"] == pytest.approx(
         estimate_request_max_cost(request_body=GEMINI_QUESTION | override, route=GEMINI_ROUTES[2], llm_router=None)
+    )
+    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "sends_the_searches"),
+    [("/v1/responses", False), ("/openai_passthrough/v1/responses", True)],
+    ids=["responses", "openai_passthrough"],
+)
+async def test_resent_gemini_web_searches_are_held_only_on_routes_that_send_them(
+    spend_counter_store, route: str, sends_the_searches: bool
+) -> None:
+    follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon tree " * 200])]
+    text_only: Final = {"model": "gpt-6.2-sol", "input": [follow_up], "max_output_tokens": 16}
+    requested: Final = {**text_only, "input": [*searches, follow_up]}
+
+    reservation: Final = await reserve_budget_for_request(
+        request_body=requested,
+        route=route,
+        llm_router=None,
+        valid_token=UserAPIKeyAuth(token=f"gemini-search-key-{sends_the_searches}", max_budget=10000),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+
+    held_with_searches: Final = estimate_request_max_cost(request_body=requested, route=route, llm_router=None)
+    held_as_text_only: Final = estimate_request_max_cost(request_body=text_only, route=route, llm_router=None)
+    assert reservation is not None
+    assert held_with_searches > held_as_text_only
+    assert reservation["reserved_cost"] == pytest.approx(
+        held_with_searches if sends_the_searches else held_as_text_only
     )
     await reconcile_budget_reservation(reservation, actual_cost=0.0)
 

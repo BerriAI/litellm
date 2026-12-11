@@ -43,6 +43,9 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
     OpenAIResponsesHandler,
 )
 from litellm.llms.openai.responses.guardrail_translation.tool_merge import merge_guardrailed_tools
+from litellm.llms.fireworks_ai.responses.transformation import FireworksAIResponsesAPIConfig
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.types.router import GenericLiteLLMParams
 from litellm.litellm_core_utils.tool_fields import chat_member_name
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
@@ -546,6 +549,39 @@ class TestOpenAIResponsesHandlerInputProcessing:
 
         assert result["instructions"] == original["instructions"]
         assert result["input"] == original["input"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "extra_fields",
+        [{}, {"role": "developer", "content": "persimmon orchard"}, {"content": "persimmon orchard"}],
+        ids=["gemini_search", "with_role_and_content", "with_content"],
+    )
+    @pytest.mark.parametrize(
+        ("config", "model"),
+        [(OpenAIResponsesAPIConfig(), "gpt-6.2-sol"), (FireworksAIResponsesAPIConfig(), "kimi-k3")],
+        ids=["openai", "fireworks_ai"],
+    )
+    async def test_a_resent_search_item_reaches_the_provider_only_when_the_guardrail_saw_it(
+        self, extra_fields: dict[str, str], config: OpenAIResponsesAPIConfig, model: str
+    ) -> None:
+        search: Final = {**gemini_web_search_calls("resp_1", ["persimmon tree"])[0].model_dump(), **extra_fields}
+        history: Final = [search, {"role": "user", "content": "Which fruit?"}]
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="recorder")
+
+        await OpenAIResponsesHandler().process_input_messages(
+            {"model": model, "input": copy.deepcopy(history)}, guardrail
+        )
+        request: Final = config.transform_responses_api_request(
+            model=model,
+            input=copy.deepcopy(history),
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        guardrail_saw_it: Final = "persimmon" in json.dumps(guardrail.seen_message_contents, default=str)
+        assert guardrail_saw_it == ("persimmon" in json.dumps(request, default=str))
+        assert guardrail_saw_it == bool(extra_fields)
 
 
 def _skipping_system(guardrail: CustomGuardrail) -> CustomGuardrail:

@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
+from litellm.llms.vertex_ai.gemini.web_search_calls import without_gemini_web_search_calls
 from litellm.models.budget import BudgetLimit
 from litellm.proxy._types import (
     CLAUDE_CODE_GATEWAY_PREFIX,
@@ -315,7 +316,9 @@ async def reserve_budget_for_request(
     if not counters:
         return None
 
-    sent_bodies: Final = _sent_generate_content_bodies(_WINDOW_OBJECT.validate_python(request_body), route)
+    sent_bodies: Final = _sent_generate_content_bodies(
+        _sent_responses_body(_WINDOW_OBJECT.validate_python(request_body), route), route
+    )
     estimates: Final = await asyncio.gather(
         *(
             _estimate_hold(
@@ -349,6 +352,12 @@ async def reserve_budget_for_request(
         fail_closed_budget_enforcement=fail_closed_budget_enforcement,
         proxy_logging_obj=proxy_logging_obj,
     )
+
+
+def _sent_responses_body(request_body: Mapping[str, object], route: str) -> Mapping[str, object]:
+    if "input" not in request_body or _RESPONSES_CALL_TYPES.isdisjoint(get_call_types_for_route(route) or ()):
+        return request_body
+    return {**request_body, "input": without_gemini_web_search_calls(request_body["input"])}
 
 
 def _sent_generate_content_bodies(request_body: Mapping[str, object], route: str) -> tuple[Mapping[str, object], ...]:

@@ -97,7 +97,9 @@ class PerplexityResponsesConfig(OpenAIResponsesAPIConfig):
         """Handle preset/ model prefix: send as {"preset": name} instead of {"model": name}."""
         input = self._ensure_message_type(input)
         if model.startswith("preset/"):
-            input = self._validate_input_param(input, drop_params=drops_params(litellm_params))
+            input = self._validate_input_param(
+                self._drop_bridge_minted_items(input), drop_params=drops_params(litellm_params)
+            )
             data: Final[dict[str, object]] = {
                 "preset": model[len("preset/") :],
                 "input": input,
