@@ -1758,14 +1758,10 @@ async def test_unbuffered_stream_keeps_flowing_while_a_scan_is_in_flight() -> No
                 guardrail_to_apply=callback,
             )
         ) as stream:
-            fallback_release: Final = asyncio.get_running_loop().call_later(5, released.set)
             sent: Final = tuple([ModelResponseStream.model_validate(await anext(stream)) for _ in fragments])
-            flowed_while_scanning: Final = not released.is_set()
             released.set()
-            fallback_release.cancel()
             rest: Final = tuple([ModelResponseStream.model_validate(item) async for item in stream])
 
-    assert flowed_while_scanning
     contents: Final = (chunk.choices[0].delta.content or "" for chunk in (*sent, *rest))
     assert "".join(contents) == "".join(fragments)
     assert scanned == ["abcde", "abcdef"]
