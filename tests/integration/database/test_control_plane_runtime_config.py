@@ -734,6 +734,35 @@ async def test_fleet_model_release_keeps_the_deployment_and_delete_removes_the_r
 
 
 @pytest.mark.asyncio
+async def test_fleet_release_all_requires_access_to_a_retired_target(services: Services) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    settings: Final = _fleet_settings(services)
+    policy: Final = build_policy({})
+    assert isinstance(policy, RolePolicy)
+    codec: Final = SessionTokenCodec(MASTER_KEY, settings.session_issuer, timedelta(minutes=5), policy)
+    east_admin: Final = build_principal(
+        policy, "east-admin", None, frozenset({ADMIN_ROLE}), None, frozenset({"east"}), "session"
+    )
+    west: Final = ("west.test", "fleet-example")
+    edge: Final = _RegionalModels()
+    async with _fleet_replica(settings, edge) as client:
+        saved: Final = await client.put(_MODEL, json=_MODEL_BODY)
+        assert saved.status_code == 200, saved.text
+        await _wait_model(client, saved.json()["revision"], ("applied", "applied"))
+        edge.offline.add("west.test")
+        dropped: Final = await client.put(_MODEL, json={**_MODEL_BODY, "dataplanes": ["east"]})
+        assert dropped.status_code == 200, dropped.text
+        await _wait_model(client, dropped.json()["revision"], ("applied", "unreachable"))
+        refused: Final = await client.post(
+            f"{_MODEL}/release", headers={"Authorization": f"Bearer {codec.mint(east_admin)}"}
+        )
+        assert refused.status_code == 403, refused.text
+        edge.offline.clear()
+        await _wait_model(client, dropped.json()["revision"], ("applied", "deleted"))
+        assert west not in edge.rows
+
+
+@pytest.mark.asyncio
 async def test_fleet_model_leaves_an_unrelated_generated_id_untouched(services: Services) -> None:
     await asyncio.to_thread(migrate, services.url)
     east: Final = ("east.test", "fleet-example")

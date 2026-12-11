@@ -253,6 +253,7 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
         """Stop managing targets without touching them, forgetting the fleet resource once none remain."""
         async with self.revise(fleet_id, dataplanes, principal, deleting=True) as revising:
             linked: Final = tuple(target.dataplane_id for target in revising.linked)
+            authorize_targets(revising.snapshot, principal, dataplanes or linked)
             self.reject(
                 Conflict(target_id, f"No {self.kind.label} target on this dataplane.")
                 for target_id in dataplanes
