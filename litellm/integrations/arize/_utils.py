@@ -1002,6 +1002,10 @@ def _set_response_cost_attr(span: "Span", standard_logging_payload: Mapping[str,
         return
     safe_set_attribute(span, "llm.cost.total", cost_value)
     safe_set_attribute(span, "llm.response.cost", cost_value)
+    # Langfuse's OTel ingestion maps generation cost from gen_ai.usage.cost,
+    # not the OpenInference keys above; without it langfuse_otel generations
+    # land at $0.00 unless Langfuse can re-price the model name itself.
+    safe_set_attribute(span, "gen_ai.usage.cost", cost_value)
 
 
 def _is_passthrough_call_type(call_type: object) -> bool:
