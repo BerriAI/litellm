@@ -7,11 +7,10 @@ import pytest
 
 
 from litellm.exceptions import Timeout as LiteLLMTimeout
+from litellm.router_api import RoutingContext
 from litellm.router_strategy.auto_router.auto_router import AutoRouter
 
-pytestmark_skip_beta = pytest.mark.skip(
-    reason="Skipping auto router tests - beta feature"
-)
+pytestmark_skip_beta = pytest.mark.skip(reason="Skipping auto router tests - beta feature")
 
 
 class TestExtractTextFromMessages:
@@ -152,6 +151,44 @@ class TestExtractTextFromMessages:
         result = AutoRouter._extract_text_from_messages([])
         assert result == ""
 
+    def test_should_skip_trailing_tool_result_user_turn_and_extract_prior_human_ask(self):
+        messages = [
+            {"role": "user", "content": "fix this python stack trace"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "tu_1", "name": "read_file", "input": {"path": "app.py"}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "Traceback..."}],
+            },
+        ]
+        assert AutoRouter._extract_text_from_messages(messages) == "fix this python stack trace"
+
+    def test_should_strip_system_reminder_blocks_and_keep_human_ask(self):
+        messages = [
+            {
+                "role": "user",
+                "content": "<system-reminder>project instructions</system-reminder>\nfix this python stack trace",
+            }
+        ]
+        assert AutoRouter._extract_text_from_messages(messages) == "fix this python stack trace"
+
+    def test_should_skip_reminder_only_last_user_turn_and_walk_back_to_human_ask(self):
+        messages = [
+            {"role": "user", "content": "fix this python stack trace"},
+            {"role": "assistant", "content": "Checking."},
+            {"role": "user", "content": "<system-reminder>You are in plan mode.</system-reminder>"},
+        ]
+        assert AutoRouter._extract_text_from_messages(messages) == "fix this python stack trace"
+
+    def test_should_return_empty_string_when_all_user_turns_are_tool_results_or_reminders(self):
+        messages = [
+            {"role": "user", "content": "<system-reminder>context only</system-reminder>"},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}]},
+        ]
+        assert AutoRouter._extract_text_from_messages(messages) == ""
+
 
 @pytest.fixture
 def mock_router_instance():
@@ -200,7 +237,7 @@ class TestAutoRouter:
             auto_router_config_path=router_config_path,
             default_model=default_model,
             embedding_model=embedding_model,
-            litellm_router_instance=mock_router_instance,
+            ctx=RoutingContext(mock_router_instance),
         )
 
         # Assert
@@ -208,7 +245,7 @@ class TestAutoRouter:
         assert auto_router.auto_sync_value == AutoRouter.DEFAULT_AUTO_SYNC_VALUE
         assert auto_router.default_model == default_model
         assert auto_router.embedding_model == embedding_model
-        assert auto_router.litellm_router_instance == mock_router_instance
+        assert auto_router.ctx.belongs_to(mock_router_instance)
         assert auto_router.routelayer is None
         mock_semantic_router_class.from_json.assert_called_once_with(router_config_path)
 
@@ -237,15 +274,13 @@ class TestAutoRouter:
             auto_router_config_path="test/path/router.json",
             default_model="gpt-4o-mini",
             embedding_model="text-embedding-model",
-            litellm_router_instance=mock_router_instance,
+            ctx=RoutingContext(mock_router_instance),
         )
 
         messages = [{"role": "user", "content": "test message"}]
 
         # Act
-        result = await auto_router.async_pre_routing_hook(
-            model="test-model", request_kwargs={}, messages=messages
-        )
+        result = await auto_router.async_pre_routing_hook(model="test-model", request_kwargs={}, messages=messages)
 
         # Assert
         assert result is not None
@@ -278,15 +313,13 @@ class TestAutoRouter:
             auto_router_config_path="test/path/router.json",
             default_model="gpt-4o-mini",
             embedding_model="text-embedding-model",
-            litellm_router_instance=mock_router_instance,
+            ctx=RoutingContext(mock_router_instance),
         )
 
         messages = [{"role": "user", "content": "test message"}]
 
         # Act
-        result = await auto_router.async_pre_routing_hook(
-            model="test-model", request_kwargs={}, messages=messages
-        )
+        result = await auto_router.async_pre_routing_hook(model="test-model", request_kwargs={}, messages=messages)
 
         # Assert
         assert result is not None
@@ -303,13 +336,11 @@ class TestAutoRouter:
                 auto_router_config_path="test/path/router.json",
                 default_model="gpt-4o-mini",
                 embedding_model="text-embedding-model",
-                litellm_router_instance=mock_router_instance,
+                ctx=RoutingContext(mock_router_instance),
             )
 
         # Act
-        result = await auto_router.async_pre_routing_hook(
-            model="test-model", request_kwargs={}, messages=None
-        )
+        result = await auto_router.async_pre_routing_hook(model="test-model", request_kwargs={}, messages=None)
 
         # Assert
         assert result is None
@@ -385,13 +416,13 @@ class FailingEmbeddingRouter(StubEmbeddingRouter):
         raise self.error
 
 
-def _auto_router(routelayer: Any, litellm_router_instance: Any = None, **kwargs: Any) -> AutoRouter:
+def _auto_router(routelayer: Any, router: Any = None, **kwargs: Any) -> AutoRouter:
     auto_router: Final = AutoRouter(
         model_name="my-auto-router",
         auto_router_config=ROUTER_CONFIG,
         default_model="fallback-model",
         embedding_model="text-embedding-3-small",
-        litellm_router_instance=litellm_router_instance or StubEmbeddingRouter(),
+        ctx=RoutingContext(router or StubEmbeddingRouter()),
         **kwargs,
     )
     auto_router.routelayer = routelayer
@@ -405,7 +436,7 @@ def test_should_load_no_routes_from_an_empty_non_list_routes_value(routes: objec
         auto_router_config=json.dumps({"routes": routes}),
         default_model="fallback-model",
         embedding_model="text-embedding-3-small",
-        litellm_router_instance=StubEmbeddingRouter(),
+        ctx=RoutingContext(StubEmbeddingRouter()),
     )
 
     assert auto_router.loaded_routes == []
@@ -417,7 +448,7 @@ class TestAutoRouterAlwaysResolvesARoutableModel:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("request_model", ["my-auto-router", "public-router-alias"])
     async def test_should_fall_back_to_default_model_when_the_embedding_call_fails(self, request_model: str) -> None:
-        auto_router: Final = _auto_router(FixedRouteLayer(None), litellm_router_instance=FailingEmbeddingRouter())
+        auto_router: Final = _auto_router(FixedRouteLayer(None), router=FailingEmbeddingRouter())
 
         result: Final = await auto_router.async_pre_routing_hook(
             model=request_model,
@@ -495,7 +526,7 @@ class TestAutoRouterAlwaysResolvesARoutableModel:
         from semantic_router.schema import RouteChoice
 
         router: Final = StubEmbeddingRouter()
-        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), litellm_router_instance=router)
+        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), router=router)
 
         result: Final = await auto_router.async_pre_routing_hook(
             model=request_model,
@@ -515,16 +546,19 @@ class TestAutoRouterAlwaysResolvesARoutableModel:
         }
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("error", (
-        TimeoutError("private request content"),
-        asyncio.TimeoutError("private request content"),
-        LiteLLMTimeout(message="private request content", model="embedding", llm_provider="openai"),
-    ))
+    @pytest.mark.parametrize(
+        "error",
+        (
+            TimeoutError("private request content"),
+            asyncio.TimeoutError("private request content"),
+            LiteLLMTimeout(message="private request content", model="embedding", llm_provider="openai"),
+        ),
+    )
     @pytest.mark.parametrize("wrapped", [False, True])
     async def test_should_record_timeout_without_exception_message(self, error: Exception, wrapped: bool) -> None:
         auto_router: Final = _auto_router(
             FixedRouteLayer(None if wrapped else error),
-            litellm_router_instance=FailingEmbeddingRouter(error) if wrapped else StubEmbeddingRouter(),
+            router=FailingEmbeddingRouter(error) if wrapped else StubEmbeddingRouter(),
         )
         result: Final = await auto_router.async_pre_routing_hook(
             model="my-auto-router", request_kwargs={}, messages=[{"role": "user", "content": "route this"}]
@@ -555,7 +589,7 @@ class TestAutoRouterEmbeddingInputCap:
 
     @pytest.mark.asyncio
     async def test_should_build_its_encoder_with_the_configured_cap(self):
-        auto_router: Final = _auto_router(None, litellm_router_instance=StubEmbeddingRouter(), max_input_chars=777)
+        auto_router: Final = _auto_router(None, router=StubEmbeddingRouter(), max_input_chars=777)
 
         await auto_router.async_pre_routing_hook(
             model="my-auto-router",
@@ -575,7 +609,7 @@ class TestAutoRouterRoutesResponsesApiInput:
         from semantic_router.schema import RouteChoice
 
         router: Final = StubEmbeddingRouter()
-        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), litellm_router_instance=router)
+        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), router=router)
 
         result: Final = await auto_router.async_pre_routing_hook(
             model="my-auto-router",
@@ -596,7 +630,7 @@ class TestAutoRouterRoutesResponsesApiInput:
         from semantic_router.schema import RouteChoice
 
         router: Final = StubEmbeddingRouter()
-        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), litellm_router_instance=router)
+        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), router=router)
 
         result: Final = await auto_router.async_pre_routing_hook(
             model="my-auto-router",
@@ -622,7 +656,7 @@ class TestAutoRouterRoutesResponsesApiInput:
     @pytest.mark.asyncio
     async def test_should_skip_routing_when_neither_messages_nor_input_is_present(self):
         router: Final = StubEmbeddingRouter()
-        auto_router: Final = _auto_router(FixedRouteLayer(None), litellm_router_instance=router)
+        auto_router: Final = _auto_router(FixedRouteLayer(None), router=router)
 
         result: Final = await auto_router.async_pre_routing_hook(
             model="my-auto-router",
@@ -636,7 +670,7 @@ class TestAutoRouterRoutesResponsesApiInput:
     @pytest.mark.asyncio
     async def test_should_keep_routing_an_empty_messages_list_to_the_default_model(self):
         router: Final = StubEmbeddingRouter()
-        auto_router: Final = _auto_router(FixedRouteLayer(None), litellm_router_instance=router)
+        auto_router: Final = _auto_router(FixedRouteLayer(None), router=router)
 
         result: Final = await auto_router.async_pre_routing_hook(
             model="my-auto-router",
@@ -646,7 +680,151 @@ class TestAutoRouterRoutesResponsesApiInput:
 
         assert result is not None
         assert result.model == "fallback-model"
-        assert router.seen_text == ""
+        assert router.seen_text is None
+        assert result.routing_decision is not None
+        assert result.routing_decision["cause"] == "semantic_no_match"
+
+
+class TestAutoRouterSkipsHarnessNoiseInAgentTraffic:
+    """Semantic auto-router embeds the newest real human ask and falls back without embedding when none exists."""
+
+    @pytest.mark.asyncio
+    async def test_should_route_on_prior_human_ask_when_last_user_turn_is_tool_result_only(self):
+        from semantic_router.schema import RouteChoice
+
+        router: Final = StubEmbeddingRouter()
+        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), router=router)
+
+        result: Final = await auto_router.async_pre_routing_hook(
+            model="my-auto-router",
+            request_kwargs={},
+            messages=[
+                {"role": "user", "content": "debug this python stack trace"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "tu_1", "name": "read_file", "input": {"path": "a.py"}}],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "file body"}],
+                },
+            ],
+        )
+
+        assert result is not None
+        assert result.model == "code-model"
+        assert router.seen_text == "debug this python stack trace"
+
+    @pytest.mark.asyncio
+    async def test_should_strip_system_reminder_blocks_before_embedding(self):
+        from semantic_router.schema import RouteChoice
+
+        router: Final = StubEmbeddingRouter()
+        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), router=router)
+
+        result: Final = await auto_router.async_pre_routing_hook(
+            model="my-auto-router",
+            request_kwargs={},
+            messages=[
+                {
+                    "role": "user",
+                    "content": "<system-reminder>\nAGENTS.md\n</system-reminder>\ndebug this python stack trace",
+                }
+            ],
+        )
+
+        assert result is not None
+        assert result.model == "code-model"
+        assert router.seen_text == "debug this python stack trace"
+
+    @pytest.mark.asyncio
+    async def test_should_use_codex_markers_for_codex_user_agent(self):
+        from semantic_router.schema import RouteChoice
+
+        router: Final = StubEmbeddingRouter()
+        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), router=router)
+
+        result: Final = await auto_router.async_pre_routing_hook(
+            model="my-auto-router",
+            request_kwargs={"litellm_metadata": {"user_agent": "codex_cli_rs/0.50.0"}},
+            messages=[
+                {"role": "user", "content": "debug this python stack trace"},
+                {
+                    "role": "user",
+                    "content": "<environment_context>\ncwd: /work\n</environment_context>",
+                },
+            ],
+        )
+
+        assert result is not None
+        assert result.model == "code-model"
+        assert router.seen_text == "debug this python stack trace"
+
+    @pytest.mark.asyncio
+    async def test_should_fall_back_to_default_model_without_embedding_when_no_human_ask_exists(self):
+        from semantic_router.schema import RouteChoice
+
+        router: Final = StubEmbeddingRouter()
+        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), router=router)
+
+        result: Final = await auto_router.async_pre_routing_hook(
+            model="my-auto-router",
+            request_kwargs={},
+            messages=[
+                {"role": "user", "content": "<system-reminder>only harness context</system-reminder>"},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}]},
+            ],
+        )
+
+        assert result is not None
+        assert result.model == "fallback-model"
+        assert router.seen_text is None
+        assert result.routing_decision == {
+            "router_model_name": "my-auto-router",
+            "router_type": "semantic",
+            "routed_model": "fallback-model",
+            "cause": "semantic_no_match",
+            "classifier_model": auto_router.embedding_model,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "media_part",
+        [
+            {"type": "image_url", "image_url": {"url": "https://example.com/diagram.png"}},
+            {"type": "audio_url", "audio_url": {"url": "https://example.com/clip.mp3"}},
+            {"type": "video_url", "video_url": {"url": "https://example.com/demo.mp4"}},
+        ],
+        ids=["image_url", "audio_url", "video_url"],
+    )
+    async def test_should_fall_back_to_default_model_on_media_only_followup_instead_of_reusing_prior_text(
+        self, media_part: dict[str, object]
+    ):
+        from semantic_router.schema import RouteChoice
+
+        router: Final = StubEmbeddingRouter()
+        auto_router: Final = _auto_router(FixedRouteLayer(RouteChoice(name="code-model")), router=router)
+
+        result: Final = await auto_router.async_pre_routing_hook(
+            model="my-auto-router",
+            request_kwargs={},
+            messages=[
+                {"role": "user", "content": "Write a sorting algorithm"},
+                {"role": "assistant", "content": "Here is a quicksort implementation."},
+                {"role": "user", "content": [media_part]},
+            ],
+        )
+
+        assert result is not None
+        assert result.model == "fallback-model"
+        assert router.seen_text is None
+        assert result.routing_decision == {
+            "router_model_name": "my-auto-router",
+            "router_type": "semantic",
+            "routed_model": "fallback-model",
+            "cause": "semantic_no_match",
+            "classifier_model": auto_router.embedding_model,
+        }
 
 
 class TestAutoRouterAttributesItsEmbeddingSpend:
@@ -657,7 +835,7 @@ class TestAutoRouterAttributesItsEmbeddingSpend:
         from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 
         router: Final = StubEmbeddingRouter()
-        auto_router: Final = _auto_router(None, litellm_router_instance=router)
+        auto_router: Final = _auto_router(None, router=router)
         request_kwargs: Final = {
             "metadata": {
                 "user_api_key": "hashed-key",
@@ -710,7 +888,7 @@ class TestAutoRouterColdStartDoesNotBlockTheEventLoop:
         import threading
 
         embedding_router: Final = ThreadTrackingEmbeddingRouter()
-        auto_router: Final = _auto_router(None, litellm_router_instance=embedding_router)
+        auto_router: Final = _auto_router(None, router=embedding_router)
         event_loop_thread: Final = threading.get_ident()
 
         result: Final = await auto_router.async_pre_routing_hook(
@@ -727,7 +905,7 @@ class TestAutoRouterColdStartDoesNotBlockTheEventLoop:
     @pytest.mark.asyncio
     async def test_should_build_the_routelayer_exactly_once_under_concurrent_cold_start_requests(self):
         embedding_router: Final = ThreadTrackingEmbeddingRouter()
-        auto_router: Final = _auto_router(None, litellm_router_instance=embedding_router)
+        auto_router: Final = _auto_router(None, router=embedding_router)
 
         results: Final = await asyncio.gather(
             *(
@@ -760,7 +938,7 @@ class TestAutoRouterColdStartDoesNotBlockTheEventLoop:
                 return super().embedding(input, model, **kwargs)
 
         embedding_router: Final = BlockingEmbeddingRouter()
-        auto_router: Final = _auto_router(None, litellm_router_instance=embedding_router)
+        auto_router: Final = _auto_router(None, router=embedding_router)
 
         first_call: Final = asyncio.ensure_future(
             auto_router.async_pre_routing_hook(
@@ -812,7 +990,7 @@ class TestAutoRouterColdStartDoesNotBlockTheEventLoop:
                 return super().embedding(input, model, **kwargs)
 
         embedding_router: Final = FailsOnFirstAttemptEmbeddingRouter()
-        auto_router: Final = _auto_router(None, litellm_router_instance=embedding_router)
+        auto_router: Final = _auto_router(None, router=embedding_router)
 
         first_call: Final = asyncio.ensure_future(
             auto_router.async_pre_routing_hook(

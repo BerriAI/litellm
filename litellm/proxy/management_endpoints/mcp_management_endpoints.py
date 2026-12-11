@@ -160,6 +160,7 @@ if MCP_AVAILABLE:
             return _ToolNameValidationResult()
 
     from litellm.proxy._types import (
+        AdminNewMCPServerRequest,
         LiteLLM_MCPServerTable,
         LiteLLM_ObjectPermissionTable,
         LitellmUserRoles,
@@ -212,12 +213,16 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
+        McpInvalidIdentityBinding,
+        McpServerWriteFailure,
         approve_mcp_server,
         create_draft_mcp_server,
         create_mcp_server_if_identifier_free,
+        credential_satisfies_binding,
         delete_mcp_server,
         delete_user_credential,
         delete_user_env_vars,
+        delete_user_oauth_credential_if_grant_matches,
         get_all_mcp_servers,
         get_draft_mcp_server,
         get_mcp_server,
@@ -338,11 +343,13 @@ if MCP_AVAILABLE:
             "MCP server names and aliases must be unique, case-insensitive."
         )
 
-    def raise_mcp_identifier_conflict(conflict: McpIdentifierConflict) -> NoReturn:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"error": mcp_identifier_conflict_message(conflict)},
+    def raise_mcp_write_failure(failure: McpServerWriteFailure) -> NoReturn:
+        detail: Final = (
+            {"error": mcp_identifier_conflict_message(failure)}
+            if isinstance(failure, McpIdentifierConflict)
+            else failure.detail
         )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
     def warn_if_id_jag_server_outruns_sso(server_id: str | None, auth_type: MCPAuth | str | None) -> None:
         """Registering an ``oauth2_id_jag`` server under an SSO provider that captures no IdP
@@ -371,7 +378,7 @@ if MCP_AVAILABLE:
         The create payload carries the plaintext credentials, so the M2M-vs-interactive
         decision is reliable here in a way it is not at read time (credentials are
         encrypted at rest and redacted in responses). The client_credentials shape
-        mirrors the legacy inference in MCPServerManager._resolve_oauth2_flow; every
+        mirrors the legacy inference in resolve_configured_oauth2_flow; every
         other oauth2 configuration is the authorization_code grant, including
         delegate_auth_to_upstream, where the client runs that grant upstream.
         """
@@ -388,7 +395,7 @@ if MCP_AVAILABLE:
         )
         payload.oauth2_flow = "client_credentials" if has_m2m_shape else "authorization_code"
 
-    _VALID_MCP_REQUIRED_FIELDS: Final[frozenset] = frozenset(NewMCPServerRequest.model_fields)
+    _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields)
 
     def _validate_mcp_required_fields(payload: NewMCPServerRequest) -> None:
         """Validate submission payload against admin-configured mcp_required_fields."""
@@ -469,8 +476,11 @@ if MCP_AVAILABLE:
 
     def _build_mcp_registry_entry_for_server(server: MCPServer, base_url: str) -> _McpRegistryEntry:
         server_name: Final = _build_mcp_registry_server_name(server)
-        title: Final = server_name
-        description: Final = server_name
+        title: Final = server.server_name or server_name
+        stored_description: Final[object] = (server.mcp_info or {}).get("description")
+        description: Final = (
+            stored_description if isinstance(stored_description, str) and stored_description else server_name
+        )
         version: Final = DEFAULT_MCP_REGISTRY_VERSION
 
         server_prefix: Final = get_server_prefix(server)
@@ -818,6 +828,7 @@ if MCP_AVAILABLE:
         sanitized.env = {}
         sanitized.command = None
         sanitized.args = []
+        sanitized.oauth_identity_binding = None
         sanitized.issuer = None
         sanitized.authorization_url = None
         sanitized.token_url = None
@@ -866,6 +877,7 @@ if MCP_AVAILABLE:
         sanitized.teams = []
         sanitized.env_vars = None
 
+        sanitized.oauth_identity_binding = None
         sanitized.issuer = None
         sanitized.authorization_url = None
         sanitized.token_url = None
@@ -1072,6 +1084,7 @@ if MCP_AVAILABLE:
             timeout=payload.timeout,
             max_concurrent_requests=payload.max_concurrent_requests,
             rpm=payload.rpm,
+            events=payload.events,
         )
 
     def get_prisma_client_or_throw(message: str):
@@ -1127,7 +1140,7 @@ if MCP_AVAILABLE:
         )
         from litellm.proxy.proxy_server import prisma_client
 
-        access_groups: Final = set()
+        access_groups: Final = set[str]()
 
         # Get from config-loaded servers
         for server in global_mcp_server_manager.config_mcp_servers.values():
@@ -1655,8 +1668,8 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={"error": f"Error registering mcp server: {e}"},
             )
-        if isinstance(new_mcp_server, McpIdentifierConflict):
-            raise_mcp_identifier_conflict(new_mcp_server)
+        if isinstance(new_mcp_server, McpServerWriteFailure):
+            raise_mcp_write_failure(new_mcp_server)
         # Do NOT add to runtime registry — pending servers are not active
         return _redact_mcp_credentials(new_mcp_server)
 
@@ -2023,7 +2036,7 @@ if MCP_AVAILABLE:
     )
     @management_endpoint_wrapper
     async def add_mcp_server(
-        payload: NewMCPServerRequest,
+        payload: AdminNewMCPServerRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
         litellm_changed_by: str | None = Header(
             None,
@@ -2093,8 +2106,8 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={"error": f"Error creating mcp server: {e}"},
             )
-        if isinstance(new_mcp_server, McpIdentifierConflict):
-            raise_mcp_identifier_conflict(new_mcp_server)
+        if isinstance(new_mcp_server, McpServerWriteFailure):
+            raise_mcp_write_failure(new_mcp_server)
 
         warn_if_id_jag_server_outruns_sso(new_mcp_server.server_id, new_mcp_server.auth_type)
 
@@ -2186,6 +2199,8 @@ if MCP_AVAILABLE:
             except Exception as e:  # noqa: BLE001  # any create failure must become a per-entry error, not a 500
                 verbose_proxy_logger.exception("Error importing mcp server %s: %s", conversion.name, e)
                 return MCPConnectorImportFailure(name=conversion.name, error=str(e))
+            if isinstance(created, McpInvalidIdentityBinding):
+                return MCPConnectorImportFailure(name=conversion.name, error=created.detail)
             if isinstance(created, McpIdentifierConflict):
                 return MCPConnectorImportSkipped(name=conversion.name, reason=mcp_identifier_conflict_message(created))
             try:
@@ -2292,6 +2307,8 @@ if MCP_AVAILABLE:
 
         return _redact_mcp_credentials(temp_record)
 
+    _PATH_PARAM_VALUE: Final = TypeAdapter(object)
+
     @public_catalog_operation
     async def _mcp_oauth_user_api_key_auth(request: Request) -> UserAPIKeyAuth:
         """
@@ -2304,6 +2321,7 @@ if MCP_AVAILABLE:
         """
         import jwt as _jwt
 
+        from litellm.proxy.auth.auth_utils import enforce_request_key_ip_allowlist
         from litellm.proxy.proxy_server import master_key
 
         auth_header: Final = request.headers.get("Authorization", "")
@@ -2349,7 +2367,8 @@ if MCP_AVAILABLE:
                 global_mcp_server_manager,
             )
 
-            server_id: Final[str] = request.path_params.get("server_id", "")
+            raw_server_id: Final = _PATH_PARAM_VALUE.validate_python(request.path_params.get("server_id", ""))
+            server_id: Final = raw_server_id if isinstance(raw_server_id, str) else ""
             if server_id:
                 _s = await global_mcp_server_manager.catalog.resolve(server_id)
                 if (
@@ -2384,7 +2403,7 @@ if MCP_AVAILABLE:
         )
         request_data = populate_request_with_path_params(request_data=request_data, request=request)
 
-        return await user_api_key_auth_builder(
+        authenticated: Final = await user_api_key_auth_builder(
             request=request,
             api_key=api_key,
             azure_api_key_header="",
@@ -2393,6 +2412,8 @@ if MCP_AVAILABLE:
             azure_apim_header=None,
             request_data=request_data,
         )
+        enforce_request_key_ip_allowlist(authenticated.allowed_ips, request)
+        return authenticated
 
     async def _get_cached_temporary_mcp_server_or_404(
         server_id: str,
@@ -2624,6 +2645,16 @@ if MCP_AVAILABLE:
                 },
             )
 
+        from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+        if server_id == ARTIFACTS_MCP_ID:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "The built-in artifacts MCP server cannot be deleted. Set general_settings.artifacts_enabled to false to disable it."
+                },
+            )
+
         # try to delete the mcp server
         mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
 
@@ -2731,15 +2762,10 @@ if MCP_AVAILABLE:
     ):
         """Persist the OAuth2 access token obtained by the calling user."""
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        await _authorize_and_fetch_mcp_server(prisma_client, user_api_key_dict, server_id)
-        from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # keep manager import lazy
-            global_mcp_server_manager as _manager,
+        server: Final = await _authorize_and_fetch_mcp_server(
+            prisma_client, user_api_key_dict, server_id, use_writer=True
         )
-
-        # This endpoint accepts an opaque token with no upstream identity validation, so it must be
-        # closed for identity-bound servers or it becomes a bypass of the token-relay binding check.
-        registry_server: Final = _manager.get_mcp_server_by_id(server_id)
-        binding: Final = registry_server.oauth_identity_binding if registry_server else None
+        binding: Final = server.oauth_identity_binding
         if binding is not None and binding.mode == "enforce":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -2807,12 +2833,21 @@ if MCP_AVAILABLE:
         # Only delete if the stored credential is actually an OAuth2 token.
         # This prevents accidentally deleting a BYOK credential if one exists
         # for the same (user_id, server_id) pair.
-        cred_to_delete: Final = await get_user_oauth_credential(prisma_client, target_user_id, server_id)
+        cred_to_delete: Final = await get_user_oauth_credential(
+            prisma_client, target_user_id, server_id, use_writer=True, include_invalidated=True
+        )
         if cred_to_delete is not None:
-            try:
-                await delete_user_credential(prisma_client, target_user_id, server_id)
-            except RecordNotFoundError:
-                pass  # Already gone — treat as a successful delete
+            delete_result: Final = await delete_user_oauth_credential_if_grant_matches(
+                prisma_client,
+                target_user_id,
+                server_id,
+                grant_generation=cred_to_delete.get("grant_id") or cred_to_delete.get("connected_at"),
+            )
+            if delete_result == "changed":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"error": "oauth_credential_changed"},
+                )
             from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415
                 global_mcp_server_manager,
             )
@@ -2831,6 +2866,7 @@ if MCP_AVAILABLE:
         response_model=MCPOAuthUserCredentialStatus,
     )
     @management_endpoint_wrapper
+    @public_catalog_operation
     async def get_mcp_oauth_user_credential_status(
         server_id: str,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -2844,7 +2880,8 @@ if MCP_AVAILABLE:
                 detail={"error": "User ID not found in token"},
             )
         cred: Final = await get_user_oauth_credential(prisma_client, user_id, server_id)
-        if cred is None:
+        server: Final = global_mcp_server_manager.get_registry().get(server_id)
+        if cred is None or (server is not None and not await credential_satisfies_binding(user_id, server, cred)):
             return MCPOAuthUserCredentialStatus(server_id=server_id, has_credential=False, is_expired=False)
         expires_at: Final[str | None] = cred.get("expires_at")
         is_expired = False
@@ -2959,9 +2996,11 @@ if MCP_AVAILABLE:
 
     @catalog_operation(lambda: global_mcp_server_manager)
     async def _authorize_and_fetch_mcp_server(
-        prisma_client,
+        prisma_client: "PrismaClient",
         user_api_key_dict: UserAPIKeyAuth,
         server_id: str,
+        *,
+        use_writer: bool = False,
     ) -> LiteLLM_MCPServerTable:
         """Resolve the MCP server a caller may manage their own per-user state for.
 
@@ -2974,7 +3013,7 @@ if MCP_AVAILABLE:
         """
         catalog: Final[TargetCatalog] = MCPServerTargetCatalog(
             manager=global_mcp_server_manager,
-            db_lookup=lambda sid: get_mcp_server(prisma_client, sid),
+            db_lookup=lambda sid: get_mcp_server(prisma_client, sid, use_writer=use_writer),
         )
         authorized: Final = await catalog.resolve(
             server_id,
@@ -3034,10 +3073,12 @@ if MCP_AVAILABLE:
             if not is_set:
                 missing_count += 1
             required.append(
-                MCPUserEnvVarSpec(
-                    name=name,
-                    description=spec.get("description"),
-                    is_set=is_set,
+                MCPUserEnvVarSpec.model_validate(
+                    {
+                        "name": name,
+                        "description": spec.get("description"),
+                        "is_set": is_set,
+                    }
                 )
             )
 
@@ -3243,6 +3284,16 @@ if MCP_AVAILABLE:
                 },
             )
 
+        from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+        if payload.server_id == ARTIFACTS_MCP_ID:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "The built-in artifacts MCP server cannot be edited. Set general_settings.artifacts_enabled to false to disable it."
+                },
+            )
+
         # Snapshot stored configuration for protocol validation and mint-relevant changes below.
         # Protocol or transport edits require this read; other edits may continue on read failure
         # while skipping the best-effort stale-token purge.
@@ -3309,8 +3360,8 @@ if MCP_AVAILABLE:
             fields_set=payload_fields_set,
         )
 
-        if isinstance(mcp_server_record_updated, McpIdentifierConflict):
-            raise_mcp_identifier_conflict(mcp_server_record_updated)
+        if isinstance(mcp_server_record_updated, McpServerWriteFailure):
+            raise_mcp_write_failure(mcp_server_record_updated)
 
         if mcp_server_record_updated is None:
             raise HTTPException(

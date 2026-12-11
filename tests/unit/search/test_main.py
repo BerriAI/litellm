@@ -8,9 +8,9 @@ import pytest
 import respx
 
 import litellm
+from litellm.cost.search.calculator import search_provider_cost_per_query
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.search.cost_calculator import search_provider_cost_per_query
 
 EXA_SEARCH_URL: Final = "https://api.exa.ai/search"
 TAVILY_SEARCH_URL: Final = "https://api.tavily.com/search"
@@ -53,6 +53,19 @@ def _proxy_style_logging_obj() -> Logging:
         start_time=datetime.datetime.now(),
         litellm_call_id="search-tool-price",
         function_id="f",
+    )
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+def test_webiq_search_reports_the_catalog_query_cost(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://api.microsoft.ai/v3/search/web").respond(
+        json={"webResults": [{"title": "A source", "url": "https://example.com", "content": "A passage"}]}
+    )
+    response: Final = litellm.search(query="litellm release notes", search_provider="webiq", api_key="test-webiq-key")
+
+    assert response._hidden_params["response_cost"] > 0
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        litellm.model_cost["webiq/search"]["input_cost_per_query"]
     )
 
 
@@ -159,6 +172,63 @@ def test_search_cost_is_the_price_entry_of_the_requested_mode(
 
 
 @pytest.mark.usefixtures("_search_mode_prices")
+@pytest.mark.parametrize(
+    ("requested_depth", "reported_parameters", "priced_model"),
+    (
+        (None, {"search_depth": "advanced"}, "tavily/search-advanced"),
+        (None, {"search_depth": "basic"}, "tavily/search"),
+        (None, None, "tavily/search"),
+        (None, {"search_depth": ["advanced"]}, "tavily/search"),
+        ("basic", {"search_depth": "advanced"}, "tavily/search"),
+    ),
+)
+def test_tavily_search_bills_the_depth_selected_upstream_when_not_explicit(
+    respx_mock: respx.MockRouter,
+    requested_depth: str | None,
+    reported_parameters: Mapping[str, str | list[str]] | None,
+    priced_model: str,
+) -> None:
+    route: Final = respx_mock.post(TAVILY_SEARCH_URL).respond(
+        json={"results": [], "auto_parameters": reported_parameters},
+    )
+    depth: Final = {} if requested_depth is None else {"search_depth": requested_depth}
+
+    response: Final = litellm.search(
+        query="Compare battery storage technologies",
+        search_provider="tavily",
+        api_key="test-tavily-key",
+        auto_parameters=True,
+        **depth,
+    )
+
+    assert len(route.calls) == 1
+    assert json.loads(route.calls.last.request.content) == {
+        "query": "Compare battery storage technologies",
+        "auto_parameters": True,
+        **depth,
+    }
+    assert response.hidden_params["response_cost"] == pytest.approx(SEARCH_MODE_PRICES[priced_model])
+
+
+@pytest.mark.usefixtures("_search_mode_prices")
+def test_tavily_search_keeps_the_fixed_tool_price_when_depth_is_selected_upstream(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(TAVILY_SEARCH_URL).respond(json={"results": [], "auto_parameters": {"search_depth": "advanced"}})
+    configured_price: Final = 0.03
+
+    response: Final = litellm.search(
+        query="Compare battery storage technologies",
+        search_provider="tavily",
+        api_key="test-tavily-key",
+        auto_parameters=True,
+        input_cost_per_query=configured_price,
+    )
+
+    assert response.hidden_params["response_cost"] == pytest.approx(configured_price)
+
+
+@pytest.mark.usefixtures("_search_mode_prices")
 def test_a_registered_search_model_keeps_its_own_price_for_an_advanced_search() -> None:
     cost: Final = search_provider_cost_per_query(
         model="tavily/negotiated-search", custom_llm_provider="tavily", optional_params={"search_depth": "advanced"}
@@ -179,6 +249,7 @@ MODE_CASES: Final = (
     pytest.param("tavily", "tavily/search", {"search_depth": "advanced"}, id="tavily"),
     pytest.param("tavily", "tavily/tavily/search", {"search_depth": "advanced"}, id="tavily-sdk-spelling"),
     pytest.param("linkup", "linkup/search", {"depth": "deep"}, id="linkup"),
+    pytest.param("seltz", "seltz/search", {"tier": "base"}, id="seltz"),
 )
 
 
@@ -255,6 +326,61 @@ def test_a_runtime_price_on_the_mode_entry_wins_over_a_runtime_price_on_the_gene
     assert cost == pytest.approx((0.011, 0.0))
 
 
+@pytest.mark.usefixtures("_loaded_catalog_prices")
+@pytest.mark.parametrize("tier", ["base", "BASE", " Base "])
+def test_seltz_tier_spelling_uses_the_base_catalog_price(tier: str) -> None:
+    cost: Final = search_provider_cost_per_query(
+        model="seltz/search", custom_llm_provider="seltz", optional_params={"tier": tier}
+    )
+    base_price: Final = GetModelCostMap.loaded_model_cost_map()["seltz/search-base"]["input_cost_per_query"]
+    assert cost == pytest.approx((base_price, 0.0))
+
+
+@pytest.mark.usefixtures("_loaded_catalog_prices")
+@pytest.mark.parametrize(
+    ("optional_params", "entry"),
+    [
+        (None, "seltz/search"),
+        ({}, "seltz/search"),
+        ({"tier": "pro"}, "seltz/search-pro"),
+        ({"tier": "turbo"}, "seltz/search"),
+    ],
+)
+def test_seltz_omitted_or_unknown_tier_keeps_the_default_catalog_price(
+    optional_params: Mapping[str, object] | None, entry: str
+) -> None:
+    cost: Final = search_provider_cost_per_query(
+        model="seltz/search", custom_llm_provider="seltz", optional_params=optional_params
+    )
+    price: Final = GetModelCostMap.loaded_model_cost_map()[entry]["input_cost_per_query"]
+    assert cost == pytest.approx((price, 0.0))
+
+
+def test_seltz_catalog_records_the_published_tier_prices() -> None:
+    catalog: Final = GetModelCostMap.load_local_model_cost_map()
+    # https://docs.seltz.ai/pricing read 2026-11-19. Pro is $5 per 1,000 searches and the default tier.
+    # Base is $3 per 1,000 searches.
+    assert catalog["seltz/search"]["input_cost_per_query"] == pytest.approx(0.005)
+    assert catalog["seltz/search-pro"]["input_cost_per_query"] == pytest.approx(0.005)
+    assert catalog["seltz/search-base"]["input_cost_per_query"] == pytest.approx(0.003)
+    assert catalog["seltz/search"]["litellm_provider"] == "seltz"
+    assert catalog["seltz/search"]["source"] == "https://docs.seltz.ai/pricing"
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+def test_sync_seltz_base_search_reports_the_base_price_and_sends_the_tier_as_written(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://api.seltz.ai/v1/search").respond(json={"documents": []})
+    response: Final = litellm.search(
+        query="litellm release notes", search_provider="seltz", api_key="test-seltz-key", tier=" Base "
+    )
+    assert json.loads(respx_mock.calls.last.request.content)["tier"] == " Base "
+    assert response.hidden_params["response_cost"] == pytest.approx(
+        litellm.model_cost["seltz/search-base"]["input_cost_per_query"]
+    )
+
+
 @pytest.mark.usefixtures("_search_mode_prices")
 def test_sync_tavily_advanced_search_reports_the_advanced_price(respx_mock: respx.MockRouter) -> None:
     respx_mock.post(TAVILY_SEARCH_URL).respond(json={"results": [{"title": "t", "url": "https://example.com"}]})
@@ -279,3 +405,11 @@ async def test_async_linkup_deep_search_reports_the_deep_price(
     )
     assert json.loads(respx_mock.calls.last.request.content)["depth"] == "deep"
     assert response.hidden_params["response_cost"] == pytest.approx(0.011)
+
+
+def test_search_tool_name_is_not_sent_to_a_provider_api(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(TAVILY_SEARCH_URL).respond(json={"results": []})
+
+    litellm.search(query="q", search_provider="tavily", api_key="test-tavily-key", search_tool_name="web-search")
+
+    assert "search_tool_name" not in json.loads(route.calls.last.request.content)

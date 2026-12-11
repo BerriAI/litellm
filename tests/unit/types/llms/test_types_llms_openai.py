@@ -16,8 +16,10 @@ from litellm.types.llms.openai import (
     OpenAIChatCompletionLogprobsContent,
     OpenAIModerationResponse,
     OpenAIVideoObject,
+    OutputTextDeltaEvent,
     ResponseCompletedEvent,
     ResponsesAPIResponse,
+    ResponsesAPIStreamEvents,
 )
 
 
@@ -607,6 +609,23 @@ def test_openai_file_object_accepts_pending_status():
     assert file_obj.status == "pending"
 
 
+@pytest.mark.parametrize("object_type", ({}, {"object": None}), ids=["missing", "null"])
+def test_openai_file_object_without_an_object_type_validates_as_a_file(object_type: dict[str, None]) -> None:
+    from litellm.types.llms.openai import OpenAIFileObject
+
+    server_file: Final = {
+        "id": "file-b73f4c",
+        "bytes": 156,
+        "created_at": 1793238707,
+        "filename": "batch_requests.jsonl",
+        "purpose": "batch",
+    }
+
+    file_obj: Final = OpenAIFileObject.model_validate({**server_file, **object_type})
+
+    assert file_obj.model_dump(exclude_none=True) == {**server_file, "object": "file"}
+
+
 class TestOpenAIFileObjectBatchGuardrailSerialization:
     """The proxy-only `litellm_batch_guardrail` key must reach the wire only when something set it."""
 
@@ -799,3 +818,89 @@ def test_rebuilding_a_dumped_responses_answer_keeps_the_tool_search_call_keys(ex
     rebuilt: Final = ResponsesAPIResponse(**answer.model_dump())
 
     assert rebuilt.model_dump()["output"] == [search_call]
+
+
+def _text_delta() -> OutputTextDeltaEvent:
+    return OutputTextDeltaEvent(
+        type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA, item_id="msg_1", output_index=0, content_index=0, delta="hi"
+    )
+
+
+def test_stream_event_dict_reads_see_a_field_set_after_construction():
+    event: Final = _text_delta().model_copy(update={"sequence_number": 3})
+
+    assert event["sequence_number"] == 3
+    assert event.get("sequence_number") == 3
+    assert "sequence_number" in event
+    assert dict(event.items())["sequence_number"] == 3
+    assert event["delta"] == "hi"
+
+
+def test_stream_event_dict_reads_see_an_undeclared_field_named_keys():
+    assert _text_delta().model_copy(update={"keys": "value"})["keys"] == "value"
+
+
+def test_stream_event_dict_reads_still_miss_absent_keys():
+    event: Final = _text_delta()
+
+    assert event.get("sequence_number", "fallback") == "fallback"
+    assert "sequence_number" not in event
+    with pytest.raises(KeyError):
+        event["sequence_number"]
+
+
+@pytest.mark.parametrize(
+    ("name", "module_name", "attribute"),
+    (
+        ("AssistantEventHandler", "openai.lib.streaming._assistants", "AssistantEventHandler"),
+        ("AssistantStreamManager", "openai.lib.streaming._assistants", "AssistantStreamManager"),
+        ("AsyncAssistantEventHandler", "openai.lib.streaming._assistants", "AsyncAssistantEventHandler"),
+        ("AsyncAssistantStreamManager", "openai.lib.streaming._assistants", "AsyncAssistantStreamManager"),
+        ("Assistant", "openai.types.beta.assistant", "Assistant"),
+        ("AssistantToolParam", "openai.types.beta.assistant_tool_param", "AssistantToolParam"),
+        ("OpenAICreateThreadParamsMessage", "openai.types.beta.thread_create_params", "Message"),
+        ("OpenAIMessage", "openai.types.beta.threads.message", "Message"),
+        ("MessageContent", "openai.types.beta.threads.message_content", "MessageContent"),
+        ("Run", "openai.types.beta.threads.run", "Run"),
+    ),
+)
+def test_assistants_sdk_types_stay_importable_from_openai_types(name: str, module_name: str, attribute: str) -> None:
+    from importlib import import_module
+
+    from litellm.types.llms import openai as openai_types
+
+    assert getattr(openai_types, name) is getattr(import_module(module_name), attribute)
+
+
+def test_unknown_openai_types_attribute_raises_attribute_error() -> None:
+    from litellm.types.llms import openai as openai_types
+
+    with pytest.raises(AttributeError, match="not_an_openai_type"):
+        getattr(openai_types, "not_an_openai_type")
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    (
+        "litellm",
+        "litellm.assistants.main",
+        "litellm.assistants.utils",
+        "litellm.llms.azure.assistants",
+        "litellm.llms.azure.files.handler",
+        "litellm.llms.azure.responses.transformation",
+        "litellm.llms.openai.openai",
+        "litellm.llms.openai.responses.transformation",
+    ),
+)
+def test_assistants_sdk_types_stay_importable_from_modules_that_re_exported_them(module_name: str) -> None:
+    from importlib import import_module
+
+    from openai.types.beta.assistant import Assistant
+    from openai.types.beta.threads.message import Message
+    from openai.types.beta.threads.run import Run
+
+    module = import_module(module_name)
+
+    assert module.Assistant is Assistant
+    assert module.OpenAIMessage is Message
+    assert module.Run is Run
