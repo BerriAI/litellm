@@ -19,11 +19,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
 )
-from litellm.secret_managers.secret_manager_handler import (
-    SecretNotFoundError,
-    async_get_secret_from_manager,
-    get_secret_from_manager,
-)
+from litellm.secret_managers.secret_manager_handler import async_get_secret_from_manager, get_secret_from_manager
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.secret_managers.main import KeyManagementSettings
 
@@ -188,66 +184,23 @@ def _resolve_secret_manager_request(
     return client, base_manager, key_management_settings
 
 
-@dataclass(frozen=True)
-class SecretLookupResult:
-    """Outcome of resolving a secret from the configured secret manager with env fallback."""
-
-    value: str | None
-    lookup_failed: bool = False
-
-
-def _handle_manager_lookup_error(
-    secret_name: str,
-    exc: Exception,
-    fallback_env: Mapping[str, str],
-) -> SecretLookupResult:
-    verbose_logger.error(
-        "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
-        secret_name,
-        exc,
-        traceback.format_exc(),
-    )
-    fallback_value: Final = fallback_env.get(secret_name)
-    if fallback_value:
-        return SecretLookupResult(value=fallback_value, lookup_failed=False)
-    return SecretLookupResult(value=fallback_value, lookup_failed=not isinstance(exc, SecretNotFoundError))
-
-
-def _read_secret_from_manager(
-    secret_name: str,
-    fallback_env: Mapping[str, str],
-) -> SecretLookupResult:
+def _read_secret_from_manager(secret_name: str, fallback_env: Mapping[str, str]) -> str | None:
     try:
         client, key_manager, key_management_settings = _resolve_secret_manager_request(secret_name)
-        secret: Final = get_secret_from_manager(
+        return get_secret_from_manager(
             client=client,
             key_manager=key_manager,
             secret_name=secret_name,
             key_management_settings=key_management_settings,
         )
-        return SecretLookupResult(value=secret, lookup_failed=False)
     except Exception as e:
-        return _handle_manager_lookup_error(secret_name, e, fallback_env)
-
-
-def resolve_secret_str_with_env_fallback(
-    secret_name: str,
-    env: Mapping[str, str] | None = None,
-) -> SecretLookupResult:
-    """Resolve a string secret from the configured secret manager first, then ``env``.
-
-    Returns a ``SecretLookupResult`` so callers that must fail closed (such as auth
-    gates) can distinguish a transient manager lookup failure from an unconfigured secret.
-    """
-    env_key: Final = secret_name.removeprefix("os.environ/")
-    env_map: Final = os.environ if env is None else env
-    if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
-        outcome: Final = _read_secret_from_manager(secret_name=env_key, fallback_env=env_map)
-        if isinstance(outcome.value, str) and outcome.value:
-            return SecretLookupResult(value=outcome.value, lookup_failed=False)
-        if outcome.lookup_failed:
-            return SecretLookupResult(value=env_map.get(env_key), lookup_failed=True)
-    return SecretLookupResult(value=env_map.get(env_key), lookup_failed=False)
+        verbose_logger.error(
+            "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
+            secret_name,
+            e,
+            traceback.format_exc(),
+        )
+        return fallback_env.get(secret_name)
 
 
 def get_secret_str_with_env_fallback(
@@ -260,40 +213,32 @@ def get_secret_str_with_env_fallback(
     returning ``None`` on a missing secret) or a manager lookup error falls back to ``env``
     without mutating ``os.environ``.
     """
-    return resolve_secret_str_with_env_fallback(secret_name=secret_name, env=env).value
+    env_key: Final = secret_name.removeprefix("os.environ/")
+    env_map: Final = os.environ if env is None else env
+    if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
+        secret: Final = _read_secret_from_manager(secret_name=env_key, fallback_env=env_map)
+        if isinstance(secret, str) and secret:
+            return secret
+    return env_map.get(env_key)
 
 
-async def _async_read_secret_from_manager(
-    secret_name: str,
-    fallback_env: Mapping[str, str],
-) -> SecretLookupResult:
+async def _async_read_secret_from_manager(secret_name: str, fallback_env: Mapping[str, str]) -> str | None:
     try:
         client, key_manager, key_management_settings = _resolve_secret_manager_request(secret_name)
-        secret: Final = await async_get_secret_from_manager(
+        return await async_get_secret_from_manager(
             client=client,
             key_manager=key_manager,
             secret_name=secret_name,
             key_management_settings=key_management_settings,
         )
-        return SecretLookupResult(value=secret, lookup_failed=False)
     except Exception as e:  # noqa: BLE001  # mirrors _read_secret_from_manager fallback on any manager failure
-        return _handle_manager_lookup_error(secret_name, e, fallback_env)
-
-
-async def async_resolve_secret_str_with_env_fallback(
-    secret_name: str,
-    env: Mapping[str, str] | None = None,
-) -> SecretLookupResult:
-    """Async counterpart to ``resolve_secret_str_with_env_fallback``."""
-    env_key: Final = secret_name.removeprefix("os.environ/")
-    env_map: Final = os.environ if env is None else env
-    if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
-        outcome: Final = await _async_read_secret_from_manager(secret_name=env_key, fallback_env=env_map)
-        if isinstance(outcome.value, str) and outcome.value:
-            return SecretLookupResult(value=outcome.value, lookup_failed=False)
-        if outcome.lookup_failed:
-            return SecretLookupResult(value=env_map.get(env_key), lookup_failed=True)
-    return SecretLookupResult(value=env_map.get(env_key), lookup_failed=False)
+        verbose_logger.error(
+            "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
+            secret_name,
+            e,
+            traceback.format_exc(),
+        )
+        return fallback_env.get(secret_name)
 
 
 async def async_get_secret_str_with_env_fallback(
@@ -301,8 +246,13 @@ async def async_get_secret_str_with_env_fallback(
     env: Mapping[str, str] | None = None,
 ) -> str | None:
     """Async counterpart to ``get_secret_str_with_env_fallback`` using async secret manager reads."""
-    outcome: Final = await async_resolve_secret_str_with_env_fallback(secret_name=secret_name, env=env)
-    return outcome.value
+    env_key: Final = secret_name.removeprefix("os.environ/")
+    env_map: Final = os.environ if env is None else env
+    if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
+        secret: Final = await _async_read_secret_from_manager(secret_name=env_key, fallback_env=env_map)
+        if isinstance(secret, str) and secret:
+            return secret
+    return env_map.get(env_key)
 
 
 LOCAL_OIDC_SECRET_PREFIXES: Final = ("oidc/file/", "oidc/env/")
@@ -596,7 +546,7 @@ def get_secret(
 
     try:
         if _should_read_secret_from_secret_manager() and litellm.secret_manager_client is not None:
-            secret = _read_secret_from_manager(secret_name=secret_name, fallback_env=os.environ).value
+            secret = _read_secret_from_manager(secret_name=secret_name, fallback_env=os.environ)
             try:
                 if isinstance(secret, str):
                     secret_value_as_bool = _PARSED_LITERAL.validate_python(ast.literal_eval(secret))
