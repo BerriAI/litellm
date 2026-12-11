@@ -114,21 +114,6 @@ def get_secret_from_manager(
         ValueError: If the secret cannot be retrieved or required parameters are missing
         Exception: For other errors during secret retrieval
     """
-    with _SYNC_SECRET_MANAGER_LOCK:
-        return _get_secret_from_manager_unlocked(
-            client=client,
-            key_manager=key_manager,
-            secret_name=secret_name,
-            key_management_settings=key_management_settings,
-        )
-
-
-def _get_secret_from_manager_unlocked(
-    client: object,
-    key_manager: str,
-    secret_name: str,
-    key_management_settings: KeyManagementSettings | None = None,
-) -> str | None:
     secret = None
     client_object: Final = client
 
@@ -215,7 +200,8 @@ def _get_secret_from_manager_unlocked(
     elif key_manager == KeyManagementSystem.HASHICORP_VAULT.value:
         try:
             hashicorp_client: Final = require_attributes(client, _SyncSecretReader, "sync_read_secret")
-            secret = hashicorp_client.sync_read_secret(secret_name=secret_name)
+            with _SYNC_SECRET_MANAGER_LOCK:
+                secret = hashicorp_client.sync_read_secret(secret_name=secret_name)
             if secret is None:
                 raise ValueError(f"No secret found in Hashicorp Secret Manager for {secret_name}")
         except Exception as e:
@@ -225,7 +211,8 @@ def _get_secret_from_manager_unlocked(
     elif key_manager == KeyManagementSystem.CYBERARK.value:
         try:
             cyberark_client: Final = require_attributes(client, _SyncSecretReader, "sync_read_secret")
-            secret = cyberark_client.sync_read_secret(secret_name=secret_name)
+            with _SYNC_SECRET_MANAGER_LOCK:
+                secret = cyberark_client.sync_read_secret(secret_name=secret_name)
             if secret is None:
                 raise ValueError(f"No secret found in CyberArk Secret Manager for {secret_name}")
         except Exception as e:
