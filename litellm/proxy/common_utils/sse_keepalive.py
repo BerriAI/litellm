@@ -1,10 +1,11 @@
 import asyncio
 import contextlib
 import math
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from typing import Final
 
 import anyio
+from fastapi import HTTPException
 
 from litellm.constants import STREAM_SSE_KEEPALIVE_PING_CHUNK
 
@@ -46,6 +47,7 @@ def wrap_sse_stream_with_keepalive_pings(
     stream: AsyncGenerator[str, None],
     ping_interval_seconds: float | str | None,
     ping_chunk: str = ANTHROPIC_PING_SSE_CHUNK,
+    refusal_frame_after_start: Callable[[HTTPException], str] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Fill idle gaps in an SSE stream, including the one before its first chunk.
 
@@ -57,25 +59,39 @@ def wrap_sse_stream_with_keepalive_pings(
     interval: Final = coerce_keepalive_interval(ping_interval_seconds)
     if interval is None:
         return stream
-    return _keepalive_ping_stream(stream=stream, ping_interval_seconds=interval, ping_chunk=ping_chunk)
+    return _keepalive_ping_stream(
+        stream=stream,
+        ping_interval_seconds=interval,
+        ping_chunk=ping_chunk,
+        refusal_frame_after_start=refusal_frame_after_start,
+    )
 
 
 async def _keepalive_ping_stream(
     stream: AsyncGenerator[str, None],
     ping_interval_seconds: float,
     ping_chunk: str,
+    refusal_frame_after_start: Callable[[HTTPException], str] | None,
 ) -> AsyncGenerator[str, None]:
     pending = asyncio.ensure_future(stream.__anext__())
+    started = False  # rebind-ok: flips once the first frame has sent the response status
     try:
         while True:
             await asyncio.wait({pending}, timeout=ping_interval_seconds)
             if not pending.done():
+                started = True
                 yield ping_chunk
                 continue
             try:
                 yield pending.result()
             except StopAsyncIteration:
                 return
+            except HTTPException as refusal:
+                if not started or refusal_frame_after_start is None:
+                    raise
+                yield refusal_frame_after_start(refusal)
+                return
+            started = True
             pending = asyncio.ensure_future(stream.__anext__())
     finally:
         pending.cancel()
