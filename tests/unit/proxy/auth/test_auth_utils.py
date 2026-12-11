@@ -5747,6 +5747,49 @@ class TestIsSsoProviderFullyConfigured:
         monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
         assert is_sso_provider_fully_configured() is False
 
+    @pytest.mark.asyncio
+    async def test_microsoft_ready_fails_closed_on_secret_manager_lookup_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.proxy.auth.auth_utils import (
+            async_is_sso_provider_fully_configured,
+            is_sso_provider_fully_configured,
+        )
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+        class _OutageSecretManager(CustomSecretManager):
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
+                raise RuntimeError("secret manager timeout")
+
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
+                raise RuntimeError("secret manager timeout")
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-client")
+        monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
+        monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+        monkeypatch.setattr(litellm, "secret_manager_client", _OutageSecretManager())
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(
+            litellm,
+            "_key_management_settings",
+            KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+        )
+
+        assert is_sso_provider_fully_configured() is True
+        assert await async_is_sso_provider_fully_configured() is True
+
 
 class TestIsRequestBodySafeBlocksAwsIdentitySelectors:
     """A caller must not be able to redirect Bedrock signing to another identity

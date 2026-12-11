@@ -54,6 +54,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
 )
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
 from litellm.secret_managers.main import (
+    SecretManagerLookupError,
     async_get_secret_str_with_env_fallback,
     get_secret_str_with_env_fallback,
 )
@@ -2408,17 +2409,23 @@ def _is_google_ready() -> bool:
 
 
 def _is_microsoft_ready() -> bool:
-    return (
-        bool(os.getenv("MICROSOFT_CLIENT_ID"))
-        and bool(get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"))
-        and bool(os.getenv("MICROSOFT_TENANT"))
-    )
+    if not (bool(os.getenv("MICROSOFT_CLIENT_ID")) and bool(os.getenv("MICROSOFT_TENANT"))):
+        return False
+    try:
+        return bool(get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", raise_on_manager_error=True))
+    except SecretManagerLookupError:
+        return True
 
 
 async def _async_is_microsoft_ready() -> bool:
     if not (bool(os.getenv("MICROSOFT_CLIENT_ID")) and bool(os.getenv("MICROSOFT_TENANT"))):
         return False
-    return bool(await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"))
+    try:
+        return bool(
+            await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", raise_on_manager_error=True)
+        )
+    except SecretManagerLookupError:
+        return True
 
 
 def _is_generic_oauth_ready() -> bool:
