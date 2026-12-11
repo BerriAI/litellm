@@ -1,6 +1,8 @@
+import { budgetWindowFields } from "@/components/key_team_helpers/budgetWindowFields";
 import { z } from "zod";
 
 const createUserFields = {
+  budget_limits: budgetWindowFields.optional(),
   supply_user_id: z.boolean(),
   user_id: z.string().optional(),
   user_email: z.string().optional(),

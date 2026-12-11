@@ -96,6 +96,21 @@ describe("Teams creation integration", () => {
     expect(payload.metadata.store_prompts_in_spend_logs).toBe(false);
   });
 
+  it("creates a team with a daily budget window", async () => {
+    renderWithProviders(<Teams accessToken="session" userID="admin" userRole="Admin" />);
+    fireEvent.click(screen.getAllByRole("button", { name: /create team/i })[0]);
+    fireEvent.change(await screen.findByLabelText(/team name/i), { target: { value: "Capped team" } });
+    fireEvent.click(screen.getByRole("button", { name: /add budget window/i }));
+    fireEvent.change(screen.getByPlaceholderText("Max Budget"), { target: { value: "4" } });
+    fireEvent.click(screen.getAllByRole("button", { name: /create team/i }).at(-1)!);
+    await waitFor(() => {
+      const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes("/team/new"));
+      expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({
+        budget_limits: [{ budget_duration: "24h", max_budget: 4 }],
+      });
+    });
+  });
+
   it("sends a configured default member per-model budget", async () => {
     const user = userEvent.setup({ delay: null });
     renderWithProviders(<Teams accessToken="sk-session-test" userID="test-admin" userRole="Admin" premiumUser />);
