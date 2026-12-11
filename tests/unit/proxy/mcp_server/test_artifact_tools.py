@@ -849,7 +849,8 @@ async def test_sharing_with_a_directory_restricted_key_requires_a_unique_exact_r
         refused = await _share(key, artifact_id, add_users=[name])
         assert (refused.is_error, _text(refused)) == (
             True,
-            f"Nothing was changed. '{name}' requires an exact email address or user ID.",
+            f"Nothing was changed. '{name}' requires an exact email address or user ID. "
+            "If the email does not identify one person, use the user ID.",
         )
     assert _invited(prisma, artifact_id) == []
 

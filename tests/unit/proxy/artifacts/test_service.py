@@ -1911,6 +1911,30 @@ async def test_an_audience_sent_back_unchanged_does_not_undo_a_narrowing_that_la
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["owner moves", "admin tightens sharing"])
+async def test_explore_rechecks_an_owned_artifact_after_selecting_the_page(monkeypatch, change):
+    prisma = fake_prisma(team_organizations={"team-b": "restricted-org"})
+    page = await _publish(prisma, OWNER_WITHOUT_A_TEAM, visibility="everyone")
+    await limits.set_limit(prisma, "organization", "restricted-org", "users", "root")
+    table = prisma.db.litellm_artifacttable
+    select = table.find_many
+
+    async def select_then_change_scope(**kwargs):
+        selected = await select(**kwargs)
+        if change == "owner moves":
+            prisma.users[OWNER.user_id]["orgs"] = ["restricted-org"]
+        else:
+            await limits.set_limit(prisma, "artifact", page.artifact_id, "users", "root")
+        return selected
+
+    monkeypatch.setattr(table, "find_many", select_then_change_scope)
+    listed = await service.list_visible(prisma, OWNER_WITHOUT_A_TEAM, OPEN, scope="explore")
+
+    assert listed.artifacts == ()
+    assert await _page(prisma, OWNER_WITHOUT_A_TEAM, page.artifact_id) is not None
+
+
+@pytest.mark.asyncio
 async def test_hidden_title_matches_leave_every_visible_search_page_unchanged(monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
     prisma = fake_prisma()

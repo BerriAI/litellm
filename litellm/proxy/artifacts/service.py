@@ -201,7 +201,7 @@ class OpenedArtifact(Artifact):
 
 
 class ArtifactPage(BaseModel):
-    """``next_offset`` counts visible artifacts and is None after the last page."""
+    """``next_offset`` advances through the rows visible at selection time and is None after the last page."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -284,11 +284,7 @@ async def sharing_for(prisma_client: "PrismaClient", settings: ArtifactSettings)
 
 
 async def _within_limits(
-    prisma_client: "PrismaClient",
-    gateway: Sharing,
-    pages: Sequence[tuple[str | None, str, str | None]],
-    *,
-    stored: Sequence[limits.StoredLimit] | None = None,
+    prisma_client: "PrismaClient", gateway: Sharing, pages: Sequence[tuple[str | None, str, str | None]]
 ) -> tuple[Sharing, ...]:
     """What may be shared for each page, given as its artifact id (None for one not published yet), its owner
     and its team: the gateway's settings with the limit that applies to that page."""
@@ -301,9 +297,10 @@ async def _within_limits(
         Scope(user_id, team_id, organizations[(user_id, team_id)], artifact_id)
         for artifact_id, user_id, team_id in pages
     )
-    rules: Final = await limits.stored_limits(prisma_client) if stored is None else stored
+    stored: Final = await limits.stored_limits(prisma_client)
     return tuple(
-        replace(gateway, limit=limits.limit_of(scope, rules), organization_id=scope.organization_id) for scope in scopes
+        replace(gateway, limit=limits.limit_of(scope, stored), organization_id=scope.organization_id)
+        for scope in scopes
     )
 
 
@@ -371,10 +368,15 @@ def can_view(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | None, 
 @dataclass(frozen=True, slots=True)
 class _ListPolicy:
     where: Mapping[str, object]
+    admits: Callable[["prisma_models.LiteLLM_ArtifactTable", Viewer, Sharing], bool] = can_view
     page_size: int = field(default_factory=lambda: MAX_LISTED_ARTIFACTS)
     sort_field: Literal["updated_at", "created_at"] = "updated_at"
     include_team: bool = True
     enabled: bool = True
+
+
+def _in_library(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer, sharing: Sharing) -> bool:
+    return row.user_id == viewer.user_id or _shared_via(row, viewer, sharing) is not None
 
 
 def _listed_for(
@@ -393,12 +395,13 @@ def _listed_for(
     discoverable: Final = [invited, team, *([everyone] if sharing.everyone else [])]
     match scope:
         case "library":
-            return _ListPolicy({"OR": [own, invited, team]})
+            return _ListPolicy({"OR": [own, invited, team]}, admits=_in_library)
         case "shared":
-            return _ListPolicy({**others, "OR": [invited, team]})
+            return _ListPolicy({**others, "OR": [invited, team]}, admits=_in_library)
         case "explore":
             return _ListPolicy(
                 everyone,
+                admits=lambda row, _, sharing: _in_explore(row.visibility, sharing),
                 page_size=12,
                 sort_field="created_at",
                 include_team=False,
@@ -1003,8 +1006,9 @@ async def _page_of(
     viewer: Viewer,
     offset: int,
     gateway: Sharing | None,
-    stored: Sequence[limits.StoredLimit] | None = None,
 ) -> ArtifactPage:
+    """The query admits every artifact the viewer was given a way to open. With ``gateway``, the ones whose
+    limit no longer allows that way are then left out, by the same check that opening one goes through."""
     if not policy.enabled:
         return ArtifactPage(artifacts=(), has_more=False)
     size: Final = policy.page_size
@@ -1023,15 +1027,21 @@ async def _page_of(
             artifacts=tuple(_as_artifact(row, viewer) for row in read), has_more=has_more, next_offset=next_offset
         )
     sharings: Final = await _within_limits(
-        prisma_client, gateway, tuple((row.artifact_id, row.user_id, row.team_id) for row in read), stored=stored
+        prisma_client, gateway, tuple((row.artifact_id, row.user_id, row.team_id) for row in read)
     )
 
-    def listed(row: "prisma_models.LiteLLM_ArtifactTable", sharing: Sharing) -> Artifact:
+    def listed(row: "prisma_models.LiteLLM_ArtifactTable", sharing: Sharing) -> Artifact | None:
+        if not policy.admits(row, viewer, sharing):
+            return None
         via: Final = _shared_via(row, viewer, sharing) if row.user_id != viewer.user_id else None
         return _as_artifact(row, viewer, sharing, shared_via=via)
 
     return ArtifactPage(
-        artifacts=tuple(listed(row, sharing) for row, sharing in zip(read, sharings, strict=True)),
+        artifacts=tuple(
+            artifact
+            for row, sharing in zip(read, sharings, strict=True)
+            if (artifact := listed(row, sharing)) is not None
+        ),
         has_more=has_more,
         next_offset=next_offset,
     )
@@ -1073,7 +1083,7 @@ async def list_visible(
             else {}
         ),
     }
-    return await _page_of(prisma_client, replace(policy, where=where), viewer, offset, sharing, stored)
+    return await _page_of(prisma_client, replace(policy, where=where), viewer, offset, sharing)
 
 
 async def _visible_page(
@@ -1248,7 +1258,7 @@ async def prepare_sharing(
         await _in_directory(prisma_client, add, viewer, sharing, suggest_recipients=suggest_recipients)
         if add and invites_open
         else tuple(_among(name, before.shared_with) for name in add),
-        "requires an exact email address or user ID"
+        "requires an exact email address or user ID. If the email does not identify one person, use the user ID"
         if invites_open and not suggest_recipients
         else "matches nobody you can share with",
     )
