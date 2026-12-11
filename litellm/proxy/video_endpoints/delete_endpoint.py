@@ -2,9 +2,9 @@
 
 from typing import Final, cast
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Request, Response, status
 
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
@@ -13,6 +13,7 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_headers,
     get_custom_llm_provider_from_request_query,
 )
+from litellm.proxy.video_endpoints.ownership import verify_video_ownership, video_belongs_to_caller
 from litellm.proxy.video_endpoints.utils import (
     authorized_video_model,
     encode_video_id_in_response,
@@ -34,7 +35,9 @@ async def video_delete(
 
     Providers that cancel queued work upstream mark the task cancelled. Providers that only
     delete finished tasks remove the task record. A running task cannot be cancelled by
-    providers such as Volcengine, and their error status is returned to the caller.
+    providers such as Volcengine, and their error status is returned to the caller. A video id
+    without an ownership signature is deleted only when its spend log row names the caller's
+    key or team.
 
     Example:
     ```bash
@@ -45,6 +48,7 @@ async def video_delete(
     from litellm.proxy.proxy_server import (
         general_settings,  # pyright: ignore[reportUnknownVariableType]  # untyped proxy global
         llm_router,
+        prisma_client,
         proxy_config,
         proxy_logging_obj,
         select_data_generator,
@@ -62,19 +66,47 @@ async def video_delete(
     provider_from_id: Final = decoded.get("custom_llm_provider")
     model_id_from_decoded: Final = decoded.get("model_id")
 
-    custom_llm_provider: Final = (
+    requested_provider: Final = (
         get_custom_llm_provider_from_request_headers(request=request)
         or get_custom_llm_provider_from_request_query(request=request)
         or await get_custom_llm_provider_from_request_body(request=request)
-        or provider_from_id
-        or "openai"
     )
+    if provider_from_id is not None and requested_provider is not None and requested_provider != provider_from_id:
+        raise ProxyException(
+            message="custom_llm_provider does not match the provider encoded in the video id",
+            type="invalid_request_error",
+            param="custom_llm_provider",
+            code=status.HTTP_400_BAD_REQUEST,
+        )
+    custom_llm_provider: Final = provider_from_id or requested_provider or "openai"
     if custom_llm_provider:
         data["custom_llm_provider"] = custom_llm_provider
 
     resolved_model: Final = await authorized_video_model(decoded, llm_router, user_api_key_dict)
     if resolved_model:
         data["model"] = resolved_model
+
+    signed_owned: Final = verify_video_ownership(video_id, user_api_key_dict)
+    if signed_owned is False:
+        raise ProxyException(
+            message="This video belongs to a different key or team",
+            type="invalid_request_error",
+            param=None,
+            code=status.HTTP_403_FORBIDDEN,
+        )
+    if signed_owned is None:
+        owned: Final = await video_belongs_to_caller(
+            video_id=video_id,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+        )
+        if owned is not True:
+            raise ProxyException(
+                message="This video has no ownership record for this key or team",
+                type="invalid_request_error",
+                param=None,
+                code=status.HTTP_403_FORBIDDEN,
+            )
 
     processor: Final = ProxyBaseLLMRequestProcessing(data=data, served_model=decoded.get("served_model"))
     try:
@@ -109,6 +141,7 @@ async def video_delete(
             fallback_provider=custom_llm_provider,
             fallback_model_id=model_id_from_decoded,
             polled_video=decoded,
+            source_video_id=video_id,
         )
 
 

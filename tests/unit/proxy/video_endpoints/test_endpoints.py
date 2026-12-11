@@ -166,6 +166,7 @@ def harness():
             )
         )
         base_process.return_value = SENTINEL
+        stack.enter_context(patch("litellm.proxy.video_endpoints.ownership._signing_secret", return_value=None))
         stack.enter_context(
             patch.object(
                 ProxyBaseLLMRequestProcessing,

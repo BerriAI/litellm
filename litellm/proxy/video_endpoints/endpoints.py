@@ -21,6 +21,7 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
 )
 from litellm.proxy.image_endpoints.endpoints import batch_to_bytesio
 from litellm.proxy.video_endpoints.delete_endpoint import register_video_delete_route
+from litellm.proxy.video_endpoints.ownership import bind_video_id_to_caller
 from litellm.proxy.video_endpoints.utils import (
     VideoRequestRoute,
     authorized_video_model,
@@ -129,12 +130,13 @@ async def video_generation(
         )
     else:
         requested_model: Final = routable_model_name(requested.model, llm_router, requested.custom_llm_provider)
-        return encode_video_id_in_response(
+        encoded: Final = encode_video_id_in_response(
             response=generated,
             fallback_provider=requested.custom_llm_provider,
             fallback_model_id=requested_model,
             requested_model=fallback_requested_model(requested_model, generated, llm_router),
         )
+        return bind_video_id_to_caller(encoded, user_api_key_dict)
 
 
 @router.get(
@@ -323,6 +325,7 @@ async def video_status(
             fallback_provider=custom_llm_provider,
             fallback_model_id=model_id_from_decoded,
             polled_video=decoded,
+            source_video_id=video_id,
         )
 
 
@@ -525,13 +528,14 @@ async def video_remix(
             version=version,
         )
     else:
-        return encode_video_id_in_response(
+        encoded: Final = encode_video_id_in_response(
             response=remixed,
             fallback_provider=custom_llm_provider,
             fallback_model_id=model_id_from_decoded
             or routable_model_name(requested.model, llm_router, custom_llm_provider),
             requested_model=decoded.get("requested_model"),
         )
+        return bind_video_id_to_caller(encoded, user_api_key_dict)
 
 
 @router.post(
@@ -848,13 +852,14 @@ async def video_edit(
             version=version,
         )
     else:
-        return encode_video_id_in_response(
+        encoded: Final = encode_video_id_in_response(
             response=edited,
             fallback_provider=custom_llm_provider,
             fallback_model_id=model_id_from_decoded
             or routable_model_name(requested.model, llm_router, custom_llm_provider),
             requested_model=decoded.get("requested_model"),
         )
+        return bind_video_id_to_caller(encoded, user_api_key_dict)
 
 
 @router.post(
@@ -951,10 +956,11 @@ async def video_extension(
             version=version,
         )
     else:
-        return encode_video_id_in_response(
+        encoded: Final = encode_video_id_in_response(
             response=extended,
             fallback_provider=custom_llm_provider,
             fallback_model_id=model_id_from_decoded
             or routable_model_name(requested.model, llm_router, custom_llm_provider),
             requested_model=decoded.get("requested_model"),
         )
+        return bind_video_id_to_caller(encoded, user_api_key_dict)

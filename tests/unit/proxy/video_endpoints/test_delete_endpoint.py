@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.proxy import proxy_server, route_llm_request
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.utils import ProxyLogging
@@ -41,6 +41,7 @@ class Harness:
     handle_exc: AsyncMock
     router: MagicMock
     resolve_model: MagicMock
+    ownership: AsyncMock
 
     def processor(self, index: int = -1) -> ProxyBaseLLMRequestProcessing:
         return self.base_process.call_args_list[index].args[0]
@@ -74,7 +75,13 @@ def harness():
         stack.enter_context(
             patch.object(delete_endpoint, "get_custom_llm_provider_from_request_body", AsyncMock(return_value=None))
         )
+        ownership = stack.enter_context(
+            patch.object(delete_endpoint, "video_belongs_to_caller", AsyncMock(return_value=True))
+        )
+        stack.enter_context(patch("litellm.proxy.video_endpoints.ownership._signing_secret", return_value=None))
         stack.enter_context(patch.object(proxy_server, "llm_router", router))
+        stack.enter_context(patch.object(proxy_server, "prisma_client", None))
+        stack.enter_context(patch.object(proxy_server, "master_key", None))
         stack.enter_context(patch.object(proxy_server, "proxy_logging_obj", logging))
         stack.enter_context(patch.object(proxy_server, "general_settings", {}))
         stack.enter_context(patch.object(proxy_server, "proxy_config", MagicMock()))
@@ -91,6 +98,7 @@ def harness():
             handle_exc=handle_exc,
             router=router,
             resolve_model=resolve_model,
+            ownership=ownership,
         )
 
 
@@ -146,14 +154,68 @@ async def test_delete__plain_id_defaults_to_openai(harness: Harness):
 
 
 @pytest.mark.asyncio
-async def test_delete__provider_header_beats_the_provider_in_the_id(harness: Harness):
+async def test_delete__provider_override_that_conflicts_with_the_id_is_rejected(harness: Harness):
+    with pytest.raises(ProxyException) as raised:
+        await call_delete(harness, ENCODED_VIDEO_ID, headers={"custom-llm-provider": "azure"})
+
+    assert raised.value.code == "400"
+    assert raised.value.param == "custom_llm_provider"
+    harness.resolve_model.assert_not_called()
+    harness.base_process.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete__provider_override_matching_the_id_is_accepted(harness: Harness):
     harness.base_process.return_value = VideoObject(id="video_orig123", object="video", status="deleted")
 
-    await call_delete(harness, ENCODED_VIDEO_ID, headers={"custom-llm-provider": "azure"})
+    await call_delete(harness, ENCODED_VIDEO_ID, headers={"custom-llm-provider": "volcengine"})
 
     data: Final = harness.processor_data()
-    assert data["custom_llm_provider"] == "azure"
+    assert data["custom_llm_provider"] == "volcengine"
     assert data["model"] == "seedance-2.5"
+
+
+@pytest.mark.asyncio
+async def test_delete__plain_id_uses_the_requested_provider(harness: Harness):
+    harness.base_process.return_value = VideoObject(id="video_plain", object="video", status="deleted")
+
+    await call_delete(harness, "video_plain", headers={"custom-llm-provider": "azure"})
+
+    assert harness.processor_data()["custom_llm_provider"] == "azure"
+
+
+@pytest.mark.asyncio
+async def test_delete__video_owned_by_another_key_or_team_is_rejected(harness: Harness):
+    harness.ownership.return_value = False
+
+    with pytest.raises(ProxyException) as raised:
+        await call_delete(harness, ENCODED_VIDEO_ID)
+
+    assert raised.value.code == "403"
+    harness.base_process.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete__video_owned_by_the_caller_is_allowed(harness: Harness):
+    harness.ownership.return_value = True
+    harness.base_process.return_value = VideoObject(id="video_orig123", object="video", status="deleted")
+
+    await call_delete(harness, ENCODED_VIDEO_ID)
+
+    harness.ownership.assert_awaited_once()
+    assert harness.ownership.call_args.kwargs["video_id"] == ENCODED_VIDEO_ID
+    harness.base_process.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_delete__an_unsigned_video_without_an_ownership_record_is_rejected(harness: Harness):
+    harness.ownership.return_value = None
+
+    with pytest.raises(ProxyException) as raised:
+        await call_delete(harness, ENCODED_VIDEO_ID)
+
+    assert raised.value.code == "403"
+    harness.base_process.assert_not_called()
 
 
 @pytest.mark.asyncio
