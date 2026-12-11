@@ -1253,6 +1253,20 @@ async def test_async_converse_stream_with_an_empty_200_body_raises_instead_of_an
     _assert_empty_stream_surfaced_as_bad_gateway(exc_info.value)
 
 
+_CONVERSE_TEXT_STREAM: Final = b"".join(
+    (
+        _converse_event_frame("messageStart", {"role": "assistant"}),
+        _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "Streamed "}}),
+        _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "reply"}}),
+        _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+        _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+        _converse_event_frame(
+            "metadata", {"usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}, "metrics": {"latencyMs": 1}}
+        ),
+    )
+)
+
+
 def _assert_converse_stream_text_and_finish_reason(chunks: Sequence[ModelResponseStream]) -> None:
     assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Streamed reply"
     assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices[0].finish_reason] == ["stop"]
@@ -1264,32 +1278,9 @@ async def test_converse_streaming_completion_yields_text_and_finish_reason(
     _aws_test_credentials: None,
     async_mode: bool,
 ) -> None:
-    event_stream_body: Final = b"".join(
-        (
-            _converse_event_frame("messageStart", {"role": "assistant"}),
-            _converse_event_frame(
-                "contentBlockDelta",
-                {"contentBlockIndex": 0, "delta": {"text": "Streamed "}},
-            ),
-            _converse_event_frame(
-                "contentBlockDelta",
-                {"contentBlockIndex": 0, "delta": {"text": "reply"}},
-            ),
-            _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
-            _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
-            _converse_event_frame(
-                "metadata",
-                {
-                    "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5},
-                    "metrics": {"latencyMs": 1},
-                },
-            ),
-        )
-    )
-
     def handle_request(request: httpx.Request) -> httpx.Response:
         assert request.url.path.endswith("/converse-stream")
-        return httpx.Response(200, content=event_stream_body, headers=_event_stream_headers())
+        return httpx.Response(200, content=_CONVERSE_TEXT_STREAM, headers=_event_stream_headers())
 
     transport: Final = httpx.MockTransport(handle_request)
     if async_mode:
@@ -1324,6 +1315,68 @@ async def _stream_chunks(
         return tuple(litellm.completion(**request, client=HTTPHandler(client=httpx.Client(transport=transport))))
     async_stream: Final = await litellm.acompletion(**request, client=AsyncHTTPHandler(transport=transport))
     return tuple([chunk async for chunk in async_stream])
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("upstream_status", [201, 299])
+@pytest.mark.parametrize(
+    ("model", "stream_body", "expected_text"),
+    [
+        pytest.param("bedrock/us.anthropic.claude-sonnet-5-5", _CONVERSE_TEXT_STREAM, "Streamed reply", id="converse"),
+        pytest.param(
+            "bedrock/invoke/moonshot.kimi-k2-thinking", _MOONSHOT_RAW_STREAM, '{"city": "San Francisco"}', id="invoke"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_stream_answered_with_a_non_200_success_status_yields_the_upstream_text(
+    _aws_test_credentials: None,
+    model: str,
+    stream_body: bytes,
+    expected_text: str,
+    upstream_status: int,
+    async_mode: bool,
+) -> None:
+    transport: Final = httpx.MockTransport(
+        lambda request: httpx.Response(upstream_status, content=stream_body, headers=_event_stream_headers())
+    )
+
+    chunks: Final = await _stream_chunks(
+        {"model": model, "messages": [{"role": "user", "content": "hi"}], "stream": True}, transport, async_mode
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == expected_text
+
+
+async def _stream_call_through_a_client_returning(returned: httpx.Response, async_mode: bool) -> object:
+    call: Final = {
+        "api_base": f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{CONVERSE_MODEL}/converse-stream",
+        "headers": {},
+        "data": "{}",
+        "model": CONVERSE_MODEL,
+        "messages": [],
+        "logging_obj": MagicMock(),
+    }
+    if async_mode:
+        return await make_call(client=MagicMock(post=AsyncMock(return_value=returned)), **call)
+    return make_sync_call(client=MagicMock(post=MagicMock(return_value=returned)), signed_json_body=None, **call)
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("upstream_status", [199, 300, 400, 503])
+@pytest.mark.asyncio
+async def test_stream_call_raises_the_upstream_status_when_the_client_returns_a_non_2xx_response(
+    upstream_status: int, async_mode: bool
+) -> None:
+    returned: Final = _bedrock_stream_error_response(upstream_status, "req-returned")
+
+    with pytest.raises(BedrockError) as exc_info:
+        await _stream_call_through_a_client_returning(returned, async_mode)
+
+    assert exc_info.value.status_code == upstream_status
+    assert exc_info.value.response is returned
+    assert exc_info.value.message == returned.text
+    assert exc_info.value.headers["x-amzn-requestid"] == "req-returned"
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
