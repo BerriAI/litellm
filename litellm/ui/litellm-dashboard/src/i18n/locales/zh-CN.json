@@ -13620,8 +13620,7 @@
         "typeRequired": "请选择认证类型",
         "typePlaceholder": "选择认证类型",
         "valueLabel": "认证值",
-        "valueTooltip": "按所选认证方式，在每次请求中发送的令牌、密码或请求头值。",
-        "valueRequired": "请输入此服务器的凭据。",
+        "valueTooltip": "随每个请求发送的令牌、密码或请求头值。如果调用方提供自己的凭据，请留空。",
         "valueWhitespace": "认证值不能仅包含空白字符",
         "valuePlaceholder": "输入令牌或密钥"
       },

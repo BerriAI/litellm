@@ -396,7 +396,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           availableAccessGroups={uniqueMcpAccessGroups}
           existingServers={mcpServers}
           prefillData={prefillData}
-          stdioEnabled={stdioEnabled === true}
+          stdioEnabled={stdioEnabled}
           onBackToDiscovery={() => {
             setModalVisible(false);
             setPrefillData(null);

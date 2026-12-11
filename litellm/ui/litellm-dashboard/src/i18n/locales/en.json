@@ -13665,8 +13665,7 @@
         "typeRequired": "Please select an auth type",
         "typePlaceholder": "Select auth type",
         "valueLabel": "Authentication Value",
-        "valueTooltip": "Token, password, or header value to send with each request for the selected auth type.",
-        "valueRequired": "Enter the credential for this server.",
+        "valueTooltip": "Token, password, or header value to send with each request. Leave blank when callers supply their own credentials.",
         "valueWhitespace": "Authentication value cannot be empty whitespace",
         "valuePlaceholder": "Enter token or secret"
       },

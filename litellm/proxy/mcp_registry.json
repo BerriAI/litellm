@@ -72,6 +72,17 @@
       "oauth_client": {"setup_url": "https://docs.slack.dev/ai/slack-mcp-server/", "scopes": ["channels:read"]}
     },
     {
+      "name": "discord",
+      "title": "Discord",
+      "description": "Connect your own Discord MCP server for messaging and server management.",
+      "icon_url": "https://cdn.simpleicons.org/discord",
+      "category": "Communication",
+      "registry_url": null,
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://github.com/supercorp-ai/supergateway#stdio--streamable-http"
+    },
+    {
       "name": "postgresql",
       "title": "PostgreSQL",
       "description": "Query and manage PostgreSQL databases with read-only access",
@@ -223,6 +234,17 @@
       "auth_type": "oauth2"
     },
     {
+      "name": "obsidian",
+      "title": "Obsidian",
+      "description": "Connect an MCP server with access to your Obsidian vault to read, search, and manage notes.",
+      "icon_url": "https://cdn.simpleicons.org/obsidian",
+      "category": "Productivity",
+      "registry_url": null,
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://github.com/supercorp-ai/supergateway#stdio--streamable-http"
+    },
+    {
       "name": "brave_search",
       "title": "Brave Search",
       "description": "Web results, images, videos, and AI summaries via Brave Search API",
@@ -268,6 +290,17 @@
       "env_vars": [],
       "url": "https://mcp.tavily.com/mcp",
       "auth_type": "oauth2"
+    },
+    {
+      "name": "puppeteer",
+      "title": "Puppeteer",
+      "description": "Automate Chrome with the archived Puppeteer MCP server. Use an installed Chrome executable if the bundled browser is unavailable.",
+      "icon_url": "https://cdn.simpleicons.org/puppeteer",
+      "category": "Web & Browser",
+      "registry_url": null,
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://github.com/supercorp-ai/supergateway#stdio--streamable-http"
     },
     {
       "name": "playwright",
@@ -327,6 +360,17 @@
       "http_setup_url": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem#streamable-http"
     },
     {
+      "name": "docker",
+      "title": "Docker",
+      "description": "Connect your own Docker management MCP server to work with containers, images, and networks.",
+      "icon_url": "https://cdn.simpleicons.org/docker",
+      "category": "System",
+      "registry_url": null,
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://github.com/supercorp-ai/supergateway#stdio--streamable-http"
+    },
+    {
       "name": "stripe",
       "title": "Stripe",
       "description": "Manage payments, customers, and subscriptions via Stripe",
@@ -339,9 +383,20 @@
       "env_vars": []
     },
     {
+      "name": "shopify",
+      "title": "Shopify",
+      "description": "Connect your own Shopify Admin MCP server to manage stores, products, orders, and customers.",
+      "icon_url": "https://cdn.simpleicons.org/shopify",
+      "category": "E-Commerce",
+      "registry_url": null,
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://github.com/supercorp-ai/supergateway#stdio--streamable-http"
+    },
+    {
       "name": "twilio",
       "title": "Twilio",
-      "description": "Search Twilio tools and manage connected accounts, phone numbers, and messaging services.",
+      "description": "Search Twilio tools and manage accounts, phone numbers, and messaging services. For account access, configure your gateway with a public HTTPS URL for OAuth.",
       "icon_url": "/ui/assets/logos/twilio.svg",
       "category": "Communication",
       "registry_url": "https://www.twilio.com/docs/ai/mcp",
@@ -436,6 +491,12 @@
       "env_vars": [
         {"name": "BRAVE_API_KEY", "description": "Brave Search API Key", "secret": true}
       ]
+    },
+    {
+      "name": "puppeteer",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-puppeteer"],
+      "env_vars": []
     },
     {
       "name": "playwright",

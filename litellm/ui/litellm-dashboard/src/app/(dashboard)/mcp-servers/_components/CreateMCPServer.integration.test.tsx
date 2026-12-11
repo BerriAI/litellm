@@ -1973,6 +1973,24 @@ describe("CreateMCPServer", () => {
   });
 
   describe("when prefillData is provided", () => {
+    it("saves a bearer-token preset when callers supply their own token", async () => {
+      const preset: DiscoverableMCPServer = {
+        name: "per_user",
+        title: "Per-user service",
+        description: "",
+        category: "Other",
+        transport: "http",
+        url: "https://mcp.example.com",
+        auth_type: "bearer_token",
+      };
+      render(<CreateMCPServer {...defaultProps} prefillData={preset} />);
+      await userEvent.click(await screen.findByRole("button", { name: "Add MCP Server" }));
+      await waitFor(() => expect(networking.createMCPServer).toHaveBeenCalledOnce());
+      const [, payload] = vi.mocked(networking.createMCPServer).mock.calls[0];
+      expect(payload.auth_type).toBe("bearer_token");
+      expect(payload.credentials?.auth_value).toBeUndefined();
+    });
+
     it("opens Slack with its hosted connection and asks for the app credentials before authorizing", async () => {
       const registry = JSON.parse(
         readFileSync(
@@ -2215,10 +2233,24 @@ describe("CreateMCPServer oauth2_flow persistence", () => {
     expect(payload.oauth2_flow).toBe("authorization_code");
   });
 
-  it("persists client_credentials for an M2M OAuth create", async () => {
+  it.each(["custom", "catalog"])("persists client_credentials for a %s M2M OAuth server", async (source) => {
     vi.mocked(networking.createMCPServer).mockResolvedValue({ ...createdServer, oauth2_flow: "client_credentials" });
-    await setupHttpServerForm();
-    await selectOption("Authentication", "OAuth");
+    if (source === "custom") {
+      await setupHttpServerForm();
+      await selectOption("Authentication", "OAuth");
+    } else {
+      const preset = {
+        name: "oauth",
+        title: "OAuth server",
+        category: "Other",
+        description: "",
+        transport: "http",
+        auth_type: "oauth2",
+        url: "https://example.com/mcp",
+      };
+      render(<CreateMCPServer {...defaultProps} prefillData={preset} />);
+      await userEvent.click(await screen.findByText("OAuth client and advanced settings"));
+    }
     await waitFor(() => {
       expect(screen.getByText("OAuth Flow Type")).toBeInTheDocument();
     });

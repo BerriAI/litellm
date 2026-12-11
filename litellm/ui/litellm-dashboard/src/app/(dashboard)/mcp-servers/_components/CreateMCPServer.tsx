@@ -880,13 +880,8 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                               </span>
                             }
                             name={["credentials", "auth_value"]}
-                            required={usesCatalogConnection && prefillData?.auth_type === authType}
                             rules={{
                               validate: {
-                                ...(usesCatalogConnection &&
-                                  prefillData?.auth_type === authType && {
-                                    required: requiredRule(t("mcpServers.createMcpServer.auth.valueRequired")),
-                                  }),
                                 notWhitespace: notOnlyWhitespace(t("mcpServers.createMcpServer.auth.valueWhitespace")),
                               },
                             }}

@@ -3484,8 +3484,6 @@ if MCP_AVAILABLE:
         category: ReadOnly[str]
         transport: ReadOnly[str]
         self_hosted: ReadOnly[NotRequired[bool]]
-        icon_url: ReadOnly[str | None]
-        registry_url: ReadOnly[str | None]
 
     class _StdioLauncher(TypedDict):
         name: ReadOnly[str]
@@ -3508,17 +3506,9 @@ if MCP_AVAILABLE:
         return registry
 
     def _with_stdio_launcher(server: _CatalogPreset, launcher: _StdioLauncher) -> Mapping[str, object]:
-        if not server.get("self_hosted"):
-            return {**server, **launcher}
-        return {
-            **launcher,
-            "title": server["title"],
-            "description": server["description"],
-            "category": server["category"],
-            "icon_url": server["icon_url"],
-            "registry_url": server["registry_url"],
-            "transport": "stdio",
-        }
+        if server.get("self_hosted"):
+            return {**server, **launcher, "transport": "stdio", "self_hosted": False}
+        return {**server, **launcher}
 
     @router.get(
         "/discover",

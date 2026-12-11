@@ -95,7 +95,7 @@ describe("useMcpStdioEnabled", () => {
     expect(result.current).toBe(enabled);
   });
 
-  it("reports an unknown capability until the gateway answers", async () => {
+  it("keeps stdio available while the proxy has not answered yet", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise<Response>(() => {}));
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const { result } = renderHook(() => useMcpStdioEnabled(), {
@@ -105,6 +105,6 @@ describe("useMcpStdioEnabled", () => {
     });
 
     await waitFor(() => expect(fetchSpy).toHaveBeenCalled());
-    expect(result.current).toBeUndefined();
+    expect(result.current).toBe(true);
   });
 });

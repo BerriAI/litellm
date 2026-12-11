@@ -71,6 +71,7 @@ def test_discovery_selects_a_launchable_transport_for_the_gateway(monkeypatch: p
                 assert slack["command"]
                 assert filesystem["transport"] == "stdio"
                 assert filesystem["command"] and filesystem["args"]
+                assert filesystem["http_setup_url"]
             else:
                 assert all(server["transport"] != "stdio" and "command" not in server for server in catalog["servers"])
                 assert filesystem["transport"] == "http"

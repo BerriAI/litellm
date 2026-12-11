@@ -121,6 +121,94 @@ function OAuthSignIn({
   );
 }
 
+function InteractiveClientFields({
+  isEditing,
+  catalogClient,
+  docsUrl,
+}: Pick<OAuthFormFieldsProps, "isEditing" | "catalogClient" | "docsUrl">) {
+  const { t } = useTranslation();
+  const requireClientCredentials = catalogClient && !isEditing;
+  return (
+    <>
+      <MountedFormField
+        label={
+          <span className="flex items-center justify-between w-full">
+            <FieldLabel
+              label={
+                catalogClient
+                  ? t("mcpServers.oauthFormFields.m2m.clientId.label")
+                  : t("mcpServers.oauthFormFields.interactive.clientId.label")
+              }
+              tooltip={t("mcpServers.oauthFormFields.interactive.clientId.tooltip")}
+            />
+            {docsUrl && !catalogClient && (
+              <a
+                href={docsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs text-info hover:text-info/80 ml-2 font-normal"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {t("mcpServers.oauthFormFields.interactive.clientId.createOAuthApp")}
+              </a>
+            )}
+          </span>
+        }
+        name={["credentials", "client_id"]}
+        required={!!catalogClient}
+        rules={
+          requireClientCredentials
+            ? { validate: { required: requiredRule(t("mcpServers.createMcpServer.clientIdRequired")) } }
+            : undefined
+        }
+      >
+        {(control) => (
+          <PasswordInput
+            {...textControl(control)}
+            placeholder={
+              isEditing
+                ? t("mcpServers.oauthFormFields.interactive.clientId.placeholderEditing")
+                : t("mcpServers.oauthFormFields.interactive.clientId.placeholder")
+            }
+            groupClassName={fieldClassName}
+          />
+        )}
+      </MountedFormField>
+      <MountedFormField
+        label={
+          <FieldLabel
+            label={
+              catalogClient
+                ? t("mcpServers.oauthFormFields.m2m.clientSecret.label")
+                : t("mcpServers.oauthFormFields.interactive.clientSecret.label")
+            }
+            tooltip={t("mcpServers.oauthFormFields.interactive.clientSecret.tooltip")}
+          />
+        }
+        name={["credentials", "client_secret"]}
+        required={!!catalogClient}
+        rules={
+          requireClientCredentials
+            ? { validate: { required: requiredRule(t("mcpServers.createMcpServer.clientSecretRequired")) } }
+            : undefined
+        }
+      >
+        {(control) => (
+          <PasswordInput
+            {...textControl(control)}
+            placeholder={
+              isEditing
+                ? t("mcpServers.oauthFormFields.interactive.clientSecret.placeholderEditing")
+                : t("mcpServers.oauthFormFields.interactive.clientSecret.placeholder")
+            }
+            groupClassName={fieldClassName}
+          />
+        )}
+      </MountedFormField>
+    </>
+  );
+}
+
 const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
   isM2M,
   isEditing = false,
@@ -174,79 +262,11 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
     </MountedFormField>
   );
   const interactiveClientFields = (
-    <>
-      <MountedFormField
-        label={
-          <span className="flex items-center justify-between w-full">
-            <FieldLabel
-              label={
-                catalogClient
-                  ? t("mcpServers.oauthFormFields.m2m.clientId.label")
-                  : t("mcpServers.oauthFormFields.interactive.clientId.label")
-              }
-              tooltip={t("mcpServers.oauthFormFields.interactive.clientId.tooltip")}
-            />
-            {docsUrl && !catalogClient && (
-              <a
-                href={docsUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-xs text-info hover:text-info/80 ml-2 font-normal"
-                onClick={(e) => e.stopPropagation()}
-              >
-                {t("mcpServers.oauthFormFields.interactive.clientId.createOAuthApp")}
-              </a>
-            )}
-          </span>
-        }
-        name={["credentials", "client_id"]}
-        required={!!catalogClient}
-        rules={catalogClient ? requiredWhenCreating(t("mcpServers.createMcpServer.clientIdRequired")) : undefined}
-      >
-        {(control) => (
-          <PasswordInput
-            {...textControl(control)}
-            placeholder={
-              isEditing
-                ? t("mcpServers.oauthFormFields.interactive.clientId.placeholderEditing")
-                : t("mcpServers.oauthFormFields.interactive.clientId.placeholder")
-            }
-            groupClassName={fieldClassName}
-          />
-        )}
-      </MountedFormField>
-      <MountedFormField
-        label={
-          <FieldLabel
-            label={
-              catalogClient
-                ? t("mcpServers.oauthFormFields.m2m.clientSecret.label")
-                : t("mcpServers.oauthFormFields.interactive.clientSecret.label")
-            }
-            tooltip={t("mcpServers.oauthFormFields.interactive.clientSecret.tooltip")}
-          />
-        }
-        name={["credentials", "client_secret"]}
-        required={!!catalogClient}
-        rules={catalogClient ? requiredWhenCreating(t("mcpServers.createMcpServer.clientSecretRequired")) : undefined}
-      >
-        {(control) => (
-          <PasswordInput
-            {...textControl(control)}
-            placeholder={
-              isEditing
-                ? t("mcpServers.oauthFormFields.interactive.clientSecret.placeholderEditing")
-                : t("mcpServers.oauthFormFields.interactive.clientSecret.placeholder")
-            }
-            groupClassName={fieldClassName}
-          />
-        )}
-      </MountedFormField>
-    </>
+    <InteractiveClientFields isEditing={isEditing} catalogClient={catalogClient} docsUrl={docsUrl} />
   );
+  const showCreateOptions = !isEditing && (Boolean(providerName) || !isM2M);
   const extraFields = (
     <>
-      {providerName && flowTypeField}
       {!catalogClient && interactiveClientFields}
       <MountedFormField
         label={
@@ -370,15 +390,9 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
       </MountedFormField>
     </>
   );
-  const interactiveOptions = isEditing ? (
-    extraFields
-  ) : (
-    <SetupSection title={t("mcpServers.createMcpServer.oauthOptions")}>{extraFields}</SetupSection>
-  );
-
   return (
     <>
-      {(!providerName || isM2M) && flowTypeField}
+      {(!providerName || isEditing) && flowTypeField}
 
       {isM2M ? (
         <>
@@ -494,10 +508,15 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
               {interactiveClientFields}
             </>
           )}
-          {isEditing && interactiveOptions}
+          {isEditing && extraFields}
           {oauthFlow && <OAuthSignIn oauthFlow={oauthFlow} isEditing={isEditing} providerName={providerName} />}
-          {!isEditing && interactiveOptions}
         </>
+      )}
+      {showCreateOptions && (
+        <SetupSection title={t("mcpServers.createMcpServer.oauthOptions")}>
+          {providerName && flowTypeField}
+          {!isM2M && extraFields}
+        </SetupSection>
       )}
     </>
   );
