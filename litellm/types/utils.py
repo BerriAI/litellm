@@ -1,6 +1,7 @@
 import json
 import math
 import re
+import sys
 import time
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -59,6 +60,7 @@ from pydantic.main import IncEx
 from pydantic_core import core_schema
 from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
+from litellm._lazy_imports import resolve_lazy_attribute
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import INTERNAL_KWARG_PREFIX
@@ -112,6 +114,14 @@ from .llms.openai import (
     _JsonValue,
 )
 from .rerank import RerankResponse as RerankResponse
+
+if TYPE_CHECKING:
+    import litellm.types.utils as _lazy
+    from litellm.models.credentials import CreateCredentialItem as CreateCredentialItem
+    from litellm.models.credentials import CredentialBase as CredentialBase
+    from litellm.models.credentials import CredentialItem as CredentialItem
+else:
+    _lazy = sys.modules[__name__]
 
 
 def _nested_selector(
@@ -5461,13 +5471,6 @@ class RawRequestTypedDict(TypedDict, total=False):
     error: str | None
 
 
-from litellm.models.credentials import (  # noqa: E402
-    CreateCredentialItem as CreateCredentialItem,
-)
-from litellm.models.credentials import CredentialBase as CredentialBase  # noqa: E402
-from litellm.models.credentials import CredentialItem as CredentialItem  # noqa: E402
-
-
 class ExtractedFileData(TypedDict):
     """
     TypedDict for storing processed file data
@@ -5682,3 +5685,7 @@ class ProviderRoutingHints(TypedDict, total=False):
 
 class BaseUrlRoutingHint(TypedDict, total=False):
     base_url: ReadOnly[str | None]
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

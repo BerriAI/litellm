@@ -13,67 +13,66 @@ The ``LITELLM_OTEL_V2`` env var gates whether the factory in
 class (from :mod:`logger`).
 """
 
-from litellm.integrations.otel.model.baggage import (
-    BAGGAGE_PROMOTED_KEYS,
-    DEFAULT_BAGGAGE_METADATA_KEYS,
-    promoted_baggage,
-)
-from litellm.integrations.otel.model.config import (
-    OTEL_V2_ENV,
-    OpenTelemetryV2Config,
-    is_otel_v2_enabled,
-)
-from litellm.integrations.otel.model.metadata import (
-    RequestContext,
-    RequestIdentity,
-)
-from litellm.integrations.otel.model.payloads import (
-    GuardrailSpanData,
-    LLMCallSpanData,
-    LLMRequestParams,
-    LLMUsage,
-    MCPListToolsSpanData,
-    MCPToolCallSpanData,
-    ProxyRequestSpanData,
-    ServerInfo,
-    ServiceSpanData,
-    SpanError,
-    is_mcp_list_tools,
-    is_mcp_tool_call,
-)
-from litellm.integrations.otel.model.semconv import (
-    DB,
-    HTTP,
-    MCP,
-    Client,
-    Error,
-    GenAI,
-    GenAIOperation,
-    GenAIOutputType,
-    GenAIProvider,
-    JsonRpc,
-    LiteLLM,
-    LiteLLMError,
-    MCPMethod,
-    Metric,
-    Network,
-    NetworkTransport,
-    RpcSystem,
-    Server,
-    User,
-    resolve_operation,
-    resolve_output_type,
-    resolve_provider,
-)
-from litellm.integrations.otel.model.spans import (
-    SPAN_REGISTRY,
-    LiteLLMSpanKind,
-    SpanRole,
-    SpanSpec,
-    db_system,
-    span_role_for_service,
-    validate_registry,
-)
+from typing import TYPE_CHECKING
+
+from litellm._lazy_imports import lazy_names, resolve_lazy_attribute
+
+if TYPE_CHECKING:
+    from litellm.integrations.otel.model.baggage import (
+        BAGGAGE_PROMOTED_KEYS,
+        DEFAULT_BAGGAGE_METADATA_KEYS,
+        promoted_baggage,
+    )
+    from litellm.integrations.otel.model.config import OTEL_V2_ENV, OpenTelemetryV2Config, is_otel_v2_enabled
+    from litellm.integrations.otel.model.metadata import RequestContext, RequestIdentity
+    from litellm.integrations.otel.model.payloads import (
+        GuardrailSpanData,
+        LLMCallSpanData,
+        LLMRequestParams,
+        LLMUsage,
+        MCPListToolsSpanData,
+        MCPToolCallSpanData,
+        ProxyRequestSpanData,
+        ServerInfo,
+        ServiceSpanData,
+        SpanError,
+        is_mcp_list_tools,
+        is_mcp_tool_call,
+    )
+    from litellm.integrations.otel.model.semconv import (
+        DB,
+        HTTP,
+        MCP,
+        Client,
+        Error,
+        GenAI,
+        GenAIOperation,
+        GenAIOutputType,
+        GenAIProvider,
+        JsonRpc,
+        LiteLLM,
+        LiteLLMError,
+        MCPMethod,
+        Metric,
+        Network,
+        NetworkTransport,
+        RpcSystem,
+        Server,
+        User,
+        resolve_operation,
+        resolve_output_type,
+        resolve_provider,
+    )
+    from litellm.integrations.otel.model.spans import (
+        SPAN_REGISTRY,
+        LiteLLMSpanKind,
+        SpanRole,
+        SpanSpec,
+        db_system,
+        span_role_for_service,
+        validate_registry,
+    )
+
 
 __all__ = [
     "BAGGAGE_PROMOTED_KEYS",
@@ -126,3 +125,11 @@ __all__ = [
     "span_role_for_service",
     "validate_registry",
 ]
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | lazy_names(__name__))

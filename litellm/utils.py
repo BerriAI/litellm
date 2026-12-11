@@ -23,6 +23,7 @@ import random
 import re
 import struct
 import subprocess
+import sys
 
 # What is this?
 ## Generic utils.py file. Problem-specific utils (e.g. 'cost calculation), should all be in `litellm_core_utils/`.
@@ -41,6 +42,7 @@ from io import StringIO
 from os.path import abspath, dirname, join
 from pathlib import PurePath
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 import dotenv
 import httpx
@@ -158,6 +160,13 @@ from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
+
+if TYPE_CHECKING:
+    import litellm.utils as _lazy
+    from litellm.llms.base_llm.evals.transformation import BaseEvalsAPIConfig as BaseEvalsAPIConfig
+    from litellm.llms.base_llm.skills.transformation import BaseSkillsAPIConfig as BaseSkillsAPIConfig
+else:
+    _lazy = sys.modules[__name__]
 
 _CachingHandlerResponse = None
 _LLMCachingHandler = None
@@ -349,7 +358,7 @@ from collections.abc import (
     Sized,
 )
 from collections.abc import Set as AbstractSet
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from typing import Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 from typing_extensions import assert_never
 
@@ -518,9 +527,7 @@ if TYPE_CHECKING:
 
 from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.base_llm.completion.transformation import BaseTextCompletionConfig
-from litellm.llms.base_llm.evals.transformation import BaseEvalsAPIConfig
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
-from litellm.llms.base_llm.skills.transformation import BaseSkillsAPIConfig
 from litellm.secret_managers.main import (
     API_KEY_OIDC_SECRET_PREFIXES,
     GOOGLE_OIDC_SECRET_PREFIX,
@@ -533,14 +540,7 @@ from litellm.secret_managers.main import (
 )
 
 from ._logging import WarningLogger, is_debugging_on, verbose_logger
-from .caching.caching import (
-    AzureBlobCache,
-    Cache,
-    QdrantSemanticCache,
-    RedisCache,
-    RedisSemanticCache,
-    S3Cache,
-)
+from .caching.caching import Cache, RedisCache
 from .exceptions import (
     APIConnectionError,
     APIError,
@@ -11709,7 +11709,7 @@ class ProviderConfigManager:
     @staticmethod
     def get_provider_skills_api_config(
         provider: LlmProviders,
-    ) -> BaseSkillsAPIConfig | None:
+    ) -> _lazy.BaseSkillsAPIConfig | None:
         """
         Get provider-specific Skills API configuration
 
@@ -11726,7 +11726,7 @@ class ProviderConfigManager:
     @staticmethod
     def get_provider_evals_api_config(
         provider: LlmProviders,
-    ) -> BaseEvalsAPIConfig | None:
+    ) -> _lazy.BaseEvalsAPIConfig | None:
         """
         Get provider-specific Evals API configuration
 

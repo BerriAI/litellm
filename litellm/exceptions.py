@@ -11,16 +11,23 @@
 
 import datetime
 import enum
+import sys
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, Protocol, SupportsIndex, SupportsInt, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Protocol, SupportsIndex, SupportsInt, runtime_checkable
 
 import httpx
 import openai
 from typing_extensions import Buffer
 
 import litellm
+from litellm._lazy_imports import resolve_lazy_attribute
 from litellm.types.utils import LiteLLMCommonStrings
-from litellm.types.vector_stores import VectorStoreSearchFailure
+
+if TYPE_CHECKING:
+    import litellm.exceptions as _lazy
+    from litellm.types.vector_stores import VectorStoreSearchFailure as VectorStoreSearchFailure
+else:
+    _lazy = sys.modules[__name__]
 
 
 class RateLimitErrorCategory(str, enum.Enum):
@@ -383,11 +390,11 @@ VECTOR_STORE_SEARCH_FAILED_CODE: Final = "vector_store_search_failed"
 class VectorStoreSearchError(BadRequestError):
     def __init__(
         self,
-        failures: Sequence[VectorStoreSearchFailure],
+        failures: "Sequence[_lazy.VectorStoreSearchFailure]",
         model: str | None = None,
         llm_provider: str | None = None,
     ) -> None:
-        self.failures: Final[tuple[VectorStoreSearchFailure, ...]] = tuple(failures)
+        self.failures: Final[tuple[_lazy.VectorStoreSearchFailure, ...]] = tuple(failures)
         detail: Final = "; ".join(f"{failure['vector_store_id']}: {failure['error']}" for failure in self.failures)
         super().__init__(
             message=(
@@ -1502,3 +1509,7 @@ class SensitiveDataRouteException(Exception):
         self.sticky_session_routing = sticky_session_routing
         self.message = message or f"Sensitive data detected by {guardrail_name}. Routing to model: {route_to_model}"
         super().__init__(self.message)
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

@@ -2009,15 +2009,24 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "LiteLLM_ManagedFileTable": ("litellm.models.managed_files", "LiteLLM_ManagedFileTable"),
                 "LiteLLM_ManagedObjectTable": ("litellm.models.managed_files", "LiteLLM_ManagedObjectTable"),
                 "LiteLLM_ManagedVectorStoreTable": ("litellm.models.managed_files", "LiteLLM_ManagedVectorStoreTable"),
-                "LiteLLM_ManagedVectorStoresTable": ("litellm.models.managed_files", "LiteLLM_ManagedVectorStoresTable"),
+                "LiteLLM_ManagedVectorStoresTable": (
+                    "litellm.models.managed_files",
+                    "LiteLLM_ManagedVectorStoresTable",
+                ),
                 "LiteLLM_ObjectPermissionTable": ("litellm.models.object_permission", "LiteLLM_ObjectPermissionTable"),
-                "LiteLLM_OrganizationMembershipTable": ("litellm.models.organization_membership", "LiteLLM_OrganizationMembershipTable"),
+                "LiteLLM_OrganizationMembershipTable": (
+                    "litellm.models.organization_membership",
+                    "LiteLLM_OrganizationMembershipTable",
+                ),
                 "LiteLLM_OrganizationTable": ("litellm.models.organization", "LiteLLM_OrganizationTable"),
                 "LiteLLM_ProjectTable": ("litellm.models.project", "LiteLLM_ProjectTable"),
                 "LiteLLM_ProxyModelTable": ("litellm.models.model", "LiteLLM_ProxyModelTable"),
                 "LiteLLM_SkillsTable": ("litellm.models.skills", "LiteLLM_SkillsTable"),
                 "LiteLLM_SpendLogs": ("litellm.models.spend_logs", "LiteLLM_SpendLogs"),
-                "LiteLLM_SubscriptionAccountTable": ("litellm.models.subscription_account", "LiteLLM_SubscriptionAccountTable"),
+                "LiteLLM_SubscriptionAccountTable": (
+                    "litellm.models.subscription_account",
+                    "LiteLLM_SubscriptionAccountTable",
+                ),
                 "LiteLLM_TagTable": ("litellm.models.tag", "LiteLLM_TagTable"),
                 "LiteLLM_TeamMemberTable": ("litellm.models.budget", "LiteLLM_TeamMemberTable"),
                 "LiteLLM_TeamMembership": ("litellm.models.team_membership", "LiteLLM_TeamMembership"),
@@ -2028,6 +2037,12 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         ),
         "litellm.utils": MappingProxyType(
             {
+                "AzureBlobCache": ("litellm.caching.azure_blob_cache", "AzureBlobCache"),
+                "QdrantSemanticCache": ("litellm.caching.qdrant_semantic_cache", "QdrantSemanticCache"),
+                "RedisSemanticCache": ("litellm.caching.redis_semantic_cache", "RedisSemanticCache"),
+                "S3Cache": ("litellm.caching.s3_cache", "S3Cache"),
+                "BaseEvalsAPIConfig": ("litellm.llms.base_llm.evals.transformation", "BaseEvalsAPIConfig"),
+                "BaseSkillsAPIConfig": ("litellm.llms.base_llm.skills.transformation", "BaseSkillsAPIConfig"),
                 "claude_json_str": (
                     "litellm.litellm_core_utils.tokenizers.anthropic_tokenizer_json",
                     "claude_json_str",
@@ -2200,6 +2215,116 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     "ChatCompletionToolCallFunctionChunk",
                 ),
                 "LiteLLM_Params": ("litellm.types.router", "LiteLLM_Params"),
+            }
+        ),
+        "litellm.caching.caching": MappingProxyType(
+            {
+                "AzureBlobCache": ("litellm.caching.azure_blob_cache", "AzureBlobCache"),
+                "GCSCache": ("litellm.caching.gcs_cache", "GCSCache"),
+                "QdrantSemanticCache": ("litellm.caching.qdrant_semantic_cache", "QdrantSemanticCache"),
+                "RedisClusterCache": ("litellm.caching.redis_cluster_cache", "RedisClusterCache"),
+                "RedisSemanticCache": ("litellm.caching.redis_semantic_cache", "RedisSemanticCache"),
+                "S3Cache": ("litellm.caching.s3_cache", "S3Cache"),
+            }
+        ),
+        "litellm.caching": MappingProxyType(
+            {
+                "AzureBlobCache": ("litellm.caching.azure_blob_cache", "AzureBlobCache"),
+                "GCSCache": ("litellm.caching.gcs_cache", "GCSCache"),
+                "QdrantSemanticCache": ("litellm.caching.qdrant_semantic_cache", "QdrantSemanticCache"),
+                "RedisClusterCache": ("litellm.caching.redis_cluster_cache", "RedisClusterCache"),
+                "RedisSemanticCache": ("litellm.caching.redis_semantic_cache", "RedisSemanticCache"),
+                "S3Cache": ("litellm.caching.s3_cache", "S3Cache"),
+            }
+        ),
+        "litellm.integrations.otel": MappingProxyType(
+            {
+                "BAGGAGE_PROMOTED_KEYS": ("litellm.integrations.otel.model.baggage", "BAGGAGE_PROMOTED_KEYS"),
+                "Client": ("litellm.integrations.otel.model.semconv", "Client"),
+                "DB": ("litellm.integrations.otel.model.semconv", "DB"),
+                "DEFAULT_BAGGAGE_METADATA_KEYS": (
+                    "litellm.integrations.otel.model.baggage",
+                    "DEFAULT_BAGGAGE_METADATA_KEYS",
+                ),
+                "Error": ("litellm.integrations.otel.model.semconv", "Error"),
+                "GenAI": ("litellm.integrations.otel.model.semconv", "GenAI"),
+                "GenAIOperation": ("litellm.integrations.otel.model.semconv", "GenAIOperation"),
+                "GenAIOutputType": ("litellm.integrations.otel.model.semconv", "GenAIOutputType"),
+                "GenAIProvider": ("litellm.integrations.otel.model.semconv", "GenAIProvider"),
+                "GuardrailSpanData": ("litellm.integrations.otel.model.payloads", "GuardrailSpanData"),
+                "HTTP": ("litellm.integrations.otel.model.semconv", "HTTP"),
+                "JsonRpc": ("litellm.integrations.otel.model.semconv", "JsonRpc"),
+                "LLMCallSpanData": ("litellm.integrations.otel.model.payloads", "LLMCallSpanData"),
+                "LLMRequestParams": ("litellm.integrations.otel.model.payloads", "LLMRequestParams"),
+                "LLMUsage": ("litellm.integrations.otel.model.payloads", "LLMUsage"),
+                "LiteLLM": ("litellm.integrations.otel.model.semconv", "LiteLLM"),
+                "LiteLLMError": ("litellm.integrations.otel.model.semconv", "LiteLLMError"),
+                "LiteLLMSpanKind": ("litellm.integrations.otel.model.spans", "LiteLLMSpanKind"),
+                "MCP": ("litellm.integrations.otel.model.semconv", "MCP"),
+                "MCPListToolsSpanData": ("litellm.integrations.otel.model.payloads", "MCPListToolsSpanData"),
+                "MCPMethod": ("litellm.integrations.otel.model.semconv", "MCPMethod"),
+                "MCPToolCallSpanData": ("litellm.integrations.otel.model.payloads", "MCPToolCallSpanData"),
+                "Metric": ("litellm.integrations.otel.model.semconv", "Metric"),
+                "Network": ("litellm.integrations.otel.model.semconv", "Network"),
+                "NetworkTransport": ("litellm.integrations.otel.model.semconv", "NetworkTransport"),
+                "OTEL_V2_ENV": ("litellm.integrations.otel.model.config", "OTEL_V2_ENV"),
+                "OpenTelemetryV2Config": ("litellm.integrations.otel.model.config", "OpenTelemetryV2Config"),
+                "ProxyRequestSpanData": ("litellm.integrations.otel.model.payloads", "ProxyRequestSpanData"),
+                "RequestContext": ("litellm.integrations.otel.model.metadata", "RequestContext"),
+                "RequestIdentity": ("litellm.integrations.otel.model.metadata", "RequestIdentity"),
+                "RpcSystem": ("litellm.integrations.otel.model.semconv", "RpcSystem"),
+                "SPAN_REGISTRY": ("litellm.integrations.otel.model.spans", "SPAN_REGISTRY"),
+                "Server": ("litellm.integrations.otel.model.semconv", "Server"),
+                "ServerInfo": ("litellm.integrations.otel.model.payloads", "ServerInfo"),
+                "ServiceSpanData": ("litellm.integrations.otel.model.payloads", "ServiceSpanData"),
+                "SpanError": ("litellm.integrations.otel.model.payloads", "SpanError"),
+                "SpanRole": ("litellm.integrations.otel.model.spans", "SpanRole"),
+                "SpanSpec": ("litellm.integrations.otel.model.spans", "SpanSpec"),
+                "User": ("litellm.integrations.otel.model.semconv", "User"),
+                "db_system": ("litellm.integrations.otel.model.spans", "db_system"),
+                "is_mcp_list_tools": ("litellm.integrations.otel.model.payloads", "is_mcp_list_tools"),
+                "is_mcp_tool_call": ("litellm.integrations.otel.model.payloads", "is_mcp_tool_call"),
+                "is_otel_v2_enabled": ("litellm.integrations.otel.model.config", "is_otel_v2_enabled"),
+                "promoted_baggage": ("litellm.integrations.otel.model.baggage", "promoted_baggage"),
+                "resolve_operation": ("litellm.integrations.otel.model.semconv", "resolve_operation"),
+                "resolve_output_type": ("litellm.integrations.otel.model.semconv", "resolve_output_type"),
+                "resolve_provider": ("litellm.integrations.otel.model.semconv", "resolve_provider"),
+                "span_role_for_service": ("litellm.integrations.otel.model.spans", "span_role_for_service"),
+                "validate_registry": ("litellm.integrations.otel.model.spans", "validate_registry"),
+            }
+        ),
+        "litellm.litellm_core_utils.litellm_logging": MappingProxyType(
+            {
+                "ContainerObject": ("litellm.types.containers.main", "ContainerObject"),
+                "InteractionsAPIResponse": ("litellm.types.interactions", "InteractionsAPIResponse"),
+                "InteractionsAPIStreamingResponse": ("litellm.types.interactions", "InteractionsAPIStreamingResponse"),
+            }
+        ),
+        "litellm.types.utils": MappingProxyType(
+            {
+                "CreateCredentialItem": ("litellm.models.credentials", "CreateCredentialItem"),
+                "CredentialBase": ("litellm.models.credentials", "CredentialBase"),
+                "CredentialItem": ("litellm.models.credentials", "CredentialItem"),
+            }
+        ),
+        "litellm.exceptions": MappingProxyType(
+            {
+                "VectorStoreSearchFailure": ("litellm.types.vector_stores", "VectorStoreSearchFailure"),
+            }
+        ),
+        "litellm.integrations.custom_logger": MappingProxyType(
+            {
+                "PromptSpec": ("litellm.types.prompts.init_prompts", "PromptSpec"),
+            }
+        ),
+        "litellm.llms.custom_httpx.llm_http_handler": MappingProxyType(
+            {
+                "close_after_upstream_handshake_refusal": (
+                    "litellm.litellm_core_utils.realtime_errors",
+                    "close_after_upstream_handshake_refusal",
+                ),
+                "realtime_error_event": ("litellm.litellm_core_utils.realtime_errors", "realtime_error_event"),
+                "websocket_close_reason": ("litellm.litellm_core_utils.realtime_errors", "websocket_close_reason"),
             }
         ),
         "litellm.types.llms.openai": _OPENAI_ASSISTANTS_SDK_TYPES,

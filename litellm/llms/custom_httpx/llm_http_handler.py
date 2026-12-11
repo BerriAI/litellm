@@ -3,6 +3,7 @@ import copy
 import inspect
 import json
 import ssl
+import sys
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -50,9 +51,9 @@ import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
 from litellm._internal_context import internal_sub_call
+from litellm._lazy_imports import lazy_names, resolve_lazy_attribute
 from litellm._logging import redact_string, verbose_logger
-from litellm._providers import BoundProviders
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import BoundProviders, provider_attribute
 from litellm.anthropic_beta_headers_manager import (
     aload_beta_headers_config,
     update_headers_with_filtered_beta,
@@ -126,11 +127,6 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     warn_resending_without_rejected_reasoning,
 )
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
-from litellm.litellm_core_utils.realtime_errors import (
-    close_after_upstream_handshake_refusal,
-    realtime_error_event,
-    websocket_close_reason,
-)
 from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.anthropic_messages.transformation import (
@@ -277,6 +273,16 @@ from litellm.utils import (
     ProviderConfigManager,
     async_pre_call_deployment_hook,
 )
+
+if TYPE_CHECKING:
+    import litellm.llms.custom_httpx.llm_http_handler as _lazy
+    from litellm.litellm_core_utils.realtime_errors import (
+        close_after_upstream_handshake_refusal as close_after_upstream_handshake_refusal,
+    )
+    from litellm.litellm_core_utils.realtime_errors import realtime_error_event as realtime_error_event
+    from litellm.litellm_core_utils.realtime_errors import websocket_close_reason as websocket_close_reason
+else:
+    _lazy = sys.modules[__name__]
 
 if TYPE_CHECKING:
     from litellm import _providers
@@ -7479,18 +7485,18 @@ class BaseLLMHTTPHandler:
 
         except websockets.exceptions.InvalidStatus as e:
             verbose_logger.exception("Error connecting to backend: %s", e)
-            await close_after_upstream_handshake_refusal(websocket, e.response.status_code)
+            await _lazy.close_after_upstream_handshake_refusal(websocket, e.response.status_code)
         except Exception as e:
             verbose_logger.exception("Error connecting to backend: %s", e)
             redacted_error: Final = redact_string(str(e))
             try:
-                await websocket.send_text(realtime_error_event(redacted_error, error_type="server_error"))
+                await websocket.send_text(_lazy.realtime_error_event(redacted_error, error_type="server_error"))
             except Exception:  # noqa: BLE001  # best-effort notice: a dead client socket must not skip the close below
                 verbose_logger.debug("Could not send realtime error event to client; closing anyway")
             try:
                 await websocket.close(
                     code=1011,
-                    reason=websocket_close_reason(
+                    reason=_lazy.websocket_close_reason(
                         redact_string(f"Internal server error: {e}"),
                         fallback="Internal server error",
                     ),
@@ -7956,7 +7962,7 @@ class BaseLLMHTTPHandler:
 
         except websockets.exceptions.InvalidStatus as e:
             verbose_logger.exception("Error connecting to responses WS backend: %s", e)
-            await close_after_upstream_handshake_refusal(websocket, e.response.status_code)
+            await _lazy.close_after_upstream_handshake_refusal(websocket, e.response.status_code)
         except Exception as e:
             verbose_logger.exception("Error in responses WS: %s", e)
             try:
@@ -15252,3 +15258,9 @@ class BaseLLMHTTPHandler:
             raw_response=response,
             logging_obj=logging_obj,
         )
+
+
+def __getattr__(name: str) -> object:
+    if name in lazy_names(__name__):
+        return resolve_lazy_attribute(__name__, name)
+    return provider_attribute(name)

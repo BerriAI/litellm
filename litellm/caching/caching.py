@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import math
+import sys
 import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
@@ -21,13 +22,14 @@ from enum import Enum
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import current_service_target, service_target
+from litellm._lazy_imports import resolve_lazy_attribute
 from litellm._logging import verbose_logger
 from litellm.constants import (
     CACHED_STREAMING_CHUNK_DELAY,
@@ -51,16 +53,21 @@ from litellm.types.caching import CallerMessageCount
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
 from litellm.types.utils import EmbeddingResponse, Usage, is_litellm_owned_kwarg
 
-from .azure_blob_cache import AzureBlobCache
 from .base_cache import BaseCache, response_cache_entry_is_fresh
 from .dual_cache import DualCache
-from .gcs_cache import GCSCache
 from .in_memory_cache import InMemoryCache
-from .qdrant_semantic_cache import QdrantSemanticCache
 from .redis_cache import RedisCache, log_redis_failure
-from .redis_cluster_cache import RedisClusterCache
-from .redis_semantic_cache import RedisSemanticCache
-from .s3_cache import S3Cache
+
+if TYPE_CHECKING:
+    import litellm.caching.caching as _lazy
+    from litellm.caching.azure_blob_cache import AzureBlobCache as AzureBlobCache
+    from litellm.caching.gcs_cache import GCSCache as GCSCache
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache as QdrantSemanticCache
+    from litellm.caching.redis_cluster_cache import RedisClusterCache as RedisClusterCache
+    from litellm.caching.redis_semantic_cache import RedisSemanticCache as RedisSemanticCache
+    from litellm.caching.s3_cache import S3Cache as S3Cache
+else:
+    _lazy = sys.modules[__name__]
 
 RESPONSE_CACHE_TARGET: Final = "llm_response"
 _IN_MEMORY_TIER_CACHE_TYPES: Final = (LiteLLMCacheType.LOCAL, LiteLLMCacheType.REDIS)
@@ -598,7 +605,7 @@ class Cache:
                 if gcp_ssl_ca_certs is not None:
                     cluster_kwargs["gcp_ssl_ca_certs"] = gcp_ssl_ca_certs
 
-                self.cache = RedisClusterCache(**cluster_kwargs)
+                self.cache = _lazy.RedisClusterCache(**cluster_kwargs)
             else:
                 self.cache = RedisCache(
                     host=host,
@@ -609,7 +616,7 @@ class Cache:
                     **kwargs,
                 )
         elif type == LiteLLMCacheType.REDIS_SEMANTIC:
-            self.cache = RedisSemanticCache(
+            self.cache = _lazy.RedisSemanticCache(
                 host=host,
                 port=port,
                 password=password,
@@ -638,7 +645,7 @@ class Cache:
                 **kwargs,
             )
         elif type == LiteLLMCacheType.QDRANT_SEMANTIC:
-            self.cache = QdrantSemanticCache(
+            self.cache = _lazy.QdrantSemanticCache(
                 qdrant_api_base=qdrant_api_base,
                 qdrant_api_key=qdrant_api_key,
                 collection_name=qdrant_collection_name,
@@ -652,7 +659,7 @@ class Cache:
         elif type == LiteLLMCacheType.LOCAL:
             self.cache = InMemoryCache()
         elif type == LiteLLMCacheType.S3:
-            self.cache = S3Cache(
+            self.cache = _lazy.S3Cache(
                 s3_bucket_name=s3_bucket_name,
                 s3_region_name=s3_region_name,
                 s3_api_version=s3_api_version,
@@ -667,13 +674,13 @@ class Cache:
                 **kwargs,
             )
         elif type == LiteLLMCacheType.GCS:
-            self.cache = GCSCache(
+            self.cache = _lazy.GCSCache(
                 bucket_name=gcs_bucket_name,
                 path_service_account=gcs_path_service_account,
                 gcs_path=gcs_path,
             )
         elif type == LiteLLMCacheType.AZURE_BLOB:
-            self.cache = AzureBlobCache(
+            self.cache = _lazy.AzureBlobCache(
                 account_url=azure_account_url,
                 container=azure_blob_container,
             )
@@ -1606,3 +1613,7 @@ def disable_cache():
 
     litellm.cache = None
     print_verbose(f"LiteLLM: Cache disabled, litellm.cache={litellm.cache}")
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

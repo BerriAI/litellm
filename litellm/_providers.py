@@ -240,6 +240,7 @@ if TYPE_CHECKING:
 
 PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
     {
+        "BaseLLMHTTPHandler": ("litellm.llms.custom_httpx.llm_http_handler", "BaseLLMHTTPHandler"),
         "AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY": (
             "litellm.llms.azure_ai.common_utils",
             "AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY",
@@ -453,6 +454,7 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
 
 PROVIDER_INSTANCES: Final[Mapping[str, str]] = MappingProxyType(
     {
+        "base_llm_http_handler": "BaseLLMHTTPHandler",
         "anthropic_chat_completions": "AnthropicChatCompletion",
         "azure_ai_embedding": "AzureAIEmbedding",
         "azure_anthropic_chat_completions": "AzureAnthropicChatCompletion",

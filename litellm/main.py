@@ -285,7 +285,6 @@ from .litellm_core_utils.streaming_chunk_builder_utils import (
     ChunkProcessor as ChunkProcessor,  # noqa: PLC0414  # public re-export
 )
 from .llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
-from .llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from .llms.custom_llm import custom_chat_llm_router
 from .types.llms.anthropic import AnthropicThinkingParam
 from .types.llms.openai import (
@@ -311,7 +310,6 @@ from .types.utils import (
 
 ####### ENVIRONMENT VARIABLES ###################
 # vertex_text_to_speech is now replaced by VertexAITextToSpeechConfig
-base_llm_http_handler = BaseLLMHTTPHandler()
 base_llm_aiohttp_handler = BaseLLMAIOHTTPHandler()
 
 MOCK_RESPONSE_TYPE = str | Exception | dict | ModelResponse | ModelResponseStream
@@ -1814,7 +1812,7 @@ def _complete_deepseek(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     timeout: Final = ctx.timeout
 
     try:
-        response: Final = base_llm_http_handler.completion(
+        response: Final = _providers.base_llm_http_handler.completion(
             model=model,
             messages=messages,
             headers=headers,
@@ -1949,7 +1947,7 @@ def _complete_azure_ai(
 
         ## COMPLETION CALL
         try:
-            response = base_llm_http_handler.completion(
+            response = _providers.base_llm_http_handler.completion(
                 model=model,
                 messages=messages,
                 headers=headers,
@@ -2107,7 +2105,7 @@ def _complete_fireworks_ai(
     )
 
     try:
-        response: Final = base_llm_http_handler.completion(
+        response: Final = _providers.base_llm_http_handler.completion(
             model=model,
             messages=messages,
             headers=headers,
@@ -2158,7 +2156,7 @@ def _complete_together_ai(ctx: CompletionDispatchContext) -> _CompletionDispatch
     timeout: Final = ctx.timeout
 
     try:
-        response: Final = base_llm_http_handler.completion(
+        response: Final = _providers.base_llm_http_handler.completion(
             model=model,
             messages=messages,
             headers=headers,
@@ -2208,7 +2206,7 @@ def _complete_heroku(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
     timeout: Final = ctx.timeout
 
     try:
-        response: Final = base_llm_http_handler.completion(
+        response: Final = _providers.base_llm_http_handler.completion(
             model=model,
             messages=messages,
             headers=headers,
@@ -2258,7 +2256,7 @@ def _complete_ragflow(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     timeout: Final = ctx.timeout
 
     try:
-        response: Final = base_llm_http_handler.completion(
+        response: Final = _providers.base_llm_http_handler.completion(
             model=model,
             messages=messages,
             headers=headers,
@@ -2291,7 +2289,7 @@ def _complete_ragflow(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
 
 def _complete_scaledown(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     try:
-        return base_llm_http_handler.completion(
+        return _providers.base_llm_http_handler.completion(
             model=ctx.model,
             messages=ctx.messages,
             headers=ctx.headers,
@@ -2341,7 +2339,7 @@ def _complete_xai(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     timeout: Final = ctx.timeout
 
     try:
-        response: Final = base_llm_http_handler.completion(
+        response: Final = _providers.base_llm_http_handler.completion(
             model=model,
             messages=messages,
             headers=headers,
@@ -2415,7 +2413,7 @@ def _complete_groq(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
         ):  # completion(top_k=3) > openai_config(top_k=3) <- allows for dynamic variables to be passed in
             optional_params[k] = v
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -2436,7 +2434,7 @@ def _complete_groq(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
 
 
 def _complete_opencode_go(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    return base_llm_http_handler.completion(  # pyright: ignore[reportUnknownMemberType]  # shared legacy handler has untyped request mappings
+    return _providers.base_llm_http_handler.completion(  # pyright: ignore[reportUnknownMemberType]  # shared legacy handler has untyped request mappings
         model=ctx.model,
         stream=ctx.stream,
         messages=ctx.messages,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # existing dispatch context carries validated messages
@@ -2482,7 +2480,7 @@ def _complete_bedrock_mantle(
     for k, v in _provider_config_items(config):
         if k not in optional_params:
             optional_params[k] = v
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -2544,7 +2542,7 @@ def _complete_a2a(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
 
     headers = headers or litellm.headers
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -2595,7 +2593,7 @@ def _complete_gigachat(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
 
     ## COMPLETION CALL
     try:
-        response: Final = base_llm_http_handler.completion(
+        response: Final = _providers.base_llm_http_handler.completion(
             model=model,
             messages=messages,
             headers=headers,
@@ -2757,7 +2755,7 @@ def _complete_cometapi(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
     api_base = api_base or litellm.api_base or get_secret_str("COMETAPI_API_BASE") or "https://api.cometapi.com/v1"
 
     ## COMPLETION CALL
-    response: Final = base_llm_http_handler.completion(
+    response: Final = _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         headers=headers,
@@ -2805,7 +2803,7 @@ def _complete_minimax(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
 
     api_base = api_base or litellm.api_base or get_secret_str("MINIMAX_API_BASE") or "https://api.minimax.io/v1"
 
-    response: Final = base_llm_http_handler.completion(
+    response: Final = _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         api_base=api_base,
@@ -2849,7 +2847,7 @@ def _complete_hosted_vllm(ctx: CompletionDispatchContext) -> _CompletionDispatch
 
     api_base = api_base or litellm.api_base or get_secret_str("HOSTED_VLLM_API_BASE")
 
-    response: Final = base_llm_http_handler.completion(
+    response: Final = _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         api_base=api_base,
@@ -3048,7 +3046,7 @@ def _complete_custom_openai(
     ## COMPLETION CALL
     try:
         if use_base_llm_http_handler:
-            response = base_llm_http_handler.completion(
+            response = _providers.base_llm_http_handler.completion(
                 model=model,
                 messages=messages,
                 api_base=api_base,
@@ -3131,7 +3129,7 @@ def _complete_mistral(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     api_key = api_key or litellm.api_key or get_secret("MISTRAL_API_KEY")
     api_base = api_base or litellm.api_base or get_secret("MISTRAL_API_BASE") or "https://api.mistral.ai/v1"
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         api_base=api_base,
@@ -3242,7 +3240,7 @@ def _complete_anthropic_text(
     elif disable_url_suffix:
         verbose_logger.debug("LITELLM_ANTHROPIC_DISABLE_URL_SUFFIX is set, skipping /v1/complete suffix")
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -3475,7 +3473,7 @@ def _complete_cohere_chat(ctx: CompletionDispatchContext) -> _CompletionDispatch
 
     verbose_logger.debug("Model: %s, API Base: %s", model, api_base)
     verbose_logger.debug("Provider Config: %s", provider_config)
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -3590,7 +3588,7 @@ def _complete_huggingface(ctx: CompletionDispatchContext) -> _CompletionDispatch
         or litellm.api_key
     )
     hf_headers: Final = headers or litellm.headers
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         headers=hf_headers,
@@ -3625,7 +3623,7 @@ def _complete_oci(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         headers=headers,
@@ -3666,7 +3664,7 @@ def _complete_compactifai(ctx: CompletionDispatchContext) -> _CompletionDispatch
     api_base = api_base or "https://api.compactif.ai/v1"
 
     ## COMPLETION CALL
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         headers=headers,
@@ -3739,7 +3737,7 @@ def _complete_databricks(ctx: CompletionDispatchContext) -> _CompletionDispatchR
 
     ## COMPLETION CALL
     try:
-        response: Final = base_llm_http_handler.completion(
+        response: Final = _providers.base_llm_http_handler.completion(
             model=model,
             stream=stream,
             messages=messages,
@@ -3795,7 +3793,7 @@ def _complete_datarobot(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         headers=headers,
@@ -3870,7 +3868,7 @@ def _complete_openrouter(ctx: CompletionDispatchContext) -> _CompletionDispatchR
             optional_params[k] = v
 
     ## COMPLETION CALL
-    response: Final = base_llm_http_handler.completion(
+    response: Final = _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -3898,7 +3896,7 @@ def _complete_nadir(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     api_base: Final = ctx.api_base or litellm.api_base or get_secret_str("NADIR_API_BASE") or NADIR_DEFAULT_API_BASE
     api_key: Final = ctx.api_key
 
-    response: Final = base_llm_http_handler.completion(
+    response: Final = _providers.base_llm_http_handler.completion(
         model=ctx.model,
         stream=ctx.stream,
         messages=ctx.messages,
@@ -3977,7 +3975,7 @@ def _complete_vercel_ai_gateway(
             optional_params[k] = v
 
     ## COMPLETION CALL
-    response: Final = base_llm_http_handler.completion(
+    response: Final = _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -4004,7 +4002,7 @@ def _complete_vercel_ai_gateway(
 def _complete_edenai(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     api_base: Final = litellm.EdenAIChatConfig.get_api_base(ctx.api_base)
     api_key: Final = litellm.EdenAIChatConfig.get_api_key(ctx.api_key or litellm.api_key)
-    response: Final = base_llm_http_handler.completion(
+    response: Final = _providers.base_llm_http_handler.completion(
         model=ctx.model,
         messages=ctx.messages,
         api_base=api_base,
@@ -4035,7 +4033,7 @@ def _complete_fal_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
         )
     api_base: Final = litellm.FalAIChatConfig.get_api_base(ctx.api_base)
     api_key: Final = litellm.FalAIChatConfig.get_api_key(ctx.api_key or litellm.api_key)
-    response: Final = base_llm_http_handler.completion(
+    response: Final = _providers.base_llm_http_handler.completion(
         model=ctx.model,
         messages=ctx.messages,
         api_base=api_base,
@@ -4271,7 +4269,7 @@ def _complete_vertex_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
         litellm_params["vertex_location"] = vertex_ai_location
         litellm_params["vertex_credentials"] = vertex_credentials
 
-        model_response = base_llm_http_handler.completion(
+        model_response = _providers.base_llm_http_handler.completion(
             model=model,
             stream=stream,
             messages=messages,
@@ -4505,7 +4503,7 @@ def _complete_sagemaker_chat(
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -4739,7 +4737,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
             provider=LlmProviders.BEDROCK,
         )
         model = _providers.BedrockModelInfo.get_claude_platform_model(model)
-        return base_llm_http_handler.completion(
+        return _providers.base_llm_http_handler.completion(
             model=model,
             stream=stream,
             messages=messages,
@@ -4817,7 +4815,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         converse_like_model: Final = model.replace("converse_like/", "")
 
         def converse_like_attempt() -> "_providers.NativeOutputAttemptResult":
-            return base_llm_http_handler.completion(
+            return _providers.base_llm_http_handler.completion(
                 model=converse_like_model,
                 stream=stream,
                 messages=messages,
@@ -4843,7 +4841,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         def invoke_attempt(
             fallback: "_providers.NativeOutputFallback | None",
         ) -> "_providers.NativeOutputAttemptResult":
-            return base_llm_http_handler.completion(
+            return _providers.base_llm_http_handler.completion(
                 model=model,
                 stream=stream,
                 messages=messages,
@@ -4975,7 +4973,7 @@ def _complete_watsonx_text(
     if token is not None:
         optional_params["token"] = token
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -5052,7 +5050,7 @@ def _complete_ollama(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
     if api_key is not None and "Authorization" not in headers:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -5094,7 +5092,7 @@ def _complete_ollama_chat(ctx: CompletionDispatchContext) -> _CompletionDispatch
     if api_key is not None and "Authorization" not in headers:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -5131,7 +5129,7 @@ def _complete_triton(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
     timeout: Final = ctx.timeout
 
     api_base = litellm.api_base or api_base
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -5170,7 +5168,7 @@ def _complete_cloudflare(ctx: CompletionDispatchContext) -> _CompletionDispatchR
     api_base = api_base or litellm.api_base or get_secret("CLOUDFLARE_API_BASE")
 
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -5250,7 +5248,7 @@ def _complete_snowflake(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     )  # Keep this here, otherwise, the httpx.client closes and streaming is impossible
 
     try:
-        response: Final = base_llm_http_handler.completion(
+        response: Final = _providers.base_llm_http_handler.completion(
             model=model,
             messages=messages,
             headers=headers,
@@ -5298,7 +5296,7 @@ def _complete_gradient_ai(ctx: CompletionDispatchContext) -> _CompletionDispatch
     timeout: Final = ctx.timeout
 
     api_base = litellm.api_base or api_base
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -5336,7 +5334,7 @@ def _complete_gdc(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     api_key = api_key or litellm.gdc_key or get_secret_str("GDC_API_KEY") or litellm.api_key
     api_base = api_base or litellm.gdc_api_base or get_secret_str("GDC_API_BASE") or litellm.api_base
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         headers=headers,
@@ -5374,7 +5372,7 @@ def _complete_bytez(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
 
     api_key = api_key or litellm.bytez_key or get_secret_str("BYTEZ_API_KEY") or litellm.api_key
 
-    response: Final = base_llm_http_handler.completion(
+    response: Final = _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         headers=headers,
@@ -5414,7 +5412,7 @@ def _complete_lemonade(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
 
     api_key = api_key or litellm.lemonade_key or get_secret_str("LEMONADE_API_KEY") or litellm.api_key
 
-    response: Final = base_llm_http_handler.completion(
+    response: Final = _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         headers=headers,
@@ -5461,7 +5459,7 @@ def _complete_ovhcloud(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
         or "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
     )
 
-    response: Final = base_llm_http_handler.completion(
+    response: Final = _providers.base_llm_http_handler.completion(
         model=model,
         messages=messages,
         headers=headers,
@@ -5645,7 +5643,7 @@ def _complete_langgraph(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
 
     headers = headers or litellm.headers
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -5744,7 +5742,7 @@ def _complete_langflow(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
 
     headers = headers or litellm.headers
 
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=model,
         stream=stream,
         messages=messages,
@@ -5897,7 +5895,7 @@ def _complete_databricks_agent(ctx: CompletionDispatchContext) -> _CompletionDis
         api_base=ctx.api_base or litellm.api_base,
         api_key=ctx.api_key or litellm.api_key,
     )
-    return base_llm_http_handler.completion(
+    return _providers.base_llm_http_handler.completion(
         model=ctx.model,
         stream=ctx.stream,
         messages=ctx.messages,
@@ -7625,7 +7623,7 @@ def embedding(
             )
         elif custom_llm_provider == "github_copilot":
             api_key = api_key or litellm.api_key
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -7718,7 +7716,7 @@ def embedding(
             if api_key is None:
                 api_key = litellm.api_key or get_secret_str("HOSTED_VLLM_API_KEY")
 
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -7734,7 +7732,7 @@ def embedding(
                 headers=headers or {},
             )
         elif custom_llm_provider == "edenai":
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -7779,7 +7777,7 @@ def embedding(
                 drop_params=drop_unsupported_params,
             )
         elif custom_llm_provider == "oci":
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -7803,7 +7801,7 @@ def embedding(
                 or litellm.api_key
             )
 
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -7847,7 +7845,7 @@ def embedding(
 
             headers = openrouter_headers
 
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -7877,7 +7875,7 @@ def embedding(
                 or get_secret_str("VERCEL_OIDC_TOKEN")
             )
 
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -7933,7 +7931,7 @@ def embedding(
         elif custom_llm_provider == "triton":
             if api_base is None:
                 raise ValueError("api_base is required for triton. Please pass `api_base`")
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -8183,7 +8181,7 @@ def embedding(
             api_base = (
                 api_base or litellm.api_base or get_secret_str("SAMBANOVA_API_BASE") or "https://api.sambanova.ai/v1"
             )
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -8198,7 +8196,7 @@ def embedding(
                 litellm_params={},
             )
         elif custom_llm_provider == "voyage" or custom_llm_provider == "infinity":
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -8223,7 +8221,7 @@ def embedding(
             if "token" in credentials:
                 optional_params["token"] = credentials["token"]
 
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -8257,7 +8255,7 @@ def embedding(
                 aembedding=aembedding,
             )
         elif custom_llm_provider == "sap":
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -8308,7 +8306,7 @@ def embedding(
                 transformed_input = [input]
             else:
                 transformed_input = input
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=transformed_input,
                 custom_llm_provider=custom_llm_provider,
@@ -8334,7 +8332,7 @@ def embedding(
                 headers = extra_headers
             else:
                 headers = {}
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 timeout=timeout,
@@ -8365,7 +8363,7 @@ def embedding(
                 headers = extra_headers
             else:
                 headers = {}
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 timeout=timeout,
@@ -8388,7 +8386,7 @@ def embedding(
                 or get_secret_str("OVHCLOUD_API_BASE")
                 or "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
             )
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -8407,7 +8405,7 @@ def embedding(
             api_base = (
                 api_base or litellm.api_base or get_secret_str("COMETAPI_API_BASE") or "https://api.cometapi.com/v1"
             )
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -8443,7 +8441,7 @@ def embedding(
             )
         elif custom_llm_provider == "snowflake":
             api_key = api_key or get_secret_str("SNOWFLAKE_JWT")
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -8465,7 +8463,7 @@ def embedding(
                 or get_secret_str("GIGACHAT_CREDENTIALS")
                 or get_secret_str("GIGACHAT_API_KEY")
             )
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -8480,7 +8478,7 @@ def embedding(
                 litellm_params={"ssl_verify": kwargs.get("ssl_verify", None)},
             )
         elif custom_llm_provider == "perplexity":
-            response = base_llm_http_handler.embedding(
+            response = _providers.base_llm_http_handler.embedding(
                 model=model,
                 input=input,
                 custom_llm_provider=custom_llm_provider,
@@ -9358,7 +9356,7 @@ def transcription(
         )
     elif custom_llm_provider == "nvidia_riva":
         # NVIDIA Riva is gRPC-based, not HTTP. It has its own dedicated handler
-        # rather than going through base_llm_http_handler.
+        # rather than going through _providers.base_llm_http_handler.
         response = _providers.nvidia_riva_audio_transcriptions.audio_transcriptions(
             model=model,
             audio_file=file,
@@ -9427,7 +9425,7 @@ def transcription(
             )
     elif provider_config is not None:
         try:
-            response = base_llm_http_handler.audio_transcriptions(
+            response = _providers.base_llm_http_handler.audio_transcriptions(
                 model=model,
                 audio_file=file,
                 optional_params=optional_params,
@@ -9620,7 +9618,7 @@ def speech(
     response: HttpxBinaryResponseContent | Coroutine[object, object, HttpxBinaryResponseContent] | None = None
     if custom_llm_provider in ("edenai", "dashscope", "replicate") and text_to_speech_provider_config is not None:
         litellm_params_dict["api_base"] = caller_api_base if custom_llm_provider == "dashscope" else api_base
-        response = base_llm_http_handler.text_to_speech_handler(
+        response = _providers.base_llm_http_handler.text_to_speech_handler(
             model=model,
             input=input,
             voice=voice if isinstance(voice, str) else None,
@@ -9733,7 +9731,7 @@ def speech(
                 logging_obj=logging_obj,
                 timeout=http_timeout,
                 extra_headers=extra_headers,
-                base_llm_http_handler=base_llm_http_handler,
+                base_llm_http_handler=_providers.base_llm_http_handler,
                 aspeech=aspeech or False,
                 api_base=api_base,
                 api_key=api_key,
@@ -9834,7 +9832,7 @@ def speech(
         if api_key is not None:
             litellm_params_dict["api_key"] = api_key
 
-        response = base_llm_http_handler.text_to_speech_handler(
+        response = _providers.base_llm_http_handler.text_to_speech_handler(
             model=model,
             input=input,
             voice=voice_id,
@@ -9856,7 +9854,7 @@ def speech(
             litellm_params_dict["api_key"] = api_key
 
         try:
-            response = base_llm_http_handler.text_to_speech_handler(  # rebind-ok: set per provider branch  # pyright: ignore[reportUnknownMemberType]  # untyped shared TTS handler, as for every provider branch
+            response = _providers.base_llm_http_handler.text_to_speech_handler(  # rebind-ok: set per provider branch  # pyright: ignore[reportUnknownMemberType]  # untyped shared TTS handler, as for every provider branch
                 model=model,
                 input=input,
                 voice=voice if isinstance(voice, str) else None,
@@ -9932,7 +9930,7 @@ def speech(
             logging_obj=logging_obj,
             timeout=http_timeout,
             extra_headers=headers,
-            base_llm_http_handler=base_llm_http_handler,
+            base_llm_http_handler=_providers.base_llm_http_handler,
             aspeech=aspeech or False,
             api_base=api_base,
             api_key=None,  # Vertex AI uses OAuth, not API key
@@ -9978,7 +9976,7 @@ def speech(
             logging_obj=logging_obj,
             timeout=http_timeout,
             extra_headers=extra_headers,
-            base_llm_http_handler=base_llm_http_handler,
+            base_llm_http_handler=_providers.base_llm_http_handler,
             aspeech=aspeech or False,
             api_base=api_base,
             api_key=api_key,
@@ -10008,7 +10006,7 @@ def speech(
             # Extract voice_id from dict if needed
             voice_str = voice.get("voice_id") or voice.get("id") or voice.get("name")
 
-        response = base_llm_http_handler.text_to_speech_handler(
+        response = _providers.base_llm_http_handler.text_to_speech_handler(
             model=model,
             input=input,
             voice=voice_str,
@@ -10036,7 +10034,7 @@ def speech(
 
         mistral_voice: Final[str | None] = voice if isinstance(voice, str) else None
 
-        response = base_llm_http_handler.text_to_speech_handler(
+        response = _providers.base_llm_http_handler.text_to_speech_handler(
             model=model,
             input=input,
             voice=mistral_voice,
@@ -10071,7 +10069,7 @@ def speech(
             logging_obj=logging_obj,
             timeout=http_timeout,
             extra_headers=extra_headers,
-            base_llm_http_handler=base_llm_http_handler,
+            base_llm_http_handler=_providers.base_llm_http_handler,
             aspeech=aspeech or False,
             api_base=api_base,
             api_key=api_key,

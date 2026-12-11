@@ -38,7 +38,7 @@ from litellm._internal_context import (
     post_response_phase,
     request_parent_otel_span,
 )
-from litellm._lazy_imports import get_token_counter_new
+from litellm._lazy_imports import get_token_counter_new, lazy_names, resolve_lazy_attribute
 from litellm._logging import (
     is_debugging_on,
     redact_string,
@@ -224,15 +224,10 @@ from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.agents import LiteLLMSendMessageResponse
-from litellm.types.containers.main import ContainerObject
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from litellm.types.integrations.s3_v2 import S3PartitionGranularity
-from litellm.types.interactions import (
-    InteractionsAPIResponse,
-    InteractionsAPIStreamingResponse,
-)
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD, STREAM_USAGE_STRIPPED_FIELD
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -317,6 +312,14 @@ from .specialty_caches.dynamic_logging_cache import DynamicLoggingCache
 from .specialty_caches.service_trace_id_cache import in_memory_trace_id_cache
 
 if TYPE_CHECKING:
+    import litellm.litellm_core_utils.litellm_logging as _lazy
+    from litellm.types.containers.main import ContainerObject as ContainerObject
+    from litellm.types.interactions import InteractionsAPIResponse as InteractionsAPIResponse
+    from litellm.types.interactions import InteractionsAPIStreamingResponse as InteractionsAPIStreamingResponse
+else:
+    _lazy = sys.modules[__name__]
+
+if TYPE_CHECKING:
     from litellm import _logging_integrations as _integrations
 else:
     _integrations = BoundIntegrations(__name__)
@@ -325,6 +328,8 @@ else:
 def __getattr__(name: str) -> object:
     if name in INTEGRATION_ATTRIBUTES:
         return getattr(_integrations, name)
+    if name in lazy_names(__name__):
+        return resolve_lazy_attribute(__name__, name)
     return provider_attribute(name)
 
 
@@ -4284,8 +4289,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _with_client_facing_stream_model(
         self,
-        response: ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse,
-    ) -> ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse:
+        response: "ModelResponse | TextCompletionResponse | ResponsesAPIResponse | _lazy.InteractionsAPIResponse",
+    ) -> "ModelResponse | TextCompletionResponse | ResponsesAPIResponse | _lazy.InteractionsAPIResponse":
         model: Final = self.client_facing_stream_model
         if model is None or response.model in (None, model):
             return response
@@ -4334,17 +4339,17 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _with_response_id(
         self,
-        response: ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse,
+        response: "ModelResponse | TextCompletionResponse | ResponsesAPIResponse | _lazy.InteractionsAPIResponse",
         response_id: str | None,
-    ) -> ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse:
+    ) -> "ModelResponse | TextCompletionResponse | ResponsesAPIResponse | _lazy.InteractionsAPIResponse":
         if response_id is None or response.id == response_id:
             return response
         return response.model_copy(update={"id": response_id})
 
     def _client_facing_streaming_response(
         self,
-        response: ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse,
-    ) -> ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse:
+        response: "ModelResponse | TextCompletionResponse | ResponsesAPIResponse | _lazy.InteractionsAPIResponse",
+    ) -> "ModelResponse | TextCompletionResponse | ResponsesAPIResponse | _lazy.InteractionsAPIResponse":
         continued_response_id: Final = self.model_call_details.get("continued_response_id")
         return self._with_response_id(
             self._with_response_id(
@@ -4537,7 +4542,7 @@ class Logging(LiteLLMLoggingBaseClass):
             or isinstance(logging_result, OpenAIDecisionResponse)
             or isinstance(logging_result, ExtractionResponse)
             or (
-                isinstance(logging_result, InteractionsAPIResponse)
+                isinstance(logging_result, _lazy.InteractionsAPIResponse)
                 and logging_result.usage is not None
                 and self._is_interactions_create_call_type()
             )
@@ -4546,7 +4551,7 @@ class Logging(LiteLLMLoggingBaseClass):
             or isinstance(logging_result, dict)
             and logging_result.get("object") == "search"  # Search API (dict format)
             or isinstance(logging_result, VideoObject)
-            or isinstance(logging_result, ContainerObject)
+            or isinstance(logging_result, _lazy.ContainerObject)
             or isinstance(logging_result, LiteLLMSendMessageResponse)  # A2A
             or (self.call_type == CallTypes.call_mcp_tool.value)
         ):
@@ -4578,7 +4583,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
     async def async_log_background_interaction_completion(
         self,
-        result: InteractionsAPIResponse,
+        result: "_lazy.InteractionsAPIResponse",
     ) -> None:
         """
         Log the terminal result of a background interaction as a fresh success
@@ -4790,7 +4795,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 ModelResponse
                 | TextCompletionResponse
                 | ResponsesAPIResponse
-                | InteractionsAPIResponse
+                | _lazy.InteractionsAPIResponse
                 | TranscriptionResponse
                 | ImageResponse
                 | None
@@ -6646,15 +6651,7 @@ class Logging(LiteLLMLoggingBaseClass):
         end_time: datetime.datetime,
         is_async: bool,
         streaming_chunks: list[object],
-    ) -> (
-        ModelResponse
-        | TextCompletionResponse
-        | ResponsesAPIResponse
-        | InteractionsAPIResponse
-        | TranscriptionResponse
-        | ImageResponse
-        | None
-    ):
+    ) -> "ModelResponse | TextCompletionResponse | ResponsesAPIResponse | _lazy.InteractionsAPIResponse | TranscriptionResponse | ImageResponse | None":
         if self.stream is not True:
             return None
         if isinstance(result, (ModelResponse, TextCompletionResponse, TranscriptionResponse, ImageResponse)):
@@ -6685,15 +6682,15 @@ class Logging(LiteLLMLoggingBaseClass):
                     ),
                 )
             return result.response
-        elif isinstance(result, InteractionsAPIStreamingResponse):
+        elif isinstance(result, _lazy.InteractionsAPIStreamingResponse):
             return self._assemble_completed_interaction_response(result)
         else:
             return None
 
     @staticmethod
     def _assemble_completed_interaction_response(
-        result: InteractionsAPIStreamingResponse,
-    ) -> InteractionsAPIResponse | None:
+        result: "_lazy.InteractionsAPIStreamingResponse",
+    ) -> "_lazy.InteractionsAPIResponse | None":
         """
         The Interactions API streaming iterator hands the terminal event to the
         success handlers: ``interaction.completed`` may carry the full
@@ -6702,9 +6699,9 @@ class Logging(LiteLLMLoggingBaseClass):
         response so cost calculation and spend tracking see one shape.
         """
         if result.event_type == "interaction.completed" and result.interaction is not None:
-            return InteractionsAPIResponse.model_validate(result.interaction)
+            return _lazy.InteractionsAPIResponse.model_validate(result.interaction)
         if result.status == "completed":
-            return InteractionsAPIResponse.model_validate(
+            return _lazy.InteractionsAPIResponse.model_validate(
                 result.model_dump(
                     exclude={
                         "event_type",

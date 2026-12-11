@@ -37,10 +37,12 @@ from typing import (
     Union,
 )
 from collections.abc import Mapping
+
 if TYPE_CHECKING:
     from litellm.types.integrations.datadog import DatadogInitParams
     from litellm.types.integrations.newrelic import NewRelicInitParams
 from litellm.litellm_core_utils.env_flags import drop_params_env_flag, env_flag
+
 if TYPE_CHECKING:
     from litellm.types.integrations.pointfive import PointFiveInitParams
     from litellm.types.integrations.zerobus import ZerobusInitParams
@@ -53,6 +55,7 @@ from litellm._logging import (
     log_level,
 )
 from litellm._logging import suppress_startup_output as suppress_startup_output
+
 if TYPE_CHECKING:
     from litellm.integrations.agent_tracing import trace_agent as trace_agent
 import re
@@ -94,6 +97,7 @@ from litellm.constants import (
     DEFAULT_SOFT_BUDGET,
     DEFAULT_ALLOWED_FAILS,
 )
+
 if TYPE_CHECKING:
     import httpx
     from openai import DefaultAsyncHttpxClient, DefaultHttpxClient
@@ -1494,7 +1498,6 @@ if TYPE_CHECKING:
 
     from .utils import client
 
-
     from .llms.custom_llm import CustomLLM
     from .llms.anthropic.common_utils import AnthropicModelInfo
     from .llms.ai21.chat.transformation import AI21ChatConfig, AI21ChatConfig as AI21Config
@@ -1503,7 +1506,6 @@ if TYPE_CHECKING:
     )  # here to prevent breaking changes
     from .llms.deprecated_providers.aleph_alpha import AlephAlphaConfig
     from .llms.gemini.common_utils import GeminiModelInfo
-
 
     from .llms.vertex_ai.vertex_embeddings.transformation import (
         VertexAITextEmbeddingConfig,
