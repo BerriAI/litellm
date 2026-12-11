@@ -1,7 +1,10 @@
 import asyncio
 import json
+import logging
 import threading
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,11 +15,15 @@ import respx
 
 import litellm
 
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.llms.vertex_ai.context_caching import vertex_ai_context_caching
 from litellm.llms.vertex_ai.context_caching.known_cached_contents import KnownCachedContents, parse_expire_time
 from litellm.llms.vertex_ai.context_caching.vertex_ai_context_caching import ContextCachingEndpoints
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.utils import get_prompt_cache_min_tokens
 
 _REGISTRY_MODULE: Final = "litellm.llms.vertex_ai.context_caching.known_cached_contents"
@@ -669,3 +676,102 @@ async def test_cache_rejected_on_a_resume_hop_is_not_sent_again(
     sent: Final = [json.loads(call.request.content)["cachedContent"] for call in generate_route.calls]
     assert sent == ["cachedContents/deleted", "cachedContents/deleted", "cachedContents/fresh"]
     assert list_route.call_count == 2
+
+
+class _CacheRecoveredErrorCallback(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[dict[str, object]] = []
+        self._received = threading.Event()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.events.append(dict(kwargs))
+        self._received.set()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.events.append(dict(kwargs))
+        self._received.set()
+
+    async def wait_for_event(self) -> dict[str, object]:
+        await asyncio.sleep(0)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+        assert self._received.wait(timeout=5.0), "timed out waiting for success callback"
+        assert len(self.events) == 1
+        return self.events[0]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.asyncio
+async def test_rejected_cache_retry_reports_recovered_error_logs_warning_and_preserves_pre_call(
+    respx_mock: respx.MockRouter,
+    fake_provider_credentials: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sync_mode: bool,
+    stream: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.get(url__regex=r".*/cachedContents.*").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.post(url__regex=r".*/cachedContents$").mock(
+        side_effect=[
+            httpx.Response(200, json=_created("cachedContents/deleted", _FAR_FUTURE)),
+            httpx.Response(200, json=_created("cachedContents/fresh", _FAR_FUTURE)),
+        ]
+    )
+    respx_mock.post(url__regex=r".*:(stream)?[gG]enerateContent.*").mock(
+        side_effect=[_generated(stream), _rejected(404, "CachedContent not found"), _generated(stream)]
+    )
+
+    assert await _complete(sync_mode, stream) == "ok"
+    await asyncio.sleep(0)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+    litellm.utils.executor.submit(lambda: None).result(timeout=5.0)
+
+    recorder: Final = _CacheRecoveredErrorCallback()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        assert await _complete(sync_mode, stream) == "ok"
+
+    event: Final = await recorder.wait_for_event()
+    standard_logging_object: Final = event["standard_logging_object"]
+    assert isinstance(standard_logging_object, Mapping)
+    recovered: Final = standard_logging_object["recovered_provider_errors"]
+    assert isinstance(recovered, list) and len(recovered) == 1
+    assert recovered[0]["attempt"] == 1
+    assert recovered[0]["status_code"] == 404
+    assert recovered[0]["trigger"] == "rejected_cache_rebuild"
+    assert "CachedContent not found" in recovered[0]["error_message"]
+
+    retried_body: Final = event["retried_request_body"]
+    assert isinstance(retried_body, Mapping)
+    assert retried_body["cachedContent"] == "cachedContents/fresh"
+
+    additional_args: Final = event["additional_args"]
+    assert isinstance(additional_args, Mapping)
+    complete_input: Final = additional_args["complete_input_dict"]
+    original_logged: Final = json.loads(complete_input) if isinstance(complete_input, str) else complete_input
+    assert isinstance(original_logged, Mapping)
+    assert original_logged["cachedContent"] == "cachedContents/deleted"
+
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "status=404" in msg
+        and "trigger=rejected_cache_rebuild" in msg
+        and "model=gemini-3.1-pro" in msg
+        and "attempt=2" in msg
+        for msg in warnings
+    ), warnings
+
+    headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_id="call-cache-1",
+        model_id=None,
+        cache_key=None,
+        api_base=None,
+        version=None,
+        response_cost=None,
+        hidden_params={},
+        litellm_logging_obj=SimpleNamespace(model_call_details=event),
+    )
+    assert headers.get("x-litellm-recovered-provider-errors") == "1"
