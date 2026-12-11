@@ -5,14 +5,14 @@ import time
 import traceback
 import types
 import uuid
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial, reduce
 from types import EllipsisType
-from typing import Final, NoReturn, Protocol, TypeAlias, overload
+from typing import TYPE_CHECKING, Final, NoReturn, Protocol, TypeAlias, overload
 from urllib.parse import urlsplit
 
 import anyio
@@ -57,6 +57,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
     MCP_TOOL_LISTING_TIMEOUT,
+    UNSAFE_PROXY_RESPONSE_HEADERS,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
@@ -67,6 +68,7 @@ from litellm.proxy._types import (
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     publish_cache_invalidation,
 )
+from litellm.proxy.common_utils.openai_error_payload import sendable_headers
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
@@ -125,6 +127,7 @@ from litellm.proxy.mcp_server.interactions import (
     target_digest,
 )
 from litellm.proxy.mcp_server.legacy_callbacks import get_scope_response
+from litellm.proxy.mcp_server.mcp_debug import MCPCallbackResponseHeaders, active_callback_response_headers
 from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: F401  # legacy module exports
     MCPServerManager,
     ResourceListingFailed,
@@ -192,6 +195,9 @@ from litellm.types.mcp import (
 from litellm.types.mcp_server.mcp_server_manager import MCPInfo, MCPServer
 from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall
 from litellm.utils import Rules, client, function_setup
+
+if TYPE_CHECKING:
+    from litellm.proxy.utils import ProxyLogging
 
 __all__ = (
     "_MCP_CREDENTIAL_REQUEST_FIELDS",
@@ -4020,6 +4026,51 @@ async def _discover_tools_listing(
         return ListToolsResult(tools=[])
 
 
+async def _record_callback_response_headers(
+    holder: MCPCallbackResponseHeaders | None,
+    context: OperationContext,
+    params: CallToolRequestParams,
+    proxy_logging: "ProxyLogging",
+) -> None:
+    if holder is None:
+        return
+    headers: Final = await proxy_logging.post_call_response_headers_hook(  # pyright: ignore[reportUnknownMemberType]  # the hook takes a bare dict
+        data={
+            **(holder.data or {"name": params.name, "arguments": params.arguments}),
+            "model": f"MCP: {params.name}",
+        },
+        user_api_key_dict=context.user_api_key_auth or UserAPIKeyAuth(),
+        response=holder.response,
+        request_headers=dict(context.raw_headers or {}),
+    )
+    holder.record_headers(_relayable_callback_headers(headers.items()))
+
+
+def _relayable_callback_headers(returned: Iterable[tuple[object, object]]) -> Mapping[str, str]:
+    return sendable_headers(
+        {
+            name: value
+            for name, value in returned
+            if isinstance(name, str) and name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
+        }
+    )
+
+
+async def _call_tool_with_callback_response_headers(
+    context: OperationContext,
+    params: CallToolRequestParams,
+    host_progress_callback: ProgressCallback | None,
+    proxy_logging: "ProxyLogging",
+) -> CallToolResult | InputRequiredResult:
+    try:
+        result: Final = await _execute_mcp_server_tool_call(context, params, host_progress_callback)
+    except Exception:
+        await _record_callback_response_headers(active_callback_response_headers(), context, params, proxy_logging)
+        raise
+    await _record_callback_response_headers(active_callback_response_headers(), context, params, proxy_logging)
+    return result
+
+
 async def _execute_mcp_server_tool_call(
     context: OperationContext, params: CallToolRequestParams, host_progress_callback: ProgressCallback | None = None
 ) -> CallToolResult | InputRequiredResult:
@@ -4046,6 +4097,7 @@ async def _execute_mcp_server_tool_call(
 
     verbose_logger.debug("MCP mcp_server_tool_call - User API Key Auth from context: %s", user_api_key_auth)
 
+    callback_headers: Final = active_callback_response_headers() or MCPCallbackResponseHeaders()
     try:
         # Inside this try so virtual-tool errors convert to isError
         # CallToolResult instead of raising out of the protocol handler.
@@ -4061,6 +4113,7 @@ async def _execute_mcp_server_tool_call(
                 client_ip=_client_ip,
             )
             if artifact_tool_result is not None:
+                callback_headers.response = artifact_tool_result
                 return artifact_tool_result
 
         virtual_tool_result: Final = await _dispatch_virtual_mcp_tool(
@@ -4077,6 +4130,7 @@ async def _execute_mcp_server_tool_call(
             incoming_bearer_token=context.incoming_bearer_token,
         )
         if virtual_tool_result is not None:
+            callback_headers.response = virtual_tool_result
             return virtual_tool_result
 
         # Create a body date for logging
@@ -4119,6 +4173,7 @@ async def _execute_mcp_server_tool_call(
         else:
             data = body_data
 
+        callback_headers.data = data
         response: Final = await call_mcp_tool(
             user_api_key_auth=user_api_key_auth,
             mcp_auth_header=mcp_auth_header,
@@ -4194,6 +4249,7 @@ async def _execute_mcp_server_tool_call(
             is_error=True,
         )
 
+    callback_headers.response = response
     return response
 
 
@@ -4613,7 +4669,11 @@ class GatewayOperations:
                     context, params or PaginatedRequestParams(), self._host_progress_callback
                 )
             case CallToolRequest(params=params):
-                return await _execute_mcp_server_tool_call(context, params, self._host_progress_callback)
+                from litellm.proxy.proxy_server import proxy_logging_obj
+
+                return await _call_tool_with_callback_response_headers(
+                    context, params, self._host_progress_callback, proxy_logging_obj
+                )
             case ListPromptsRequest(params=params):
                 return await _execute_list_prompts(
                     context, params or PaginatedRequestParams(), self._host_progress_callback
