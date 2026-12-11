@@ -21011,6 +21011,10 @@
         "label": "流式超时时间（秒）",
         "placeholder": "输入流式超时时间"
       },
+      "keepaliveTimeout": {
+        "label": "长连接保活超时时间（秒）",
+        "placeholder": "输入上游长连接保活超时时间"
+      },
       "modelAccessGroups": {
         "label": "模型访问组",
         "placeholder": "选择已有访问组，或输入名称创建新访问组",

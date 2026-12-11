@@ -225,6 +225,8 @@ _SERVICE_VERB_BY_CALL_TYPE: Final[dict[str, str]] = {
     "async_lpop_pipeline": "lpop",
     "async_rpush_pipeline": "rpush",
     "async_rpush_and_trim": "rpush",
+    "async_llen": "llen",
+    "async_llen_pipeline": "llen",
     "increment_cache_ttl": "ttl",
     "increment_cache_expire": "expire",
     "async_ping": "ping",

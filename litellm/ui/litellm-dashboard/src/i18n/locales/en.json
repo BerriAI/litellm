@@ -21160,6 +21160,10 @@
         "label": "Stream Timeout (seconds)",
         "placeholder": "Enter stream timeout"
       },
+      "keepaliveTimeout": {
+        "label": "Keep-Alive Timeout (seconds)",
+        "placeholder": "Enter upstream keep-alive timeout"
+      },
       "modelAccessGroups": {
         "label": "Model Access Groups",
         "placeholder": "Select existing groups or type to create new ones",
