@@ -1639,6 +1639,25 @@ def _json_node_count(value: object) -> int:
     return sum(1 for _ in _json_nodes(cast(JsonValue, value)))  # cast-ok: schemas are JSON request data
 
 
+def _type_branch(node: Mapping[str, object], json_type: str) -> dict[str, object]:
+    if json_type in ("object", "array"):
+        return {
+            "type": json_type,
+            **{key: deepcopy(value) for key, value in node.items() if key in _OBJECT_AND_ARRAY_FIELDS},
+        }
+    if json_type == "integer" and isinstance(node.get("enum"), list):
+        return {"type": json_type, "enum": [value for value in _list_field(node, "enum") if value is not None]}
+    return {"type": json_type}
+
+
+def _merged_branches(
+    node: Mapping[str, object], type_branches: Sequence[Mapping[str, object]], existing_branches: Sequence[object]
+) -> list[object]:
+    parent_fields: Final = _fields_for_anyof_branches(node)
+    with_parent_fields: Final = tuple({**parent_fields, **type_branch} for type_branch in type_branches)
+    return list(chain.from_iterable(_branches_for_types(branch, with_parent_fields) for branch in existing_branches))
+
+
 def _convert_schema_types(schema: object, depth: int = 0) -> None:
     """
     Convert type arrays and lowercase types for Vertex AI compatibility.
@@ -1662,72 +1681,35 @@ def _convert_schema_types_within(schema: object, depth: int, merged_nodes_left: 
     type_val: Final = node.get("type")
     type_names: Final = (type_val,) if isinstance(type_val, str) else _list_field(node, "type")
     existing_branches: Final = _list_field(node, "anyOf")
-    merges_branches: Final = bool(type_names and existing_branches)
-    # Handle type field
-    if "type" in node:
-        if len(type_names) > 1 or merges_branches:
-            # Convert type arrays to anyOf format
-            any_of: Final[list[dict[str, object]]] = []
-            for t in type_names:
-                if not isinstance(t, str):
-                    continue
-                if t == "null":
-                    # Keep null entry minimal so we can strip it later.
-                    any_of.append({"type": "null"})
-                    continue
+    tries_merge: Final = bool(type_names and existing_branches) and merged_nodes_left > 0
+    type_branches: Final = (
+        tuple(_type_branch(node, t) for t in type_names if isinstance(t, str))
+        if tries_merge or len(type_names) > 1
+        else ()
+    )
+    merged: Final = _merged_branches(node, type_branches, existing_branches) if tries_merge and type_branches else []
+    merged_nodes: Final = _json_node_count(merged)
+    merges: Final = bool(merged) and merged_nodes <= merged_nodes_left
+    new_branches: Final = merged if merges else (list(type_branches) if len(type_names) > 1 else None)
+    if new_branches is not None:
+        if any(t in ("object", "array") for t in type_names):
+            for field in _OBJECT_AND_ARRAY_FIELDS:
+                node.pop(field, None)
+        node["anyOf"] = new_branches
+        node.pop("type")
+    elif type_names:
+        node["type"] = type_names[0]
 
-                # For object/array types, include type-specific fields
-                if t in ("object", "array"):
-                    item_schema: dict[str, object] = {"type": t}
-                    # Move type-specific fields into this anyOf item
-                    for field in _OBJECT_AND_ARRAY_FIELDS:
-                        if field in node:
-                            item_schema[field] = deepcopy(node[field])
-                    any_of.append(item_schema)
-                elif t == "integer" and "enum" in node and isinstance(node["enum"], list):
-                    any_of.append(
-                        {
-                            "type": t,
-                            "enum": [
-                                value
-                                for value in cast(list[object], node["enum"])  # cast-ok: an untyped JSON list
-                                if value is not None
-                            ],
-                        }
-                    )
-                else:
-                    # For primitive types, only include the type
-                    any_of.append({"type": t})
-
-            # Remove type-specific fields from parent if we moved them into anyOf
-            has_object_or_array: Final = any(t in ("object", "array") for t in type_names if isinstance(t, str))
-            if has_object_or_array:
-                for field in _OBJECT_AND_ARRAY_FIELDS:
-                    node.pop(field, None)
-
-            parent_fields: Final = _fields_for_anyof_branches(node)
-            type_branches: Final = tuple({**parent_fields, **type_branch} for type_branch in any_of)
-            node["anyOf"] = (
-                list(chain.from_iterable(_branches_for_types(branch, type_branches) for branch in existing_branches))
-                if existing_branches
-                else any_of
-            )
-            node.pop("type")
-        elif type_names:
-            node["type"] = type_names[0]
-
-    nodes_left: Final = merged_nodes_left - (_json_node_count(node["anyOf"]) if merges_branches else 0)
-    if nodes_left < 0:
-        raise ValueError(
-            f"Schema grows past {_MAX_MERGED_ANYOF_NODES} nodes when its anyOf branches take the type and fields "
-            "beside them, which Vertex AI requires. Please check the schema for anyOf nested under anyOf."
-        )
     children: Final = (
         *_dict_field(node, "properties").values(),
         *((node["items"],) if "items" in node else ()),
         *_list_field(node, "anyOf"),
     )
-    return reduce(lambda left, child: _convert_schema_types_within(child, depth + 1, left), children, nodes_left)
+    return reduce(
+        lambda left, child: _convert_schema_types_within(child, depth + 1, left),
+        children,
+        merged_nodes_left - merged_nodes,
+    )
 
 
 def get_vertex_project_id_from_url(url: str) -> str | None:

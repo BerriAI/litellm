@@ -3534,7 +3534,7 @@ def test_build_vertex_schema_keeps_a_boolean_anyof_branch():
 
 
 @pytest.mark.timeout(10)
-def test_build_vertex_schema_refuses_anyof_branches_that_multiply_past_the_node_budget():
+def test_build_vertex_schema_stops_merging_anyof_branches_once_they_pass_the_node_budget():
     leaf: Final[dict[str, JsonValue]] = {"type": "string"}
     nested: Final = reduce(
         lambda inner, _: {
@@ -3546,8 +3546,10 @@ def test_build_vertex_schema_refuses_anyof_branches_that_multiply_past_the_node_
         leaf,
     )
 
-    with pytest.raises(ValueError, match="anyOf"):
-        build_vertex_schema({"type": "object", "properties": {"field": nested}})
+    built: Final = build_vertex_schema({"type": "object", "properties": {"field": nested}})
+
+    assert built["properties"]["field"]["anyOf"][0]["properties"]["b"] == {"type": "string"}
+    assert len(repr(built)) < 1_000_000
 
 
 @pytest.mark.timeout(10)
