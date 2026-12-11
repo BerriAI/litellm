@@ -523,6 +523,8 @@ PROVIDERS_DROPPING_UNDECLARED_PDF_INPUT: Final = frozenset({"azure_ai"})
 
 
 def _cost_map_pdf_input_support(model: str, custom_llm_provider: str) -> bool | None:
+    if custom_llm_provider == "litellm_proxy":
+        return None
     if custom_llm_provider in PROVIDERS_WITHOUT_DOCUMENT_INPUT or is_explicitly_disabled_factory(
         model, custom_llm_provider, "supports_pdf_input"
     ):

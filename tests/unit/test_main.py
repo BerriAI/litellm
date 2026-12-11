@@ -15189,6 +15189,30 @@ def test_pdf_to_ollama_is_rejected_without_drop_params() -> None:
         litellm.completion(model="ollama_chat/llama3.2", messages=_pdf_messages(), api_base="http://127.0.0.1:9")
 
 
+def _model_without_pdf_input() -> str:
+    return next(
+        name for name, entry in litellm.model_cost.items() if "/" not in name and entry.get("supports_pdf_input") is False
+    )
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_pdf_to_another_litellm_proxy_is_sent_whatever_a_same_named_cost_map_row_says(
+    respx_mock: respx.MockRouter, drop_params: bool
+) -> None:
+    api_base: Final = "http://localhost:12364"
+    _mock_pdf_chat_route(respx_mock, api_base)
+
+    litellm.completion(
+        model=f"litellm_proxy/{_model_without_pdf_input()}",
+        messages=_pdf_messages(),
+        api_base=api_base,
+        api_key="fake_litellm_proxy_key",
+        drop_params=drop_params,
+    )
+
+    assert _sent_messages(respx_mock) == _pdf_messages()
+
+
 def _azure_ai_model_without_pdf_input() -> str:
     return next(
         name
