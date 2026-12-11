@@ -86,6 +86,7 @@ BACKEND_PATH_PREFIXES: tuple[str, ...] = (
     "/management/v1/",
     # Spend / analytics
     "/spend/",
+    "/tpm-allocation/",
     "/analytics/",
     "/lens/",
     "/v1/traces",

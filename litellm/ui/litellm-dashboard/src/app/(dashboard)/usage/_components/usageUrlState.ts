@@ -18,11 +18,12 @@ export const USAGE_TABS = [
   "mcp",
   "endpoints",
   "errors",
+  "tpm-allocation",
   "reconciliation",
 ] as const;
 export type UsageTab = (typeof USAGE_TABS)[number];
 export const DEFAULT_USAGE_TAB: UsageTab = "cost";
-const ADMIN_ONLY_TABS: readonly string[] = ["errors", "reconciliation"];
+const ADMIN_ONLY_TABS: readonly string[] = ["errors", "tpm-allocation", "reconciliation"];
 
 const entityIds = parseAsNativeArrayOf(parseAsString);
 
