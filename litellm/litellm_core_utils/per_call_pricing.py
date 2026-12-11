@@ -1,5 +1,6 @@
 """The price entry for a single call that sets its own custom pricing, built without writing ``litellm.model_cost``."""
 
+import functools
 from collections.abc import Mapping
 from typing import Final, Literal
 
@@ -10,7 +11,11 @@ from litellm.litellm_core_utils.ptu_pricing import zeroed_ptu_pricing
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
-_MODEL_INFO: Final = TypeAdapter(ModelInfo)
+
+
+@functools.cache
+def _model_info_adapter() -> TypeAdapter[ModelInfo]:
+    return TypeAdapter(ModelInfo)
 
 
 def _router_deployment_model_info(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -59,7 +64,7 @@ def per_call_model_info(
         {**row, **{key: value for key, value in registered.items() if value is not None}} if registered else row
     )
     zeroed: Final = zeroed_ptu_pricing(deployment, custom) if deployment is not None else None
-    return _MODEL_INFO.validate_python(
+    return _model_info_adapter().validate_python(
         {
             **catalog,
             **_token_rates_cleared_for_per_second_overrides(custom),

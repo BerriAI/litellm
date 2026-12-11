@@ -56,10 +56,8 @@ from .base_cache import BaseCache, response_cache_entry_is_fresh
 from .dual_cache import DualCache
 from .gcs_cache import GCSCache
 from .in_memory_cache import InMemoryCache
-from .qdrant_semantic_cache import QdrantSemanticCache
 from .redis_cache import RedisCache, log_redis_failure
 from .redis_cluster_cache import RedisClusterCache
-from .redis_semantic_cache import RedisSemanticCache
 from .s3_cache import S3Cache
 
 RESPONSE_CACHE_TARGET: Final = "llm_response"
@@ -609,6 +607,8 @@ class Cache:
                     **kwargs,
                 )
         elif type == LiteLLMCacheType.REDIS_SEMANTIC:
+            from .redis_semantic_cache import RedisSemanticCache
+
             self.cache = RedisSemanticCache(
                 host=host,
                 port=port,
@@ -638,6 +638,8 @@ class Cache:
                 **kwargs,
             )
         elif type == LiteLLMCacheType.QDRANT_SEMANTIC:
+            from .qdrant_semantic_cache import QdrantSemanticCache
+
             self.cache = QdrantSemanticCache(
                 qdrant_api_base=qdrant_api_base,
                 qdrant_api_key=qdrant_api_key,
@@ -1606,3 +1608,14 @@ def disable_cache():
 
     litellm.cache = None
     print_verbose(f"LiteLLM: Cache disabled, litellm.cache={litellm.cache}")
+
+
+from litellm._lazy_exports import lazy_exports
+
+__getattr__ = lazy_exports(
+    __name__,
+    {
+        "QdrantSemanticCache": "litellm.caching.qdrant_semantic_cache",
+        "RedisSemanticCache": "litellm.caching.redis_semantic_cache",
+    },
+)

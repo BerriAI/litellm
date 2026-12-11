@@ -54,7 +54,7 @@ from litellm._logging import (
 )
 from litellm._uuid import uuid
 from litellm.batches.batch_utils import RecordedBatchCost, handle_completed_batch
-from litellm.caching.caching import DualCache
+from litellm.caching.dual_cache import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import (

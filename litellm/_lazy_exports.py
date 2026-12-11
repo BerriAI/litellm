@@ -16,3 +16,9 @@ def lazy_exports(package: str, exports: Mapping[str, str]) -> Callable[[str], ob
         return value
 
     return __getattr__
+
+
+def is_loaded_instance(value: object, module: str, name: str) -> bool:
+    """`isinstance(value, module.name)` without importing `module`: an unloaded module has no instances."""
+    loaded = sys.modules.get(module)
+    return loaded is not None and isinstance(value, getattr(loaded, name))

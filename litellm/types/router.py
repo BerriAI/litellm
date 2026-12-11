@@ -91,6 +91,13 @@ AllowedModelRegion: TypeAlias = Literal["eu", "us"]
 _OPAQUE_VALUE: Final = TypeAdapter(object)
 
 
+from litellm.types.secret_references import (
+    _api_key_secret_reference as _api_key_secret_reference,
+)
+from litellm.types.secret_references import (
+    holds_api_key_secret_reference as holds_api_key_secret_reference,
+)
+
 class SilentExperimentFlag(TypedDict, total=False):
     is_silent_experiment: ReadOnly[bool]
 
@@ -519,17 +526,6 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     github_copilot_app_installation_id: str | int | None = None
     github_copilot_app_private_key_ref: str | None = None
     github_copilot_app_private_key: str | None = None
-
-
-def _api_key_secret_reference(fields: Mapping[str, object]) -> tuple[str, ...]:
-    """The call path reads an ``oidc/`` api_key reference from the proxy's own filesystem or environment
-    and sends the result upstream, so it is server-owned the same way a federation field is."""
-    api_key: Final = fields.get("api_key")
-    return ("api_key",) if isinstance(api_key, str) and api_key.startswith(_OIDC_SECRET_REFERENCE_PREFIX) else ()
-
-
-def holds_api_key_secret_reference(fields: Mapping[str, object]) -> bool:
-    return bool(_api_key_secret_reference(fields))
 
 
 def server_owned_wif_fields_present(fields: Mapping[str, object]) -> tuple[str, ...]:

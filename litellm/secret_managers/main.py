@@ -12,7 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.caching.caching import DualCache
+from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.env_utils import get_env_float
 from litellm.litellm_core_utils.single_flight import single_flight_lru_cache
 from litellm.llms.custom_httpx.http_handler import HTTPHandler

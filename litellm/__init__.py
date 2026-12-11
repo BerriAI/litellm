@@ -4,6 +4,13 @@ from litellm._deferred_packages import defer as _defer_packages
 
 _defer_packages(frozenset({"openai"}), ("openai.types",))
 
+import os as _os
+
+if _os.environ.get("LITELLM_LAZY_FROM_IMPORTS"):
+    from litellm._lazy_from_imports import install as _install_lazy_from_imports
+
+    _install_lazy_from_imports()
+
 from litellm._providers import providers as _lazy_providers
 
 import gc as _gc
@@ -2657,6 +2664,13 @@ _provider_guard.install()
 
 
 def __getattr__(name: str) -> Any:
+    from ._import_gc import paused_gc
+
+    with paused_gc():
+        return _resolve_lazy_name(name)
+
+
+def _resolve_lazy_name(name: str) -> Any:
     _register_async_client_cleanup_once()
 
     from ._lazy_imports import resolve_lazy_attribute

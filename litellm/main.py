@@ -476,7 +476,7 @@ class _EmbeddingResponseFields(ExtraItemsTypedDict, total=False, extra_items=obj
 
 @dataclass(frozen=True, slots=True)
 class _SupplementalProviderParams:
-    params: GenericLiteLLMParams
+    params: "GenericLiteLLMParams"
     dropped_keys: frozenset[str] = frozenset()
 
 

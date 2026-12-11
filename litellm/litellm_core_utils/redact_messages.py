@@ -38,6 +38,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field,
 if TYPE_CHECKING:
     from litellm.llms.vertex_ai.common_utils import redact_vertex_ai_metadata_from_litellm_params, redact_vertex_ai_metadata_from_logged_object
 from litellm.secret_managers.main import str_to_bool
+from litellm._lazy_exports import is_loaded_instance
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.router import BaselineRouteStamp
@@ -158,7 +159,15 @@ def redacted_response_obj_for_custom_logger(response_obj: object, custom_logger:
     return perform_redaction({}, response_obj)
 
 
-_ANSWER_RESPONSE_TYPES: Final = (DecisionsResponse, OpenAIDecisionResponse, ExtractionResponse)
+_ANSWER_RESPONSE_TYPES: Final = (
+    ("litellm.types.decisions", "DecisionsResponse"),
+    ("litellm.types.decisions", "OpenAIDecisionResponse"),
+    ("litellm.types.extraction", "ExtractionResponse"),
+)
+
+
+def _is_answer_response(value: object) -> bool:
+    return any(is_loaded_instance(value, module, name) for module, name in _ANSWER_RESPONSE_TYPES)
 
 
 def _is_redactable_response(response_obj: object) -> bool:
@@ -169,9 +178,8 @@ def _is_redactable_response(response_obj: object) -> bool:
             litellm.TextCompletionResponse,
             litellm.ResponsesAPIResponse,
             litellm.EmbeddingResponse,
-            *_ANSWER_RESPONSE_TYPES,
         ),
-    ) or (isinstance(response_obj, dict) and ("choices" in response_obj or "output" in response_obj))
+    ) or _is_answer_response(response_obj) or (isinstance(response_obj, dict) and ("choices" in response_obj or "output" in response_obj))
 
 
 def _redacted_answer_response(
@@ -1186,7 +1194,7 @@ def perform_redaction(
         elif isinstance(_result, litellm.EmbeddingResponse):
             if hasattr(_result, "data") and _result.data is not None:
                 _result.data = []
-        elif isinstance(_result, _ANSWER_RESPONSE_TYPES):
+        elif _is_answer_response(_result):
             return _redacted_answer_response(_result)
         else:
             return {"text": REDACTED_BY_LITELLM}

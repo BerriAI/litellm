@@ -845,7 +845,6 @@ def get_applied_guardrails(kwargs: dict[str, object]) -> list[str]:
 
     request_guardrails: Final = get_request_guardrails(kwargs)
     applied_guardrails: Final[list[str]] = []
-    CustomGuardrail: Final = _get_cached_custom_guardrail()
     for callback in litellm.callbacks:
         if callback is not None and isinstance(callback, CustomGuardrail):
             if callback.guardrail_name is not None:
