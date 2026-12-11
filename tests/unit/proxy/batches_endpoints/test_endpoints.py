@@ -4288,14 +4288,15 @@ async def test_retrieve__a_batch_charged_under_any_of_its_ids_is_logged_at_no_co
     ),
 )
 @pytest.mark.parametrize(
-    ("reader", "already_charged"), ((_BATCH_CREATOR, None), (_ANOTHER_KEY, True)), ids=("creator", "another_key")
+    "reader",
+    (_BATCH_CREATOR, _ANOTHER_KEY, UserAPIKeyAuth(user_id="jwt-user")),
+    ids=("creator", "another_key", "credential_with_no_key"),
 )
-async def test_retrieve__raw_id_read_of_a_proxy_created_batch_bills_only_the_key_that_created_it(
+async def test_retrieve__first_raw_id_read_of_a_proxy_created_batch_bills_whoever_reads_it(
     retrieve_harness: RetrieveHarness,
     managed_batches: tuple[SimpleNamespace, ...],
     spend_rows: tuple[SimpleNamespace, ...],
     reader: UserAPIKeyAuth,
-    already_charged: bool | None,
 ):
     retrieve_harness.router.registry.return_value.all.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
     retrieve_harness.litellm_aretrieve.return_value = make_batch(
@@ -4312,7 +4313,7 @@ async def test_retrieve__raw_id_read_of_a_proxy_created_batch_bills_only_the_key
     ):
         await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider="bedrock", user=reader)
 
-    assert _batch_read_accounting(_provider_call_metadata(retrieve_harness)) == (already_charged, None)
+    assert _batch_read_accounting(_provider_call_metadata(retrieve_harness)) == (None, None)
 
 
 _BEDROCK_WILDCARD_DEPLOYMENTS: Final = (

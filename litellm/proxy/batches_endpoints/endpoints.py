@@ -66,7 +66,6 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     batch_cost_already_charged,
     batch_cost_poller_is_active,
     batch_cost_poller_owns_unmanaged_batch,
-    batch_was_created_by,
     cost_poller_accounts_for_managed_batch,
     created_batch_endpoint,
     decode_model_from_file_id,
@@ -213,7 +212,6 @@ async def _batch_cost_reported_elsewhere(
     model_from_id: str | None,
     managed_counterpart_id: str | None,
     requested_provider: str | None,
-    reader: UserAPIKeyAuth,
     llm_router: Router | None,
     prisma_client: PrismaClient | None,
 ) -> bool:
@@ -223,10 +221,6 @@ async def _batch_cost_reported_elsewhere(
     if unified_batch_id:
         return await batch_cost_already_charged(batch_id, counterpart_ids, prisma_client)
     if managed_counterpart_id is not None and await cost_poller_accounts_for_managed_batch(batch_id, prisma_client):
-        return True
-    if managed_counterpart_id is not None and not await batch_was_created_by(
-        managed_counterpart_id, reader, prisma_client
-    ):
         return True
     return await batch_charged_under_any_id(
         batch_id,
@@ -311,7 +305,7 @@ async def _batch_read_accounting(
     model_from_id: str | None,
     managed_counterpart_id: str | None,
     accounting_provider: str | None,
-    reader: UserAPIKeyAuth,
+    team_id: str | None,
     llm_router: Router | None,
     prisma_client: PrismaClient | None,
 ) -> tuple[Mapping[str, object], RecordedBatchCost | None]:
@@ -319,7 +313,7 @@ async def _batch_read_accounting(
     if accounting_metadata:
         return accounting_metadata, None
     recorded_cost: Final = (
-        None if unified_batch_id else await recorded_unmanaged_batch_cost(batch_id, prisma_client, reader.team_id)
+        None if unified_batch_id else await recorded_unmanaged_batch_cost(batch_id, prisma_client, team_id)
     )
     if recorded_cost is not None:
         return accounting_metadata, recorded_cost
@@ -329,7 +323,6 @@ async def _batch_read_accounting(
         model_from_id,
         managed_counterpart_id,
         accounting_provider,
-        reader,
         llm_router,
         prisma_client,
     ):
@@ -852,7 +845,7 @@ async def retrieve_batch(
             model_from_id,
             managed_counterpart_id,
             accounting_provider,
-            user_api_key_dict,
+            user_api_key_dict.team_id,
             llm_router,
             prisma_client,
         )
