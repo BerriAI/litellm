@@ -2,7 +2,7 @@ from collections.abc import Iterator
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
+import meteorjson
 import pytest
 import respx
 from fastapi import FastAPI, Request
@@ -141,7 +141,7 @@ def test_direct_search_body_tool_name_is_denied_under_search_tool_deny_by_defaul
     assert tavily.call_count == 0
 
 
-JSON_SEARCH_BODY: Final = orjson.dumps({"search_tool_name": "search-a", "query": "what is litellm"})
+JSON_SEARCH_BODY: Final = meteorjson.dumps({"search_tool_name": "search-a", "query": "what is litellm"})
 MULTIPART_SEARCH_BODY: Final = (
     b'--abc\r\nContent-Disposition: form-data; name="query"\r\n\r\nwhat is litellm\r\n--abc--\r\n'
 )
@@ -223,7 +223,7 @@ def test_non_object_body_under_a_form_label_starlette_does_not_parse_is_a_415(bo
 
 def _json_request(body: dict[str, object]) -> MagicMock:
     request = MagicMock()
-    request.body = AsyncMock(return_value=orjson.dumps(body))
+    request.body = AsyncMock(return_value=meteorjson.dumps(body))
     request.headers = {}
     return request
 

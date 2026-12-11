@@ -17222,6 +17222,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/skill-hub/skills/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Scan Draft Skill
+         * @description Scan one ZIP or public import before publishing. Returns a private report without creating a submission.
+         */
+        post: operations["scan_draft_skill_skill_hub_skills_scan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/skill-hub/skills/upload": {
         parameters: {
             query?: never;
@@ -29842,6 +29862,8 @@ export interface components {
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
+            /** Owner User Email */
+            owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
             /** Shared With */
@@ -31184,6 +31206,19 @@ export interface components {
             client_id: string;
             /** Token */
             token: string;
+        };
+        /** Body_scan_draft_skill_skill_hub_skills_scan_post */
+        Body_scan_draft_skill_skill_hub_skills_scan_post: {
+            /**
+             * File
+             * @description Unpublished Agent Skill ZIP
+             */
+            file?: string | null;
+            /**
+             * Source
+             * @description Public skill import selection as JSON
+             */
+            source?: string | null;
         };
         /** Body_test_model_connection_health_test_connection_post */
         Body_test_model_connection_health_test_connection_post: {
@@ -45260,12 +45295,24 @@ export interface components {
         };
         /** OpenedArtifact */
         OpenedArtifact: {
+            /**
+             * Allow Public Links
+             * @default false
+             */
+            allow_public_links: boolean;
+            /**
+             * Allow Sharing With Everyone
+             * @default false
+             */
+            allow_sharing_with_everyone: boolean;
             /** Artifact Id */
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
             /** Html */
             html: string;
+            /** Owner User Email */
+            owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
             /** Shared With */
@@ -54106,6 +54153,7 @@ export interface components {
             }[] | null;
             /** Drop Params */
             drop_params?: boolean | null;
+            instructions?: components["schemas"]["JsonValue"];
             /** Messages */
             messages?: {
                 [key: string]: unknown;
@@ -83371,6 +83419,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillHubSkill"] | components["schemas"]["SkillHubPendingSkill"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    scan_draft_skill_skill_hub_skills_scan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_scan_draft_skill_skill_hub_skills_scan_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillScanReport"];
                 };
             };
             /** @description Validation Error */

@@ -132,8 +132,10 @@ export interface MenuGroup {
   roles?: string[];
 }
 
+export const ORG_ADMIN_PAGES: ReadonlySet<string> = new Set(["organizations", "users"]);
+
 const adminPageVisibility = (item: MenuItem, context: MenuVisibilityContext, isAdmin: boolean): boolean | null => {
-  if (item.key !== "organizations" && item.key !== "users") return null;
+  if (!ORG_ADMIN_PAGES.has(item.page)) return null;
   const hasRoleAccess = !item.roles || item.roles.includes(context.userRole) || context.isOrgAdmin;
   if (!hasRoleAccess) return false;
   if (!isAdmin && context.enabledPagesInternalUsers != null) {
