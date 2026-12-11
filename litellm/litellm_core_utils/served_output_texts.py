@@ -9,7 +9,7 @@ from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
+from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import ModelResponse, ModelResponseStream, TextCompletionResponse
 
@@ -115,8 +115,13 @@ def _chat_dict_texts(response: Mapping[str, object]) -> ServedTexts | None:
     return _chat_texts(chat_response) if chat_response is not None else None
 
 
+def _served_note(message: object) -> str | None:
+    note: Final = stream_item_field(stream_item_field(message, "provider_specific_fields"), "commentary")
+    return note if isinstance(note, str) else None
+
+
 def _chat_commentary(response: ModelResponse) -> ServedTexts | None:
-    notes: Final = tuple(message_commentary(choice.message) for choice in response.choices)
+    notes: Final = tuple(_served_note(choice.message) for choice in response.choices)
     return notes if any(note is not None for note in notes) else None
 
 
@@ -174,7 +179,7 @@ def served_stream_output_commentary(chunks: Sequence[object]) -> ServedTexts | N
 
 
 def _chat_chunk_commentary(chunk: ModelResponseStream) -> tuple[tuple[int, str | None], ...]:
-    return tuple((choice.index or 0, message_commentary(choice.delta)) for choice in chunk.choices)
+    return tuple((choice.index or 0, _served_note(choice.delta)) for choice in chunk.choices)
 
 
 def _text_completion_chunk_texts(chunk: object) -> tuple[tuple[int, str | None], ...]:
@@ -184,7 +189,7 @@ def _text_completion_chunk_texts(chunk: object) -> tuple[tuple[int, str | None],
 
 def _joined_choice_text(indexed_texts: Sequence[tuple[int, str | None]], index: int, separator: str) -> str | None:
     texts: Final = tuple(text for text_index, text in indexed_texts if text_index == index and text is not None)
-    return separator.join(texts) if texts else None
+    return separator.join(text for text in texts if text) if texts else None
 
 
 def _indexed_texts_by_choice(

@@ -6072,8 +6072,9 @@ def test_get_final_response_obj_stores_the_text_a_post_call_guardrail_served():
     assert untouched == raw
 
 
+@pytest.mark.parametrize("masked_note", ("Checking the record for <EMAIL_ADDRESS>.", ""))
 @pytest.mark.parametrize("stream", (False, True))
-def test_get_final_response_obj_stores_the_note_a_post_call_guardrail_served(stream: bool):
+def test_get_final_response_obj_stores_the_note_a_post_call_guardrail_served(stream: bool, masked_note: str):
     from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
     from litellm.litellm_core_utils.served_output_texts import (
         SERVED_OUTPUT_COMMENTARY_KEY,
@@ -6086,7 +6087,6 @@ def test_get_final_response_obj_stores_the_note_a_post_call_guardrail_served(str
     from litellm.types.utils import Choices, Delta, Message, ModelResponse, ModelResponseStream, StreamingChoices
 
     note: Final = "Checking the record for jane.doe@example.com."
-    masked_note: Final = "Checking the record for <EMAIL_ADDRESS>."
     raw: Final = {
         "id": "x",
         "choices": [

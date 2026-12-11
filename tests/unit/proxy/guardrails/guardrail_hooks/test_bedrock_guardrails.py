@@ -9291,3 +9291,26 @@ async def test_latest_message_only_stream_scan_covers_only_the_last_choice_and_i
 
     assert frozenset(chain.from_iterable(bedrock.scans)) == {texts[1], texts[3]}
     assert guarded["texts"] == [texts[0], "choice 1 answer for {EMAIL}", texts[2], "choice 1 note for {EMAIL}"]
+
+
+@pytest.mark.asyncio
+async def test_latest_message_only_stream_scan_covers_every_note_a_stream_releases() -> None:
+    bedrock: Final = _EmailMaskingBedrock()
+    guardrail: Final = _email_masking_guardrail(
+        bedrock, GuardrailEventHooks.post_call, experimental_use_latest_role_message_only=True
+    )
+    chunks: Final = [
+        litellm.ModelResponseStream(
+            choices=[
+                litellm.types.utils.StreamingChoices(
+                    index=0,
+                    delta=litellm.types.utils.Delta(content=answer, provider_specific_fields={"commentary": note}),
+                )
+            ]
+        )
+        for answer, note in (('{"result"', "Checking the docs."), (":4}", f"Mail me at {_NOTE_EMAIL}."))
+    ]
+
+    await OpenAIChatCompletionsHandler().process_output_streaming_response(chunks, guardrail)
+
+    assert _NOTE_EMAIL not in "".join(chunk.model_dump_json() for chunk in chunks)

@@ -409,7 +409,7 @@ def _streamed_last_choice_texts(chunks: Sequence[object]) -> tuple[str, ...]:
         return ()
     last_choice: Final = tuple(choice for choice in choices if stream_item_field(choice, "index") == last_index)
     fields: Final = tuple(chain.from_iterable(message_text_fields(choice_payload(choice)) for choice in last_choice))
-    note: Final = "".join(text for field, text in fields if field == "commentary")
+    note: Final = "\n\n".join(text for field, text in fields if field == "commentary")
     answer: Final = "".join(text for field, text in fields if field == "content")
     refusals: Final = (choice_refusal(choice) for choice in last_choice)
     refusal: Final = "".join(text for text in refusals if text is not None)
