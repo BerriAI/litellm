@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
+from litellm._lazy_imports import BoundAttributes
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.chat import AnthropicChatCompletion as AnthropicChatCompletion
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo as AnthropicModelInfo
@@ -555,19 +557,14 @@ def __getattr__(name: str) -> object:
     return _load(name)
 
 
-class BoundProviders:
+class BoundProviders(BoundAttributes):
     """The providers as one module reads them. A name set on that module, as a test patching
     `litellm.main.openai_chat_completions` does, wins over the shared provider."""
 
-    __slots__ = ("_module_attributes",)
+    __slots__ = ()
 
     def __init__(self, module_name: str) -> None:
-        self._module_attributes: Final[Mapping[str, object]] = MappingProxyType(vars(sys.modules[module_name]))
-
-    def __getattr__(self, name: str) -> object:
-        if name in self._module_attributes:
-            return self._module_attributes[name]
-        return getattr(sys.modules[__name__], name)
+        super().__init__(module_name, __name__)
 
 
 def provider_attribute(name: str) -> object:

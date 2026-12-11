@@ -252,3 +252,19 @@ def load_all() -> None:
             _ = resolve_lazy_attribute(host, name)
     for name in _LITELLM_FACTORIES:
         _ = resolve_lazy_attribute("litellm", name)
+
+
+class BoundAttributes:
+    """The names of the lazy registry module `registry_name` as the module `module_name` reads them. A name set
+    on the reading module, as a test patching it does, wins over the registry's."""
+
+    __slots__ = ("_module_attributes", "_registry_name")
+
+    def __init__(self, module_name: str, registry_name: str) -> None:
+        self._module_attributes: Final[Mapping[str, object]] = MappingProxyType(vars(sys.modules[module_name]))
+        self._registry_name: Final = registry_name
+
+    def __getattr__(self, name: str) -> object:
+        if name in self._module_attributes:
+            return self._module_attributes[name]
+        return getattr(sys.modules[self._registry_name], name)

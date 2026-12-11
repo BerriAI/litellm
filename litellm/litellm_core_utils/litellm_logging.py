@@ -48,8 +48,8 @@ from litellm._logging import (
     trace_id_var,
     verbose_logger,
 )
-from litellm._providers import BoundProviders
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._logging_integrations import INTEGRATION_ATTRIBUTES, BoundIntegrations
+from litellm._providers import BoundProviders, provider_attribute
 from litellm._uuid import uuid
 from litellm.batches.batch_utils import RecordedBatchCost, handle_completed_batch
 from litellm.caching.caching import DualCache
@@ -114,9 +114,6 @@ from litellm.exceptions import (
     validate_rate_limit_category,
     validate_rate_limit_type,
 )
-from litellm.integrations.agentops import AgentOps
-from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
-from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
@@ -140,10 +137,6 @@ from litellm.integrations.custom_logger_v2.manifest import LegacyBinding
 from litellm.integrations.custom_logger_v2.outcomes import Patch
 from litellm.integrations.custom_logger_v2.rust import RustLogger
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
-from litellm.integrations.deepeval.deepeval import DeepEvalLogger
-from litellm.integrations.langtrace import langtrace_trace_endpoint
-from litellm.integrations.mlflow import MlflowLogger
-from litellm.integrations.sqs import SQSLogger
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.agentic_followup_failure import ServedRound
@@ -311,43 +304,7 @@ from litellm.utils import (
     sent_bearer_credential,
 )
 
-from ..integrations.argilla import ArgillaLogger
-from ..integrations.arize.arize_phoenix import ArizePhoenixLogger
-from ..integrations.athina import AthinaLogger
-from ..integrations.azure_sentinel.azure_sentinel import AzureSentinelLogger
-from ..integrations.azure_storage.azure_storage import AzureBlobStorageLogger
-from ..integrations.clickhouse.clickhouse_spend_logger import ClickHouseSpendLogger
 from ..integrations.custom_prompt_management import CustomPromptManagement
-from ..integrations.datadog.datadog import DataDogLogger
-from ..integrations.datadog.datadog_llm_obs import DataDogLLMObsLogger
-from ..integrations.datadog.datadog_metrics import DatadogMetricsLogger
-from ..integrations.dotprompt import DotpromptManager
-from ..integrations.dynamodb import DyanmoDBLogger
-from ..integrations.galileo import GalileoObserve
-from ..integrations.gcs_bucket.gcs_bucket import GCSBucketLogger
-from ..integrations.gcs_pubsub.pub_sub import GcsPubSubLogger
-from ..integrations.greenscale import GreenscaleLogger
-from ..integrations.helicone import HeliconeLogger
-from ..integrations.humanloop import HumanloopLogger
-from ..integrations.lago import LagoLogger
-from ..integrations.langfuse.langfuse import LangFuseLogger
-from ..integrations.langfuse.langfuse_handler import LangFuseHandler
-from ..integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
-from ..integrations.langsmith import LangsmithLogger
-from ..integrations.litellm_agent import LiteLLMAgentModelResolver
-from ..integrations.literal_ai import LiteralAILogger
-from ..integrations.logfire_logger import LogfireLevel, LogfireLogger
-from ..integrations.lunary import LunaryLogger
-from ..integrations.newrelic import NewRelicLogger
-from ..integrations.openmeter import OpenMeterLogger
-from ..integrations.opik.opik import OpikLogger
-from ..integrations.pointfive import PointFiveLogger
-from ..integrations.posthog import PostHogLogger
-from ..integrations.prompt_layer import PromptLayerLogger
-from ..integrations.s3 import S3Logger
-from ..integrations.supabase import Supabase
-from ..integrations.traceloop import TraceloopLogger
-from ..integrations.zerobus import ZerobusLogger
 from .exception_mapping_utils import _get_response_headers
 from .initialize_dynamic_callback_params import (
     get_trusted_callback_params,
@@ -357,6 +314,17 @@ from .initialize_dynamic_callback_params import (
 )
 from .specialty_caches.dynamic_logging_cache import DynamicLoggingCache
 from .specialty_caches.service_trace_id_cache import in_memory_trace_id_cache
+
+if TYPE_CHECKING:
+    from litellm import _logging_integrations as _integrations
+else:
+    _integrations = BoundIntegrations(__name__)
+
+
+def __getattr__(name: str) -> object:
+    if name in INTEGRATION_ATTRIBUTES:
+        return getattr(_integrations, name)
+    return provider_attribute(name)
 
 if TYPE_CHECKING:
     from litellm import _providers
@@ -2144,7 +2112,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
         if (
             anthropic_cache_control_logger
-            := AnthropicCacheControlHook.get_custom_logger_for_anthropic_cache_control_hook(non_default_params)
+            := _integrations.AnthropicCacheControlHook.get_custom_logger_for_anthropic_cache_control_hook(
+                non_default_params
+            )
         ):
             self.model_call_details["prompt_integration"] = anthropic_cache_control_logger.__class__.__name__
             return anthropic_cache_control_logger
@@ -5096,7 +5066,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     start_time=start_time,
                     end_time=end_time,
                     print_verbose=print_verbose,
-                    level=LogfireLevel.INFO,
+                    level=_integrations.LogfireLevel.INFO,
                 )
 
             if callback == "lunary" and lunaryLogger is not None:
@@ -5172,7 +5142,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         print_verbose("reaches langfuse for streaming logging!")
                         result = call_details_view["complete_streaming_response"]  # rebind-ok: seen by later callbacks
 
-                langfuse_logger_to_use: Final = LangFuseHandler.get_langfuse_logger_for_request(
+                langfuse_logger_to_use: Final = _integrations.LangFuseHandler.get_langfuse_logger_for_request(
                     globalLangfuseLogger=langFuseLogger,
                     standard_callback_dynamic_params=self.standard_callback_dynamic_params,
                     in_memory_dynamic_logger_cache=in_memory_dynamic_logger_cache,
@@ -5244,7 +5214,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if callback == "s3":
                 global s3Logger
                 if s3Logger is None:
-                    s3Logger = S3Logger()  # rebind-ok: lazily built module logger
+                    s3Logger = _integrations.S3Logger()  # rebind-ok: lazily built module logger
                 if self.stream:
                     if delivers_final_stream_log and "complete_streaming_response" in call_details:
                         print_verbose("S3Logger Logger: Got Stream Event - Completed Stream Response")
@@ -5270,7 +5240,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 global openMeterLogger
                 if openMeterLogger is None:
                     print_verbose("Instantiates openmeter client")
-                    openMeterLogger = OpenMeterLogger()  # rebind-ok: lazily built module logger
+                    openMeterLogger = _integrations.OpenMeterLogger()  # rebind-ok: lazily built module logger
                 if self.stream and complete_streaming_response is None:
                     openMeterLogger.log_stream_event(
                         kwargs=call_details,
@@ -5816,7 +5786,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if callback == "dynamodb":
                 global dynamoLogger
                 if dynamoLogger is None:
-                    dynamoLogger = DyanmoDBLogger()  # rebind-ok: lazily built module logger
+                    dynamoLogger = _integrations.DyanmoDBLogger()  # rebind-ok: lazily built module logger
                 if self.stream:
                     if delivers_final_stream_log:
                         print_verbose("DynamoDB Logger: Got Stream Event - Completed Stream Response")
@@ -6235,7 +6205,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     if k != "original_response":  # copy.deepcopy raises errors as this could be a coroutine
                         kwargs[k] = v
                 # this only logs streaming once, complete_streaming_response exists i.e when stream ends
-                langfuse_logger_to_use: Final = LangFuseHandler.get_langfuse_logger_for_request(
+                langfuse_logger_to_use: Final = _integrations.LangFuseHandler.get_langfuse_logger_for_request(
                     globalLangfuseLogger=langFuseLogger,
                     standard_callback_dynamic_params=self.standard_callback_dynamic_params,
                     in_memory_dynamic_logger_cache=in_memory_dynamic_logger_cache,
@@ -6281,7 +6251,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     response_obj=result,
                     start_time=start_time,
                     end_time=end_time,
-                    level=LogfireLevel.ERROR,
+                    level=_integrations.LogfireLevel.ERROR,
                     print_verbose=print_verbose,
                 )
 
@@ -7165,37 +7135,39 @@ def set_callbacks(
                 alerts_channel = os.environ["SLACK_API_CHANNEL"]
                 print_verbose(f"Initialized Slack App: {slack_app}")
             elif callback == "traceloop":
-                traceloopLogger = TraceloopLogger()
+                traceloopLogger = _integrations.TraceloopLogger()
             elif callback == "athina":
-                athinaLogger = AthinaLogger()
+                athinaLogger = _integrations.AthinaLogger()
                 print_verbose("Initialized Athina Logger")
             elif callback == "helicone":
-                heliconeLogger = HeliconeLogger()
+                heliconeLogger = _integrations.HeliconeLogger()
             elif callback == "lunary":
-                lunaryLogger = LunaryLogger()
+                lunaryLogger = _integrations.LunaryLogger()
             elif callback == "promptlayer":
-                promptLayerLogger = PromptLayerLogger()
+                promptLayerLogger = _integrations.PromptLayerLogger()
             elif callback == "langfuse":
-                langFuseLogger = LangFuseLogger(langfuse_public_key=None, langfuse_secret=None, langfuse_host=None)
+                langFuseLogger = _integrations.LangFuseLogger(
+                    langfuse_public_key=None, langfuse_secret=None, langfuse_host=None
+                )
             elif callback == "openmeter":
-                openMeterLogger = OpenMeterLogger()
+                openMeterLogger = _integrations.OpenMeterLogger()
             elif callback == "datadog":
-                dataDogLogger = DataDogLogger()
+                dataDogLogger = _integrations.DataDogLogger()
             elif callback == "dynamodb":
-                dynamoLogger = DyanmoDBLogger()
+                dynamoLogger = _integrations.DyanmoDBLogger()
             elif callback == "s3":
-                s3Logger = S3Logger()
+                s3Logger = _integrations.S3Logger()
             elif callback == "wandb":
                 from litellm.integrations.weights_biases import WeightsBiasesLogger
 
                 weightsBiasesLogger = WeightsBiasesLogger()
             elif callback == "logfire":
-                logfireLogger = LogfireLogger()
+                logfireLogger = _integrations.LogfireLogger()
             elif callback == "supabase":
                 print_verbose("instantiating supabase")
-                supabaseClient = Supabase()
+                supabaseClient = _integrations.Supabase()
             elif callback == "greenscale":
-                greenscaleLogger = GreenscaleLogger()
+                greenscaleLogger = _integrations.GreenscaleLogger()
                 print_verbose("Initialized Greenscale Logger")
             elif callable(callback):
                 customLogger = CustomLogger()
@@ -7215,34 +7187,34 @@ def build_custom_logger_compatible_class(
         if _v2 is not None:
             return _v2
         for callback in _in_memory_loggers:
-            if isinstance(callback, AgentOps):
+            if isinstance(callback, _integrations.AgentOps):
                 return callback
 
-        agentops_logger: Final = AgentOps()
+        agentops_logger: Final = _integrations.AgentOps()
         _in_memory_loggers.append(agentops_logger)
         return agentops_logger
     elif logging_integration == "lago":
         for callback in _in_memory_loggers:
-            if isinstance(callback, LagoLogger):
+            if isinstance(callback, _integrations.LagoLogger):
                 return callback
 
-        lago_logger: Final = LagoLogger()
+        lago_logger: Final = _integrations.LagoLogger()
         _in_memory_loggers.append(lago_logger)
         return lago_logger
     elif logging_integration == "openmeter":
         for callback in _in_memory_loggers:
-            if isinstance(callback, OpenMeterLogger):
+            if isinstance(callback, _integrations.OpenMeterLogger):
                 return callback
 
-        _openmeter_logger: Final = OpenMeterLogger()
+        _openmeter_logger: Final = _integrations.OpenMeterLogger()
         _in_memory_loggers.append(_openmeter_logger)
         return _openmeter_logger
     elif logging_integration == "posthog":
         for callback in _in_memory_loggers:
-            if isinstance(callback, PostHogLogger):
+            if isinstance(callback, _integrations.PostHogLogger):
                 return callback
 
-        _posthog_logger: Final = PostHogLogger()
+        _posthog_logger: Final = _integrations.PostHogLogger()
         _in_memory_loggers.append(_posthog_logger)
         return _posthog_logger
     elif logging_integration == "braintrust":
@@ -7257,34 +7229,34 @@ def build_custom_logger_compatible_class(
         return braintrust_logger
     elif logging_integration == "langsmith":
         for callback in _in_memory_loggers:
-            if isinstance(callback, LangsmithLogger):
+            if isinstance(callback, _integrations.LangsmithLogger):
                 return callback
 
-        _langsmith_logger: Final = LangsmithLogger()
+        _langsmith_logger: Final = _integrations.LangsmithLogger()
         _in_memory_loggers.append(_langsmith_logger)
         return _langsmith_logger
     elif logging_integration == "argilla":
         for callback in _in_memory_loggers:
-            if isinstance(callback, ArgillaLogger):
+            if isinstance(callback, _integrations.ArgillaLogger):
                 return callback
 
-        _argilla_logger: Final = ArgillaLogger()
+        _argilla_logger: Final = _integrations.ArgillaLogger()
         _in_memory_loggers.append(_argilla_logger)
         return _argilla_logger
     elif logging_integration == "literalai":
         for callback in _in_memory_loggers:
-            if isinstance(callback, LiteralAILogger):
+            if isinstance(callback, _integrations.LiteralAILogger):
                 return callback
 
-        _literalai_logger: Final = LiteralAILogger()
+        _literalai_logger: Final = _integrations.LiteralAILogger()
         _in_memory_loggers.append(_literalai_logger)
         return _literalai_logger
     elif logging_integration == "litellm_agent":
         for callback in _in_memory_loggers:
-            if isinstance(callback, LiteLLMAgentModelResolver):
+            if isinstance(callback, _integrations.LiteLLMAgentModelResolver):
                 return callback
 
-        _litellm_agent_resolver: Final = LiteLLMAgentModelResolver()
+        _litellm_agent_resolver: Final = _integrations.LiteLLMAgentModelResolver()
         _in_memory_loggers.append(_litellm_agent_resolver)
         return _litellm_agent_resolver
     elif logging_integration == "prometheus":
@@ -7319,38 +7291,38 @@ def build_custom_logger_compatible_class(
 
         # Global (env-var based): reuse cached instance
         for callback in _in_memory_loggers:
-            if isinstance(callback, DataDogLogger):
+            if isinstance(callback, _integrations.DataDogLogger):
                 return callback
 
-        _datadog_logger: Final = DataDogLogger()
+        _datadog_logger: Final = _integrations.DataDogLogger()
         _in_memory_loggers.append(_datadog_logger)
         return _datadog_logger
     elif logging_integration == "datadog_metrics":
         for callback in _in_memory_loggers:
-            if isinstance(callback, DatadogMetricsLogger):
+            if isinstance(callback, _integrations.DatadogMetricsLogger):
                 return callback
 
-        _datadog_metrics_logger: Final = DatadogMetricsLogger()
+        _datadog_metrics_logger: Final = _integrations.DatadogMetricsLogger()
         _in_memory_loggers.append(_datadog_metrics_logger)
         return _datadog_metrics_logger
     elif logging_integration == "datadog_llm_observability":
-        _datadog_llm_obs_logger: Final = DataDogLLMObsLogger()
+        _datadog_llm_obs_logger: Final = _integrations.DataDogLLMObsLogger()
         _in_memory_loggers.append(_datadog_llm_obs_logger)
         return _datadog_llm_obs_logger
     elif logging_integration == "azure_sentinel":
         for callback in _in_memory_loggers:
-            if isinstance(callback, AzureSentinelLogger):
+            if isinstance(callback, _integrations.AzureSentinelLogger):
                 return callback
 
-        _azure_sentinel_logger: Final = AzureSentinelLogger()
+        _azure_sentinel_logger: Final = _integrations.AzureSentinelLogger()
         _in_memory_loggers.append(_azure_sentinel_logger)
         return _azure_sentinel_logger
     elif logging_integration == "gcs_bucket":
         for callback in _in_memory_loggers:
-            if isinstance(callback, GCSBucketLogger):
+            if isinstance(callback, _integrations.GCSBucketLogger):
                 return callback
 
-        _gcs_bucket_logger: Final = GCSBucketLogger()
+        _gcs_bucket_logger: Final = _integrations.GCSBucketLogger()
         _in_memory_loggers.append(_gcs_bucket_logger)
         return _gcs_bucket_logger
     elif logging_integration == "s3_v2":
@@ -7365,50 +7337,50 @@ def build_custom_logger_compatible_class(
         return _s3_v2_logger
     elif logging_integration == "clickhouse":
         for callback in _in_memory_loggers:
-            if isinstance(callback, ClickHouseSpendLogger):
+            if isinstance(callback, _integrations.ClickHouseSpendLogger):
                 return callback
 
-        _clickhouse_spend_logger: Final = ClickHouseSpendLogger()
+        _clickhouse_spend_logger: Final = _integrations.ClickHouseSpendLogger()
         _in_memory_loggers.append(_clickhouse_spend_logger)
         return _clickhouse_spend_logger
     elif logging_integration == "pointfive":
         for callback in _in_memory_loggers:
-            if isinstance(callback, PointFiveLogger):
+            if isinstance(callback, _integrations.PointFiveLogger):
                 return callback
 
-        _pointfive_logger: Final = PointFiveLogger()
+        _pointfive_logger: Final = _integrations.PointFiveLogger()
         _in_memory_loggers.append(_pointfive_logger)
         return _pointfive_logger
     elif logging_integration == "zerobus":
         for callback in _in_memory_loggers:
-            if isinstance(callback, ZerobusLogger):
+            if isinstance(callback, _integrations.ZerobusLogger):
                 return callback
 
-        _zerobus_logger: Final = ZerobusLogger()
+        _zerobus_logger: Final = _integrations.ZerobusLogger()
         _in_memory_loggers.append(_zerobus_logger)
         return _zerobus_logger
     elif logging_integration == "aws_sqs":
         for callback in _in_memory_loggers:
-            if isinstance(callback, SQSLogger):
+            if isinstance(callback, _integrations.SQSLogger):
                 return callback
 
-        _aws_sqs_logger: Final = SQSLogger()
+        _aws_sqs_logger: Final = _integrations.SQSLogger()
         _in_memory_loggers.append(_aws_sqs_logger)
         return _aws_sqs_logger
     elif logging_integration == "azure_storage":
         for callback in _in_memory_loggers:
-            if isinstance(callback, AzureBlobStorageLogger):
+            if isinstance(callback, _integrations.AzureBlobStorageLogger):
                 return callback
 
-        _azure_storage_logger: Final = AzureBlobStorageLogger()
+        _azure_storage_logger: Final = _integrations.AzureBlobStorageLogger()
         _in_memory_loggers.append(_azure_storage_logger)
         return _azure_storage_logger
     elif logging_integration == "opik":
         for callback in _in_memory_loggers:
-            if isinstance(callback, OpikLogger):
+            if isinstance(callback, _integrations.OpikLogger):
                 return callback
 
-        _opik_logger: Final = OpikLogger()
+        _opik_logger: Final = _integrations.OpikLogger()
         _in_memory_loggers.append(_opik_logger)
         return _opik_logger
     elif logging_integration == "arize":
@@ -7420,7 +7392,7 @@ def build_custom_logger_compatible_class(
             OpenTelemetryConfig,
         )
 
-        arize_config: Final = ArizeLogger.get_arize_config()
+        arize_config: Final = _integrations.ArizeLogger.get_arize_config()
         if arize_config.endpoint is None:
             raise ValueError(
                 "No valid endpoint found for Arize, please set 'ARIZE_ENDPOINT' to your GRPC endpoint or 'ARIZE_HTTP_ENDPOINT' to your HTTP endpoint"
@@ -7435,9 +7407,9 @@ def build_custom_logger_compatible_class(
             f"space_id={arize_config.space_key or arize_config.space_id},api_key={arize_config.api_key}"
         )
         for callback in _in_memory_loggers:
-            if isinstance(callback, ArizeLogger) and callback.callback_name == "arize":
+            if isinstance(callback, _integrations.ArizeLogger) and callback.callback_name == "arize":
                 return callback
-        _arize_otel_logger: Final = ArizeLogger(config=otel_config, callback_name="arize")
+        _arize_otel_logger: Final = _integrations.ArizeLogger(config=otel_config, callback_name="arize")
         _in_memory_loggers.append(_arize_otel_logger)
         return _arize_otel_logger
     elif logging_integration == "arize_phoenix":
@@ -7449,7 +7421,7 @@ def build_custom_logger_compatible_class(
             OpenTelemetryConfig,
         )
 
-        arize_phoenix_config: Final = ArizePhoenixLogger.get_arize_phoenix_config()
+        arize_phoenix_config: Final = _integrations.ArizePhoenixLogger.get_arize_phoenix_config()
         otel_config = OpenTelemetryConfig(
             exporter=arize_phoenix_config.protocol,
             endpoint=arize_phoenix_config.endpoint,
@@ -7461,9 +7433,11 @@ def build_custom_logger_compatible_class(
             os.environ["OTEL_EXPORTER_OTLP_TRACES_HEADERS"] = arize_phoenix_config.otlp_auth_headers
 
         for callback in _in_memory_loggers:
-            if isinstance(callback, ArizePhoenixLogger) and callback.callback_name == "arize_phoenix":
+            if isinstance(callback, _integrations.ArizePhoenixLogger) and callback.callback_name == "arize_phoenix":
                 return callback
-        _arize_phoenix_otel_logger: Final = ArizePhoenixLogger(config=otel_config, callback_name="arize_phoenix")
+        _arize_phoenix_otel_logger: Final = _integrations.ArizePhoenixLogger(
+            config=otel_config, callback_name="arize_phoenix"
+        )
         _in_memory_loggers.append(_arize_phoenix_otel_logger)
         return _arize_phoenix_otel_logger
     elif logging_integration == "levo":
@@ -7556,10 +7530,10 @@ def build_custom_logger_compatible_class(
 
     elif logging_integration == "galileo":
         for callback in _in_memory_loggers:
-            if isinstance(callback, GalileoObserve):
+            if isinstance(callback, _integrations.GalileoObserve):
                 return callback
 
-        galileo_logger: Final = GalileoObserve()
+        galileo_logger: Final = _integrations.GalileoObserve()
         _in_memory_loggers.append(galileo_logger)
         return galileo_logger
     elif logging_integration == "cloudzero":
@@ -7611,9 +7585,9 @@ def build_custom_logger_compatible_class(
         return ternary_logger
     elif logging_integration == "deepeval":
         for callback in _in_memory_loggers:
-            if isinstance(callback, DeepEvalLogger):
+            if isinstance(callback, _integrations.DeepEvalLogger):
                 return callback
-        deepeval_logger: Final = DeepEvalLogger()
+        deepeval_logger: Final = _integrations.DeepEvalLogger()
         _in_memory_loggers.append(deepeval_logger)
         return deepeval_logger
 
@@ -7683,7 +7657,7 @@ def build_custom_logger_compatible_class(
 
         otel_config = OpenTelemetryConfig(
             exporter="otlp_http",
-            endpoint=langtrace_trace_endpoint(os.getenv("LANGTRACE_API_HOST")),
+            endpoint=_integrations.langtrace_trace_endpoint(os.getenv("LANGTRACE_API_HOST")),
             headers=f"x-api-key={os.environ['LANGTRACE_API_KEY']}",
         )
         for callback in _in_memory_loggers:
@@ -7735,18 +7709,18 @@ def build_custom_logger_compatible_class(
 
     elif logging_integration == "mlflow":
         for callback in _in_memory_loggers:
-            if isinstance(callback, MlflowLogger):
+            if isinstance(callback, _integrations.MlflowLogger):
                 return callback
 
-        _mlflow_logger: Final = MlflowLogger()
+        _mlflow_logger: Final = _integrations.MlflowLogger()
         _in_memory_loggers.append(_mlflow_logger)
         return _mlflow_logger
     elif logging_integration == "langfuse":
         for callback in _in_memory_loggers:
-            if isinstance(callback, LangfusePromptManagement):
+            if isinstance(callback, _integrations.LangfusePromptManagement):
                 return callback
 
-        langfuse_logger: Final = LangfusePromptManagement()
+        langfuse_logger: Final = _integrations.LangfusePromptManagement()
         _in_memory_loggers.append(langfuse_logger)
         return langfuse_logger
     elif logging_integration == "langfuse_otel":
@@ -7797,9 +7771,9 @@ def build_custom_logger_compatible_class(
         return pagerduty_logger
     elif logging_integration == "anthropic_cache_control_hook":
         for callback in _in_memory_loggers:
-            if isinstance(callback, AnthropicCacheControlHook):
+            if isinstance(callback, _integrations.AnthropicCacheControlHook):
                 return callback
-        anthropic_cache_control_hook: Final = AnthropicCacheControlHook()
+        anthropic_cache_control_hook: Final = _integrations.AnthropicCacheControlHook()
         _in_memory_loggers.append(anthropic_cache_control_hook)
         return anthropic_cache_control_hook
     elif logging_integration == "prefix_block_hashes":
@@ -7824,9 +7798,9 @@ def build_custom_logger_compatible_class(
         return vector_store_pre_call_hook
     elif logging_integration == "gcs_pubsub":
         for callback in _in_memory_loggers:
-            if isinstance(callback, GcsPubSubLogger):
+            if isinstance(callback, _integrations.GcsPubSubLogger):
                 return callback
-        _gcs_pubsub_logger: Final = GcsPubSubLogger()
+        _gcs_pubsub_logger: Final = _integrations.GcsPubSubLogger()
         _in_memory_loggers.append(_gcs_pubsub_logger)
         return _gcs_pubsub_logger
     elif logging_integration == "generic_api":
@@ -7862,18 +7836,18 @@ def build_custom_logger_compatible_class(
         return smtp_email_logger
     elif logging_integration == "humanloop":
         for callback in _in_memory_loggers:
-            if isinstance(callback, HumanloopLogger):
+            if isinstance(callback, _integrations.HumanloopLogger):
                 return callback
 
-        humanloop_logger: Final = HumanloopLogger()
+        humanloop_logger: Final = _integrations.HumanloopLogger()
         _in_memory_loggers.append(humanloop_logger)
         return humanloop_logger
     elif logging_integration == "dotprompt":
         for callback in _in_memory_loggers:
-            if isinstance(callback, DotpromptManager):
+            if isinstance(callback, _integrations.DotpromptManager):
                 return callback
 
-        dotprompt_logger: Final = DotpromptManager()
+        dotprompt_logger: Final = _integrations.DotpromptManager()
         _in_memory_loggers.append(dotprompt_logger)
         return dotprompt_logger
     elif logging_integration == "bitbucket":
@@ -7932,9 +7906,9 @@ def build_custom_logger_compatible_class(
         if _v2 is not None:
             return _v2
         for callback in _in_memory_loggers:
-            if isinstance(callback, NewRelicLogger):
+            if isinstance(callback, _integrations.NewRelicLogger):
                 return callback
-        newrelic_logger: Final = NewRelicLogger()
+        newrelic_logger: Final = _integrations.NewRelicLogger()
         _in_memory_loggers.append(newrelic_logger)
         return newrelic_logger
     return None
@@ -8095,19 +8069,22 @@ def _maybe_auto_initialize_arize_phoenix(_in_memory_loggers: list[CustomLogger])
         return
 
     # Already registered — nothing to do
-    if any(isinstance(cb, ArizePhoenixLogger) and cb.callback_name == "arize_phoenix" for cb in _in_memory_loggers):
+    if any(
+        isinstance(cb, _integrations.ArizePhoenixLogger) and cb.callback_name == "arize_phoenix"
+        for cb in _in_memory_loggers
+    ):
         return
 
     try:
         from litellm.integrations.opentelemetry import OpenTelemetryConfig
 
-        arize_phoenix_config: Final = ArizePhoenixLogger.get_arize_phoenix_config()
+        arize_phoenix_config: Final = _integrations.ArizePhoenixLogger.get_arize_phoenix_config()
         otel_config: Final = OpenTelemetryConfig(
             exporter=arize_phoenix_config.protocol,
             endpoint=arize_phoenix_config.endpoint,
             headers=arize_phoenix_config.otlp_auth_headers,
         )
-        phoenix_logger: Final = ArizePhoenixLogger(config=otel_config, callback_name="arize_phoenix")
+        phoenix_logger: Final = _integrations.ArizePhoenixLogger(config=otel_config, callback_name="arize_phoenix")
         _in_memory_loggers.append(phoenix_logger)
 
         # Register as a litellm callback so it receives success/failure events
@@ -8127,11 +8104,11 @@ def get_custom_logger_compatible_class(
     try:
         if logging_integration == "lago":
             for callback in _in_memory_loggers:
-                if isinstance(callback, LagoLogger):
+                if isinstance(callback, _integrations.LagoLogger):
                     return callback
         elif logging_integration == "openmeter":
             for callback in _in_memory_loggers:
-                if isinstance(callback, OpenMeterLogger):
+                if isinstance(callback, _integrations.OpenMeterLogger):
                     return callback
         elif logging_integration == "braintrust":
             from litellm.integrations.braintrust_logging import BraintrustLogger
@@ -8141,7 +8118,7 @@ def get_custom_logger_compatible_class(
                     return callback
         elif logging_integration == "galileo":
             for callback in _in_memory_loggers:
-                if isinstance(callback, GalileoObserve):
+                if isinstance(callback, _integrations.GalileoObserve):
                     return callback
         elif logging_integration == "cloudzero":
             from litellm.integrations.cloudzero.cloudzero import CloudZeroLogger
@@ -8169,23 +8146,23 @@ def get_custom_logger_compatible_class(
                     return callback
         elif logging_integration == "deepeval":
             for callback in _in_memory_loggers:
-                if isinstance(callback, DeepEvalLogger):
+                if isinstance(callback, _integrations.DeepEvalLogger):
                     return callback
         elif logging_integration == "langsmith":
             for callback in _in_memory_loggers:
-                if isinstance(callback, LangsmithLogger):
+                if isinstance(callback, _integrations.LangsmithLogger):
                     return callback
         elif logging_integration == "argilla":
             for callback in _in_memory_loggers:
-                if isinstance(callback, ArgillaLogger):
+                if isinstance(callback, _integrations.ArgillaLogger):
                     return callback
         elif logging_integration == "literalai":
             for callback in _in_memory_loggers:
-                if isinstance(callback, LiteralAILogger):
+                if isinstance(callback, _integrations.LiteralAILogger):
                     return callback
         elif logging_integration == "litellm_agent":
             for callback in _in_memory_loggers:
-                if isinstance(callback, LiteLLMAgentModelResolver):
+                if isinstance(callback, _integrations.LiteLLMAgentModelResolver):
                     return callback
         elif logging_integration == "prometheus":
             PrometheusLogger: Final = _get_cached_prometheus_logger()
@@ -8194,23 +8171,23 @@ def get_custom_logger_compatible_class(
                     return callback
         elif logging_integration == "datadog":
             for callback in _in_memory_loggers:
-                if isinstance(callback, DataDogLogger):
+                if isinstance(callback, _integrations.DataDogLogger):
                     return callback
         elif logging_integration == "datadog_metrics":
             for callback in _in_memory_loggers:
-                if isinstance(callback, DatadogMetricsLogger):
+                if isinstance(callback, _integrations.DatadogMetricsLogger):
                     return callback
         elif logging_integration == "datadog_llm_observability":
             for callback in _in_memory_loggers:
-                if isinstance(callback, DataDogLLMObsLogger):
+                if isinstance(callback, _integrations.DataDogLLMObsLogger):
                     return callback
         elif logging_integration == "azure_sentinel":
             for callback in _in_memory_loggers:
-                if isinstance(callback, AzureSentinelLogger):
+                if isinstance(callback, _integrations.AzureSentinelLogger):
                     return callback
         elif logging_integration == "gcs_bucket":
             for callback in _in_memory_loggers:
-                if isinstance(callback, GCSBucketLogger):
+                if isinstance(callback, _integrations.GCSBucketLogger):
                     return callback
         elif logging_integration == "s3_v2":
             from litellm.integrations.s3_v2 import S3Logger as S3V2Logger
@@ -8220,34 +8197,34 @@ def get_custom_logger_compatible_class(
                     return callback
         elif logging_integration == "clickhouse":
             for callback in _in_memory_loggers:
-                if isinstance(callback, ClickHouseSpendLogger):
+                if isinstance(callback, _integrations.ClickHouseSpendLogger):
                     return callback
         elif logging_integration == "pointfive":
             for callback in _in_memory_loggers:
-                if isinstance(callback, PointFiveLogger):
+                if isinstance(callback, _integrations.PointFiveLogger):
                     return callback
         elif logging_integration == "zerobus":
             for callback in _in_memory_loggers:
-                if isinstance(callback, ZerobusLogger):
+                if isinstance(callback, _integrations.ZerobusLogger):
                     return callback
         elif logging_integration == "aws_sqs":
             for callback in _in_memory_loggers:
-                if isinstance(callback, SQSLogger):
+                if isinstance(callback, _integrations.SQSLogger):
                     return callback
-            _aws_sqs_logger: Final = SQSLogger()
+            _aws_sqs_logger: Final = _integrations.SQSLogger()
             _in_memory_loggers.append(_aws_sqs_logger)
             return _aws_sqs_logger
         elif logging_integration == "azure_storage":
             for callback in _in_memory_loggers:
-                if isinstance(callback, AzureBlobStorageLogger):
+                if isinstance(callback, _integrations.AzureBlobStorageLogger):
                     return callback
         elif logging_integration == "opik":
             for callback in _in_memory_loggers:
-                if isinstance(callback, OpikLogger):
+                if isinstance(callback, _integrations.OpikLogger):
                     return callback
         elif logging_integration == "langfuse":
             for callback in _in_memory_loggers:
-                if isinstance(callback, LangfusePromptManagement):
+                if isinstance(callback, _integrations.LangfusePromptManagement):
                     return callback
         elif logging_integration == "lens":
             from litellm.integrations.lens.sdk_callback import LensLogger
@@ -8266,7 +8243,7 @@ def get_custom_logger_compatible_class(
             if "ARIZE_API_KEY" not in os.environ:
                 raise ValueError("ARIZE_API_KEY not found in environment variables")
             for callback in _in_memory_loggers:
-                if isinstance(callback, ArizeLogger) and callback.callback_name == "arize":
+                if isinstance(callback, _integrations.ArizeLogger) and callback.callback_name == "arize":
                     return callback
         elif logging_integration == "logfire":
             if "LOGFIRE_TOKEN" not in os.environ:
@@ -8304,7 +8281,7 @@ def get_custom_logger_compatible_class(
 
         elif logging_integration == "mlflow":
             for callback in _in_memory_loggers:
-                if isinstance(callback, MlflowLogger):
+                if isinstance(callback, _integrations.MlflowLogger):
                     return callback
         elif logging_integration == "pagerduty":
             pagerduty_loggers: Final = _enterprise_alerting_loggers()
@@ -8313,7 +8290,7 @@ def get_custom_logger_compatible_class(
                     return callback
         elif logging_integration == "anthropic_cache_control_hook":
             for callback in _in_memory_loggers:
-                if isinstance(callback, AnthropicCacheControlHook):
+                if isinstance(callback, _integrations.AnthropicCacheControlHook):
                     return callback
         elif logging_integration == "prefix_block_hashes":
             from litellm.integrations.prefix_block_hashes import PrefixBlockHashes
@@ -8331,7 +8308,7 @@ def get_custom_logger_compatible_class(
                     return callback
         elif logging_integration == "gcs_pubsub":
             for callback in _in_memory_loggers:
-                if isinstance(callback, GcsPubSubLogger):
+                if isinstance(callback, _integrations.GcsPubSubLogger):
                     return callback
         elif logging_integration == "generic_api":
             for callback in _in_memory_loggers:
@@ -8358,7 +8335,7 @@ def get_custom_logger_compatible_class(
             for callback in _in_memory_loggers:
                 if isinstance(callback, OpenTelemetryV2) and callback.callback_name == "newrelic":
                     return callback
-                if isinstance(callback, NewRelicLogger):
+                if isinstance(callback, _integrations.NewRelicLogger):
                     return callback
         elif logging_integration == "mixpanel":
             from litellm.integrations.otel.logger import OpenTelemetryV2
@@ -9865,7 +9842,7 @@ def modify_integration(integration_name: object, integration_params: Mapping[str
     global supabaseClient
     if integration_name == "supabase":
         if "table_name" in integration_params:
-            Supabase.supabase_table_name = integration_params["table_name"]
+            _integrations.Supabase.supabase_table_name = integration_params["table_name"]
 
 
 @lru_cache(maxsize=16)
