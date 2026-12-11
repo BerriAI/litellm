@@ -223,6 +223,7 @@ class CompletionDispatchContext:
     litellm_params: dict[str, object]
     logger_fn: Callable[..., object] | None
     logging: LiteLLMLoggingObj
+    mapping_args: Mapping[str, object]
     max_retries: int | None
     max_tokens: int | None
     messages: list[AllMessageValues]
@@ -230,6 +231,7 @@ class CompletionDispatchContext:
     model: str
     model_response: ModelResponse
     optional_params: dict[str, object]
+    optional_params_for_args: Callable[[Mapping[str, object]], Mapping[str, object]]
     optional_params_for_model_info: Callable[[Mapping[str, object] | None], dict[str, object]]
     organization: str | None
     provider_config: BaseConfig | None

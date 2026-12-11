@@ -1117,6 +1117,11 @@ class WarningLogger(Protocol):
     def warning(self, msg: str, /, *args: object) -> None: ...
 
 
+class SilentWarningLogger:
+    def warning(self, msg: str, /, *args: object) -> None:
+        return None
+
+
 verbose_proxy_logger = logging.getLogger("LiteLLM Proxy")
 verbose_proxy_stdout_logger: Final = verbose_proxy_logger.getChild("stdout")
 verbose_router_logger = logging.getLogger("LiteLLM Router")

@@ -4238,6 +4238,157 @@ def test_azure_chat_sends_the_effort_of_a_mode_no_row_refuses_without_drop_param
     assert json.loads(azure_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
 
 
+_TOKEN_LIMIT_FIELDS: Final = ("max_tokens", "max_completion_tokens")
+_KEY_COMPLETION_DOES_NOT_TAKE: Final = "custom_flag"
+
+
+@pytest.fixture
+def provider_config_defaults() -> Iterator[None]:
+    yield
+    for config in (litellm.OpenAIConfig, litellm.AzureOpenAIConfig, litellm.AzureOpenAIO1Config):
+        for field in (*_TOKEN_LIMIT_FIELDS, "temperature", _KEY_COMPLETION_DOES_NOT_TAKE):
+            setattr(config, field, None)
+
+
+def _openai_chat(model: str, **params: object) -> None:
+    litellm.completion(model=model, messages=[{"role": "user", "content": "hello"}], api_key="fake-key", **params)
+
+
+def _sent_token_limits(route: respx.Route) -> Mapping[str, object]:
+    body: Final = _REQUEST_BODY.validate_json(route.calls.last.request.content)
+    return {field: body[field] for field in _TOKEN_LIMIT_FIELDS if field in body}
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "model, sent_field",
+    [
+        ("gpt-5.4-mini", "max_completion_tokens"),
+        ("gpt-6-luna", "max_completion_tokens"),
+        ("gpt-4.1-mini", "max_tokens"),
+    ],
+)
+def test_openai_config_max_tokens_is_sent_under_the_name_the_model_accepts(
+    model: str, sent_field: str, openai_chat_route: respx.Route
+):
+    litellm.OpenAIConfig(max_tokens=200)
+
+    _openai_chat(model)
+
+    assert _sent_token_limits(openai_chat_route) == {sent_field: 200}
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "config_default, caller_limit, model, sent",
+    [
+        ({"max_tokens": 2000}, {"max_tokens": 300}, "gpt-5.4-mini", {"max_completion_tokens": 300}),
+        ({"max_tokens": 2000}, {"max_tokens": 300}, "gpt-4.1-mini", {"max_tokens": 300}),
+        ({"max_tokens": 2000}, {"max_completion_tokens": 300}, "gpt-5.4-mini", {"max_completion_tokens": 300}),
+        ({"max_tokens": 2000}, {"max_completion_tokens": 300}, "gpt-4.1-mini", {"max_completion_tokens": 300}),
+        ({"max_completion_tokens": 2000}, {"max_tokens": 300}, "gpt-5.4-mini", {"max_completion_tokens": 300}),
+        ({"max_completion_tokens": 2000}, {"max_tokens": 300}, "gpt-4.1-mini", {"max_tokens": 300}),
+    ],
+)
+def test_the_callers_token_limit_replaces_an_openai_config_token_limit(
+    config_default: Mapping[str, int],
+    caller_limit: Mapping[str, int],
+    model: str,
+    sent: Mapping[str, int],
+    openai_chat_route: respx.Route,
+):
+    litellm.OpenAIConfig(**config_default)
+
+    _openai_chat(model, **caller_limit)
+
+    assert _sent_token_limits(openai_chat_route) == sent
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_an_openai_config_default_the_model_rejects_raises_without_drop_params(openai_chat_route: respx.Route):
+    litellm.OpenAIConfig(temperature=0)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="temperature"):
+        _openai_chat("gpt-5.4-mini", reasoning_effort="low")
+
+    assert openai_chat_route.called is False
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_the_callers_value_keeps_an_openai_config_default_the_model_rejects_out(openai_chat_route: respx.Route):
+    litellm.OpenAIConfig(temperature=0)
+
+    _openai_chat("gpt-5.4-mini", reasoning_effort="low", temperature=1)
+
+    assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)["temperature"] == 1
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_drop_params_drops_an_openai_config_default_the_model_rejects(openai_chat_route: respx.Route):
+    litellm.OpenAIConfig(temperature=0)
+
+    _openai_chat("gpt-5.4-mini", reasoning_effort="low", drop_params=True)
+
+    assert "temperature" not in _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_an_openai_config_key_completion_does_not_take_still_reaches_the_request(openai_chat_route: respx.Route):
+    setattr(litellm.OpenAIConfig, _KEY_COMPLETION_DOES_NOT_TAKE, True)
+
+    _openai_chat("gpt-4.1-mini")
+
+    body: Final = _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)
+    assert body[_KEY_COMPLETION_DOES_NOT_TAKE] is True
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_openai_chat_without_config_defaults_sends_only_the_callers_params(openai_chat_route: respx.Route):
+    _openai_chat("gpt-5.4-mini", max_tokens=300)
+
+    body: Final = _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)
+    assert body.keys() - {"model", "messages"} == {"max_completion_tokens"}
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "config, deployment",
+    [(litellm.AzureOpenAIConfig, "gpt-5.4-mini"), (litellm.AzureOpenAIO1Config, "o_series/o9")],
+    ids=["gpt-5", "o-series"],
+)
+def test_azure_config_max_tokens_reaches_a_reasoning_deployment_as_max_completion_tokens(
+    config: type[litellm.AzureOpenAIConfig] | type[litellm.AzureOpenAIO1Config],
+    deployment: str,
+    azure_chat_route: respx.Route,
+):
+    config(max_tokens=200)
+
+    _azure_chat(deployment)
+
+    assert _sent_token_limits(azure_chat_route) == {"max_completion_tokens": 200}
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_a_provider_config_default_keeps_the_reasoning_effort_drop_warning_to_one(
+    azure_upstream_routes: AzureUpstreamRoutes, caplog: pytest.LogCaptureFixture
+):
+    litellm.AzureOpenAIConfig(max_tokens=200)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        litellm.completion(
+            model=_UNLISTED_AZURE_GPT_5_MODEL,
+            messages=[{"role": "user", "content": "hello"}],
+            api_base=_AZURE_TEST_API_BASE,
+            api_key="fake-key",
+            api_version="2025-04-01-preview",
+            drop_params=True,
+            reasoning_effort="none",
+        )
+
+    assert json.loads(azure_upstream_routes.chat.calls[0].request.content)["max_completion_tokens"] == 200
+    assert len([r for r in caplog.records if "Dropping reasoning_effort" in r.getMessage()]) == 1
+
+
 _FOUNDRY_HOST: Final = "https://reasoning.services.ai.azure.com"
 
 

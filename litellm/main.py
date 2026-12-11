@@ -264,7 +264,7 @@ from litellm.utils import (
     token_counter as token_counter,  # noqa: PLC0414  # public re-export
 )
 
-from ._logging import WarningLogger, verbose_logger
+from ._logging import SilentWarningLogger, WarningLogger, verbose_logger
 from .batch_completion.main import acompletion_from_deployments, deployments_for
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
@@ -1650,6 +1650,33 @@ def _provider_config_items(config: Mapping[str, object]) -> Iterable[tuple[str, 
     return config.items()
 
 
+_TOKEN_LIMIT_ARGS: Final = frozenset(("max_tokens", "max_completion_tokens"))
+_SILENT_WARNINGS: Final = SilentWarningLogger()
+
+
+def _unset_config_defaults(config: Mapping[str, object], request_args: Mapping[str, object]) -> Mapping[str, object]:
+    caller_limits_tokens: Final = any(request_args.get(name) is not None for name in _TOKEN_LIMIT_ARGS)
+    return {
+        name: value
+        for name, value in config.items()
+        if name in request_args
+        and request_args[name] is None
+        and not (caller_limits_tokens and name in _TOKEN_LIMIT_ARGS)
+    }
+
+
+def _config_default_params(ctx: CompletionDispatchContext, config: Mapping[str, object]) -> Mapping[str, object]:
+    request_args: Final = ctx.mapping_args
+    unmapped: Final = {name: value for name, value in config.items() if name not in request_args}
+    defaults: Final = _unset_config_defaults(config, request_args)
+    if not defaults:
+        return unmapped
+    requested: Final = ctx.optional_params_for_args(request_args).items()
+    with_defaults: Final = ctx.optional_params_for_args({**request_args, **defaults})
+    added: Final = {name: value for name, value in with_defaults.items() if (name, value) not in requested}
+    return {**added, **unmapped}
+
+
 def _completion_arguments(values: Mapping[str, object]) -> Mapping[str, object]:
     return {name: value for name, value in values.items() if name in _COMPLETION_PARAMETERS}
 
@@ -1766,13 +1793,9 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
         optional_params["max_retries"] = max_retries
 
     if litellm.AzureOpenAIO1Config().is_o_series_model(model=_azure_detection_model):
-        ## LOAD CONFIG - if set
-        config = litellm.AzureOpenAIO1Config.get_config()
-        for k, v in _provider_config_items(config):
-            if (
-                k not in optional_params
-            ):  # completion(top_k=3) > azure_config(top_k=3) <- allows for dynamic variables to be passed in
-                optional_params[k] = v
+        optional_params.update(
+            {**_config_default_params(ctx, litellm.AzureOpenAIO1Config.get_config()), **optional_params}
+        )
 
         response = azure_o1_chat_completions.completion(
             model=model,
@@ -1795,13 +1818,9 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
             custom_llm_provider=custom_llm_provider,
         )
     else:
-        ## LOAD CONFIG - if set
-        config = litellm.AzureOpenAIConfig.get_config()
-        for k, v in _provider_config_items(config):
-            if (
-                k not in optional_params
-            ):  # completion(top_k=3) > azure_config(top_k=3) <- allows for dynamic variables to be passed in
-                optional_params[k] = v
+        optional_params.update(
+            {**_config_default_params(ctx, litellm.AzureOpenAIConfig.get_config()), **optional_params}
+        )
 
         ## COMPLETION CALL
         response = azure_chat_completions.completion(
@@ -3172,13 +3191,7 @@ def _complete_custom_openai(
         if openai_metadata is not None:
             optional_params["metadata"] = openai_metadata
 
-    ## LOAD CONFIG - if set
-    config: Final = litellm.OpenAIConfig.get_config()
-    for k, v in _provider_config_items(config):
-        if (
-            k not in optional_params
-        ):  # completion(top_k=3) > openai_config(top_k=3) <- allows for dynamic variables to be passed in
-            optional_params[k] = v
+    optional_params.update({**_config_default_params(ctx, litellm.OpenAIConfig.get_config()), **optional_params})
 
     ## COMPLETION CALL
     try:
@@ -6663,9 +6676,10 @@ def completion(
         def optional_params_for_model_info(
             deployment_info: Mapping[str, object] | None,
             reasoning_drop_logger: WarningLogger = verbose_logger,
+            request_args: Mapping[str, object] | None = None,
         ) -> dict[str, object]:
             return get_optional_params(
-                **mapping_args,
+                **(mapping_args if request_args is None else request_args),
                 model_info=deployment_info,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 **mapping_special_params,
@@ -7024,6 +7038,7 @@ def completion(
             litellm_params=litellm_params,
             logger_fn=logger_fn,
             logging=logging,
+            mapping_args=mapping_args,
             max_retries=max_retries,
             max_tokens=max_tokens,
             messages=messages,
@@ -7031,6 +7046,7 @@ def completion(
             model=model,
             model_response=model_response,
             optional_params=chat_optional_params,
+            optional_params_for_args=partial(optional_params_for_model_info, validated_model_info, _SILENT_WARNINGS),
             optional_params_for_model_info=optional_params_for_model_info,
             organization=organization,
             provider_config=provider_config,
