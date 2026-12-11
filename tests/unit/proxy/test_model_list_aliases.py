@@ -905,20 +905,30 @@ class _CacheThatCannotRead(UserApiKeyCache):
 
 
 @pytest.mark.asyncio
-async def test_v1_models_lists_the_callers_own_team_and_logs_the_team_whose_listing_callback_failed(
-    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "groups",
+    [
+        pytest.param(["team-a", "team-b"], id="the_token_names_the_failing_team_once"),
+        pytest.param(["team-a", "team-b", "team-b"], id="the_token_names_the_failing_team_twice"),
+    ],
+)
+async def test_v1_models_lists_the_callers_own_team_and_logs_the_team_whose_listing_callback_failed_once(
+    team_rows: UserApiKeyCache,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    groups: Sequence[str],
 ) -> None:
     monkeypatch.setattr(litellm, "callbacks", [_ListingFailureFor("team-b", RuntimeError("callback failed"))])
     ProxyLogging._callback_capabilities_cache.clear()
     monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
     await _store_teams(team_rows, _team_a(), _team_b())
-    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+    caller: Final = _jwt_user_in_team_a({"groups": groups})
 
     with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
         listed: Final = await _v1_models(caller, request=_models_request())
 
     assert listed == _TEAM_A_LISTING
-    assert "Could not list models as team team-b (RuntimeError)" in caplog.messages
+    assert caplog.messages.count("Could not list models as team team-b (RuntimeError)") == 1
 
 
 @pytest.mark.asyncio

@@ -13054,7 +13054,7 @@ async def _model_selected_team_listings(
     team_ids: Final = await proxy_jwt.model_selected_teams(
         user_api_key_dict, litellm_jwtauth, partial(_jwt_user_teams, user_api_key_dict)
     )
-    other_ids: Final = tuple(team_id for team_id in team_ids if team_id != user_api_key_dict.team_id)
+    other_ids: Final = tuple(team_id for team_id in dict.fromkeys(team_ids) if team_id != user_api_key_dict.team_id)
     slots: Final = asyncio.Semaphore(PROXY_DB_LOOKUP_MAX_CONCURRENCY)
 
     async def listed_within_slots(team_id: str) -> tuple[str, _KeyModelListing] | None:
