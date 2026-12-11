@@ -924,7 +924,7 @@ async def test_v1_models_lists_the_callers_own_team_and_logs_the_team_whose_list
     await _store_teams(team_rows, _team_a(), _team_b())
     caller: Final = _jwt_user_in_team_a({"groups": groups})
 
-    with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
         listed: Final = await _v1_models(caller, request=_models_request())
 
     assert listed == _TEAM_A_LISTING

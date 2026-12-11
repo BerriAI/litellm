@@ -13064,7 +13064,7 @@ async def _model_selected_team_listings(
     outcomes: Final = await asyncio.gather(*map(listed_within_slots, other_ids), return_exceptions=True)
     for team_id, outcome in zip(other_ids, outcomes, strict=True):
         if isinstance(outcome, Exception):
-            verbose_proxy_logger.debug("Could not list models as team %s (%s)", team_id, type(outcome).__name__)
+            verbose_proxy_logger.warning("Could not list models as team %s (%s)", team_id, type(outcome).__name__)
         elif isinstance(outcome, BaseException):
             raise outcome
     return tuple(outcome for outcome in outcomes if isinstance(outcome, tuple))
