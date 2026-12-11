@@ -342,11 +342,16 @@ def test_refreshing_password_provider_warns_once_per_outage_and_never_logs_the_p
     assert "last-good-password" not in caplog.text
 
 
-def test_refreshing_password_provider_fails_the_connection_when_no_password_was_ever_read() -> None:
+def test_refreshing_password_provider_fails_the_connection_when_no_password_was_ever_read(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     provider = _refreshing_provider(_Secret(None), _Clock())
 
-    with pytest.raises(AuthenticationError, match="CACHE_PASSWORD"):
+    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(AuthenticationError, match="CACHE_PASSWORD"):
         provider.get_credentials()
+
+    assert "No password was read yet" in caplog.text, caplog.text
+    assert "Keeping the last password" not in caplog.text, caplog.text
 
 
 def test_refreshing_password_provider_seed_is_used_first_and_never_replaces_a_read_password() -> None:
@@ -443,6 +448,55 @@ def test_refreshing_password_provider_stops_waiting_for_a_slow_read_and_uses_the
     release.set()
 
     assert (while_the_read_hangs, provider.read_credentials()) == (("last-good",), ("rotated",))
+
+
+def test_refreshing_password_provider_stops_waiting_for_a_hung_first_read_with_an_authentication_error() -> None:
+    release, read_started = threading.Event(), threading.Event()
+
+    def hung_read(secret_name: str) -> str:
+        read_started.set()
+        release.wait(timeout=5)
+        return "late-password"
+
+    provider = RefreshingPasswordCredentialProvider(
+        secret_name="CACHE_PASSWORD",
+        read=hung_read,
+        refresh_seconds=30.0,
+        clock=_Clock(),
+        longest_read_wait_seconds=0.0,
+    )
+    try:
+        with pytest.raises(AuthenticationError, match="did not finish"):
+            provider.get_credentials()
+        with pytest.raises(AuthenticationError, match="did not finish"):
+            provider.read_credentials()
+    finally:
+        release.set()
+
+    assert read_started.wait(timeout=5), "the read never began"
+
+
+def test_refreshing_password_provider_answers_a_timed_read_with_the_last_password_while_a_read_hangs() -> None:
+    release = threading.Event()
+
+    def hung_read(secret_name: str) -> str:
+        release.wait(timeout=5)
+        return "rotated"
+
+    provider = RefreshingPasswordCredentialProvider(
+        secret_name="CACHE_PASSWORD",
+        read=hung_read,
+        refresh_seconds=30.0,
+        clock=_Clock(),
+        longest_read_wait_seconds=0.0,
+    )
+    provider.seed("last-good")
+    try:
+        while_the_read_hangs = provider.read_credentials()
+    finally:
+        release.set()
+
+    assert while_the_read_hangs == ("last-good",)
 
 
 def test_refreshing_password_provider_logs_a_secret_manager_outage_once(caplog: pytest.LogCaptureFixture) -> None:
