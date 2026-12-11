@@ -969,7 +969,10 @@ def _finish_login(
         if config_claude:
             click.echo("Claude Code was configured with this key even though the CLI itself could not keep it.")
             return
-        raise click.ClickException("The new login was not fully saved, so later lite commands will not use it.")
+        raise click.ClickException(
+            "The new login was not fully saved, so later lite commands will not use it, "
+            "or will stop using it when the earlier login expires."
+        )
     if guided:
         return
     click.echo("You can now use the CLI without specifying --api-key")
