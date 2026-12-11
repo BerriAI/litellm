@@ -11347,6 +11347,8 @@ class ProviderConfigManager:
             return litellm.LMStudioDecisionsConfig()
         if provider in (LlmProviders.OLLAMA, LlmProviders.OLLAMA_CHAT):
             return litellm.OllamaDecisionsConfig()
+        if provider == LlmProviders.NVIDIA_NIM:
+            return litellm.NvidiaNimDecisionsConfig()
         if provider == LlmProviders.LAYA:
             return litellm.LayaDecisionsConfig()
         if provider == LlmProviders.BESPOKE:
