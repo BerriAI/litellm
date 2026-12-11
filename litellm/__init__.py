@@ -491,6 +491,7 @@ prometheus_exclude_labels: Optional[List[str]] = None
 prometheus_guardrail_action_include_labels: Optional[Sequence[str]] = None
 prometheus_emit_stream_label: bool = False
 prometheus_emit_input_sequence_length_label: bool = False
+prometheus_callback_latency: bool = False
 prometheus_deployment_and_latency_caller_identity: Literal[
     "api_key_alias",
     "user_email",
