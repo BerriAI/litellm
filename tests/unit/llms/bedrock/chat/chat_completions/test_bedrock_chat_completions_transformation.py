@@ -334,8 +334,8 @@ async def _transformed_body(
 @pytest.mark.parametrize("model", ["us.openai.gpt-5.6-sol", "global.openai.gpt-6.1-sol"])
 @pytest.mark.parametrize("options_via", ["top_level", "extra_body"])
 def test_native_chat_sends_a_content_part_cache_breakpoint_under_drop_params(
-    local_cost_map, fake_aws_env, model, options_via
-):
+    local_cost_map: None, fake_aws_env: None, model: str, options_via: str
+) -> None:
     requests, client = _recording_client(json=_chat_completion_json("ok", model))
     options: Final = (
         {"prompt_cache_options": PROMPT_CACHE_OPTIONS}
@@ -363,8 +363,8 @@ def test_native_chat_sends_a_content_part_cache_breakpoint_under_drop_params(
     ["global.openai.gpt-6.1-sol", "chat_completions/openai.gpt-oss-20b-1:0", "chat_completions/us.xai.grok-4.6"],
 )
 def test_native_chat_sends_the_client_cache_breakpoint_untouched_without_drop_params(
-    local_cost_map, fake_aws_env, model
-):
+    local_cost_map: None, fake_aws_env: None, model: str
+) -> None:
     requests, client = _recording_client(json=_chat_completion_json("ok", model.removeprefix("chat_completions/")))
     breakpoint_with_ttl: Final = {"mode": "explicit", "ttl": "30m"}
 
@@ -395,8 +395,12 @@ def test_native_chat_sends_the_client_cache_breakpoint_untouched_without_drop_pa
     ],
 )
 async def test_native_chat_keeps_a_cache_breakpoint_under_drop_params_only_where_the_model_reads_it(
-    local_cost_map, model, model_info, keeps_breakpoint, is_async
-):
+    local_cost_map: None,
+    model: str,
+    model_info: Mapping[str, bool] | None,
+    keeps_breakpoint: bool,
+    is_async: bool,
+) -> None:
     litellm_params: Final = {"drop_params": True, **({"model_info": model_info} if model_info is not None else {})}
 
     body: Final = await _transformed_body(
@@ -413,8 +417,8 @@ async def test_native_chat_keeps_a_cache_breakpoint_under_drop_params_only_where
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("supported", [True, False])
 async def test_native_chat_reads_breakpoint_support_from_the_catalog_for_any_model_name(
-    local_cost_map, supported, is_async
-):
+    local_cost_map: None, supported: bool, is_async: bool
+) -> None:
     model: Final = "vendor.native-model-v1:0"
     litellm.register_model({model: {"litellm_provider": "bedrock", "supports_prompt_cache_breakpoint": supported}})
 
@@ -437,8 +441,8 @@ async def test_native_chat_reads_breakpoint_support_from_the_catalog_for_any_mod
     ],
 )
 async def test_native_chat_cuts_a_kept_cache_breakpoint_down_to_the_chat_completions_shape(
-    local_cost_map, breakpoint, sent
-):
+    local_cost_map: None, breakpoint: Mapping[str, str], sent: Mapping[str, str] | None
+) -> None:
     body: Final = await _transformed_body(
         "global.openai.gpt-6.1-sol", _messages_with_a_marked_prefix(breakpoint), {"drop_params": True}, False
     )
@@ -448,8 +452,8 @@ async def test_native_chat_cuts_a_kept_cache_breakpoint_down_to_the_chat_complet
 
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_native_chat_keeping_content_part_breakpoints_still_strips_every_other_cache_mark(
-    local_cost_map, is_async
-):
+    local_cost_map: None, is_async: bool
+) -> None:
     messages: Final = [
         {
             "role": "user",
@@ -511,7 +515,9 @@ async def test_native_chat_keeping_content_part_breakpoints_still_strips_every_o
         ("bedrock/global.openai.gpt-6.1-sol", {"top_k": 5}),
     ],
 )
-def test_converse_served_gpt_requests_still_send_no_prompt_cache_breakpoint(local_cost_map, fake_aws_env, model, extra):
+def test_converse_served_gpt_requests_still_send_no_prompt_cache_breakpoint(
+    local_cost_map: None, fake_aws_env: None, model: str, extra: Mapping[str, int]
+) -> None:
     requests, client = _recording_client(json=CONVERSE_JSON)
 
     litellm.completion(
