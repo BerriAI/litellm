@@ -1598,20 +1598,34 @@ _VOICEMAIL: Final = [
 ]
 
 
-def test_ollama_chat_answers_400_for_audio_it_cannot_send(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+_VIDEO_CLIP: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What happens in the video?"},
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXBpc29t"}},
+        ],
+    }
+]
+_UNSENT_MEDIA: Final = pytest.mark.parametrize("messages", [_VOICEMAIL, _VIDEO_CLIP], ids=["audio", "video"])
+
+
+@_UNSENT_MEDIA
+def test_ollama_chat_answers_400_for_media_it_cannot_send(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, messages: list[dict[str, object]]
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     route: Final = _ollama_chat_route(respx_mock)
 
-    with pytest.raises(litellm.BadRequestError, match="remove input_audio from the message"):
-        litellm.completion(model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434")
+    with pytest.raises(litellm.BadRequestError, match="remove input_audio and video_url from the message"):
+        litellm.completion(model="ollama_chat/qwen3:0.6b", messages=messages, api_base="http://ollama.test:11434")
 
     assert not route.called
 
 
-def test_ollama_chat_estimates_prompt_tokens_without_the_audio_it_dropped(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@_UNSENT_MEDIA
+def test_ollama_chat_estimates_prompt_tokens_without_the_media_it_dropped(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, messages: list[dict[str, object]]
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     respx_mock.post("http://ollama.test:11434/api/chat").respond(
@@ -1619,25 +1633,26 @@ def test_ollama_chat_estimates_prompt_tokens_without_the_audio_it_dropped(
     )
 
     response: Final = litellm.completion(
-        model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434", drop_params=True
+        model="ollama_chat/qwen3:0.6b", messages=messages, api_base="http://ollama.test:11434", drop_params=True
     )
 
-    text_turn: Final = [{"role": "user", "content": [_VOICEMAIL[0]["content"][0]]}]
+    text_turn: Final = [{"role": "user", "content": [messages[0]["content"][0]]}]
     assert response.usage.prompt_tokens == litellm.token_counter(messages=text_turn)
 
 
-def test_ollama_chat_drop_params_sends_the_text_without_the_audio(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@_UNSENT_MEDIA
+def test_ollama_chat_drop_params_sends_the_text_without_the_media(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, messages: list[dict[str, object]]
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     route: Final = _ollama_chat_route(respx_mock)
 
     response: Final = litellm.completion(
-        model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434", drop_params=True
+        model="ollama_chat/qwen3:0.6b", messages=messages, api_base="http://ollama.test:11434", drop_params=True
     )
 
     assert json.loads(route.calls.last.request.content)["messages"] == [
-        {"role": "user", "content": "What does the audio say?", "images": []}
+        {"role": "user", "content": messages[0]["content"][0]["text"], "images": []}
     ]
     assert response.choices[0].message.content == "Sunny"
 

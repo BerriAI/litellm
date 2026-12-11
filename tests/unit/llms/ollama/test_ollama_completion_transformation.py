@@ -1116,30 +1116,45 @@ _VOICEMAIL: Final = [
 ]
 
 
+_VIDEO_CLIP: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What happens in the video?"},
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXBpc29t"}},
+        ],
+    }
+]
+_UNSENT_MEDIA: Final = pytest.mark.parametrize("messages", [_VOICEMAIL, _VIDEO_CLIP], ids=["audio", "video"])
+
+
+@_UNSENT_MEDIA
 @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
-def test_ollama_answers_400_for_audio_it_cannot_send(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+def test_ollama_answers_400_for_media_it_cannot_send(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool, messages: list[dict[str, object]]
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     route: Final = _ollama_generate_route(respx_mock)
 
-    with pytest.raises(litellm.BadRequestError, match="remove input_audio from the message"):
+    with pytest.raises(litellm.BadRequestError, match="remove input_audio and video_url from the message"):
         litellm.completion(
-            model="ollama/llama3.2", messages=_VOICEMAIL, api_base="http://ollama.test:11434", stream=stream
+            model="ollama/llama3.2", messages=messages, api_base="http://ollama.test:11434", stream=stream
         )
 
     assert not route.called
 
 
-def test_ollama_drop_params_sends_the_text_without_the_audio(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@_UNSENT_MEDIA
+def test_ollama_drop_params_sends_the_text_without_the_media(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, messages: list[dict[str, object]]
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     route: Final = _ollama_generate_route(respx_mock)
 
     response: Final = litellm.completion(
-        model="ollama/llama3.2", messages=_VOICEMAIL, api_base="http://ollama.test:11434", drop_params=True
+        model="ollama/llama3.2", messages=messages, api_base="http://ollama.test:11434", drop_params=True
     )
 
-    assert json.loads(route.calls.last.request.content)["prompt"] == "### User:\nWhat does the audio say?\n\n"
+    text: Final = messages[0]["content"][0]["text"]
+    assert json.loads(route.calls.last.request.content)["prompt"] == f"### User:\n{text}\n\n"
     assert response.choices[0].message.content == "Sunny"

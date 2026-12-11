@@ -19,7 +19,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.litellm_core_utils.token_counter import without_input_audio
+from litellm.litellm_core_utils.token_counter import without_audio_or_video
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
@@ -1087,7 +1087,7 @@ class AmazonAgentCoreConfig(BaseConfig, BaseAWSLLM):
                 sent_messages: Final = (
                     messages
                     if self._should_forward_multimodal_content(optional_params, litellm_params)
-                    else without_input_audio(messages)
+                    else without_audio_or_video(messages)
                 )
                 calculated_usage: Final = self._calculate_usage(model, sent_messages, content)
                 if calculated_usage:
