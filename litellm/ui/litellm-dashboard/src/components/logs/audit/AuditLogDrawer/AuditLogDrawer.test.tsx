@@ -130,7 +130,12 @@ describe("AuditLogDrawer", () => {
     render(
       <AuditLogDrawer
         {...defaultProps}
-        log={{ ...baseLog, table_name: "LiteLLM_VerificationToken", before_value: 3, updated_values: { max_budget: 5 } }}
+        log={{
+          ...baseLog,
+          table_name: "LiteLLM_VerificationToken",
+          before_value: 3,
+          updated_values: { max_budget: 5 },
+        }}
       />,
     );
 
