@@ -417,7 +417,6 @@ async def test_deferred_anthropic_messages_bridged_to_the_responses_api_logs_the
     assert recorder.standard_logging_object["response_cost"] == pytest.approx(3 * 2e-7 + 7333 * 2e-8 + 23 * 1.25e-6)
 
 
-
 def _chatgpt_reply_stream(identity: str) -> str:
     message: Final = {
         "type": "message",
@@ -451,6 +450,50 @@ def _chatgpt_reply_stream(identity: str) -> str:
     return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
 
 
+async def _chatgpt_stream_with_deferred_dispatch(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, logging_obj: Logging
+) -> object:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setenv("CHATGPT_API_BASE", "https://chatgpt-deferred.test")
+    (tmp_path / "auth.json").write_text(
+        json.dumps({"access_token": "chatgpt-deferred-token", "account_id": "acct-deferred", "expires_at": 4102444800})
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://chatgpt-deferred.test/responses").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, text=_chatgpt_reply_stream("resp_chatgpt_deferred")
+        )
+    )
+    stream: Final = await litellm.acompletion(
+        model="chatgpt/gpt-6-luna",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        litellm_logging_obj=logging_obj,
+    )
+    ProxyBaseLLMRequestProcessing(data={"model": "chatgpt/gpt-6-luna", "metadata": {}})._arm_deferred_stream_dispatch(
+        response=stream,
+        route_type="acompletion",
+        user_api_key_dict=UserAPIKeyAuth(api_key="test"),
+        logging_obj=logging_obj,
+    )
+    return stream
+
+
+def _chatgpt_logging_obj(*callbacks: CustomLogger) -> Logging:
+    return Logging(
+        model="chatgpt/gpt-6-luna",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="chatgpt-deferred-stream",
+        function_id="chatgpt-deferred-stream",
+        dynamic_async_success_callbacks=list(callbacks),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("guardrail_blocks_the_finish_frame", "success_logs"),
@@ -466,44 +509,11 @@ async def test_chatgpt_chat_stream_logs_success_only_after_the_post_call_guardra
 ):
     """A post_call guardrail that blocks a chatgpt/ chat stream at its finish frame bills the call on the failure
     row, so the stream must not log a success of its own as well or the key pays twice"""
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
-    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
-    monkeypatch.setenv("CHATGPT_API_BASE", "https://chatgpt-deferred.test")
-    (tmp_path / "auth.json").write_text(
-        json.dumps({"access_token": "chatgpt-deferred-token", "account_id": "acct-deferred", "expires_at": 4102444800})
-    )
-    litellm.in_memory_llm_clients_cache.flush_cache()
-    respx_mock.post("https://chatgpt-deferred.test/responses").mock(
-        return_value=httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, text=_chatgpt_reply_stream("resp_chatgpt_deferred")
-        )
-    )
     recorder: Final = _RecordingLogger()
-    logging_obj: Final = Logging(
-        model="chatgpt/gpt-6-luna",
-        messages=[{"role": "user", "content": "hi"}],
-        stream=True,
-        call_type="acompletion",
-        start_time=datetime.now(),
-        litellm_call_id="chatgpt-deferred-stream",
-        function_id="chatgpt-deferred-stream",
-        dynamic_async_success_callbacks=[recorder],
-    )
+    logging_obj: Final = _chatgpt_logging_obj(recorder)
 
     with patch("litellm.callbacks", []):
-        stream: Final = await litellm.acompletion(
-            model="chatgpt/gpt-6-luna",
-            messages=[{"role": "user", "content": "hi"}],
-            stream=True,
-            litellm_logging_obj=logging_obj,
-        )
-        ProxyBaseLLMRequestProcessing(data={"model": "chatgpt/gpt-6-luna", "metadata": {}})._arm_deferred_stream_dispatch(
-            response=stream,
-            route_type="acompletion",
-            user_api_key_dict=UserAPIKeyAuth(api_key="test"),
-            logging_obj=logging_obj,
-        )
+        stream: Final = await _chatgpt_stream_with_deferred_dispatch(respx_mock, monkeypatch, tmp_path, logging_obj)
         async for chunk in stream:
             if guardrail_blocks_the_finish_frame and chunk.choices and chunk.choices[0].finish_reason is not None:
                 break
@@ -513,6 +523,38 @@ async def test_chatgpt_chat_stream_logs_success_only_after_the_post_call_guardra
         await _wait_until(lambda: recorder.success_calls > success_logs)
 
     assert recorder.success_calls == success_logs
+
+
+class _ReplyRecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="reply-recorder", default_on=True, event_hook=GuardrailEventHooks.post_call)
+        self.replies: tuple[str | None, ...] = ()
+
+    async def async_post_call_success_hook(
+        self, data: dict, user_api_key_dict: UserAPIKeyAuth, response: litellm.ModelResponse
+    ) -> litellm.ModelResponse:
+        self.replies = (*self.replies, response.choices[0].message.content)
+        return response
+
+
+@pytest.mark.asyncio
+async def test_post_call_guardrail_checks_a_finished_chatgpt_chat_stream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    guardrail: Final = _ReplyRecordingGuardrail()
+    recorder: Final = _RecordingLogger()
+    logging_obj: Final = _chatgpt_logging_obj(recorder)
+
+    with patch("litellm.callbacks", [guardrail]):
+        stream: Final = await _chatgpt_stream_with_deferred_dispatch(respx_mock, monkeypatch, tmp_path, logging_obj)
+        async for _ in stream:
+            pass
+        ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
+        await drain_logging_tasks()
+        await _wait_until(lambda: recorder.success_calls > 0)
+
+    assert guardrail.replies == ("Hello there",)
+    assert recorder.success_calls == 1
 
 
 # ---------------------------------------------------------------------------

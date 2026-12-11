@@ -9,6 +9,7 @@ import warnings
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1860,6 +1861,99 @@ def _assert_one_row_bills_round_one(logged: Sequence[StandardLoggingPayload]) ->
     assert len(logged) == 1
     assert (logged[0]["prompt_tokens"], logged[0]["completion_tokens"]) == (71, 19)
     assert logged[0]["response_cost"] == pytest.approx(_chat_round_cost(_CHAT_ROUND_ONE))
+
+
+def _chatgpt_round(
+    started: Mapping[str, object], deltas: Sequence[Mapping[str, object]], output: Mapping[str, object]
+) -> Response:
+    response: Final = {"id": f"resp_{output['id']}", "object": "response", "created_at": 1, "model": "gpt-6.1-sol"}
+    events: Final = (
+        {"type": "response.created", "response": {**response, "status": "in_progress", "output": []}},
+        {"type": "response.output_item.added", "output_index": 0, "item": started},
+        *deltas,
+        {"type": "response.output_item.done", "output_index": 0, "item": output},
+        {
+            "type": "response.completed",
+            "response": {
+                **response,
+                "status": "completed",
+                "output": [output],
+                "usage": {"input_tokens": 9, "output_tokens": 3, "total_tokens": 12},
+            },
+        },
+    )
+    return Response(200, content=_sse(events), headers={"content-type": "text/event-stream"})
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_on_a_chatgpt_subscription_runs_the_tool_and_streams_the_answer(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setenv("CHATGPT_API_BASE", "https://mcp-chatgpt.test")
+    (tmp_path / "auth.json").write_text(
+        json.dumps({"access_token": "chatgpt-mcp-token", "account_id": "acct-mcp", "expires_at": 4102444800})
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    tool_call: Final = {
+        "type": "function_call",
+        "id": "fc_echo",
+        "call_id": "call_echo",
+        "name": "echo",
+        "arguments": '{"value": "PING"}',
+        "status": "completed",
+    }
+    answer: Final = {
+        "type": "message",
+        "id": "msg_answer",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "PING", "annotations": []}],
+    }
+    respx_mock.post("https://mcp-chatgpt.test/responses").mock(
+        side_effect=[
+            _chatgpt_round(
+                {**tool_call, "arguments": "", "status": "in_progress"},
+                [
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": "fc_echo",
+                        "output_index": 0,
+                        "delta": '{"value": "PING"}',
+                    }
+                ],
+                tool_call,
+            ),
+            _chatgpt_round(
+                {**answer, "content": [], "status": "in_progress"},
+                [
+                    {
+                        "type": "response.output_text.delta",
+                        "item_id": "msg_answer",
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": "PING",
+                    }
+                ],
+                answer,
+            ),
+        ]
+    )
+
+    with _echo_tool_served():
+        stream: Final = await litellm.acompletion(
+            model="chatgpt/gpt-6.1-sol",
+            messages=[{"role": "user", "content": "Call echo with PING"}],
+            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+            stream=True,
+        )
+        text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream if chunk.choices])
+
+    assert text == "PING"
+    assert len(respx_mock.calls) == 2
+    assert "call_echo" in respx_mock.calls[1].request.content.decode()
 
 
 @pytest.mark.asyncio

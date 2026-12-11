@@ -457,9 +457,8 @@ def test_chatgpt_stream_blocked_at_its_finish_frame_charges_the_key_once(rig: Ri
     with rig.proxy.gateway.scenario() as scenario:
         key: Final = scenario.key()
         hashed_key: Final = sha256(key.encode()).hexdigest()
-        response: Final = rig.proxy.gateway.request(
-            "POST", "/v1/chat/completions", {**_body("clean", marker, (_FINISH_FRAME,)), "model": _CHATGPT_MODEL}, key=key
-        )
+        body: Final = {**_body("clean", marker, (_FINISH_FRAME,)), "model": _CHATGPT_MODEL}
+        response: Final = rig.proxy.gateway.request("POST", "/v1/chat/completions", body, key=key)
         ended: Final = _ended_in_band(response, 200)
         assert ended.content == "".join(_TEXTS["clean"]), response.text
         assert ended.error["message"] == _FINISH_BLOCK, ended.error

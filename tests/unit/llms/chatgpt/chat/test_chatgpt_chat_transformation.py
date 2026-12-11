@@ -63,6 +63,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import MappingProxyType
+from collections.abc import AsyncIterator, Callable
 from typing import Final
 
 import httpx
@@ -718,3 +719,117 @@ def test_streamed_parallel_tool_calls_keep_one_index_and_id_per_call(auth_files:
     assert sum(1 for tool_call in deltas if tool_call.id) == 2
     assert starts == {0: ("call_weather", "get_weather"), 1: ("call_clock", "get_time")}
     assert arguments == {0: '{"city": "Paris"}', 1: '{"zone": "CET"}'}
+
+
+SUBSCRIPTION_URL: Final = "https://chatgpt.com/backend-api/codex/responses"
+
+
+def _sse_frames(response: httpx.Response) -> tuple[bytes, ...]:
+    return tuple(f"{frame}\n\n".encode() for frame in response.text.split("\n\n") if frame)
+
+
+def _fails_on_account_a(request: httpx.Request) -> httpx.Response:
+    if request.headers["ChatGPT-Account-Id"] != "acct-a":
+        return _subscription_response(request)
+    response: Final = {
+        "id": "resp_failed",
+        "object": "response",
+        "created_at": 1700000000,
+        "model": "gpt-6.1-sol",
+        "output": [],
+    }
+    events: Final = (
+        {"type": "response.created", "response": {**response, "status": "in_progress"}},
+        {
+            "type": "response.failed",
+            "response": {
+                **response,
+                "status": "failed",
+                "error": {"code": "server_error", "message": "The model failed to generate a response"},
+            },
+        },
+    )
+    return httpx.Response(
+        200,
+        text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+def _held_after_first_token(release: asyncio.Event) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(request: httpx.Request) -> httpx.Response:
+        frames: Final = _sse_frames(_subscription_response(request))
+
+        async def body() -> AsyncIterator[bytes]:
+            for frame in frames[:2]:
+                yield frame
+            await release.wait()
+            for frame in frames[2:]:
+                yield frame
+
+        return httpx.Response(200, content=body(), headers={"content-type": "text/event-stream"})
+
+    return reply
+
+
+async def _streamed_text(stream: AsyncIterator[litellm.ModelResponseStream]) -> str:
+    return "".join([chunk.choices[0].delta.content or "" async for chunk in stream if chunk.choices])
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_failing_before_its_first_token_falls_back(
+    auth_files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "chatgpt/gpt-6.1-sol", "chatgpt_auth_file": str(path)}}
+            for name, path in zip(("subscription", "backup"), auth_files)
+        ],
+        fallbacks=[{"subscription": ["backup"]}],
+        num_retries=0,
+    )
+    with respx.mock as transport:
+        transport.post(SUBSCRIPTION_URL).mock(side_effect=_fails_on_account_a)
+        stream: Final = await router.acompletion(
+            model="subscription", messages=[{"role": "user", "content": "Hello"}], stream=True
+        )
+        text: Final = await _streamed_text(stream)
+
+    assert text == "acct-b"
+
+
+@pytest.mark.asyncio
+async def test_open_chat_stream_holds_its_deployments_parallel_request_slot(
+    auth_files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "subscription",
+                "litellm_params": {
+                    "model": "chatgpt/gpt-6.1-sol",
+                    "chatgpt_auth_file": str(auth_files[0]),
+                    "max_parallel_requests": 1,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    release: Final = asyncio.Event()
+    params: Final = MappingProxyType(
+        {"model": "subscription", "messages": [{"role": "user", "content": "Hello"}], "stream": True}
+    )
+    with respx.mock as transport:
+        transport.post(SUBSCRIPTION_URL).mock(side_effect=_held_after_first_token(release))
+        first: Final = await router.acompletion(**params)
+        first_chunk: Final = await anext(first)
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(**params)
+        release.set()
+        rest: Final = await _streamed_text(first)
+        after_close: Final = await _streamed_text(await router.acompletion(**params))
+
+    assert (first_chunk.choices[0].delta.content or "") + rest == "acct-a"
+    assert after_close == "acct-a"
