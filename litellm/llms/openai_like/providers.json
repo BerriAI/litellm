@@ -416,5 +416,9 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "modelfold": {
+    "base_url": "https://modelfold.ai/v1",
+    "api_key_env": "MODELFOLD_API_KEY"
   }
 }
