@@ -10708,6 +10708,167 @@ async def test_websocket_passthrough_meters_only_client_text_the_upstream_accept
     assert logging_obj.model_call_details["response_cost"] == len("hello") * 0.5
 
 
+def _patched_success_handler():
+    return patch(  # test-quality-ok: pass_through_endpoint_logging is a module global read inside websocket_passthrough_request; there is no injection seam
+        "litellm.proxy.pass_through_endpoints.pass_through_endpoints."
+        "pass_through_endpoint_logging.pass_through_async_success_handler",
+        new=AsyncMock(),
+    )
+
+
+async def _relay_tts_session(websocket, upstream_ws, **relay_kwargs) -> AsyncMock:
+    with _patched_websocket_passthrough_environment(upstream_ws), _patched_success_handler() as success_handler:
+        await asyncio.wait_for(
+            websocket_passthrough_request(
+                websocket=websocket,
+                target="wss://upstream.example/v1/tts",
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(),
+                forward_headers=False,
+                endpoint="/provider/v1/tts",
+                accept_websocket=False,
+                **relay_kwargs,
+            ),
+            timeout=5,
+        )
+    return success_handler
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_relays_every_frame_but_logs_only_the_frames_the_route_keeps():
+    frames = (
+        {"type": "start", "data": {"request_id": "r1"}},
+        {"type": "audio", "data": {"audio": "UklGRg==", "chunk_index": 0, "is_final": False}},
+        {"type": "complete", "data": {"is_final": True}},
+    )
+    websocket = _client_websocket(_pending_receive)
+
+    success_handler = await _relay_tts_session(
+        websocket,
+        FakeUpstreamWebSocket(*(json.dumps(frame) for frame in frames)),
+        logs_upstream_frame=lambda frame: frame.get("type") != "audio",
+    )
+
+    assert [call.args[0] for call in websocket.send_text.await_args_list] == [json.dumps(frame) for frame in frames]
+    assert success_handler.call_args.kwargs["response_body"] == [frames[0], frames[2]]
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_logs_the_session_under_the_model_group_the_route_picked():
+    success_handler = await _relay_tts_session(
+        _client_websocket(_pending_receive),
+        FakeUpstreamWebSocket(json.dumps({"type": "complete"})),
+        model="narrator",
+        model_group="voice-alias",
+    )
+
+    logging_obj = success_handler.call_args.kwargs["logging_obj"]
+    assert logging_obj.litellm_params["metadata"]["model_group"] == "voice-alias"
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_closes_a_session_with_no_frames_in_either_direction():
+    websocket = _client_websocket(_pending_receive)
+    upstream_ws = RecordingUpstreamWebSocket()
+
+    await _relay_tts_session(websocket, upstream_ws, idle_close_seconds=0.05)
+
+    assert websocket.close.await_args_list[0].kwargs["code"] == 1000
+    assert "0.05 seconds" in websocket.close.await_args_list[0].kwargs["reason"]
+    upstream_ws.send.assert_not_awaited()
+
+
+class _TricklingUpstreamWebSocket(FakeUpstreamWebSocket):
+    def __init__(self, gap_seconds: float, *frames: str | bytes):
+        super().__init__(*frames)
+        self._gap_seconds = gap_seconds
+
+    async def recv(self, decode: bool | None = None):
+        await asyncio.sleep(self._gap_seconds)
+        return await super().recv(decode)
+
+
+def _trickling_receive(gap_seconds: float, *messages: Mapping[str, object]):
+    pending = iter(messages)
+
+    async def receive():
+        await asyncio.sleep(gap_seconds)
+        return next(pending)
+
+    return receive
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_keeps_a_session_open_while_upstream_frames_keep_arriving():
+    frames = tuple(json.dumps({"type": "audio", "data": {"chunk_index": index}}) for index in range(8))
+    websocket = _client_websocket(_pending_receive)
+
+    await _relay_tts_session(websocket, _TricklingUpstreamWebSocket(0.03, *frames), idle_close_seconds=0.1)
+
+    assert [call.args[0] for call in websocket.send_text.await_args_list] == list(frames)
+    assert all("seconds" not in call.kwargs.get("reason", "") for call in websocket.close.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_keeps_a_session_open_while_client_frames_keep_arriving():
+    texts = tuple(json.dumps({"text": f"line {index}"}) for index in range(8))
+    upstream_ws = RecordingUpstreamWebSocket()
+    websocket = _client_websocket(
+        _trickling_receive(
+            0.03, *({"type": "websocket.receive", "text": text} for text in texts), {"type": "websocket.disconnect"}
+        )
+    )
+
+    await _relay_tts_session(websocket, upstream_ws, idle_close_seconds=0.1)
+
+    assert [call.args[0] for call in upstream_ws.send.await_args_list] == list(texts)
+    assert all("seconds" not in call.kwargs.get("reason", "") for call in websocket.close.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["rejected_handshake", "unreachable_host"])
+async def test_websocket_passthrough_reports_an_upstream_that_never_connected(failure_kind: str):
+    connect_error: Final = _websocket_connect_failure(failure_kind)
+    reported: Final[list[Exception]] = []
+    websocket: Final = _client_websocket(_pending_receive)
+
+    with (
+        _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()),
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
+            side_effect=connect_error,
+        ),
+    ):
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://upstream.example/v1/tts",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/provider/v1/tts",
+            accept_websocket=False,
+            on_upstream_connect_failure=reported.append,
+        )
+
+    assert reported == [connect_error]
+
+
+class _BrokenUpstreamWebSocket(RecordingUpstreamWebSocket):
+    async def recv(self, decode: bool = True):
+        raise RuntimeError("upstream broke mid-session")
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_does_not_report_an_upstream_that_failed_after_connecting():
+    reported: Final[list[Exception]] = []
+    websocket: Final = _client_websocket(_pending_receive)
+
+    await _relay_tts_session(websocket, _BrokenUpstreamWebSocket(), on_upstream_connect_failure=reported.append)
+
+    assert websocket.close.await_args_list[0].kwargs["code"] == 1011
+    assert reported == []
+
+
 @pytest.mark.asyncio
 async def test_websocket_passthrough_vertex_live_setup_ack_names_the_model_but_is_not_billed_as_usage():
     """Vertex Live keeps its special first frame: the setup acknowledgement is forwarded verbatim, read for the

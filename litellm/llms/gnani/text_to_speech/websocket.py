@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
@@ -17,6 +18,10 @@ _TTS_STREAM_PATH: Final = "api/v1/tts"
 def gnani_tts_websocket_target(api_base: str | None) -> str:
     stream_url: Final = urlsplit(join_api_base(gnani_api_base(api_base), _TTS_STREAM_PATH))
     return urlunsplit(stream_url._replace(scheme=_WEBSOCKET_SCHEMES.get(stream_url.scheme, stream_url.scheme)))
+
+
+def logs_gnani_tts_frame(frame: Mapping[str, object]) -> bool:
+    return frame.get("type") != "audio"
 
 
 def pin_tts_frame_model(model: str, client_text: str) -> str | None:

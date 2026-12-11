@@ -11,18 +11,17 @@ from unittest.mock import patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from gateway.routes.allowlist import GATEWAY_PATH_PREFIXES
-from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocketDisconnect
 
 import litellm
 from litellm.constants import WEBSOCKET_CLOSE_REASON_MAX_BYTES
-from litellm.proxy._lazy_features import LAZY_FEATURES
-from litellm.proxy._types import LiteLLMRoutes, UserAPIKeyAuth
+from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import cache_key_object
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     _get_llm_router,
     _websocket_relay,
+    gnani_tts_user_api_key_auth,
     gnani_tts_websocket_route,
     router,
 )
@@ -36,6 +35,8 @@ TTS_PATH: Final = "/gnani/api/v1/tts"
 ALIAS: Final = "voice-alias"
 PROVIDER_MODEL: Final = "timbre-v3.0"
 RATE: Final = 2e-5
+VIRTUAL_KEY: Final = "-".join(("sk", "only", "voice"))
+MASTER_KEY: Final = "-".join(("sk", "master"))
 
 
 @pytest.fixture(autouse=True)
@@ -47,7 +48,7 @@ def gnani_env(monkeypatch: pytest.MonkeyPatch) -> None:
 class _FakeWebSocket:
     def __init__(self, query: str) -> None:
         self.url = SimpleNamespace(path=TTS_PATH, query=query)
-        self.headers = {"authorization": "Bearer sk-litellm-virtual"}
+        self.headers: dict[str, str] = {}
         self.accepts: list[str | None] = []
         self.closed: tuple[int, str] | None = None
 
@@ -68,6 +69,11 @@ class _RelayCall:
     accept_websocket: bool
     meter: WebSocketSessionMeter | None
     client_text_rewriter: Callable[[str], str] | None
+    model: str | None
+    model_group: str | None
+    logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None
+    idle_close_seconds: float | None
+    on_upstream_connect_failure: Callable[[Exception], None] | None
 
 
 class _FakeRelay:
@@ -86,6 +92,11 @@ class _FakeRelay:
         accept_websocket: bool,
         meter: WebSocketSessionMeter | None = None,
         client_text_rewriter: Callable[[str], str] | None = None,
+        model: str | None = None,
+        model_group: str | None = None,
+        logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
+        idle_close_seconds: float | None = None,
+        on_upstream_connect_failure: Callable[[Exception], None] | None = None,
     ) -> None:
         self.calls.append(
             _RelayCall(
@@ -97,6 +108,11 @@ class _FakeRelay:
                 accept_websocket=accept_websocket,
                 meter=meter,
                 client_text_rewriter=client_text_rewriter,
+                model=model,
+                model_group=model_group,
+                logs_upstream_frame=logs_upstream_frame,
+                idle_close_seconds=idle_close_seconds,
+                on_upstream_connect_failure=on_upstream_connect_failure,
             )
         )
 
@@ -136,19 +152,25 @@ def _only_call(relay: _FakeRelay) -> _RelayCall:
     return relay.calls[0]
 
 
-def test_gnani_tts_is_a_routed_lazily_loaded_mapped_pass_through_route():
-    feature: Final = next(feature for feature in LAZY_FEATURES if feature.name == "llm_passthrough")
+def test_gnani_tts_loads_and_relays_on_the_first_session_when_routes_are_lazy(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LITELLM_DISABLE_LAZY_ROUTES", "false")
+    relay: Final = _FakeRelay()
+    app: Final = FastAPI()
+    attach_lazy_features(app, tuple(feature for feature in LAZY_FEATURES if feature.name == "llm_passthrough"))
+    app.dependency_overrides[gnani_tts_user_api_key_auth] = UserAPIKeyAuth
+    app.dependency_overrides[_websocket_relay] = lambda: relay
+    app.dependency_overrides[_get_llm_router] = lambda: _router(_gnani_deployment())
 
-    assert TTS_PATH in {route.path for route in router.routes if isinstance(route, WebSocketRoute)}
-    assert feature.matches(TTS_PATH)
-    assert any(TTS_PATH.startswith(prefix) for prefix in LiteLLMRoutes.mapped_pass_through_routes.value)
-    assert any(TTS_PATH.startswith(prefix) for prefix in GATEWAY_PATH_PREFIXES)
+    with TestClient(app) as client, client.websocket_connect(f"{TTS_PATH}?model={ALIAS}"):
+        pass
+
+    assert [call.custom_headers for call in relay.calls] == [{"X-API-Key-ID": "gnani-deployment-key"}]
 
 
 @pytest.mark.asyncio
 async def test_gnani_tts_relays_to_gnani_with_the_deployment_key(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("GNANI_TEST_DEPLOYMENT_KEY", "gnani-key-from-env-reference")
-    caller: Final = UserAPIKeyAuth(api_key="hashed-sk-litellm")
+    caller: Final = UserAPIKeyAuth(api_key="hashed-virtual-key")
     websocket, relay = await _serve(
         f"model={ALIAS}",
         _router(_gnani_deployment(api_key="os.environ/GNANI_TEST_DEPLOYMENT_KEY")),
@@ -167,6 +189,24 @@ async def test_gnani_tts_relays_to_gnani_with_the_deployment_key(monkeypatch: py
         TTS_PATH,
         False,
     )
+    assert (call.model, call.model_group) == (ALIAS, ALIAS)
+    assert call.idle_close_seconds is not None and call.idle_close_seconds > 0
+
+
+@pytest.mark.asyncio
+async def test_gnani_tts_keeps_audio_out_of_the_session_log():
+    frames: Final = (
+        {"type": "start", "data": {"request_id": "r1"}},
+        {"type": "audio", "data": {"audio": "UklGRg==", "chunk_index": 0, "is_final": False}},
+        {"type": "complete", "data": {"audio": "", "is_final": True}},
+        {"type": "error", "message": "text is required"},
+    )
+
+    _, relay = await _serve(f"model={ALIAS}", _router(_gnani_deployment()))
+
+    keeps: Final = _only_call(relay).logs_upstream_frame
+    assert keeps is not None
+    assert [frame["type"] for frame in frames if keeps(frame)] == ["start", "complete", "error"]
 
 
 @pytest.mark.asyncio
@@ -311,6 +351,29 @@ async def test_gnani_tts_spreads_sessions_across_the_alias_deployments():
     assert {_only_call(relay).custom_headers["X-API-Key-ID"] for relay in relays} == {"gnani-key-a", "gnani-key-b"}
 
 
+@pytest.mark.asyncio
+async def test_gnani_tts_stops_picking_a_deployment_whose_upstream_never_connects():
+    llm_router: Final = litellm.Router(
+        model_list=[
+            dict(_gnani_deployment(api_key="gnani-unreachable-key")),
+            dict(_gnani_deployment(api_key="gnani-working-key")),
+        ],
+        allowed_fails=1,
+        cooldown_time=300,
+    )
+    failed_connects = 0
+    while failed_connects < 2:
+        call = _only_call((await _serve(f"model={ALIAS}", llm_router))[1])
+        if call.custom_headers["X-API-Key-ID"] == "gnani-unreachable-key":
+            assert call.on_upstream_connect_failure is not None
+            call.on_upstream_connect_failure(ConnectionRefusedError(111, "Connect call failed"))
+            failed_connects += 1
+
+    relays: Final = [(await _serve(f"model={ALIAS}", llm_router))[1] for _ in range(16)]
+
+    assert {_only_call(relay).custom_headers["X-API-Key-ID"] for relay in relays} == {"gnani-working-key"}
+
+
 def _team_deployment() -> Mapping[str, object]:
     return {
         **_gnani_deployment(model_name="team-voice-deployment", api_key="gnani-team-key"),
@@ -335,8 +398,25 @@ async def test_gnani_tts_keeps_a_team_only_deployment_from_keys_outside_the_team
     assert relay.calls == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(UserAPIKeyAuth(aliases={"narrator": ALIAS}), id="key alias"),
+        pytest.param(UserAPIKeyAuth(team_model_aliases={"narrator": ALIAS}), id="team alias"),
+    ],
+)
+async def test_gnani_tts_routes_a_callers_model_alias_to_its_target(caller: UserAPIKeyAuth):
+    websocket, relay = await _serve("model=narrator", _router(_gnani_deployment()), caller)
+
+    call: Final = _only_call(relay)
+    assert websocket.closed is None
+    assert call.custom_headers == {"X-API-Key-ID": "gnani-deployment-key"}
+    assert (call.model, call.model_group) == ("narrator", ALIAS)
+
+
 def _openai_deployment() -> Mapping[str, object]:
-    return {"model_name": ALIAS, "litellm_params": {"model": "openai/gpt-4o-mini-tts", "api_key": "sk-openai"}}
+    return {"model_name": ALIAS, "litellm_params": {"model": "openai/gpt-4o-mini-tts", "api_key": "openai-deployment-key"}}
 
 
 @pytest.mark.asyncio
@@ -423,16 +503,16 @@ def test_gnani_tts_opens_only_for_a_virtual_key_allowed_the_alias(
     alias: str, expect_relay: bool, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(litellm, "max_budget", 0.0)
-    cache: Final = asyncio.run(_cache_restricted_key("sk-only-voice", [ALIAS]))
+    cache: Final = asyncio.run(_cache_restricted_key(VIRTUAL_KEY, [ALIAS]))
     relay: Final = _FakeRelay()
     client: Final = TestClient(
         _app(relay, _router(_gnani_deployment(), _gnani_deployment(model_name="other-voice", api_key="other-key")))
     )
-    headers: Final = {"Authorization": "Bearer sk-only-voice"}
+    headers: Final = {"Authorization": f"Bearer {VIRTUAL_KEY}"}
 
     with patch.multiple(  # test-quality-ok: the real key auth path reads these proxy_server globals and has no injection seam
         "litellm.proxy.proxy_server",
-        master_key="sk-master",
+        master_key=MASTER_KEY,
         prisma_client=prisma_with_empty_config(),
         user_api_key_cache=cache,
         llm_model_list=None,

@@ -104,6 +104,7 @@ from litellm.llms.gnani.common_utils import GNANI_API_KEY_HEADER
 from litellm.llms.gnani.text_to_speech.websocket import (
     GnaniSpeechMeter,
     gnani_tts_websocket_target,
+    logs_gnani_tts_frame,
     pin_tts_frame_model,
 )
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
@@ -4321,6 +4322,11 @@ class _WebsocketRelay(Protocol):
         upstream_frame_kind: WebsocketUpstreamFrameClassifier | None = None,
         meter: WebSocketSessionMeter | None = None,
         client_text_rewriter: Callable[[str], str | None] | None = None,
+        model: str | None = None,
+        model_group: str | None = None,
+        logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
+        idle_close_seconds: float | None = None,
+        on_upstream_connect_failure: Callable[[Exception], None] | None = None,
     ) -> None: ...
 
 
@@ -4637,6 +4643,7 @@ _GNANI_WS_UNPRICED_REASON: Final = (
     "No per-character price for '{model}': set input_cost_per_character on its deployment to enable it"
 )
 _GNANI_WS_MISSING_KEY_REASON: Final = "Set api_key on the Gnani deployment or GNANI_API_KEY in the environment"
+_GNANI_WS_IDLE_CLOSE_SECONDS: Final = 60.0
 _DEPLOYMENT_PICK_MISSES: Final = (litellm.BadRequestError, RouterRateLimitError)
 
 
@@ -4675,10 +4682,28 @@ def _gnani_provider_model(litellm_params: Mapping[str, object]) -> str | None:
     return provider_model if provider == LlmProviders.GNANI.value else None
 
 
+def _deployment_id(deployment: Mapping[str, object]) -> str | None:
+    return _str_param(as_str_mapping(deployment.get("model_info")) or {}, "id")
+
+
+def _hold_failed_connect_against_deployment(
+    llm_router: Router, deployment_id: str, provider_model: str, error: Exception
+) -> None:
+    _ = llm_router.health().record_failure(
+        deployment_id,
+        litellm.ServiceUnavailableError(
+            message=f"Gnani TTS WebSocket did not connect: {error}",
+            llm_provider=LlmProviders.GNANI.value,
+            model=provider_model,
+        ),
+        503,
+    )
+
+
 def _deployment_character_rate(
     llm_router: Router, deployment: Mapping[str, object], litellm_params: Mapping[str, object]
 ) -> float | None:
-    deployment_id: Final = _str_param(as_str_mapping(deployment.get("model_info")) or {}, "id")
+    deployment_id: Final = _deployment_id(deployment)
     model_info: Final = (
         None
         if deployment_id is None
@@ -4694,12 +4719,15 @@ async def gnani_tts_websocket_route(
     relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
     llm_router: Annotated[litellm.Router | None, Depends(_get_llm_router)],
 ) -> None:
+    from litellm.proxy.litellm_pre_call_utils import request_served_model
+
     await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
     model: Final = _gnani_tts_requested_model(websocket)
     if not model:
         await websocket.close(code=1008, reason=_GNANI_WS_MISSING_MODEL_REASON)
         return
-    deployment: Final = await _picked_deployment(llm_router, model, user_api_key_dict.team_id)
+    model_group: Final = request_served_model(model, user_api_key_dict, None, llm_router)
+    deployment: Final = await _picked_deployment(llm_router, model_group, user_api_key_dict.team_id)
     if llm_router is None or deployment is None:
         await websocket.close(
             code=1008, reason=truncated_close_reason(_GNANI_WS_NO_DEPLOYMENT_REASON.format(model=model))
@@ -4719,6 +4747,7 @@ async def gnani_tts_websocket_route(
     if api_key is None:
         await websocket.close(code=1011, reason=_GNANI_WS_MISSING_KEY_REASON)
         return
+    deployment_id: Final = _deployment_id(deployment)
 
     await relay(
         websocket=websocket,
@@ -4730,6 +4759,15 @@ async def gnani_tts_websocket_route(
         accept_websocket=False,
         meter=GnaniSpeechMeter(model=provider_model, character_rate=character_rate),
         client_text_rewriter=partial(pin_tts_frame_model, provider_model),
+        model=model,
+        model_group=model_group,
+        logs_upstream_frame=logs_gnani_tts_frame,
+        idle_close_seconds=_GNANI_WS_IDLE_CLOSE_SECONDS,
+        on_upstream_connect_failure=(
+            None
+            if deployment_id is None
+            else partial(_hold_failed_connect_against_deployment, llm_router, deployment_id, provider_model)
+        ),
     )
 
 
