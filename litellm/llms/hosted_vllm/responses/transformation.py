@@ -9,7 +9,12 @@ the chat completions → responses conversion pipeline.
 from collections.abc import Mapping
 from typing import Final
 
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.responses.codex_compat import (
+    has_encrypted_agent_messages,
+    normalize_codex_input_items,
+)
 from litellm.llms.openai.responses.instruction_items import SystemItemPlacement
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.secret_managers.main import get_secret_str
@@ -88,3 +93,43 @@ class HostedVLLMResponsesAPIConfig(OpenAIResponsesAPIConfig):
     def supports_native_websocket(self) -> bool:
         """Hosted vLLM does not support native WebSocket for Responses API"""
         return False
+
+    def transform_responses_api_request(
+        self,
+        model: str,
+        input: "str | ResponseInputParam",
+        response_api_optional_request_params: dict[str, object],  # mutable-ok: signature fixed by override contract
+        litellm_params: GenericLiteLLMParams,
+        headers: dict,  # mutable-ok: same
+    ) -> dict[str, object]:  # mutable-ok: same
+        if litellm_params.convert_agent_messages:
+            if has_encrypted_agent_messages(input):
+                import litellm
+
+                raise litellm.BadRequestError(
+                    message=(
+                        "convert_agent_messages=True: input contains an agent_message item "
+                        "with encrypted_content that cannot be forwarded to hosted_vllm. "
+                        "Only plain-text agent_message items can be converted. "
+                        "Remove the encrypted item or route this request to a backend that "
+                        "natively supports the multi-agent Responses API."
+                    ),
+                    model=model,
+                    llm_provider="hosted_vllm",
+                )
+            converted_input, rewritten_types = normalize_codex_input_items(
+                input, keep_encrypted_agent_messages=False
+            )
+            if rewritten_types:
+                verbose_logger.info(
+                    "hosted_vllm: converted Responses API input item type(s) %s to standard messages.",
+                    rewritten_types,
+                )
+            input = converted_input
+        return super().transform_responses_api_request(
+            model=model,
+            input=input,
+            response_api_optional_request_params=response_api_optional_request_params,
+            litellm_params=litellm_params,
+            headers=headers,
+        )

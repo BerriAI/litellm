@@ -135,6 +135,20 @@ def _normalize_input_item(item: object, keep_encrypted_agent_messages: bool) -> 
     return item, None
 
 
+def has_encrypted_agent_messages(input: "str | ResponseInputParam") -> bool:
+    """Return True when input contains at least one ``agent_message`` item with
+    an ``encrypted_content`` block.  Used to surface a clear error before
+    silently dropping or corrupting encrypted items."""
+    if not isinstance(input, list):
+        return False
+    return any(
+        (m := as_str_mapping(item)) is not None
+        and m.get("type") == AGENT_MESSAGE_INPUT_ITEM_TYPE
+        and _carries_encrypted_content(m)
+        for item in input
+    )
+
+
 def normalize_codex_input_items(
     input: "str | ResponseInputParam",
     *,
