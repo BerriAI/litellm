@@ -5507,6 +5507,34 @@ async def test_a_cache_hit_under_a_key_not_hashed_from_the_prompt_drops_another_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "writer_params",
+    [lambda key: {"cache_key": key}, lambda key: {"litellm_params": {"preset_cache_key": key}}],
+    ids=["caller-cache-key", "caller-preset-cache-key"],
+)
+async def test_a_plain_cache_hit_drops_vllm_prompt_fields_another_prompt_stored_under_its_hashed_key(
+    monkeypatch: pytest.MonkeyPatch, writer_params: Callable[[str], Mapping[str, object]]
+) -> None:
+    reader_prompt: Final = "Name one primary color"
+    reader_key: Final = Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(
+        model="hosted_vllm/Qwen/Qwen3-0.6B",
+        messages=[{"role": "user", "content": reader_prompt}],
+        extra_body={"return_token_ids": True},
+    )
+
+    logged_hit, _ = await _log_a_vllm_cache_hit(
+        monkeypatch,
+        Cache(type=LiteLLMCacheType.LOCAL),
+        (f"My phone is {_VLLM_PHONE}", reader_prompt),
+        writer_params(reader_key),
+        hit_params={},
+    )
+
+    assert _VLLM_PHONE not in logged_hit
+    assert "prompt_token_ids" not in logged_hit
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("masks", [True, False])
 async def test_a_logging_only_guardrail_drops_the_vllm_prompt_fields_on_each_text_completion_choice_only_when_it_masks(

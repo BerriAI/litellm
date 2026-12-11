@@ -445,16 +445,6 @@ def prompt_is_filled_after_the_cache_lookup(model: object, request_kwargs: Mappi
     )
 
 
-def _prompt_follows_cache_key(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    from litellm.litellm_core_utils.redact_messages import asks_for_prompt_derived_fields
-
-    if not asks_for_prompt_derived_fields(request_kwargs):
-        return {}
-    if prompt_is_filled_after_the_cache_lookup(request_kwargs.get("model"), request_kwargs):
-        return {}
-    return {CACHE_ENTRY_PROMPT_FOLLOWS_KEY: True}
-
-
 def has_per_input_extra_body(kwargs: Mapping[str, object]) -> bool:
     """Whether the call's ``extra_body`` holds a list its provider reads as one item per input."""
     model: Final = kwargs.get("model")
@@ -790,6 +780,19 @@ class Cache:
                 == self._hashed_request_cache_key(request_kwargs)
             )
         )
+
+    def _prompt_follows_cache_key(
+        self, cache_key: object, request_kwargs: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        from litellm.litellm_core_utils.redact_messages import asks_for_prompt_derived_fields
+
+        if not asks_for_prompt_derived_fields(request_kwargs):
+            return {}
+        if prompt_is_filled_after_the_cache_lookup(request_kwargs.get("model"), request_kwargs):
+            return {}
+        if cache_key != self._hashed_request_cache_key(request_kwargs):
+            return {}
+        return {CACHE_ENTRY_PROMPT_FOLLOWS_KEY: True}
 
     def _semantic_cache_scope_fields(self) -> tuple[str, ...]:
         if self.semantic_cache_scope == SemanticCacheScope.END_USER:
@@ -1229,7 +1232,7 @@ class Cache:
                 cached_data: Final = {
                     "timestamp": time.time(),
                     **_stored_response_fields(result),
-                    **_prompt_follows_cache_key(kwargs),
+                    **self._prompt_follows_cache_key(cache_key, kwargs),
                     **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),
                 }
                 if ttl is not None:
