@@ -40330,6 +40330,8 @@ export interface components {
             itpm?: number | null;
             /** Keepalive Seconds */
             keepalive_seconds?: number | null;
+            /** Keepalive Timeout */
+            keepalive_timeout?: number | null;
             /** Litellm Credential Name */
             litellm_credential_name?: string | null;
             /** Litellm Trace Id */
@@ -58256,6 +58258,8 @@ export interface components {
             itpm?: number | null;
             /** Keepalive Seconds */
             keepalive_seconds?: number | null;
+            /** Keepalive Timeout */
+            keepalive_timeout?: number | null;
             /** Litellm Credential Name */
             litellm_credential_name?: string | null;
             /** Litellm Trace Id */
