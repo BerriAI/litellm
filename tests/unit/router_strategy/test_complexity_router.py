@@ -5,6 +5,7 @@ Tests the rule-based complexity scoring and tier assignment logic.
 """
 
 import asyncio
+import base64
 import json
 import logging
 import math
@@ -129,6 +130,16 @@ def _answer_deployments_named(router: MagicMock, model_list: Sequence[Mapping[st
         return tuple(deployment for deployment in model_list if deployment["model_name"] == model_name) or None
 
     router.registry.return_value.deployments.side_effect = deployments
+
+
+def _answer_group_deployments(router: MagicMock, deployments: Mapping[str, Sequence[Mapping[str, object]]]) -> None:
+    """Make a mock router's registry answer `deployments(name)` from `deployments`,
+    the way Router answers from its index."""
+
+    def deployments_for_group(model_name: str | None = None, *, source: str = "group", **_: object) -> object:
+        return deployments.get(model_name, []) if source == "group" else DEFAULT
+
+    router.registry.return_value.deployments.side_effect = deployments_for_group
 
 
 @pytest.fixture
@@ -18878,3 +18889,176 @@ async def test_classifier_cap_overrides_openai_deployment_token_limits(
     assert {key: sent[key] for key in OUTPUT_TOKEN_CEILING_PARAMS if key in sent} == (
         {"max_completion_tokens": expected_cap} if expected_cap is not None else {}
     )
+
+
+class TestPreviousResponseReuse:
+    """Regression tests for Responses API tool continuations (issue #46048).
+
+    A continuation request carries only tool outputs plus `previous_response_id`,
+    so it has no human ask to classify. Before the fix it always fell to the
+    default model, even though the LiteLLM response id names the deployment that
+    produced the referenced response.
+    """
+
+    @staticmethod
+    def _encoded_response_id(model_id: str) -> str:
+        payload = f"litellm:custom_llm_provider:azure_ai;model_id:{model_id};response_id:resp_original"
+        return "resp_" + base64.b64encode(payload.encode("utf-8")).decode("utf-8")
+
+    @staticmethod
+    def _router(mock_router_instance, basic_config, **overrides) -> ComplexityRouter:
+        deployments = {
+            group: [
+                {
+                    "model_name": group,
+                    "litellm_params": {"model": group},
+                    "model_info": {"id": deployment_id},
+                }
+            ]
+            for group, deployment_id in {
+                "gpt-4o-mini": "deployment-mini",
+                "gpt-4o": "deployment-4o",
+                "claude-sonnet-4-20250514": "deployment-sonnet",
+                "o1-preview": "deployment-o1",
+            }.items()
+        }
+        _answer_group_deployments(mock_router_instance, deployments)
+        return ComplexityRouter(
+            model_name="test-complexity-router",
+            ctx=RoutingContext(mock_router_instance),
+            complexity_router_config={**basic_config, **overrides},
+        )
+
+    @pytest.mark.asyncio
+    async def test_tool_continuation_reuses_the_model_that_produced_the_previous_response(
+        self, mock_router_instance, basic_config
+    ):
+        router = self._router(mock_router_instance, basic_config, default_model="gpt-4o-mini")
+        result = await router.async_pre_routing_hook(
+            model="test-complexity-router",
+            request_kwargs={"previous_response_id": self._encoded_response_id("deployment-sonnet")},
+            messages=[{"role": "tool", "content": "search results", "tool_call_id": "call_1"}],
+        )
+        assert result is not None
+        assert result.model == "claude-sonnet-4-20250514", result.routing_decision
+        decision = result.routing_decision
+        assert decision is not None
+        assert decision["cause"] == "previous_response_reuse", decision
+        assert decision["tier"] == "COMPLEX", decision
+        assert decision["conversation_continuing"] is True, decision
+
+    @pytest.mark.asyncio
+    async def test_tool_continuation_reuses_default_model_when_only_it_served_the_previous_response(
+        self, mock_router_instance, basic_config
+    ):
+        router = self._router(
+            mock_router_instance,
+            basic_config,
+            tiers={"SIMPLE": "gpt-4o-mini"},
+            default_model="gpt-4o",
+        )
+        result = await router.async_pre_routing_hook(
+            model="test-complexity-router",
+            request_kwargs={"previous_response_id": self._encoded_response_id("deployment-4o")},
+            messages=[{"role": "tool", "content": "search results", "tool_call_id": "call_1"}],
+        )
+        assert result is not None
+        assert result.model == "gpt-4o", result.routing_decision
+        decision = result.routing_decision
+        assert decision is not None
+        assert decision["cause"] == "previous_response_reuse", decision
+        assert decision["conversation_continuing"] is True, decision
+
+    @pytest.mark.asyncio
+    async def test_tool_continuation_skips_deployments_without_model_info(self, mock_router_instance, basic_config):
+        router = self._router(mock_router_instance, basic_config, default_model="gpt-4o")
+        deployments = {
+            "gpt-4o-mini": [
+                {"model_name": "gpt-4o-mini", "litellm_params": {"model": "gpt-4o-mini"}},
+                {
+                    "model_name": "gpt-4o-mini",
+                    "litellm_params": {"model": "gpt-4o-mini"},
+                    "model_info": {"id": "deployment-mini"},
+                },
+            ]
+        }
+        _answer_group_deployments(mock_router_instance, deployments)
+        result = await router.async_pre_routing_hook(
+            model="test-complexity-router",
+            request_kwargs={"previous_response_id": self._encoded_response_id("deployment-mini")},
+            messages=[{"role": "tool", "content": "search results", "tool_call_id": "call_1"}],
+        )
+        assert result is not None
+        assert result.model == "gpt-4o-mini", result.routing_decision
+        decision = result.routing_decision
+        assert decision is not None
+        assert decision["cause"] == "previous_response_reuse", decision
+
+    @pytest.mark.asyncio
+    async def test_unencoded_previous_response_id_still_falls_back_to_default(
+        self, mock_router_instance, basic_config
+    ):
+        router = self._router(mock_router_instance, basic_config, default_model="gpt-4o-mini")
+        result = await router.async_pre_routing_hook(
+            model="test-complexity-router",
+            request_kwargs={"previous_response_id": "resp_plain_provider_id"},
+            messages=[{"role": "tool", "content": "search results", "tool_call_id": "call_1"}],
+        )
+        assert result is not None
+        assert result.model == "gpt-4o-mini", result.routing_decision
+        decision = result.routing_decision
+        assert decision is not None
+        assert decision["cause"] == "default_fallback", decision
+
+    @pytest.mark.asyncio
+    async def test_previous_response_from_an_unserved_deployment_still_falls_back_to_default(
+        self, mock_router_instance, basic_config
+    ):
+        router = self._router(mock_router_instance, basic_config, default_model="gpt-4o-mini")
+        result = await router.async_pre_routing_hook(
+            model="test-complexity-router",
+            request_kwargs={"previous_response_id": self._encoded_response_id("deployment-elsewhere")},
+            messages=[{"role": "tool", "content": "search results", "tool_call_id": "call_1"}],
+        )
+        assert result is not None
+        assert result.model == "gpt-4o-mini", result.routing_decision
+        decision = result.routing_decision
+        assert decision is not None
+        assert decision["cause"] == "default_fallback", decision
+
+    @pytest.mark.asyncio
+    async def test_plugins_are_not_bypassed_by_previous_response_reuse(self, mock_router_instance, basic_config):
+        class AllowAll:
+            async def run(self, context):
+                return context
+
+        router = self._router(
+            mock_router_instance,
+            basic_config,
+            default_model="gpt-4o-mini",
+            plugins=[AllowAll()],
+        )
+        result = await router.async_pre_routing_hook(
+            model="test-complexity-router",
+            request_kwargs={"previous_response_id": self._encoded_response_id("deployment-sonnet")},
+            messages=[{"role": "tool", "content": "search results", "tool_call_id": "call_1"}],
+        )
+        assert result is not None
+        assert result.model == "gpt-4o", result.routing_decision
+        decision = result.routing_decision
+        assert decision is not None
+        assert decision["cause"] == "default_fallback", decision
+
+    @pytest.mark.asyncio
+    async def test_previous_response_id_marks_conversation_as_continuing(self, mock_router_instance, basic_config):
+        router = self._router(mock_router_instance, basic_config)
+        result = await router.async_pre_routing_hook(
+            model="test-complexity-router",
+            request_kwargs={"previous_response_id": self._encoded_response_id("deployment-4o")},
+            messages=[{"role": "user", "content": "Hello!"}],
+        )
+        assert result is not None
+        assert result.model == "gpt-4o-mini", result.routing_decision
+        decision = result.routing_decision
+        assert decision is not None
+        assert decision["conversation_continuing"] is True, decision
