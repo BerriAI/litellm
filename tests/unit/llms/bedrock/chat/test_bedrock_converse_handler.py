@@ -24,7 +24,8 @@ from botocore.exceptions import ClientError
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.anthropic.messages.native import handler as python_messages
-from litellm.llms.bedrock.chat.converse_handler import BedrockConverseLLM
+from litellm.llms.bedrock.chat.converse_handler import BedrockConverseLLM, make_sync_call
+from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.rust_bridge import configuration
 from litellm.types.utils import AdapterCompletionStreamWrapper, ModelResponse
@@ -1056,6 +1057,57 @@ def test_sync_converse_streaming_upstream_error_carries_the_upstream_body_as_tex
 
     assert raised.value.status_code == status_code
     assert raised.value.message == f"litellm.{error_class.__name__}: BedrockException - {_UPSTREAM_ERROR_BODY}"
+
+
+@pytest.mark.parametrize("upstream_status", [201, 299])
+def test_sync_converse_fake_stream_answered_with_a_non_200_success_status_yields_the_answer(
+    upstream_status: int,
+) -> None:
+    client: Final = HTTPHandler(
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(upstream_status, content=CONVERSE_ANSWER)
+            )
+        )
+    )
+
+    stream: Final = litellm.completion(
+        model="bedrock/converse/ai21.jamba-1-5-large-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        num_retries=0,
+        aws_access_key_id="fake",
+        aws_secret_access_key="fake",
+        aws_region_name="us-east-1",
+        client=client,
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in stream) == "hi"
+
+
+@pytest.mark.parametrize("upstream_status", [199, 300, 400, 503])
+def test_sync_converse_stream_call_raises_the_upstream_status_when_the_client_returns_a_non_2xx_response(
+    upstream_status: int,
+) -> None:
+    returned: Final = httpx.Response(
+        upstream_status, content=_UPSTREAM_ERROR_BODY.encode(), headers={"x-amzn-RequestId": "req-returned"}
+    )
+
+    with pytest.raises(BedrockError) as raised:
+        make_sync_call(
+            client=MagicMock(post=MagicMock(return_value=returned)),
+            api_base="https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse-stream",
+            headers={},
+            data="{}",
+            model="us.anthropic.claude-sonnet-5-5",
+            messages=[],
+            logging_obj=MagicMock(),
+        )
+
+    assert raised.value.status_code == upstream_status
+    assert raised.value.response is returned
+    assert _UPSTREAM_ERROR_BODY in raised.value.message
+    assert raised.value.headers["x-amzn-requestid"] == "req-returned"
 
 
 @pytest.mark.parametrize("stream", (False, True))
