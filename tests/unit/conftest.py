@@ -338,6 +338,9 @@ def _reset_aws_auth_caches() -> None:
     )
     for flush in filter(callable, flushes):
         flush()
+    aws_base: Final = sys.modules.get("litellm.llms.bedrock.base_aws_llm")
+    if aws_base is not None:
+        aws_base.BaseAWSLLM._shared_iam_cache.flush_cache()
     boto3.DEFAULT_SESSION = None
 
 
