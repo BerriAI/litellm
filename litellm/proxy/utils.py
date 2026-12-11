@@ -61,6 +61,7 @@ from typing_extensions import Never, ReadOnly, TypedDict, Unpack
 from litellm import _custom_logger_compatible_callbacks_literal
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
+    DB_READ_TIMEOUT_HEADER,
     DEFAULT_MODEL_CREATED_AT_TIME,
     FILE_USAGE_MAX_TRACKED_COUNTERS,
     IMAGE_CALL_TYPES,
@@ -6615,6 +6616,7 @@ async def query_raw_within_statement_timeout(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"error": f"{what} took longer than {int(timeout.total_seconds())}s. {hint}"},
+            headers={DB_READ_TIMEOUT_HEADER: str(int(timeout.total_seconds()))},
         ) from e
 
 

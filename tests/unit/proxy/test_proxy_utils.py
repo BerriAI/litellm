@@ -3698,6 +3698,7 @@ async def test_query_raw_within_statement_timeout_reports_a_cancelled_read_as_50
 
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail == {"error": "Spend per user took longer than 30s. Pick a shorter date range"}
+    assert exc_info.value.headers == {"x-litellm-db-read-timeout": "30"}
 
 
 @pytest.mark.asyncio
@@ -3715,6 +3716,7 @@ async def test_query_raw_within_statement_timeout_reports_prisma_giving_up_first
 
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail == {"error": "Spend per user took longer than 30s. Pick a shorter date range"}
+    assert exc_info.value.headers == {"x-litellm-db-read-timeout": "30"}
 
 
 @pytest.mark.asyncio
