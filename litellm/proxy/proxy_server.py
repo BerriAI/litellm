@@ -729,7 +729,7 @@ from litellm.proxy.config_resolvers.settings_rules import (
 )
 from litellm.proxy.config_resolvers.sso import SSO_FIELD_ENV_VARS
 from litellm.proxy.container_endpoints.endpoints import router as container_router
-from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane, include_router
+from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane, include_router
 from litellm.proxy.credential_endpoints.endpoints import router as credential_router
 from litellm.proxy.db.connection_budget import (
     configure_pool_budget_from_settings,

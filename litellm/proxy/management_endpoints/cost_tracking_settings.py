@@ -29,7 +29,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
+from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.management_endpoints.prompt_cache_prediction import router as prompt_cache_prediction_router
 from litellm.proxy.spend_tracking.customer_cost_margin import CUSTOMER_MARGIN_KEY, is_valid_customer_margin
 from litellm.types.llms.base import LiteLLMBaseModel

@@ -60,7 +60,7 @@ from litellm.proxy.common_utils.claude_code_marketplace_auth import (
     marketplace_key_header_present,
 )
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
-from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
+from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository

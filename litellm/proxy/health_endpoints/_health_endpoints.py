@@ -72,7 +72,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     requestable_alias_names,
 )
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
-from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
+from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.db.db_lookup_gate import db_lookup_stall_tracker
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.db.health_check_latest import (

@@ -49,7 +49,7 @@ from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
+from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
 
 try:

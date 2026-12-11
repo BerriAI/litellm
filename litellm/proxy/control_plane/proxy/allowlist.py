@@ -19,7 +19,7 @@ from fastapi.routing import APIRoute
 from pydantic import TypeAdapter
 from starlette.routing import compile_path
 
-from litellm.proxy.control_plane.proxy.access import DENIAL_REASONS, ControlPlaneAccess, route_access
+from litellm.proxy.control_plane_access import DENIAL_REASONS, ControlPlaneAccess, route_access
 
 if TYPE_CHECKING:
     from starlette.routing import BaseRoute

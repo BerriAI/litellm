@@ -56,7 +56,7 @@ from litellm.proxy.common_utils.claude_code_marketplace_auth import (
     marketplace_key_header_present,
 )
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
-from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
+from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep, SkillSubmissionRepositoryDep
 from litellm.proxy.discovery_endpoints.agent_skills_archive import (
     SkillArchive,

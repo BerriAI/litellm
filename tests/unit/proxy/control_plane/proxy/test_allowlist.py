@@ -6,7 +6,7 @@ from fastapi import APIRouter, FastAPI, params
 from fastapi.routing import APIRoute
 from starlette.routing import BaseRoute
 
-from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane, include_router
+from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane, include_router
 from litellm.proxy.control_plane.proxy.allowlist import (
     NOT_SERVED,
     Allowed,

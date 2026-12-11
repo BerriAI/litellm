@@ -39,7 +39,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
     wrap_sse_stream_with_keepalive_pings,
 )
-from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
+from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.guardrails.guardrail_hooks.custom_code import (
     RESPONSE_REJECTION_GUARDRAIL_CODE,
     CustomCodeGuardrail,

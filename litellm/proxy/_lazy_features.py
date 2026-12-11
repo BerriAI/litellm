@@ -25,7 +25,7 @@ from starlette.types import ASGIApp, Lifespan, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
-from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, include_router, mark_routes
+from litellm.proxy.control_plane_access import ControlPlaneAccess, include_router, mark_routes
 from litellm.proxy.route_priority import (
     builtin_pass_through_routes_first,
     configured_pass_through_routes_first,

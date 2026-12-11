@@ -20,7 +20,7 @@ from litellm.proxy.artifacts.service import (
     Viewer,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
+from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient

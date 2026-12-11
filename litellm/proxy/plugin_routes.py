@@ -46,7 +46,7 @@ from litellm.proxy._types import PluginConfig, SpecialHeaders, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import derive_key_from_salt_key
 from litellm.proxy.common_utils.fips import fips_mode_active
-from litellm.proxy.control_plane.proxy.access import ControlPlaneAccess, control_plane
+from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
 router: Final = APIRouter()
