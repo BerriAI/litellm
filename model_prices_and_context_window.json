@@ -135189,14 +135189,5 @@
         "supported_output_modalities": [
             "video"
         ]
-    },
-    "fal_ai/recraft/v4.1/flash/v2/text-to-image": {
-        "litellm_provider": "fal_ai",
-        "mode": "image_generation",
-        "output_cost_per_image": 0.007,
-        "source": "https://fal.ai/models/recraft/v4.1/flash/v2/text-to-image",
-        "supported_endpoints": [
-            "/v1/images/generations"
-        ]
     }
 }
