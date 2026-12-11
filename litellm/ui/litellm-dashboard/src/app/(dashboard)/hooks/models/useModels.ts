@@ -137,6 +137,7 @@ export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
     created_at?: string | null;
     updated_at?: string | null;
     team_id?: string | null;
+    access_groups?: string[] | null;
     created_by?: string | null;
   } | null;
 }
@@ -233,6 +234,23 @@ const useDeployments = <TSelected>(
     staleTime: AUTO_ROUTER_LIST_STALE_MS,
   };
   return useQuery(options);
+};
+
+const selectModelFilterOptions = (deployments: AutoRouterDeployment[]) => {
+  const listedDeployments = deployments.filter((deployment) => !isAutoRouterDeployment(deployment));
+  return {
+    availableModelGroups: Array.from(
+      new Set(listedDeployments.flatMap(({ model_name }) => (model_name ? [model_name] : []))),
+    ).sort(),
+    availableModelAccessGroups: Array.from(
+      new Set(listedDeployments.flatMap(({ model_info }) => model_info?.access_groups ?? [])),
+    ),
+  };
+};
+
+export const useModelFilterOptions = () => {
+  const query = useDeployments(selectModelFilterOptions);
+  return query.isError ? undefined : query.data;
 };
 
 export const useAutoRouterModelGroups = (): ReadonlySet<string> =>
