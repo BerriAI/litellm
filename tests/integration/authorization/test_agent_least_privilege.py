@@ -464,6 +464,11 @@ def test_agent_access_default_deny_dashboard_detail_keeps_agent_credentials_admi
         agent_id: Final = _create_agent_with_credentials(candidate, wire, agent_name, secret, scenario.cleanups)
         granted_team: Final = scenario.team(object_permission={"agents": [agent_id]})
         session: Final = _dashboard_ui_session_token(scenario.member(granted_team))
+        eventually(
+            partial(_repeated_listings, candidate, candidate.key),
+            lambda listings: all(agent_id in listed for listed in listings),
+            seconds=40,
+        )
 
         for detail in tuple(_agent_detail(candidate, agent_id, session) for _ in range(6)):
             _assert_redacted_detail(detail, agent_id, secret)
