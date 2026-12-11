@@ -2060,12 +2060,15 @@ class DBSpendUpdateWriter:
         else:
             - Regular flow of this method
         """
-        from litellm.accounting.worker import flush_accounting_deliveries
+        from litellm.proxy.spend_tracking.rust_spend_log_rows import uses_spend_logs_ledger
 
-        try:
-            await flush_accounting_deliveries(self, prisma_client, proxy_logging_obj)
-        except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
-            verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
+        if uses_spend_logs_ledger():
+            from litellm.accounting.worker import flush_accounting_deliveries
+
+            try:
+                await flush_accounting_deliveries(self, prisma_client, proxy_logging_obj)
+            except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
+                verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
 
         if RedisUpdateBuffer.should_commit_spend_updates_to_redis():
             await self._commit_spend_updates_to_db_with_redis(
