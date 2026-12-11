@@ -35,7 +35,6 @@ import { CommandPaletteProvider } from "@/components/CommandPalette/CommandPalet
 import { recordUiEvent } from "@/lib/telemetry/uiEvents";
 import TelemetryEnvBanner from "@/app/(dashboard)/telemetry/_components/TelemetryEnvBanner";
 import { GatewayLensNavigationProvider } from "@/components/lens/GatewayLensNavigation";
-import { WorkspaceSidebarProvider } from "@/components/workspaces/WorkspaceSidebar";
 import { WrappedProvider } from "@/components/Wrapped/Wrapped";
 
 const pluginApiClient = createApiClient({ getBaseUrl: () => getProxyBaseUrl() ?? "" });
@@ -310,9 +309,7 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
   return (
     <ThemeProvider accessToken={accessToken}>
       <GatewayLensNavigationProvider>
-        <WorkspaceSidebarProvider>
-          <DashboardShell>{children}</DashboardShell>
-        </WorkspaceSidebarProvider>
+        <DashboardShell>{children}</DashboardShell>
       </GatewayLensNavigationProvider>
     </ThemeProvider>
   );
