@@ -14208,7 +14208,9 @@ def test_config_load_keeps_a_refreshed_redis_url_as_its_reference_when_it_holds_
 
     config = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
 
-    assert config["litellm_settings"]["cache_params"]["url"] == "os.environ/CACHE_REDIS_URL"
+    assert config["litellm_settings"]["cache_params"] == {**block, **{key: "resolved" for key in password}} | {
+        key: block[key] for key in ("url", *password)
+    }
     assert config["general_settings"]["coordination_redis"] == {"url": "resolved-url", "password": "resolved"}
 
 

@@ -546,24 +546,20 @@ def _reference_name(value: object) -> str | None:
     return None
 
 
-def refreshed_reference_key(
+def refreshed_reference_keys(
     params: Mapping[str, object], password_key: str = "password", url_key: str = "url"
-) -> str | None:
-    """The setting whose `os.environ/` reference password refresh re-reads: the url when one is set, since a url
-    replaces the password setting outside a cluster, and the password otherwise."""
-    uses_the_url: Final = params.get(url_key) is not None and not any(
-        params.get(key) for key in ("startup_nodes", "redis_startup_nodes")
-    )
-    kept: Final = url_key if uses_the_url else password_key
-    return kept if _reference_name(params.get(kept)) is not None else None
+) -> frozenset[str]:
+    """The settings whose `os.environ/` references password refresh may re-read: the password and the url. Which one
+    a client re-reads depends on its target, settled when the client is built."""
+    return frozenset(key for key in (password_key, url_key) if _reference_name(params.get(key)) is not None)
 
 
-def resolve_secret_references(params: Mapping[str, object], kept_reference: str | None) -> Mapping[str, object]:
-    """Resolve the `os.environ/` references in a Redis config, except `kept_reference`, the setting password
+def resolve_secret_references(params: Mapping[str, object], kept_references: frozenset[str]) -> Mapping[str, object]:
+    """Resolve the `os.environ/` references in a Redis config, except `kept_references`, the settings password
     refresh re-reads by name."""
     return {
         key: get_secret(value)
-        if isinstance(value, str) and value.startswith(_SECRET_REFERENCE_PREFIX) and key != kept_reference
+        if isinstance(value, str) and value.startswith(_SECRET_REFERENCE_PREFIX) and key not in kept_references
         else value
         for key, value in params.items()
     }

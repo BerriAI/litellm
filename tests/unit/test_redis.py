@@ -35,7 +35,7 @@ from litellm._redis import (
     merge_redis_kwargs,
     _sentinel_auth_kwargs,
     password_refresh_enabled,
-    refreshed_reference_key,
+    refreshed_reference_keys,
     resolve_secret_references,
 )
 from litellm._redis_credential_provider import (
@@ -3875,7 +3875,8 @@ def test_resolving_a_redis_config_keeps_only_a_refreshed_password_as_a_reference
     params = {"host": "os.environ/CACHE_HOST", "port": 6379, "password": "os.environ/CACHE_PASSWORD"}
 
     resolved = resolve_secret_references(
-        params, kept_reference=refreshed_reference_key(params) if password_refresh_enabled(password_refresh) else None
+        params,
+        kept_references=refreshed_reference_keys(params) if password_refresh_enabled(password_refresh) else frozenset(),
     )
 
     assert resolved == {"host": "cache.example.com", "port": 6379, "password": expected_password}
