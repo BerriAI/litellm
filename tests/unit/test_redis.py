@@ -3975,6 +3975,22 @@ def test_password_refresh_says_the_sentinel_monitor_password_stays_fixed(
     assert "monitor-secret" not in caplog.text
 
 
+def test_password_refresh_does_not_mention_sentinel_for_a_client_that_does_not_use_it(
+    clean_redis_environment, password_read_every_connection, caplog
+):
+    litellm._redis._warn_once.cache_clear()
+
+    with (
+        patch.dict(
+            os.environ, {"CACHE_PASSWORD": "data-node-password", "REDIS_SENTINEL_PASSWORD": "monitor-" + "secret"}
+        ),
+        caplog.at_level("WARNING", logger="LiteLLM"),
+    ):
+        merge_redis_kwargs({"host": "redis-host", "password": "os.environ/CACHE_PASSWORD", "password_refresh": True})
+
+    assert "sentinel_password" not in caplog.text
+
+
 def test_password_refresh_takes_its_window_from_the_environment_when_the_client_is_built(clean_redis_environment):
     litellm._redis._refreshing_password_provider.cache_clear()
     with patch.dict(os.environ, {"REDIS_PASSWORD_REFRESH_SECONDS": "7", "CACHE_PASSWORD": "secret-value"}):

@@ -641,6 +641,11 @@ def _url_without_query_credentials(url: str) -> str:
 def _with_provider(
     merged: Mapping[str, object], provider: RefreshingPasswordCredentialProvider
 ) -> Mapping[str, object]:
+    if merged.get("sentinel_nodes") and merged.get("sentinel_password") is not None:
+        _warn_once(
+            "Redis password_refresh re-reads the Redis password, but the Sentinel monitors' own password "
+            "(sentinel_password) is read once at startup and stays fixed."
+        )
     url: Final = _setting_text(merged, "url")
     return {
         **{k: v for k, v in merged.items() if k != "password"},
@@ -655,11 +660,6 @@ def _with_refreshing_password(
     password: Final = _setting_text(merged, "password")
     url_username, url_password = _url_credentials(merged)
     username: Final = _setting_text(merged, "username") or url_username
-    if merged.get("sentinel_password") is not None:
-        _warn_once(
-            "Redis password_refresh re-reads the Redis password, but the Sentinel monitors' own password "
-            "(sentinel_password) is read once at startup and stays fixed."
-        )
     if _setting_text(merged, "url") is not None and not merged.get("startup_nodes"):
         if not url_password:
             return merged
