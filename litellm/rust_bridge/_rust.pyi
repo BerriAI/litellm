@@ -2304,6 +2304,8 @@ class DatabaseEndpoint:
         client_identity: NativeClientIdentity | None = None,
     ) -> Future[DatabaseEndpoint]: ...
 
+def quaint_url(url: str, setting: str, resolve_root_cert: Callable[[str, str, int], str]) -> str: ...
+
 @final
 class RustDatabase:
     @staticmethod
@@ -2952,6 +2954,7 @@ __all__ = [
     "ocr_health_check_document",
     "ocr_passthrough_response",
     "process_state_started",
+    "quaint_url",
     "redis_breaker_states",
     "reserve_process_for_forking",
     "responses",

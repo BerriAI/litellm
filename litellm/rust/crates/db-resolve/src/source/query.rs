@@ -48,6 +48,13 @@ impl Query {
         Self(url.query_pairs().into_owned().collect())
     }
 
+    /// Every pair as written, empty values included.
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
     /// The last value the url gives `key` that is not empty.
     pub(crate) fn get(&self, key: Key) -> Option<&str> {
         let wanted: &'static str = key.into();

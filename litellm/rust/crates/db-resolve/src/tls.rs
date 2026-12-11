@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use litellm_db::SslMode;
 
 /// How quaint checks the server's certificate, as `sslaccept` spells it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum SslAccept {
     Strict,
