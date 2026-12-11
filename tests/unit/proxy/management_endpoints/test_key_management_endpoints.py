@@ -2343,6 +2343,38 @@ async def test_update_key_with_null_disallowed_models_clears_the_stored_deny_lis
     assert updated["disallowed_models"] == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "resent"),
+    [
+        ((), UpdateKeyRequest(key="sk-1", disallowed_models=[])),
+        ((), UpdateKeyRequest(key="sk-1", disallowed_models=None)),
+        (("claude-*", "gpt-denied"), UpdateKeyRequest(key="sk-1", disallowed_models=["gpt-denied", "claude-*"])),
+        (("claude-*",), RegenerateKeyRequest(disallowed_models=["claude-*"])),
+    ],
+    ids=["empty", "null-on-empty", "reordered", "regenerate"],
+)
+async def test_resending_the_stored_deny_list_leaves_it_out_of_the_key_write(
+    stored: tuple[str, ...], resent: UpdateKeyRequest | RegenerateKeyRequest
+) -> None:
+    existing_key: Final = LiteLLM_VerificationToken(token="hashed", disallowed_models=stored)
+
+    updated: Final = await prepare_key_update_data(data=resent, existing_key_row=existing_key)
+
+    assert "disallowed_models" not in updated
+
+
+@pytest.mark.asyncio
+async def test_update_key_adding_to_the_deny_list_writes_the_new_list() -> None:
+    existing_key: Final = LiteLLM_VerificationToken(token="hashed", disallowed_models=("claude-*",))
+
+    updated: Final = await prepare_key_update_data(
+        data=UpdateKeyRequest(key="sk-1", disallowed_models=["claude-*", "gpt-denied"]), existing_key_row=existing_key
+    )
+
+    assert updated["disallowed_models"] == ["claude-*", "gpt-denied"]
+
+
 _DENY_LIST_TEAM: Final = LiteLLM_TeamTableCachedObj(
     team_id="team-1",
     members_with_roles=[Member(user_id="team-admin", role="admin"), Member(user_id="member", role="user")],

@@ -3651,6 +3651,10 @@ async def prepare_key_update_data(
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
     if "disallowed_models" in data_json and data_json["disallowed_models"] is None:
         data_json["disallowed_models"] = []
+    if "disallowed_models" in data_json and frozenset(data.disallowed_models or ()) == frozenset(
+        existing_key_row.disallowed_models or ()
+    ):
+        data_json.pop("disallowed_models")
     if _resends_stored_routes(data, existing_key_row):
         data_json.pop("allowed_routes", None)
     if (
