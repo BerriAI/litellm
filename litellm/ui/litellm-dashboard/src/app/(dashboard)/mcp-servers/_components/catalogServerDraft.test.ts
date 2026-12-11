@@ -22,7 +22,9 @@ describe("bundled discovery presets", () => {
         auth_type: server.auth_type ?? null,
       });
       expect(draft.url).toBe(server.self_hosted ? undefined : server.url);
-      if (server.oauth_client) expect(draft.credentials).toEqual({ scopes: server.oauth_client.scopes });
+      if (server.oauth_client) expect(draft.credentials).toMatchObject({ scopes: server.oauth_client.scopes });
+      if (server.upstream_resource)
+        expect(draft.credentials).toMatchObject({ upstream_resource: server.upstream_resource });
     },
   );
 

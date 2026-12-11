@@ -334,6 +334,7 @@
       "registry_url": null,
       "transport": "http",
       "url": "https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize",
+      "upstream_resource": "auto",
       "auth_type": "oauth2"
     },
     {

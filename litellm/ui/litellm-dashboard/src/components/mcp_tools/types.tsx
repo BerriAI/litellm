@@ -576,6 +576,7 @@ export interface DiscoverableMCPServer {
   transport: string;
   url?: string | null;
   auth_type?: string | null;
+  upstream_resource?: string;
   self_hosted?: boolean;
   http_setup_url?: string;
   oauth_client?: { setup_url: string; scopes: string[]; redirect_uri?: string };
