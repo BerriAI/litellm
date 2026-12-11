@@ -12,11 +12,11 @@ import json
 
 # s/o [@Frank Colson](https://www.linkedin.com/in/frank-colson-422b9b183/) for this redis implementation
 import os
-from collections.abc import Callable, Mapping
-from functools import reduce
+from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache, reduce
 from types import MappingProxyType
 from typing import Final
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import redis
 import redis.asyncio as async_redis
@@ -28,14 +28,21 @@ from litellm._redis_credential_provider import (
     AzureADCredentialProvider,
     ElastiCacheIAMCredentialProvider,
     GCPIAMCredentialProvider,
+    RefreshingPasswordCredentialProvider,
     generate_gcp_iam_access_token,
 )
 from litellm.constants import (
+    DEFAULT_REDIS_PASSWORD_REFRESH_SECONDS,
     REDIS_CLUSTER_HEALTH_CHECK_INTERVAL,
     REDIS_CONNECTION_POOL_TIMEOUT,
     REDIS_SOCKET_TIMEOUT,
 )
+from litellm.litellm_core_utils.env_utils import get_env_float_in_range
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
+from litellm.secret_managers.main import (
+    read_fresh_secret_from_manager,
+    secret_manager_would_be_consulted,
+)
 
 from ._logging import verbose_logger
 
@@ -43,6 +50,11 @@ _generate_gcp_iam_access_token = generate_gcp_iam_access_token
 
 AZURE_REDIS_SCOPE: Final = "https://redis.azure.com/.default"
 _UNWRAPPED_INIT: Final = TypeAdapter(object)
+
+_PASSWORD_REFRESH_SETTING: Final = "password_refresh"
+_SECRET_REFERENCE_PREFIX: Final = "os.environ/"
+_DEFAULT_PASSWORD_SECRET: Final = "REDIS_PASSWORD"
+_DEFAULT_URL_SECRET: Final = "REDIS_URL"
 
 _AWS_IAM_KWARG_NAMES: Final = (
     "aws_iam_auth",
@@ -503,10 +515,18 @@ def get_redis_url_from_environment():
     return f"{redis_protocol}://{auth_part}{os.environ['REDIS_HOST']}:{os.environ['REDIS_PORT']}"
 
 
+def _joined_url(parts: SplitResult) -> str:
+    """`urlunsplit`, keeping the `//` of a `unix://` url, which urllib writes only for schemes it knows carry a host."""
+    joined: Final = urlunsplit(parts)
+    marker: Final = f"{parts.scheme}://"
+    if not parts.scheme or joined.startswith(marker):
+        return joined
+    return marker + joined.removeprefix(f"{parts.scheme}:")
+
+
 def _url_without_userinfo(url: str) -> str:
     parts: Final = urlsplit(url)
-    netloc: Final = parts.netloc.rsplit("@", 1)[-1]
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return _joined_url(parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1]))
 
 
 def _setting_text(redis_kwargs: Mapping[str, object], setting: str) -> str | None:
@@ -518,12 +538,172 @@ def _or_secrets(value: object, read: Callable[[str], object], *names: str) -> ob
     return reduce(lambda found, name: found or read(name), names, value)
 
 
+def password_refresh_enabled(setting: object) -> bool:
+    """Whether a Redis config's `password_refresh` value, or else the `REDIS_PASSWORD_REFRESH` environment
+    variable, turns the refresh on."""
+    if isinstance(setting, str) and setting.startswith(_SECRET_REFERENCE_PREFIX):
+        return _coerces_to_true(get_secret(setting))
+    if setting is not None:
+        return _coerces_to_true(setting)
+    return _coerces_to_true(os.environ.get("REDIS_PASSWORD_REFRESH"))
+
+
+def _reference_name(value: object) -> str | None:
+    if isinstance(value, str) and value.startswith(_SECRET_REFERENCE_PREFIX):
+        return value.removeprefix(_SECRET_REFERENCE_PREFIX)
+    return None
+
+
+def refreshed_reference_keys(
+    params: Mapping[str, object], password_key: str = "password", url_key: str = "url"
+) -> frozenset[str]:
+    """The settings whose `os.environ/` references password refresh may re-read: the password and the url. Which one
+    a client re-reads depends on its target, settled when the client is built."""
+    return frozenset(key for key in (password_key, url_key) if _reference_name(params.get(key)) is not None)
+
+
+def resolve_secret_references(params: Mapping[str, object], kept_references: frozenset[str]) -> Mapping[str, object]:
+    """Resolve the `os.environ/` references in a Redis config, except `kept_references`, the settings password
+    refresh re-reads by name."""
+    return {
+        key: get_secret(value)
+        if isinstance(value, str) and value.startswith(_SECRET_REFERENCE_PREFIX) and key not in kept_references
+        else value
+        for key, value in params.items()
+    }
+
+
+def _read_refreshed_password(secret_name: str) -> str | None:
+    if not secret_manager_would_be_consulted(secret_name):
+        return os.environ.get(secret_name)
+    return read_fresh_secret_from_manager(secret_name)
+
+
+def _read_refreshed_url_password(secret_name: str) -> str | None:
+    url: Final = _read_refreshed_password(secret_name)
+    return None if url is None else _url_credentials({"url": url})[1]
+
+
+@lru_cache(maxsize=None)
+def _refreshing_password_provider(
+    secret_name: str, username: str | None, holds_a_url: bool = False
+) -> RefreshingPasswordCredentialProvider:
+    if not secret_manager_would_be_consulted(secret_name):
+        _warn_once(
+            f"Redis password_refresh reads {secret_name} from the process environment, which does not change while "
+            f"the proxy runs. Set key_management_system, and list {secret_name} in hosted_keys when hosted_keys is "
+            "set, so the refresh reads the secret manager."
+        )
+    return RefreshingPasswordCredentialProvider(
+        secret_name=secret_name,
+        read=_read_refreshed_url_password if holds_a_url else _read_refreshed_password,
+        refresh_seconds=get_env_float_in_range(
+            "REDIS_PASSWORD_REFRESH_SECONDS", DEFAULT_REDIS_PASSWORD_REFRESH_SECONDS, 0.0, 86400.0
+        ),
+        username=username,
+    )
+
+
+@lru_cache(maxsize=None)
+def _warn_once(message: str) -> None:
+    verbose_logger.warning(message)
+
+
+def _refreshed_secret_name(configured: object, default: str, what: str) -> str | None:
+    if configured is None:
+        return default
+    reference: Final = _reference_name(configured)
+    if reference is None:
+        _warn_once(
+            f"Redis password_refresh is on, but a Redis client was given its {what} as a fixed value instead of an "
+            "os.environ/ reference, so that password cannot be re-read and stays fixed."
+        )
+    return reference
+
+
+_URL_QUERY_CREDENTIALS: Final = frozenset({"username", "password"})
+
+
+def _url_credentials(merged: Mapping[str, object]) -> tuple[str | None, str | None]:
+    """The username and password a Redis url carries, in its userinfo or in its query."""
+    url: Final = _setting_text(merged, "url")
+    if url is None:
+        return None, None
+    parts: Final = urlsplit(url)
+    query: Final = parse_qs(parts.query)
+    return (
+        (unquote(parts.username) if parts.username else None) or _first_query_value(query, "username"),
+        (unquote(parts.password) if parts.password else None) or _first_query_value(query, "password"),
+    )
+
+
+def _first_query_value(query: Mapping[str, Sequence[str]], name: str) -> str | None:
+    """The first value of a query setting the url repeats, the one redis-py connects with."""
+    values: Final = query.get(name)
+    return values[0] if values else None
+
+
+def _url_without_query_credentials(url: str) -> str:
+    parts: Final = urlsplit(url)
+    pairs: Final = parse_qsl(parts.query, keep_blank_values=True)
+    kept: Final = tuple(pair for pair in pairs if pair[0] not in _URL_QUERY_CREDENTIALS)
+    if len(kept) == len(pairs):
+        return url
+    return _joined_url(parts._replace(query=urlencode(kept)))
+
+
+def _with_provider(
+    merged: Mapping[str, object], provider: RefreshingPasswordCredentialProvider
+) -> Mapping[str, object]:
+    if merged.get("sentinel_nodes") and merged.get("sentinel_password") is not None:
+        _warn_once(
+            "Redis password_refresh re-reads the Redis password, but the Sentinel monitors' own password "
+            "(sentinel_password) is read once at startup and stays fixed."
+        )
+    url: Final = _setting_text(merged, "url")
+    return {
+        **{k: v for k, v in merged.items() if k != "password"},
+        **({} if url is None else {"url": _url_without_userinfo(_url_without_query_credentials(url))}),
+        "credential_provider": provider,
+    }
+
+
+def _with_refreshing_password(
+    merged: Mapping[str, object], configured_password: object, configured_url: object
+) -> Mapping[str, object]:
+    password: Final = _setting_text(merged, "password")
+    url_username, url_password = _url_credentials(merged)
+    username: Final = _setting_text(merged, "username") or url_username
+    has_url: Final = _setting_text(merged, "url") is not None
+    if has_url and url_password:
+        url_secret: Final = _refreshed_secret_name(configured_url, _DEFAULT_URL_SECRET, "Redis url with a password")
+        if url_secret is None:
+            return merged
+        url_provider: Final = _refreshing_password_provider(
+            url_secret, url_username or _setting_text(merged, "username"), holds_a_url=True
+        )
+        url_provider.seed(url_password)
+        return _with_provider(merged, url_provider)
+    if has_url and not merged.get("startup_nodes"):
+        return merged
+    if password is None and _reference_name(configured_password) is None:
+        return merged
+    secret_name: Final = _refreshed_secret_name(configured_password, _DEFAULT_PASSWORD_SECRET, "password")
+    if secret_name is None:
+        return merged
+    provider: Final = _refreshing_password_provider(secret_name, username)
+    if password is not None:
+        provider.seed(password)
+    return _with_provider(merged, provider)
+
+
 def merge_redis_kwargs(
     env_overrides: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: _get_redis_client_logic swaps settings for client objects in place
     overrides: Final = {
         k: get_secret(v.replace("os.environ/", "")) if isinstance(v, str) and v.startswith("os.environ/") else v
         for k, v in env_overrides.items()
+        if k != _PASSWORD_REFRESH_SETTING
     }
     # An explicitly configured connection target outranks REDIS_URL from the
     # environment. Without this, the url branch strips the caller's
@@ -547,7 +727,10 @@ def merge_redis_kwargs(
         fallback("service_name", get_secret, "REDIS_SERVICE_NAME"),
     )
     if layered.get("credential_provider") is not None:
-        return {**layered, **{k: v for k, v in targets if v is not None}}
+        return {
+            **{k: v for k, v in layered.items() if k != "username"},
+            **{k: v for k, v in targets if v is not None},
+        }
 
     identities: Final = dict(
         (
@@ -573,7 +756,11 @@ def merge_redis_kwargs(
         else ()
     )
     filled: Final = (*targets, *identities.items(), *azure, *aws)
-    return {**layered, **{k: v for k, v in filled if v is not None}}
+    merged: Final = {**layered, **{k: v for k, v in filled if v is not None}}
+    iam_enabled: Final = gcp_enabled or azure_enabled or _coerces_to_true(layered.get("aws_iam_auth"))
+    if iam_enabled or not password_refresh_enabled(env_overrides.get(_PASSWORD_REFRESH_SETTING)):
+        return merged
+    return dict(_with_refreshing_password(merged, env_overrides.get("password"), env_overrides.get("url")))
 
 
 def _get_redis_client_logic(**env_overrides: object) -> dict[str, object]:
@@ -776,7 +963,9 @@ def _sentinel_auth_kwargs(connection_kwargs: Mapping[str, object], sentinel_pass
     data node's token to a monitor, which fails whether the monitor is unauthenticated or has its
     own password."""
     kept: Final = ((k, v) for k, v in connection_kwargs.items() if k != "credential_provider")
-    return dict(kept, password=sentinel_password)
+    provider: Final = connection_kwargs.get("credential_provider")
+    username: Final = provider.username if isinstance(provider, RefreshingPasswordCredentialProvider) else None
+    return dict(kept, password=sentinel_password, **({} if username is None else {"username": username}))
 
 
 def _init_async_redis_sentinel(redis_kwargs) -> async_redis.Redis:
