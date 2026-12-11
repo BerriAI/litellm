@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from mcp.types import CallToolResult, TextContent
+from pydantic import JsonValue
 
 import litellm
 from litellm import ModelResponse
@@ -797,8 +798,8 @@ class TestStructuredMessagesInResponse:
         self,
         handler: BaseTranslation,
         rows_key: str,
-        rows: list[dict],
-        masked_rows: list[dict],
+        rows: list[dict[str, JsonValue]],
+        masked_rows: list[dict[str, JsonValue]],
         drops_null_fields: bool,
         forward_messages_as_sent: bool,
     ):
