@@ -3,15 +3,18 @@ import base64
 import copy
 import gzip
 import os
+import struct
 import sys
 import threading
 import time
 import tracemalloc
 import uuid
 import zlib
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import reduce
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain, repeat
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -939,8 +942,11 @@ def _brotli(data: bytes) -> bytes:
     return pytest.importorskip("brotli").compress(data)
 
 
+_ZSTD_MODULE: Final = "compression.zstd" if sys.version_info >= (3, 14) else "backports.zstd"
+
+
 def _zstd(data: bytes) -> bytes:
-    return pytest.importorskip("compression.zstd" if sys.version_info >= (3, 14) else "backports.zstd").compress(data)
+    return pytest.importorskip(_ZSTD_MODULE).compress(data)
 
 
 def _gzip_twice(data: bytes) -> bytes:
@@ -1062,20 +1068,24 @@ async def test_a_download_with_a_byte_limit_applies_it_to_a_response_its_client_
         await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY) - 1)
 
 
-def _serve_chunks(monkeypatch, mode: str, headers: dict[str, str], *chunks: bytes) -> None:
+def _serve_stream(monkeypatch, mode: str, headers: dict[str, str], chunks: Callable[[], Iterator[bytes]]) -> None:
     async def streamed():
-        for chunk in chunks:
+        for chunk in chunks():
             yield chunk
 
     monkeypatch.setattr(litellm, "user_url_validation", False)
     if mode == "sync":
         monkeypatch.setattr(image_handling, "safe_get", url_utils.safe_get)
-        sync_transport: Final = MockTransport(lambda request: Response(200, headers=headers, content=iter(chunks)))
+        sync_transport: Final = MockTransport(lambda request: Response(200, headers=headers, content=chunks()))
         monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=Client(transport=sync_transport)))
         return
     monkeypatch.setattr(image_handling, "async_safe_get", url_utils.async_safe_get)
     async_transport: Final = MockTransport(lambda request: Response(200, headers=headers, content=streamed()))
     monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(client=AsyncClient(transport=async_transport)))
+
+
+def _serve_chunks(monkeypatch, mode: str, headers: dict[str, str], *chunks: bytes) -> None:
+    _serve_stream(monkeypatch, mode, headers, lambda: iter(chunks))
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
@@ -1159,6 +1169,74 @@ async def test_a_download_with_a_byte_limit_ignores_bytes_sent_after_its_compres
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize(
+    ("encoding", "compress"), (("gzip", gzip.compress), ("deflate", _raw_deflate), ("br", _brotli))
+)
+async def test_a_download_with_a_byte_limit_stops_reading_once_its_compressed_body_ends(
+    monkeypatch, mode, encoding, compress
+):
+    rest_of_response: Final = repeat(bytes(64 * 1024), 64)
+    _serve_stream(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": encoding},
+        lambda: chain((compress(PNG_BODY),), rest_of_response),
+    )
+
+    assert await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+    assert next(rest_of_response, None) is not None
+
+
+_EMPTY_DEFLATE_BLOCKS: Final = b"\x00\x00\x00\xff\xff" * 819
+
+
+def _gzip_after_empty_blocks(data: bytes, empty_blocks: Iterator[bytes]) -> Iterator[bytes]:
+    return chain(
+        (gzip.compress(b"")[:10],),
+        empty_blocks,
+        (_raw_deflate(data), struct.pack("<II", zlib.crc32(data), len(data))),
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_decodes_a_compressed_body_up_to_twice_its_limit_on_the_wire(
+    monkeypatch, mode
+):
+    limit: Final = 64 * 1024
+    padding_chunks: Final = 3 * limit // 2 // len(_EMPTY_DEFLATE_BLOCKS)
+    _serve_stream(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": "gzip"},
+        lambda: _gzip_after_empty_blocks(PNG_BODY, repeat(_EMPTY_DEFLATE_BLOCKS, padding_chunks)),
+    )
+
+    assert await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=limit) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_refuses_a_compressed_body_still_sending_past_twice_its_limit(
+    monkeypatch, mode
+):
+    limit: Final = 64 * 1024
+    empty_blocks: Final = repeat(_EMPTY_DEFLATE_BLOCKS, 5 * limit // 2 // len(_EMPTY_DEFLATE_BLOCKS))
+    _serve_stream(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": "gzip"},
+        lambda: _gzip_after_empty_blocks(PNG_BODY, empty_blocks),
+    )
+
+    with pytest.raises(litellm.ImageFetchError, match="compressed media body is larger than"):
+        await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=limit)
+    assert next(empty_blocks, None) is not None
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_a_download_with_a_byte_limit_decodes_every_frame_of_a_zstd_body(monkeypatch, mode):
     first_frame: Final = _zstd(PNG_BODY[:20])
     body: Final = first_frame + _zstd(PNG_BODY[20:40]) + _zstd(PNG_BODY[40:])
@@ -1203,8 +1281,9 @@ async def test_a_download_with_a_byte_limit_refuses_a_zstd_body_of_more_than_102
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
-@pytest.mark.parametrize("encoding", ("gzip", "br", "zstd"))
-async def test_a_download_with_a_byte_limit_fails_on_a_corrupt_compressed_body(monkeypatch, mode, encoding):
+@pytest.mark.parametrize(("encoding", "decoder"), (("gzip", "zlib"), ("br", "brotli"), ("zstd", _ZSTD_MODULE)))
+async def test_a_download_with_a_byte_limit_fails_on_a_corrupt_compressed_body(monkeypatch, mode, encoding, decoder):
+    pytest.importorskip(decoder)
     _serve_chunks(
         monkeypatch,
         mode,
