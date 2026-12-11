@@ -25,6 +25,7 @@ from litellm.constants import (
     PROXY_STAMPED_AGENT_METADATA_KEYS,
 )
 from litellm.cost.shared.guardrail_cost import guardrail_information_cost
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import defers_batch_cost, repeat_poll_cost
 from litellm.litellm_core_utils.core_helpers import (
@@ -39,6 +40,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     UsageObservation,
 )
 from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
+from litellm.litellm_core_utils.service_tier_utils import normalize_requested_service_tier
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
@@ -689,11 +691,27 @@ class ChargedFailureRow:
     completion_tokens: int
     total_tokens: int
     served_model_id: str | None
+    service_tier: str | None
     logged: Mapping[str, object]
 
 
 def _logged_token_count(value: object) -> int:
     return int(value) if isinstance(value, int | float) else 0
+
+
+def _billed_service_tier(served: str | None, logged: Mapping[str, object]) -> str | None:
+    return served or normalize_requested_service_tier(
+        _str_keyed_fields(logged.get("model_parameters")).get("service_tier")
+    )
+
+
+def _logged_served_service_tier(logged: Mapping[str, object]) -> str | None:
+    usage_tier: Final = _str_keyed_fields(_str_keyed_fields(logged.get("metadata")).get("usage_object")).get(
+        "service_tier"
+    )
+    return served_service_tier(logged.get("response"), None) or (
+        usage_tier if isinstance(usage_tier, str) and usage_tier else None
+    )
 
 
 def _charged_failure_row(cost: float, row: Mapping[str, object]) -> ChargedFailureRow:
@@ -703,7 +721,13 @@ def _charged_failure_row(cost: float, row: Mapping[str, object]) -> ChargedFailu
     usage: Final = row.get("combined_usage_object")
     if isinstance(usage, litellm.Usage):
         return ChargedFailureRow(
-            cost, usage.prompt_tokens, usage.completion_tokens, usage.total_tokens, served_model_id, logged
+            cost,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens,
+            served_model_id,
+            _billed_service_tier(served_service_tier(None, usage), logged),
+            logged,
         )
     return ChargedFailureRow(
         cost,
@@ -711,6 +735,7 @@ def _charged_failure_row(cost: float, row: Mapping[str, object]) -> ChargedFailu
         _logged_token_count(logged.get("completion_tokens")),
         _logged_token_count(logged.get("total_tokens")),
         served_model_id,
+        _billed_service_tier(_logged_served_service_tier(logged), logged),
         logged,
     )
 

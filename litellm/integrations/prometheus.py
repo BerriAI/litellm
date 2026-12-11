@@ -3618,6 +3618,7 @@ class PrometheusLogger(CustomLogger):
             requested_model=billed_group if isinstance(billed_group, str) else enum_values.requested_model,
             model_id=row.served_model_id or enum_values.model_id,
             api_provider=provider if isinstance(provider, str) and provider else enum_values.api_provider,
+            service_tier=row.service_tier or enum_values.service_tier,
         )
         label_context: Final = PrometheusLabelFactoryContext(billed_values)
 

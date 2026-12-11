@@ -1060,6 +1060,119 @@ async def test_failure_hook_counts_each_billed_fallback_attempt_under_its_own_de
         _clear_prometheus_registry()
 
 
+def _billed_anthropic_failure(
+    usage_tier: str | None, model_parameters: dict[str, JsonValue], **request: object
+) -> dict[str, object]:
+    reported_tier: Final[dict[str, JsonValue]] = {} if usage_tier is None else {"service_tier": usage_tier}
+    return {
+        "model": "claude-group",
+        "metadata": {},
+        "call_type": "acompletion",
+        "response_cost": 0.4,
+        "combined_usage_object": litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, **reported_tier),
+        "standard_logging_object": {
+            "model": "claude-test",
+            "model_group": "claude-group",
+            "model_id": "dep-claude",
+            "custom_llm_provider": "anthropic",
+            "status": "failure",
+            "cost_finalized": True,
+            "response_cost": 0.4,
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "response": {},
+            "model_parameters": model_parameters,
+            "metadata": {
+                "usage_object": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, **reported_tier}
+            },
+        },
+        **request,
+    }
+
+
+def _spend_by_service_tier() -> list[tuple[str, str, float]]:
+    return sorted(
+        (sample.labels["model_id"], sample.labels["service_tier"], sample.value)
+        for sample in _collected_samples("litellm_spend_metric_total")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_data", "expected"),
+    (
+        pytest.param(
+            _billed_anthropic_failure("priority", {"service_tier": "auto"}, service_tier="auto"),
+            [("dep-claude", "priority", 0.4)],
+            id="tier_the_provider_reported_on_usage",
+        ),
+        pytest.param(
+            {
+                **_billed_anthropic_failure("priority", {"service_tier": "auto"}, service_tier="auto"),
+                "combined_usage_object": None,
+            },
+            [("dep-claude", "priority", 0.4)],
+            id="tier_the_provider_reported_on_the_logged_usage_only",
+        ),
+        pytest.param(
+            _billed_anthropic_failure(None, {"service_tier": "standard_only"}, service_tier="standard_only"),
+            [("dep-claude", "standard_only", 0.4)],
+            id="no_reported_tier_falls_back_to_the_requested_tier",
+        ),
+        pytest.param(
+            _billed_anthropic_failure(None, {}, service_tier="auto"),
+            [("dep-claude", "auto", 0.4)],
+            id="no_reported_tier_and_no_logged_parameters_falls_back_to_the_request_body",
+        ),
+    ),
+)
+async def test_failure_spend_is_labelled_with_the_service_tier_a_success_would_get(
+    request_data: dict[str, object], expected: list[tuple[str, str, float]]
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=dict(request_data),
+            original_exception=Exception("post_call guardrail blocked the response"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert _spend_by_service_tier() == expected
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+async def test_billed_earlier_attempt_spend_is_not_labelled_with_the_final_attempts_reported_tier() -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import BilledFailedAttempt
+
+    estimated_prompt: Final = litellm.Usage(prompt_tokens=10, completion_tokens=0, total_tokens=10)
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=_billed_anthropic_failure(
+                "priority",
+                {"service_tier": "auto"},
+                service_tier="auto",
+                billed_failed_attempts=(
+                    BilledFailedAttempt(
+                        attempted_retries=0, deployment_id="dep-a", usage=estimated_prompt, response_cost=0.25
+                    ),
+                ),
+            ),
+            original_exception=litellm.Timeout("Request timed out.", model="claude-test", llm_provider="anthropic"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert _spend_by_service_tier() == [("dep-a", "auto", 0.25), ("dep-claude", "priority", 0.4)]
+    finally:
+        _clear_prometheus_registry()
+
+
 @pytest.mark.asyncio
 async def test_failure_hook_counts_no_spend_when_spend_updates_are_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.integrations.prometheus import PrometheusLogger
