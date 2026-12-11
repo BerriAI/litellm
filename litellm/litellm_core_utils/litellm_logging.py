@@ -67,6 +67,7 @@ from litellm.constants import (
     PROVIDER_REQUEST_ID_HEADERS,
     REALTIME_METERED_USAGE_KEY,
     REDACTED_BY_LITELLM,
+    REDACTED_HEADER_VALUE,
 )
 from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.cost.realtime.calculator import (
@@ -152,6 +153,7 @@ from litellm.litellm_core_utils.batch_utils import (
     batch_cost_is_final,
 )
 from litellm.litellm_core_utils.classifier_logging import (
+    ClassifierAudit,
     classifier_audit_fields,
     classifier_input_snapshot,
     is_classifier_call,
@@ -202,6 +204,7 @@ from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
+    recovered_provider_errors_for_logging,
     redact_message_input_output_from_custom_logger,
     redact_message_input_output_from_logging,
     redacted_model_call_details_for_custom_logger,
@@ -224,6 +227,7 @@ from litellm.litellm_core_utils.tool_fields import (
 )
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
+from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.containers.main import ContainerObject
@@ -289,6 +293,7 @@ from litellm.types.utils import (
     StandardLoggingPayloadStatus,
     StandardLoggingPayloadStatusFields,
     StandardLoggingPromptManagementMetadata,
+    StandardLoggingRecoveredProviderError,
     StandardLoggingVectorStoreRequest,
     StandardLoggingZeroCostDiagnostic,
     TextCompletionResponse,
@@ -1253,6 +1258,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.callback_duration_ms: float = 0.0
         self.stream = stream
         self.passthrough_model_parameters: Mapping[str, object] | None = None
+        self.recovered_provider_errors: Sequence[StandardLoggingRecoveredProviderError] | None = None
         self.passthrough_stream: bool | None = None
         self.applied_timeout: float | Timeout | None = None
         self.start_time = start_time  # log the call start time
@@ -1692,6 +1698,22 @@ class Logging(LiteLLMLoggingBaseClass):
         return deployment_pricing_model_info(
             model_id=self.get_router_model_id(),
             deployment_model=self.get_deployment_model_for_cost(),
+        )
+
+    def record_recovered_provider_errors(
+        self,
+        errors: Sequence[StandardLoggingRecoveredProviderError],
+        retried_request_body: Mapping[str, object] | None = None,
+    ) -> None:
+        recorded: Final = list(errors)
+        self.recovered_provider_errors = recorded
+        self.model_call_details.update(
+            {"recovered_provider_errors": recorded}
+            if retried_request_body is None
+            else {
+                "recovered_provider_errors": recorded,
+                "retried_request_body": copy.deepcopy(retried_request_body),
+            }
         )
 
     def update_environment_variables(
@@ -2483,7 +2505,10 @@ class Logging(LiteLLMLoggingBaseClass):
 
         Masks the headers of the request sent from LiteLLM
         """
-        return get_masked_values(headers, ignore_sensitive_values=ignore_sensitive_headers)
+        masked: Final = get_masked_values(headers, ignore_sensitive_values=ignore_sensitive_headers)
+        return {
+            name: REDACTED_HEADER_VALUE if is_vertex_labels_header(name) else value for name, value in masked.items()
+        }
 
     def post_call(self, original_response, input=None, api_key=None, additional_args={}):
         # Log the exact result from the LLM API, for streaming - log the type of response received
@@ -5646,11 +5671,15 @@ class Logging(LiteLLMLoggingBaseClass):
                 prepared.result = redact_message_input_output_from_custom_logger(
                     result=prepared.result, litellm_logging_obj=self, custom_logger=callback
                 )
-                self.model_call_details, prepared.result = await callback.async_logging_hook(
-                    kwargs=self.model_call_details,
+                hook_kwargs: Final = redacted_model_call_details_for_custom_logger(self.model_call_details, callback)
+                hook_outcome: Final = await callback.async_logging_hook(
+                    kwargs=hook_kwargs,
                     result=prepared.result,
                     call_type=self.call_type,
                 )
+                prepared.result = hook_outcome[1]
+                if hook_kwargs is self.model_call_details:
+                    self.model_call_details = hook_outcome[0]
         except Exception:  # noqa: BLE001  # one failing hook must not skip later callbacks (slot release)
             verbose_logger.error(
                 "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in async_logging_hook %s",
@@ -9255,9 +9284,9 @@ def _served_from_cache_at_no_charge(result: object) -> bool:
 def _extract_response_obj_and_hidden_params(
     init_response_obj: object,
     original_exception: Exception | None,
-) -> tuple[dict, dict | None]:
+) -> tuple[dict, dict[str, object] | None]:
     """Extract response_obj and hidden_params from init_response_obj."""
-    hidden_params: dict | None = (
+    hidden_params: dict[str, object] | None = (
         getattr(init_response_obj, HIDDEN_PARAMS_ATTR, None)
         if isinstance(init_response_obj, BaseModel | HttpxBinaryResponseContent)
         else None
@@ -9577,14 +9606,15 @@ def get_standard_logging_object_payload(
         if isinstance(final_response_obj, dict):
             response_model_name = final_response_obj.get("model")
 
-        # For Azure Model Router, preserve the actual model in the top-level standard
-        # logging payload.
         from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
+        from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
 
         requested_model: Final = kwargs.get("model")
-        stamped_selected_model: Final = AzureFoundryModelInfo.get_model_router_selected_model(hidden_params)
-        if stamped_selected_model is not None:
-            model_name = stamped_selected_model
+        router_served_model: Final = AzureFoundryModelInfo.get_model_router_selected_model(hidden_params) or (
+            get_fireworks_served_model(hidden_params) if custom_llm_provider == "fireworks_ai" else None
+        )
+        if router_served_model is not None:
+            model_name = router_served_model
         elif (
             AzureFoundryModelInfo.is_model_router_call(model=requested_model, hidden_params=hidden_params)
             and isinstance(response_model_name, str)
@@ -9629,7 +9659,7 @@ def get_standard_logging_object_payload(
                     )
                 )
                 if is_classifier_call(call_type or "", litellm_params) and not should_redact_message_logging(kwargs)
-                else EMPTY_MAPPING
+                else ClassifierAudit()
             ),
             id=str(id),
             litellm_call_id=kwargs.get("litellm_call_id") or litellm_params.get("litellm_call_id"),
@@ -9719,6 +9749,14 @@ def get_standard_logging_object_payload(
         )
         # emit_standard_logging_payload(payload) - Moved to success_handler to prevent double emitting
 
+        if logging_obj.recovered_provider_errors:
+            with_recovered: Final[StandardLoggingPayload] = {
+                **payload,
+                "recovered_provider_errors": recovered_provider_errors_for_logging(
+                    logging_obj.recovered_provider_errors, redact=should_redact_message_logging(kwargs)
+                ),
+            }
+            return with_recovered
         return payload
     except Exception as e:
         verbose_logger.exception("Error creating standard logging object - %s", e)

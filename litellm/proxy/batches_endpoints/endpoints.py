@@ -55,6 +55,7 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_query,
 )
 from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_create_may_exist
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     BATCH_CREATE_HIDDEN_PARAM,
     _is_base64_encoded_unified_file_id,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -447,6 +448,10 @@ async def create_batch(
             "Request received by LiteLLM:\n%s",
             json.dumps(data, indent=4),
         )
+        # Resolved even with no response cache yet, so rows stay partitioned if caching starts mid-batch.
+        cache_partition: Final = LiteLLMProxyRequestSetup.get_configured_exact_cache_partition(
+            user_api_key_dict, proxy_config
+        )
         base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         (
             data,
@@ -609,6 +614,7 @@ async def create_batch(
                     provider=executed_provider,
                     user_api_key_dict=user_api_key_dict,
                     request_tags=request_tags_from_request_data(_create_batch_data),
+                    cache_partition=cache_partition,
                 )
                 if executed_provider is not None
                 else await _create_provider_batch_for_managed_file(
@@ -814,6 +820,35 @@ async def retrieve_batch(
         if executed_batch and response is None:
             raise batch_error(404, f"No batch found with id '{batch_id}'.")
 
+        bedrock_batch_job: Final = is_bedrock_batch_job_arn(batch_id)
+        named_provider: Final = (
+            provider
+            or get_custom_llm_provider_from_request_headers(request=request)
+            or get_custom_llm_provider_from_request_query(request=request)
+        )
+        requested_provider: Final = named_provider or ("bedrock" if bedrock_batch_job else None)
+        accounting_provider: Final = "bedrock" if bedrock_batch_job else requested_provider
+        managed_counterpart_id: Final = await _managed_counterpart_of_read(
+            batch_id, unified_batch_id, model_from_id, accounting_provider, llm_router, prisma_client
+        )
+        accounting_metadata, recorded_cost = await _batch_read_accounting(
+            batch_id,
+            unified_batch_id,
+            model_from_id,
+            managed_counterpart_id,
+            accounting_provider,
+            user_api_key_dict.team_id,
+            llm_router,
+            prisma_client,
+        )
+        read_metadata: Final = {**accounting_metadata, **_batch_cost_row_metadata(managed_counterpart_id)}
+        if read_metadata:
+            _litellm_metadata_of(data).update(read_metadata)
+        if recorded_cost is not None:
+            # Set on the logging object, not in request metadata, which every logging callback receives
+            litellm_logging_obj.recorded_batch_cost = recorded_cost
+        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
+
         # If batch is in a terminal state, return immediately.
         # Include "complete" (DB-normalized form of "completed").
         if response is not None and (
@@ -867,35 +902,6 @@ async def retrieve_batch(
             verbose_proxy_logger.debug(
                 "Batch %s is in non-terminal state %s, syncing with provider", batch_id, response.status
             )
-
-        bedrock_batch_job: Final = is_bedrock_batch_job_arn(batch_id)
-        named_provider: Final = (
-            provider
-            or get_custom_llm_provider_from_request_headers(request=request)
-            or get_custom_llm_provider_from_request_query(request=request)
-        )
-        requested_provider: Final = named_provider or ("bedrock" if bedrock_batch_job else None)
-        accounting_provider: Final = "bedrock" if bedrock_batch_job else requested_provider
-        managed_counterpart_id: Final = await _managed_counterpart_of_read(
-            batch_id, unified_batch_id, model_from_id, accounting_provider, llm_router, prisma_client
-        )
-        accounting_metadata, recorded_cost = await _batch_read_accounting(
-            batch_id,
-            unified_batch_id,
-            model_from_id,
-            managed_counterpart_id,
-            accounting_provider,
-            user_api_key_dict.team_id,
-            llm_router,
-            prisma_client,
-        )
-        read_metadata: Final = {**accounting_metadata, **_batch_cost_row_metadata(managed_counterpart_id)}
-        if read_metadata:
-            _litellm_metadata_of(data).update(read_metadata)
-        if recorded_cost is not None:
-            # Set on the logging object, not in request metadata, which every logging callback receives
-            litellm_logging_obj.recorded_batch_cost = recorded_cost
-        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
 
         # Retrieve from provider (for non-terminal states or if DB lookup failed)
         # SCENARIO 1: Batch ID is encoded with model info
@@ -1425,6 +1431,11 @@ async def cancel_batch(
             verbose_proxy_logger=verbose_proxy_logger,
         )
         response.endpoint = created_batch_endpoint(response, stored_batch)
+        accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
+        if accounting_metadata:
+            request_data: Final = cast("MutableMapping[str, object]", data)  # cast-ok: the request body is untyped
+            _litellm_metadata_of(request_data).update(accounting_metadata)
+        poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
         await update_batch_in_database(
             batch_id=batch_id,
             unified_batch_id=unified_batch_id,
@@ -1435,6 +1446,7 @@ async def cancel_batch(
             db_batch_object=db_batch_object,
             operation="cancel",
             user_api_key_dict=user_api_key_dict,
+            poller_owns_accounting=poller_owns_accounting,
         )
 
         ### CALL HOOKS ### - modify outgoing data
