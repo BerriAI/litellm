@@ -52,6 +52,7 @@ The LiteLLM provider supports the following resources:
 * `litellm_credential` - Manage credentials for various providers
 * `litellm_vector_store` - Manage vector stores
 * `litellm_jwt_key_mapping` - Map JWT claim values to virtual keys
+* `litellm_customer` - Manage customers (end-users), budgets, model allowlists, and object permissions
 
 ## Available Data Sources
 
@@ -59,6 +60,8 @@ The LiteLLM provider supports the following data sources:
 
 * `litellm_credential` - Retrieve credential information
 * `litellm_vector_store` - Retrieve vector store information
+* `litellm_customer` - Retrieve a single customer (end-user)
+* `litellm_customers` - List customers (end-users) with pagination and search
 
 ## Authentication
 
@@ -111,6 +114,7 @@ This repository includes an `examples/` directory with curated, ready-to-run HCL
 
 See:
 * `examples/model_additional_params.tf` — demonstrates how to use `additional_litellm_params` (booleans, integers, floats, and strings).
+* `examples/customer_management.tf` - demonstrates managing customers with reusable budgets, inline budgets, and customer data sources.
 * Other example files will be added to `examples/` for credentials, vector stores, and MCP servers.
 
 You can reference these examples directly or copy snippets into your Terraform configurations for quick starts.

@@ -6,7 +6,7 @@ import { ExternalLink, Link2, MoreHorizontal, Share2, Trash2 } from "lucide-reac
 import { useTranslation } from "react-i18next";
 
 import { Artifact } from "../api";
-import { DateCell, IdCell } from "@/components/shared/table_cells";
+import { DateCell, UserPopoverCell } from "@/components/shared/table_cells";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import {
@@ -18,9 +18,17 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/cva.config";
 import { toast } from "@/lib/toast";
-import { userDetailHref } from "@/utils/entityLinks";
 
 import { artifactViewerHref } from "../utils";
+
+function sharedLabel(share: NonNullable<Artifact["shared_via"]>, t: TFunction): string {
+  switch (share.kind) {
+    case "direct":
+      return t("artifacts.browse.sharedDirect");
+    case "team":
+      return t("artifacts.browse.via", { team: share.team_alias ?? share.team_id });
+  }
+}
 
 interface ArtifactRowActionsProps {
   artifact: Artifact;
@@ -89,15 +97,20 @@ export const getArtifactsTableColumns = ({
     header: t("artifacts.table.columns.title"),
     enableSorting: false,
     cell: ({ row }) => (
-      <a
-        className="block max-w-96 truncate text-sm font-medium text-foreground hover:underline"
-        title={row.original.title}
-        href={artifactViewerHref(row.original.artifact_id)}
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        {row.original.title}
-      </a>
+      <div>
+        <a
+          className="block max-w-96 truncate text-sm font-medium text-foreground hover:underline"
+          title={row.original.title}
+          href={artifactViewerHref(row.original.artifact_id)}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          {row.original.title}
+        </a>
+        {row.original.shared_via && (
+          <span className="text-xs text-muted-foreground">{sharedLabel(row.original.shared_via, t)}</span>
+        )}
+      </div>
     ),
   },
   {
@@ -115,12 +128,19 @@ export const getArtifactsTableColumns = ({
   },
   {
     id: "owner",
-    accessorKey: "owner_user_id",
+    accessorFn: (row) => row.owner_user_email ?? row.owner_user_id,
     meta: { title: t("artifacts.table.columns.owner") },
     header: t("artifacts.table.columns.owner"),
-    size: 180,
+    size: 220,
     enableSorting: false,
-    cell: ({ row }) => <IdCell value={row.original.owner_user_id} href={userDetailHref(row.original.owner_user_id)} />,
+    cell: ({ row }) => (
+      <UserPopoverCell
+        userAlias={null}
+        userEmail={row.original.owner_user_email ?? null}
+        userId={row.original.owner_user_id}
+        width={220}
+      />
+    ),
   },
   {
     id: "updated_at",

@@ -2,19 +2,21 @@
 never loads an artifact's HTML from the gateway as a document."""
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Annotated, Final, NoReturn
+from typing import TYPE_CHECKING, Annotated, Final, Literal, NoReturn, TypeAlias
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, ConfigDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.artifacts import service
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.artifacts import limits, service
+from litellm.proxy.artifacts.limits import Audience, StoredLimit
 from litellm.proxy.artifacts.service import (
     ARTIFACT_NOT_FOUND,
     Artifact,
     ArtifactSettings,
     ArtifactSharingUpdate,
+    EffectiveLimit,
     OpenedArtifact,
     Refused,
     Viewer,
@@ -32,6 +34,7 @@ class ArtifactListResponse(BaseModel):
 
     artifacts: tuple[Artifact, ...]
     has_more: bool
+    next_offset: int | None = None
     allow_public_links: bool
     allow_sharing_with_everyone: bool
 
@@ -61,6 +64,8 @@ _UNCACHED: Final = [Depends(_uncached)]
 
 
 def _raise_public(refused: Refused) -> NoReturn:
+    if refused == service.MANAGE_REQUIRES_ADMIN:
+        raise HTTPException(status_code=403, detail=refused.reason)
     if refused == service.STALE_ARTIFACT:
         raise HTTPException(status_code=409, detail=refused.reason)
     raise HTTPException(status_code=404 if refused.not_found else 400, detail=refused.reason)
@@ -87,15 +92,20 @@ async def list_artifacts(
     ],
     offset: Annotated[int, Query(ge=0)] = 0,
     search: str = "",
+    scope: service.ArtifactBrowseScope = "accessible",
 ) -> ArtifactListResponse:
-    """A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows."""
+    """A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows, and
+    ``next_offset`` is the ``offset`` to ask for it with."""
     prisma_client, settings = _enabled()
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     sharing: Final = await service.sharing_for(prisma_client, settings)
-    page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search)
+    page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search, scope=scope)
+    if isinstance(page, Refused):
+        _raise_public(page)
     return ArtifactListResponse(
         artifacts=page.artifacts,
         has_more=page.has_more,
+        next_offset=page.next_offset,
         allow_public_links=sharing.public_links,
         allow_sharing_with_everyone=sharing.everyone,
     )
@@ -157,3 +167,109 @@ async def delete_artifact(
     if refused is not None:
         _raise_public(refused)
     return {"artifact_id": artifact_id}
+
+
+class SharingLimitUpdate(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    max_audience: Audience
+
+
+class SharingLimitList(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    limits: tuple[StoredLimit, ...]
+    has_more: bool
+
+
+_ONLY_ADMINS: Final = "Only a proxy admin can read or change artifact sharing limits"
+_UNSAVED_STATUS: Final = {limits.NOT_SET: 404, limits.TOO_MANY_LIMITS: 400}
+_STORABLE_ID: Final = r"^[^\x00]+$"
+_TargetId: TypeAlias = Annotated[str, Path(max_length=256, pattern=_STORABLE_ID)]
+_OptionalId: TypeAlias = Annotated[str | None, Query(max_length=256, pattern=_STORABLE_ID)]
+_Caller: TypeAlias = Annotated[
+    UserAPIKeyAuth,
+    Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+]
+
+
+def _for_admin(key: UserAPIKeyAuth) -> "PrismaClient":
+    prisma_client, _ = _enabled()
+    if key.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail=_ONLY_ADMINS)
+    return prisma_client
+
+
+async def _set(
+    level: limits.LimitLevel, target_id: str | None, data: SharingLimitUpdate, key: UserAPIKeyAuth
+) -> StoredLimit:
+    stored: Final = await limits.set_limit(_for_admin(key), level, target_id, data.max_audience, key.user_id)
+    if isinstance(stored, limits.NoSuchTarget):
+        raise HTTPException(status_code=404, detail=f"No {stored.level} with the id {stored.target_id!r}")
+    if isinstance(stored, limits.Unsaved):
+        raise HTTPException(status_code=_UNSAVED_STATUS[stored], detail=stored.reason)
+    return stored
+
+
+async def _cleared(level: limits.LimitLevel, target_id: str | None, key: UserAPIKeyAuth) -> Mapping[str, str]:
+    unsaved: Final = await limits.clear_limit(_for_admin(key), level, target_id)
+    if unsaved is not None:
+        raise HTTPException(status_code=_UNSAVED_STATUS[unsaved], detail=unsaved.reason)
+    return {"level": level, "target_id": target_id or limits.GATEWAY_LIMIT_ID}
+
+
+@router.get("/artifact/sharing_limit/list", tags=["artifacts"], dependencies=_UNCACHED)
+async def list_sharing_limits(user_api_key_dict: _Caller, offset: Annotated[int, Query(ge=0)] = 0) -> SharingLimitList:
+    """A page of the sharing limits admins set, the most recently changed first. Proxy admins only."""
+    page, has_more = await limits.list_limits(_for_admin(user_api_key_dict), offset=offset)
+    return SharingLimitList(limits=page, has_more=has_more)
+
+
+@router.get("/artifact/sharing_limit/effective", tags=["artifacts"], dependencies=_UNCACHED)
+async def effective_sharing_limit(
+    user_api_key_dict: _Caller,
+    artifact_id: _OptionalId = None,
+    user_id: _OptionalId = None,
+    team_id: _OptionalId = None,
+) -> EffectiveLimit:
+    """The limit that applies to one artifact, or to a page ``user_id`` would publish with a key of ``team_id``,
+    and the level it comes from. Proxy admins only."""
+    effective: Final = await service.effective_limit(
+        _for_admin(user_api_key_dict), artifact_id=artifact_id, user_id=user_id, team_id=team_id
+    )
+    if isinstance(effective, Refused):
+        _raise_public(effective)
+    return effective
+
+
+@router.put("/artifact/sharing_limit/gateway", tags=["artifacts"])
+async def set_gateway_sharing_limit(data: SharingLimitUpdate, user_api_key_dict: _Caller) -> StoredLimit:
+    """Set the widest audience artifact pages may be shared with on this gateway. Proxy admins only."""
+    return await _set("gateway", None, data, user_api_key_dict)
+
+
+@router.delete("/artifact/sharing_limit/gateway", tags=["artifacts"])
+async def clear_gateway_sharing_limit(user_api_key_dict: _Caller) -> Mapping[str, str]:
+    """Remove the gateway's sharing limit. Proxy admins only."""
+    return await _cleared("gateway", None, user_api_key_dict)
+
+
+@router.put("/artifact/sharing_limit/{level}/{target_id:path}", tags=["artifacts"])
+async def set_sharing_limit(
+    level: Literal["organization", "team", "user", "artifact"],
+    target_id: _TargetId,
+    data: SharingLimitUpdate,
+    user_api_key_dict: _Caller,
+) -> StoredLimit:
+    """Set an exception to the inherited sharing limit for one organization, team, user, or artifact. It can
+    widen or narrow what that scope would inherit. Proxy admins only."""
+    return await _set(level, target_id, data, user_api_key_dict)
+
+
+@router.delete("/artifact/sharing_limit/{level}/{target_id:path}", tags=["artifacts"])
+async def clear_sharing_limit(
+    level: Literal["organization", "team", "user", "artifact"], target_id: _TargetId, user_api_key_dict: _Caller
+) -> Mapping[str, str]:
+    """Remove an exception, so the organization, team, user, or artifact inherits its limit again. Proxy admins
+    only."""
+    return await _cleared(level, target_id, user_api_key_dict)

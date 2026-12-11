@@ -1,7 +1,9 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import Explore from "./explore/page";
 import Artifacts from "./page";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 
@@ -22,6 +24,7 @@ const OWNED = {
   visibility: "private",
   shared_with: [{ user_id: "u-ana", user_email: "ana@example.com" }],
   owner_user_id: "u1",
+  owner_user_email: "owner@example.com",
   team_id: "team-a",
   updated_at: "2026-12-01T00:00:00+00:00",
   can_edit: true,
@@ -30,7 +33,9 @@ const SHARED = {
   ...OWNED,
   artifact_id: "art-2",
   title: "Roadmap",
+  shared_via: { kind: "team", team_id: "design-team", team_alias: null },
   owner_user_id: "u2",
+  owner_user_email: null,
   can_edit: false,
   shared_with: [],
 };
@@ -51,6 +56,7 @@ const recorded: RecordedRequest[] = [];
 let pagedListing = false;
 let artifactsOff = false;
 let userSearchRefusal: string | null = null;
+let sharingTurnedOff = false;
 const requests = (method: string) => recorded.filter((request) => request.method === method);
 const userSearches = () =>
   recorded
@@ -77,7 +83,8 @@ const respond = async (request: Request): Promise<Response> => {
   if (request.method === "GET") {
     const term = url.searchParams.get("search")?.toLowerCase() ?? "";
     const offset = Number(url.searchParams.get("offset") ?? 0);
-    const matching = (pagedListing ? [OWNED, SHARED, OLDER] : [OWNED, SHARED]).filter((artifact) =>
+    const owned = sharingTurnedOff ? { ...OWNED, max_audience: "none" } : OWNED;
+    const matching = (pagedListing ? [owned, SHARED, OLDER] : [owned, SHARED]).filter((artifact) =>
       artifact.title.toLowerCase().includes(term),
     );
     return json({ artifacts: matching.slice(offset, offset + 2), has_more: matching.length > offset + 2, ...sharing });
@@ -91,19 +98,18 @@ const openShareDialog = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.click(await screen.findByRole("menuitem", { name: "Share" }));
 };
 
-const renderPage = () => {
-  useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole: "Internal User" });
-  return renderWithProviders(<Artifacts />);
-};
+const renderPage = () => renderWithProviders(<Artifacts />);
 
 describe("Artifacts page", () => {
   beforeEach(() => {
     testQueryClient.clear();
+    useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole: "Internal User" });
     vi.clearAllMocks();
     recorded.length = 0;
     pagedListing = false;
     artifactsOff = false;
     userSearchRefusal = null;
+    sharingTurnedOff = false;
     vi.stubGlobal("fetch", vi.fn(respond));
   });
 
@@ -115,7 +121,22 @@ describe("Artifacts page", () => {
     expect(new URL(link.getAttribute("href") ?? "", "http://gateway.test").search).toBe("?id=art-1");
     expect(link).toHaveAttribute("target", "_blank");
     expect(screen.getByRole("link", { name: "Roadmap" })).toBeInTheDocument();
+    expect(screen.getByText("Via design-team")).toBeInTheDocument();
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
+  });
+
+  it("shows the owner's email in the table and delete confirmation, falling back to user ID when no email is set", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(await screen.findByRole("link", { name: "owner@example.com" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "u2" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: `Open actions for ${HOSTILE_TITLE}` }));
+    await user.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("owner@example.com")).toBeInTheDocument();
   });
 
   it("says artifacts are off when the gateway has none configured, after asking once", async () => {
@@ -126,7 +147,7 @@ describe("Artifacts page", () => {
     expect(await screen.findByText("Artifacts are off on this gateway")).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list"]);
+    expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list?scope=library"]);
   });
 
   it("finds a title on an unloaded page without requiring Load more", async () => {
@@ -210,6 +231,30 @@ describe("Artifacts page", () => {
     );
   });
 
+  it("offers only the people already invited once an admin turned sharing off", async () => {
+    sharingTurnedOff = true;
+    const user = userEvent.setup();
+    renderPage();
+
+    await openShareDialog(user);
+    expect(await screen.findByText(/An admin has turned sharing off for this artifact/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Remove all invites" }));
+    const input = await screen.findByLabelText("Invite people");
+    await user.click(input);
+    await user.type(input, "o");
+    const list = await screen.findByTestId("paginated-multi-select-list");
+    expect(within(list).queryByText("bo@example.com")).not.toBeInTheDocument();
+    expect(userSearches()).toEqual([]);
+    await user.click(await within(list).findByText("ana@example.com"));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(requests("PATCH").map((request) => request.body)).toEqual([
+        { expected_updated_at: OWNED.updated_at, visibility: "private", share_with: ["u-ana"] },
+      ]),
+    );
+  });
+
   it("says why nobody can be picked when the gateway does not let this user search for people", async () => {
     userSearchRefusal = "scope_user_search_to_org is enabled. Only admins can search users.";
     const user = userEvent.setup();
@@ -243,6 +288,57 @@ describe("Artifacts page", () => {
     expect(requests("DELETE").map((request) => request.path)).toEqual(["/artifact/art-1"]);
   });
 
+  it("lists only personal shares when Shared with me is selected", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByRole("table");
+    await user.click(screen.getByRole("button", { name: "Shared with me" }));
+    await waitFor(() => expect(requests("GET").at(-1)?.path).toBe("/artifact/list?scope=shared"));
+    expect(screen.getByRole("link", { name: "Explore" })).toHaveAttribute("href", "/ui/artifacts/explore");
+    expect(screen.queryByRole("link", { name: "Manage all artifacts" })).not.toBeInTheDocument();
+  });
+
+  it("reuses the downloaded preview when a card scrolls back into view", async () => {
+    const artifact = { ...SHARED, in_explore: true };
+    const download = vi.fn(() => json({ ...artifact, source: { format: "markdown", content: "Preview text" } }));
+    vi.stubGlobal("fetch", (request: Request) =>
+      new URL(request.url).pathname === "/artifact/art-2"
+        ? download()
+        : json({ artifacts: [artifact], has_more: false, allow_sharing_with_everyone: true }),
+    );
+    let setVisible: (visible: boolean) => void;
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(notify: (entries: { isIntersecting: boolean }[]) => void) {
+          setVisible = (visible) => notify([{ isIntersecting: visible }]);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const client = new QueryClient();
+    const view = renderWithProviders(
+      <QueryClientProvider client={client}>
+        <Explore />
+      </QueryClientProvider>,
+    );
+    try {
+      await screen.findByRole("link", { name: "Roadmap" });
+      act(() => setVisible(true));
+      expect(await screen.findByText("Preview text")).toBeInTheDocument();
+      act(() => setVisible(false));
+      expect(screen.queryByText("Preview text")).not.toBeInTheDocument();
+      act(() => setVisible(true));
+      expect(await screen.findByText("Preview text")).toBeInTheDocument();
+      expect(download).toHaveBeenCalledTimes(1);
+    } finally {
+      view.unmount();
+      client.clear();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("loads the next page after the rows already shown", async () => {
     pagedListing = true;
     const user = userEvent.setup();
@@ -252,7 +348,10 @@ describe("Artifacts page", () => {
 
     expect(await screen.findByText("Older plan")).toBeInTheDocument();
     expect(screen.getByText("Roadmap")).toBeInTheDocument();
-    expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list", "/artifact/list?offset=2"]);
+    expect(requests("GET").map((request) => request.path)).toEqual([
+      "/artifact/list?scope=library",
+      "/artifact/list?scope=library&offset=2",
+    ]);
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
   });
 });
