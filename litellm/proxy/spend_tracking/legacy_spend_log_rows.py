@@ -141,8 +141,8 @@ def _sl_attribution_fallback(
 
 def _nested_payload_text(
     standard_logging_payload: StandardLoggingPayload | None,
-    field: Literal["hidden_params", "model_map_information"],
-    key: Literal["model_id", "model_map_key"],
+    field: Literal["hidden_params", "model_map_information", "metadata"],
+    key: Literal["model_id", "model_map_key", "user_api_key_user_id"],
 ) -> str:
     container: Final = as_str_mapping(
         standard_logging_payload.get(field) if standard_logging_payload is not None else None
@@ -836,7 +836,7 @@ def logging_payload(
                 standard_logging_metadata.get("user_api_key_hash"),
                 already_redacted=True,
                 key_alias=standard_logging_metadata.get("user_api_key_alias"),
-                user_id=standard_logging_metadata.get("user_api_key_user_id"),
+                user_id=_nested_payload_text(standard_logging_payload, "metadata", "user_api_key_user_id"),
             )
             or ""
         )

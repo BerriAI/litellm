@@ -391,8 +391,8 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     )
     _raw_key: Final = clean_metadata.get("user_api_key")
     _trusted_hash: Final = metadata.get("user_api_key_hash")
-    _key_alias: Final = metadata.get("user_api_key_alias")
-    _user_id: Final = metadata.get("user_api_key_user_id")
+    _key_alias: Final = clean_metadata["user_api_key_alias"]
+    _user_id: Final = clean_metadata["user_api_key_user_id"]
     _already_redacted: Final = (
         isinstance(_trusted_hash, str)
         and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias, user_id=_user_id)

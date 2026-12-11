@@ -405,14 +405,11 @@ pub(crate) fn build(
     let mut end_user_id = stamps::end_user_id(input, config.disable_end_user_cost_tracking);
     if payload.is_some() {
         if !truthy(&api_key) {
-            let payload_user_id = attribution.metadata("user_api_key_user_id");
             let from_payload = redact_logged_api_key(
                 attribution.metadata("user_api_key_hash"),
                 true,
                 attribution.metadata("user_api_key_alias"),
-                &text_of(payload_user_id)
-                    .filter(|_| truthy(payload_user_id))
-                    .unwrap_or_default(),
+                as_str(attribution.metadata("user_api_key_user_id")).unwrap_or_default(),
             );
             api_key = if truthy(&from_payload) {
                 from_payload

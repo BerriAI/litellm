@@ -189,6 +189,8 @@ class SpendCounterReseed:
         # or tag names that merely contain ":window:".
         if SpendCounterReseed._is_key_or_team_window_counter(counter_key):
             return None
+        if counter_key.startswith(f"spend:key:{JWT_SESSION_KEY_PREFIX}-"):
+            return None
         try:
             row: Final = await bounded_db_lookup(
                 SpendCounterReseed._counter_row(prisma_client, counter_key), name="spend_counter"
@@ -263,8 +265,6 @@ class SpendCounterReseed:
                 return await CustomerMemberRepository(prisma_client).table.find_unique(
                     where={"customer_member_id": entity_id}, include=_CUSTOMER_OVERRIDE_INCLUDE
                 )
-            if counter_key.startswith(f"spend:key:{JWT_SESSION_KEY_PREFIX}-"):
-                return None
             if counter_key.startswith("spend:key:"):
                 token: Final = counter_key[len("spend:key:") :]
                 return await VerificationTokenRepository(prisma_client).table.find_unique(where={"token": token})
