@@ -799,6 +799,42 @@ def test_identity_binding_refuses_inline_jwks_that_are_not_pinned_public_keys(ga
         assert gateway.get(f"/v1/mcp/server/{server_id}")["oauth_identity_binding"]["jwks"] == pinned["jwks"]
 
 
+@pytest.mark.parametrize("missing", ("audiences", "issuer"))
+def test_identity_binding_missing_a_field_leaves_the_submitted_keys_out_of_the_422(
+    gateway: Gateway, missing: str
+) -> None:
+    private: Final = _signing_jwk("leaked", private=True)
+    complete: Final = {"mode": "enforce", "issuer": "https://idp.invalid", "audiences": ["integration"]}
+    binding: Final = {
+        **{name: value for name, value in complete.items() if name != missing},
+        "jwks": {"keys": [private]},
+    }
+
+    created: Final = gateway.request(
+        "POST",
+        "/v1/mcp/server",
+        {
+            "server_name": "refused" + uuid.uuid4().hex[:10],
+            "url": "http://127.0.0.1:9/mcp",
+            "transport": "http",
+            "auth_type": "oauth2",
+            "oauth_identity_binding": binding,
+        },
+    )
+    updated: Final = gateway.request(
+        "PUT", "/v1/mcp/server", {"server_id": str(uuid.uuid4()), "oauth_identity_binding": binding}
+    )
+
+    for response in (created, updated):
+        assert response.status_code == 422, response.text
+        details: Final = TypeAdapter(list[dict[str, object]]).validate_python(_response_object(response)["detail"])
+        assert ["body", "oauth_identity_binding", missing] in [detail["loc"] for detail in details], response.text
+        leaked: Final = tuple(
+            member for member in ("d", "p", "q", "dp", "dq", "qi") if str(private[member]) in response.text
+        )
+        assert leaked == (), "the validation error echoed key material"
+
+
 def test_config_file_identity_binding_carries_its_inline_jwks(gateway: Gateway, tmp_path: Path) -> None:
     with mcp_peer() as peer, oauth_server() as auth:
         alias: Final = "pinned_config_" + uuid.uuid4().hex[:8]

@@ -10,13 +10,14 @@ from pydantic import (
     ConfigDict,
     Field,
     HttpUrl,
+    ModelWrapValidatorHandler,
     TypeAdapter,
     ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
 )
-from pydantic_core import InitErrorDetails
+from pydantic_core import ErrorDetails, InitErrorDetails
 from typing_extensions import Self
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -164,6 +165,12 @@ def _pinned_public_keys(jwks: object) -> tuple[Mapping[str, object], ...] | str:
     return keys
 
 
+def _without_input(error: ErrorDetails) -> InitErrorDetails:
+    if "ctx" in error:
+        return InitErrorDetails(type=error["type"], loc=error["loc"], input=None, ctx=error["ctx"])
+    return InitErrorDetails(type=error["type"], loc=error["loc"], input=None)
+
+
 class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     """Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.
 
@@ -195,10 +202,17 @@ class MCPOAuthIdentityBinding(LiteLLMBaseModel):
         )
         if not isinstance(keys, str):
             return {"keys": keys}
-        # A plain ValueError would make pydantic attach the submitted keys to the error as its input.
-        raise ValidationError.from_exception_data(
-            cls.__name__, [InitErrorDetails(type="value_error", ctx={"error": ValueError(keys)}, input=None)]
-        )
+        raise ValueError(keys)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _keep_submitted_values_out_of_errors(cls, value: object, handler: ModelWrapValidatorHandler[Self]) -> Self:
+        try:
+            return handler(value)
+        except ValidationError as error:
+            raise ValidationError.from_exception_data(
+                error.title, [_without_input(detail) for detail in error.errors()]
+            )
 
     def flow_error(self, *, per_user: bool, delegated: bool) -> str | None:
         if self.mode != "disabled" and (not per_user or delegated):

@@ -2,7 +2,7 @@ import hashlib
 import json
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from jwt.algorithms import ECAlgorithm
 from pydantic import ValidationError
 
+from litellm.proxy._types import LiteLLM_MCPServerTable
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshOwnershipProven,
     RefreshTokenPresented,
@@ -792,6 +793,48 @@ def test_identity_binding_refuses_inline_jwks_that_are_not_pinned_public_keys(po
         *_PRIVATE_PEM.decode().splitlines()[1:-1],
     )
     assert not any(value[-16:] in rendered for value in secret_values)
+
+
+@pytest.mark.parametrize(
+    ("binding", "failing_field"),
+    [
+        pytest.param({"mode": "enforce", "issuer": ISSUER}, "audiences", id="no-audiences"),
+        pytest.param({"mode": "enforce", "audiences": [AUDIENCE]}, "issuer", id="no-issuer"),
+        pytest.param({"mode": "sometimes", "issuer": ISSUER, "audiences": [AUDIENCE]}, "mode", id="unknown-mode"),
+        pytest.param(
+            {"issuer": ISSUER, "audiences": [AUDIENCE], "jwks_url": "https://idp.example.com/jwks"},
+            "jwks",
+            id="jwks-and-jwks-url",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "load",
+    [
+        pytest.param(MCPOAuthIdentityBinding.model_validate, id="binding"),
+        pytest.param(
+            lambda binding: MCPServer(
+                server_id="srv-1", name="srv-1", transport=MCPTransport.http, oauth_identity_binding=binding
+            ),
+            id="config-server",
+        ),
+        pytest.param(
+            lambda binding: LiteLLM_MCPServerTable.model_validate(
+                {"server_id": "srv-1", "transport": MCPTransport.http, "oauth_identity_binding": binding}
+            ),
+            id="stored-row",
+        ),
+    ],
+)
+def test_identity_binding_validation_errors_never_carry_the_submitted_binding(
+    binding: Mapping[str, object], failing_field: str, load: Callable[[Mapping[str, object]], object]
+) -> None:
+    with pytest.raises(ValidationError) as refused:
+        load({**binding, "jwks": {"keys": [_PRIVATE_JWK]}})
+
+    rendered: Final = f"{refused.value}{refused.value.errors()}{refused.value.json()}"
+    assert not any(_PRIVATE_JWK[member][-16:] in rendered for member in ("d", "p", "q", "dp", "dq", "qi"))
+    assert failing_field in (error["loc"][-1] for error in refused.value.errors())
 
 
 def test_identity_binding_keeps_only_the_public_keys_of_the_inline_jwks_it_was_given():
