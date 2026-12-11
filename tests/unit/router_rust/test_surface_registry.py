@@ -248,6 +248,39 @@ def test_an_application_profile_arn_deployment_skipped_for_this_environment_does
     assert _unpriced_warnings(caplog) == []
 
 
+@pytest.mark.parametrize(
+    ("param", "env_var"),
+    [
+        ("aws_access_key_id", "AWS_ACCESS_KEY_ID"),
+        ("aws_region_name", "AWS_REGION"),
+        ("aws_profile_name", "AWS_PROFILE_NAME"),
+        ("aws_session_token", "AWS_SESSION_TOKEN"),
+    ],
+)
+def test_a_blank_aws_reference_keeps_the_id_a_blank_value_gets(
+    monkeypatch: pytest.MonkeyPatch, param: str, env_var: str
+):
+    monkeypatch.setenv(env_var, "")
+
+    def deployment_id(value: str) -> str:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "claude",
+                    "litellm_params": {
+                        "model": "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
+                        "aws_secret_access_key": "secret",
+                        param: value,
+                    },
+                }
+            ]
+        )
+        (deployment,) = router.registry().deployments("claude")
+        return deployment["model_info"]["id"]
+
+    assert deployment_id(f"os.environ/{env_var}") == deployment_id("")
+
+
 def test_adding_an_application_profile_arn_without_base_model_warns_once_per_deployment(
     caplog: pytest.LogCaptureFixture,
 ):

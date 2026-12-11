@@ -14,15 +14,16 @@ from fastapi.testclient import TestClient
 
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Final, Optional
 from unittest.mock import MagicMock, Mock, patch
 
-from botocore.awsrequest import AWSPreparedRequest, AWSRequest
+from botocore.awsrequest import AWSPreparedRequest, AWSRequest, AWSResponse
 from botocore.auth import SigV4Auth
 from botocore.credentials import Credentials
-from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.exceptions import ClientError, NoCredentialsError, ParamValidationError
 
 import litellm
 from litellm.llms.bedrock.base_aws_llm import (
@@ -112,6 +113,110 @@ def test_ambient_env_credentials_use_iam_cache_across_instances():
             base_a.get_credentials()
             base_b.get_credentials()
             mock_env.assert_called_once()
+
+
+def _blank_aws_env_with_shared_credentials_file(tmp_path: Path) -> Dict[str, str]:
+    credentials_file: Final = tmp_path / "credentials"
+    credentials_file.write_text(
+        "[default]\naws_access_key_id = AKIASHAREDFILE\naws_secret_access_key = shared-secret\n"
+    )
+    return {
+        **_os_environ_without_aws_keys(),
+        "AWS_ACCESS_KEY_ID": "",
+        "AWS_SECRET_ACCESS_KEY": "",
+        "AWS_SESSION_TOKEN": "",
+        "AWS_PROFILE_NAME": "",
+        "AWS_ROLE_NAME": "",
+        "AWS_SHARED_CREDENTIALS_FILE": str(credentials_file),
+        "AWS_CONFIG_FILE": str(tmp_path / "config"),
+        "AWS_EC2_METADATA_DISABLED": "true",
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _RawBody:
+    body: bytes
+
+    def stream(self, **_: object):
+        yield self.body
+
+
+def _assume_role_answer_naming_its_signer(request: AWSPreparedRequest, **_: object) -> AWSResponse:
+    match_: Final = re.search(r"Credential=([^/]*)/", str(request.headers["Authorization"]))
+    signer: Final = match_.group(1) if match_ else ""
+    body: Final = f"""<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleResult>
+    <Credentials>
+      <AccessKeyId>signed-by-{signer}</AccessKeyId>
+      <SecretAccessKey>assumed-secret</SecretAccessKey>
+      <SessionToken>assumed-token</SessionToken>
+      <Expiration>2099-01-01T00:00:00Z</Expiration>
+    </Credentials>
+  </AssumeRoleResult>
+</AssumeRoleResponse>"""
+    return AWSResponse(request.url, 200, {}, _RawBody(body.encode()))
+
+
+def test_blank_aws_env_vars_fall_through_to_the_credential_chain(tmp_path: Path):
+    with (
+        patch.dict(os.environ, _blank_aws_env_with_shared_credentials_file(tmp_path), clear=True),
+        patch.object(boto3, "DEFAULT_SESSION", None),
+    ):
+        boto3.setup_default_session()
+        boto3.DEFAULT_SESSION.events.register("before-send.sts", _assume_role_answer_naming_its_signer)
+        credentials: Final = BaseAWSLLM().get_credentials(aws_region_name="us-west-2")
+
+    assert credentials.get_frozen_credentials()[:2] == ("AKIASHAREDFILE", "shared-secret")
+
+
+def test_assume_role_with_blank_aws_credential_env_vars_signs_sts_with_the_credential_chain(tmp_path: Path):
+    with (
+        patch.dict(os.environ, _blank_aws_env_with_shared_credentials_file(tmp_path), clear=True),
+        patch.object(boto3, "DEFAULT_SESSION", None),
+    ):
+        boto3.setup_default_session()
+        boto3.DEFAULT_SESSION.events.register("before-send.sts", _assume_role_answer_naming_its_signer)
+        credentials: Final = BaseAWSLLM().get_credentials(
+            aws_role_name="arn:aws:iam::123456789012:role/bedrock-caller",
+            aws_session_name="litellm",
+            aws_region_name="us-west-2",
+        )
+
+    assert credentials.access_key == "signed-by-AKIASHAREDFILE"
+
+
+def test_blank_session_name_never_moves_web_identity_onto_the_proxy_credentials(tmp_path: Path):
+    environment: Final = {
+        **_blank_aws_env_with_shared_credentials_file(tmp_path),
+        "UNIT_WEB_IDENTITY_TOKEN": "oidc-token",
+        "AWS_WEB_IDENTITY_TOKEN": "oidc/env/UNIT_WEB_IDENTITY_TOKEN",
+        "AWS_ROLE_NAME": "arn:aws:iam::123456789012:role/bedrock-caller",
+        "AWS_SESSION_NAME": "",
+    }
+    with (
+        patch.dict(os.environ, environment, clear=True),
+        patch.object(boto3, "DEFAULT_SESSION", None),
+    ):
+        boto3.setup_default_session()
+        boto3.DEFAULT_SESSION.events.register("before-send.sts", _assume_role_answer_naming_its_signer)
+        with pytest.raises(ParamValidationError):
+            BaseAWSLLM().get_credentials(aws_region_name="us-west-2")
+
+
+@pytest.mark.parametrize(("region_name_env", "region_env"), [("", "eu-central-1"), ("eu-central-1", "")])
+@pytest.mark.parametrize(
+    "resolve_region",
+    [
+        lambda: BaseAWSLLM().get_aws_region_name({}, "anthropic.claude-sonnet-4-5"),
+        lambda: BaseAWSLLM().get_aws_region_name_for_non_llm_api_calls(),
+    ],
+    ids=["llm_call", "non_llm_call"],
+)
+def test_blank_region_env_var_falls_back_to_the_other(
+    region_name_env: str, region_env: str, resolve_region: Callable[[], str]
+):
+    with patch.dict(os.environ, {"AWS_REGION_NAME": region_name_env, "AWS_REGION": region_env}):
+        assert resolve_region() == "eu-central-1"
 
 
 def test_static_access_key_path_boto3_session_constructed_once_when_cached():
