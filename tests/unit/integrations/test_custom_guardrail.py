@@ -1948,6 +1948,97 @@ class TestEventTypeLogging:
         assert [entry["guardrail_status"] for entry in logged] == ["guardrail_intervened"]
 
     @pytest.mark.asyncio
+    async def test_call_handing_positional_arguments_to_the_parent_is_still_logged(self):
+        class ParentGuardrail(CustomGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return inputs
+
+        class ChildGuardrail(ParentGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return await super().apply_guardrail(inputs, request_data, input_type)
+
+        request_data = {"metadata": {}}
+        await ChildGuardrail(guardrail_name="child").apply_guardrail(
+            inputs={"texts": ["x"]}, request_data=request_data, input_type="request"
+        )
+
+        logged = request_data["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_status"] for entry in logged] == ["success"]
+
+    @pytest.mark.asyncio
+    async def test_text_masked_after_the_parent_passed_is_still_logged(self):
+        class ParentGuardrail(CustomGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return inputs
+
+        class ChildGuardrail(ParentGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                await super().apply_guardrail(
+                    inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
+                )
+                return {"texts": ["[REDACTED]"]}
+
+        request_data = {"metadata": {}}
+        await ChildGuardrail(guardrail_name="child").apply_guardrail(
+            inputs={"texts": ["secret"]}, request_data=request_data, input_type="request"
+        )
+
+        logged = request_data["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_response"] for entry in logged][-1] == "mask"
+
+    @pytest.mark.asyncio
+    async def test_own_block_is_logged_when_the_parent_is_called_while_handling_it(self):
+        class ParentGuardrail(CustomGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return inputs
+
+        class ChildGuardrail(ParentGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                try:
+                    raise GuardrailRaisedException(guardrail_name="child", message="blocked by child")
+                except GuardrailRaisedException:
+                    await super().apply_guardrail(
+                        inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
+                    )
+                    raise
+
+        request_data = {"metadata": {}}
+        with pytest.raises(GuardrailRaisedException, match="blocked by child"):
+            await ChildGuardrail(guardrail_name="child").apply_guardrail(
+                inputs={"texts": ["x"]}, request_data=request_data, input_type="request"
+            )
+
+        logged = request_data["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_status"] for entry in logged] == ["success", "guardrail_intervened"]
+
+    @pytest.mark.asyncio
+    async def test_block_raised_because_the_parent_errored_is_still_logged(self):
+        class ParentGuardrail(CustomGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                raise RuntimeError("scanner unreachable")
+
+        class ChildGuardrail(ParentGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                try:
+                    return await super().apply_guardrail(
+                        inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
+                    )
+                except RuntimeError as e:
+                    raise GuardrailRaisedException(guardrail_name="child", message="failing closed") from e
+
+        request_data = {"metadata": {}}
+        with pytest.raises(GuardrailRaisedException, match="failing closed"):
+            await ChildGuardrail(guardrail_name="child").apply_guardrail(
+                inputs={"texts": ["x"]}, request_data=request_data, input_type="request"
+            )
+
+        logged = request_data["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_status"] for entry in logged] == [
+            "guardrail_failed_to_respond",
+            "guardrail_intervened",
+        ]
+
+    @pytest.mark.asyncio
     async def test_positional_call_handing_keywords_to_the_parent_is_logged_once(self):
         class ParentGuardrail(CustomGuardrail):
             async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
@@ -1987,7 +2078,7 @@ class TestEventTypeLogging:
         assert [entry["guardrail_status"] for entry in logged] == ["success"]
 
     @pytest.mark.asyncio
-    async def test_every_parent_call_in_one_run_is_logged(self):
+    async def test_run_that_calls_the_parent_once_per_text_keeps_every_entry(self):
         class ParentGuardrail(CustomGuardrail):
             async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
                 return inputs
@@ -2006,7 +2097,7 @@ class TestEventTypeLogging:
         )
 
         logged = request_data["metadata"]["standard_logging_guardrail_information"]
-        assert [entry["guardrail_status"] for entry in logged] == ["success", "success", "success"]
+        assert [entry["guardrail_status"] for entry in logged] == ["success", "success", "success", "success"]
 
     def test_sync_logged_method_calling_the_parent_one_is_logged_once(self):
         class ParentGuardrail(CustomGuardrail):
