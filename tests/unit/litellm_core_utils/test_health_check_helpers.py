@@ -2432,6 +2432,50 @@ async def test_embedding_mode_wildcard_health_check_that_fails_on_every_served_m
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_embedding_wildcard_whose_served_models_do_not_exist_on_the_account_is_health_checked_with_a_chat_model(
+    respx_mock: respx.MockRouter,
+) -> None:
+    embeddings_route: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(side_effect=_model_not_found)
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert "error" not in response, response
+    assert tuple(_sent_models(embeddings_route)) == _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS
+    assert _sent_models(chat_route) == ["gpt-fixture-nano"]
+
+
+def _bad_request_after_the_first_model(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["model"] == _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS[0]:
+        return _model_not_found(request)
+    return httpx.Response(
+        400, json={"error": {"message": "fixture dimensions are invalid", "type": "invalid_request_error"}}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_embedding_wildcard_with_an_existing_model_that_rejects_the_request_reports_the_embedding_error(
+    respx_mock: respx.MockRouter,
+) -> None:
+    embeddings_route: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(
+        side_effect=_bad_request_after_the_first_model
+    )
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert f"{_ALL_OPENAI_FIXTURE_EMBEDDING_MODELS[0]} does not exist" in response["error"], response
+    assert tuple(_sent_models(embeddings_route)) == _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS
+    assert not chat_route.called
+
+
+@pytest.mark.asyncio
 async def test_failing_embedding_wildcard_health_check_tries_a_bounded_number_of_models_and_reports_the_first_models_error_and_request(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:

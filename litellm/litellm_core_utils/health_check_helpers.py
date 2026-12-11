@@ -256,7 +256,7 @@ def _optional_text(value: object) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class _WalkError:
-    error: Exception
+    errors: tuple[Exception, ...]
 
 
 async def _answer_or_walk_error(probe: Callable[[], Awaitable[object]]) -> object:
@@ -265,21 +265,25 @@ async def _answer_or_walk_error(probe: Callable[[], Awaitable[object]]) -> objec
     try:
         return await probe()
     except (BadRequestError, NotFoundError, PermissionDeniedError) as error:
-        return _WalkError(error)
+        return _WalkError((error,))
 
 
 async def _first_answer(probes: Sequence[Callable[[], Awaitable[object]]], litellm_logging_obj: "Logging") -> object:
     answer: Final = await _answer_or_walk_error(probes[0])
-    if not isinstance(answer, _WalkError):
+    if not isinstance(answer, _WalkError) or len(probes) == 1:
         return answer
-    if len(probes) == 1:
-        raise answer.error
     raw_request: Final[object] = litellm_logging_obj.model_call_details.get("raw_request_typed_dict")
     later_answer: Final = await _answer_or_walk_error(lambda: _first_answer(probes[1:], litellm_logging_obj))
     if not isinstance(later_answer, _WalkError):
         return later_answer
     litellm_logging_obj.model_call_details.update({"raw_request_typed_dict": raw_request})
-    raise answer.error
+    return _WalkError((*answer.errors, *later_answer.errors))
+
+
+def _no_walked_model_exists(walk_error: _WalkError) -> bool:
+    from litellm.exceptions import NotFoundError
+
+    return all(isinstance(error, NotFoundError) for error in walk_error.errors)
 
 
 class HealthCheckHelpers:
@@ -315,7 +319,15 @@ class HealthCheckHelpers:
                 missing_models="chat" if handler_mode in _WILDCARD_CHAT_PROBED_MODES else f"{handler_mode} or chat",
             )
             return {}
-        return health_check_response(await _first_answer(mode_probes, litellm_logging_obj))
+        answer: Final = await _first_answer(mode_probes, litellm_logging_obj)
+        if not isinstance(answer, _WalkError):
+            return health_check_response(answer)
+        if not _no_walked_model_exists(answer) or not wildcard_health_check_models(model, custom_llm_provider):
+            raise answer.errors[0]
+        await HealthCheckHelpers._ahealth_check_wildcard_chat_models(
+            model, custom_llm_provider, model_params, litellm_logging_obj, missing_models=f"{handler_mode} or chat"
+        )
+        return {}
 
     @staticmethod
     async def _ahealth_check_wildcard_chat_models(
