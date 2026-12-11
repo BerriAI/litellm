@@ -1,9 +1,11 @@
 #### Analytics Endpoints #####
 import os
+import re
 from typing import Final
 
 from fastapi import APIRouter, Request, Response
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy.auth.user_api_key_auth import has_iap_jwt
 from litellm.proxy.common_utils.claude_code_marketplace_auth import marketplace_auth_required
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
@@ -15,6 +17,22 @@ from litellm.types.proxy.discovery_endpoints.ui_discovery_endpoints import (
 router: Final = APIRouter()
 
 SSO_FALLBACK_COOKIE: Final = "litellm_sso_fallback"
+
+DEFAULT_UI_CURRENCY: Final = "USD"
+
+
+def _ui_currency() -> str:
+    raw: Final = os.getenv("LITELLM_UI_CURRENCY", "").strip()
+    if not raw:
+        return DEFAULT_UI_CURRENCY
+    if re.fullmatch("[A-Za-z]{3}", raw):
+        return raw.upper()
+    verbose_proxy_logger.warning(
+        "LITELLM_UI_CURRENCY=%r is not a 3-letter ISO 4217 code, the Admin UI shows %s instead",
+        raw,
+        DEFAULT_UI_CURRENCY,
+    )
+    return DEFAULT_UI_CURRENCY
 
 
 @router.get("/.well-known/litellm-ui-config", response_model=UiDiscoveryEndpoints)
@@ -61,5 +79,6 @@ async def get_ui_config(request: Request, response: Response) -> UiDiscoveryEndp
         workers=proxy_config.worker_registry if is_control_plane else [],
         mcp_stdio_enabled=is_mcp_stdio_enabled(),
         use_si_terminology=use_si_terminology,
+        currency=_ui_currency(),
         claude_code_marketplace_auth_required=marketplace_auth_required(),
     )

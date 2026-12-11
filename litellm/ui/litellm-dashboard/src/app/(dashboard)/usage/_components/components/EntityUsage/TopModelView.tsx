@@ -1,3 +1,4 @@
+import { currencySymbol } from "@/i18n/formats";
 import { BarChart } from "@/components/shared/charts";
 import { DataTable } from "@/components/shared/DataTable";
 import { MoneyCell } from "@/components/shared/table_cells";
@@ -115,7 +116,7 @@ export default function TopModelView({ topModels, topModelsLimit, setTopModelsLi
             categories={["spend"]}
             categoryLabels={{ spend: t("activityMetrics.series.spend") }}
             colors={[BAR_COLOR]}
-            valueFormatter={(value) => `$${formatNumberWithCommas(value, 2)}`}
+            valueFormatter={(value) => `${currencySymbol()}${formatNumberWithCommas(value, 2)}`}
             layout="vertical"
             yAxisWidth={200}
             tickGap={5}

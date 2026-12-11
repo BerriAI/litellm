@@ -1,3 +1,4 @@
+import { currencySymbol } from "@/i18n/formats";
 import { displayTimestamp } from "@/i18n/displayDate";
 import { useTerminology } from "@/contexts/TerminologyContext";
 import { Page } from "@/components/shared/Page";
@@ -373,7 +374,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
   };
 
   const formatCost = (cost: number) => {
-    return `$${(cost * 1_000_000).toFixed(2)}`;
+    return `${currencySymbol()}${(cost * 1_000_000).toFixed(2)}`;
   };
 
   const handleMakePublicSuccess = () => {
