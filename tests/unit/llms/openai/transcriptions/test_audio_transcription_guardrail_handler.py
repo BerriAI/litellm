@@ -1149,30 +1149,60 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("sentences", "spoken", "name", "expected"),
+        ("sentences", "spoken", "name", "mask", "expected"),
         [
             (
                 ("你好我是王晓明", "请回电话谢谢"),
                 ("你好", "我是", "王晓明", "请", "回电话", "谢谢"),
                 "王晓明",
+                "[PERSON]",
                 ["你好", "我是", "[PERSON]", "请", "回电话", "谢谢"],
             ),
             (
                 ("もしもし田中です", "明日また電話します"),
                 ("もしもし", "田中", "です", "明日", "また", "電話", "します"),
                 "田中",
+                "[PERSON]",
                 ["もしもし", "[PERSON]", "です", "明日", "また", "電話", "します"],
+            ),
+            (
+                ("我们收到你的申请了。", "王晓明会给你回电话。"),
+                ("我们", "收到", "你的", "申请", "了。", "王晓明", "会", "给你", "回电话。"),
+                "王晓明",
+                "[PERSON]",
+                ["我们", "收到", "你的", "申请", "了。", "[PERSON]", "会", "给你", "回电话。"],
+            ),
+            (
+                ("お電話ありがとうございました。", "田中から折り返します。"),
+                ("お電話", "ありがとう", "ございました。", "田中", "から", "折り返します。"),
+                "田中",
+                "[PERSON]",
+                ["お電話", "ありがとう", "ございました。", "[PERSON]", "から", "折り返します。"],
+            ),
+            (
+                ("你好我是王晓明", "请回电话谢谢"),
+                ("你好", "我是", "王晓明", "请", "回电话", "谢谢"),
+                "王晓明",
+                "[人名]",
+                ["你好", "我是", "[人名]", "请", "回电话", "谢谢"],
+            ),
+            (
+                ("我们收到你的申请了.", "王晓明会给你回电话."),
+                ("我们", "收到", "你的", "申请", "了.", "王晓明", "会", "给你", "回电话."),
+                "王晓明",
+                "[PERSON]",
+                ["我们", "收到", "你的", "申请", "了.", "[PERSON]", "会", "给你", "回电话."],
             ),
         ],
     )
     async def test_unspaced_chinese_and_japanese_keep_the_unmasked_words_when_the_guardrail_returns_one_text(
-        self, sentences: tuple[str, ...], spoken: tuple[str, ...], name: str, expected: list[str]
+        self, sentences: tuple[str, ...], spoken: tuple[str, ...], name: str, mask: str, expected: list[str]
     ):
         class FirstTextOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
                 self, inputs: dict, request_data: dict, input_type: str, **kwargs
             ) -> dict:
-                return {"texts": [inputs["texts"][0].replace(name, "[PERSON]")]}
+                return {"texts": [inputs["texts"][0].replace(name, mask)]}
 
         response = TranscriptionResponse(
             text="".join(sentences),
@@ -1188,9 +1218,31 @@ class TestPIIMaskingScenario:
         )
 
         assert [segment["text"] for segment in result.segments] == [
-            text.replace(name, "[PERSON]") for text in sentences
+            text.replace(name, mask) for text in sentences
         ]
         assert [word["word"] for word in result.words] == expected
+
+    @pytest.mark.asyncio
+    async def test_a_long_transcript_survives_a_one_text_guardrail_that_drops_every_space(self):
+        spoken = tuple("Dana" if index == 1990 else f"word{index % 7}" for index in range(2000))
+
+        class FirstTextOnlySquash(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [inputs["texts"][0].replace("Dana", "[PERSON]").replace(" ", "")]}
+
+        response = TranscriptionResponse(
+            text=" ".join(spoken),
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlySquash(guardrail_name="first_text_squash")
+        )
+
+        assert result.text == "".join(spoken).replace("Dana", "[PERSON]")
+        assert "Dana" not in result.model_dump_json()
 
     @pytest.mark.asyncio
     async def test_a_long_chinese_transcript_keeps_its_words_when_the_guardrail_returns_one_text(self):

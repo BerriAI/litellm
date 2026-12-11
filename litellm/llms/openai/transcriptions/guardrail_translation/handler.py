@@ -12,7 +12,7 @@ from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from difflib import SequenceMatcher
-from itertools import accumulate, chain, groupby
+from itertools import accumulate, chain, groupby, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -34,9 +34,10 @@ _TRANSCRIPT_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _LINE_SEPARATOR: Final = "\n"
 _ENTRY_TEXT_KEYS: Final = (("segments", "text", _LINE_SEPARATOR), ("words", "word", " "))
 _SENTENCE_ENDS: Final = ".,;:!?"
-_UNSPACED_SCRIPTS: Final = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_UNSPACED_SCRIPTS: Final = "\u3001-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
 _ANCHOR_WIDTHS: Final = (1, 2, 4, 8, 16, 32)
 _TOKEN: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]|[^\\s{_UNSPACED_SCRIPTS}]+")
+_UNSPACED: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]")
 
 
 def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
@@ -65,8 +66,26 @@ def _common_prefix_length(originals: tuple[str, ...], guardrailed: tuple[str, ..
     )
 
 
+def _joined(tokens: tuple[str, ...]) -> str:
+    gaps: Final = tuple(
+        "" if _UNSPACED.match(left[-1:]) or _UNSPACED.match(right) else " " for left, right in pairwise(tokens)
+    )
+    return "".join(chain.from_iterable(zip(tokens, (*gaps, ""))))
+
+
 def _merged_into_first(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(" ".join(guardrailed) if index == 0 else "" for index in range(len(originals)))
+    return tuple(_joined(guardrailed) if index == 0 else "" for index in range(len(originals)))
+
+
+def _unanchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
+    match originals, guardrailed:
+        case (first, _, *_), (glued, *_) if depth < DEFAULT_MAX_RECURSE_DEPTH and glued.startswith(first):
+            return (
+                first,
+                *_aligned_texts(originals[1:], (glued.removeprefix(first), *guardrailed[1:]), depth + 1),
+            )
+        case _:
+            return _merged_into_first(originals, guardrailed)
 
 
 def _runs(tokens: tuple[str, ...], width: int) -> tuple[tuple[str, ...], ...]:
@@ -112,7 +131,7 @@ def _anchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], de
         else None
     )
     if anchor is None:
-        return guardrailed if same_length else _merged_into_first(originals, guardrailed)
+        return guardrailed if same_length else _unanchored_texts(originals, guardrailed, depth)
     original_index, guardrailed_index, width = anchor
     return (
         *_aligned_texts(originals[:original_index], guardrailed[:guardrailed_index], depth + 1),
@@ -217,7 +236,7 @@ def _resplit_span(
     owners: Final = tuple(_first_overlapping(copy_spans, copy_ends, *span) for span in changed_spans)
     owned: Final = MappingProxyType(
         {
-            owner: " ".join(filter(None, (change for _, (_, change) in group)))
+            owner: _joined(tuple(filter(None, (change for _, (_, change) in group))))
             for owner, group in groupby(zip(owners, changed), key=lambda pair: pair[0])
         }
     )
