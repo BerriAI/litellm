@@ -13993,7 +13993,7 @@ def test_environment_built_coordination_redis_leaves_a_refreshed_password_to_the
             spend_cache=DualCache(), config_cache=types.SimpleNamespace(redis_cache=None)
         ),
     ):
-        usage_cache = proxy_server_module._build_redis_usage_cache_from_environment()
+        usage_cache: Final = proxy_server_module._build_redis_usage_cache_from_environment()
 
     assert {key: usage_cache.init_kwargs.get(key) for key in expected} == expected
 
@@ -14062,14 +14062,14 @@ def test_cache_params_keep_a_refreshed_password_as_a_reference_only_for_the_redi
     password must still be resolved at startup."""
     monkeypatch.setenv("CACHE_REDIS_PASSWORD", "read-at-startup")
     monkeypatch.setenv("CACHE_REDIS_HOST", "resolved-host")
-    cache_params = {
+    cache_params: Final = {
         **({} if cache_type is None else {"type": cache_type}),
         "host": "os.environ/CACHE_REDIS_HOST",
         "password": "os.environ/CACHE_REDIS_PASSWORD",
         "password_refresh": True,
     }
 
-    resolved = proxy_server_module._resolved_cache_params(cache_params)
+    resolved: Final = proxy_server_module._resolved_cache_params(cache_params)
 
     assert (resolved["host"], resolved["password"]) == ("resolved-host", expected_password)
 
@@ -14129,9 +14129,9 @@ def test_config_load_keeps_only_a_refreshed_redis_password_as_its_reference(
     monkeypatch.setenv("CACHE_TYPE", "redis")
     monkeypatch.setenv("MODEL_KEY", "resolved-key")
     monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
-    raw = _redis_blocks_config(cache_params, coordination_redis)
+    raw: Final = _redis_blocks_config(cache_params, coordination_redis)
 
-    config = proxy_server_module.keeping_refreshed_redis_passwords(
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(
         resolved=proxy_server_module.ProxyConfig()._check_for_os_environ_vars(config=raw), raw=raw
     )
 
@@ -14155,15 +14155,15 @@ def test_config_load_honors_a_refresh_switch_set_in_the_config_environment_varia
 ) -> None:
     """`environment_variables` reaches the process environment only after config load has resolved the Redis
     passwords, so the switch has to be read from the config itself at that point."""
-    block = {"password": "os.environ/CACHE_REDIS_PASSWORD", **block_setting}
-    raw = {**_redis_blocks_config(block, block), "environment_variables": {"REDIS_PASSWORD_REFRESH": "true"}}
-    resolved_block = {**block, "password": "read-at-startup"}
-    resolved = {
+    block: Final = {"password": "os.environ/CACHE_REDIS_PASSWORD", **block_setting}
+    raw: Final = {**_redis_blocks_config(block, block), "environment_variables": {"REDIS_PASSWORD_REFRESH": "true"}}
+    resolved_block: Final = {**block, "password": "read-at-startup"}
+    resolved: Final = {
         **_redis_blocks_config(resolved_block, resolved_block),
         "environment_variables": raw["environment_variables"],
     }
 
-    config = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
 
     assert (
         config["litellm_settings"]["cache_params"]["password"],
@@ -14184,15 +14184,15 @@ def test_config_load_honors_a_refresh_switch_set_in_the_config_environment_varia
 def test_config_load_keeps_a_refreshed_router_redis_password_as_its_reference(
     router_settings: dict[str, object], environment_variables: dict[str, str], expected: str
 ) -> None:
-    raw_router = {
+    raw_router: Final = {
         "redis_host": "router-redis",
         "redis_port": 6379,
         "redis_password": "os.environ/ROUTER_REDIS_PASSWORD",
     }
-    raw = {"router_settings": {**raw_router, **router_settings}, "environment_variables": environment_variables}
-    resolved = {**raw, "router_settings": {**raw["router_settings"], "redis_password": "read-at-startup"}}
+    raw: Final = {"router_settings": {**raw_router, **router_settings}, "environment_variables": environment_variables}
+    resolved: Final = {**raw, "router_settings": {**raw["router_settings"], "redis_password": "read-at-startup"}}
 
-    config = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
 
     assert config["router_settings"]["redis_password"] == expected
     assert config["router_settings"]["redis_host"] == "router-redis"
@@ -14202,13 +14202,13 @@ def test_config_load_keeps_a_refreshed_router_redis_password_as_its_reference(
 def test_config_load_keeps_a_refreshed_reference_inside_router_cache_kwargs(key: str) -> None:
     """The router lets `cache_kwargs` override its `redis_*` settings, so a reference there is the one the Redis
     client connects with."""
-    raw_cache_kwargs = {"password_refresh": True, key: "os.environ/ROUTER_CACHE_SECRET"}
-    raw = {"router_settings": {"redis_host": "router-redis", "cache_kwargs": raw_cache_kwargs}}
-    resolved = {
+    raw_cache_kwargs: Final = {"password_refresh": True, key: "os.environ/ROUTER_CACHE_SECRET"}
+    raw: Final = {"router_settings": {"redis_host": "router-redis", "cache_kwargs": raw_cache_kwargs}}
+    resolved: Final = {
         "router_settings": {"redis_host": "router-redis", "cache_kwargs": {**raw_cache_kwargs, key: "read-at-startup"}}
     }
 
-    config = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
 
     assert config["router_settings"] == raw["router_settings"]
 
@@ -14223,14 +14223,14 @@ def test_config_load_keeps_a_refreshed_reference_inside_router_cache_kwargs(key:
 def test_config_load_keeps_a_refreshed_redis_url_as_its_reference_when_it_holds_the_password(
     password: dict[str, str],
 ) -> None:
-    block = {"type": "redis", "url": "os.environ/CACHE_REDIS_URL", "password_refresh": True, **password}
-    raw = _redis_blocks_config(block, {"url": "os.environ/CACHE_REDIS_URL", "password": "os.environ/OTHER"})
-    resolved = _redis_blocks_config(
+    block: Final = {"type": "redis", "url": "os.environ/CACHE_REDIS_URL", "password_refresh": True, **password}
+    raw: Final = _redis_blocks_config(block, {"url": "os.environ/CACHE_REDIS_URL", "password": "os.environ/OTHER"})
+    resolved: Final = _redis_blocks_config(
         {**block, **{key: "resolved" for key in password}, "url": "resolved-url"},
         {"url": "resolved-url", "password": "resolved"},
     )
 
-    config = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
 
     assert config["litellm_settings"]["cache_params"] == {**block, **{key: "resolved" for key in password}} | {
         key: block[key] for key in ("url", *password)
@@ -14242,8 +14242,8 @@ def test_config_load_says_once_that_a_semantic_cache_password_is_not_refreshed(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     proxy_server_module._warn_password_refresh_unsupported.cache_clear()
-    block = {"type": "redis-semantic", "password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True}
-    raw = _redis_blocks_config(block, {})
+    block: Final = {"type": "redis-semantic", "password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True}
+    raw: Final = _redis_blocks_config(block, {})
 
     with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
         for _ in range(2):
@@ -14258,8 +14258,8 @@ def test_config_load_says_once_that_a_semantic_cache_password_is_not_refreshed(
 def test_config_load_leaves_a_config_with_non_string_keys_as_it_resolved() -> None:
     """YAML reads a bare `on` or `1` key as a bool or an int. Such a config has no Redis block to refresh by
     name, and it must load the way it did before the refresh existed."""
-    resolved = {"litellm_settings": {True: "kept", "cache_params": {"password": "read-at-startup"}}, 1: "kept"}
-    raw = {
+    resolved: Final = {"litellm_settings": {True: "kept", "cache_params": {"password": "read-at-startup"}}, 1: "kept"}
+    raw: Final = {
         "litellm_settings": {
             True: "kept",
             "cache_params": {"password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True},
