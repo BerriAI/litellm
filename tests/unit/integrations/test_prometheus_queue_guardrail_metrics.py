@@ -587,7 +587,7 @@ class TestPrometheusGuardrailMetrics:
         prometheus_logger.record_guardrail_action_metrics(
             guardrail_name="secret-redaction",
             action="masked",
-            patterns=("aws_access_key", "github_token"),
+            patterns=("github_token", "aws_access_key"),
             team_alias="platform-eng",
             api_key_alias="prod-key",
             hook_type="pre_call",
@@ -614,9 +614,33 @@ class TestPrometheusGuardrailMetrics:
         )
         assert total_across_patterns == 1.0
 
-        monkeypatch.setattr(litellm, "prometheus_guardrail_action_include_labels", ["not_a_label"])
-        with pytest.raises(ValueError, match="Invalid prometheus_guardrail_action_include_labels"):
-            PrometheusLogger()
+    def test_record_guardrail_action_metrics_ignores_invalid_include_labels(self, monkeypatch):
+        """Invalid opt-in labels warn and are dropped instead of breaking PrometheusLogger initialization."""
+        import litellm
+
+        monkeypatch.setattr(litellm, "prometheus_guardrail_action_include_labels", ["not_a_label", "pattern_name"])
+        fallback_logger = PrometheusLogger()
+        assert fallback_logger._guardrail_action_labelnames == (
+            "guardrail_name",
+            "action",
+            "pattern_name",
+            "team_alias",
+            "hook_type",
+        )
+
+    def test_record_guardrail_action_metrics_accepts_bare_string_include_label(self, monkeypatch):
+        """A bare string opt-in label is coerced to a single label rather than iterated as characters."""
+        import litellm
+
+        monkeypatch.setattr(litellm, "prometheus_guardrail_action_include_labels", "api_key_alias")
+        string_logger = PrometheusLogger()
+        assert string_logger._guardrail_action_labelnames == (
+            "guardrail_name",
+            "action",
+            "team_alias",
+            "api_key_alias",
+            "hook_type",
+        )
 
     def test_record_guardrail_action_metrics_respects_exclude_labels(self, monkeypatch):
         """Test prometheus_exclude_labels drops configured labels from litellm_guardrail_actions_total."""

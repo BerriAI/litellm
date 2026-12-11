@@ -4253,13 +4253,17 @@ class PrometheusLogger(CustomLogger):
         import litellm
 
         raw: Final = litellm.prometheus_guardrail_action_include_labels
-        opt_in: Final = frozenset(raw) if raw else frozenset[str]()
-        invalid: Final = sorted(opt_in - cls._GUARDRAIL_ACTION_OPT_IN_LABELS)
+        items: Final = (raw,) if isinstance(raw, str) else raw
+        requested: Final = frozenset(items) if items else frozenset[str]()
+        invalid: Final = sorted(requested - cls._GUARDRAIL_ACTION_OPT_IN_LABELS)
         if invalid:
             allowed: Final = sorted(cls._GUARDRAIL_ACTION_OPT_IN_LABELS)
-            raise ValueError(
-                f"Invalid prometheus_guardrail_action_include_labels: {invalid}. Allowed opt-in labels: {allowed}"
+            verbose_logger.warning(
+                "Ignoring invalid prometheus_guardrail_action_include_labels: %s. Allowed opt-in labels: %s",
+                invalid,
+                allowed,
             )
+        opt_in: Final = requested & cls._GUARDRAIL_ACTION_OPT_IN_LABELS
         return tuple(
             label
             for label in (
@@ -4292,7 +4296,7 @@ class PrometheusLogger(CustomLogger):
     ) -> None:
         include_api_key: Final = "api_key_alias" in self._guardrail_action_labelnames
         pattern_label: Final = (
-            ",".join(dict.fromkeys(p for p in patterns if p)) if self.guardrail_action_pattern_enabled else ""
+            ",".join(sorted({p for p in patterns if p})) if self.guardrail_action_pattern_enabled else ""
         )
         try:
             candidate_labels: Final[Mapping[str, str]] = {

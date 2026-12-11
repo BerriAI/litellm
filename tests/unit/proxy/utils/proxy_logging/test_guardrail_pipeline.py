@@ -5635,12 +5635,17 @@ async def test_post_mcp_tool_call_skips_metrics_for_idle_unmatched_and_cancelled
         event_hook=GuardrailEventHooks.post_mcp_call,
         default_on=False,
     )
+    pre_mcp_only_cb: Final = UnmatchedMcpHookGuardrail(
+        guardrail_name="pre-mcp-only-gr",
+        event_hook=GuardrailEventHooks.pre_mcp_call,
+        default_on=True,
+    )
     cancelled_cb: Final = CancelledMcpHookGuardrail(
         guardrail_name="cancelled-mcp-gr",
         event_hook=GuardrailEventHooks.post_mcp_call,
         default_on=True,
     )
-    monkeypatch.setattr(litellm, "callbacks", [prom_logger, idle_cb, unmatched_cb, cancelled_cb])
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, idle_cb, unmatched_cb, pre_mcp_only_cb, cancelled_cb])
 
     now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
     logging_obj: Final = Logging(
@@ -5666,10 +5671,11 @@ async def test_post_mcp_tool_call_skips_metrics_for_idle_unmatched_and_cancelled
 
     await logging_obj._post_mcp_tool_call_one(_mcp_run(), idle_cb)
     await logging_obj._post_mcp_tool_call_one(_mcp_run(), unmatched_cb)
+    await logging_obj._post_mcp_tool_call_one(_mcp_run(), pre_mcp_only_cb)
     with pytest.raises(asyncio.CancelledError):
         await logging_obj._post_mcp_tool_call_one(_mcp_run(), cancelled_cb)
 
-    for name in ("idle-pre-call-gr", "unmatched-mcp-gr", "cancelled-mcp-gr"):
+    for name in ("idle-pre-call-gr", "unmatched-mcp-gr", "pre-mcp-only-gr", "cancelled-mcp-gr"):
         assert (
             _guardrail_action_sample(
                 guardrail_name=name,
@@ -5679,3 +5685,18 @@ async def test_post_mcp_tool_call_skips_metrics_for_idle_unmatched_and_cancelled
             )
             is None
         )
+
+
+def test_inputs_were_modified_ignores_omitted_keys_on_passthrough():
+    class _PassthroughGuardrail(CustomGuardrail):
+        pass
+
+    guardrail = _PassthroughGuardrail(guardrail_name="generic-passthrough", default_on=True)
+    original_inputs = {
+        "texts": ["hello world"],
+        "structured_messages": [{"role": "user", "content": "hello world"}],
+        "model": "gpt-4o",
+    }
+
+    assert guardrail._inputs_were_modified(original_inputs, {"texts": ["hello world"]}) is False
+    assert guardrail._inputs_were_modified(original_inputs, {"texts": ["[REDACTED]"]}) is True

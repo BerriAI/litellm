@@ -1105,13 +1105,9 @@ def _should_emit_post_mcp_guardrail_metrics(callback: CustomLogger, request_data
         return False
     from litellm.types.guardrails import GuardrailEventHooks
 
-    return any(
-        callback.should_run_guardrail(data=request_data, event_type=event_type) is True  # pyright: ignore[reportUnknownMemberType]  # should_run_guardrail accepts bare dict
-        for event_type in (
-            GuardrailEventHooks.post_mcp_call,
-            GuardrailEventHooks.during_mcp_call,
-            GuardrailEventHooks.pre_mcp_call,
-        )
+    return (
+        callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_mcp_call)  # pyright: ignore[reportUnknownMemberType]  # should_run_guardrail accepts bare dict
+        is True
     )
 
 
