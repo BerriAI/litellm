@@ -169,6 +169,40 @@ class Field(str, Enum):
     spend_log_input = ("spend_log_input", 49, FieldTier.compatibility)
 
 
+class Surface(Enum):
+    request_messages = "request.messages"
+    request_params = "request.params"
+    request_headers = "request.headers"
+    route = "route"
+    provider_request = "provider.request"
+    provider_response = "provider.response"
+    response_body = "response.body"
+    response_headers = "response.headers"
+    metadata = "metadata"
+
+
+class Record(Enum):
+    model = "model"
+    key_identity = "key_identity"
+    key_limits = "key_limits"
+    outcome = "outcome"
+    usage = "usage"
+    cost = "cost"
+    attempt_timing = "attempt_timing"
+    log_id = "log_id"
+    error = "error"
+
+
+class HookValue(Enum):
+    deployment_result = "deployment_result"
+    call_result = "call_result"
+    stream_chunk = "stream_chunk"
+    log_payload = "log_payload"
+    event = "event"
+    model_list = "model_list"
+    tool_result = "tool_result"
+
+
 class Activation(str, Enum):
     required = "required"
     default_on = "default_on"

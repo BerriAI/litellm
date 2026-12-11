@@ -7,9 +7,12 @@ from litellm.integrations.custom_logger_v2.enums import (
     Field,
     FieldTier,
     Hook,
+    HookValue,
     LifecycleKind,
     OptOutBy,
+    Record,
     RetiredHook,
+    Surface,
 )
 from litellm.integrations.custom_logger_v2.hooks import (
     HOOK_SPECS,
@@ -19,6 +22,7 @@ from litellm.integrations.custom_logger_v2.hooks import (
     InvalidDeclarationError,
     Subscription,
 )
+from litellm.integrations.custom_logger_v2.keys import Key
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2, on
 from litellm.integrations.custom_logger_v2.manifest import CallbackManifest, build_manifest
 from litellm.integrations.custom_logger_v2.offpath import InProcessSink, OffPathSink
@@ -62,16 +66,19 @@ __all__ = [
     "HookPlan",
     "HookResult",
     "HookSpec",
+    "HookValue",
     "InProcessSink",
     "InvalidDeclarationError",
     "InvalidPatchError",
     "JsonValue",
+    "Key",
     "LifecycleKind",
     "MergeField",
     "OffPathSink",
     "OptOutBy",
     "Outcome",
     "Patch",
+    "Record",
     "RequestScope",
     "RequestSelection",
     "Reroute",
@@ -80,6 +87,7 @@ __all__ = [
     "Selection",
     "SetField",
     "Subscription",
+    "Surface",
     "UndeclaredReadError",
     "apply_patch",
     "apply_patches",

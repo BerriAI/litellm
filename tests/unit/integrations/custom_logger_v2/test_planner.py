@@ -2,6 +2,7 @@ from collections.abc import Set
 
 from litellm.integrations.custom_logger_v2 import (
     CallbackManifest,
+    CallOutcome,
     CustomLoggerV2,
     Field,
     Hook,
@@ -25,10 +26,12 @@ def _entry(
     parallel: bool = False,
     awaited: bool = False,
     hook: Hook = Hook.pre_call,
+    outcome: CallOutcome | None = None,
 ) -> Entry:
     subscription = Subscription(
         hook=hook,
         handler=name,
+        filter=outcome,
         reads=frozenset(reads),
         writes=frozenset(writes),
         may_abort=may_abort,
@@ -136,6 +139,28 @@ def test_parallel_abort_only_entries_run_together_after_the_serial_chain() -> No
     )
 
     assert _names(plan) == (("masker",), ("fast_check", "slow_check"))
+
+
+def test_records_read_without_declaring_them_add_no_ordering() -> None:
+    plan = plan_hook(
+        (
+            _entry(0, "router", writes={F.model}),
+            _entry(1, "tagger", writes={F.metadata}),
+        )
+    )
+
+    assert _names(plan) == (("router", "tagger"),)
+
+
+def test_a_writer_of_the_error_record_runs_before_every_later_writer_since_all_of_them_read_it() -> None:
+    plan = plan_hook(
+        (
+            _entry(0, "rewrite_error", writes={F.error}, hook=Hook.post_call, outcome=CallOutcome.failure),
+            _entry(1, "settle_budget", writes={F.budget_reservation}, hook=Hook.post_call, outcome=CallOutcome.failure),
+        )
+    )
+
+    assert _names(plan) == (("rewrite_error",), ("settle_budget",))
 
 
 def test_no_entries_plan_nothing() -> None:

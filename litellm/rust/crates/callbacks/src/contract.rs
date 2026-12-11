@@ -4,8 +4,8 @@ mod tests {
     use strum::VariantArray;
 
     use crate::{
-        Activation, BY_REFERENCE, CallOutcome, DERIVED_ONLY, Field, FieldTier, Hook, LifecycleKind,
-        OptOutBy,
+        Activation, BY_REFERENCE, CallOutcome, DERIVED_ONLY, Field, FieldTier, Hook, HookValue,
+        LifecycleKind, OptOutBy, Record, Surface,
     };
 
     const CONTRACT: &str = include_str!("../contract.json");
@@ -44,6 +44,23 @@ mod tests {
                 "name": name(field),
                 "bit": field.bit(),
                 "tier": name(field.tier()),
+                "home": name(field.home()),
+            })).collect::<Vec<_>>(),
+            "surfaces": Surface::VARIANTS.iter().map(|surface| json!({
+                "name": name(surface),
+                "writable": surface.writable(),
+                "fields": sorted_names(surface.fields().iter()),
+            })).collect::<Vec<_>>(),
+            "records": Record::VARIANTS.iter().map(|record| json!({
+                "name": name(record),
+                "writable": record.writable(),
+                "fields": sorted_names(record.fields().iter()),
+            })).collect::<Vec<_>>(),
+            "hook_values": HookValue::VARIANTS.iter().map(|value| json!({
+                "name": name(value),
+                "hook": name(value.hook()),
+                "writable": value.writable(),
+                "fields": sorted_names(value.fields().iter()),
             })).collect::<Vec<_>>(),
             "tiers": FieldTier::VARIANTS.iter().map(|tier| json!({
                 "name": name(tier),

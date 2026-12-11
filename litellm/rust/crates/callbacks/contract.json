@@ -324,252 +324,629 @@
     {
       "name": "model",
       "bit": 0,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "record",
+        "name": "model"
+      }
     },
     {
       "name": "key_identity",
       "bit": 1,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "record",
+        "name": "key_identity"
+      }
     },
     {
       "name": "deployment",
       "bit": 2,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "surface",
+        "name": "route"
+      }
     },
     {
       "name": "candidate_deployments",
       "bit": 3,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "surface",
+        "name": "route"
+      }
     },
     {
       "name": "request_tags",
       "bit": 4,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "surface",
+        "name": "metadata"
+      }
     },
     {
       "name": "dynamic_params",
       "bit": 5,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "surface",
+        "name": "request.params"
+      }
     },
     {
       "name": "guardrail_info",
       "bit": 6,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "surface",
+        "name": "metadata"
+      }
     },
     {
       "name": "outcome",
       "bit": 7,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "record",
+        "name": "outcome"
+      }
     },
     {
       "name": "error",
       "bit": 8,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "record",
+        "name": "error"
+      }
     },
     {
       "name": "usage",
       "bit": 9,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "record",
+        "name": "usage"
+      }
     },
     {
       "name": "cost",
       "bit": 10,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "record",
+        "name": "cost"
+      }
     },
     {
       "name": "metadata",
       "bit": 11,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "surface",
+        "name": "metadata"
+      }
     },
     {
       "name": "messages",
       "bit": 12,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "surface",
+        "name": "request.messages"
+      }
     },
     {
       "name": "input",
       "bit": 13,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "surface",
+        "name": "request.messages"
+      }
     },
     {
       "name": "tools",
       "bit": 14,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "surface",
+        "name": "request.params"
+      }
     },
     {
       "name": "optional_params",
       "bit": 15,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "surface",
+        "name": "request.params"
+      }
     },
     {
       "name": "request_headers",
       "bit": 16,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "surface",
+        "name": "request.headers"
+      }
     },
     {
       "name": "response",
       "bit": 17,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "surface",
+        "name": "response.body"
+      }
     },
     {
       "name": "response_headers",
       "bit": 18,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "surface",
+        "name": "response.headers"
+      }
     },
     {
       "name": "stream_chunk",
       "bit": 19,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "hook_value",
+        "name": "stream_chunk"
+      }
     },
     {
       "name": "assembled_stream",
       "bit": 20,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "surface",
+        "name": "response.body"
+      }
     },
     {
       "name": "tool_result",
       "bit": 21,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "hook_value",
+        "name": "tool_result"
+      }
     },
     {
       "name": "model_list",
       "bit": 22,
-      "tier": "content"
+      "tier": "content",
+      "home": {
+        "kind": "hook_value",
+        "name": "model_list"
+      }
     },
     {
       "name": "request_body",
       "bit": 23,
-      "tier": "wire"
+      "tier": "wire",
+      "home": {
+        "kind": "surface",
+        "name": "request.params"
+      }
     },
     {
       "name": "provider_request_body",
       "bit": 24,
-      "tier": "wire"
+      "tier": "wire",
+      "home": {
+        "kind": "surface",
+        "name": "provider.request"
+      }
     },
     {
       "name": "provider_response_raw",
       "bit": 25,
-      "tier": "wire"
+      "tier": "wire",
+      "home": {
+        "kind": "surface",
+        "name": "provider.response"
+      }
     },
     {
       "name": "provider_response_headers",
       "bit": 26,
-      "tier": "wire"
+      "tier": "wire",
+      "home": {
+        "kind": "surface",
+        "name": "provider.response"
+      }
     },
     {
       "name": "standard_logging_payload",
       "bit": 27,
-      "tier": "compatibility"
+      "tier": "compatibility",
+      "home": {
+        "kind": "hook_value",
+        "name": "log_payload"
+      }
     },
     {
       "name": "deprecated_kwargs",
       "bit": 28,
-      "tier": "compatibility"
+      "tier": "compatibility",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "deprecated_response_obj",
       "bit": 29,
-      "tier": "compatibility"
+      "tier": "compatibility",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "key_limits",
       "bit": 30,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "record",
+        "name": "key_limits"
+      }
     },
     {
       "name": "budget_plan",
       "bit": 31,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "budget_reservation",
       "bit": 32,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "rate_limit_statuses",
       "bit": 33,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "output_cap",
       "bit": 34,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "attempt_timing",
       "bit": 35,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "record",
+        "name": "attempt_timing"
+      }
     },
     {
       "name": "rate_limit_state",
       "bit": 36,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "logged_request",
       "bit": 37,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "mcp_tool_call",
       "bit": 38,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "log_id",
       "bit": 39,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "record",
+        "name": "log_id"
+      }
     },
     {
       "name": "cold_storage_object_key",
       "bit": 40,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "standard_logging_payload_ref",
       "bit": 41,
-      "tier": "compatibility"
+      "tier": "compatibility",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "logged_key_identity",
       "bit": 42,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "logged_model_group",
       "bit": 43,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "metadata_labels",
       "bit": 44,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "input_sequence_length",
       "bit": 45,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "limiter_request",
       "bit": 46,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "spend_log_id",
       "bit": 47,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "billed_retry_attempts",
       "bit": 48,
-      "tier": "small_record"
+      "tier": "small_record",
+      "home": {
+        "kind": "private"
+      }
     },
     {
       "name": "spend_log_input",
       "bit": 49,
-      "tier": "compatibility"
+      "tier": "compatibility",
+      "home": {
+        "kind": "private"
+      }
+    }
+  ],
+  "surfaces": [
+    {
+      "name": "request.messages",
+      "writable": true,
+      "fields": [
+        "input",
+        "messages"
+      ]
+    },
+    {
+      "name": "request.params",
+      "writable": true,
+      "fields": [
+        "dynamic_params",
+        "optional_params",
+        "request_body",
+        "tools"
+      ]
+    },
+    {
+      "name": "request.headers",
+      "writable": true,
+      "fields": [
+        "request_headers"
+      ]
+    },
+    {
+      "name": "route",
+      "writable": true,
+      "fields": [
+        "candidate_deployments",
+        "deployment",
+        "model"
+      ]
+    },
+    {
+      "name": "provider.request",
+      "writable": true,
+      "fields": [
+        "provider_request_body"
+      ]
+    },
+    {
+      "name": "provider.response",
+      "writable": false,
+      "fields": [
+        "provider_response_headers",
+        "provider_response_raw"
+      ]
+    },
+    {
+      "name": "response.body",
+      "writable": true,
+      "fields": [
+        "assembled_stream",
+        "response"
+      ]
+    },
+    {
+      "name": "response.headers",
+      "writable": true,
+      "fields": [
+        "response_headers"
+      ]
+    },
+    {
+      "name": "metadata",
+      "writable": true,
+      "fields": [
+        "guardrail_info",
+        "metadata",
+        "request_tags"
+      ]
+    }
+  ],
+  "records": [
+    {
+      "name": "model",
+      "writable": false,
+      "fields": [
+        "model"
+      ]
+    },
+    {
+      "name": "key_identity",
+      "writable": false,
+      "fields": [
+        "key_identity"
+      ]
+    },
+    {
+      "name": "key_limits",
+      "writable": false,
+      "fields": [
+        "key_limits"
+      ]
+    },
+    {
+      "name": "outcome",
+      "writable": false,
+      "fields": [
+        "outcome"
+      ]
+    },
+    {
+      "name": "usage",
+      "writable": false,
+      "fields": [
+        "usage"
+      ]
+    },
+    {
+      "name": "cost",
+      "writable": false,
+      "fields": [
+        "cost"
+      ]
+    },
+    {
+      "name": "attempt_timing",
+      "writable": false,
+      "fields": [
+        "attempt_timing"
+      ]
+    },
+    {
+      "name": "log_id",
+      "writable": false,
+      "fields": [
+        "log_id"
+      ]
+    },
+    {
+      "name": "error",
+      "writable": true,
+      "fields": [
+        "error"
+      ]
+    }
+  ],
+  "hook_values": [
+    {
+      "name": "deployment_result",
+      "hook": "post_deployment_call",
+      "writable": false,
+      "fields": [
+        "response"
+      ]
+    },
+    {
+      "name": "call_result",
+      "hook": "post_call",
+      "writable": false,
+      "fields": [
+        "response"
+      ]
+    },
+    {
+      "name": "stream_chunk",
+      "hook": "stream_chunk",
+      "writable": true,
+      "fields": [
+        "stream_chunk"
+      ]
+    },
+    {
+      "name": "log_payload",
+      "hook": "log_prepare",
+      "writable": true,
+      "fields": [
+        "standard_logging_payload"
+      ]
+    },
+    {
+      "name": "event",
+      "hook": "lifecycle_event",
+      "writable": false,
+      "fields": []
+    },
+    {
+      "name": "model_list",
+      "hook": "list_models",
+      "writable": true,
+      "fields": [
+        "model_list"
+      ]
+    },
+    {
+      "name": "tool_result",
+      "hook": "mcp_tool_result",
+      "writable": true,
+      "fields": [
+        "tool_result"
+      ]
     }
   ],
   "tiers": [

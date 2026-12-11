@@ -5,6 +5,7 @@ from typing import Final
 
 from litellm.integrations.custom_logger_v2.enums import Activation, Field, field_mask
 from litellm.integrations.custom_logger_v2.hooks import Subscription
+from litellm.integrations.custom_logger_v2.keys import ORDERING_READS
 from litellm.integrations.custom_logger_v2.manifest import CallbackManifest
 
 
@@ -35,13 +36,17 @@ def _blocks(subscription: Subscription) -> bool:
     return bool(subscription.writes) or subscription.may_abort
 
 
+def _ordered_reads(subscription: Subscription) -> frozenset[Field]:
+    return subscription.reads | ORDERING_READS
+
+
 def _level(placed: tuple[tuple[Subscription, int], ...], subscription: Subscription) -> int:
     if subscription.may_abort:
         return max((level for _, level in placed), default=-1) + 1
-    touched: Final = field_mask(subscription.reads | subscription.writes)
+    touched: Final = field_mask(_ordered_reads(subscription) | subscription.writes)
     writes: Final = field_mask(subscription.writes)
     after_writers: Final = tuple(level + 1 for prior, level in placed if field_mask(prior.writes) & touched)
-    not_before_readers: Final = tuple(level for prior, level in placed if field_mask(prior.reads) & writes)
+    not_before_readers: Final = tuple(level for prior, level in placed if field_mask(_ordered_reads(prior)) & writes)
     return max((*after_writers, *not_before_readers), default=0)
 
 
