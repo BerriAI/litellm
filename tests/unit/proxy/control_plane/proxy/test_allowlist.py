@@ -230,6 +230,7 @@ def test_management_routes_the_dataplane_serves_are_allowed(method: str, path: s
         ("GET", "/v1/mcp/server/sample/user-env-vars", "per-user credentials"),
         ("POST", "/v1/mcp/server/sample/user-env-vars", "per-user credentials"),
         ("DELETE", "/v1/mcp/server/sample/user-env-vars", "per-user credentials"),
+        ("POST", "/user/password/change", "per-user credentials"),
         ("GET", "/scim/v2/Users", "SCIM"),
         ("GET", "/lens/login", "Lens"),
         ("GET", "/", "UI assets"),

@@ -833,7 +833,7 @@
 {"path": "/user/info", "methods": ["GET"], "category": "management"},
 {"path": "/user/list", "methods": ["GET"], "category": "management"},
 {"path": "/user/new", "methods": ["POST"], "category": "management"},
-{"path": "/user/password/change", "methods": ["POST"], "category": "management"},
+{"path": "/user/password/change", "methods": ["POST"], "category": "user_credentials"},
 {"path": "/user/spend/report", "methods": ["GET"], "category": "management"},
 {"path": "/user/update", "methods": ["POST"], "category": "management"},
 {"path": "/utils/dotprompt_json_converter", "methods": ["POST"], "category": "dataplane_local"},
