@@ -49,7 +49,7 @@ from .auth import CliTokenData, cli_context_obj, context_secret_vault, load_toke
 from .pkce_login import (
     PkceFailure,
     RefreshGrantRejected,
-    fresh_api_key,
+    fresh_api_key_with_lock_held,
     gateway_url_identity,
     gateway_urls_match,
     pkce_token_record,
@@ -564,7 +564,7 @@ class LocalProxyServer(ThreadingHTTPServer):
                 pending: Final = self._pending_login
                 if pending is not None:
                     self._save_gateway_login(pending)
-                key: Final = fresh_api_key(
+                key: Final = fresh_api_key_with_lock_held(
                     record.model_dump() if pending is None else pending,
                     self._save_gateway_login,
                     http,

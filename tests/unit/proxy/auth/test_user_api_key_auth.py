@@ -783,7 +783,7 @@ async def test_local_proxy_credential_stops_working_as_soon_as_its_sign_in_ends(
     monkeypatch.setattr(server, "llm_router", None)
     monkeypatch.setattr(server, "user_custom_auth", None)
     if signed_out:
-        master_key: Final = "sk-local-proxy-master"
+        master_key: Final = "<API_KEY>"
         principal: Final = SessionPrincipal(user_id="u1", client_id="relay", audience="proxy_inference")
         refresh: Final = mint_session_refresh_token(
             principal, session_keys_from_master_key(master_key), datetime.now(timezone.utc), family=refresh_family

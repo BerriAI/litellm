@@ -1030,6 +1030,17 @@ def test_local_logout_requires_the_keychain_used_for_sign_in(
     assert repeated.output == "Logged out successfully. Authentication token cleared.\n"
 
 
+def _refuse_relay_locks(monkeypatch: pytest.MonkeyPatch, directory: Path, error_number: int) -> None:
+    acquire: Final = FileLock._acquire
+
+    def acquire_outside_relay_directory(lock: FileLock) -> None:
+        if Path(lock.lock_file).parent == directory:
+            raise OSError(error_number, os.strerror(error_number))
+        acquire(lock)
+
+    monkeypatch.setattr(FileLock, "_acquire", acquire_outside_relay_directory)
+
+
 @pytest.mark.parametrize(
     ("relay_path", "directory_entry"),
     [
@@ -1056,11 +1067,7 @@ def test_file_only_logout_ignores_an_unused_relay_path(
     if relay_path == "read-only directory":
         if directory_entry is not None:
             (state / directory_entry).write_text("existing file")
-
-        def refuse_lock(_lock: FileLock) -> None:
-            raise OSError(errno.EROFS, "Read-only file system")
-
-        monkeypatch.setattr(FileLock, "_acquire", refuse_lock)
+        _refuse_relay_locks(monkeypatch, state, errno.EROFS)
 
     result: Final = CliRunner().invoke(logout)
 
@@ -1091,11 +1098,7 @@ def test_logout_reports_unchecked_relay_state_when_a_read_only_state_lock_cannot
     directory: Final = local_proxy._state_directory()
     directory.mkdir(mode=0o700)
     (directory / entry).touch()
-
-    def refuse_lock(_lock: FileLock) -> None:
-        raise PermissionError(errno.EACCES, "Permission denied")
-
-    monkeypatch.setattr(FileLock, "_acquire", refuse_lock)
+    _refuse_relay_locks(monkeypatch, directory, errno.EACCES)
 
     result: Final = CliRunner().invoke(logout)
 
