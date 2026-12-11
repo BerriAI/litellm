@@ -6,7 +6,7 @@ through foreign keys. A page kept in S3 or Azure Blob that could not be deleted 
 
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import lru_cache
@@ -23,6 +23,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from typing_extensions import ReadOnly, TypedDict, assert_never
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
@@ -59,6 +60,27 @@ _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
 
+ArtifactBrowseScope: TypeAlias = Literal["accessible", "library", "shared", "explore", "manage"]
+ArtifactListScope: TypeAlias = ArtifactBrowseScope | Literal["others"]
+
+
+class DirectShare(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: Literal["direct"]
+
+
+class TeamShare(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: Literal["team"]
+    team_id: str
+    team_alias: str | None
+
+
+SharedVia: TypeAlias = Annotated[DirectShare | TeamShare, Field(discriminator="kind")]
+
+
 class ArtifactVisibility(str, Enum):
     PRIVATE = "private"
     TEAM = "team"
@@ -87,7 +109,7 @@ class ArtifactSettings(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class Refused:
-    """A publish, share or delete the caller cannot do. ``reason`` is safe to show the caller."""
+    """An artifact operation the caller cannot do. ``reason`` is safe to show the caller."""
 
     reason: str
 
@@ -97,6 +119,7 @@ class Refused:
 
 
 NOT_FOUND: Final = Refused(ARTIFACT_NOT_FOUND)
+MANAGE_REQUIRES_ADMIN: Final = Refused("Only a proxy admin can manage all artifacts")
 
 
 ArtifactFormat: TypeAlias = Literal["html", "markdown"]
@@ -164,6 +187,8 @@ class Artifact(BaseModel):
     shared_with: tuple[ArtifactRecipient, ...]
     updated_at: str | None
     can_edit: bool
+    shared_via: SharedVia | None = None
+    in_explore: bool = False
     max_audience: Audience | None = None
     organization_id: str | None = None
 
@@ -298,53 +323,103 @@ def can_edit(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer) -> bool
     return viewer.is_admin or row.user_id == viewer.user_id
 
 
+def _shared_via(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer, sharing: Sharing) -> SharedVia | None:
+    if sharing.limit.allows("users") and any(share.user_id == viewer.user_id for share in row.shares or ()):
+        return DirectShare(kind="direct")
+    if row.team_id is None or row.visibility != ArtifactVisibility.TEAM:
+        return None
+    if row.team_id in viewer.team_ids and sharing.limit.allows("team"):
+        return TeamShare(kind="team", team_id=row.team_id, team_alias=row.team.team_alias if row.team else None)
+    return None
+
+
+def _in_explore(visibility: str, sharing: Sharing) -> bool:
+    return visibility == ArtifactVisibility.EVERYONE and sharing.opens_to_everyone
+
+
+class _AudienceFields(TypedDict):
+    in_explore: ReadOnly[bool]
+    max_audience: ReadOnly[Audience | None]
+    organization_id: ReadOnly[str | None]
+
+
+def _audience_fields(visibility: str, sharing: Sharing | None, *, editable: bool) -> _AudienceFields:
+    limited: Final = sharing if editable else None
+    return {
+        "in_explore": sharing is not None and _in_explore(visibility, sharing),
+        "max_audience": limited.limit.max_audience if limited is not None and limited.limit.level is not None else None,
+        "organization_id": limited.organization_id if limited is not None else None,
+    }
+
+
 def can_view(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | None, sharing: Sharing) -> bool:
-    """A share wider than the artifact's limit opens it for nobody, and opens it again when the limit is lifted."""
     if sharing.opens_public_links and row.visibility == ArtifactVisibility.PUBLIC:
         return True
     if viewer is None:
         return False
-    if can_edit(row, viewer):
+    if can_edit(row, viewer) or _shared_via(row, viewer, sharing) or _in_explore(row.visibility, sharing):
         return True
-    if sharing.limit.allows("users") and any(share.user_id == viewer.user_id for share in row.shares or ()):
-        return True
-    if sharing.opens_to_everyone and row.visibility == ArtifactVisibility.EVERYONE:
-        return True
-    if row.visibility == ArtifactVisibility.ORG:
-        return sharing.limit.allows("org") and sharing.organization_id in viewer.organization_ids
     return (
-        sharing.limit.allows("team")
-        and row.visibility == ArtifactVisibility.TEAM
-        and row.team_id is not None
-        and row.team_id in viewer.team_ids
+        row.visibility == ArtifactVisibility.ORG
+        and sharing.limit.allows("org")
+        and sharing.organization_id in viewer.organization_ids
     )
 
 
-def _listed_for(viewer: Viewer, sharing: Sharing) -> Mapping[str, object] | None:
-    """Prisma ``where`` for the artifacts a signed-in viewer can open. A public page is reached by its link, so
-    it is listed only for the people the other rules already admit."""
-    if viewer.is_admin:
-        return None
-    return {
-        "OR": [
-            {"user_id": viewer.user_id},
-            {"shares": {"some": {"user_id": viewer.user_id}}},
-            *([{"visibility": ArtifactVisibility.EVERYONE.value}] if sharing.everyone else []),
-            *(
-                # bounded-ok: the teams on one user row
-                [{"visibility": ArtifactVisibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}}]
-                if viewer.team_ids
-                else []
-            ),
-        ]
-    }
+@dataclass(frozen=True, slots=True)
+class _ListPolicy:
+    where: Mapping[str, object]
+    admits: Callable[["prisma_models.LiteLLM_ArtifactTable", Viewer, Sharing], bool] = can_view
+    page_size: int = field(default_factory=lambda: MAX_LISTED_ARTIFACTS)
+    sort_field: Literal["updated_at", "created_at"] = "updated_at"
+    include_team: bool = True
+    enabled: bool = True
+
+
+def _in_library(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer, sharing: Sharing) -> bool:
+    return row.user_id == viewer.user_id or _shared_via(row, viewer, sharing) is not None
+
+
+def _listed_for(viewer: Viewer, sharing: Sharing, scope: ArtifactListScope) -> _ListPolicy | Refused:
+    own: Final = {"user_id": viewer.user_id}
+    others: Final = {"user_id": {"not": viewer.user_id}}
+    invited: Final = {"shares": {"some": {"user_id": viewer.user_id}}}
+    # bounded-ok: the teams on one user row
+    team: Final = {"visibility": ArtifactVisibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}}
+    everyone: Final = {"visibility": ArtifactVisibility.EVERYONE.value}
+    discoverable: Final = [invited, team, *([everyone] if sharing.everyone else [])]
+    match scope:
+        case "library":
+            return _ListPolicy({"OR": [own, invited, team]}, admits=_in_library)
+        case "shared":
+            return _ListPolicy({**others, "OR": [invited, team]}, admits=_in_library)
+        case "explore":
+            return _ListPolicy(
+                everyone,
+                admits=lambda row, _, sharing: _in_explore(row.visibility, sharing),
+                page_size=12,
+                sort_field="created_at",
+                include_team=False,
+                enabled=sharing.everyone,
+            )
+        case "manage":
+            return _ListPolicy({}) if viewer.is_admin else MANAGE_REQUIRES_ADMIN
+        case "others":
+            return _ListPolicy(others if viewer.is_admin else {**others, "OR": discoverable})
+        case "accessible":
+            return _ListPolicy({} if viewer.is_admin else {"OR": [own, *discoverable]})
+        case _:
+            assert_never(scope)
 
 
 def _as_artifact(
-    row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | None, sharing: Sharing | None = None
+    row: "prisma_models.LiteLLM_ArtifactTable",
+    viewer: Viewer | None,
+    sharing: Sharing | None = None,
+    *,
+    shared_via: SharedVia | None = None,
 ) -> Artifact:
     editable: Final = viewer is not None and can_edit(row, viewer)
-    limited: Final = sharing if editable else None
     return Artifact(
         artifact_id=row.artifact_id,
         title=row.title,
@@ -359,8 +434,8 @@ def _as_artifact(
         ),
         updated_at=row.updated_at.isoformat() if row.updated_at else None,
         can_edit=editable,
-        max_audience=limited.limit.max_audience if limited is not None and limited.limit.level is not None else None,
-        organization_id=limited.organization_id if limited is not None else None,
+        shared_via=shared_via,
+        **_audience_fields(row.visibility, sharing, editable=editable),
     )
 
 
@@ -837,18 +912,20 @@ async def prepare_publish(
     artifact_id: Final = existing.artifact_id if existing is not None else str(uuid.uuid4())
     previous: Final = _as_artifact(existing, viewer) if existing is not None else None
     revision: Final = _next_revision(existing.updated_at if existing is not None else None)
+    visibility: Final = request.visibility or (
+        previous.visibility if previous is not None else ArtifactVisibility.PRIVATE
+    )
     candidate: Final = Artifact(
         artifact_id=artifact_id,
         title=request.title,
-        visibility=request.visibility or (previous.visibility if previous is not None else ArtifactVisibility.PRIVATE),
+        visibility=visibility,
         owner_user_id=previous.owner_user_id if previous is not None else viewer.user_id,
         owner_user_email=previous.owner_user_email if previous is not None else viewer.user_email,
         team_id=team_id,
         shared_with=invited if invited is not None else (previous.shared_with if previous is not None else ()),
         updated_at=revision.isoformat(),
         can_edit=True,
-        max_audience=sharing.limit.max_audience if sharing.limit.level is not None else None,
-        organization_id=sharing.organization_id,
+        **_audience_fields(visibility, sharing, editable=True),
     )
 
     async def save() -> Artifact | Refused:
@@ -918,22 +995,25 @@ def _visibility_change(
 
 async def _page_of(
     prisma_client: "PrismaClient",
-    where: Mapping[str, object] | None,
+    policy: _ListPolicy,
     viewer: Viewer,
     offset: int,
-    gateway: Sharing | None = None,
+    gateway: Sharing | None,
 ) -> ArtifactPage:
-    """``where`` admits every artifact the viewer was given a way to open. With ``gateway``, the ones whose
+    """The query admits every artifact the viewer was given a way to open. With ``gateway``, the ones whose
     limit no longer allows that way are then left out, by the same check that opening one goes through."""
+    if not policy.enabled:
+        return ArtifactPage(artifacts=(), has_more=False)
+    size: Final = policy.page_size
     rows: Final = await _table(prisma_client).find_many(
-        where=where,
-        include=_WITH_SHARES,
-        order=[{"updated_at": "desc"}, {"artifact_id": "asc"}],
+        where=policy.where or None,
+        include={**_WITH_SHARES, "team": True} if policy.include_team else _WITH_SHARES,
+        order=[{policy.sort_field: "desc"}, {"artifact_id": "asc"}],
         skip=max(offset, 0),
-        take=MAX_LISTED_ARTIFACTS + 1,
+        take=size + 1,
     )
-    read: Final = rows[:MAX_LISTED_ARTIFACTS]
-    has_more: Final = len(rows) > MAX_LISTED_ARTIFACTS
+    read: Final = rows[:size]
+    has_more: Final = len(rows) > size
     next_offset: Final = max(offset, 0) + len(read) if has_more else None
     if gateway is None:
         return ArtifactPage(
@@ -942,11 +1022,18 @@ async def _page_of(
     sharings: Final = await _within_limits(
         prisma_client, gateway, tuple((row.artifact_id, row.user_id, row.team_id) for row in read)
     )
+
+    def listed(row: "prisma_models.LiteLLM_ArtifactTable", sharing: Sharing) -> Artifact | None:
+        if not policy.admits(row, viewer, sharing):
+            return None
+        via: Final = _shared_via(row, viewer, sharing) if row.user_id != viewer.user_id else None
+        return _as_artifact(row, viewer, sharing, shared_via=via)
+
     return ArtifactPage(
         artifacts=tuple(
-            _as_artifact(row, viewer, sharing)
+            artifact
             for row, sharing in zip(read, sharings, strict=True)
-            if can_view(row, viewer, sharing)
+            if (artifact := listed(row, sharing)) is not None
         ),
         has_more=has_more,
         next_offset=next_offset,
@@ -957,46 +1044,38 @@ async def list_own(
     prisma_client: "PrismaClient", viewer: Viewer, sharing: Sharing | None = None, *, offset: int = 0
 ) -> ArtifactPage:
     """The viewer's own pages. With ``sharing``, each carries the limit on it."""
-    return await _page_of(prisma_client, {"user_id": viewer.user_id}, viewer, offset, sharing)
-
-
-async def list_visible(
-    prisma_client: "PrismaClient", viewer: Viewer, sharing: Sharing, *, offset: int = 0, search: str = ""
-) -> ArtifactPage:
-    visible: Final = _listed_for(viewer, sharing)
-    title: Final = search.strip()
-    where: Final = (
-        {**(visible or {}), "title": {"contains": escape_like(title), "mode": "insensitive"}} if title else visible
+    return await _page_of(
+        prisma_client, _ListPolicy({"user_id": viewer.user_id}, include_team=False), viewer, offset, sharing
     )
-    return await _page_of(prisma_client, where, viewer, offset, sharing)
 
 
 def _containing(text: str) -> Mapping[str, str]:
     return {"contains": escape_like(text), "mode": "insensitive"}
 
 
-async def list_shared(
+async def list_visible(
     prisma_client: "PrismaClient",
     viewer: Viewer,
     sharing: Sharing,
     *,
     offset: int = 0,
-    title: str = "",
+    search: str = "",
     owner: str = "",
-) -> ArtifactPage:
-    """Pages other people own that the viewer can open, newest first. ``owner`` is part of an owner's email or
-    user id. It only narrows the pages the viewer can already open, so it cannot be used to look up other users."""
+    scope: ArtifactListScope = "accessible",
+) -> ArtifactPage | Refused:
+    policy: Final = _listed_for(viewer, sharing, scope)
+    if isinstance(policy, Refused):
+        return policy
     where: Final = {
-        **(_listed_for(viewer, sharing) or {}),
-        "user_id": {"not": viewer.user_id},
-        **({"title": _containing(title)} if title else {}),
+        **policy.where,
+        **({"title": _containing(search.strip())} if search.strip() else {}),
         **(
             {"owner": {"is": {"OR": [{"user_id": _containing(owner)}, {"user_email": _containing(owner)}]}}}
             if owner
             else {}
         ),
     }
-    return await _page_of(prisma_client, where, viewer, offset, sharing)
+    return await _page_of(prisma_client, replace(policy, where=where), viewer, offset, sharing)
 
 
 async def _visible_page(
@@ -1198,10 +1277,12 @@ async def prepare_sharing(
         )
         return saved if isinstance(saved, Refused) else _as_artifact(saved.row, viewer, sharing)
 
+    updated_visibility: Final = visibility or before.visibility
     return PreparedSharing(
         before.model_copy(
             update={
-                "visibility": visibility or before.visibility,
+                "visibility": updated_visibility,
+                **_audience_fields(updated_visibility, sharing, editable=True),
                 "shared_with": after,
                 "updated_at": revision.isoformat(),
             }

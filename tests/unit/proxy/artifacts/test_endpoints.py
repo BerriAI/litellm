@@ -85,6 +85,25 @@ async def test_opening_returns_the_page_to_whoever_may_see_it_and_one_404_to_eve
 
 
 @pytest.mark.asyncio
+async def test_manage_requires_an_admin_and_private_artifacts_stay_out_of_the_admins_personal_views(gateway):
+    private = await _publish(gateway.prisma, title="Private draft")
+    public = await _publish(gateway.prisma, title="Gateway exhibit", visibility="everyone")
+    gateway.sign_in("out")
+    assert gateway.get("/artifact/list", params={"scope": "manage"}).status_code == 403
+
+    gateway.sign_in("root")
+
+    def ids(scope: str) -> set[str]:
+        response = gateway.get("/artifact/list", params={"scope": scope})
+        assert response.status_code == 200
+        return {entry["artifact_id"] for entry in response.json()["artifacts"]}
+
+    assert ids("library") == set()
+    assert ids("explore") == {public.artifact_id}
+    assert ids("manage") == {private.artifact_id, public.artifact_id}
+
+
+@pytest.mark.asyncio
 async def test_the_list_holds_what_the_caller_can_open_and_says_which_sharing_the_gateway_allows(gateway):
     await _publish(gateway.prisma, title="private")
     await _publish(gateway.prisma, title="for everyone", visibility="everyone")

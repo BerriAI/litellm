@@ -141,7 +141,14 @@ class FakeArtifacts:
             if with_owner and row.user_id in self.users
             else None
         )
-        return SimpleNamespace(**{**vars(row), "owner": owner, "pages": row.pages if with_page else None})
+        return SimpleNamespace(
+            **{
+                **vars(row),
+                "owner": owner,
+                "team": SimpleNamespace(team_alias=row.team_id) if row.team_id and "team" in (include or {}) else None,
+                "pages": row.pages if with_page else None,
+            }
+        )
 
     def _checked(self, row: SimpleNamespace) -> SimpleNamespace:
         if self.fail_next_write:
@@ -189,6 +196,7 @@ class FakeArtifacts:
             "format": "html",
             "storage_url": None,
             "updated_at": UPDATED_AT,
+            "created_at": UPDATED_AT,
         }
         related = {"shares": self._shares((), data.get("shares")), "pages": self._pages((), data.get("pages"))}
         row = self._checked(SimpleNamespace(**{**defaults, **fields, **related}))

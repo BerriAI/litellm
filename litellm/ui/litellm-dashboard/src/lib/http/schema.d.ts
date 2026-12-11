@@ -29956,6 +29956,11 @@ export interface components {
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
             /** Max Audience */
             max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
             /** Organization Id */
@@ -29964,6 +29969,8 @@ export interface components {
             owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
+            /** Shared Via */
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
             /** Team Id */
@@ -36419,6 +36426,14 @@ export interface components {
             api_key: string;
             /** Tag */
             tag: string;
+        };
+        /** DirectShare */
+        DirectShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "direct";
         };
         /** DiscoverAgentRequest */
         DiscoverAgentRequest: {
@@ -45446,6 +45461,11 @@ export interface components {
             can_edit: boolean;
             /** Content Hash */
             content_hash: string;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
             /** Max Audience */
             max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
             /** Organization Id */
@@ -45454,6 +45474,8 @@ export interface components {
             owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
+            /** Shared Via */
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
             source: components["schemas"]["ArtifactSource"];
@@ -53948,6 +53970,18 @@ export interface components {
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
         };
+        /** TeamShare */
+        TeamShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "team";
+            /** Team Alias */
+            team_alias: string | null;
+            /** Team Id */
+            team_id: string;
+        };
         /** TeamUserSpendResponse */
         TeamUserSpendResponse: {
             /** End Date */
@@ -60548,6 +60582,7 @@ export interface operations {
             query?: {
                 offset?: number;
                 search?: string;
+                scope?: "accessible" | "library" | "shared" | "explore" | "manage";
             };
             header?: never;
             path?: never;

@@ -576,6 +576,8 @@ async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma)
         "shared_with": [{"user_id": "guest", "user_email": "Guest@Example.com"}],
         "updated_at": published["updated_at"],
         "can_edit": True,
+        "shared_via": None,
+        "in_explore": False,
         "max_audience": None,
         "organization_id": None,
         "url": f"https://gateway.example/ui/artifact?id={published['artifact_id']}",
@@ -626,6 +628,28 @@ async def test_list_returns_only_what_the_caller_published_with_links(prisma):
     assert [item["title"] for item in for_other["artifacts"]] == ["shared by someone else"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["mine", "shared"])
+async def test_list_pages_through_all_results_using_the_offset_it_returns(prisma, monkeypatch, scope):
+    monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
+    pages = [await _publish(title=title, share_with=["guest"]) for title in ("a", "b", "c")]
+    published_minutes_apart(prisma, *[page["artifact_id"] for page in pages])
+    await limits.set_limit(prisma, "artifact", pages[1]["artifact_id"], "none", "root")
+
+    caller = OWNER_KEY if scope == "mine" else GUEST_KEY
+    first = json.loads(_text(await _call_gateway_tool("litellm_list_artifacts", {"scope": scope}, caller)))
+    second = json.loads(
+        _text(
+            await _call_gateway_tool("litellm_list_artifacts", {"scope": scope, "offset": first["next_offset"]}, caller)
+        )
+    )
+
+    assert [item["title"] for item in first["artifacts"]] == (["c", "b"] if scope == "mine" else ["c"])
+    assert first["next_offset"] == 2
+    assert [item["title"] for item in second["artifacts"]] == ["a"]
+    assert second["next_offset"] is None
+
+
 async def _found(key: UserAPIKeyAuth, **arguments: object) -> dict[str, object]:
     result = await _call_gateway_tool("litellm_find_artifacts", arguments, key)
     assert result.is_error is False, _text(result)
@@ -646,6 +670,8 @@ async def test_find_returns_a_page_shared_with_the_caller_with_its_owner_and_lin
             {
                 "artifact_id": shared["artifact_id"],
                 "title": "Q4 dashboard",
+                "shared_via": {"kind": "direct"},
+                "in_explore": False,
                 "owner_user_id": "owner",
                 "owner_user_email": "owner@example.com",
                 "updated_at": shared["updated_at"],
@@ -674,7 +700,7 @@ async def test_find_narrows_by_title_and_owner_without_regard_to_case(prisma):
     await _publish(GUEST_KEY, title="Q4 notes", visibility="everyone")
 
     async def titles(**arguments: object) -> list[str]:
-        return sorted(item["title"] for item in (await _found(OTHER_KEY, **arguments))["artifacts"])
+        return sorted(item["title"] for item in (await _found(OTHER_KEY, scope="accessible", **arguments))["artifacts"])
 
     assert [
         await titles(),
@@ -710,9 +736,9 @@ async def test_find_pages_through_results_with_the_offset_it_returns(prisma, mon
     published = [await _publish(title=title, visibility="everyone") for title in ("a", "b", "c", "d", "e")]
     published_minutes_apart(prisma, *[artifact["artifact_id"] for artifact in published])
 
-    first = await _found(OTHER_KEY)
-    second = await _found(OTHER_KEY, offset=first["next_offset"])
-    third = await _found(OTHER_KEY, offset=second["next_offset"])
+    first = await _found(OTHER_KEY, scope="accessible")
+    second = await _found(OTHER_KEY, scope="accessible", offset=first["next_offset"])
+    third = await _found(OTHER_KEY, scope="accessible", offset=second["next_offset"])
 
     assert [
         ([item["title"] for item in page["artifacts"]], page["has_more"], page["next_offset"])
@@ -1329,8 +1355,8 @@ async def test_find_leaves_out_a_page_a_limit_closed_and_pages_past_it(prisma, m
     published_minutes_apart(prisma, *[artifact["artifact_id"] for artifact in published])
     await limits.set_limit(prisma, "artifact", published[1]["artifact_id"], "users", "root")
 
-    first = await _found(OTHER_KEY)
-    second = await _found(OTHER_KEY, offset=first["next_offset"])
+    first = await _found(OTHER_KEY, scope="accessible")
+    second = await _found(OTHER_KEY, scope="accessible", offset=first["next_offset"])
 
     assert [
         ([item["title"] for item in page["artifacts"]], page["has_more"], page["next_offset"])
@@ -1366,4 +1392,38 @@ async def test_list_shows_the_owner_the_limit_on_each_of_their_pages(prisma):
     assert [(artifact["title"], artifact["max_audience"]) for artifact in listed["artifacts"]] == [
         ("limited", "users"),
         ("unlimited", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_listing_shared_and_finding_gateway_pages_explain_both_ways_to_open_the_same_artifact(prisma):
+    await _publish(title="Studio radio", visibility="everyone")
+    await _publish(title="Studio guide", visibility="everyone", share_with=["guest"])
+    await _publish(title="Invitation", share_with=["guest"])
+
+    shared = await _call_gateway_tool("litellm_list_artifacts", {"scope": "shared"}, GUEST_KEY)
+    assert not shared.is_error
+    assert {
+        (item["title"], item["shared_via"]["kind"], item["in_explore"])
+        for item in json.loads(_text(shared))["artifacts"]
+    } == {("Studio guide", "direct", True), ("Invitation", "direct", False)}
+    picked = await _found(GUEST_KEY, title="Studio")
+    assert {item["title"] for item in picked["artifacts"]} == {"Studio radio", "Studio guide"}
+    assert {item["title"] for item in (await _found(GUEST_KEY, scope="shared"))["artifacts"]} == {
+        "Studio guide",
+        "Invitation",
+    }
+
+
+@pytest.mark.asyncio
+async def test_only_an_explicit_admin_search_lists_other_peoples_private_work(prisma):
+    await _publish(title="Private sketch")
+    await _publish(title="Broadcast", visibility="everyone")
+    assert [a["title"] for a in (await _found(ADMIN_KEY, scope="explore"))["artifacts"]] == ["Broadcast"]
+    assert not (await _found(ADMIN_KEY, scope="shared"))["artifacts"]
+    assert not (await _found(ADMIN_KEY, title="Private sketch"))["artifacts"]
+    denied = await _call_gateway_tool("litellm_find_artifacts", {"scope": "manage"}, GUEST_KEY)
+    assert denied.is_error
+    assert [a["title"] for a in (await _found(ADMIN_KEY, scope="manage", title="Private sketch"))["artifacts"]] == [
+        "Private sketch"
     ]
