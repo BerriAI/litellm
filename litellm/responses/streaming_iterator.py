@@ -89,7 +89,11 @@ from litellm.responses.litellm_completion_transformation.missing_role import mis
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
-from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
+from litellm.responses.utils import (
+    ResponseAPILoggingUtils,
+    ResponsesAPIRequestUtils,
+    responses_api_response_keeping_valid_fields,
+)
 from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.openai import (
     PART_UNION_TYPES,
@@ -625,18 +629,7 @@ class BaseResponsesAPIStreamingIterator:
 
                 # Encode container_id on streaming events so proxy/UI follow-ups route correctly
                 _event_type: Final = getattr(openai_responses_api_chunk, "type", None)
-                if _event_type == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA:
-                    _delta: Final = getattr(openai_responses_api_chunk, "delta", None)
-                    if isinstance(_delta, str):
-                        self._generated_content += _delta
-                elif _event_type in _TOOL_ARGUMENTS_DELTA_EVENTS:
-                    _args_delta: Final = getattr(openai_responses_api_chunk, "delta", None)
-                    if isinstance(_args_delta, str):
-                        self._generated_tool_arguments += _args_delta
-                elif _event_type in _REASONING_DELTA_EVENTS:
-                    _reasoning_delta: Final = getattr(openai_responses_api_chunk, "delta", None)
-                    if isinstance(_reasoning_delta, str):
-                        self.record_relayed_reasoning(_reasoning_delta)
+                self._record_generated_output(openai_responses_api_chunk)
                 if _event_type in _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS:
                     self._started_tool_call = True
                 _stream_model_id: Final = _model_id_from_metadata(self.litellm_metadata)
@@ -1326,6 +1319,18 @@ class BaseResponsesAPIStreamingIterator:
     def record_relayed_tool_arguments(self, arguments: str) -> None:
         self._generated_tool_arguments += arguments
 
+    def _record_generated_output(self, event: object) -> None:
+        event_type: Final = getattr(event, "type", None)
+        delta: Final = getattr(event, "delta", None)
+        if not isinstance(delta, str):
+            return
+        if event_type == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA:
+            self._generated_content += delta
+        elif event_type in _TOOL_ARGUMENTS_DELTA_EVENTS:
+            self._generated_tool_arguments += delta
+        elif event_type in _REASONING_DELTA_EVENTS:
+            self.record_relayed_reasoning(delta)
+
     def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
         """
         The response.incomplete event to bill when the client went away mid-stream,
@@ -1801,6 +1806,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise StopAsyncIteration
         evt: Final = self._events[self._idx]
         self._idx += 1
+        self._record_generated_output(evt)
         openai_types: Final = get_openai_response_types()
         if getattr(evt, "type", None) in (
             openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
@@ -1818,6 +1824,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise StopIteration
         evt: Final = self._events[self._idx]
         self._idx += 1
+        self._record_generated_output(evt)
         openai_types: Final = get_openai_response_types()
         if getattr(evt, "type", None) in (
             openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
@@ -2112,23 +2119,9 @@ def _billed_terminal_response(
     if fields is None:
         return None
     usage: Final = fields.get("usage")
-    return _validated_where_valid(fields).model_copy(
+    return responses_api_response_keeping_valid_fields(fields).model_copy(
         update={"usage": usage if usage is not None or estimate is None else estimate()}
     )
-
-
-def _validated_where_valid(fields: Mapping[str, object]) -> ResponsesAPIResponse:
-    try:
-        return ResponsesAPIResponse.model_validate(fields)
-    except ValidationError as error:
-        invalid: Final = frozenset(str(detail["loc"][0]) for detail in error.errors())
-    try:
-        valid_part: Final = ResponsesAPIResponse.model_validate(
-            {key: value for key, value in fields.items() if key not in invalid}
-        )
-    except ValidationError:
-        return ResponsesAPIResponse.model_construct(None, **fields)
-    return valid_part.model_copy(update={key: value for key, value in fields.items() if key in invalid})
 
 
 def _dump_json_safely(response: BaseModel) -> str | None:

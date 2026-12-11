@@ -2286,6 +2286,11 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
             self._billing_source.record_relayed_reasoning(reasoning)
 
+    def usage_with_missing_counts_filled(self, usage: object) -> "ResponseAPIUsage | None":
+        if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+            return self._billing_source.usage_with_missing_counts_filled(usage)
+        return None
+
     def hold_primary_partial(self) -> None:
         self._primary_partial = _held_partial(self._source_iterator)
 

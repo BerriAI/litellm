@@ -1698,15 +1698,11 @@ def _estimated_counts() -> tuple[int, int]:
     )
 
 
-async def _stream_terminal_event(
+def _guarded_response(
     usage: Mapping[str, object],
-    logging_obj: LiteLLMLoggingObj,
-    *,
-    guarded: bool = False,
     terminal_type: Literal["response.completed", "response.incomplete"] = "response.completed",
-    reasoning: str = "",
     response_fields: Mapping[str, object] | None = None,
-) -> object:
+) -> Mapping[str, object]:
     message: Final = {
         "type": "message",
         "id": "msg_guarded",
@@ -1714,7 +1710,7 @@ async def _stream_terminal_event(
         "status": "completed",
         "content": [{"type": "output_text", "text": _GUARDED_REPLY, "annotations": []}],
     }
-    completed: Final = {
+    return {
         "id": "resp_guarded",
         "object": "response",
         "created_at": 1,
@@ -1724,6 +1720,18 @@ async def _stream_terminal_event(
         "usage": usage,
         **(response_fields or {}),
     }
+
+
+async def _stream_terminal_event(
+    usage: Mapping[str, object],
+    logging_obj: LiteLLMLoggingObj,
+    *,
+    guarded: bool = False,
+    terminal_type: Literal["response.completed", "response.incomplete"] = "response.completed",
+    reasoning: str = "",
+    response_fields: Mapping[str, object] | None = None,
+) -> object:
+    completed: Final = _guarded_response(usage, terminal_type, response_fields)
     reasoning_events: Final = (
         [
             _sse_event(
@@ -1949,7 +1957,27 @@ def _bridged_chat_logging_obj(callbacks: tuple[CustomLogger, ...]) -> LiteLLMLog
 _MAX_OUTPUT_TOKENS: Final = {"incomplete_details": {"reason": "max_output_tokens"}}
 
 
+async def _faked_stream_terminal_event(
+    usage: Mapping[str, object],
+    logging_obj: LiteLLMLoggingObj,
+    *,
+    terminal_type: Literal["response.completed", "response.incomplete"],
+    response_fields: Mapping[str, object],
+) -> object:
+    faked_stream: Final = MockResponsesAPIStreamingIterator(
+        response=httpx.Response(200, json=_guarded_response(usage, terminal_type, response_fields)),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"input": _GUARDED_PROMPT},
+        custom_llm_provider="openai",
+    )
+    events: Final = [event async for event in faked_stream]
+    return events[-1]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("faked", [False, True], ids=["streamed", "faked_stream"])
 @pytest.mark.parametrize("output_tokens", [None, 6], ids=["null_output", "reported_output"])
 @pytest.mark.parametrize(
     ("terminal_type", "response_fields", "finish_reason"),
@@ -1966,10 +1994,11 @@ async def test_bridged_chat_stream_logs_its_billed_counts_and_finish_reason_with
     terminal_type: Literal["response.completed", "response.incomplete"],
     response_fields: Mapping[str, object],
     finish_reason: str,
+    faked: bool,
 ) -> None:
     billed_output: Final = _estimated_counts()[1] if output_tokens is None else output_tokens
     recorder: Final = _SuccessRecordingLogger()
-    served: Final = await _stream_terminal_event(
+    served: Final = await (_faked_stream_terminal_event if faked else _stream_terminal_event)(
         {
             "input_tokens": 15,
             "output_tokens": output_tokens,
@@ -1993,6 +2022,38 @@ async def test_bridged_chat_stream_logs_its_billed_counts_and_finish_reason_with
     assert isinstance(served_response, ResponsesAPIResponse)
     served_fields: Final = served_response.model_dump(mode="json")
     assert {key: served_fields[key] for key in response_fields} == response_fields
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
+@pytest.mark.parametrize("iterated", ["async", "sync"])
+async def test_faked_stream_without_an_output_count_bills_what_a_real_stream_of_the_same_reply_bills(
+    iterated: str, terminal_type: Literal["response.completed", "response.incomplete"]
+) -> None:
+    usage: Final = {"input_tokens": 15, "output_tokens": None, "total_tokens": None}
+    response_fields: Final = _MAX_OUTPUT_TOKENS if terminal_type == "response.incomplete" else {}
+    real: Final = _SuccessRecordingLogger()
+    await _stream_terminal_event(
+        usage, _openai_logging_obj(callbacks=(real,)), terminal_type=terminal_type, response_fields=response_fields
+    )
+    faked: Final = _SuccessRecordingLogger()
+    faked_stream: Final = MockResponsesAPIStreamingIterator(
+        response=httpx.Response(200, json=_guarded_response(usage, terminal_type, response_fields)),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_openai_logging_obj(callbacks=(faked,)),
+        request_data={"input": _GUARDED_PROMPT},
+        custom_llm_provider="openai",
+    )
+
+    if iterated == "sync":
+        tuple(faked_stream)
+    else:
+        [event async for event in faked_stream]
+
+    await _wait_until(lambda: len(real.logged_payloads) == len(faked.logged_payloads) == 1)
+    assert _billed(real.logged_payloads[0])[:3] == (15, _estimated_counts()[1], 15 + _estimated_counts()[1])
+    assert _billed(faked.logged_payloads[0]) == _billed(real.logged_payloads[0])
 
 
 @pytest.mark.asyncio

@@ -34,7 +34,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.responses.streaming_iterator import _estimate_usage_safely
+from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator, _estimate_usage_safely
 from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, StandardLoggingPayload, TextCompletionResponse
 
@@ -2897,6 +2897,25 @@ class _ThreadRecordingEstimator:
         )
 
 
+async def _relayed(stream: AsyncIterator[object]) -> AsyncIterator[object]:
+    async for event in stream:
+        yield event
+
+
+def _served_by_router(served: BaseResponsesAPIStreamingIterator, primary: BaseResponsesAPIStreamingIterator) -> object:
+    from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper
+
+    wrapper: Final = FallbackResponsesStreamWrapper(
+        async_generator=_relayed(served), attempt=Mock(), source_iterator=primary
+    )
+    if served is not primary:
+        wrapper.adopt_fallback_headers(served)
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    "router", [None, "primary", "fallback"], ids=["direct", "router_served_primary", "router_served_fallback"]
+)
 @pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
 @pytest.mark.parametrize(
     "early_usage",
@@ -2922,6 +2941,7 @@ async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_cou
     estimates: int,
     early_usage: Mapping[str, object] | None,
     terminal_type: str,
+    router: str | None,
 ) -> None:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
@@ -2952,8 +2972,21 @@ async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_cou
         custom_llm_provider="openai",
         estimate_usage=estimator,
     )
+    failed_primary: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=b""),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+    )
     bridge: Final = OpenAiResponsesToChatCompletionStreamIterator(
-        streaming_response=responses_stream, sync_stream=False
+        streaming_response=(
+            responses_stream
+            if router is None
+            else _served_by_router(responses_stream, responses_stream if router == "primary" else failed_primary)
+        ),
+        sync_stream=False,
     )
 
     served_usages: Final = [chunk.usage async for chunk in bridge if getattr(chunk, "usage", None) is not None]

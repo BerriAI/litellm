@@ -254,6 +254,20 @@ def _usage_keeping_valid_fields(fields: Mapping[str, object]) -> ResponseAPIUsag
             return _usage_keeping_valid_fields(reduce(_without_path, invalid_paths, fields))
 
 
+def responses_api_response_keeping_valid_fields(fields: Mapping[str, object]) -> ResponsesAPIResponse:
+    try:
+        return ResponsesAPIResponse.model_validate(fields)
+    except ValidationError as error:
+        invalid: Final = frozenset(str(detail["loc"][0]) for detail in error.errors())
+    try:
+        valid_part: Final = ResponsesAPIResponse.model_validate(
+            {key: value for key, value in fields.items() if key not in invalid}
+        )
+    except ValidationError:
+        return ResponsesAPIResponse.model_construct(None, **fields)
+    return valid_part.model_copy(update={key: value for key, value in fields.items() if key in invalid})
+
+
 @runtime_checkable
 class FillsMissingUsageCounts(Protocol):
     def usage_with_missing_counts_filled(self, usage: object) -> ResponseAPIUsage | None: ...
