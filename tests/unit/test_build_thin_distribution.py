@@ -103,7 +103,7 @@ def test_thin_wheel_is_refused_when_a_shared_file_differs_between_the_wheels(tmp
     core: Final = _wheel(
         tmp_path, "litellm_core", {**SHARED, "litellm/__init__.py": b"another tree"}, "Name: litellm-core\n\n", None
     )
-    with pytest.raises(SystemExit, match="litellm/__init__.py differs between the wheels"):
+    with pytest.raises(SystemExit, match=r"litellm/__init__\.py differs between the wheels"):
         BUILD.build_thin_wheel(full, core, tmp_path / "out")
 
 

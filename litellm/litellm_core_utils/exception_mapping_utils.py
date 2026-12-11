@@ -2965,7 +2965,13 @@ def exception_type(
         return original_exception
     if _is_guardrail_block(original_exception):
         return original_exception
-    missing_provider: Final = missing_provider_error(original_exception, custom_llm_provider)
+    missing_provider: Final = (
+        missing_provider_error(
+            original_exception, custom_llm_provider if isinstance(custom_llm_provider, str) else None
+        )
+        if isinstance(original_exception, ImportError)
+        else None
+    )
     if missing_provider is not None:
         return missing_provider
     if isinstance(original_exception, ImportError) and (
