@@ -382,7 +382,10 @@ async fn team_key_user_counter_follows_apply_user_budget_to_team_keys(
     )
     .await;
 
-    assert_eq!(counter(&harness, "spend:user:user-1"), expected_user_counter);
+    assert_eq!(
+        counter(&harness, "spend:user:user-1"),
+        expected_user_counter
+    );
     assert_eq!(counter(&harness, "spend:team:team-1"), Some(0.25));
     assert_eq!(
         counter(&harness, "spend:team_member:user-1:team-1"),

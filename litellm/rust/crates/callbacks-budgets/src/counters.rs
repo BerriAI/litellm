@@ -268,9 +268,7 @@ pub(crate) fn plan(step: &CounterStep) -> Vec<Scope> {
     }
     let exempt_user = step.team_id.as_deref().is_some_and(|id| !id.is_empty())
         && !step.apply_user_budget_to_team_keys;
-    if !exempt_user
-        && let Some(user_id) = &step.user_id
-    {
+    if !exempt_user && let Some(user_id) = &step.user_id {
         scopes.push(Scope::sequential([
             counter(
                 SpendCounter::User(user_id.clone()),
@@ -479,7 +477,11 @@ mod tests {
         assert_eq!(has_user_scope, expect_user_scope);
         if let Some(team) = team_id {
             assert!(planned.iter().any(|scope| {
-                scope == &vec![format!("spend:team:{team}"), format!("windows:team_id:{team}")]
+                scope
+                    == &vec![
+                        format!("spend:team:{team}"),
+                        format!("windows:team_id:{team}"),
+                    ]
             }));
             assert!(
                 planned
