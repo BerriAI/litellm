@@ -40,7 +40,7 @@ def gateway(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 
 async def _publish(prisma: SimpleNamespace, **fields: object) -> Artifact:
-    request = PublishRequest.model_validate({"html": PAGE, "title": "Report", **fields})
+    request = PublishRequest.model_validate({"format": "html", "content": PAGE, "title": "Report", **fields})
     published = await service.publish(prisma, db_settings(), OWNER, request)
     assert not isinstance(published, Refused), published.reason
     return published
@@ -56,14 +56,22 @@ async def test_opening_returns_the_page_to_whoever_may_see_it_and_one_404_to_eve
     gateway.sign_in("out")
     denied, missing = gateway.get(f"/artifact/{published.artifact_id}"), gateway.get("/artifact/no-such-artifact")
 
-    assert (as_owner.status_code, as_owner.json()["html"], as_owner.json()["can_edit"]) == (200, PAGE, True)
+    assert (as_owner.status_code, as_owner.json()["source"]["content"], as_owner.json()["can_edit"]) == (
+        200,
+        PAGE,
+        True,
+    )
     assert (
         as_owner.json()["owner_user_email"],
         as_owner.json()["allow_public_links"],
         as_owner.json()["allow_sharing_with_everyone"],
     ) == ("owner@example.com", False, True)
     assert as_owner.headers["cache-control"] == "private, no-store"
-    assert (as_teammate.status_code, as_teammate.json()["html"], as_teammate.json()["can_edit"]) == (200, PAGE, False)
+    assert (as_teammate.status_code, as_teammate.json()["source"]["content"], as_teammate.json()["can_edit"]) == (
+        200,
+        PAGE,
+        False,
+    )
     assert (
         as_teammate.json()["owner_user_email"],
         as_teammate.json()["allow_public_links"],
@@ -168,7 +176,7 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
 
     assert (
         opened.status_code,
-        opened.json()["html"],
+        opened.json()["source"]["content"],
         opened.json()["shared_with"],
         opened.json()["can_edit"],
         opened.json()["owner_user_email"],
