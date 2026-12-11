@@ -406,15 +406,14 @@ def validate_url(url: str) -> tuple[str, str]:
     # to a different server because the cert wouldn't match.
     # When SSL verification is disabled, this defense doesn't apply, so
     # we rewrite to the validated IP like HTTP.
+    from litellm.secret_managers.main import str_to_bool
+
     env_ssl_verify: Final = os.getenv("SSL_VERIFY")
-    env_ssl_disabled: Final = env_ssl_verify is not None and env_ssl_verify.strip().lower() in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
-    ssl_verify: Final = getattr(litellm, "ssl_verify", True)
-    if parsed.scheme == "https" and ssl_verify is not False and not env_ssl_disabled:
+    ssl_verify: Final = env_ssl_verify if env_ssl_verify is not None else getattr(litellm, "ssl_verify", True)
+    ssl_verify_disabled: Final = ssl_verify is False or (
+        isinstance(ssl_verify, str) and not os.path.exists(ssl_verify) and str_to_bool(ssl_verify) is False
+    )
+    if parsed.scheme == "https" and not ssl_verify_disabled:
         return url, host_header
 
     # For HTTP, rewrite URL to connect to the validated IP directly

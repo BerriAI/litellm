@@ -291,11 +291,20 @@ def _validate_fetch_url(url: str) -> tuple[str, str | None] | SkillImportError:
 
 def _build_request(url: str, headers: Mapping[str, str], host_header: str | None) -> httpx.Request:
     request_headers: Final = {**headers, **({"Host": host_header} if host_header is not None else {})}
+    sni_host: Final = (
+        urlsplit(f"https://{host_header}").hostname
+        if host_header is not None and urlsplit(url).scheme == "https"
+        else None
+    )
+    extensions: Final = {
+        "timeout": httpx.Timeout(30).as_dict(),
+        **({"sni_hostname": sni_host} if sni_host else {}),
+    }
     return httpx.Request(
         "GET",
         url,
         headers=request_headers,
-        extensions={"timeout": httpx.Timeout(30).as_dict()},
+        extensions=extensions,
     )
 
 

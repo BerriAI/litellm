@@ -140,8 +140,8 @@ function resolveSourceSelectorMeta(
   const needsRef = requiresBrowserRefConfirmation(sourcePreview, sourceRef);
   const displayPreview = needsRef ? null : sourcePreview;
   const isArchive = sourcePreview?.parsed.source === "archive";
-  const archivePathLock = isArchive ? "archive" : undefined;
-  const pathLock = sourcePreview?.pathFromUrl ? "gitSubdir" : archivePathLock;
+  const archivePathLock: "archive" | undefined = isArchive ? "archive" : undefined;
+  const pathLock: "gitSubdir" | "archive" | undefined = sourcePreview?.pathFromUrl ? "gitSubdir" : archivePathLock;
   const referenceFields = isArchive ? (["path"] as const) : (["ref", "path"] as const);
   const sourceFields = mode === "import" ? (["skill", "ref", "path"] as const) : referenceFields;
   const lockedValues: Partial<Record<keyof SkillFormValues, string>> = {

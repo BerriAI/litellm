@@ -452,3 +452,4 @@ async def test_custom_host_https_pins_validated_ip_when_ssl_verify_env_is_false(
     assert len(seen) == 1
     assert str(seen[0].url) == "https://93.184.216.34/api/v4/projects/team%2Fskills/repository/archive.zip"
     assert seen[0].headers["host"] == "git.public.example"
+    assert seen[0].extensions["sni_hostname"] == "git.public.example"
