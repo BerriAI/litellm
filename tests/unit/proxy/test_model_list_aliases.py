@@ -981,3 +981,14 @@ async def test_v1_models_reads_no_more_other_teams_at_once_than_the_database_loo
 
     assert await _v1_models(caller, request=_models_request()) == _BOTH_TEAMS_LISTING
     assert cache.most_in_flight == PROXY_DB_LOOKUP_MAX_CONCURRENCY
+
+
+@pytest.mark.asyncio
+async def test_v1_models_lists_a_jwt_user_with_the_proxy_admin_role_every_team_the_token_names(
+    team_rows: UserApiKeyCache,
+) -> None:
+    await _store_teams(team_rows, _team_a(), _team_b())
+    member: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+    admin: Final = member.model_copy(update={"user_role": LitellmUserRoles.PROXY_ADMIN})
+
+    assert await _v1_models(admin, request=_models_request()) == _BOTH_TEAMS_LISTING
