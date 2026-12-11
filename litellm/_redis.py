@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 from functools import lru_cache, reduce
 from types import MappingProxyType
 from typing import Final
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import redis
 import redis.asyncio as async_redis
@@ -515,10 +515,18 @@ def get_redis_url_from_environment():
     return f"{redis_protocol}://{auth_part}{os.environ['REDIS_HOST']}:{os.environ['REDIS_PORT']}"
 
 
+def _joined_url(parts: SplitResult) -> str:
+    """`urlunsplit`, keeping the `//` of a `unix://` url, which urllib writes only for schemes it knows carry a host."""
+    joined: Final = urlunsplit(parts)
+    marker: Final = f"{parts.scheme}://"
+    if not parts.scheme or joined.startswith(marker):
+        return joined
+    return marker + joined.removeprefix(f"{parts.scheme}:")
+
+
 def _url_without_userinfo(url: str) -> str:
     parts: Final = urlsplit(url)
-    netloc: Final = parts.netloc.rsplit("@", 1)[-1]
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return _joined_url(parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1]))
 
 
 def _setting_text(redis_kwargs: Mapping[str, object], setting: str) -> str | None:
@@ -635,7 +643,7 @@ def _url_without_query_credentials(url: str) -> str:
     kept: Final = tuple(pair for pair in pairs if pair[0] not in _URL_QUERY_CREDENTIALS)
     if len(kept) == len(pairs):
         return url
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), parts.fragment))
+    return _joined_url(parts._replace(query=urlencode(kept)))
 
 
 def _with_provider(
