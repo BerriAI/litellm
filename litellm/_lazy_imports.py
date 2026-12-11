@@ -124,6 +124,7 @@ def _provider_list() -> object:
 
 _LITELLM_FACTORIES: Final[Mapping[str, Callable[[], object]]] = MappingProxyType(
     {
+        "_key_management_settings": _instance_of("KeyManagementSettings"),
         "vertexAITextEmbeddingConfig": _instance_of("VertexAITextEmbeddingConfig"),
         "in_memory_llm_clients_cache": _instance_of("LLMClientCache"),
         "module_level_aclient": _module_level_aclient,

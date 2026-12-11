@@ -40,7 +40,7 @@ from collections.abc import Mapping
 if TYPE_CHECKING:
     from litellm.types.integrations.datadog import DatadogInitParams
     from litellm.types.integrations.newrelic import NewRelicInitParams
-from litellm.litellm_core_utils.core_helpers import drop_params_env_flag, env_flag
+from litellm.litellm_core_utils.env_flags import drop_params_env_flag, env_flag
 if TYPE_CHECKING:
     from litellm.types.integrations.pointfive import PointFiveInitParams
     from litellm.types.integrations.zerobus import ZerobusInitParams
@@ -584,8 +584,6 @@ secret_manager_client: object | None = (
 )
 _google_kms_resource_name: Optional[str] = None
 _key_management_system: Optional["KeyManagementSystem"] = None
-# Note: KeyManagementSettings must be eagerly imported because _key_management_settings
-# is accessed during import time in secret_managers/main.py
 #### PII MASKING ####
 output_parse_pii: bool = False
 #############################################
@@ -1489,14 +1487,11 @@ all_embedding_models = set(_known_embedding_models())
 ####### VIDEO GENERATION MODELS ###################
 openai_video_generation_models = ["sora-2"]
 
-# Import KeyManagementSettings here (before utils import) because _key_management_settings
-# is accessed during import time in secret_managers/main.py (via dd_tracing -> datadog -> _service_logger -> utils)
-from litellm.types.secret_managers.main import KeyManagementSettings
-
-_key_management_settings: KeyManagementSettings = KeyManagementSettings()
-
-# client must be imported immediately as it's used as a decorator at function definition time
 if TYPE_CHECKING:
+    from litellm.types.secret_managers.main import KeyManagementSettings
+
+    _key_management_settings: KeyManagementSettings
+
     from .utils import client
 
 
@@ -2599,7 +2594,7 @@ if TYPE_CHECKING:
 
     from litellm.types.secret_managers.main import (
         KeyManagementSystem,
-        KeyManagementSettings,  # Not lazy-loaded - needed for _key_management_settings initialization
+        KeyManagementSettings,
     )
 
     from litellm.integrations.custom_logger import CustomLogger

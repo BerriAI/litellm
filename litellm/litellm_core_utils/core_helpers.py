@@ -27,7 +27,12 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, KUBERNETES_POD_ROUTING_KEY
+from litellm.litellm_core_utils.attribute_shapes import as_object_list as as_object_list
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
+from litellm.litellm_core_utils.env_flags import DROP_PARAMS_ENV_VAR as DROP_PARAMS_ENV_VAR
+from litellm.litellm_core_utils.env_flags import drop_params_env_flag as drop_params_env_flag
+from litellm.litellm_core_utils.env_flags import env_flag as env_flag
+from litellm.litellm_core_utils.env_flags import lax_bool as lax_bool
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
 from litellm.types.litellm_params import MCP_HANDLER_KWARG_NAMES
@@ -137,9 +142,6 @@ def safe_divide_seconds(seconds: float, denominator: float, default: float | Non
     return float(seconds / denominator)
 
 
-_LAX_BOOL: Final = TypeAdapter(bool)
-
-
 def as_str_mapping(value: object) -> Mapping[str, object] | None:
     return value if isinstance(value, (dict, Mapping)) else None
 
@@ -180,10 +182,6 @@ def is_undecodable_json_object(payload: str) -> bool:
     except (ValueError, RecursionError):
         return True
     return False
-
-
-def as_object_list(value: object) -> Sequence[object] | None:
-    return value if isinstance(value, list) else None
 
 
 _OBJECT_ENTRIES: Final = TypeAdapter(list[object])
@@ -411,39 +409,12 @@ def attribute_items(source: object, name: str) -> Iterable[object]:
     return iter_items(value) if value else ()
 
 
-def lax_bool(value: object) -> bool | None:
-    if value is None or isinstance(value, bool):
-        return value
-    try:
-        return _LAX_BOOL.validate_python(value.strip() if isinstance(value, str) else value)
-    except ValidationError:
-        return None
-
-
 def normalize_drop_params(value: object) -> bool | None:
     return lax_bool(value)
 
 
 def drops_unsupported_params(drop_params: object) -> bool:
     return litellm.drop_params is True or normalize_drop_params(drop_params) is True
-
-
-DROP_PARAMS_ENV_VAR: Final = "LITELLM_DROP_PARAMS"
-
-
-def env_flag(environ: Mapping[str, str], name: str, logger: logging.Logger) -> bool:
-    configured: Final = environ.get(name, "").strip()
-    if configured == "":
-        return False
-    normalized: Final = lax_bool(configured)
-    if normalized is None:
-        logger.warning("%s=%r is not a flag value, treating it as on. Set it to true or false", name, configured)
-        return True
-    return normalized
-
-
-def drop_params_env_flag(environ: Mapping[str, str], logger: logging.Logger) -> bool:
-    return env_flag(environ, DROP_PARAMS_ENV_VAR, logger)
 
 
 def safe_divide(
