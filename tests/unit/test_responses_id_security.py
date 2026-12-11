@@ -5,7 +5,7 @@ Tests the security hook that prevents user B from seeing response from user A.
 """
 
 import datetime
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -24,10 +24,13 @@ from litellm.proxy.hooks.responses_id_security import (
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
+    BaseLiteLLMOpenAIResponseObject,
     GenericEvent,
     ResponseAPIUsage,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
+    ResponseFailedEvent,
+    ResponseIncompleteEvent,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
 )
@@ -1744,3 +1747,106 @@ class TestDeleteAnswersWithTheIdTheClientHolds:
         assert [hook._decrypt_response_id(logged_id) for logged_id in recorder.callback_response_ids] == [
             (_RAW_UPSTREAM_RESPONSE_ID, "admin-user", "admin-team")
         ]
+
+
+async def _yield_events(*events: object) -> AsyncIterator[object]:
+    for event in events:
+        yield event
+
+
+class TestMissingOrEmptyResponseIdPassesThroughSafely:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("event_cls", "event_type", "status"),
+        [
+            (ResponseFailedEvent, ResponsesAPIStreamEvents.RESPONSE_FAILED, "failed"),
+            (ResponseIncompleteEvent, ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, "incomplete"),
+        ],
+        ids=["response.failed", "response.incomplete"],
+    )
+    async def test_stream_forwards_terminal_event_with_missing_nested_id(
+        self,
+        salt_key_env: str,
+        event_cls: type[BaseLiteLLMOpenAIResponseObject],
+        event_type: ResponsesAPIStreamEvents,
+        status: str,
+    ) -> None:
+        hook: Final = _hook()
+        caller: Final = _auth().model_copy(update={"request_route": "/v1/responses"})
+        terminal_event: Final = event_cls.model_construct(
+            type=event_type,
+            response=ResponsesAPIResponse.model_construct(status=status),
+        )
+
+        forwarded: Final = [
+            chunk
+            async for chunk in hook.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=caller,
+                response=_yield_events(terminal_event),
+                request_data={},
+            )
+        ]
+
+        assert forwarded == [terminal_event]
+        assert not hasattr(forwarded[0].response, "id")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event",
+        [
+            ResponseFailedEvent.model_construct(
+                type=ResponsesAPIStreamEvents.RESPONSE_FAILED,
+                response=ResponsesAPIResponse.model_construct(id="", status="failed"),
+            ),
+            GenericEvent(type="response.failed", response={"id": "", "status": "failed"}),
+        ],
+        ids=["typed-empty-id", "dict-empty-id"],
+    )
+    async def test_stream_leaves_empty_nested_id_untouched(
+        self,
+        salt_key_env: str,
+        event: BaseLiteLLMOpenAIResponseObject,
+    ) -> None:
+        hook: Final = _hook()
+        caller: Final = _auth().model_copy(update={"request_route": "/v1/responses"})
+
+        forwarded: Final = [
+            chunk
+            async for chunk in hook.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=caller,
+                response=_yield_events(event),
+                request_data={},
+            )
+        ]
+
+        assert forwarded == [event]
+        nested: Final = getattr(forwarded[0], "response", None)
+        assert (nested["id"] if isinstance(nested, dict) else nested.id) == ""
+
+    @pytest.mark.asyncio
+    async def test_post_call_success_returns_response_with_missing_id(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        response: Final = ResponsesAPIResponse.model_construct(status="failed")
+
+        result: Final = await hook.async_post_call_success_hook(
+            data={},
+            user_api_key_dict=_auth(),
+            response=response,
+        )
+
+        assert result is response
+        assert not hasattr(result, "id")
+
+    @pytest.mark.asyncio
+    async def test_post_call_success_leaves_empty_id_untouched(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        response: Final = ResponsesAPIResponse.model_construct(id="", status="failed")
+
+        result: Final = await hook.async_post_call_success_hook(
+            data={},
+            user_api_key_dict=_auth(),
+            response=response,
+        )
+
+        assert result is response
+        assert result.id == ""
