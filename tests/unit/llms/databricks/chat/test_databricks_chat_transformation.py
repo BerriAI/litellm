@@ -3314,3 +3314,70 @@ def test_completion_sends_extra_body_tools_and_max_tokens_to_databricks_unchange
     request_body: Final = json.loads(upstream.calls[0].request.read())
     assert request_body["tools"] == tools
     assert request_body["max_tokens"] == 60
+
+
+def test_completion_forwards_logprobs_and_returns_the_reported_log_probabilities(respx_mock: respx.MockRouter) -> None:
+    reported_logprobs: Final = {
+        "content": [
+            {
+                "token": "Hi",
+                "logprob": -0.25,
+                "bytes": [72, 105],
+                "top_logprobs": [
+                    {"token": "Hi", "logprob": -0.25, "bytes": [72, 105]},
+                    {"token": "Hello", "logprob": -1.5, "bytes": [72, 101, 108, 108, 111]},
+                ],
+            }
+        ]
+    }
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Hi"},
+                        "finish_reason": "stop",
+                        "logprobs": reported_logprobs,
+                    }
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="databricks/databricks-meta-llama-3-3-70b-instruct",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="fake-databricks-api-key",
+        num_retries=0,
+        logprobs=True,
+        top_logprobs=2,
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert {key: request_body.get(key) for key in ("logprobs", "top_logprobs")} == {"logprobs": True, "top_logprobs": 2}
+    assert response.choices[0].logprobs.model_dump(exclude_none=True) == reported_logprobs
+
+
+def test_claude_on_databricks_still_rejects_logprobs(respx_mock: respx.MockRouter) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="logprobs"):
+        litellm.completion(
+            model="databricks/databricks-claude-sonnet-4-5",
+            messages=[{"role": "user", "content": "Say hi"}],
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="fake-databricks-api-key",
+            num_retries=0,
+            logprobs=True,
+            top_logprobs=2,
+        )
+
+    assert upstream.call_count == 0

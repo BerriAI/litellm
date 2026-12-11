@@ -503,6 +503,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             "reasoning_effort",
             "thinking",
             "service_tier",
+            *(() if model is not None and "claude" in model else ("logprobs", "top_logprobs")),
         ]
 
     @staticmethod
@@ -941,7 +942,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 finish_reason=finish_reason,
                 index=choice["index"],
                 message=translated_message,
-                logprobs=None,
+                logprobs=choice.get("logprobs"),
                 enhancements=None,
             )
 
