@@ -2626,7 +2626,7 @@ mod tests {
         assert_eq!(mismatched, Vec::<&str>::new());
     }
 
-    #[test]
+    #[rstest]
     fn the_leading_thinking_retry_matches_the_cases_shared_with_python() {
         let fixture: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),

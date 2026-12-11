@@ -724,7 +724,7 @@ async def test_a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_o
             messages=[*_weather_round(unsigned), *prefill],
             model="anthropic/claude-opus-4-1",
             api_base="http://gateway.test",
-            api_key="sk-test",
+            api_key="<API_KEY>",
             thinking=_THINKING_ON,
         )
 
@@ -753,7 +753,7 @@ async def test_the_leading_thinking_retry_drops_a_clear_thinking_edit_so_thinkin
             messages=_weather_round({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}),
             model="anthropic/claude-opus-4-1",
             api_base="http://gateway.test",
-            api_key="sk-test",
+            api_key="<API_KEY>",
             thinking=_THINKING_ON,
             context_management=clear_thinking,
         )
@@ -856,7 +856,7 @@ async def test_a_final_turn_that_did_not_open_with_unsigned_thinking_gets_the_pr
                 messages=messages,
                 model="anthropic/claude-opus-4-1",
                 api_base="http://gateway.test",
-                api_key="sk-test",
+                api_key="<API_KEY>",
                 thinking=_THINKING_ON,
             )
 

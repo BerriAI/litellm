@@ -261,7 +261,7 @@ fn weather_round(thinking: Option<Value>) -> Value {
 
 fn thinking_on(call: MessagesCall, api_base: String, messages: Value) -> MessagesCall {
     MessagesCall {
-        api_key: Some("sk-ant".into()),
+        api_key: Some("<API_KEY>".into()),
         api_base: Some(api_base),
         ..with_fields(
             call,
@@ -283,7 +283,7 @@ fn on_bedrock_invoke(call: MessagesCall) -> MessagesCall {
         custom_llm_provider: None,
         litellm_params: serde_json::from_value(json!({
             "model": BEDROCK_OPUS_4_1,
-            "aws_access_key_id": "AKIARETRYTEST",
+            "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
             "aws_secret_access_key": "retry-test-secret",
         }))
         .unwrap(),
