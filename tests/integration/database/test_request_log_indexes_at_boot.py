@@ -74,6 +74,7 @@ INDEX_BUILD_LINES: Final = ("Building index", "Attached index")
 BUILD_SECONDS: Final = 60
 SPEND_LOGS_INDEXES: Final = (
     "LiteLLM_SpendLogs_api_key_startTime_idx",
+    "LiteLLM_SpendLogs_custom_llm_provider_startTime_idx",
     "LiteLLM_SpendLogs_litellm_call_id_idx",
     "LiteLLM_SpendLogs_session_id_idx",
     "LiteLLM_SpendLogs_startTime_request_id_idx",
