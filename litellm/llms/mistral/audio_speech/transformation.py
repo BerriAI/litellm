@@ -28,6 +28,17 @@ if TYPE_CHECKING:
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 
 
+# Documented /v1/audio/speech fields forwarded as-is: https://docs.mistral.ai/api/endpoint/audio/speech
+# "metadata" is left out because LiteLLM's own metadata kwarg shares the name; "stream" changes the response shape.
+_MISTRAL_BODY_FIELDS: Final = (
+    "conversation_history",
+    "expressiveness",
+    "phoneme_hints",
+    "prompt_cache_key",
+    "watermarking",
+)
+
+
 class MistralTextToSpeechException(BaseLLMException):
     pass
 
@@ -84,17 +95,19 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         voice: object = None,
         drop_params: bool = False,
         kwargs: Mapping[str, object] | None = None,
-    ) -> tuple[str | None, dict[str, str]]:  # mutable-ok: base class contract returns a plain dict
+    ) -> tuple[str | None, dict[str, object]]:  # mutable-ok: base class contract returns a plain dict
         response_format: Final = optional_params.get("response_format")
         ref_audio: Final = kwargs.get("ref_audio") if kwargs else None
         voice_id_kwarg: Final = kwargs.get("voice_id") if kwargs else None
         mapped_voice: Final = self._resolve_voice_id(voice) or self._resolve_voice_id(voice_id_kwarg)
-        mapped_params: Final = {
-            key: value
-            for key, value in (("response_format", response_format), ("ref_audio", ref_audio))
-            if isinstance(value, str)
+        return mapped_voice, {
+            **{
+                key: value
+                for key, value in (("response_format", response_format), ("ref_audio", ref_audio))
+                if isinstance(value, str)
+            },
+            **{key: value for key in _MISTRAL_BODY_FIELDS if kwargs and (value := kwargs.get(key)) is not None},
         }
-        return mapped_voice, mapped_params
 
     def validate_environment(
         self,
@@ -141,6 +154,7 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
                 **({"voice_id": voice} if voice else {}),
                 **({"response_format": response_format} if isinstance(response_format, str) else {}),
                 **({"ref_audio": ref_audio} if isinstance(ref_audio, str) else {}),
+                **{key: value for key in _MISTRAL_BODY_FIELDS if (value := optional_params.get(key)) is not None},
             },
             "headers": {"Content-Type": "application/json"},
         }
