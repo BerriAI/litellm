@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import MCPDiscovery from "./mcp_discovery";
 import { fetchDiscoverableMCPServers } from "@/components/networking";
 import type { DiscoverableMCPServer } from "@/components/mcp_tools/types";
@@ -42,6 +42,65 @@ const defaultProps = {
 };
 
 describe("MCPDiscovery", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("searches outside the gateway only on request and reuses the matching preset", async () => {
+    const preset = { ...slackServer, url: "https://publisher.example/mcp", auth_type: "oauth2" };
+    vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({ servers: [preset], categories: [] });
+    const remote = {
+      name: "example/published",
+      description: "Publisher record",
+      remotes: [{ type: "streamable-http", url: preset.url }],
+    };
+    const fetchRegistry = vi.fn().mockResolvedValue(Response.json({ servers: [{ server: remote }], metadata: {} }));
+    vi.stubGlobal("fetch", fetchRegistry);
+    const onSelectServer = vi.fn();
+    renderWithProviders(<MCPDiscovery {...defaultProps} onSelectServer={onSelectServer} />);
+    await screen.findByText(preset.title);
+    fireEvent.change(screen.getByPlaceholderText("Search servers..."), { target: { value: "Slack" } });
+    expect(fetchRegistry).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Search the public MCP Registry for “Slack”" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Configure" }));
+    expect(onSelectServer).toHaveBeenCalledWith(preset);
+    const [url, init] = fetchRegistry.mock.calls[0];
+    expect(new URL(url).searchParams.get("search")).toBe("Slack");
+    expect(init).toMatchObject({ credentials: "omit", referrerPolicy: "no-referrer" });
+  });
+
+  it("offers a remote configuration for a registry-only server and a record for package-only installations", async () => {
+    const url = "https://remote.example/mcp";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          servers: [
+            {
+              server: {
+                name: "example/remote",
+                title: "Example Remote",
+                description: "Hosted",
+                remotes: [{ type: "streamable-http", url }],
+              },
+            },
+            { server: { name: "example/local", description: "Local package" } },
+          ],
+          metadata: {},
+        }),
+      ),
+    );
+    const onSelectServer = vi.fn();
+    renderWithProviders(<MCPDiscovery {...defaultProps} onSelectServer={onSelectServer} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Search the public MCP Registry" }));
+    expect(await screen.findByRole("link", { name: "View record" })).toHaveAttribute(
+      "href",
+      expect.stringContaining("example%2Flocal"),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Configure" }));
+    expect(onSelectServer).toHaveBeenCalledWith(expect.objectContaining({ name: "remote", transport: "http", url }));
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     setServerRootPath("/");

@@ -14380,6 +14380,19 @@
       "noServers": "未找到服务器。",
       "addCustomServer": "添加自定义服务器"
     },
+    "directory": {
+      "name": "公共 MCP 注册表",
+      "hint": "搜索发布者列出的服务器。配置托管端点，或查看注册表记录以了解其他安装选项。",
+      "search": "搜索公共 MCP 注册表",
+      "searchAction": "搜索",
+      "configure": "配置",
+      "metadata": "查看记录",
+      "failed": "无法加载公共注册表。",
+      "retry": "重试",
+      "more": "加载更多",
+      "searchFor": "在公共 MCP 注册表中搜索“{{query}}”",
+      "browse": "搜索公共 MCP 注册表"
+    },
     "gatewaySessionsTab": {
       "unknown": "（未知）",
       "idle": {

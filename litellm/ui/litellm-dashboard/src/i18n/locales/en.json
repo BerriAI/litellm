@@ -14433,6 +14433,19 @@
       "noServers": "No servers found.",
       "addCustomServer": "Add a custom server"
     },
+    "directory": {
+      "name": "Public MCP Registry",
+      "hint": "Search publisher-listed servers. Configure a hosted endpoint or view the registry record for other installation options.",
+      "search": "Search the public MCP Registry",
+      "searchAction": "Search",
+      "configure": "Configure",
+      "metadata": "View record",
+      "failed": "Could not load the public registry.",
+      "retry": "Retry",
+      "more": "Load more",
+      "searchFor": "Search the public MCP Registry for “{{query}}”",
+      "browse": "Search the public MCP Registry"
+    },
     "gatewaySessionsTab": {
       "unknown": "(unknown)",
       "idle": {

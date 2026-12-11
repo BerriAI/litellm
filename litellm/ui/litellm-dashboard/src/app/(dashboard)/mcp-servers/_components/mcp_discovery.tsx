@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect } from "react";
+import { PublicMCPRegistry } from "./PublicMCPRegistry";
 import { Search } from "lucide-react";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -246,6 +247,9 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
               </div>
             ))}
         </div>
+        {isVisible && !loading && !error && servers.length > 0 && (
+          <PublicMCPRegistry initialQuery={searchQuery} presets={servers} onSelect={onSelectServer} />
+        )}
       </DialogContent>
     </Dialog>
   );
