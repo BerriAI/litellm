@@ -66,7 +66,7 @@ async def test_list_mcp_tools_threads_caller_session_without_inventing_from_trac
     assert with_session["litellm_session_id"] == "sess-list-1"
     with_meta: Final = with_session["metadata"]
     assert isinstance(with_meta, dict)
-    assert with_meta["session_id"] == "sess-list-1"
+    assert (with_meta["session_id"], with_meta["trace_id"]) == ("sess-list-1", "sess-list-1")
     assert isinstance(with_meta["headers"], dict)
     assert with_meta["headers"]["langfuse_session_id"] == "lf-list-1"
 

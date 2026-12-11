@@ -2,10 +2,12 @@
 in the tracing backend, so every span an MCP request exports has to carry that session, and only for a caller the
 proxy admitted."""
 
+import gzip
 import json
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, cast
 
@@ -128,6 +130,57 @@ def tool_calling_provider() -> Iterator[Wire]:
 
     with wire_server(reply) as wire:
         yield wire
+
+
+@pytest.fixture(scope="module")
+def langsmith_runs() -> Iterator[Wire]:
+    with wire_server(lambda _request: Reply(status=202, body=b"{}")) as wire:
+        yield wire
+
+
+@pytest.fixture(scope="module")
+def langsmith_proxy(
+    langsmith_runs: Wire, otel_audit_config: AuditConfigWriter, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("mcp-caller-session-langsmith")
+    with _booted(
+        directory,
+        otel_audit_config(directory, {"callbacks": ["langsmith"]}),
+        {
+            "LANGSMITH_API_KEY": "-".join(("lsv2", "synthetic", uuid.uuid4().hex)),
+            "LANGSMITH_PROJECT": "mcp-caller-session",
+            "LANGSMITH_BASE_URL": langsmith_runs.url,
+            "DEFAULT_FLUSH_INTERVAL_SECONDS": "1",
+        },
+    ) as owned:
+        yield owned.gateway
+
+
+def _unzipped(body: bytes) -> bytes:
+    return gzip.decompress(body) if body[:2] == b"\x1f\x8b" else body
+
+
+@dataclass
+class _LangsmithRuns:
+    wire: Wire
+    posted: tuple[Mapping[str, JsonValue], ...] = ()
+
+    def mcp_runs(self, session: str) -> tuple[Mapping[str, JsonValue], ...]:
+        self.posted = (
+            *self.posted,
+            *(
+                run
+                for request in self.wire.drain()
+                if request.method == "POST" and request.target.endswith("/runs/batch")
+                for run in json.loads(_unzipped(request.body)).get("post", [])
+            ),
+        )
+        return tuple(
+            run
+            for run in self.posted
+            if session in json.dumps(run)
+            and cast("Mapping[str, JsonValue]", run["inputs"]).get("call_type") in ("list_mcp_tools", "call_mcp_tool")
+        )
 
 
 @pytest.fixture(scope="module")
@@ -347,6 +400,48 @@ def test_mcp_tools_run_inside_a_model_request_carry_the_callers_session(
 
     assert _sessions(spans, _is_tool_listing) == [session]
     assert _sessions(spans, _is_tool_call) == [session]
+
+
+@pytest.mark.parametrize("header", ["x-litellm-session-id", "x-claude-code-session-id"])
+def test_mcp_runs_sent_to_langsmith_never_name_the_callers_session_as_a_langsmith_session(
+    header: str, langsmith_proxy: Gateway, langsmith_runs: Wire, tool_calling_provider: Wire
+) -> None:
+    session: Final = _session()
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    gateway_tools: Final = {
+        "type": "mcp",
+        "server_url": "litellm_proxy",
+        "server_label": "litellm",
+        "require_approval": "never",
+    }
+    delivered: Final = _LangsmithRuns(langsmith_runs)
+    with scripted_peer(echo_tool("echo")) as peer, langsmith_proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=tool_calling_provider.url + "/v1")
+        server_id: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        caller: Final = McpCaller(langsmith_proxy, key, "mcp", alias, headers={header: session})
+        assert caller.list_tools().error is None
+        outcome: Final = caller.call(f"{alias}-echo", {"note": "hi"})
+        assert outcome.error is None, outcome.raw
+        answered: Final = langsmith_proxy.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": "hi"}], "tools": [gateway_tools]},
+            key=key,
+            headers={header: session},
+        )
+        assert answered.status_code == 200, answered.text
+
+        runs: Final = eventually(
+            lambda: delivered.mcp_runs(session),
+            lambda found: (
+                sorted(cast("Mapping[str, JsonValue]", run["inputs"])["call_type"] for run in found)
+                == ["call_mcp_tool", "call_mcp_tool", "list_mcp_tools", "list_mcp_tools"]
+            ),
+            seconds=60,
+        )
+
+    assert [run.get("session_id") for run in runs] == [None, None, None, None]
 
 
 @on_langfuse
