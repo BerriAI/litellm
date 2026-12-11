@@ -11,10 +11,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.types.proxy.policy_engine import (
     GuardrailPipeline,
     PipelineTestRequest,
@@ -593,7 +593,7 @@ async def get_resolved_guardrails(policy_id: str):
 
 @router.post(
     "/policies/test-pipeline",
-    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["Policies"],
     dependencies=[Depends(user_api_key_auth)],
 )

@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.telemetry.runtime import StoredChoice, TelemetryRuntime
 from litellm.proxy.telemetry.settings import FLUSH_INTERVAL_SECONDS, TelemetryDestination
 from litellm.proxy.telemetry.store import StoredReport, TelemetryStore, store_read_errors
@@ -62,7 +62,7 @@ def telemetry_sink() -> TelemetrySink | None:
 
 @router.post(
     "/telemetry/ui_events",
-    openapi_extra=control_plane(ControlPlaneAccess.PUBLIC),
+    openapi_extra=route_category(RouteCategory.PUBLIC),
     tags=["Telemetry"],
     response_model=UIEventAccepted,
     description="Count one Admin UI page view or tab click. Events are dropped unless Page navigation is on",
@@ -271,7 +271,7 @@ def telemetry_consent() -> TelemetryConsent:
 
 @router.get(
     "/telemetry/ui_events/enabled",
-    openapi_extra=control_plane(ControlPlaneAccess.PUBLIC),
+    openapi_extra=route_category(RouteCategory.PUBLIC),
     tags=["Telemetry"],
     response_model=UIEventsEnabledResponse,
 )

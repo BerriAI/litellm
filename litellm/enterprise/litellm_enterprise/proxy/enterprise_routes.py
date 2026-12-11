@@ -4,7 +4,7 @@ from litellm_enterprise.enterprise_callbacks.send_emails.endpoints import (
     router as email_events_router,
 )
 
-from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
+from litellm.proxy.route_metadata import RouteCategory, route_category
 
 from .audit_logging_endpoints import router as audit_logging_router
 from .liteadmin import router as liteadmin_router
@@ -22,7 +22,7 @@ router.include_router(management_endpoints_router)
 
 @router.get(
     "/robots.txt",
-    openapi_extra=control_plane(ControlPlaneAccess.PUBLIC),
+    openapi_extra=route_category(RouteCategory.PUBLIC),
 )
 async def get_robots():
     """

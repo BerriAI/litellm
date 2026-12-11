@@ -36,8 +36,8 @@ from litellm.proxy._types import (
     user_api_key_has_admin_view,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import invalidate_config_param
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.secret_managers.main import get_secret_str
@@ -405,7 +405,7 @@ async def update_coordination_redis_settings(
 
 @router.post(
     "/coordination_redis/settings/test",
-    openapi_extra=control_plane(ControlPlaneAccess.CONNECTION_TEST),
+    openapi_extra=route_category(RouteCategory.CONNECTION_TEST),
     tags=["Coordination Redis Settings"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=CoordinationRedisTestResponse,

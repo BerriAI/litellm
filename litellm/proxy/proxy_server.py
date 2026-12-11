@@ -729,7 +729,6 @@ from litellm.proxy.config_resolvers.settings_rules import (
 )
 from litellm.proxy.config_resolvers.sso import SSO_FIELD_ENV_VARS
 from litellm.proxy.container_endpoints.endpoints import router as container_router
-from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane, include_router
 from litellm.proxy.credential_endpoints.endpoints import router as credential_router
 from litellm.proxy.db.connection_budget import (
     configure_pool_budget_from_settings,
@@ -974,6 +973,7 @@ from litellm.proxy.plugin_routes import (
 )
 from litellm.proxy.realtime_endpoints.live_delegation import authorize_live_delegation, live_client_frame
 from litellm.proxy.realtime_endpoints.sideband import SESSION_NOT_ADMITTED_CODE
+from litellm.proxy.route_metadata import RouteCategory, include_router, route_category
 from litellm.proxy.spend_tracking.spend_event_producer import (
     CollectorSettings,
     SpendEventProducer,
@@ -3348,7 +3348,7 @@ app.add_middleware(RelativeSlashRedirectMiddleware)
 root_redirect_url: Final[str | None] = os.getenv("ROOT_REDIRECT_URL")
 if docs_url != "/" and root_redirect_url is not None:
 
-    @app.get("/", include_in_schema=False, openapi_extra=control_plane(ControlPlaneAccess.PUBLIC))
+    @app.get("/", include_in_schema=False, openapi_extra=route_category(RouteCategory.PUBLIC))
     async def root_redirect():
         return RedirectResponse(url=root_redirect_url)
 
@@ -16686,7 +16686,7 @@ def _system_message(system: object) -> ChatCompletionSystemMessage | None:
 
 @router.post(
     "/utils/token_counter",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=TokenCountResponse,
@@ -17287,7 +17287,7 @@ async def _count_request_tokens(
 
 @router.get(
     "/utils/supported_openai_params",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -17332,7 +17332,7 @@ class _ModelInfoLookupResponse(TypedDict):
 
 @router.get(
     "/utils/model_info",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -17367,7 +17367,7 @@ async def model_info_lookup(model: str, custom_llm_provider: str | None = None):
 
 @router.post(
     "/utils/transform_request",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=RawRequestTypedDict,
@@ -18699,7 +18699,7 @@ async def _models_with_stored_param_keys(
 
 @router.get(
     "/v2/model/info",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -18979,7 +18979,7 @@ async def model_info_v2(
 
 @router.get(
     "/model/streaming_metrics",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View time to first token for models in spend logs",
     tags=["model management"],
     include_in_schema=False,
@@ -19110,7 +19110,7 @@ async def model_streaming_metrics(
 
 @router.get(
     "/model/metrics",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View number of requests & avg latency per model on config.yaml",
     tags=["model management"],
     include_in_schema=False,
@@ -19226,7 +19226,7 @@ async def model_metrics(
 
 @router.get(
     "/model/metrics/slow_responses",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View number of hanging requests per model_group",
     tags=["model management"],
     include_in_schema=False,
@@ -19313,7 +19313,7 @@ ORDER BY
 
 @router.get(
     "/model/metrics/exceptions",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View number of failed requests per model on config.yaml",
     tags=["model management"],
     include_in_schema=False,
@@ -19526,13 +19526,13 @@ def _model_info_json_response(data: Sequence[Mapping[str, object]] | Mapping[str
 
 @router.get(
     "/model/info",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
 @router.get(
     "/v1/model/info",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -19783,14 +19783,14 @@ async def model_info_v1(
 
 @router.get(
     "/model/deprecations",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=("model management",),
     dependencies=(Depends(user_api_key_auth),),
     response_model=ModelDeprecationResponse,
 )
 @router.get(
     "/v1/model/deprecations",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=("model management",),
     dependencies=(Depends(user_api_key_auth),),
     response_model=ModelDeprecationResponse,
@@ -19893,7 +19893,7 @@ _get_model_group_info: Final = get_model_group_info
 
 @router.get(
     "/model_group/info",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -20221,7 +20221,7 @@ def _model_group_row_listed_as(row: ModelGroupInfoProxy, listed_name: str, looku
 
 @router.get(
     "/model/settings",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="Returns provider name, description, and required parameters for each provider",
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
@@ -20271,7 +20271,7 @@ def _nested_setting_source(
 
 @router.get(
     "/alerting/settings",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="Return the configurable alerting param, description, and current value",
     tags=["alerting"],
     dependencies=[Depends(user_api_key_auth)],
@@ -20571,7 +20571,7 @@ def _queued_call_failure(e: Exception) -> ProxyException:
 
 @app.get(
     "/fallback/login",
-    openapi_extra=control_plane(ControlPlaneAccess.AUTH),
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["experimental"],
     include_in_schema=False,
 )
@@ -20599,7 +20599,7 @@ async def fallback_login(request: Request):
 
 
 @router.post(
-    "/login", openapi_extra=control_plane(ControlPlaneAccess.AUTH), include_in_schema=False
+    "/login", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
 )  # hidden since this is a helper for UI sso login
 async def login(request: Request):
     global premium_user, general_settings, master_key
@@ -20694,7 +20694,7 @@ async def login(request: Request):
     return redirect_response
 
 
-@router.get("/login/resume", openapi_extra=control_plane(ControlPlaneAccess.AUTH), include_in_schema=False)
+@router.get("/login/resume", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def login_resume(request: Request) -> RedirectResponse:
     """Send a browser that is signed in to the dashboard back to the return_to it asked for before sign-in"""
     from litellm.proxy.management_endpoints.ui_sso import read_return_to_cookie, sso_return_to_redirect
@@ -20722,7 +20722,7 @@ async def login_resume(request: Request) -> RedirectResponse:
 
 
 @router.post(
-    "/v2/login", openapi_extra=control_plane(ControlPlaneAccess.AUTH), include_in_schema=False
+    "/v2/login", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
 )  # hidden helper for UI logins via API
 async def login_v2(request: Request):
     global premium_user, general_settings, master_key
@@ -20789,7 +20789,7 @@ async def login_v2(request: Request):
 
 
 @router.post(
-    "/v3/login", openapi_extra=control_plane(ControlPlaneAccess.AUTH), include_in_schema=False
+    "/v3/login", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
 )  # control-plane login — always returns token in body for cross-origin use
 async def login_v3(request: Request):
     global premium_user, general_settings, master_key
@@ -20865,7 +20865,7 @@ async def login_v3(request: Request):
 
 
 @router.post(
-    "/v3/login/exchange", openapi_extra=control_plane(ControlPlaneAccess.AUTH), include_in_schema=False
+    "/v3/login/exchange", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
 )  # exchange single-use opaque code for JWT
 async def login_v3_exchange(request: Request):
     from litellm.proxy.management_endpoints.ui_sso import set_session_token_cookie
@@ -20936,7 +20936,7 @@ def _invitation_has_expired(expires_at: datetime) -> bool:
     return expires_at_utc < litellm.utils.get_utc_datetime()
 
 
-@app.get("/onboarding/get_token", openapi_extra=control_plane(ControlPlaneAccess.AUTH), include_in_schema=False)
+@app.get("/onboarding/get_token", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def onboarding(invite_link: str, request: Request):
     """
     - Get the invite link
@@ -21135,7 +21135,7 @@ async def _generate_onboarding_ui_session_token(user_obj: _UserTableRow) -> str:
     )
 
 
-@app.post("/onboarding/claim_token", openapi_extra=control_plane(ControlPlaneAccess.AUTH), include_in_schema=False)
+@app.post("/onboarding/claim_token", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def claim_onboarding_link(data: InvitationClaim, request: Request):
     """
     Special route. Allows UI link share user to update their password.
@@ -21277,7 +21277,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     }
 
 
-@app.get("/get_logo_url", openapi_extra=control_plane(ControlPlaneAccess.PUBLIC), include_in_schema=False)
+@app.get("/get_logo_url", openapi_extra=route_category(RouteCategory.PUBLIC), include_in_schema=False)
 def get_logo_url():
     """Get the current logo URL from environment.
 
@@ -21318,7 +21318,7 @@ def _serve_custom_ui_logo(candidate: str) -> Response | None:
     return FileResponse(safe_logo_path, media_type=media_type)
 
 
-@app.get("/get_image", openapi_extra=control_plane(ControlPlaneAccess.PUBLIC), include_in_schema=False)
+@app.get("/get_image", openapi_extra=route_category(RouteCategory.PUBLIC), include_in_schema=False)
 async def get_image(
     theme: Literal["light", "dark"] | None = None,
     variant: Literal["full", "monogram"] = "full",
@@ -21393,7 +21393,7 @@ async def get_image(
     return FileResponse(bundled_light_logo, media_type="image/png")
 
 
-@app.get("/get_favicon", openapi_extra=control_plane(ControlPlaneAccess.PUBLIC), include_in_schema=False)
+@app.get("/get_favicon", openapi_extra=route_category(RouteCategory.PUBLIC), include_in_schema=False)
 async def get_favicon():
     """Get custom favicon for the admin UI."""
     from litellm.proxy.common_utils.static_asset_utils import (
@@ -21430,7 +21430,7 @@ async def get_favicon():
 
 @router.post(
     "/invitation/new",
-    openapi_extra=control_plane(ControlPlaneAccess.AUTH),
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -21505,7 +21505,7 @@ async def new_invitation(data: InvitationNew, user_api_key_dict: UserAPIKeyAuth 
 
 @router.get(
     "/invitation/info",
-    openapi_extra=control_plane(ControlPlaneAccess.AUTH),
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -21551,7 +21551,7 @@ async def invitation_info(invitation_id: str, user_api_key_dict: UserAPIKeyAuth 
 
 @router.post(
     "/invitation/update",
-    openapi_extra=control_plane(ControlPlaneAccess.AUTH),
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -21609,7 +21609,7 @@ async def invitation_update(
 
 @router.post(
     "/invitation/delete",
-    openapi_extra=control_plane(ControlPlaneAccess.AUTH),
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -21684,7 +21684,7 @@ async def invitation_delete(
 #### CONFIG MANAGEMENT ####
 @router.post(
     "/config/update",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22002,7 +22002,7 @@ def _requested_field_value(update: _FieldValueUpdate) -> object:
 
 @router.post(
     "/config/field/update",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22289,7 +22289,7 @@ async def _declared_general_setting(
 
 @router.get(
     "/config/field/info",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=ConfigFieldInfo,
@@ -22507,7 +22507,7 @@ def _model_annotations(model: type[BaseModel]) -> Mapping[str, object]:
 
 @router.get(
     "/config/list",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22684,7 +22684,7 @@ async def get_config_list(
 
 @router.post(
     "/config/field/delete",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22796,7 +22796,7 @@ def _callback_lists_to_rewrite(
 
 @router.post(
     "/config/callback/delete",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22964,7 +22964,7 @@ def _hidden_runtime_callback_names(configured_callback_names: frozenset[str]) ->
 
 @router.get(
     "/get/config/callbacks",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["config.yaml"],
     include_in_schema=False,
     dependencies=[Depends(user_api_key_auth)],
@@ -23133,7 +23133,7 @@ async def get_config(
 
 @router.get(
     "/config/yaml",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23160,7 +23160,7 @@ async def config_yaml_endpoint(config_info: ConfigYAML):
 
 @router.post(
     "/reload/model_cost_map",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23247,7 +23247,7 @@ async def reload_model_cost_map(
 
 @router.post(
     "/schedule/model_cost_map_reload",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23295,7 +23295,7 @@ async def schedule_model_cost_map_reload(
 
 @router.delete(
     "/schedule/model_cost_map_reload",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23337,7 +23337,7 @@ async def cancel_model_cost_map_reload(
 
 @router.get(
     "/schedule/model_cost_map_reload/status",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23380,7 +23380,7 @@ async def get_model_cost_map_reload_status(
 
 @router.get(
     "/model/cost_map/source",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23435,7 +23435,7 @@ async def get_model_cost_map_source(
 
 @router.post(
     "/reload/anthropic_beta_headers",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23531,7 +23531,7 @@ async def reload_anthropic_beta_headers(
 
 @router.post(
     "/schedule/anthropic_beta_headers_reload",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23590,7 +23590,7 @@ async def schedule_anthropic_beta_headers_reload(
 
 @router.delete(
     "/schedule/anthropic_beta_headers_reload",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23634,7 +23634,7 @@ async def cancel_anthropic_beta_headers_reload(
 
 @router.get(
     "/schedule/anthropic_beta_headers_reload/status",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23727,14 +23727,14 @@ async def get_anthropic_beta_headers_reload_status(
         )
 
 
-@router.get("/", openapi_extra=control_plane(ControlPlaneAccess.PUBLIC), dependencies=[Depends(user_api_key_auth)])
+@router.get("/", openapi_extra=route_category(RouteCategory.PUBLIC), dependencies=[Depends(user_api_key_auth)])
 async def home(request: Request):
     return "LiteLLM: RUNNING"
 
 
 @router.get(
     "/adaptive_router/state",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["adaptive_router"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -23770,7 +23770,7 @@ async def get_adaptive_router_state(
 
 @router.get(
     "/routes",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     dependencies=[Depends(user_api_key_auth)],
 )
 async def get_routes():
@@ -23821,84 +23821,84 @@ async def get_routes():
 #     return {"token": token}
 
 
-include_router(app, router, ControlPlaneAccess.INFERENCE)
+include_router(app, router, RouteCategory.INFERENCE)
 include_router(
-    app, chat_router, ControlPlaneAccess.INFERENCE, prefix=CHAT_PREFIX, dependencies=[Depends(require_new_chat_ui)]
+    app, chat_router, RouteCategory.INFERENCE, prefix=CHAT_PREFIX, dependencies=[Depends(require_new_chat_ui)]
 )
-include_router(app, response_router, ControlPlaneAccess.INFERENCE)
-include_router(app, public_endpoints_router, ControlPlaneAccess.PUBLIC)
-include_router(app, public_v1_router, ControlPlaneAccess.INFERENCE)
-include_router(app, rerank_router, ControlPlaneAccess.INFERENCE)
-include_router(app, ocr_router, ControlPlaneAccess.INFERENCE)
-include_router(app, rag_router, ControlPlaneAccess.INFERENCE)
-include_router(app, video_router, ControlPlaneAccess.INFERENCE)
-include_router(app, container_router, ControlPlaneAccess.INFERENCE)
-include_router(app, search_router, ControlPlaneAccess.INFERENCE)
-include_router(app, tracing_endpoints.router, ControlPlaneAccess.INFERENCE)
-include_router(app, image_router, ControlPlaneAccess.INFERENCE)
-include_router(app, fine_tuning_router, ControlPlaneAccess.INFERENCE)
-include_router(app, credential_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, openai_passthrough_router, ControlPlaneAccess.INFERENCE)
-include_router(app, batches_router, ControlPlaneAccess.INFERENCE)
-include_router(app, openai_files_router, ControlPlaneAccess.INFERENCE)
+include_router(app, response_router, RouteCategory.INFERENCE)
+include_router(app, public_endpoints_router, RouteCategory.PUBLIC)
+include_router(app, public_v1_router, RouteCategory.INFERENCE)
+include_router(app, rerank_router, RouteCategory.INFERENCE)
+include_router(app, ocr_router, RouteCategory.INFERENCE)
+include_router(app, rag_router, RouteCategory.INFERENCE)
+include_router(app, video_router, RouteCategory.INFERENCE)
+include_router(app, container_router, RouteCategory.INFERENCE)
+include_router(app, search_router, RouteCategory.INFERENCE)
+include_router(app, tracing_endpoints.router, RouteCategory.INFERENCE)
+include_router(app, image_router, RouteCategory.INFERENCE)
+include_router(app, fine_tuning_router, RouteCategory.INFERENCE)
+include_router(app, credential_router, RouteCategory.MANAGEMENT)
+include_router(app, openai_passthrough_router, RouteCategory.INFERENCE)
+include_router(app, batches_router, RouteCategory.INFERENCE)
+include_router(app, openai_files_router, RouteCategory.INFERENCE)
 reserve_lazy_slot(app, "llm_passthrough")
-include_router(app, pass_through_router, ControlPlaneAccess.DATAPLANE_LOCAL)
-include_router(app, health_router, ControlPlaneAccess.HEALTH_PROBE)
-include_router(app, deployment_warning_router, ControlPlaneAccess.HEALTH_PROBE)
-include_router(app, key_management_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, internal_user_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, daily_activity_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, password_management_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, session_management_router, ControlPlaneAccess.AUTH)
-include_router(app, team_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, ui_sso_router, ControlPlaneAccess.AUTH)
-include_router(app, organization_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, customer_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, management_v1_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, spend_management_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, caching_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, analytics_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, callback_management_endpoints_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, debugging_endpoints_router, ControlPlaneAccess.DATAPLANE_LOCAL)
-include_router(app, rust_control_plane_router, ControlPlaneAccess.DATAPLANE_LOCAL)
-include_router(app, ui_crud_endpoints_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, moyai_router, ControlPlaneAccess.AUTH)
-include_router(app, user_banner_endpoints_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, latest_release_endpoints_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, wrapped_endpoints_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, reference_rates_endpoints_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, team_callback_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, budget_management_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, model_management_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, model_access_group_management_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, auto_router_management_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, tag_management_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, workflow_management_router, ControlPlaneAccess.INFERENCE)
-include_router(app, memory_router, ControlPlaneAccess.INFERENCE)
-include_router(app, artifacts_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, lens_collection_router, ControlPlaneAccess.LENS)
-include_router(app, lens_privacy_router, ControlPlaneAccess.LENS)
-include_router(app, lens_router, ControlPlaneAccess.LENS)
-include_router(app, lens_pages_router, ControlPlaneAccess.LENS)
-include_router(app, plugin_router, ControlPlaneAccess.PUBLIC)
-include_router(app, cost_tracking_settings_router, ControlPlaneAccess.DATAPLANE_LOCAL)
-include_router(app, subscription_accounts_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, prompt_caching_requests_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, router_settings_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, fallback_management_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, cache_settings_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, model_deprecation_alerts_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, alerts_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, coordination_redis_settings_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, user_agent_analytics_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, gateway_request_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, request_error_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, telemetry_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, enterprise_router, ControlPlaneAccess.MANAGEMENT)
-include_router(app, ui_discovery_endpoints_router, ControlPlaneAccess.PUBLIC)
-include_router(app, agent_skills_discovery_router, ControlPlaneAccess.PUBLIC)
+include_router(app, pass_through_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, health_router, RouteCategory.HEALTH_PROBE)
+include_router(app, deployment_warning_router, RouteCategory.HEALTH_PROBE)
+include_router(app, key_management_router, RouteCategory.MANAGEMENT)
+include_router(app, internal_user_router, RouteCategory.MANAGEMENT)
+include_router(app, daily_activity_router, RouteCategory.MANAGEMENT)
+include_router(app, password_management_router, RouteCategory.MANAGEMENT)
+include_router(app, session_management_router, RouteCategory.AUTH)
+include_router(app, team_router, RouteCategory.MANAGEMENT)
+include_router(app, ui_sso_router, RouteCategory.AUTH)
+include_router(app, organization_router, RouteCategory.MANAGEMENT)
+include_router(app, customer_router, RouteCategory.MANAGEMENT)
+include_router(app, management_v1_router, RouteCategory.MANAGEMENT)
+include_router(app, spend_management_router, RouteCategory.MANAGEMENT)
+include_router(app, caching_router, RouteCategory.MANAGEMENT)
+include_router(app, analytics_router, RouteCategory.MANAGEMENT)
+include_router(app, callback_management_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, debugging_endpoints_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, rust_control_plane_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, ui_crud_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, moyai_router, RouteCategory.AUTH)
+include_router(app, user_banner_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, latest_release_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, wrapped_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, reference_rates_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, team_callback_router, RouteCategory.MANAGEMENT)
+include_router(app, budget_management_router, RouteCategory.MANAGEMENT)
+include_router(app, model_management_router, RouteCategory.MANAGEMENT)
+include_router(app, model_access_group_management_router, RouteCategory.MANAGEMENT)
+include_router(app, auto_router_management_router, RouteCategory.MANAGEMENT)
+include_router(app, tag_management_router, RouteCategory.MANAGEMENT)
+include_router(app, workflow_management_router, RouteCategory.INFERENCE)
+include_router(app, memory_router, RouteCategory.INFERENCE)
+include_router(app, artifacts_router, RouteCategory.MANAGEMENT)
+include_router(app, lens_collection_router, RouteCategory.LENS)
+include_router(app, lens_privacy_router, RouteCategory.LENS)
+include_router(app, lens_router, RouteCategory.LENS)
+include_router(app, lens_pages_router, RouteCategory.LENS)
+include_router(app, plugin_router, RouteCategory.PUBLIC)
+include_router(app, cost_tracking_settings_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, subscription_accounts_router, RouteCategory.MANAGEMENT)
+include_router(app, prompt_caching_requests_router, RouteCategory.MANAGEMENT)
+include_router(app, router_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, fallback_management_router, RouteCategory.MANAGEMENT)
+include_router(app, cache_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, model_deprecation_alerts_router, RouteCategory.MANAGEMENT)
+include_router(app, alerts_router, RouteCategory.MANAGEMENT)
+include_router(app, coordination_redis_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, user_agent_analytics_router, RouteCategory.MANAGEMENT)
+include_router(app, gateway_request_router, RouteCategory.MANAGEMENT)
+include_router(app, request_error_router, RouteCategory.MANAGEMENT)
+include_router(app, telemetry_router, RouteCategory.MANAGEMENT)
+include_router(app, enterprise_router, RouteCategory.MANAGEMENT)
+include_router(app, ui_discovery_endpoints_router, RouteCategory.PUBLIC)
+include_router(app, agent_skills_discovery_router, RouteCategory.PUBLIC)
 # Eager: /models/{name}:method overlaps with the OpenAI /models endpoint.
-include_router(app, google_router, ControlPlaneAccess.INFERENCE)
+include_router(app, google_router, RouteCategory.INFERENCE)
 
 attach_lazy_features(app)
 app.router.routes = hot_routes_first(app.router.routes)
@@ -24015,7 +24015,7 @@ async def _stream_mcp_asgi_response(
 
 @app.api_route(
     "/mcp/proxy",
-    openapi_extra=control_plane(ControlPlaneAccess.INFERENCE),
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 async def proxy_mcp_route(request: Request) -> Response:
@@ -24041,7 +24041,7 @@ async def proxy_mcp_route(request: Request) -> Response:
 
 @app.api_route(
     BASE_MCP_ROUTE,
-    openapi_extra=control_plane(ControlPlaneAccess.INFERENCE),
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 async def aggregate_mcp_route(request: Request):
@@ -24067,7 +24067,7 @@ async def aggregate_mcp_route(request: Request):
 # Must be declared BEFORE /{mcp_server_name}/mcp to avoid being swallowed by the catchall.
 @app.api_route(
     "/toolset/{toolset_name}/mcp",
-    openapi_extra=control_plane(ControlPlaneAccess.INFERENCE),
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 async def toolset_mcp_route(toolset_name: str, request: Request):
@@ -24202,7 +24202,7 @@ async def _is_mcp_access_group_cached(name: str) -> bool:
 # Dynamic MCP server routes - handle /{mcp_server_name}/mcp
 @app.api_route(
     "/{mcp_server_name}/mcp",
-    openapi_extra=control_plane(ControlPlaneAccess.INFERENCE),
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 @public_catalog_operation

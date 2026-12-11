@@ -72,7 +72,6 @@ from litellm.proxy.common_utils.model_listing_utils import (
     requestable_alias_names,
 )
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
-from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.db.db_lookup_gate import db_lookup_stall_tracker
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.db.health_check_latest import (
@@ -99,6 +98,7 @@ from litellm.proxy.middleware.admission_control_middleware import (
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     get_in_flight_requests,
 )
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 from litellm.repositories.database import Database
 from litellm.router import Router
@@ -1840,7 +1840,7 @@ async def health_check_history_endpoint(
 
 @router.get(
     "/health/latest",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -2056,13 +2056,13 @@ async def _database_status(database: Database) -> Literal["connected", "disconne
 
 @router.get(
     "/settings",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )
 @router.get(
     "/active/callbacks",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -2367,7 +2367,7 @@ async def _resolve_public_readiness_db(database: Database | None, response: Resp
 
 @router.get(
     "/health/readiness",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
 )
 async def health_readiness(response: Response, database: DatabaseDep):
@@ -2427,7 +2427,7 @@ async def health_backlog():
 
 @router.get(
     "/health/drain",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["health"],
 )
 async def health_drain(request: Request):
@@ -2476,15 +2476,15 @@ async def health_drain(request: Request):
 
 @router.get(
     "/health/liveliness",
-    openapi_extra=control_plane(
-        ControlPlaneAccess.MANAGEMENT
+    openapi_extra=route_category(
+        RouteCategory.MANAGEMENT
     ),  # Historical LiteLLM name; doesn't match k8s terminology but kept for backwards compatibility
     tags=["health"],
 )
 @router.get(
     "/health/liveness",
-    openapi_extra=control_plane(
-        ControlPlaneAccess.MANAGEMENT
+    openapi_extra=route_category(
+        RouteCategory.MANAGEMENT
     ),  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
     tags=["health"],
 )
@@ -2503,7 +2503,7 @@ async def health_liveliness(response: Response):
 
 @router.options(
     "/health/readiness",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
 )
 async def health_readiness_options():
@@ -2520,13 +2520,13 @@ async def health_readiness_options():
 
 @router.options(
     "/health/liveliness",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
 )
 @router.options(
     "/health/liveness",
-    openapi_extra=control_plane(
-        ControlPlaneAccess.MANAGEMENT
+    openapi_extra=route_category(
+        RouteCategory.MANAGEMENT
     ),  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
     tags=["health"],
 )
@@ -2544,7 +2544,7 @@ async def health_liveliness_options():
 
 @router.post(
     "/health/test_connection",
-    openapi_extra=control_plane(ControlPlaneAccess.CONNECTION_TEST),
+    openapi_extra=route_category(RouteCategory.CONNECTION_TEST),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )

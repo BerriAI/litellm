@@ -39,7 +39,6 @@ from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
     wrap_sse_stream_with_keepalive_pings,
 )
-from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.guardrails.guardrail_hooks.custom_code import (
     RESPONSE_REJECTION_GUARDRAIL_CODE,
     CustomCodeGuardrail,
@@ -48,6 +47,7 @@ from litellm.proxy.guardrails.guardrail_registry import GuardrailRegistry
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.policy_engine import (
     PolicyGuardrailsResponse,
@@ -285,7 +285,7 @@ class TestPoliciesAndGuardrailsRequest(LiteLLMBaseModel):
 
 @router.post(
     "/utils/test_policies_and_guardrails",
-    openapi_extra=control_plane(ControlPlaneAccess.DATAPLANE_LOCAL),
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["utils"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -570,7 +570,7 @@ async def get_policy_info(
 
 @router.post(
     "/policy/test",
-    openapi_extra=control_plane(ControlPlaneAccess.MANAGEMENT),
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["policy management"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=PolicyTestResponse,
@@ -737,7 +737,7 @@ def _validate_enrichment_request(data: EnrichTemplateRequest) -> tuple[dict, dic
 
 @router.post(
     "/policy/templates/enrich",
-    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["policy management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -898,7 +898,7 @@ async def _stream_competitor_events(
 
 @router.post(
     "/policy/templates/enrich/stream",
-    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["policy management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -1149,7 +1149,7 @@ class SuggestTemplatesRequest(LiteLLMBaseModel):
 
 @router.post(
     "/policy/templates/suggest",
-    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["policy management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -1197,7 +1197,7 @@ class TestPolicyTemplateResponse(TypedDict):
 
 @router.post(
     "/policy/templates/test",
-    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["policy management"],
     dependencies=[Depends(user_api_key_auth)],
 )

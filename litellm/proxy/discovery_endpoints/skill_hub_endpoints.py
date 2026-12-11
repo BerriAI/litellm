@@ -56,7 +56,6 @@ from litellm.proxy.common_utils.claude_code_marketplace_auth import (
     marketplace_key_header_present,
 )
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
-from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep, SkillSubmissionRepositoryDep
 from litellm.proxy.discovery_endpoints.agent_skills_archive import (
     SkillArchive,
@@ -81,6 +80,7 @@ from litellm.proxy.discovery_endpoints.skill_import import (
     select_imported_skill,
 )
 from litellm.proxy.discovery_endpoints.skill_scanning import require_scanner, run_scan, running_scan
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.types.proxy.claude_code_endpoints import (
     PluginListItem,
@@ -402,7 +402,7 @@ async def remove_skill(name: str, caller: Annotated[UserAPIKeyAuth, Depends(user
 
 
 @router.post(
-    "/upload", openapi_extra=control_plane(ControlPlaneAccess.FILE_UPLOAD), response_model=SkillHubMutationResponse
+    "/upload", openapi_extra=route_category(RouteCategory.FILE_UPLOAD), response_model=SkillHubMutationResponse
 )
 async def upload_skill(
     request: Request,
@@ -544,7 +544,7 @@ async def draft_archive(file: UploadFile | None, source: ImportSkillRequest | No
     return await asyncio.to_thread(pack_skill_archive, members)
 
 
-@router.post("/scan", openapi_extra=control_plane(ControlPlaneAccess.FILE_UPLOAD), response_model=SkillScanReport)
+@router.post("/scan", openapi_extra=route_category(RouteCategory.FILE_UPLOAD), response_model=SkillScanReport)
 async def scan_draft_skill(
     caller: Annotated[UserAPIKeyAuth, Depends(draft_scanner)],
     client: Annotated[httpx.AsyncClient, Depends(import_http_client)],
@@ -649,7 +649,7 @@ def skill_proposal_response(request: Request, submission: SkillSubmission) -> Sk
 
 @router.put(
     "/{name}/upload",
-    openapi_extra=control_plane(ControlPlaneAccess.FILE_UPLOAD),
+    openapi_extra=route_category(RouteCategory.FILE_UPLOAD),
     response_model=SkillHubMutationResponse,
 )
 async def replace_skill_archive(

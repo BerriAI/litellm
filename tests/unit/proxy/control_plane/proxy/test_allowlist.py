@@ -6,7 +6,6 @@ from fastapi import APIRouter, FastAPI, params
 from fastapi.routing import APIRoute
 from starlette.routing import BaseRoute
 
-from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane, include_router
 from litellm.proxy.control_plane.proxy.allowlist import (
     NOT_SERVED,
     Allowed,
@@ -19,6 +18,7 @@ from litellm.proxy.control_plane.proxy.allowlist import (
     route_table,
     unmarked_routes,
 )
+from litellm.proxy.route_metadata import RouteCategory, include_router, route_category
 
 
 @pytest.fixture(scope="module")
@@ -46,17 +46,17 @@ def _has_oauth_segment(route: APIRoute) -> bool:
     return any(segment.lower().startswith("oauth") for segment in route.path.split("/"))
 
 
-def _dataplane(*routers: tuple[APIRouter, ControlPlaneAccess]) -> FastAPI:
+def _dataplane(*routers: tuple[APIRouter, RouteCategory]) -> FastAPI:
     app: Final = FastAPI()
-    for router, access in routers:
-        include_router(app, router, access)
+    for router, category in routers:
+        include_router(app, router, category)
     return app
 
 
-def test_every_mounted_dataplane_route_declares_its_control_plane_access(
+def test_every_mounted_dataplane_route_declares_its_route_category(
     dataplane_routes: tuple[BaseRoute, ...],
 ) -> None:
-    assert unmarked_routes(dataplane_routes) == (), "declare control plane access on these routes"
+    assert unmarked_routes(dataplane_routes) == (), "declare a route category on these routes"
 
 
 def test_committed_route_table_matches_the_routes_the_dataplane_mounts(dataplane_routes: tuple[BaseRoute, ...]) -> None:
@@ -79,7 +79,7 @@ def test_no_allowed_dataplane_route_is_an_oauth_route(dataplane_routes: tuple[Ba
     assert oauth == [], f"OAuth routes never go through the control plane, mark these routes auth: {oauth}"
 
 
-def test_a_new_route_is_reported_until_it_declares_access_and_then_follows_it() -> None:
+def test_a_new_route_is_reported_until_it_declares_a_category_and_then_follows_it() -> None:
     widgets: Final = APIRouter()
 
     @widgets.get("/widgets/{widget_id}")
@@ -92,29 +92,29 @@ def test_a_new_route_is_reported_until_it_declares_access_and_then_follows_it() 
         UnmarkedRoute("/widgets/{widget_id}", f"{__name__}.{read_widget.__qualname__}"),
     )
 
-    table: Final = compile_route_table(route_table(_dataplane((widgets, ControlPlaneAccess.MANAGEMENT)).routes))
+    table: Final = compile_route_table(route_table(_dataplane((widgets, RouteCategory.MANAGEMENT)).routes))
     assert decide("GET", "/widgets/w-1", table) == Allowed("/widgets/w-1")
     assert decide("DELETE", "/widgets/w-1", table) == Denied("/widgets/w-1", NOT_SERVED)
 
 
-def test_a_route_that_declares_its_own_access_overrides_its_router() -> None:
+def test_a_route_that_declares_its_own_category_overrides_its_router() -> None:
     widgets: Final = APIRouter()
 
     @widgets.get("/widgets")
     def list_widgets() -> list[str]:
         return []
 
-    @widgets.post("/widgets/run", openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT))
+    @widgets.post("/widgets/run", openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT))
     def run_widget() -> str:
         return "ran"
 
-    table: Final = compile_route_table(route_table(_dataplane((widgets, ControlPlaneAccess.MANAGEMENT)).routes))
+    table: Final = compile_route_table(route_table(_dataplane((widgets, RouteCategory.MANAGEMENT)).routes))
     assert decide("GET", "/widgets", table) == Allowed("/widgets")
     decision: Final = decide("POST", "/widgets/run", table)
     assert isinstance(decision, Denied) and "run models, guardrails or code" in decision.reason
 
 
-def test_a_literal_route_shadows_a_path_parameter_of_another_access() -> None:
+def test_a_literal_route_shadows_a_path_parameter_of_another_category() -> None:
     management: Final = APIRouter()
     oauth: Final = APIRouter()
 
@@ -127,7 +127,7 @@ def test_a_literal_route_shadows_a_path_parameter_of_another_access() -> None:
         return server_name
 
     table: Final = compile_route_table(
-        route_table(_dataplane((oauth, ControlPlaneAccess.AUTH), (management, ControlPlaneAccess.MANAGEMENT)).routes)
+        route_table(_dataplane((oauth, RouteCategory.AUTH), (management, RouteCategory.MANAGEMENT)).routes)
     )
     assert decide("POST", "/guardrails/register", table) == Allowed("/guardrails/register")
     decision: Final = decide("POST", "/github/register", table)

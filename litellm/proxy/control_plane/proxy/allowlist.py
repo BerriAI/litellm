@@ -1,17 +1,18 @@
-"""Which dataplane routes the passthrough may carry, read from the access each route declares on itself.
+"""Which dataplane routes the passthrough may carry, read from the category each route declares on itself.
 
-`dataplane_routes.json` lists every HTTP route a dataplane serves with the access its route metadata declares.
+`dataplane_routes.json` lists every HTTP route a dataplane serves with the category its route metadata declares.
 `python -m litellm.proxy.control_plane.proxy.allowlist` regenerates it from the proxy app, and the route parity test
-fails when the committed copy differs or a mounted route declares no access. A request is decided by the routes that
+fails when the committed copy differs or a mounted route declares no category. A request is decided by the routes that
 match it with the most literal segments, read left to right, the way a literal route shadows a path parameter, and is
 allowed only when all of them are management routes.
 """
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import unquote
 
@@ -19,20 +20,47 @@ from fastapi.routing import APIRoute
 from pydantic import TypeAdapter
 from starlette.routing import compile_path
 
-from litellm.proxy.control_plane_access import DENIAL_REASONS, ControlPlaneAccess, route_access
+from litellm.proxy.route_metadata import RouteCategory, category_of
 
 if TYPE_CHECKING:
     from starlette.routing import BaseRoute
 
 ROUTE_TABLE_FILE: Final = Path(__file__).with_name("dataplane_routes.json")
 NOT_SERVED: Final = "the dataplane serves no route for this method and path, so it is denied"
+DENIAL_REASONS: Final[Mapping[RouteCategory, str]] = MappingProxyType(
+    {
+        RouteCategory.INFERENCE: "only management routes are proxied, inference goes straight to the dataplane",
+        RouteCategory.AUTH: "auth bootstrap and OAuth routes never go through the control plane",
+        RouteCategory.USER_CREDENTIALS: "per-user credentials stay on the dataplane the user calls",
+        RouteCategory.CALLER_KEY: (
+            "routes scoped to the caller's own virtual key need that key, which the control plane never forwards"
+        ),
+        RouteCategory.DATAPLANE_LOCAL: (
+            "dataplane config, debug and lifecycle routes act on one process and never go through the control plane"
+        ),
+        RouteCategory.RUNS_CALLER_INPUT: (
+            "guardrail apply, prompt test and AI helper routes run models, guardrails or code on caller input, "
+            "which is dataplane traffic"
+        ),
+        RouteCategory.CONNECTION_TEST: "connection tests make the dataplane dial caller supplied endpoints",
+        RouteCategory.FILE_UPLOAD: "file uploads are multipart and the passthrough only forwards JSON bodies",
+        RouteCategory.HEALTH_PROBE: (
+            "health checks beyond readiness and liveness call providers or expose dataplane internals"
+        ),
+        RouteCategory.PUBLIC: (
+            "UI assets, API docs and public discovery are served by each dataplane to its own clients"
+        ),
+        RouteCategory.LENS: "Lens serves its own login, UI and collection API on each dataplane",
+        RouteCategory.SCIM: "SCIM provisioning authenticates the identity provider against each dataplane",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
 class DataplaneRoute:
     path: str
     methods: tuple[str, ...]
-    access: ControlPlaneAccess
+    category: RouteCategory
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +87,7 @@ def unmarked_routes(routes: Iterable["BaseRoute"]) -> tuple[UnmarkedRoute, ...]:
     return tuple(
         UnmarkedRoute(route.path, f"{route.endpoint.__module__}.{route.endpoint.__qualname__}")
         for route in routes
-        if isinstance(route, APIRoute) and route_access(route) is None
+        if isinstance(route, APIRoute) and category_of(route) is None
     )
 
 
@@ -67,9 +95,9 @@ def route_table(routes: Iterable["BaseRoute"]) -> tuple[DataplaneRoute, ...]:
     return tuple(
         sorted(
             {
-                DataplaneRoute(route.path, tuple(sorted(route.methods)), access)
+                DataplaneRoute(route.path, tuple(sorted(route.methods)), category)
                 for route in routes
-                if isinstance(route, APIRoute) and (access := route_access(route)) is not None
+                if isinstance(route, APIRoute) and (category := category_of(route)) is not None
             },
             key=lambda entry: (entry.path, entry.methods),
         )
@@ -90,7 +118,7 @@ class _CompiledRoute:
     pattern: re.Pattern[str]
     literal_segments: tuple[bool, ...]
     methods: frozenset[str]
-    access: ControlPlaneAccess
+    category: RouteCategory
 
 
 def compile_route_table(table: Iterable[DataplaneRoute]) -> tuple[_CompiledRoute, ...]:
@@ -99,7 +127,7 @@ def compile_route_table(table: Iterable[DataplaneRoute]) -> tuple[_CompiledRoute
             compile_path(entry.path)[0],
             tuple("{" not in segment for segment in entry.path.split("/")),
             frozenset(entry.methods),
-            entry.access,
+            entry.category,
         )
         for entry in table
     )
@@ -131,8 +159,8 @@ def decide(method: str, raw_path: str, routes: tuple[_CompiledRoute, ...] = _DAT
     if not matching:
         return Denied(path, NOT_SERVED)
     most_literal: Final = max(route.literal_segments for route in matching)
-    serving: Final = (route.access for route in matching if route.literal_segments == most_literal)
-    denied: Final = next((access for access in serving if access is not ControlPlaneAccess.MANAGEMENT), None)
+    serving: Final = (route.category for route in matching if route.literal_segments == most_literal)
+    denied: Final = next((category for category in serving if category is not RouteCategory.MANAGEMENT), None)
     return Allowed(path) if denied is None else Denied(path, DENIAL_REASONS[denied])
 
 
@@ -154,7 +182,7 @@ def main() -> None:
     routes: Final = mounted_dataplane_routes()
     unmarked: Final = unmarked_routes(routes)
     if unmarked:
-        raise SystemExit("\n".join(("declare control plane access on these routes:", *map(str, unmarked))))
+        raise SystemExit("\n".join(("declare a route category on these routes:", *map(str, unmarked))))
     ROUTE_TABLE_FILE.write_text(dump_route_table(route_table(routes)))
 
 

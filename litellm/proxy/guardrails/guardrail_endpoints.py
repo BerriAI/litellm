@@ -31,7 +31,6 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.callback_utils import CALLBACK_VAR_ENCRYPTED_PREFIX
 from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
 from litellm.proxy.common_utils.path_utils import is_within, safe_join
-from litellm.proxy.control_plane_access import ControlPlaneAccess, control_plane
 from litellm.proxy.guardrails.content_filter_data import CATEGORIES_DIR, DATA_ROOTS, category_dirs, find_category_file
 from litellm.proxy.guardrails.endpoint_image_scan import ignores_messages, scan_images
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.bounded_execution import (
@@ -66,6 +65,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     user_api_key_has_admin_view,
 )
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import GuardrailsRepository
 from litellm.types.guardrails import (
@@ -2354,7 +2354,7 @@ class TestCustomCodeGuardrailResponse(LiteLLMBaseModel):
 
 @router.post(
     "/guardrails/test_custom_code",
-    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["Guardrails"],
     response_model=TestCustomCodeGuardrailResponse,
 )
@@ -2687,12 +2687,12 @@ async def _emit_guardrail_success_logs(
 
 @router.post(
     "/guardrails/apply_guardrail",
-    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     response_model=GuardrailEndpointResponse,
 )
 @router.post(
     "/apply_guardrail",
-    openapi_extra=control_plane(ControlPlaneAccess.RUNS_CALLER_INPUT),
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     response_model=GuardrailEndpointResponse,
 )
 async def apply_guardrail(
