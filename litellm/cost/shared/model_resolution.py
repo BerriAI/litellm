@@ -481,7 +481,7 @@ def deployment_model_info(
         return cast(ModelInfo, registered_deployment_info)
     if call is None:
         return None
-    litellm_params: Final = call.litellm_params
+    litellm_params: Final = call.recorded_litellm_params()
     if not litellm_params:
         return None
     return next(

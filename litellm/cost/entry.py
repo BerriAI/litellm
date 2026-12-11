@@ -632,10 +632,12 @@ def _priced_cost(
     match cost_route(request.call_type):
         case A2ARoute():
             raise_unless_a_candidate_counts_tokens(request, requires_model=False)
-            return A2ACostCalculator.calculate_a2a_cost(None if call is None else call.model_call_details)
+            return A2ACostCalculator.calculate_a2a_cost(None if call is None else call.recorded_model_call_details())
         case McpRoute():
             raise_unless_a_candidate_counts_tokens(request, requires_model=True)
-            return MCPCostCalculator.calculate_mcp_tool_call_cost(None if call is None else call.model_call_details)
+            return MCPCostCalculator.calculate_mcp_tool_call_cost(
+                None if call is None else call.recorded_model_call_details()
+            )
         case SearchRoute():
             return search_cost(request)
         case RerankRoute():

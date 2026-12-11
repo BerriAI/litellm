@@ -15862,3 +15862,36 @@ def test_chat_call_is_priced_from_a_usage_read_only_through_get(local_model_cost
     )
 
     assert cost == pytest.approx(10 * rates["input_cost_per_token"] + 5 * rates["output_cost_per_token"])
+
+
+@pytest.mark.parametrize(
+    ("call_type", "model", "custom_pricing", "missing_attribute"),
+    [
+        ("asend_message", "a2a_agent/unlisted-agent", None, "model_call_details"),
+        ("call_mcp_tool", "MCP: unlisted-tool", None, "model_call_details"),
+        ("image_generation", "fal_ai/fal-ai/unlisted-image-model", True, "litellm_params"),
+    ],
+)
+def test_completion_cost_raises_for_a_logging_object_missing_what_the_call_reads(
+    _local_model_cost_map: None, call_type: str, model: str, custom_pricing: bool | None, missing_attribute: str
+) -> None:
+    with pytest.raises(AttributeError, match=f"has no attribute '{missing_attribute}'"):
+        completion_cost(
+            completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+            model=model,
+            call_type=call_type,
+            custom_pricing=custom_pricing,
+            litellm_logging_obj=SimpleNamespace(),
+        )
+
+
+def test_completion_cost_raises_for_a_logging_object_without_the_requested_model(_local_model_cost_map: None) -> None:
+    with pytest.raises(AttributeError, match="has no attribute 'model'"):
+        completion_cost(
+            completion_response=ModelResponse(
+                model="claude-sonnet-4-5", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+            ),
+            model="claude-sonnet-4-5",
+            custom_llm_provider="anthropic",
+            litellm_logging_obj=SimpleNamespace(litellm_params={}, model_call_details={}),
+        )

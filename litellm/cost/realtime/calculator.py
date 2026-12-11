@@ -15,7 +15,7 @@ from litellm.constants import (
     REALTIME_METERED_USAGE_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
-from litellm.cost.shared.logged_call import logged_call, storing_breakdown
+from litellm.cost.shared.logged_call import LoggedCall, logged_call, storing_breakdown
 from litellm.cost.shared.model_info import lookup_model_info_or_none as _lookup_model_info_or_none
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
 from litellm.cost.shared.model_resolution import cost_map_entry_prices_anything
@@ -379,7 +379,8 @@ def _last_live_usage_seconds(results: Sequence[Mapping[str, object]], event_type
     )
 
 
-def _live_session_wall_clock_seconds(model_call_details: Mapping[str, object] | None) -> float:
+def _live_session_wall_clock_seconds(call: LoggedCall | None) -> float:
+    model_call_details: Final = None if call is None else call.recorded_model_call_details()
     if model_call_details is None:
         return 0.0
     start_time: Final = model_call_details.get("start_time")
@@ -419,7 +420,8 @@ def _first_live_model_rate(
     )
 
 
-def _transcription_addon_pricing_models(model_call_details: Mapping[str, object] | None) -> tuple[str, ...]:
+def _transcription_addon_pricing_models(call: LoggedCall | None) -> tuple[str, ...]:
+    model_call_details: Final = None if call is None else call.recorded_model_call_details()
     if model_call_details is None:
         return ()
     try:
@@ -430,7 +432,8 @@ def _transcription_addon_pricing_models(model_call_details: Mapping[str, object]
         return ()
 
 
-def _xai_metered_usage(model_call_details: Mapping[str, object] | None) -> RealtimeMeteredUsage | None:
+def _xai_metered_usage(call: LoggedCall | None) -> RealtimeMeteredUsage | None:
+    model_call_details: Final = None if call is None else call.recorded_model_call_details()
     if model_call_details is None:
         return None
     usage: Final = model_call_details.get(REALTIME_METERED_USAGE_KEY)
@@ -569,7 +572,7 @@ def handle_realtime_stream_cost_calculation(
             custom_llm_provider=custom_llm_provider,
             litellm_model_name=litellm_model_name,
             data_residency=data_residency,
-            model_call_details=None if call is None else call.model_call_details,
+            call=call,
             breakdown=breakdown,
             custom_pricing_model=custom_pricing_model,
             base_pricing_model=base_pricing_model,
@@ -585,7 +588,7 @@ def realtime_stream_cost(
     custom_llm_provider: str,
     litellm_model_name: str,
     data_residency: str | None,
-    model_call_details: Mapping[str, object] | None,
+    call: LoggedCall | None,
     breakdown: BreakdownRecorder | None,
     custom_pricing_model: str | None,
     base_pricing_model: str | None,
@@ -629,7 +632,7 @@ def realtime_stream_cost(
             custom_llm_provider=custom_llm_provider,
             litellm_model_name=litellm_model_name,
             custom_pricing_model=custom_pricing_model,
-            addon_pricing_models=_transcription_addon_pricing_models(model_call_details),
+            addon_pricing_models=_transcription_addon_pricing_models(call),
             deployment_model_info=token_model_info,
         )
         if any(r.get("type") == _TRANSCRIPTION_COMPLETED_EVENT_TYPE for r in results)
@@ -654,7 +657,7 @@ def realtime_stream_cost(
         if closed_seconds is not None
         else max(
             latest_reported_seconds,
-            _live_session_wall_clock_seconds(model_call_details),
+            _live_session_wall_clock_seconds(call),
         )
         if live_session_started and not live_session_closed
         else latest_reported_seconds
@@ -667,13 +670,11 @@ def realtime_stream_cost(
         custom_llm_provider,
         "input_cost_per_second",
     )
-    xai_metered: Final = (
-        _xai_metered_usage(model_call_details) if custom_llm_provider == LlmProviders.XAI.value else None
-    )
+    xai_metered: Final = _xai_metered_usage(call) if custom_llm_provider == LlmProviders.XAI.value else None
     xai_audio_seconds: Final = (
         xai_metered.audio_seconds_sent + xai_metered.audio_seconds_received
         if xai_metered is not None and xai_metered.push_to_talk
-        else _live_session_wall_clock_seconds(model_call_details)
+        else _live_session_wall_clock_seconds(call)
         if custom_llm_provider == LlmProviders.XAI.value
         else 0.0
     )

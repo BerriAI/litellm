@@ -19,7 +19,7 @@ def realtime_cost(request: CostRequest, resolved: ResolvedCandidate) -> float:
         custom_llm_provider=resolved.custom_llm_provider,
         litellm_model_name=resolved.model,
         data_residency=request.data_residency,
-        model_call_details=None if request.logged_call is None else request.logged_call.model_call_details,
+        call=request.logged_call,
         breakdown=request.breakdown,
         custom_pricing_model=request.selected_model if request.custom_pricing else None,
         base_pricing_model=(

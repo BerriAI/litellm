@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Final
 
 from litellm.cost.chat.providers.anthropic import advisor_iterations
 from litellm.cost.shared.constants import NO_HIDDEN_PARAMS as _NO_HIDDEN_PARAMS
 from litellm.cost.shared.constants import RUST_PRICED_CALL_TYPES as _RUST_PRICED_CALL_TYPES
 from litellm.cost.shared.constants import RUST_PRICED_PROVIDERS as _RUST_PRICED_PROVIDERS
-from litellm.cost.shared.logged_call import store_breakdown, storing_breakdown
+from litellm.cost.shared.logged_call import logged_call, store_breakdown, storing_breakdown
 from litellm.cost.shared.model_resolution import get_hidden_str_for_cost_calc as _get_hidden_str_for_cost_calc
 from litellm.cost.shared.model_resolution import is_azure_model_router
 from litellm.cost.shared.pricing_bridge import (
@@ -60,6 +60,10 @@ def _web_search_requests_for_rust(completion_response: object, usage: Usage) -> 
     return get_anthropic_web_search_requests_from_response(completion_response)
 
 
+def _no_requested_model() -> None:
+    return None
+
+
 def rust_priced_request_cost(request: CostRequest) -> float | None:
     """``rust_priced_cost`` of a ``completion_cost`` request, or ``None`` when the caller or the deployment set the
     prices or the pricing provider, which Python prices."""
@@ -86,7 +90,7 @@ def rust_priced_request_cost(request: CostRequest) -> float | None:
         data_residency=request.data_residency,
         vertex_location=request.vertex_location,
         standard_built_in_tools_params=request.standard_built_in_tools_params,
-        requested_model=None if request.logged_call is None else request.logged_call.model,
+        requested_model=_no_requested_model if request.logged_call is None else request.logged_call.recorded_model,
         breakdown=request.breakdown,
         reported_cost_applies=not request.caller_set_prices,
     )
@@ -113,6 +117,7 @@ def rust_priced_cost(
     """``completion_cost`` of a Claude token call on the /v1/messages providers, priced in Rust. ``None`` where
     ``completion_cost`` prices the call the old way: another provider or call kind, built-in tools other than a
     reported web search, a provider-stated cost, or a call the Rust core leaves to Python."""
+    call: Final = logged_call(litellm_logging_obj)
     with storing_breakdown(litellm_logging_obj) as breakdown:
         return _rust_priced_cost(
             completion_response=completion_response,
@@ -130,7 +135,7 @@ def rust_priced_cost(
             vertex_location=vertex_location,
             standard_built_in_tools_params=standard_built_in_tools_params,
             reported_cost_applies=reported_cost_applies,
-            requested_model=getattr(litellm_logging_obj, "model", None),
+            requested_model=_no_requested_model if call is None else call.recorded_model,
             breakdown=breakdown,
         )
 
@@ -151,7 +156,7 @@ def _rust_priced_cost(
     data_residency: str | None,
     vertex_location: str | None,
     standard_built_in_tools_params: StandardBuiltInToolsParams | None,
-    requested_model: str | None,
+    requested_model: Callable[[], str | None],
     breakdown: BreakdownRecorder | None,
     reported_cost_applies: bool,
 ) -> float | None:
@@ -213,7 +218,7 @@ def _rust_priced_cost(
         service_tier=service_tier,
         data_residency=data_residency,
         vertex_location=vertex_location,
-        requested_model=requested_model,
+        requested_model=requested_model(),
         adjust=AdjustFacts(
             provider=custom_llm_provider,
             model=model if custom_pricing is True else None,

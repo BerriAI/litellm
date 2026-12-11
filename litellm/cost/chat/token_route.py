@@ -149,7 +149,7 @@ def token_cost(
         model=pricing_model,
         custom_llm_provider=custom_llm_provider,
         completion_response=request.completion_response,
-        request_model=request.logged_call.model if request.logged_call is not None else None,
+        request_model=request.logged_call.recorded_model() if request.logged_call is not None else None,
         prompt_tokens=prompt_tokens,
         completion_tokens=billed_completion_tokens,
     )

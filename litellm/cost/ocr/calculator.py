@@ -146,7 +146,7 @@ def ocr_model_info(
     router_model_id: str | None,
 ) -> OCRPricing | None:
     deployment_info: Final = _deployment_model_info(call, custom_pricing, router_model_id)
-    litellm_params: Final = call.litellm_params if custom_pricing and call is not None else None
+    litellm_params: Final = call.recorded_litellm_params() if custom_pricing and call is not None else None
     if litellm_params is None:
         return deployment_info
     return layered_ocr_pricing(litellm_params, deployment_info)

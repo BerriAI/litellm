@@ -36,7 +36,7 @@ def response_time_ms_for_cost(
 
 def model_is_none_error(completion_response_text: str, call: LoggedCall | None) -> ValueError:
     message: Final = "Model is None and does not exist in passed completion_response."
-    model_call_details: Final = (None if call is None else call.model_call_details) or {}
+    model_call_details: Final = (None if call is None else call.recorded_model_call_details()) or {}
     if should_redact_message_logging(dict(model_call_details)) or model_call_details.get("query_image") is not None:
         return ValueError(message)
     return ValueError(f"{message} Passed completion_response={completion_response_text}, model=None")
@@ -44,8 +44,9 @@ def model_is_none_error(completion_response_text: str, call: LoggedCall | None) 
 
 def breakdown_total(call: LoggedCall | None, breakdown: BreakdownRecorder | None) -> float | None:
     """Total of the breakdown this pricing last recorded, or of the one the call already had."""
+    already_recorded: Final = None if call is None else call.recorded_breakdown_total()
     if breakdown is None or breakdown.latest is None:
-        return None if call is None else call.breakdown_total
+        return already_recorded
     return float(breakdown.latest.total_cost_usd_dollar)
 
 

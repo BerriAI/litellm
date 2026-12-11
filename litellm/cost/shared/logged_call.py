@@ -25,6 +25,27 @@ class LoggedCall:
     model_call_details: Mapping[str, object] | None
     breakdown_total: float | None
     elapsed_ms: Callable[[], float]
+    unreadable: Mapping[str, AttributeError]
+
+    def _raise_if_unreadable(self, attribute: str) -> None:
+        if (error := self.unreadable.get(attribute)) is not None:
+            raise error
+
+    def recorded_model(self) -> str | None:
+        self._raise_if_unreadable("model")
+        return self.model
+
+    def recorded_litellm_params(self) -> Mapping[str, object] | None:
+        self._raise_if_unreadable("litellm_params")
+        return self.litellm_params
+
+    def recorded_model_call_details(self) -> Mapping[str, object] | None:
+        self._raise_if_unreadable("model_call_details")
+        return self.model_call_details
+
+    def recorded_breakdown_total(self) -> float | None:
+        self._raise_if_unreadable("cost_breakdown")
+        return self.breakdown_total
 
 
 def _elapsed_ms(litellm_logging_obj: LitellmLoggingObject) -> float:
@@ -40,6 +61,17 @@ def _breakdown_total(litellm_logging_obj: LitellmLoggingObject) -> float | None:
     return float(total) if isinstance(total, (int, float)) and not isinstance(total, bool) else None
 
 
+def _unreadable(litellm_logging_obj: LitellmLoggingObject) -> Mapping[str, AttributeError]:
+    """The error each attribute pricing requires raises when read, kept so the read that needs it raises it."""
+    errors: Final[dict[str, AttributeError]] = {}  # mutable-ok: filled once below and never changed after
+    for attribute in ("model", "litellm_params", "model_call_details", "cost_breakdown"):
+        try:
+            getattr(litellm_logging_obj, attribute)
+        except AttributeError as error:
+            errors[attribute] = error
+    return errors
+
+
 def logged_call(litellm_logging_obj: LitellmLoggingObject | None) -> LoggedCall | None:
     if litellm_logging_obj is None:
         return None
@@ -50,6 +82,7 @@ def logged_call(litellm_logging_obj: LitellmLoggingObject | None) -> LoggedCall 
         model_call_details=getattr(litellm_logging_obj, "model_call_details", None),
         breakdown_total=_breakdown_total(litellm_logging_obj),
         elapsed_ms=partial(_elapsed_ms, litellm_logging_obj),
+        unreadable=_unreadable(litellm_logging_obj),
     )
 
 
