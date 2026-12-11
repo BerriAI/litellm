@@ -588,8 +588,6 @@ def _get_llm_provider(
             custom_llm_provider = "compactifai"
         elif model.startswith("ovhcloud/"):
             custom_llm_provider = "ovhcloud"
-        elif model.startswith("lemonade/"):
-            custom_llm_provider = "lemonade"
         elif model.startswith("clarifai/"):
             custom_llm_provider = "clarifai"
         elif model.startswith("amazon_nova"):
@@ -822,6 +820,8 @@ def _get_openai_compatible_provider_info(
             dynamic_api_key,
         ) = litellm.FireworksAIConfig().get_openai_compatible_provider_info(api_base=api_base, api_key=api_key)
     elif custom_llm_provider == "azure_ai":
+        from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
+
         (
             api_base,
             dynamic_api_key,
@@ -831,7 +831,8 @@ def _get_openai_compatible_provider_info(
             api_base,
             api_key,
             custom_llm_provider,
-            chat_has_explicit_entra=azure_chat_has_explicit_entra,
+            chat_has_explicit_entra=azure_chat_has_explicit_entra
+            or has_explicit_azure_entra_credentials(litellm_params),
         )
     elif custom_llm_provider == "github":
         api_base = (

@@ -17,6 +17,7 @@ GET /agent/daily/activity/aggregated/keys
 GET /agent/daily/activity/aggregated/model_top_keys
 GET /agent/daily/activity/aggregated/search
 GET /agent/daily/activity/export
+GET /claude-code/plugins/{plugin_name}/downloads
 GET /customer/daily/activity
 GET /customer/daily/activity/aggregated
 GET /customer/daily/activity/aggregated/keys
@@ -66,6 +67,8 @@ GET /user/spend/report
 
 # Admin UI helper endpoints; serve UI forms and caller-scoped views, not desired state
 GET /budget/settings
+GET /claude-code/marketplace.json
+GET /claude-code/plugins/{plugin_name}/archive/{digest}.zip
 GET /credentials/{credential_name}/jwks
 POST /credentials/nvidia_nim/models # Credential-scoped upstream discovery, not Terraform-managed state
 GET /router/fields
@@ -90,6 +93,7 @@ GET /credentials/migrate-encryption/check
 POST /cache/delete
 POST /cache/flushall
 POST /cache/settings/test
+POST /claude-code/plugins/upload
 POST /coordination_redis/settings/test
 GET /guardrails/submissions
 GET /guardrails/submissions/{guardrail_id}
@@ -161,11 +165,6 @@ POST /config/pass_through_endpoint/{endpoint_id}  # known gap: pass-through endp
 GET /config/pass_through_endpoint/team/{team_id}  # known gap: pass-through endpoint resource
 GET /vector_store/list                            # known gap: plural vector stores data source
 GET /jwt/key/mapping/list                         # known gap: plural jwt key mappings data source
-GET /customer/info                                # known gap: litellm_customer resource
-GET /customer/list                                # known gap: litellm_customer resource
-POST /customer/new                                # known gap: litellm_customer resource
-POST /customer/update                             # known gap: litellm_customer resource
-POST /customer/delete                             # known gap: litellm_customer resource
 GET /team/{team_id}/callback                      # known gap: team callback resource
 POST /team/{team_id}/callback                     # known gap: team callback resource
 DELETE /team/{team_id}/callback/{callback_name}   # known gap: team callback resource
