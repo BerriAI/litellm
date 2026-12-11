@@ -172,7 +172,6 @@ def _build_dispatch_context() -> CompletionDispatchContext:
         litellm_params={},
         logger_fn=None,
         logging=None,  # type: ignore[arg-type]
-        mapping_args={},
         max_retries=None,
         max_tokens=None,
         messages=[],
@@ -180,10 +179,10 @@ def _build_dispatch_context() -> CompletionDispatchContext:
         model="gpt-4o",
         model_response=None,  # type: ignore[arg-type]
         optional_params={},
-        optional_params_for_args=lambda args: {},
         optional_params_for_model_info=lambda model_info: {},
         organization=None,
         provider_config=None,
+        raw_config_defaults={},
         request_params={},
         shared_session=None,
         stream=None,

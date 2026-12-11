@@ -4240,13 +4240,20 @@ def test_azure_chat_sends_the_effort_of_a_mode_no_row_refuses_without_drop_param
 
 _TOKEN_LIMIT_FIELDS: Final = ("max_tokens", "max_completion_tokens")
 _KEY_COMPLETION_DOES_NOT_TAKE: Final = "custom_flag"
+_UNLISTED_DEFAULT_FIELDS: Final = ("frequency_penalty", "presence_penalty")
 
 
 @pytest.fixture
 def provider_config_defaults() -> Iterator[None]:
     yield
     for config in (litellm.OpenAIConfig, litellm.AzureOpenAIConfig, litellm.AzureOpenAIO1Config):
-        for field in (*_TOKEN_LIMIT_FIELDS, "temperature", _KEY_COMPLETION_DOES_NOT_TAKE):
+        for field in (
+            *_TOKEN_LIMIT_FIELDS,
+            *_UNLISTED_DEFAULT_FIELDS,
+            "n",
+            "temperature",
+            _KEY_COMPLETION_DOES_NOT_TAKE,
+        ):
             setattr(config, field, None)
 
 
@@ -4387,6 +4394,91 @@ def test_a_provider_config_default_keeps_the_reasoning_effort_drop_warning_to_on
 
     assert json.loads(azure_upstream_routes.chat.calls[0].request.content)["max_completion_tokens"] == 200
     assert len([r for r in caplog.records if "Dropping reasoning_effort" in r.getMessage()]) == 1
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize("drop_params", [{}, {"drop_params": True}], ids=["no-drop-params", "drop-params"])
+@pytest.mark.parametrize("field", _UNLISTED_DEFAULT_FIELDS)
+def test_an_openai_config_default_litellm_does_not_list_for_the_model_is_still_sent(
+    field: str, drop_params: Mapping[str, bool], openai_chat_route: respx.Route
+):
+    litellm.OpenAIConfig(**{field: 0.1})
+
+    _openai_chat("gpt-5.4-mini", **drop_params)
+
+    assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)[field] == 0.1
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_an_openai_compatible_provider_gets_an_openai_config_default_its_params_do_not_list(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    nvidia_route: Final = respx_mock.post("https://integrate.api.nvidia.com/v1/chat/completions").respond(
+        json=_OPENAI_CHAT_ANSWER
+    )
+    litellm.OpenAIConfig(n=2)
+
+    litellm.completion(
+        model="nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b",
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="fake-key",
+        api_base="https://integrate.api.nvidia.com/v1",
+    )
+
+    assert _REQUEST_BODY.validate_json(nvidia_route.calls.last.request.content)["n"] == 2
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "model, bridging_params",
+    [("gpt-5.4-pro", {}), ("gpt-5.4-mini", {"tools": [_FUNCTION_TOOL], "reasoning_effort": "low"})],
+    ids=["responses-only-model", "tools-with-reasoning"],
+)
+@pytest.mark.parametrize(
+    "caller_limit, sent_limit", [({}, 200), ({"max_tokens": 300}, 300)], ids=["config-limit", "caller-limit"]
+)
+def test_an_openai_config_token_limit_reaches_a_call_bridged_to_the_responses_api(
+    model: str,
+    bridging_params: Mapping[str, object],
+    caller_limit: Mapping[str, int],
+    sent_limit: int,
+    openai_responses_route: respx.Route,
+):
+    litellm.OpenAIConfig(max_tokens=200)
+
+    _openai_chat(model, **bridging_params, **caller_limit)
+
+    body: Final = _REQUEST_BODY.validate_json(openai_responses_route.calls.last.request.content)
+    assert body["max_output_tokens"] == sent_limit
+
+
+@pytest.mark.parametrize(
+    "route, error, message",
+    [
+        ({"model": "chat-bison", "custom_llm_provider": "palm"}, litellm.APIConnectionError, "Palm was decommissioned"),
+        ({"model": "voyage/voyage-3"}, litellm.exceptions.LiteLLMUnknownProvider, "Unmapped LLM provider"),
+    ],
+    ids=["decommissioned-provider", "provider-without-a-chat-route"],
+)
+def test_a_provider_without_a_chat_route_fails_with_its_own_error(
+    route: Mapping[str, str], error: type[Exception], message: str
+):
+    with pytest.raises(error, match=message):
+        litellm.completion(messages=[{"role": "user", "content": "hello"}], api_key="fake-key", **route)
+
+
+@pytest.mark.parametrize(
+    "route",
+    [{"model": "chat-bison", "custom_llm_provider": "palm"}, {"model": "voyage/voyage-3"}],
+    ids=["decommissioned-provider", "provider-without-a-chat-route"],
+)
+def test_a_mocked_call_to_a_provider_without_a_chat_route_still_returns_the_mock(route: Mapping[str, str]):
+    response: Final = litellm.completion(
+        messages=[{"role": "user", "content": "hello"}], mock_response="mocked answer", **route
+    )
+
+    assert response.choices[0].message.content == "mocked answer"
 
 
 _FOUNDRY_HOST: Final = "https://reasoning.services.ai.azure.com"
