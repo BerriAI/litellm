@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     from litellm.llms.codestral.completion.handler import CodestralTextCompletion
     from litellm.llms.cohere.common_utils import CohereModelInfo
     from litellm.llms.cohere.embed import handler as cohere_embed
+    from litellm.llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
     from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
     from litellm.llms.databricks.common_utils import DatabricksBase
     from litellm.llms.databricks.embed.handler import DatabricksEmbeddingHandler
@@ -224,11 +225,13 @@ if TYPE_CHECKING:
     vertex_partner_models_chat_completion: VertexAIPartnerModels
     watsonx_chat_completion: WatsonXChatHandler
 
+    base_llm_aiohttp_handler: BaseLLMAIOHTTPHandler
     base_llm_http_handler: BaseLLMHTTPHandler
 
 
 PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
     {
+        "BaseLLMAIOHTTPHandler": ("litellm.llms.custom_httpx.aiohttp_handler", "BaseLLMAIOHTTPHandler"),
         "BaseLLMHTTPHandler": ("litellm.llms.custom_httpx.llm_http_handler", "BaseLLMHTTPHandler"),
         "get_fireworks_served_model": ("litellm.llms.fireworks_ai.common_utils", "get_fireworks_served_model"),
         "AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY": (
@@ -456,6 +459,7 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
 
 PROVIDER_INSTANCES: Final[Mapping[str, str]] = MappingProxyType(
     {
+        "base_llm_aiohttp_handler": "BaseLLMAIOHTTPHandler",
         "base_llm_http_handler": "BaseLLMHTTPHandler",
         "anthropic_chat_completions": "AnthropicChatCompletion",
         "azure_ai_embedding": "AzureAIEmbedding",

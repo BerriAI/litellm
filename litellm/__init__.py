@@ -14,6 +14,10 @@ from litellm._process_defaults import apply_process_defaults as _apply_process_d
 
 _apply_process_defaults()
 
+from litellm._deferred_packages import defer as _defer_packages
+
+_defer_packages(frozenset({"openai"}), ("openai.types",))
+
 ### INIT VARIABLES #########################
 import os
 import threading
