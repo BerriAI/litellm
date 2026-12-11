@@ -71,6 +71,7 @@ from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failur
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
+from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.proxy.utils import PrismaClient, get_custom_url
 from litellm.repositories.chunked_in import find_many_in
 from litellm.types.agents import (
@@ -812,7 +813,8 @@ async def get_agent_by_id(
         is_allowed: Final = await AgentRequestHandler.is_agent_allowed(
             agent_id=agent_id, user_api_key_auth=user_api_key_dict
         ) or (
-            registered_agent is not None
+            is_ui_session_credential(user_api_key_dict)
+            and registered_agent is not None
             and bool(
                 await accessible_agents(
                     user_api_key_dict, all_agents=await _stored_agent_state(registered_agent, AGENT_REGISTRY)

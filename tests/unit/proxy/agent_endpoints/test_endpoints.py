@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from prisma.models import LiteLLM_AgentsTable
 
-from litellm.constants import REDACTED_BY_LITELM_STRING
+from litellm.constants import REDACTED_BY_LITELM_STRING, UI_SESSION_TOKEN_TEAM_ID
 from litellm.proxy._types import (
     LiteLLM_AuditLogs,
     LiteLLM_ObjectPermissionTable,
@@ -494,6 +494,7 @@ class TestAgentRBACInternalUser:
         granted_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
             user_id="test-user",
             user_role=LitellmUserRoles.INTERNAL_USER,
+            team_id=UI_SESSION_TOKEN_TEAM_ID,
             object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="grant", agents=["agent-123"]),
         )
         self.mock_registry.get_agent_by_id = MagicMock(return_value=_sample_agent_response())
