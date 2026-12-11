@@ -10773,15 +10773,7 @@ class PromptTemplateSettings:
 
     @property
     def applied_request_kwargs(self) -> Mapping[str, object]:
-        named_like_litellm_params: Final = self.responses_only_named_like_litellm_params
-        return MappingProxyType(
-            {
-                **self.chat,
-                **self.call,
-                **{key: value for key, value in self.responses_only.items() if key not in named_like_litellm_params},
-                **prompt_management_applied_with(named_like_litellm_params),
-            }
-        )
+        return MappingProxyType({**self.chat, **self.call, **prompt_management_applied_with(self.responses_only)})
 
 
 def _prompt_template_settings_among(names: frozenset[str], changed: Mapping[str, object]) -> Mapping[str, object]:

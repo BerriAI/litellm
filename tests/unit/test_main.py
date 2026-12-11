@@ -9443,6 +9443,15 @@ PROMPT_TEMPLATES: Final[Mapping[str, tuple[AllMessageValues, Mapping[str, object
                 {"temperature": 0.25, "tools": [{"type": "mcp", "server_label": "wiki", "server_url": "litellm_proxy"}]}
             ),
         ),
+        "one-sentence-in-french-from-the-gateways-wiki": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType(
+                {
+                    "tools": [{"type": "mcp", "server_label": "wiki", "server_url": "litellm_proxy"}],
+                    "instructions": "Answer in French.",
+                }
+            ),
+        ),
         "one-sentence-with-low-reasoning": (
             ONE_SENTENCE_INSTRUCTION,
             MappingProxyType({"reasoning": {"effort": "low", "summary": "concise"}}),
@@ -10253,6 +10262,46 @@ async def test_acompletion_sends_the_gateway_tools_its_template_names_as_the_gat
         sent["messages"],
         sent["temperature"],
     ) == (["read_wiki"], [ONE_SENTENCE_INSTRUCTION, SKY_QUESTION], 0.25)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "path", "sends_instructions"),
+    [("openai/responses/gpt-5.5", "/responses", True), ("openai/backup", "/chat/completions", False)],
+    ids=["responses-model", "chat-model"],
+)
+async def test_a_sync_hooks_gateway_template_sends_its_responses_only_settings_only_to_the_responses_api(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, model: str, path: str, sends_instructions: bool
+) -> None:
+    from mcp.types import Tool as MCPTool
+
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+
+    async def wiki_server_tools(**_: object) -> tuple[list[MCPTool], dict[str, str]]:
+        return [MCPTool(name="read_wiki", description="Reads a wiki page", inputSchema={"type": "object"})], {
+            "read_wiki": "wiki"
+        }
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        LiteLLM_Proxy_MCP_Handler, "process_mcp_tools_without_openai_transform", staticmethod(wiki_server_tools)
+    )
+    route: Final = respx_mock.post(f"https://api.openai.com/v1{path}").respond(json=dict(_OPENAI_ANSWERS_BLUE[path]))
+
+    _ = await litellm.acompletion(
+        model=model,
+        messages=[SKY_QUESTION],
+        prompt_id="one-sentence-in-french-from-the-gateways-wiki",
+        callbacks=[_SyncOnlyPromptManager()],
+        api_key="<API_KEY>",
+        api_base="https://api.openai.com/v1",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert ("Answer in French." in str(sent.get("instructions")), "read_wiki" in str(sent["tools"])) == (
+        sends_instructions,
+        True,
+    )
 
 
 @pytest.mark.parametrize(
