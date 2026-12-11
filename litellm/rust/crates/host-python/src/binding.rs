@@ -4,6 +4,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 /// Converts requests, responses, stream values and errors at the Python boundary.
+pub type ChunkBytes<P> = fn(&<P as Protocol>::Chunk) -> bytes::Bytes;
+
 pub trait PythonBinding: PythonOwned {
     type Protocol: Protocol<Error: std::error::Error>;
 
@@ -46,6 +48,12 @@ pub trait PythonBinding: PythonOwned {
         py: Python<'_>,
         chunk: <Self::Protocol as Protocol>::Chunk,
     ) -> PyResult<Py<PyAny>>;
+
+    /// The bytes of each chunk when the caller receives them unchanged, which lets the driver
+    /// write the stream to a socket instead of stepping the call once per chunk.
+    fn chunk_bytes(&self) -> Option<ChunkBytes<Self::Protocol>> {
+        None
+    }
 
     fn map_error(
         &self,

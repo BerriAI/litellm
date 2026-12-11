@@ -345,8 +345,25 @@ def uses_azure_entra_id_auth(
 
 def has_explicit_azure_entra_credentials(params: SupportsGet | None) -> bool:
     return params is not None and (
-        bool(str_param(params, "azure_ad_token"))
+        params.get("azure_ad_token_provider") is not None
+        or bool(str_param(params, "azure_ad_token"))
         or all(str_param(params, field) for field in ("tenant_id", "client_id", "client_secret"))
+    )
+
+
+def resolve_azure_api_key(
+    api_key: str | None,
+    litellm_params: SupportsGet | None = None,
+) -> str | None:
+    if api_key:
+        return api_key
+    if has_explicit_azure_entra_credentials(litellm_params):
+        return None
+    return (
+        litellm.api_key
+        or litellm.azure_key
+        or get_secret_str("AZURE_OPENAI_API_KEY")
+        or get_secret_str("AZURE_API_KEY")
     )
 
 
@@ -1115,7 +1132,7 @@ class BaseAzureLLM(BaseOpenAILLM):
 
     @staticmethod
     def _base_validate_azure_environment(
-        headers: _AzureHeaders, litellm_params: GenericLiteLLMParams | None, *, prefer_deployment_entra: bool = False
+        headers: _AzureHeaders, litellm_params: GenericLiteLLMParams | None, *, prefer_deployment_entra: bool = True
     ) -> _AzureHeaders:
         litellm_params = litellm_params or GenericLiteLLMParams()
 
@@ -1123,15 +1140,10 @@ class BaseAzureLLM(BaseOpenAILLM):
         if "api-key" in headers:
             return headers
 
-        api_key: Final = litellm_params.api_key or (
-            None
-            if prefer_deployment_entra and has_explicit_azure_entra_credentials(litellm_params)
-            else (
-                litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+        api_key: Final = (
+            resolve_azure_api_key(litellm_params.api_key, litellm_params)
+            if prefer_deployment_entra
+            else resolve_azure_api_key(litellm_params.api_key)
         )
 
         if api_key:
@@ -1153,7 +1165,7 @@ class BaseAzureLLM(BaseOpenAILLM):
         headers: dict[str, str],  # mutable-ok: mirrors override contract
         litellm_params: GenericLiteLLMParams | None,
         *,
-        prefer_deployment_entra: bool = False,
+        prefer_deployment_entra: bool = True,
     ) -> dict[str, str]: ...  # mutable-ok: mirrors override contract
 
     @overload
@@ -1163,7 +1175,7 @@ class BaseAzureLLM(BaseOpenAILLM):
         headers: dict[str, object],  # mutable-ok: mirrors override contract
         litellm_params: GenericLiteLLMParams | None,
         *,
-        prefer_deployment_entra: bool = False,
+        prefer_deployment_entra: bool = True,
     ) -> dict[str, object]: ...  # mutable-ok: mirrors override contract
 
     @classmethod
@@ -1172,7 +1184,7 @@ class BaseAzureLLM(BaseOpenAILLM):
         headers: _AzureHeaders,
         litellm_params: GenericLiteLLMParams | None,
         *,
-        prefer_deployment_entra: bool = False,
+        prefer_deployment_entra: bool = True,
     ) -> _AzureHeaders:
         return cls._base_validate_azure_environment(
             headers, litellm_params, prefer_deployment_entra=prefer_deployment_entra
@@ -1319,17 +1331,12 @@ def get_azure_credentials(
     api_base: str | None = None,
     api_key: str | None = None,
     api_version: str | None = None,
+    litellm_params: SupportsGet | None = None,
 ) -> AzureCredentials:
     """Resolve Azure credentials from params, litellm globals, and env vars."""
     resolved_api_base: Final = api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
     resolved_api_version: Final = api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
-    resolved_api_key: Final = (
-        api_key
-        or litellm.api_key
-        or litellm.azure_key
-        or get_secret_str("AZURE_OPENAI_API_KEY")
-        or get_secret_str("AZURE_API_KEY")
-    )
+    resolved_api_key: Final = resolve_azure_api_key(api_key=api_key, litellm_params=litellm_params)
     return AzureCredentials(
         api_base=resolved_api_base,
         api_key=resolved_api_key,
