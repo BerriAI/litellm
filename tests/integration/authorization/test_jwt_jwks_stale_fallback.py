@@ -196,7 +196,8 @@ def test_jwt_request_during_a_refresh_after_a_refused_one_waits_and_is_denied(tm
         try:
             assert refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
             during: Final = pool.submit(models_then_fetches)
-            _ = wait([during], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+            _, pending = wait([during], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+            assert during in pending, during.result()[0].text
         finally:
             released.set()
 
