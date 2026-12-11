@@ -10202,6 +10202,7 @@ def speech(
             api_base=api_base,
             api_key=api_key,
             stream=stream_audio,
+            client=client if isinstance(client, HTTPHandler | AsyncHTTPHandler) else None,
             **kwargs,
         )
 

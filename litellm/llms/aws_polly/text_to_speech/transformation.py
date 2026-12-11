@@ -22,6 +22,7 @@ from litellm.llms.bedrock.web_identity_session_policy import POLLY_SESSION_POLIC
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
     from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
     from litellm.types.llms.openai import HttpxBinaryResponseContent
 else:
@@ -60,9 +61,11 @@ class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
     }
 
     # Response format mappings from OpenAI to Polly
+    OPUS_OUTPUT_FORMAT = "ogg_opus"  # the SynthesizeSpeech API reference gives 48000 as its only valid SampleRate
+
     FORMAT_MAPPINGS = {
         "mp3": "mp3",
-        "opus": "ogg_vorbis",
+        "opus": OPUS_OUTPUT_FORMAT,
         "aac": "mp3",  # Polly doesn't support AAC, use MP3
         "flac": "mp3",  # Polly doesn't support FLAC, use MP3
         "wav": "pcm",
@@ -87,6 +90,7 @@ class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
         api_base: str | None,
         api_key: str | None,
         stream: bool = False,
+        client: "HTTPHandler | AsyncHTTPHandler | None" = None,
         **kwargs: object,
     ) -> Union[
         "HttpxBinaryResponseContent",
@@ -131,7 +135,7 @@ class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
             logging_obj=logging_obj,
             timeout=timeout,
             extra_headers=extra_headers,
-            client=None,
+            client=client,
             _is_async=aspeech,
             stream=stream,
         )
@@ -192,7 +196,7 @@ class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
             mapped_params["LanguageCode"] = kwargs["language_code"]
         if "lexicon_names" in kwargs:
             mapped_params["LexiconNames"] = kwargs["lexicon_names"]
-        if "sample_rate" in kwargs:
+        if "sample_rate" in kwargs and mapped_params["output_format"] != self.OPUS_OUTPUT_FORMAT:
             mapped_params["SampleRate"] = kwargs["sample_rate"]
 
         return mapped_voice, mapped_params

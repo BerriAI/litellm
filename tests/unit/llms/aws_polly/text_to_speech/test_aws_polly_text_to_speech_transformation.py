@@ -1,10 +1,12 @@
 import json
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
 import litellm
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 
 @pytest.mark.asyncio
@@ -107,9 +109,7 @@ async def test_aws_polly_tts_with_native_voice():
     mock_httpx_response.status_code = 200
     mock_httpx_response.headers = {"content-type": "audio/mpeg"}
 
-    with patch(
-        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post"
-    ) as mock_post:
+    with patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post") as mock_post:
         mock_post.return_value = mock_httpx_response
 
         response = await litellm.aspeech(
@@ -168,6 +168,68 @@ async def test_aws_polly_tts_sends_engine_from_model(engine: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fake_provider_credentials")
+async def test_aws_polly_tts_requests_ogg_opus_for_opus_response_format() -> None:
+    def polly_echoes_the_request(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=request.content, headers={"content-type": "audio/ogg"})
+
+    polly: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(polly_echoes_the_request)))
+
+    response: Final = await litellm.aspeech(
+        model="aws_polly/neural",
+        voice="Joanna",
+        input="Hello",
+        response_format="opus",
+        aws_region_name="us-east-1",
+        client=polly,
+    )
+
+    assert json.loads(response.content) == {
+        "Engine": "neural",
+        "OutputFormat": "ogg_opus",
+        "Text": "Hello",
+        "VoiceId": "Joanna",
+        "TextType": "text",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize(
+    ("response_format", "expected_format_fields"),
+    [
+        ("opus", {"OutputFormat": "ogg_opus"}),
+        ("ogg_vorbis", {"OutputFormat": "ogg_vorbis", "SampleRate": "24000"}),
+    ],
+)
+async def test_aws_polly_tts_sends_sample_rate_only_for_formats_that_accept_it(
+    response_format: str, expected_format_fields: dict[str, str]
+) -> None:
+    def polly_echoes_the_request(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=request.content, headers={"content-type": "audio/ogg"})
+
+    polly: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(polly_echoes_the_request)))
+
+    response: Final = await litellm.aspeech(
+        model="aws_polly/neural",
+        voice="Joanna",
+        input="Hello",
+        response_format=response_format,
+        sample_rate="24000",
+        aws_region_name="us-east-1",
+        client=polly,
+    )
+
+    assert json.loads(response.content) == {
+        "Engine": "neural",
+        "Text": "Hello",
+        "VoiceId": "Joanna",
+        "TextType": "text",
+        **expected_format_fields,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_provider_credentials")
 async def test_aws_polly_tts_with_openai_voice_mapping():
     """
     Test AWS Polly TTS with OpenAI voice mapping (alloy -> Joanna).
@@ -184,9 +246,7 @@ async def test_aws_polly_tts_with_openai_voice_mapping():
     mock_httpx_response.status_code = 200
     mock_httpx_response.headers = {"content-type": "audio/mpeg"}
 
-    with patch(
-        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post"
-    ) as mock_post:
+    with patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post") as mock_post:
         mock_post.return_value = mock_httpx_response
 
         response = await litellm.aspeech(
@@ -230,9 +290,7 @@ async def test_aws_polly_tts_with_ssml():
 
     ssml_input = '<speak>Hello, <break time="500ms"/> this is SSML.</speak>'
 
-    with patch(
-        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post"
-    ) as mock_post:
+    with patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post") as mock_post:
         mock_post.return_value = mock_httpx_response
 
         response = await litellm.aspeech(
