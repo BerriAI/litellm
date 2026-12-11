@@ -4,10 +4,12 @@ Tests for LiteLLM proxy realtime WebRTC HTTP endpoints:
 - POST /v1/realtime/calls
 """
 
+import asyncio
+import contextlib
 import functools
 import json
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from typing import Final, Protocol
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -30,10 +32,25 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 )
 from litellm.proxy.realtime_endpoints.endpoints import (
     _ALLOWED_SESSION_TYPES,
+    MeteredCall,
+    RealtimeCallSidebands,
     _coerce_realtime_session_type,
     _decode_realtime_token_payload,
     _encode_realtime_token_payload,
     _prepare_client_secret_session,
+    realtime_call_sidebands,
+)
+from litellm.proxy.realtime_endpoints.sideband import (
+    SIDEBAND_CLAIM_TTL_SECONDS,
+    CallSidebandStart,
+    SidebandAlreadyAttached,
+    SidebandCallGone,
+    SidebandClaims,
+    SidebandClaimStore,
+    SidebandClientWebSocket,
+    SidebandJoined,
+    SidebandNotJoined,
+    SidebandRefusedByProxy,
 )
 from litellm.types.realtime import (
     RealtimeAudioInputConfig,
@@ -1965,10 +1982,16 @@ def test_realtime_calls_meter_the_call_on_a_sideband_for_the_key_that_minted_the
     started: Final[list[tuple[str, str | None, str | None]]] = []
 
     async def _record(
-        call_id: str, model: str, caller_auth: UserAPIKeyAuth, deployment_id: str | None, is_translation: bool = False
-    ) -> bool:
+        call_id: str,
+        model: str,
+        caller_auth: UserAPIKeyAuth,
+        deployment_id: str | None,
+        is_translation: bool = False,
+        *,
+        sidebands: RealtimeCallSidebands,
+    ) -> CallSidebandStart:
         started.append((call_id, caller_auth.token, deployment_id))
-        return True
+        return SidebandJoined()
 
     monkeypatch.setattr(realtime_endpoints, "_start_realtime_billing_sideband", _record)
     encrypted_token: Final = encrypt_value_helper(
@@ -2000,14 +2023,16 @@ def test_realtime_calls_meter_the_call_on_a_sideband_for_the_key_that_minted_the
 
 
 @pytest.mark.parametrize(
-    ("sideband_joins", "expected_status"), [(True, 201), (False, 503)], ids=["metered", "refused-when-unmetered"]
+    ("sideband_joins", "expected_status"),
+    [(SidebandJoined(), 201), (SidebandNotJoined(), 503)],
+    ids=["metered", "refused-when-unmetered"],
 )
 def test_translation_calls_are_metered_on_a_translation_sideband(
     proxy_app,
     monkeypatch: pytest.MonkeyPatch,
     mock_add_litellm_data,
     mock_pre_call_hook,
-    sideband_joins: bool,
+    sideband_joins: CallSidebandStart,
     expected_status: int,
 ) -> None:
     from litellm.proxy.realtime_endpoints import endpoints as realtime_endpoints
@@ -2015,8 +2040,14 @@ def test_translation_calls_are_metered_on_a_translation_sideband(
     started: Final[list[tuple[str, str | None, bool]]] = []
 
     async def _record(
-        call_id: str, model: str, caller_auth: UserAPIKeyAuth, deployment_id: str | None, is_translation: bool = False
-    ) -> bool:
+        call_id: str,
+        model: str,
+        caller_auth: UserAPIKeyAuth,
+        deployment_id: str | None,
+        is_translation: bool = False,
+        *,
+        sidebands: RealtimeCallSidebands,
+    ) -> CallSidebandStart:
         started.append((call_id, caller_auth.token, is_translation))
         return sideband_joins
 
@@ -2053,13 +2084,18 @@ def test_translation_calls_are_metered_on_a_translation_sideband(
     assert started == [("rtc_abc", "caller-key-hash", True)]
 
 
+@pytest.mark.parametrize(
+    "not_joined",
+    [SidebandCallGone(), SidebandRefusedByProxy(), SidebandNotJoined()],
+    ids=["call-gone", "refused-by-the-proxy", "did-not-join"],
+)
 def test_realtime_calls_refuse_a_call_the_proxy_could_not_join_to_meter(
-    proxy_app, monkeypatch: pytest.MonkeyPatch, mock_add_litellm_data, mock_pre_call_hook
+    proxy_app, monkeypatch: pytest.MonkeyPatch, mock_add_litellm_data, mock_pre_call_hook, not_joined: CallSidebandStart
 ) -> None:
     from litellm.proxy.realtime_endpoints import endpoints as realtime_endpoints
 
-    async def _sideband_does_not_join(**_call: object) -> bool:
-        return False
+    async def _sideband_does_not_join(**_call: object) -> CallSidebandStart:
+        return not_joined
 
     monkeypatch.setattr(realtime_endpoints, "_start_realtime_billing_sideband", _sideband_does_not_join)
     encrypted_token: Final = encrypt_value_helper(
@@ -2092,6 +2128,33 @@ def test_realtime_calls_refuse_a_call_the_proxy_could_not_join_to_meter(
     assert "could not join this call to meter it" in response.text
 
 
+def test_realtime_calls_answer_a_call_another_sideband_already_meters(
+    proxy_app, monkeypatch: pytest.MonkeyPatch, mock_add_litellm_data, mock_pre_call_hook
+) -> None:
+    from litellm.proxy.realtime_endpoints import endpoints as realtime_endpoints
+
+    async def _already_attached(**_call: object) -> CallSidebandStart:
+        return SidebandAlreadyAttached()
+
+    monkeypatch.setattr(realtime_endpoints, "_start_realtime_billing_sideband", _already_attached)
+
+    response: Final = _post_realtime_call(
+        proxy_app,
+        mock_add_litellm_data,
+        mock_pre_call_hook,
+        _encode_realtime_token_payload(
+            ephemeral_key="fake_upstream_epk",
+            model_id="gpt-realtime",
+            user_id=None,
+            team_id=None,
+            expires_at=int(time.time()) + 3600,
+            caller_auth={"token": "caller-key-hash"},
+        ),
+    )
+
+    assert (response.status_code, response.content) == (201, b"v=0\r\n"), response.text
+
+
 def _post_realtime_call(proxy_app, mock_add_litellm_data, mock_pre_call_hook, token_payload: str) -> httpx.Response:
     with (
         patch(
@@ -2118,9 +2181,9 @@ def test_realtime_calls_start_without_a_sideband_when_webrtc_metering_is_turned_
 
     started: Final[list[object]] = []
 
-    async def _record(**call: object) -> bool:
+    async def _record(**call: object) -> CallSidebandStart:
         started.append(call)
-        return False
+        return SidebandNotJoined()
 
     monkeypatch.setattr(realtime_endpoints, "_start_realtime_billing_sideband", _record)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"meter_webrtc_calls": setting})
@@ -2286,10 +2349,16 @@ def test_realtime_calls_read_the_minting_key_as_it_is_stored_when_the_call_start
     started: Final[list[tuple[str | None, str | None, int | None, str | None]]] = []
 
     async def _record(
-        call_id: str, model: str, caller_auth: UserAPIKeyAuth, deployment_id: str | None, is_translation: bool = False
-    ) -> bool:
+        call_id: str,
+        model: str,
+        caller_auth: UserAPIKeyAuth,
+        deployment_id: str | None,
+        is_translation: bool = False,
+        *,
+        sidebands: RealtimeCallSidebands,
+    ) -> CallSidebandStart:
         started.append((caller_auth.token, caller_auth.team_id, caller_auth.rpm_limit, caller_auth.end_user_id))
-        return True
+        return SidebandJoined()
 
     monkeypatch.setattr(realtime_endpoints, "_start_realtime_billing_sideband", _record)
     _stored_keys(monkeypatch, {} if stored is None else {"caller-key-hash": stored})
@@ -2354,10 +2423,16 @@ def test_a_webrtc_call_stays_on_the_deployment_that_minted_its_client_secret(
     metered_on: Final[list[str | None]] = []  # mutable-ok: collects the deployment each sideband was pinned to
 
     async def _record(
-        call_id: str, model: str, caller_auth: UserAPIKeyAuth, deployment_id: str | None, is_translation: bool = False
-    ) -> bool:
+        call_id: str,
+        model: str,
+        caller_auth: UserAPIKeyAuth,
+        deployment_id: str | None,
+        is_translation: bool = False,
+        *,
+        sidebands: RealtimeCallSidebands,
+    ) -> CallSidebandStart:
         metered_on.append(deployment_id)
-        return True
+        return SidebandJoined()
 
     monkeypatch.setattr(realtime_endpoints, "_start_realtime_billing_sideband", _record)
     monkeypatch.setitem(
@@ -2452,3 +2527,420 @@ def test_a_guardrails_retry_after_reaches_the_realtime_client(
     assert response.status_code == 429
     assert response.headers.get("retry-after") == "3"
     assert "authorization" not in response.headers
+
+
+async def _settle() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+class _Clock:
+    """The time the shared store and a worker's claim renewals read, moved only by the test."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self._wakeups: Final[list[tuple[float, asyncio.Future[None]]]] = []  # mutable-ok: sleepers waiting on it
+
+    async def sleep(self, seconds: float) -> None:
+        wakeup: Final = asyncio.get_running_loop().create_future()
+        self._wakeups.append((self.now + seconds, wakeup))
+        await wakeup
+
+    def _next_wakeup(self, until: float) -> tuple[float, asyncio.Future[None]] | None:
+        due: Final = sorted((w for w in self._wakeups if w[0] <= until and not w[1].done()), key=lambda w: w[0])
+        return due[0] if due else None
+
+    async def advance(self, seconds: float) -> None:
+        await _settle()
+        until: Final = self.now + seconds
+        while (wakeup := self._next_wakeup(until)) is not None:
+            self._wakeups.remove(wakeup)
+            self.now = wakeup[0]
+            wakeup[1].set_result(None)
+            await _settle()
+        self.now = until
+
+
+async def _never_renews(_seconds: float) -> None:
+    await asyncio.Event().wait()
+
+
+class _SharedStore:
+    """Stands in for the Redis the proxy's workers share, where a value lapses once its TTL passes on the clock."""
+
+    def __init__(self, clock: _Clock) -> None:
+        self._clock: Final = clock
+        self._values: Final[dict[str, tuple[object, float]]] = {}  # mutable-ok: what the store holds
+        self.operations = 0
+
+    async def async_set_cache(self, key: str, value: object, *, nx: bool, ttl: int) -> object:
+        self.operations += 1
+        if nx and self._live(key) is not None:
+            return None
+        self._values[key] = (value, self._clock.now + ttl)
+        return True
+
+    async def async_get_cache(self, key: str) -> object:
+        self.operations += 1
+        return self._live(key)
+
+    async def async_delete_cache(self, key: str) -> object:
+        self.operations += 1
+        return self._values.pop(key, None)
+
+    def _live(self, key: str) -> object:
+        stored: Final = self._values.get(key)
+        return None if stored is None or stored[1] <= self._clock.now else stored[0]
+
+
+class _DownStore:
+    async def async_set_cache(self, key: str, value: object, *, nx: bool, ttl: int) -> object:
+        raise ConnectionError("redis is down")
+
+    async def async_get_cache(self, key: str) -> object:
+        raise ConnectionError("redis is down")
+
+    async def async_delete_cache(self, key: str) -> object:
+        raise ConnectionError("redis is down")
+
+
+_JOINS: Final = ('{"type":"session.created"}',)
+_CALL_GONE: Final = ('{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 404"}}',)
+_NOT_ADMITTED: Final = ('{"type":"error","error":{"message":"Rate limit exceeded","code":"session_not_admitted"}}',)
+_UNREACHABLE: Final = ('{"type":"error","error":{"message":"Cannot connect to host"}}',)
+
+
+class _Calls:
+    """The provider side of the calls the proxy's sidebands open, each kept running until the test hangs up."""
+
+    def __init__(self, answers: tuple[tuple[str, ...], ...]) -> None:
+        self.opened: Final[list[tuple[str, str, str | None, str, str | None]]] = []  # mutable-ok: sessions opened
+        self._answers: Final = iter(answers)
+        self._hung_up: Final = asyncio.Event()
+
+    async def session(self, client: SidebandClientWebSocket, call: MeteredCall) -> None:
+        self.opened.append((client.url.path, call.call_id, call.caller_auth.token, call.model, call.deployment_id))
+        answer: Final = next(self._answers, _JOINS)
+        for frame in answer:
+            await client.send_text(frame)
+        if answer == _JOINS:
+            await self._hung_up.wait()
+            await client.send_text('{"type":"session.closed"}')
+
+    async def hang_up(self) -> None:
+        self._hung_up.set()
+        await _settle()
+
+
+@contextlib.asynccontextmanager
+async def _running_calls(*answers: tuple[str, ...]) -> AsyncIterator[_Calls]:
+    calls: Final = _Calls(answers)
+    try:
+        yield calls
+    finally:
+        await calls.hang_up()
+
+
+def _worker(
+    calls: _Calls,
+    store: SidebandClaimStore | None = None,
+    sleep: Callable[[float], Awaitable[None]] = _never_renews,
+) -> RealtimeCallSidebands:
+    return RealtimeCallSidebands(claims=SidebandClaims(lambda: store, sleep=sleep), session=calls.session)
+
+
+_ATTACH_BODY: Final[Mapping[str, object]] = {"model": "realtime-group"}
+
+
+@pytest.fixture
+def attach_proxy(proxy_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
+    from litellm.proxy import proxy_server
+
+    model_list: Final = [  # mutable-ok: Router takes a list of deployments
+        {
+            "model_name": "realtime-group",
+            "litellm_params": {"model": "openai/gpt-realtime", "api_key": "sk-openai-project-key"},
+            "model_info": {"id": "deployment-a"},
+        }
+    ]
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=model_list))
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    monkeypatch.setitem(
+        proxy_app.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["realtime-group"]),
+    )
+    return proxy_app
+
+
+def _caller_without_the_model(monkeypatch: pytest.MonkeyPatch, app: FastAPI) -> None:
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["another-model"]),
+    )
+
+
+async def _attach(
+    monkeypatch: pytest.MonkeyPatch,
+    app: FastAPI,
+    worker: RealtimeCallSidebands,
+    call_id: str = "rtc_abc",
+    body: Mapping[str, object] = _ATTACH_BODY,
+) -> httpx.Response:
+    monkeypatch.setitem(app.dependency_overrides, realtime_call_sidebands, lambda: worker)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+        return await client.post(f"/v1/realtime/calls/{call_id}/attach", json=dict(body))
+
+
+@pytest.mark.parametrize(
+    ("general_settings", "key_metadata"),
+    [({}, {}), ({"meter_webrtc_calls": False}, {}), ({}, {"guardrails": ["pii-mask"]})],
+    ids=["default", "metering-off", "key-with-guardrails"],
+)
+async def test_an_attach_meters_the_call_on_a_sideband_for_the_calling_key_on_the_routed_deployment(
+    attach_proxy: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: Mapping[str, object],
+    key_metadata: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", dict(general_settings))
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setitem(
+        attach_proxy.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["realtime-group"], metadata=dict(key_metadata)),
+    )
+    async with _running_calls() as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls))
+
+    assert (response.status_code, response.json()) == (200, {"call_id": "rtc_abc", "model": "realtime-group"})
+    assert calls.opened == [("/v1/realtime", "rtc_abc", "caller-key-hash", "realtime-group", "deployment-a")]
+
+
+@pytest.mark.parametrize(
+    "second_worker",
+    ["same-worker-without-a-shared-store", "same-worker", "another-worker-sharing-the-store"],
+)
+async def test_a_call_is_attached_once_across_the_workers(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch, second_worker: str
+) -> None:
+    store: Final = None if second_worker == "same-worker-without-a-shared-store" else _SharedStore(_Clock())
+    async with _running_calls() as calls:
+        first: Final = _worker(calls, store)
+        second: Final = _worker(calls, store) if second_worker.startswith("another") else first
+        attached: Final = await _attach(monkeypatch, attach_proxy, first)
+        again: Final = await _attach(monkeypatch, attach_proxy, second)
+
+    assert attached.status_code == 200, attached.text
+    assert (again.status_code, again.json()["error"]["param"]) == (409, "call_id")
+    assert len(calls.opened) == 1
+
+
+async def test_attaching_a_call_the_proxy_created_and_meters_answers_409(
+    attach_proxy: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_add_litellm_data: AddLitellmDataToRequest,
+    mock_pre_call_hook: PreCallHook,
+) -> None:
+    store: Final = _SharedStore(_Clock())
+    token: Final = encrypt_value_helper(
+        _encode_realtime_token_payload(
+            ephemeral_key="fake_upstream_epk",
+            model_id="realtime-group",
+            user_id=None,
+            team_id=None,
+            expires_at=int(time.time()) + 3600,
+            caller_auth={"token": "caller-key-hash"},
+        )
+    )
+    async with _running_calls() as calls:
+        monkeypatch.setitem(attach_proxy.dependency_overrides, realtime_call_sidebands, lambda: _worker(calls, store))
+        with (
+            patch(  # test-quality-ok: the provider's SDP answer is the HTTP boundary of the call the proxy creates
+                "litellm.proxy.proxy_server.route_request",
+                side_effect=_upstream_sdp_answer_route("/v1/realtime/calls/rtc_abc"),
+            ),
+            patch(  # test-quality-ok: endpoint test isolates request metadata enrichment
+                "litellm.proxy.proxy_server.add_litellm_data_to_request", side_effect=mock_add_litellm_data
+            ),
+            patch(  # test-quality-ok: endpoint test isolates the process-wide proxy logger
+                "litellm.proxy.proxy_server.proxy_logging_obj"
+            ) as mock_logging,
+        ):
+            mock_logging.pre_call_hook = AsyncMock(side_effect=mock_pre_call_hook)
+            mock_logging.post_call_failure_hook = AsyncMock()
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=attach_proxy), base_url="http://proxy"
+            ) as client:
+                created: Final = await client.post(
+                    "/v1/realtime/calls", headers={"Authorization": f"Bearer {token}"}, content=b"v=0\r\n"
+                )
+        attached: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
+
+    assert (created.status_code, created.headers.get("location")) == (201, "/v1/realtime/calls/rtc_abc")
+    assert attached.status_code == 409, attached.text
+    assert [opened[1] for opened in calls.opened] == ["rtc_abc"]
+
+
+@pytest.mark.parametrize("later_on", ["same-worker", "another-worker"])
+@pytest.mark.parametrize(
+    "first_answer",
+    [_CALL_GONE, _NOT_ADMITTED, _UNREACHABLE, _JOINS],
+    ids=["call-gone", "not-admitted", "unreachable", "sideband-ended"],
+)
+async def test_a_released_claim_lets_a_later_attach_join(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch, first_answer: tuple[str, ...], later_on: str
+) -> None:
+    store: Final = _SharedStore(_Clock())
+    async with _running_calls(first_answer) as calls:
+        first: Final = _worker(calls, store)
+        later_worker: Final = first if later_on == "same-worker" else _worker(calls, store)
+        first_attach: Final = await _attach(monkeypatch, attach_proxy, first)
+        await calls.hang_up()
+        later: Final = await _attach(monkeypatch, attach_proxy, later_worker)
+
+    assert first_attach.status_code != 409
+    assert later.status_code == 200, later.text
+    assert len(calls.opened) == 2
+
+
+@pytest.mark.parametrize(
+    ("call_id", "body"),
+    [
+        ("call_abc", _ATTACH_BODY),
+        ("rtc_", _ATTACH_BODY),
+        ("rtc_abc.def", _ATTACH_BODY),
+        ("rtc_abc", {}),
+        ("rtc_abc", {"model": ""}),
+        ("rtc_abc", {"model": 7}),
+    ],
+    ids=["not-a-call-id", "empty-call-id", "call-id-with-a-dot", "no-model", "empty-model", "model-not-a-string"],
+)
+async def test_an_attach_without_a_call_id_and_model_answers_400_before_anything_else(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch, call_id: str, body: Mapping[str, object]
+) -> None:
+    _caller_without_the_model(monkeypatch, attach_proxy)
+    async with _running_calls() as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls), call_id=call_id, body=body)
+
+    assert (response.status_code, response.json()["error"]["type"]) == (400, "invalid_request_error")
+    assert calls.opened == []
+
+
+async def test_an_attach_for_a_key_that_cannot_call_the_model_is_refused_without_a_sideband(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _caller_without_the_model(monkeypatch, attach_proxy)
+    async with _running_calls() as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls))
+
+    assert (response.status_code, response.json()["error"]["param"]) == (403, "model")
+    assert calls.opened == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_status", "expected_type"),
+    [
+        (_CALL_GONE, 404, "invalid_request_error"),
+        (_NOT_ADMITTED, 429, "rate_limit_error"),
+        (_UNREACHABLE, 502, "internal_server_error"),
+    ],
+    ids=["call-gone", "refused-by-the-proxy", "did-not-join"],
+)
+async def test_an_attach_the_sideband_could_not_join_answers_why(
+    attach_proxy: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: tuple[str, ...],
+    expected_status: int,
+    expected_type: str,
+) -> None:
+    async with _running_calls(answer) as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls))
+
+    assert (response.status_code, response.json()["error"]["type"]) == (expected_status, expected_type)
+
+
+async def test_an_attach_of_a_call_that_is_gone_says_the_deployment_may_belong_to_another_project(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _running_calls(_CALL_GONE) as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls))
+
+    assert "OpenAI project that created the call" in response.json()["error"]["message"]
+
+
+async def test_an_attach_claims_the_call_in_this_worker_when_the_shared_store_is_down(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _running_calls() as calls:
+        worker: Final = _worker(calls, _DownStore())
+        attached: Final = await _attach(monkeypatch, attach_proxy, worker)
+        again: Final = await _attach(monkeypatch, attach_proxy, worker)
+
+    assert (attached.status_code, again.status_code) == (200, 409)
+    assert len(calls.opened) == 1
+
+
+async def test_a_claim_whose_holder_stopped_renewing_lets_a_later_attach_join_once_it_lapses(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = _Clock()
+    store: Final = _SharedStore(clock)
+    async with _running_calls() as calls:
+        stopped_worker: Final = _worker(calls, store, sleep=_never_renews)
+        later_worker: Final = _worker(calls, store, sleep=clock.sleep)
+        attached: Final = await _attach(monkeypatch, attach_proxy, stopped_worker)
+        while_held: Final = await _attach(monkeypatch, attach_proxy, later_worker)
+        await clock.advance(SIDEBAND_CLAIM_TTL_SECONDS)
+        once_lapsed: Final = await _attach(monkeypatch, attach_proxy, later_worker)
+
+    assert (attached.status_code, while_held.status_code, once_lapsed.status_code) == (200, 409, 200)
+
+
+async def test_a_claim_its_sideband_keeps_renewing_outlives_its_ttl(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = _Clock()
+    store: Final = _SharedStore(clock)
+    async with _running_calls() as calls:
+        attached: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store, sleep=clock.sleep))
+        await clock.advance(SIDEBAND_CLAIM_TTL_SECONDS * 3)
+        again: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
+
+    assert (attached.status_code, again.status_code) == (200, 409)
+
+
+async def test_a_worker_whose_claim_lapsed_leaves_the_new_holders_claim_alone(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = _Clock()
+    late_clock: Final = _Clock()
+    store: Final = _SharedStore(clock)
+    async with _running_calls() as late_calls, _running_calls() as calls:
+        late: Final = await _attach(monkeypatch, attach_proxy, _worker(late_calls, store, sleep=late_clock.sleep))
+        await clock.advance(SIDEBAND_CLAIM_TTL_SECONDS)
+        taken_over: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
+        await late_clock.advance(SIDEBAND_CLAIM_TTL_SECONDS)
+        await late_calls.hang_up()
+        while_taken_over: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
+        await calls.hang_up()
+        once_released: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
+
+    assert (late.status_code, taken_over.status_code) == (200, 200)
+    assert (while_taken_over.status_code, once_released.status_code) == (409, 200)
+
+
+async def test_a_call_stops_renewing_its_claim_once_its_sideband_ends(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = _Clock()
+    store: Final = _SharedStore(clock)
+    async with _running_calls() as calls:
+        attached: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store, sleep=clock.sleep))
+        await calls.hang_up()
+        once_ended: Final = store.operations
+        await clock.advance(SIDEBAND_CLAIM_TTL_SECONDS * 3)
+
+    assert attached.status_code == 200, attached.text
+    assert store.operations == once_ended

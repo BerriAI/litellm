@@ -6,13 +6,15 @@ WebSocket session route, with a client that never speaks.
 """
 
 import asyncio
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+import uuid
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, TypeAlias
+from typing import Final, Protocol, TypeAlias
 
 from starlette.datastructures import URL, Headers
 from starlette.websockets import WebSocketDisconnect
 
+from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
 from litellm.litellm_core_utils.realtime_errors import refused_handshake_status
 
@@ -22,6 +24,9 @@ _SIDEBAND_REJOIN_DELAYS_SECONDS: Final = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 
 _RETRYABLE_REFUSALS: Final = frozenset({408, 429})
 _SIDEBAND_MAX_REJOINS: Final = 10
 _SIDEBAND_MAX_OWN_REFUSALS: Final = 3
+SIDEBAND_CLAIM_TTL_SECONDS: Final = 60
+SIDEBAND_CLAIM_RENEW_SECONDS: Final = 20.0
+_SIDEBAND_CLAIM_KEY_PREFIX: Final = "realtime_call_sideband:"
 
 _SIDEBAND_TASKS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds each task until it finishes
 _SIDEBAND_SUPERVISORS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds each task until it finishes
@@ -141,6 +146,130 @@ class SidebandClientWebSocket:
 
 
 SidebandSession: TypeAlias = Callable[[SidebandClientWebSocket, float], Coroutine[object, object, None]]
+SidebandHold: TypeAlias = Callable[[Coroutine[object, object, None]], Coroutine[object, object, None]]
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandJoined:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandAlreadyAttached:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandCallGone:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandRefusedByProxy:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandNotJoined:
+    pass
+
+
+SidebandJoin: TypeAlias = SidebandJoined | SidebandCallGone | SidebandRefusedByProxy | SidebandNotJoined
+CallSidebandStart: TypeAlias = SidebandJoin | SidebandAlreadyAttached
+
+
+class SidebandClaimStore(Protocol):
+    async def async_set_cache(self, key: str, value: object, *, nx: bool, ttl: int) -> object: ...
+
+    async def async_get_cache(self, key: str) -> object: ...
+
+    async def async_delete_cache(self, key: str) -> object: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandClaim:
+    key: str
+    claimant: str
+
+
+class SidebandClaims:
+    """Lets one sideband meter a call across the proxy's workers.
+
+    A claim is taken in the shared store when there is one, and in this worker when there is none or it fails.
+    The shared claim lapses after `SIDEBAND_CLAIM_TTL_SECONDS` unless its sideband renews it, so a worker that
+    stops mid-call frees the call for a new attach.
+    """
+
+    def __init__(
+        self,
+        shared_store: Callable[[], SidebandClaimStore | None],
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._shared_store: Final = shared_store
+        self._sleep: Final = sleep
+        self._here: Final[dict[str, str]] = {}  # mutable-ok: holds each claim this worker took until it is released
+
+    async def claim(self, call_id: str) -> SidebandClaim | None:
+        claim: Final = SidebandClaim(key=f"{_SIDEBAND_CLAIM_KEY_PREFIX}{call_id}", claimant=uuid.uuid4().hex)
+        if claim.key in self._here:
+            return None
+        self._here[claim.key] = claim.claimant
+        if await self._shared_claimant(claim) == claim.claimant:
+            return claim
+        self._forget_here(claim)
+        return None
+
+    async def held_while(self, claim: SidebandClaim, running: Coroutine[object, object, None]) -> None:
+        """Renew the claim while `running` runs, and release it once that ends."""
+        renewal: Final = asyncio.create_task(self._renewed(claim))
+        try:
+            await running
+        finally:
+            _ = renewal.cancel()
+            _ = await asyncio.wait({renewal})
+            await self.release(claim)
+
+    async def release(self, claim: SidebandClaim) -> None:
+        self._forget_here(claim)
+        store: Final = self._shared_store()
+        if store is None:
+            return
+        try:
+            if await store.async_get_cache(claim.key) == claim.claimant:
+                _ = await store.async_delete_cache(claim.key)
+        except Exception as e:  # noqa: BLE001  # a claim left behind lapses once nobody renews it
+            verbose_proxy_logger.warning("Realtime sideband: releasing a shared call claim failed: %s", e)
+
+    def _forget_here(self, claim: SidebandClaim) -> None:
+        if self._here.get(claim.key) == claim.claimant:
+            del self._here[claim.key]
+
+    async def _shared_claimant(self, claim: SidebandClaim) -> object:
+        store: Final = self._shared_store()
+        if store is None:
+            return claim.claimant
+        try:
+            _ = await store.async_set_cache(claim.key, claim.claimant, nx=True, ttl=SIDEBAND_CLAIM_TTL_SECONDS)
+            stored: Final = await store.async_get_cache(claim.key)
+        except Exception as e:  # noqa: BLE001  # a Redis outage keeps the claim in this worker, as DualCache's writes do
+            verbose_proxy_logger.warning("Realtime sideband: shared call claim failed, claiming in this worker: %s", e)
+            return claim.claimant
+        return claim.claimant if stored is None else stored
+
+    async def _renewed(self, claim: SidebandClaim) -> None:
+        while True:
+            await self._sleep(SIDEBAND_CLAIM_RENEW_SECONDS)
+            await self._renew(claim)
+
+    async def _renew(self, claim: SidebandClaim) -> None:
+        store: Final = self._shared_store()
+        if store is None:
+            return
+        try:
+            if await store.async_get_cache(claim.key) == claim.claimant:
+                _ = await store.async_set_cache(claim.key, claim.claimant, nx=False, ttl=SIDEBAND_CLAIM_TTL_SECONDS)
+        except Exception as e:  # noqa: BLE001  # the next renewal tries again before the claim lapses
+            verbose_proxy_logger.warning("Realtime sideband: renewing a shared call claim failed: %s", e)
 
 
 def realtime_call_id(location: str | None) -> str | None:
@@ -236,13 +365,26 @@ async def _stay_joined(
         await _stay_joined(path, start, rejoined, now_metered_seconds, rejoins_left - 1, rejoin_delays)
 
 
+def _not_joined(client: SidebandClientWebSocket) -> SidebandCallGone | SidebandRefusedByProxy | SidebandNotJoined:
+    if client.call_gone:
+        return SidebandCallGone()
+    if client.refused_by_proxy:
+        return SidebandRefusedByProxy()
+    return SidebandNotJoined()
+
+
+async def _unheld(supervisor: Coroutine[object, object, None]) -> None:
+    await supervisor
+
+
 async def join_sideband(
     path: str,
     start: SidebandSession,
     timeout: float = SIDEBAND_ATTACH_TIMEOUT_SECONDS,
     wind_down: float = _SIDEBAND_WIND_DOWN_SECONDS,
     rejoin_delays: Sequence[float] = _SIDEBAND_REJOIN_DELAYS_SECONDS,
-) -> bool:
+    hold: SidebandHold = _unheld,
+) -> SidebandJoin:
     """Meter a call from a session `start` opens on a sideband client, and say whether it joined the call.
 
     `start` also gets the seconds of the call earlier sessions billed, for a provider whose usage is a
@@ -250,13 +392,14 @@ async def join_sideband(
 
     A call whose sideband did not join would run unmetered, so its creator refuses it. Once joined, the
     sideband is reopened when it drops while the call is still running, after each of `rejoin_delays` in turn.
+    `hold` runs that supervision, so a caller can keep something, such as the call's claim, until it ends.
     """
     joined: Final = await _joined_session(path, start, 0.0, timeout, wind_down)
     if not isinstance(joined, _JoinedSession):
-        return False
+        return _not_joined(joined)
     supervisor: Final = asyncio.create_task(
-        _stay_joined(path, start, joined, 0.0, _SIDEBAND_MAX_REJOINS, rejoin_delays)
+        hold(_stay_joined(path, start, joined, 0.0, _SIDEBAND_MAX_REJOINS, rejoin_delays))
     )
     _SIDEBAND_SUPERVISORS.add(supervisor)
     supervisor.add_done_callback(_SIDEBAND_SUPERVISORS.discard)
-    return True
+    return SidebandJoined()

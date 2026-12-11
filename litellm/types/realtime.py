@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -153,6 +153,23 @@ class RealtimeClientSecretResponse(LiteLLMBaseModel):
     expires_at: int | None = None
     value: str
     session: dict[str, object] | None = None
+
+
+class RealtimeCallAttachRequest(LiteLLMBaseModel):
+    """Request body for POST /v1/realtime/calls/{call_id}/attach: the proxy model the call is metered as."""
+
+    model_config = ConfigDict(frozen=True)
+
+    model: str = Field(min_length=1)
+
+
+class RealtimeCallAttachResponse(LiteLLMBaseModel):
+    """Response from POST /v1/realtime/calls/{call_id}/attach, once the proxy's sideband meters the call."""
+
+    model_config = ConfigDict(frozen=True)
+
+    call_id: str
+    model: str
 
 
 class RealtimeTranscriptionSessionRequest(LiteLLMBaseModel):

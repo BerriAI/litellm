@@ -5,7 +5,16 @@ from typing import Final
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
-from litellm.proxy.realtime_endpoints.sideband import SidebandClientWebSocket, join_sideband, realtime_call_id
+from litellm.proxy.realtime_endpoints.sideband import (
+    SidebandCallGone,
+    SidebandClientWebSocket,
+    SidebandJoin,
+    SidebandJoined,
+    SidebandNotJoined,
+    SidebandRefusedByProxy,
+    join_sideband,
+    realtime_call_id,
+)
 
 
 @pytest.mark.parametrize(
@@ -45,15 +54,38 @@ _NEVER: Final = 3600.0
 @pytest.mark.parametrize(
     ("first_frame", "reads_its_client", "joined"),
     [
-        (None, True, True),
-        ('{"type":"session.created"}', False, True),
-        ('{"type":"error","error":{"message":"rate limited"}}', True, False),
-        (None, False, False),
+        (None, True, SidebandJoined()),
+        ('{"type":"session.created"}', False, SidebandJoined()),
+        ('{"type":"error","error":{"message":"rate limited"}}', True, SidebandNotJoined()),
+        (None, False, SidebandNotJoined()),
+        (
+            '{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 404"}}',
+            False,
+            SidebandCallGone(),
+        ),
+        (
+            '{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 429"}}',
+            False,
+            SidebandNotJoined(),
+        ),
+        (
+            '{"type":"error","error":{"message":"Rate limit exceeded","code":"session_not_admitted"}}',
+            False,
+            SidebandRefusedByProxy(),
+        ),
     ],
-    ids=["relay-started", "first-session-event", "route-refused-the-session", "ended-before-the-relay"],
+    ids=[
+        "relay-started",
+        "first-session-event",
+        "route-refused-the-session",
+        "ended-before-the-relay",
+        "provider-no-longer-has-the-call",
+        "provider-rate-limited-the-join",
+        "proxy-turned-the-session-away",
+    ],
 )
 async def test_a_sideband_has_joined_once_the_relay_to_the_provider_runs(
-    first_frame: str | None, reads_its_client: bool, joined: bool
+    first_frame: str | None, reads_its_client: bool, joined: SidebandJoin
 ) -> None:
     async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
         if first_frame is not None:
@@ -62,7 +94,7 @@ async def test_a_sideband_has_joined_once_the_relay_to_the_provider_runs(
             with pytest.raises(WebSocketDisconnect):
                 await client.receive_text()
 
-    assert await join_sideband("/v1/realtime", _session, rejoin_delays=(_NEVER,)) is joined
+    assert await join_sideband("/v1/realtime", _session, rejoin_delays=(_NEVER,)) == joined
 
 
 @pytest.mark.asyncio
@@ -76,7 +108,7 @@ async def test_a_sideband_that_never_reaches_the_provider_is_given_up_on_and_sto
             outcome.set_result("stopped")
             raise
 
-    assert await join_sideband("/v1/realtime", _session, timeout=0, wind_down=0) is False
+    assert await join_sideband("/v1/realtime", _session, timeout=0, wind_down=0) == SidebandNotJoined()
     assert await asyncio.wait_for(outcome, 1) == "stopped"
 
 
@@ -93,7 +125,7 @@ async def test_a_refused_sideband_finishes_releasing_its_holds_before_it_is_stop
             outcome.set_result("stopped")
             raise
 
-    assert await join_sideband("/v1/realtime", _session) is False
+    assert await join_sideband("/v1/realtime", _session) == SidebandNotJoined()
     assert await asyncio.wait_for(outcome, 1) == "released"
 
 
@@ -142,7 +174,7 @@ async def test_a_joined_sideband_is_reopened_when_it_drops_while_the_call_still_
         if len(opened) == sessions_opened:
             idle.set()
 
-    assert await join_sideband("/v1/realtime", _session, rejoin_delays=(0, 0, 0, 0, 0)) is True
+    assert await join_sideband("/v1/realtime", _session, rejoin_delays=(0, 0, 0, 0, 0)) == SidebandJoined()
     await asyncio.wait_for(idle.wait(), 1)
     for _ in range(20):
         await asyncio.sleep(0)
@@ -165,7 +197,7 @@ async def test_a_rejoined_session_is_told_the_seconds_the_sessions_before_it_bil
         if client.session_ended:
             idle.set()
 
-    assert await join_sideband("/v1/live/sessions", _session, rejoin_delays=(0, 0, 0)) is True
+    assert await join_sideband("/v1/live/sessions", _session, rejoin_delays=(0, 0, 0)) == SidebandJoined()
     await asyncio.wait_for(idle.wait(), 1)
 
     assert told == [0.0, 6.5, 6.5, 15.75]
@@ -184,5 +216,5 @@ async def test_a_sideband_given_up_on_while_it_connects_is_stopped_before_it_can
             outcome.set_result("stopped")
             raise
 
-    assert await join_sideband("/v1/live/sessions", _session, timeout=0) is False
+    assert await join_sideband("/v1/live/sessions", _session, timeout=0) == SidebandNotJoined()
     assert await asyncio.wait_for(outcome, 1) == "stopped"
