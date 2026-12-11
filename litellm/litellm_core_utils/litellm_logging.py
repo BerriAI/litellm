@@ -1135,6 +1135,20 @@ def router_pricing_provider(litellm_params: object) -> str | None:
     return next((provider for provider in providers if isinstance(provider, str) and provider), None)
 
 
+def _parse_retry_request_body(body: object) -> Mapping[str, object] | None:
+    if isinstance(body, Mapping):
+        try:
+            return _REQUEST_MAPPING.validate_python(body)
+        except ValidationError:
+            return None
+    if isinstance(body, str):
+        try:
+            return _REQUEST_MAPPING.validate_json(body)
+        except ValidationError:
+            return None
+    return None
+
+
 class _RetryRequestContext(AbstractContextManager[None]):
     __slots__ = ("_on_enter", "_on_exit", "_previous")
 
@@ -1737,22 +1751,8 @@ class Logging(LiteLLMLoggingBaseClass):
             }
         )
 
-    @staticmethod
-    def _parse_retry_request_body(body: object) -> Mapping[str, object] | None:
-        if isinstance(body, Mapping):
-            try:
-                return _REQUEST_MAPPING.validate_python(body)
-            except ValidationError:
-                return None
-        if isinstance(body, str):
-            try:
-                return _REQUEST_MAPPING.validate_json(body)
-            except ValidationError:
-                return None
-        return None
-
     def _record_retry_pre_call(self, additional_args: Mapping[str, object]) -> None:
-        parsed_body: Final = self._parse_retry_request_body(additional_args.get("complete_input_dict"))
+        parsed_body: Final = _parse_retry_request_body(additional_args.get("complete_input_dict"))
         if parsed_body is not None:
             if self.recovered_provider_errors is not None:
                 self.record_recovered_provider_errors(
@@ -1761,16 +1761,6 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             else:
                 self.model_call_details["retried_request_body"] = copy.deepcopy(parsed_body)
-
-    def _handle_retry_pre_call(self, additional_args: object) -> bool:
-        if not self._in_retry_request:
-            return False
-        try:
-            retry_args: Final = _REQUEST_MAPPING.validate_python(additional_args)
-        except ValidationError:
-            return True
-        self._record_retry_pre_call(retry_args)
-        return True
 
     def _enter_retry_request(self) -> bool:
         if self._retry_original_additional_args is None:
@@ -2344,11 +2334,12 @@ class Logging(LiteLLMLoggingBaseClass):
             request.get("headers"),
         )
 
-    def pre_call(self, input: object, api_key: object, model: object = None, additional_args={}):
+    def pre_call(self, input, api_key: object, model: object = None, additional_args={}):
         # Log the exact input to the LLM API
-        if self._handle_retry_pre_call(additional_args):
-            return
         try:
+            if self._in_retry_request:
+                self._record_retry_pre_call(_REQUEST_MAPPING.validate_python(additional_args))
+                return
             self._pre_call(
                 input=input,
                 api_key=api_key,
@@ -2586,7 +2577,7 @@ class Logging(LiteLLMLoggingBaseClass):
             name: REDACTED_HEADER_VALUE if is_vertex_labels_header(name) else value for name, value in masked.items()
         }
 
-    def post_call(self, original_response, input=None, api_key=None, additional_args={}):
+    def post_call(self, original_response, input=None, api_key=None, additional_args={}) -> None:
         # Log the exact result from the LLM API, for streaming - log the type of response received
         if isinstance(original_response, dict):
             original_response = (
