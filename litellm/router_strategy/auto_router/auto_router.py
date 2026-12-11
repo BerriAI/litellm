@@ -288,7 +288,9 @@ class AutoRouter(CustomLogger):
         from semantic_router.schema import RouteChoice
 
         try:
-            await self._ensure_routelayer()
+            routelayer: Final = (  # pyright: ignore[reportUnknownVariableType]  # optional semantic-router extra
+                await self._ensure_routelayer()
+            )
             caller: Final = _CallerMetadata.model_validate(request_kwargs)
             query_vector: Final = (
                 await self.encoder.aencode_queries(
@@ -302,7 +304,7 @@ class AutoRouter(CustomLogger):
                     **parent_session_kwargs(request_kwargs),
                 )
             )[0]
-            route_choice: Final = await (await self._ensure_routelayer()).acall(vector=query_vector)
+            route_choice: Final = await routelayer.acall(vector=query_vector)
         except Exception as e:  # noqa: BLE001 -- the embedding call behind the route layer can fail many ways (context limit, timeout, provider/network error); none of them may fail the request
             failure: Final = e.__cause__ if isinstance(e, ValueError) and e.__cause__ is not None else e
             verbose_router_logger.warning(
