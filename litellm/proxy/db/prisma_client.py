@@ -9,11 +9,13 @@ import os
 import random
 import signal
 import subprocess
+import tempfile
 import time
 import urllib
 import urllib.parse
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
 from pydantic import TypeAdapter
@@ -212,6 +214,20 @@ if TYPE_CHECKING:
 
 
 _ENVIRONMENT_VARIABLES_REVISION_MIGRATION: Final = "20261015120000_add_environment_variables_revision_trigger"
+_MEMORY_KEY_SCOPE_MIGRATION: Final = "20261102000000_scope_memory_keys_by_visibility"
+_MEMORY_KEY_SCOPE_SQL: Final = (
+    "SET LOCAL lock_timeout = '10s';\n"
+    'CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_MemoryTable_key_user_id_key"\n'
+    '    ON "LiteLLM_MemoryTable"("key", "user_id")\n'
+    '    WHERE "user_id" IS NOT NULL;\n'
+    'CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_MemoryTable_key_team_id_key"\n'
+    '    ON "LiteLLM_MemoryTable"("key", "team_id")\n'
+    '    WHERE "team_id" IS NOT NULL;\n'
+    'CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_MemoryTable_key_global_key"\n'
+    '    ON "LiteLLM_MemoryTable"("key")\n'
+    '    WHERE "user_id" IS NULL AND "team_id" IS NULL;\n'
+    'DROP INDEX IF EXISTS "LiteLLM_MemoryTable_key_key";\n'
+)
 
 __all__ = (
     "IAMEndpoint",
@@ -1268,6 +1284,37 @@ class PrismaManager:
             )
 
     @staticmethod
+    def _apply_memory_key_scope_indexes() -> None:
+        """Create the partial unique indexes for `LiteLLM_MemoryTable.key` after `prisma db push`."""
+        from litellm_proxy_extras.prisma_toolchain import (
+            prisma_command_timeout,  # pyright: ignore[reportUnknownVariableType]  # litellm-proxy-extras is an optional install
+            run_prisma,  # pyright: ignore[reportUnknownVariableType]  # litellm-proxy-extras is an optional install
+        )
+
+        migration: Final = (
+            importlib.resources.files("litellm_proxy_extras")
+            / "migrations"
+            / _MEMORY_KEY_SCOPE_MIGRATION
+            / "migration.sql"
+        )
+        if migration.is_file():
+            run_prisma(
+                ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(migration)],
+                timeout=prisma_command_timeout(),
+                env=os.environ.copy(),
+            )
+            return
+        # Fallback for pinned litellm-proxy-extras releases that do not yet ship the migration file.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sql_path: Final = Path(tmp_dir) / "memory_key_scope.sql"
+            sql_path.write_text(_MEMORY_KEY_SCOPE_SQL, encoding="utf-8")
+            run_prisma(
+                ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(sql_path)],
+                timeout=prisma_command_timeout(),
+                env=os.environ.copy(),
+            )
+
+    @staticmethod
     def _raise_if_partitioned_spend_logs() -> None:
         """`prisma db push` rewrites a doc-partitioned LiteLLM_SpendLogs
         primary key back to ("request_id"), which Postgres rejects. Fail fast
@@ -1345,6 +1392,7 @@ class PrismaManager:
                         stderr=None,
                     )
                     PrismaManager._apply_environment_variables_revision_trigger()
+                    PrismaManager._apply_memory_key_scope_indexes()
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
             except subprocess.TimeoutExpired as e:

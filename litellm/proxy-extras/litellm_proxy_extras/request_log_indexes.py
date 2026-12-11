@@ -158,10 +158,21 @@ class _TableKind:
     partitioned: bool
 
 
+_PARTIAL_INDEXES_OMITTED_FROM_SCHEMA: Final = frozenset(
+    {
+        "LiteLLM_MemoryTable_key_user_id_key",
+        "LiteLLM_MemoryTable_key_team_id_key",
+        "LiteLLM_MemoryTable_key_global_key",
+    }
+)
+
+
 def filter_request_log_index_diff(diff_sql: str, indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES) -> str:
     """Remove creates of builder-owned indexes and drops of partial indexes Prisma cannot declare."""
     names: Final = frozenset(index.name for index in indexes)
-    partial_names: Final = frozenset(index.name for index in indexes if index.predicate is not None)
+    partial_names: Final = (
+        frozenset(index.name for index in indexes if index.predicate is not None) | _PARTIAL_INDEXES_OMITTED_FROM_SCHEMA
+    )
     statements: Final = diff_sql.split(";")
     kept: Final = tuple(
         statement for statement in statements if not _changes_owned_index(statement, names, partial_names)
