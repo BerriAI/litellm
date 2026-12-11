@@ -3,7 +3,7 @@ import datetime as real_datetime
 import json
 import smtplib
 import traceback
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -1581,10 +1581,12 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
         logging_obj.model_call_details = model_call_details
         return logging_obj
 
-    async def _failed_responses_prompt_tokens(self, request_input, request_route, dispatched_call_type):
+    async def _failed_responses_prompt_tokens(
+        self, request_input: Sequence[Mapping[str, object]], request_route: str, dispatched_call_type: str | None
+    ) -> int:
         from datetime import datetime
 
-        request_data = {
+        request_data: Final[dict[str, object]] = {
             "litellm_logging_obj": self._logging_obj(
                 {
                     "first_api_call_start_time": datetime.now(),
@@ -1596,7 +1598,9 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
             "metadata": {},
         }
         await self._run(request_data, request_route=request_route, dispatched_call_type=dispatched_call_type)
-        return request_data["combined_usage_object"].prompt_tokens
+        usage: Final = request_data["combined_usage_object"]
+        assert isinstance(usage, Usage)
+        return usage.prompt_tokens
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1622,13 +1626,15 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
         [("/v1/responses", None), ("/cursor/chat/completions", "aresponses")],
     )
     async def test_a_failed_responses_request_leaves_resent_gemini_web_searches_out_of_its_input(
-        self, request_route, dispatched_call_type
-    ):
+        self, request_route: str, dispatched_call_type: str | None
+    ) -> None:
         from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 
-        searches = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["fig tree", "plum tree"])]
+        searches: Final = [
+            search.model_dump() for search in gemini_web_search_calls("resp_1", ["fig tree", "plum tree"])
+        ]
 
-        async def prompt_tokens(request_input):
+        async def prompt_tokens(request_input: Sequence[Mapping[str, object]]) -> int:
             return await self._failed_responses_prompt_tokens(request_input, request_route, dispatched_call_type)
 
         assert await prompt_tokens([*COMPACTED_HISTORY, *searches, TURN_AFTER_COMPACTION]) == await prompt_tokens(
