@@ -3,18 +3,24 @@ import json
 import logging
 from collections.abc import AsyncIterator, Iterator, Mapping
 from datetime import datetime
-from typing import Final
+from typing import Final, cast
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.pass_through_endpoints.background_response_creator import PrismaBackgroundResponseCreatorStore
+from litellm.proxy.pass_through_endpoints.background_response_settlement import (
+    CLAIMED,
+    CLAIMED_BEFORE,
+    ClaimOutcome,
+)
 from litellm.proxy.pass_through_endpoints.background_response_polling import (
     BackgroundResponsePoller,
     BackgroundResponsePollRequest,
@@ -34,7 +40,7 @@ from litellm.proxy.pass_through_endpoints.success_handler import (
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy._types import SpendLogsPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
-from litellm.types.utils import ClaudeSubscriptionUsage
+from litellm.types.utils import ClaudeSubscriptionUsage, StandardLoggingPayload
 
 MODEL = "gemini-stream-pricing-probe"
 PROMPT_TOKENS = 1000
@@ -653,3 +659,82 @@ async def test_a_streamed_background_create_that_ran_to_completion_records_no_cr
 
     assert creators.rows == {}
     assert not fetch.request.done()
+
+
+class _SettlementClaims:
+    def __init__(self, outcome: ClaimOutcome) -> None:
+        self.outcome: Final = outcome
+
+    async def claim_outcome(self, response_id: str, *, release_if_late: bool = False) -> ClaimOutcome:
+        return self.outcome
+
+    async def release(self, response_id: str) -> None:
+        return None
+
+
+class _HeldSuccessLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered: Final = asyncio.Event()
+        self.released: Final = asyncio.Event()
+        self.logged: tuple[StandardLoggingPayload, ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.entered.set()
+        await self.released.wait()
+        self.logged = (*self.logged, cast(StandardLoggingPayload, kwargs["standard_logging_object"]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claimed", [CLAIMED_BEFORE, CLAIMED], ids=["settled-before", "settles-for-the-caller"])
+async def test_a_streamed_background_create_gives_failure_hooks_the_cost_its_held_success_log_bills(
+    claimed: ClaimOutcome,
+) -> None:
+    usage: Final = {"input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500}
+    chunks: Final = (
+        _responses_event("response.created", 0, _background_response("queued", None)),
+        _responses_event("response.completed", 1, _background_response("completed", usage)),
+    )
+    url_route: Final = "https://qa-resource.openai.azure.com/openai/v1/responses"
+    held: Final = _HeldSuccessLog()
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-5.4-mini",
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime.now(),
+        litellm_call_id="7c1e9a44-2b3d-4f60-8a5e-91d0c3b2f7a1",
+        function_id="background-stream-held",
+        dynamic_async_success_callbacks=[held],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.4-mini", user="unknown", optional_params={}, litellm_params={}, call_type="pass_through_endpoint"
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+
+    success_log: Final = asyncio.ensure_future(
+        PassThroughStreamingHandler.route_streaming_logging_to_handler(
+            litellm_logging_obj=logging_obj,
+            passthrough_success_handler_obj=PassThroughEndpointLogging(
+                background_response_settlement=_SettlementClaims(claimed)
+            ),
+            url_route=url_route,
+            request_body=dict(BACKGROUND_STREAM_REQUEST),
+            endpoint_type=EndpointType.OPENAI,
+            start_time=datetime.now(),
+            raw_bytes=list(chunks),
+            end_time=datetime.now(),
+        )
+    )
+    try:
+        await asyncio.wait_for(held.entered.wait(), timeout=5)
+        failure_payload: Final = await logging_obj.success_payload_so_far()
+    finally:
+        held.released.set()
+    await asyncio.wait_for(success_log, timeout=5)
+
+    (success_payload,) = held.logged
+    assert failure_payload is not None
+    assert failure_payload["response_cost"] == pytest.approx(success_payload["response_cost"])

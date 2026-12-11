@@ -97,6 +97,15 @@ def _interactions_provider(
     )
 
 
+def _may_settle_a_background_response(
+    endpoint_type: EndpointType, url_route: str, request_body: Mapping[str, object]
+) -> bool:
+    return (
+        endpoint_type == EndpointType.OPENAI
+        and OpenAIPassthroughLoggingHandler.stream_may_settle_background_response(url_route, request_body)
+    )
+
+
 class PassThroughStreamingHandler:
     @staticmethod
     def _stamp_first_chunk_if_needed(litellm_logging_obj: LiteLLMLoggingObj) -> None:
@@ -496,22 +505,21 @@ class PassThroughStreamingHandler:
         end_time: datetime,
         model: str | None = None,
     ) -> Coroutine[None, object, None]:
-        if endpoint_type != EndpointType.TINYFISH:
-            litellm_logging_obj.hand_off_stream_success(
-                StreamedBytesSuccess(
-                    partial(
-                        PassThroughStreamingHandler._parsed_streaming_chunks,
-                        passthrough_success_handler_obj=passthrough_success_handler_obj,
-                        url_route=url_route,
-                        request_body=request_body,
-                        endpoint_type=endpoint_type,
-                        start_time=start_time,
-                        raw_bytes=raw_bytes,
-                        end_time=end_time,
-                        model=model,
-                    )
-                )
-            )
+        parse: Final = partial(
+            PassThroughStreamingHandler._parsed_streaming_chunks,
+            passthrough_success_handler_obj=passthrough_success_handler_obj,
+            url_route=url_route,
+            request_body=request_body,
+            endpoint_type=endpoint_type,
+            start_time=start_time,
+            raw_bytes=raw_bytes,
+            end_time=end_time,
+            model=model,
+        )
+        if endpoint_type != EndpointType.TINYFISH and not _may_settle_a_background_response(
+            endpoint_type, url_route, request_body
+        ):
+            litellm_logging_obj.hand_off_stream_success(StreamedBytesSuccess(parse))
         return PassThroughStreamingHandler._log_streaming_chunks(
             litellm_logging_obj=litellm_logging_obj,
             passthrough_success_handler_obj=passthrough_success_handler_obj,
@@ -522,6 +530,7 @@ class PassThroughStreamingHandler:
             raw_bytes=raw_bytes,
             end_time=end_time,
             model=model,
+            parse=parse,
         )
 
     @staticmethod
@@ -535,6 +544,7 @@ class PassThroughStreamingHandler:
         raw_bytes: Sequence[bytes],
         end_time: datetime,
         model: str | None,
+        background_response_settled_before: bool = False,
     ) -> object:
         return PassThroughStreamingHandler._build_passthrough_logging_result(
             litellm_logging_obj=litellm_logging_obj,
@@ -546,6 +556,7 @@ class PassThroughStreamingHandler:
             raw_bytes=raw_bytes,
             end_time=end_time,
             model=model,
+            background_response_settled_before=background_response_settled_before,
         )[0]
 
     @staticmethod
@@ -559,6 +570,7 @@ class PassThroughStreamingHandler:
         raw_bytes: Sequence[bytes],
         end_time: datetime,
         model: str | None,
+        parse: "partial[object]",
     ) -> None:
         if not litellm_logging_obj.claim_stream_success():
             return
@@ -622,6 +634,12 @@ class PassThroughStreamingHandler:
                 if endpoint_type == EndpointType.OPENAI
                 else NOT_A_SETTLEMENT
             )
+            if _may_settle_a_background_response(endpoint_type, url_route, request_body):
+                litellm_logging_obj.hand_off_stream_success(
+                    StreamedBytesSuccess(
+                        partial(parse, background_response_settled_before=leaves_the_caller_unbilled(settlement))
+                    )
+                )
             if isinstance(settlement, SettlesForCreator):
                 await passthrough_success_handler_obj.settle_for_creator(settlement)
             (

@@ -227,6 +227,7 @@ async def test_custom_metadata_filters_internal_fields():
                 "user_api_key_hash": "hash123",  # internal field - should be filtered
                 "headers": {"content-type": "application/json"},  # internal field - should be filtered
                 "model_info": {"id": "123"},  # internal field - should be filtered
+                "_otel_internal": {"spans_logged": {}},
             }
         },
     }
@@ -241,6 +242,7 @@ async def test_custom_metadata_filters_internal_fields():
     assert "user_api_key_hash" not in event_payload["properties"]
     assert "headers" not in event_payload["properties"]
     assert "model_info" not in event_payload["properties"]
+    assert "_otel_internal" not in event_payload["properties"]
 
 
 @pytest.mark.asyncio

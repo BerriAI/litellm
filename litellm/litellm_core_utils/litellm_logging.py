@@ -18,7 +18,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime as dt_object
 from enum import Enum
 from functools import lru_cache
@@ -203,6 +203,7 @@ from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     logged_content_fingerprint,
+    logged_response_without_prompt_derived_fields,
     logs_without_prompt_fields_once_masked,
     recovered_provider_errors_for_logging,
     redact_message_input_output_from_custom_logger,
@@ -800,6 +801,7 @@ class BilledRoundsSpend:
 class AssembledStreamSuccess:
     result: object
     cache_hit: bool | None
+    logged_on: "Logging | None" = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -817,9 +819,17 @@ def _detached_from_its_success_log(source: StreamSuccessSource) -> StreamSuccess
         ):
             response: Final = event.response.model_copy()
             response.hidden_params = dict(event.response.hidden_params)
-            return AssembledStreamSuccess(event.model_copy(update={"response": response}), source.cache_hit)
+            return replace(source, result=event.model_copy(update={"response": response}))
         case _:
             return source
+
+
+def _logger_of_its_success_log(source: StreamSuccessSource, request_logger: "Logging") -> "Logging":
+    match source:
+        case AssembledStreamSuccess(logged_on=Logging() as logged_on):
+            return logged_on
+        case _:
+            return request_logger
 
 
 async def _settle_when_logged(success_log: Coroutine[object, None, None], logged: "asyncio.Future[object]") -> None:
@@ -4364,30 +4374,50 @@ class Logging(LiteLLMLoggingBaseClass):
 
         source: Final = self._stream_success_source
         if source is None:
-            return self._payload_so_far()
-        scratch: Final = self.isolated_copy()
+            return self._payload_so_far(None)
+        scratch: Final = _logger_of_its_success_log(source, self).isolated_copy()
         return await offload_token_count(scratch._payload_priced_like_its_stream_success)(
-            _detached_from_its_success_log(source)
+            _detached_from_its_success_log(source), self._a_logging_only_guardrail_runs()
         )
 
-    def _payload_priced_like_its_stream_success(self, source: StreamSuccessSource) -> StandardLoggingPayload | None:
+    def _a_logging_only_guardrail_runs(self) -> bool:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        return any(
+            callback.should_run_guardrail(data=self.model_call_details, event_type=GuardrailEventHooks.logging_only)
+            is True
+            for callback in self._async_success_callbacks()
+            if isinstance(callback, CustomGuardrail)
+        )
+
+    def _payload_priced_like_its_stream_success(
+        self, source: StreamSuccessSource, logs_get_masked: bool
+    ) -> StandardLoggingPayload | None:
+        payload: Final = self._payload_so_far(self._logged_stream_success(source))
+        logged_response: Final = None if payload is None else payload["response"]
+        if payload is None or not logs_get_masked or not isinstance(logged_response, dict):
+            return payload
+        return {**payload, "response": logged_response_without_prompt_derived_fields(logged_response)}
+
+    def _logged_stream_success(self, source: StreamSuccessSource) -> object:
         try:
-            self._record_stream_success_spend(source)
+            return self._record_stream_success_spend(source)
         except Exception:  # noqa: BLE001  # a failure hook still gets the payload when the stream cannot be priced
             verbose_logger.exception("LiteLLM.LoggingError: [Non-Blocking] could not price a stream's success log")
-        return self._payload_so_far()
+            return None
 
-    def _record_stream_success_spend(self, source: StreamSuccessSource) -> None:
+    def _record_stream_success_spend(self, source: StreamSuccessSource) -> object:
         match source:
             case BilledRoundsSpend():
                 self.record_billed_rounds_for_failure(source)
+                return None
             case AssembledStreamSuccess():
-                self._record_assembled_stream_spend(source.result, source.cache_hit)
+                return self._record_assembled_stream_spend(source.result, source.cache_hit)
             case StreamedBytesSuccess():
                 parsed: Final = source.parse(self)
-                self._record_assembled_stream_spend(parsed, self.model_call_details.get("cache_hit") is True)
+                return self._record_assembled_stream_spend(parsed, self.model_call_details.get("cache_hit") is True)
 
-    def _record_assembled_stream_spend(self, result: object, cache_hit: bool | None) -> None:
+    def _record_assembled_stream_spend(self, result: object, cache_hit: bool | None) -> object:
         start_time, end_time, logged_result, _ = self.prepare_success_logging(
             result=result,
             start_time=None,
@@ -4404,17 +4434,23 @@ class Logging(LiteLLMLoggingBaseClass):
             is_async=True,
             streaming_chunks=self.streaming_chunks,
         )
-        if complete is not None:
-            self._price_complete_streaming_response(complete, provider_transcription=None)
+        if complete is None:
+            self._record_own_usage(logged_result)
+            return logged_result
+        self._price_complete_streaming_response(complete, provider_transcription=None)
+        self._record_own_usage(complete)
+        return self._served_streaming_response(complete)
+
+    def _record_own_usage(self, response: object) -> None:
         if isinstance(self.model_call_details.get("combined_usage_object"), Usage):
             return
-        own_usage: Final = _billed_usage(logged_result if complete is None else complete)
+        own_usage: Final = _billed_usage(response)
         if own_usage is not None:
             self.model_call_details["combined_usage_object"] = own_usage
 
-    def _payload_so_far(self) -> StandardLoggingPayload | None:
+    def _payload_so_far(self, response: object) -> StandardLoggingPayload | None:
         return self._build_standard_logging_payload(
-            init_response_obj=None,
+            init_response_obj=response,
             start_time=self.start_time,
             end_time=datetime.datetime.now(self.start_time.tzinfo),
         )
@@ -4540,6 +4576,17 @@ class Logging(LiteLLMLoggingBaseClass):
         if response_id is None or response.id == response_id:
             return response
         return response.model_copy(update={"id": response_id})
+
+    def _served_streaming_response(
+        self,
+        complete: ModelResponse
+        | TextCompletionResponse
+        | ResponsesAPIResponse
+        | InteractionsAPIResponse
+        | TranscriptionResponse
+        | ImageResponse,
+    ) -> ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse:
+        return self._client_facing_streaming_response(self._as_served_chat_response(complete))
 
     def _client_facing_streaming_response(
         self,
@@ -5013,9 +5060,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
                 self._add_failed_attempts_spend(self._add_continued_partial_spend(complete_streaming_response))
                 self._merge_hidden_params_from_response_into_metadata(complete_streaming_response)
-                logged_streaming_response: Final = self._client_facing_streaming_response(
-                    self._as_served_chat_response(complete_streaming_response)
-                )
+                logged_streaming_response: Final = self._served_streaming_response(complete_streaming_response)
                 self.model_call_details["complete_streaming_response"] = logged_streaming_response
                 ## STANDARDIZED LOGGING PAYLOAD
                 if not for_async_request:
@@ -5676,9 +5721,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
             await self._prepare_baseline_cache_estimate(complete_streaming_response)
 
-            logged_streaming_response: Final = self._client_facing_streaming_response(
-                self._as_served_chat_response(complete_streaming_response)
-            )
+            logged_streaming_response: Final = self._served_streaming_response(complete_streaming_response)
             self.model_call_details["async_complete_streaming_response"] = logged_streaming_response
 
             ## STANDARDIZED LOGGING PAYLOAD
@@ -5719,10 +5762,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 # print standard logging payload
                 self._emit_stored_standard_logging_payload()
         delivers_final_stream_log: Final[bool] = complete_streaming_response is not None or is_pass_through_call
-        callbacks: Final = self.get_combined_callback_list(
-            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
-            global_callbacks=litellm._async_success_callback,
-        )
+        callbacks: Final = self._async_success_callbacks()
         delivery_callbacks: Final = (
             self._get_completed_success_callbacks(asynchronous=True) if not self.stream else callbacks
         )
@@ -6725,6 +6765,14 @@ class Logging(LiteLLMLoggingBaseClass):
         return tuple(
             litellm.logging_callback_manager.without_custom_logger_keys(
                 global_callbacks, self.replaced_global_callback_keys
+            )
+        )
+
+    def _async_success_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
+        return tuple(
+            self.get_combined_callback_list(
+                dynamic_success_callbacks=self.dynamic_async_success_callbacks,
+                global_callbacks=litellm._async_success_callback,
             )
         )
 

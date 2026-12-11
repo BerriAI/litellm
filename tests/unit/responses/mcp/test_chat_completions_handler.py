@@ -2237,6 +2237,42 @@ async def test_stream_auto_execute_bills_a_broken_follow_up_on_its_own_failure_r
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deferred_for_a_post_call_guardrail", [False, True])
+async def test_stream_auto_execute_whose_follow_up_breaks_prices_its_failure_payload_like_its_held_success_log(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, deferred_for_a_post_call_guardrail: bool
+):
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _cut_once_the_answer_starts()))
+    recorder: Final = _HeldChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-follow-up-breaks-held", stream=True)
+    request_data: Final = MappingProxyType({"litellm_logging_obj": logging_obj})
+
+    try:
+        with _echo_tool_served():
+            stream: Final = await _open_chat_echo_stream(logging_obj)
+            if deferred_for_a_post_call_guardrail:
+                ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+                    response=stream, route_type="acompletion", user_api_key_dict=MagicMock(), logging_obj=logging_obj
+                )
+            with pytest.raises(litellm.ServiceUnavailableError) as broken:
+                await _read_all(stream)
+        if not ProxyLogging._discard_deferred_stream_logging_for_failure(dict(request_data), broken.value):
+            ProxyLogging.fire_deferred_stream_logging(dict(request_data))
+        failure_payload: Final = await logging_obj.success_payload_so_far()
+    finally:
+        recorder.released.set()
+    await recorder.settled(logged=1, failed=1)
+
+    _assert_one_row_bills_round_one(recorder.logged)
+    assert failure_payload is not None
+    billed: Final = ("prompt_tokens", "completion_tokens", "response_cost")
+    assert {key: failure_payload[key] for key in billed} == {key: recorder.logged[0][key] for key in billed}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferred_for_a_post_call_guardrail", [False, True])
 async def test_stream_auto_execute_whose_follow_up_breaks_reports_the_request_guardrail_result_on_the_failure_row_only(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, deferred_for_a_post_call_guardrail: bool
 ):

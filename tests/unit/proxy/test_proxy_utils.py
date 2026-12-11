@@ -16,11 +16,15 @@ from starlette.datastructures import State
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import derivations
+from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import get_docs_url, get_openapi_url
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import ChatCompletionUsageBlock
-from litellm.types.utils import GenericStreamingChunk, Usage
+from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, GenericStreamingChunk, Usage
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -6201,6 +6205,11 @@ _AGENT_PRICING: Final = MappingProxyType(
 )
 
 
+def _as_logged_whenever_parsed(response: object) -> object:
+    logged: Final = _LOGGED_FIELDS.validate_python(response)
+    return {key: value for key, value in logged.items() if key != "created"}
+
+
 class _LoggedPayloads(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -6432,12 +6441,15 @@ async def _payloads_of_a_stream_a_callback_crashed_after(
     served: Callable[[Logging], AsyncIterator[object]],
     held: _SuccessLogHold,
     success_logged_first: bool,
+    hooks: tuple[CustomLogger, ...] = (),
+    loggers: tuple[CustomLogger, ...] = (),
+    request_kwargs: Mapping[str, object] = MappingProxyType({}),
 ) -> tuple[Mapping[str, object], Mapping[str, object]]:
     from litellm.caching.caching import DualCache
     from litellm.proxy.utils import ProxyLogging
 
     payloads: Final = _LoggedPayloads()
-    monkeypatch.setattr(litellm, "callbacks", [_FailingAfterTheLastChunk(_crash, after=None), payloads])
+    monkeypatch.setattr(litellm, "callbacks", [_FailingAfterTheLastChunk(_crash, after=None), payloads, *hooks])
     logging_obj: Final = Logging(
         model=model,
         messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
@@ -6446,7 +6458,9 @@ async def _payloads_of_a_stream_a_callback_crashed_after(
         start_time=datetime(2026, 1, 1),
         litellm_call_id=f"crashed-{call_type}-stream",
         function_id=f"crashed-{call_type}-stream",
-        dynamic_async_success_callbacks=[payloads],
+        dynamic_async_success_callbacks=[*loggers, payloads],
+        dynamic_async_failure_callbacks=list(loggers),
+        kwargs=dict(request_kwargs),
     )
     logging_obj.update_environment_variables(
         model=model,
@@ -6493,96 +6507,96 @@ async def _payloads_of_a_stream_a_callback_crashed_after(
     return _LOGGED_FIELDS.validate_python(given_at_failure), _LOGGED_FIELDS.validate_python(payloads.at_success[0])
 
 
+_STREAMS_A_CALLBACK_CRASHES_AFTER: Final = (
+    pytest.param(
+        "/v1/messages",
+        "anthropic_messages",
+        "claude-sonnet-4-5",
+        "anthropic",
+        _served_native_messages,
+        _deferred_dispatch_held,
+        id="native-messages",
+    ),
+    pytest.param(
+        "/v1/messages",
+        "anthropic_messages",
+        "gpt-5.4-mini",
+        "openai",
+        _served_responses_as_messages,
+        _deferred_dispatch_held,
+        id="responses-backed-messages",
+    ),
+    pytest.param(
+        "/v1/messages",
+        "anthropic_messages",
+        "gpt-5.4-mini",
+        "openai",
+        _served_chat_as_messages,
+        _deferred_dispatch_held,
+        id="chat-bridged-messages",
+    ),
+    pytest.param(
+        "/chat/completions",
+        "acompletion",
+        "gpt-5.4-mini",
+        "openai",
+        _served_chat,
+        _deferred_dispatch_held,
+        id="chat",
+    ),
+    pytest.param(
+        "/v1/responses",
+        "aresponses",
+        "gpt-5.4-mini",
+        "openai",
+        _served_responses,
+        _deferred_dispatch_held,
+        id="responses",
+    ),
+    pytest.param(
+        "/chat/completions",
+        "acompletion",
+        "gpt-5.4-mini",
+        "openai",
+        _served_chat,
+        _tasks_the_stream_starts_held,
+        id="chat-without-a-post-call-guardrail",
+    ),
+    pytest.param(
+        "/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+        "agenerate_content_stream",
+        "gemini-3.8-flash",
+        "gemini",
+        _served_gemini,
+        _tasks_the_stream_starts_held,
+        id="gemini-generate-content",
+    ),
+    pytest.param(
+        "/v1beta/interactions",
+        "ainteraction",
+        "gemini-3.8-flash",
+        "gemini",
+        _served_interactions,
+        _tasks_the_stream_starts_held,
+        id="interactions",
+    ),
+    pytest.param(
+        "/a2a/team-agent/message/stream",
+        "asend_message_streaming",
+        "a2a_agent/team-agent",
+        "a2a_agent",
+        _served_a2a,
+        _tasks_the_stream_starts_held,
+        id="a2a",
+    ),
+)
+_STREAM_ROUTE_FIELDS: Final = ("request_route", "call_type", "model", "provider", "served", "held")
+_SUCCESS_LOG_TIMINGS: Final = (pytest.param(False, id="success-log-held"), pytest.param(True, id="success-logged"))
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("request_route", "call_type", "model", "provider", "served", "held"),
-    [
-        pytest.param(
-            "/v1/messages",
-            "anthropic_messages",
-            "claude-sonnet-4-5",
-            "anthropic",
-            _served_native_messages,
-            _deferred_dispatch_held,
-            id="native-messages",
-        ),
-        pytest.param(
-            "/v1/messages",
-            "anthropic_messages",
-            "gpt-5.4-mini",
-            "openai",
-            _served_responses_as_messages,
-            _deferred_dispatch_held,
-            id="responses-backed-messages",
-        ),
-        pytest.param(
-            "/v1/messages",
-            "anthropic_messages",
-            "gpt-5.4-mini",
-            "openai",
-            _served_chat_as_messages,
-            _deferred_dispatch_held,
-            id="chat-bridged-messages",
-        ),
-        pytest.param(
-            "/chat/completions",
-            "acompletion",
-            "gpt-5.4-mini",
-            "openai",
-            _served_chat,
-            _deferred_dispatch_held,
-            id="chat",
-        ),
-        pytest.param(
-            "/v1/responses",
-            "aresponses",
-            "gpt-5.4-mini",
-            "openai",
-            _served_responses,
-            _deferred_dispatch_held,
-            id="responses",
-        ),
-        pytest.param(
-            "/chat/completions",
-            "acompletion",
-            "gpt-5.4-mini",
-            "openai",
-            _served_chat,
-            _tasks_the_stream_starts_held,
-            id="chat-without-a-post-call-guardrail",
-        ),
-        pytest.param(
-            "/v1beta/models/gemini-3.8-flash:streamGenerateContent",
-            "agenerate_content_stream",
-            "gemini-3.8-flash",
-            "gemini",
-            _served_gemini,
-            _tasks_the_stream_starts_held,
-            id="gemini-generate-content",
-        ),
-        pytest.param(
-            "/v1beta/interactions",
-            "ainteraction",
-            "gemini-3.8-flash",
-            "gemini",
-            _served_interactions,
-            _tasks_the_stream_starts_held,
-            id="interactions",
-        ),
-        pytest.param(
-            "/a2a/team-agent/message/stream",
-            "asend_message_streaming",
-            "a2a_agent/team-agent",
-            "a2a_agent",
-            _served_a2a,
-            _tasks_the_stream_starts_held,
-            id="a2a",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "success_logged_first", [pytest.param(False, id="success-log-held"), pytest.param(True, id="success-logged")]
-)
+@pytest.mark.parametrize(_STREAM_ROUTE_FIELDS, _STREAMS_A_CALLBACK_CRASHES_AFTER)
+@pytest.mark.parametrize("success_logged_first", _SUCCESS_LOG_TIMINGS)
 async def test_a_stream_a_callback_crashes_after_gives_failure_hooks_the_deployment_its_success_log_names(
     monkeypatch: pytest.MonkeyPatch,
     request_route: str,
@@ -6600,9 +6614,204 @@ async def test_a_stream_a_callback_crashes_after_gives_failure_hooks_the_deploym
     attribution: Final = ("custom_llm_provider", "model_id", "model_group", "status", "error_str", "error_information")
     assert success_payload["model_id"] == f"{provider}-deployment"
     assert all(_BILLED_AMOUNT.validate_python(success_payload[key]) > 0 for key in _BILLED)
+    assert success_payload["response"]
     assert {key: failure_payload.get(key) for key in (*attribution, *_BILLED)} == {
         key: success_payload.get(key) for key in (*attribution, *_BILLED)
     }
+    assert _as_logged_whenever_parsed(failure_payload["response"]) == _as_logged_whenever_parsed(
+        success_payload["response"]
+    )
+
+
+class _SpendRowIds(CustomLogger):
+    failure_hook_waits_for_stream_success_log: ClassVar[bool] = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.python_writer: tuple[tuple[object, object], ...] = ()
+        self.rust_writer: tuple[tuple[str, str | None], ...] = ()
+
+    def _python_row(self, kwargs: dict, response_obj: object, start_time: datetime, end_time: datetime) -> None:
+        row: Final = get_logging_payload(kwargs=kwargs, response_obj=response_obj, start_time=start_time, end_time=end_time)
+        self.python_writer = (*self.python_writer, (row["status"], row["request_id"]))
+
+    async def update_database(
+        self,
+        response_cost: float,
+        kwargs: dict,
+        completion_response: object,
+        start_time: datetime,
+        end_time: datetime,
+        **_: object,
+    ) -> bool:
+        self._python_row(kwargs, completion_response, start_time, end_time)
+        return True
+
+    async def async_log_success_event(
+        self, kwargs: dict, response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self._python_row(kwargs, response_obj, start_time, end_time)
+        row_id: Final = derivations.spend_log_id(HookArgs(request=kwargs, result=response_obj))
+        self.rust_writer = (*self.rust_writer, ("success", None if row_id is None else row_id.id))
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        row_id: Final = derivations.failure_spend_log_id(HookArgs(auth=user_api_key_dict, request=request_data))
+        self.rust_writer = (*self.rust_writer, ("failure", None if row_id is None else row_id.id))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(_STREAM_ROUTE_FIELDS, _STREAMS_A_CALLBACK_CRASHES_AFTER)
+@pytest.mark.parametrize("success_logged_first", _SUCCESS_LOG_TIMINGS)
+async def test_a_stream_a_callback_crashes_after_keeps_its_failure_row_beside_its_success_row_in_both_writers(
+    monkeypatch: pytest.MonkeyPatch,
+    request_route: str,
+    call_type: str,
+    model: str,
+    provider: str,
+    served: Callable[[Logging], AsyncIterator[object]],
+    held: _SuccessLogHold,
+    success_logged_first: bool,
+) -> None:
+    rows: Final = _SpendRowIds()
+    _ = await _payloads_of_a_stream_a_callback_crashed_after(
+        monkeypatch,
+        request_route,
+        call_type,
+        model,
+        provider,
+        served,
+        held,
+        success_logged_first,
+        hooks=(ProxyDBLogger(spend_writer=lambda: rows), rows),
+        loggers=(rows,),
+    )
+    await _eventually(lambda: len(rows.python_writer) == 2 and len(rows.rust_writer) == 2)
+
+    call_id: Final = f"crashed-{call_type}-stream"
+    python_rows: Final = dict(rows.python_writer)
+    assert sorted(python_rows) == ["failure", "success"]
+    assert dict(rows.rust_writer) == python_rows
+    assert python_rows["failure"] != python_rows["success"]
+    assert call_id in (python_rows["failure"], python_rows["success"])
+
+
+def _served_chat_echoing_its_prompt(logging_obj: Logging) -> AsyncIterator[object]:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+    from litellm.utils import ModelResponseListIterator
+
+    return CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(
+                    id="chatcmpl-held",
+                    created=1767225600,
+                    model=logging_obj.model,
+                    choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="Call 212-555-0187"))],
+                    prompt_token_ids=[151644, 872],
+                    prompt_text=f"<|im_start|>user\n{_BRIDGED_PROMPT}",
+                ),
+                ModelResponseStream(
+                    id="chatcmpl-held",
+                    created=1767225600,
+                    model=logging_obj.model,
+                    choices=[StreamingChoices(index=0, delta=Delta(content=""), finish_reason="stop")],
+                ),
+            ]
+        ),
+        model=logging_obj.model,
+        custom_llm_provider="hosted_vllm",
+        logging_obj=logging_obj,
+        stream_options=None,
+    )
+
+
+_STREAMS_ECHOING_THEIR_PROMPT: Final = (
+    *_STREAMS_A_CALLBACK_CRASHES_AFTER,
+    pytest.param(
+        "/chat/completions",
+        "acompletion",
+        "gpt-5.4-mini",
+        "openai",
+        _served_chat_echoing_its_prompt,
+        _deferred_dispatch_held,
+        id="chat-echoing-its-prompt",
+    ),
+)
+
+_EVERY_LOGGED_FIELD_HIDES_THE_EXCHANGE: Final = (("messages", "response"), (_BRIDGED_PROMPT, "555-0187"))
+
+_MESSAGE_LOGGING_OFF: Final = (
+    pytest.param(MappingProxyType({}), True, (), *_EVERY_LOGGED_FIELD_HIDES_THE_EXCHANGE, id="globally"),
+    pytest.param(
+        MappingProxyType(
+            {"turn_off_message_logging": "true", TRUSTED_CALLBACK_VARS_FIELD: {"turn_off_message_logging": "true"}}
+        ),
+        False,
+        (),
+        *_EVERY_LOGGED_FIELD_HIDES_THE_EXCHANGE,
+        id="per-key",
+    ),
+    pytest.param(
+        MappingProxyType({"turn_off_message_logging": True}),
+        False,
+        (),
+        *_EVERY_LOGGED_FIELD_HIDES_THE_EXCHANGE,
+        id="per-request",
+    ),
+    pytest.param(
+        MappingProxyType({}), False, ("mask-logs",), ("response",), (_BRIDGED_PROMPT,), id="logging-only-masking-guardrail"
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(_STREAM_ROUTE_FIELDS, _STREAMS_ECHOING_THEIR_PROMPT)
+@pytest.mark.parametrize("success_logged_first", _SUCCESS_LOG_TIMINGS)
+@pytest.mark.parametrize(("request_kwargs", "globally_off", "guardrails", "redacted", "hidden"), _MESSAGE_LOGGING_OFF)
+async def test_a_stream_a_callback_crashes_after_redacts_its_failure_payload_like_its_success_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    request_route: str,
+    call_type: str,
+    model: str,
+    provider: str,
+    served: Callable[[Logging], AsyncIterator[object]],
+    held: _SuccessLogHold,
+    success_logged_first: bool,
+    request_kwargs: Mapping[str, object],
+    globally_off: bool,
+    guardrails: tuple[str, ...],
+    redacted: tuple[str, ...],
+    hidden: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", globally_off)
+    masking: Final = tuple(_MaskingLoggedPromptsInPlace(success_log_held=False) for _ in guardrails)
+    failure_payload, success_payload = await _payloads_of_a_stream_a_callback_crashed_after(
+        monkeypatch,
+        request_route,
+        call_type,
+        model,
+        provider,
+        served,
+        held,
+        success_logged_first,
+        hooks=masking,
+        loggers=masking,
+        request_kwargs=request_kwargs,
+    )
+
+    logged: Final = json.dumps({key: success_payload[key] for key in redacted}, default=str)
+    assert [text for text in hidden if text in logged] == []
+    assert failure_payload["messages"] == success_payload["messages"]
+    assert _as_logged_whenever_parsed(failure_payload["response"]) == _as_logged_whenever_parsed(
+        success_payload["response"]
+    )
 
 
 def _served_cached_chat(logging_obj: Logging) -> AsyncIterator[object]:

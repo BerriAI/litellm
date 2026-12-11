@@ -2426,13 +2426,22 @@ async def _success_payload_not_built_yet(
     if not isinstance(failure_logging_obj, Logging) or "standard_logging_object" in lifted:
         return _EMPTY_LIFT
     payload: Final = await failure_logging_obj.success_payload_so_far()
-    return _EMPTY_LIFT if payload is None else MappingProxyType({"standard_logging_object": payload})
+    if payload is None:
+        return _EMPTY_LIFT
+    return MappingProxyType(
+        {"standard_logging_object": _logged_under_the_failed_call(payload, failure_logging_obj.litellm_call_id)}
+    )
+
+
+STREAM_FAILURE_REQUEST_ID_SUFFIX: Final = "_failure"
 
 
 def _logged_under_the_failed_call(payload: object, call_id: str | None) -> object:
     logged: Final = _as_str_mapping(payload)
     if call_id is None or logged.get("status") != "success":
         return payload
+    if logged.get("id") == call_id:
+        return {**logged, "id": f"{call_id}{STREAM_FAILURE_REQUEST_ID_SUFFIX}"}
     return {**logged, "id": call_id}
 
 

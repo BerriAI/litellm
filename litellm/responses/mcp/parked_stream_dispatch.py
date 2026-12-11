@@ -2,7 +2,7 @@ from collections.abc import Coroutine
 from dataclasses import dataclass
 from typing import Final, Protocol
 
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend, UncachedPrice
+from litellm.litellm_core_utils.litellm_logging import AssembledStreamSuccess, BilledRoundsSpend, UncachedPrice
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 PARKED_DISPATCH: Final = "_deferred_stream_complete_args"
@@ -44,6 +44,12 @@ class ParkedSuccess:
     assembled: object
     cache_hit: object
     logged_on: LiteLLMLoggingObj | None = None
+
+    @property
+    def stream_success(self) -> AssembledStreamSuccess:
+        return AssembledStreamSuccess(
+            self.assembled, self.cache_hit if isinstance(self.cache_hit, bool) else None, self.logged_on
+        )
 
     async def dispatch(self, request_logger: LiteLLMLoggingObj) -> None:
         logger: Final = request_logger if self.logged_on is None else self.logged_on

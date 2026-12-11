@@ -3112,6 +3112,40 @@ class _CutAfterStreamedText(httpx.AsyncByteStream):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("follow_up", "raised"),
+    [(_CutAfterTheFirstEvent, litellm.ServiceUnavailableError), (_CutAfterStreamedText, httpx.ReadError)],
+)
+async def test_stream_auto_execute_whose_follow_up_breaks_prices_its_failure_payload_like_its_held_success_log(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    follow_up: Callable[[], httpx.AsyncByteStream],
+    raised: type[Exception],
+):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (_streamed(_ROUND_ONE_BODY), httpx.Response(200, stream=follow_up(), headers=SSE_HEADERS)),
+    )
+    recorder: Final = _HeldRoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-follow-up-breaks-held")
+
+    try:
+        with pytest.raises(raised):
+            await _stream_auto_execute(logging_obj)
+        failure_payload: Final = await logging_obj.success_payload_so_far()
+    finally:
+        recorder.released.set()
+    await _settle(lambda: len(recorder.logged) > 0)
+
+    _assert_one_row_bills(recorder.logged, _ROUND_ONE_BODY)
+    assert failure_payload is not None
+    billed: Final = ("prompt_tokens", "completion_tokens", "response_cost")
+    assert {key: failure_payload[key] for key in billed} == {key: recorder.logged[0][key] for key in billed}
+
+
+@pytest.mark.asyncio
 async def test_stream_auto_execute_bills_a_follow_up_cut_after_streamed_text_with_no_second_fixed_margin(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):

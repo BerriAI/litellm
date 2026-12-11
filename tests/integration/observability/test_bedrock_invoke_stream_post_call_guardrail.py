@@ -482,16 +482,13 @@ def _logged_spend(call_id: str) -> float:
     return rows[0]["spend"]
 
 
-def _logged_token_cost(call_id: str) -> float:
+def _logged_spend_by_status(call_id: str) -> Mapping[JsonValue, JsonValue]:
     rows: Final = read_rows(
-        'SELECT prompt_tokens, completion_tokens FROM "LiteLLM_SpendLogs" WHERE litellm_call_id=%s OR request_id=%s '
+        'SELECT status, spend FROM "LiteLLM_SpendLogs" WHERE litellm_call_id=%s OR request_id=%s '
         "OR metadata->>'litellm_call_id'=%s",
         (call_id, call_id, call_id),
     )
-    assert len(rows) == 1, rows
-    prompt_tokens, completion_tokens = rows[0]["prompt_tokens"], rows[0]["completion_tokens"]
-    assert isinstance(prompt_tokens, int) and isinstance(completion_tokens, int), rows
-    return prompt_tokens * INPUT_COST_PER_TOKEN + completion_tokens * OUTPUT_COST_PER_TOKEN
+    return {row["status"]: row["spend"] for row in rows}
 
 
 def _key_spend(key: str) -> float:
@@ -856,21 +853,19 @@ def test_guardrail_vendor_outage_during_a_burst_fails_closed_then_recovers(rig: 
         assert body == b"".join(rig.scripts[marker].chunks or ()), (marker, decode(body))
     for marker, (_, _, _, call_id) in after:
         assert _spend_statuses(call_id, 1) == ["success"], marker
-    for marker, (_, _, _, call_id) in during:
-        assert len(_spend_statuses(call_id, 1)) == 1, marker
     stream_cost: Final = 9 * INPUT_COST_PER_TOKEN + 4 * OUTPUT_COST_PER_TOKEN
+    for marker, (_, _, _, call_id) in during:
+        assert _spend_statuses(call_id, 2) == ["failure", "success"], marker
+        assert _logged_spend_by_status(call_id) == {"failure": 0.0, "success": pytest.approx(stream_cost)}, marker
     costs: Final = [_logged_spend(call_id) for _, (_, _, _, call_id) in after]
     assert costs == [pytest.approx(stream_cost)] * len(after), costs
-    cut_off_costs: Final = [_logged_token_cost(call_id) for _, (_, _, _, call_id) in during]
-    assert min(cut_off_costs) > 0, cut_off_costs
-    expected_charge: Final = sum(cut_off_costs) + len(after) * stream_cost
     charged: Final = eventually(
         lambda: _key_spend(rig.keys[OUTAGE]) - spend_before,
-        lambda spend: spend == pytest.approx(expected_charge),
+        lambda spend: spend == pytest.approx(len((*during, *after)) * stream_cost),
         seconds=70,
         return_last_on_timeout=True,
     )
-    assert charged == pytest.approx(expected_charge), (charged, cut_off_costs)
+    assert charged == pytest.approx(len((*during, *after)) * stream_cost), charged
 
 
 def test_client_disconnect_stops_the_proxy_reading_the_upstream(rig: Rig) -> None:

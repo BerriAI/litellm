@@ -713,18 +713,27 @@ def _without_own_prompt_derived_fields(item: object) -> object:
     return logged_copy
 
 
-def _without_prompt_derived_fields(response: object) -> object:
-    if not _carries_prompt_derived_fields(response):
-        return response
+def _choices_without_prompt_derived_fields(response: object) -> Mapping[str, object]:
     logged_choices: Final = [
         _without_own_prompt_derived_fields(choice) for choice in stream_item_items(response, "choices")
     ]
-    choices_update: Final = {"choices": logged_choices} if logged_choices else {}
+    return {"choices": logged_choices} if logged_choices else {}
+
+
+def logged_response_without_prompt_derived_fields(
+    response: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: the standard logging payload stores its response as a plain dict
+    return {**_mapping_without_prompt_derived_fields(response), **_choices_without_prompt_derived_fields(response)}
+
+
+def without_prompt_derived_fields(response: object) -> object:
+    if not _carries_prompt_derived_fields(response):
+        return response
     if (mapping := _as_mapping(response)) is not None:
-        return {**_mapping_without_prompt_derived_fields(mapping), **choices_update}
+        return logged_response_without_prompt_derived_fields(mapping)
     if not isinstance(response, BaseModel):
         return response
-    logged_copy: Final = response.model_copy(update=choices_update)
+    logged_copy: Final = response.model_copy(update=_choices_without_prompt_derived_fields(response))
     _drop_prompt_derived_fields(logged_copy)
     return logged_copy
 
@@ -768,7 +777,7 @@ def _logs_without_prompt_derived_fields(
     logged_entries: Final = _logged_entries_without_prompt_derived_fields(model_call_details)
     if not logged_entries and not _carries_prompt_derived_fields(result):
         return model_call_details, result
-    return {**model_call_details, **logged_entries}, _without_prompt_derived_fields(result)
+    return {**model_call_details, **logged_entries}, without_prompt_derived_fields(result)
 
 
 def _logged_entries_without_prompt_derived_fields(model_call_details: Mapping[str, object]) -> Mapping[str, object]:
@@ -776,7 +785,7 @@ def _logged_entries_without_prompt_derived_fields(model_call_details: Mapping[st
     logged_response: Final = standard_logging_object.get("response") if standard_logging_object is not None else None
     return {
         **{
-            streaming_key: _without_prompt_derived_fields(model_call_details[streaming_key])
+            streaming_key: without_prompt_derived_fields(model_call_details[streaming_key])
             for streaming_key in ("complete_streaming_response", "async_complete_streaming_response")
             if _carries_prompt_derived_fields(model_call_details.get(streaming_key))
         },
@@ -784,7 +793,7 @@ def _logged_entries_without_prompt_derived_fields(model_call_details: Mapping[st
             {
                 "standard_logging_object": {
                     **standard_logging_object,
-                    "response": _without_prompt_derived_fields(logged_response),
+                    "response": without_prompt_derived_fields(logged_response),
                 }
             }
             if standard_logging_object is not None and _carries_prompt_derived_fields(logged_response)

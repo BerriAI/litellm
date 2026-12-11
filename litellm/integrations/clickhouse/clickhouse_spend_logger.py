@@ -44,6 +44,7 @@ _INTERNAL_METADATA_KEYS: Final = frozenset(
         "user_api_key_auth",
         "user_api_key_budget_reservation",
         "proxy_server_request",
+        "_otel_internal",
         ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
         USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
     )
