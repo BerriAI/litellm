@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -9443,6 +9443,21 @@ PROMPT_TEMPLATES: Final[Mapping[str, tuple[AllMessageValues, Mapping[str, object
                 {"temperature": 0.25, "tools": [{"type": "mcp", "server_label": "wiki", "server_url": "litellm_proxy"}]}
             ),
         ),
+        "one-sentence-after-reading-the-gateways-wiki": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType(
+                {
+                    "tools": [
+                        {
+                            "type": "mcp",
+                            "server_label": "wiki",
+                            "server_url": "litellm_proxy",
+                            "require_approval": "never",
+                        }
+                    ]
+                }
+            ),
+        ),
         "one-sentence-in-french-from-the-gateways-wiki": (
             ONE_SENTENCE_INSTRUCTION,
             MappingProxyType(
@@ -10301,6 +10316,117 @@ async def test_a_sync_hooks_gateway_template_sends_its_responses_only_settings_o
     assert ("Answer in French." in str(sent.get("instructions")), "read_wiki" in str(sent["tools"])) == (
         sends_instructions,
         True,
+    )
+
+
+def _chat_answer_after_reading_the_wiki(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    read_the_wiki: Final = any(message["role"] == "tool" for message in body["messages"])
+    wiki_call: Final = {"id": "call_wiki", "type": "function", "function": {"name": "read_wiki", "arguments": "{}"}}
+    message: Final = (
+        {"role": "assistant", "content": "Blue"} if read_the_wiki else {"role": "assistant", "tool_calls": [wiki_call]}
+    )
+    finish_reason: Final = "stop" if read_the_wiki else "tool_calls"
+    usage: Final = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
+    answer: Final = {"id": "chatcmpl-wiki", "created": 1, "model": "backup"}
+    if not body.get("stream"):
+        return httpx.Response(
+            200,
+            json={
+                **answer,
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+                "usage": usage,
+            },
+        )
+    delta: Final = message if read_the_wiki else {"role": "assistant", "tool_calls": [{"index": 0, **wiki_call}]}
+    frames: Final = (
+        {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]},
+        {"choices": [], "usage": usage},
+    )
+    content: Final = "".join(
+        f"data: {json.dumps({**answer, 'object': 'chat.completion.chunk', **frame})}\n\n" for frame in frames
+    )
+    return httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=f"{content}data: [DONE]\n\n".encode()
+    )
+
+
+def _sse_data_lines(chunk: bytes) -> tuple[bytes, ...]:
+    return tuple(line.removeprefix(b"data: ") for line in chunk.splitlines() if line.startswith(b"data: "))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+async def test_a_streamed_messages_call_to_a_chat_model_gets_only_the_answer_after_its_templates_gateway_tools_run(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, prompt_manager: type[CustomPromptManagement]
+) -> None:
+    from mcp.types import Tool as MCPTool
+
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+
+    async def wiki_server_tools(**_: object) -> tuple[list[MCPTool], dict[str, str]]:
+        return [MCPTool(name="read_wiki", description="Reads a wiki page", inputSchema={"type": "object"})], {
+            "read_wiki": "wiki"
+        }
+
+    async def read_wiki(**_: object) -> list[dict[str, str]]:
+        return [{"tool_call_id": "call_wiki", "result": "The sky scatters blue light the most."}]
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        LiteLLM_Proxy_MCP_Handler, "process_mcp_tools_without_openai_transform", staticmethod(wiki_server_tools)
+    )
+    monkeypatch.setattr(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", staticmethod(read_wiki))
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "backup",
+        {"input_cost_per_token": 1e-6, "output_cost_per_token": 3e-6, "litellm_provider": "openai", "mode": "chat"},
+    )
+    recorder: Final = _SuccessEventRecorder()
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_chat_answer_after_reading_the_wiki
+    )
+
+    stream: Final = await litellm.anthropic.messages.acreate(
+        model="openai/backup",
+        max_tokens=200,
+        stop_sequences=["zzqq"],
+        messages=[{"role": "user", "content": "What color is the sky?"}],
+        stream=True,
+        prompt_id="one-sentence-after-reading-the-gateways-wiki",
+        callbacks=[prompt_manager(), recorder],
+        api_key="<API_KEY>",
+        api_base="https://api.openai.com/v1",
+    )
+    chunks: Final = [chunk async for chunk in cast(AsyncIterator[bytes], stream)]
+    events: Final = tuple(json.loads(line) for line in chain.from_iterable(map(_sse_data_lines, chunks)))
+    billed: Final = await _wait_for_success_event(recorder, call_type="anthropic_messages")
+
+    assert (
+        [(event["type"], event.get("index"), event.get("content_block", {}).get("type")) for event in events],
+        "".join(event["delta"].get("text", "") for event in events if event["type"] == "content_block_delta"),
+        [event["delta"]["stop_reason"] for event in events if event["type"] == "message_delta"],
+        route.call_count,
+        billed.logged_tokens,
+        billed.logged_response_cost,
+    ) == (
+        [
+            ("message_start", None, None),
+            ("content_block_start", 0, "text"),
+            ("content_block_delta", 0, None),
+            ("content_block_stop", 0, None),
+            ("message_delta", None, None),
+            ("message_stop", None, None),
+        ],
+        "Blue",
+        ["end_turn"],
+        2,
+        (40, 10),
+        pytest.approx(40 * 1e-6 + 10 * 3e-6),
     )
 
 

@@ -212,6 +212,7 @@ from litellm.types.router import GenericLiteLLMParams, validate_litellm_params_s
 from litellm.types.utils import (
     AgenticLoopParams,
     BaseUrlRoutingHint,
+    CallTypes,
     DynamicPromptManagementParamLiteral,
     ModelInfo,
     ModelResponseStream,
@@ -1588,7 +1589,10 @@ def _completion_fakes_stream(
 
 
 def _replayed_stream(
-    response: ModelResponse, logging_obj: LiteLLMLoggingObj, stream_options: Mapping[str, object] | None
+    response: ModelResponse,
+    logging_obj: LiteLLMLoggingObj,
+    stream_options: Mapping[str, object] | None,
+    response_cost: float | None = None,
 ) -> CustomStreamWrapper:
     hidden_params: Final = get_hidden_params(response)
     provider_headers: Final = hidden_params.get("additional_headers") if hidden_params is not None else None
@@ -1597,12 +1601,49 @@ def _replayed_stream(
         model=response.model,
         logging_obj=logging_obj,
         stream_options=stream_options,
+        response_cost=response_cost,
         recorded_model_prefix=recorded_model_prefix(response) or "",
         _response_headers=(
             _RESPONSE_HEADERS_ADAPTER.validate_python(provider_headers)
             if isinstance(provider_headers, Mapping)
             else None
         ),
+    )
+
+
+def _replayed_gateway_answer(
+    response: ModelResponse, logging_obj: LiteLLMLoggingObj, stream_options: Mapping[str, object] | None
+) -> CustomStreamWrapper:
+    billed_cost: Final = (get_hidden_params(response) or {}).get("response_cost")
+    return _replayed_stream(
+        response,
+        logging_obj,
+        stream_options,
+        response_cost=float(billed_cost)
+        if isinstance(billed_cost, (int, float)) and not isinstance(billed_cost, bool)
+        else None,
+    )
+
+
+class _GatewayLoop(Protocol):
+    def __call__(
+        self, *, stream: object, stream_options: Mapping[str, object] | None
+    ) -> Awaitable[ModelResponse | CustomStreamWrapper]: ...
+
+
+def _gateway_loop(
+    run: _GatewayLoop, stream: object, stream_options: Mapping[str, object] | None, logging_obj: object
+) -> Awaitable[ModelResponse | CustomStreamWrapper]:
+    if (
+        stream is not True
+        or not isinstance(logging_obj, LiteLLMLoggingObj)
+        or logging_obj.call_type != CallTypes.anthropic_messages.value
+    ):
+        return run(stream=stream, stream_options=stream_options)
+    # The /v1/messages chat adapter translates one round's stream, so it gets only the loop's billed final answer
+    return _replayed_when_done(
+        run(stream=False, stream_options=None),
+        partial(_replayed_gateway_answer, logging_obj=logging_obj, stream_options=stream_options),
     )
 
 
@@ -6203,52 +6244,56 @@ def completion(
     if not skip_mcp_handler and tools and may_name_litellm_mcp_gateway(tools):  # pyright: ignore[reportUnknownArgumentType]  # untyped tools list
         from litellm.responses.mcp.chat_completions_handler import acompletion_with_mcp
 
-        return acompletion_with_mcp(  # pyright: ignore[reportReturnType]  # MCP path returns a coroutine that acompletion() awaits; completion()'s sync return type omits it
-            model=model,
-            messages=messages,
-            functions=functions,
-            function_call=function_call,
-            timeout=timeout,
-            temperature=temperature,
-            top_p=top_p,
-            n=n,
-            stream=stream,
-            stream_options=stream_options,
-            stop=stop,
-            max_tokens=max_tokens,
-            max_completion_tokens=max_completion_tokens,
-            modalities=modalities,
-            prediction=prediction,
-            audio=audio,
-            presence_penalty=presence_penalty,
-            frequency_penalty=frequency_penalty,
-            logit_bias=logit_bias,
-            user=user,
-            response_format=response_format,
-            seed=seed,
-            tools=tools,
-            tool_choice=tool_choice,
-            parallel_tool_calls=parallel_tool_calls,
-            logprobs=logprobs,
-            top_logprobs=top_logprobs,
-            deployment_id=deployment_id,
-            reasoning_effort=reasoning_effort,
-            verbosity=verbosity,
-            safety_identifier=safety_identifier,
-            service_tier=service_tier,
-            store=store,
-            prompt_cache_key=prompt_cache_key,
-            prompt_cache_retention=prompt_cache_retention,
-            base_url=base_url,
-            api_version=api_version,
-            api_key=api_key,
-            model_list=model_list,
-            extra_headers=extra_headers,
-            thinking=thinking,
-            web_search_options=web_search_options,
-            shared_session=shared_session,
-            enable_json_schema_validation=enable_json_schema_validation,
-            **kwargs,
+        return _gateway_loop(  # pyright: ignore[reportReturnType]  # MCP path returns a coroutine that acompletion() awaits; completion()'s sync return type omits it
+            partial(
+                acompletion_with_mcp,
+                model=model,
+                messages=messages,
+                functions=functions,
+                function_call=function_call,
+                timeout=timeout,
+                temperature=temperature,
+                top_p=top_p,
+                n=n,
+                stop=stop,
+                max_tokens=max_tokens,
+                max_completion_tokens=max_completion_tokens,
+                modalities=modalities,
+                prediction=prediction,
+                audio=audio,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
+                logit_bias=logit_bias,
+                user=user,
+                response_format=response_format,
+                seed=seed,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+                logprobs=logprobs,
+                top_logprobs=top_logprobs,
+                deployment_id=deployment_id,
+                reasoning_effort=reasoning_effort,
+                verbosity=verbosity,
+                safety_identifier=safety_identifier,
+                service_tier=service_tier,
+                store=store,
+                prompt_cache_key=prompt_cache_key,
+                prompt_cache_retention=prompt_cache_retention,
+                base_url=base_url,
+                api_version=api_version,
+                api_key=api_key,
+                model_list=model_list,
+                extra_headers=extra_headers,
+                thinking=thinking,
+                web_search_options=web_search_options,
+                shared_session=shared_session,
+                enable_json_schema_validation=enable_json_schema_validation,
+                **kwargs,
+            ),
+            stream,
+            stream_options,
+            kwargs.get("litellm_logging_obj"),
         )
     api_base = kwargs.get("api_base", None)
     mock_response: Final[MOCK_RESPONSE_TYPE | None] = kwargs.get("mock_response", None)
@@ -6398,13 +6443,25 @@ def completion(
     if prompt_hook_result is not None and not skip_mcp_handler and may_name_litellm_mcp_gateway(tools):
         from litellm.responses.mcp.chat_completions_handler import acompletion_with_mcp
 
-        return acompletion_with_mcp(  # pyright: ignore[reportReturnType]  # a coroutine, like the check above
-            model=model,
-            messages=messages,
-            tools=tools,
-            **without(
-                {**args, **kwargs, **template_settings.applied_request_kwargs}, "kwargs", "model", "messages", "tools"
+        return _gateway_loop(  # pyright: ignore[reportReturnType]  # a coroutine, like the check above
+            partial(
+                acompletion_with_mcp,
+                model=model,
+                messages=messages,
+                tools=tools,
+                **without(
+                    {**args, **kwargs, **template_settings.applied_request_kwargs},
+                    "kwargs",
+                    "model",
+                    "messages",
+                    "tools",
+                    "stream",
+                    "stream_options",
+                ),
             ),
+            stream,
+            template_settings.call_setting("stream_options", stream_options),
+            litellm_logging_obj,
         )
     headers = {**(kwargs.get("headers", None) or extra_headers or {}), **(extra_headers or {})}
     # Inject proxy auth headers if configured
