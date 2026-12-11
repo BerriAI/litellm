@@ -256,6 +256,7 @@ class TestFalAIVideoTransformation:
             False,
         )
 
+        # https://fal.ai/models/minimax/h3-max-turbo/reference-to-video/api (2026-12-10)
         assert mapped["reference_image_urls"] == [url]
         assert "image_url" not in mapped
         assert mapped["resolution"] == "480P"
