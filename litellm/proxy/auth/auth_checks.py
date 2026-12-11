@@ -1717,7 +1717,10 @@ async def common_checks(
             # 4.1 personal budget
             if user_object is None:
                 return
-            if team_object is not None and is_team_key_exempt_from_user_budget(team_object.team_id):
+            if team_object is not None and is_team_key_exempt_from_user_budget(
+                team_object.team_id,
+                settings=general_settings,
+            ):
                 return
 
             await _user_multi_budget_check(user_object)

@@ -183,9 +183,15 @@ def release_spend_counter_batch() -> None:
         batch.close()
 
 
-def is_team_key_exempt_from_user_budget(team_id: object) -> bool:
+def is_team_key_exempt_from_user_budget(
+    team_id: object,
+    *,
+    settings: Mapping[str, object] | None = None,
+) -> bool:
     if not isinstance(team_id, str) or not team_id:
         return False
+    if settings is not None:
+        return settings.get("apply_user_budget_to_team_keys") is not True
     from litellm.proxy.proxy_server import general_settings_view
 
     return general_settings_view().get("apply_user_budget_to_team_keys") is not True
