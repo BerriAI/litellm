@@ -167,18 +167,18 @@ class _RouterTopology:
 
 
 class _DeploymentParamsRow(LiteLLMBaseModel):
-    model_config = ConfigDict(extra="ignore", frozen=True)
+    model_config = ConfigDict(extra="ignore", frozen=True, from_attributes=True)
     model: str | None = None
     custom_llm_provider: str | None = None
 
 
 class _DeploymentInfoRow(LiteLLMBaseModel):
-    model_config = ConfigDict(extra="ignore", frozen=True)
+    model_config = ConfigDict(extra="ignore", frozen=True, from_attributes=True)
     id: str | None = None
 
 
 class _DeploymentRow(LiteLLMBaseModel):
-    model_config = ConfigDict(extra="ignore", frozen=True)
+    model_config = ConfigDict(extra="ignore", frozen=True, from_attributes=True)
     model_name: str
     model_info: _DeploymentInfoRow | None = None
     litellm_params: _DeploymentParamsRow | None = None
@@ -277,7 +277,7 @@ def _extract_aliases(
 ) -> tuple[Mapping[str, str], Mapping[str, tuple[TpmAllocationAlias, ...]]]:
     alias_to_group: Final[dict[str, str]] = {}  # mutable-ok: lookup builder
     aliases_by_group: Final[dict[str, list[TpmAllocationAlias]]] = defaultdict(list)  # mutable-ok: grouping
-    raw_aliases: Final = llm_router.model_group_alias
+    raw_aliases: Final = llm_router.registry().aliases()
     for alias_name in raw_aliases:
         resolved_target = resolve_model_group_alias(raw_aliases, alias_name)
         if resolved_target:
@@ -295,12 +295,17 @@ def _extract_aliases(
     return alias_to_group, {k: tuple(v) for k, v in aliases_by_group.items()}
 
 
+def _as_object(value: object) -> object:
+    return value
+
+
 def _extract_fallbacks(llm_router: Router) -> Mapping[str, tuple[TpmAllocationFallback, ...]]:
     fallbacks_by_group: Final[dict[str, list[TpmAllocationFallback]]] = defaultdict(list)  # mutable-ok: grouping
+    router_settings: Final = llm_router.settings()
     raw_sources: Final[tuple[tuple[object, Literal["general", "context_window", "content_policy"]], ...]] = (
-        (getattr(llm_router, "fallbacks", None), "general"),
-        (getattr(llm_router, "context_window_fallbacks", None), "context_window"),
-        (getattr(llm_router, "content_policy_fallbacks", None), "content_policy"),
+        (_as_object(router_settings.fallbacks), "general"),  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # untyped RouterSettings list
+        (_as_object(router_settings.context_window_fallbacks), "context_window"),  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # untyped RouterSettings list
+        (_as_object(router_settings.content_policy_fallbacks), "content_policy"),  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # untyped RouterSettings list
     )
     for entries, fb_type in raw_sources:
         if not entries:
@@ -328,7 +333,7 @@ def _extract_fallbacks(llm_router: Router) -> Mapping[str, tuple[TpmAllocationFa
 def _extract_router_topology(llm_router: Router | None) -> _RouterTopology:
     if llm_router is None:
         return _RouterTopology({}, {}, {}, {}, {})
-    deployments_by_group, deployment_id_to_group = _extract_deployments(llm_router.model_list)
+    deployments_by_group, deployment_id_to_group = _extract_deployments(llm_router.registry().deployments() or ())
     alias_to_group, aliases_by_group = _extract_aliases(llm_router)
     fallbacks_by_group: Final = _extract_fallbacks(llm_router)
     return _RouterTopology(

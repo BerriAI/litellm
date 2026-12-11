@@ -30,11 +30,11 @@ interface TpmAllocationTabProps {
   endDate?: string;
 }
 
-const KEY_STATUS_I18N: Record<string, string> = {
+const KEY_STATUS_I18N = {
   Throttled: "usage.pageView.tpmAllocation.statusThrottled",
   Underutilized: "usage.pageView.tpmAllocation.statusUnderutilized",
   Healthy: "usage.pageView.tpmAllocation.statusHealthy",
-};
+} as const;
 
 function UtilizationBar({ pct, isOver }: { pct: number | null | undefined; isOver?: boolean }) {
   const clamped = pct === null || pct === undefined ? 0 : Math.min(100, Math.max(pct, pct > 0 ? 2 : 0));
@@ -142,8 +142,7 @@ function QuotaEditor({
 
 function ModelGroupDetail({ group }: { group: TpmAllocationModelGroup }) {
   const { t } = useTranslation();
-  const hasTopology =
-    group.deployments.length > 0 || group.aliases.length > 0 || group.fallbacks.length > 0;
+  const hasTopology = group.deployments.length > 0 || group.aliases.length > 0 || group.fallbacks.length > 0;
 
   return (
     <div className="space-y-4 bg-muted/30 p-4">
@@ -308,6 +307,64 @@ function ModelGroupDetail({ group }: { group: TpmAllocationModelGroup }) {
   );
 }
 
+interface TpmAllocationSummary {
+  total_model_groups: number;
+  total_granted_tpm: number;
+  total_provider_quota: number;
+  over_allocated_groups: number;
+  total_429_count: number;
+  underutilized_key_count: number;
+}
+
+function TpmAllocationSummaryStrip({
+  summary,
+  thresholdPct,
+}: {
+  summary: TpmAllocationSummary | undefined;
+  thresholdPct: number;
+}) {
+  const { t } = useTranslation();
+  const quotaHint =
+    summary && summary.over_allocated_groups > 0
+      ? t("usage.pageView.tpmAllocation.overAllocatedCount", { count: summary.over_allocated_groups })
+      : undefined;
+  const providerQuotaValue =
+    summary && summary.total_provider_quota > 0 ? formatTpm(summary.total_provider_quota) : "—";
+
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      <div className="rounded-xl border bg-card p-4">
+        <Stat
+          label={t("usage.pageView.tpmAllocation.statModelGroups")}
+          value={summary ? summary.total_model_groups.toLocaleString() : "—"}
+        />
+      </div>
+      <div className="rounded-xl border bg-card p-4">
+        <Stat
+          label={t("usage.pageView.tpmAllocation.statTotalGranted")}
+          value={summary ? formatTpm(summary.total_granted_tpm) : "—"}
+        />
+      </div>
+      <div className="rounded-xl border bg-card p-4">
+        <Stat label={t("usage.pageView.tpmAllocation.statProviderQuota")} value={providerQuotaValue} hint={quotaHint} />
+      </div>
+      <div className="rounded-xl border bg-card p-4">
+        <Stat
+          label={t("usage.pageView.tpmAllocation.stat429Hits")}
+          value={summary ? summary.total_429_count.toLocaleString() : "—"}
+        />
+      </div>
+      <div className="rounded-xl border bg-card p-4">
+        <Stat
+          label={t("usage.pageView.tpmAllocation.statUnderutilizedKeys")}
+          value={summary ? summary.underutilized_key_count.toLocaleString() : "—"}
+          hint={t("usage.pageView.tpmAllocation.peakThresholdNote", { threshold: thresholdPct })}
+        />
+      </div>
+    </div>
+  );
+}
+
 export function TpmAllocationTab({ startDate, endDate }: TpmAllocationTabProps) {
   const { t } = useTranslation();
   const { accessToken, userRole } = useAuthorized();
@@ -410,44 +467,7 @@ export function TpmAllocationTab({ startDate, endDate }: TpmAllocationTabProps) 
         </Alert>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-        <div className="rounded-xl border bg-card p-4">
-          <Stat
-            label={t("usage.pageView.tpmAllocation.statModelGroups")}
-            value={data ? data.summary.total_model_groups.toLocaleString() : "—"}
-          />
-        </div>
-        <div className="rounded-xl border bg-card p-4">
-          <Stat
-            label={t("usage.pageView.tpmAllocation.statTotalGranted")}
-            value={data ? formatTpm(data.summary.total_granted_tpm) : "—"}
-          />
-        </div>
-        <div className="rounded-xl border bg-card p-4">
-          <Stat
-            label={t("usage.pageView.tpmAllocation.statProviderQuota")}
-            value={data && data.summary.total_provider_quota > 0 ? formatTpm(data.summary.total_provider_quota) : "—"}
-            note={
-              data && data.summary.over_allocated_groups > 0
-                ? t("usage.pageView.tpmAllocation.overAllocatedCount", { count: data.summary.over_allocated_groups })
-                : undefined
-            }
-          />
-        </div>
-        <div className="rounded-xl border bg-card p-4">
-          <Stat
-            label={t("usage.pageView.tpmAllocation.stat429Hits")}
-            value={data ? data.summary.total_429_count.toLocaleString() : "—"}
-          />
-        </div>
-        <div className="rounded-xl border bg-card p-4">
-          <Stat
-            label={t("usage.pageView.tpmAllocation.statUnderutilizedKeys")}
-            value={data ? data.summary.underutilized_key_count.toLocaleString() : "—"}
-            note={t("usage.pageView.tpmAllocation.peakThresholdNote", { threshold: thresholdPct })}
-          />
-        </div>
-      </div>
+      <TpmAllocationSummaryStrip summary={data?.summary} thresholdPct={thresholdPct} />
 
       <Panel
         title={t("usage.pageView.tpmAllocation.panelTitle")}
@@ -561,10 +581,7 @@ export function TpmAllocationTab({ startDate, endDate }: TpmAllocationTabProps) 
                           </div>
                         </TableCell>
                         <TableCell>
-                          <UtilizationBar
-                            pct={group.used_vs_quota_pct}
-                            isOver={(group.used_vs_quota_pct ?? 0) >= 90}
-                          />
+                          <UtilizationBar pct={group.used_vs_quota_pct} isOver={(group.used_vs_quota_pct ?? 0) >= 90} />
                         </TableCell>
                         <TableCell className="text-right tabular-nums">
                           {group.total_429_count > 0 ? (

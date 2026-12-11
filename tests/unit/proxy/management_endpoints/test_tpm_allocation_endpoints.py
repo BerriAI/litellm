@@ -76,8 +76,8 @@ def test_resolve_model_group_maps_deployment_ids_and_aliases_with_notes() -> Non
 
 
 def test_extract_router_topology_groups_deployments_aliases_and_fallbacks() -> None:
-    fake_router: Final = SimpleNamespace(
-        model_list=[
+    fake_registry: Final = SimpleNamespace(
+        deployments=lambda: [
             {
                 "model_name": "gpt-4o",
                 "litellm_params": {"model": "openai/gpt-4o"},
@@ -89,10 +89,16 @@ def test_extract_router_topology_groups_deployments_aliases_and_fallbacks() -> N
                 "model_info": {"id": "dep-2"},
             },
         ],
-        model_group_alias={"chat-prod": "gpt-4o"},
+        aliases=lambda: {"chat-prod": "gpt-4o"},
+    )
+    fake_settings: Final = SimpleNamespace(
         fallbacks=[{"gpt-4o": ["claude-3-5-sonnet"]}],
         context_window_fallbacks=[{"gpt-4o": ["gemini-1.5-pro"]}],
         content_policy_fallbacks=[],
+    )
+    fake_router: Final = SimpleNamespace(
+        registry=lambda: fake_registry,
+        settings=lambda: fake_settings,
     )
     topology: Final = _extract_router_topology(cast(Router, fake_router))  # cast-ok: unit double for router fields
     assert len(topology.deployments_by_group["gpt-4o"]) == 2

@@ -28,7 +28,7 @@ export const isGroupOverAllocated = (group: TpmAllocationModelGroup): boolean =>
 
 export const keyStatusBadge = (
   entry: TpmAllocationKeyEntry,
-): { label: string; variant: "destructive" | "secondary" | "outline" } => {
+): { label: "Throttled" | "Underutilized" | "Healthy"; variant: "destructive" | "secondary" | "outline" } => {
   if (entry.rate_limit_429_count > 0) {
     return { label: "Throttled", variant: "destructive" };
   }
@@ -61,7 +61,7 @@ export const filterModelGroups = (
     ) {
       return true;
     }
-    return group.teams.some((t) => (t.team_alias?.toLowerCase().includes(needle) ?? false));
+    return group.teams.some((t) => t.team_alias?.toLowerCase().includes(needle) ?? false);
   });
 };
 

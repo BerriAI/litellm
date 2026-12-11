@@ -79,12 +79,13 @@ describe("tpmAllocationData", () => {
   });
 
   it("filters model groups by status and search query across model, alias, key, and team", () => {
-    const claudeGroup = makeGroup({
+    const claudeOverrides = {
       model_group: "claude-sonnet",
       provider_tpm_quota: 500,
       total_granted_tpm: 900,
       underutilized_key_count: 2,
-    });
+    };
+    const claudeGroup = makeGroup(claudeOverrides);
     const groups = [
       makeGroup({
         model_group: "gpt-4o",
