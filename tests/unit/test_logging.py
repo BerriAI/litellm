@@ -1229,6 +1229,23 @@ def test_scrubbed_record_gains_no_attribute_for_other_handlers_to_export(monkeyp
     assert counting.calls == 1
 
 
+def test_record_class_without_a_hash_is_still_scrubbed(monkeypatch):
+    """A record factory may return a LogRecord subclass that defines __eq__ and so has no hash."""
+
+    class RecordWithEquality(logging.LogRecord):
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    secret = "sk-" + "9876567890" + "abcdefghij"
+    record = RecordWithEquality("uvicorn.error", logging.INFO, __file__, 1, "api_key=%s", (secret,), None)
+
+    assert SecretRedactionFilter().filter(record) is True
+    assert SecretRedactionFilter().filter(record) is True
+
+    assert secret not in record.getMessage()
+
+
 def test_stack_info_is_scrubbed_before_the_plain_formatter(monkeypatch):
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
     record = _make_record(logging.INFO, "call failed")
