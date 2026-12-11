@@ -1252,7 +1252,7 @@ const ChatUI: React.FC<ChatUIProps> = ({
       <div className="flex h-full min-h-0 min-w-0 w-full flex-col overflow-hidden rounded-xl bg-card shadow-md ring-1 ring-foreground/10">
         <div className="flex h-full min-h-0 min-w-0 w-full flex-col lg:flex-row">
           {!simplified && (
-            <div className="max-h-[42%] w-full shrink-0 overflow-y-auto border-b border-border bg-muted p-4 lg:max-h-none lg:w-72 lg:border-r lg:border-b-0 xl:w-80">
+            <div className="max-h-[42%] w-full shrink-0 overflow-y-auto border-b border-border bg-muted p-4 lg:max-h-none lg:w-72 lg:border-e lg:border-b-0 xl:w-80">
               <h2 className="mb-6 mt-2 text-xl font-semibold">{t("playground.chatUi.chatUi.configurations")}</h2>
               <div className="space-y-4">
                 <div>
@@ -1413,7 +1413,7 @@ const ChatUI: React.FC<ChatUIProps> = ({
                           >
                             <Settings className="size-3.5" />
                           </PopoverTrigger>
-                          <PopoverContent side="right" className="w-auto p-0">
+                          <PopoverContent side="inline-end" className="w-auto p-0">
                             <div className="border-b border-border px-4 py-2 text-sm font-medium">
                               {t("playground.chatUi.chatUi.modelSettings")}
                             </div>

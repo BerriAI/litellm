@@ -9101,7 +9101,9 @@
         "costTracking": "Cost Tracking",
         "uiTheme": "UI Theme",
         "telemetry": "Telemetry",
-        "customers": "$t(customerPortal.entities.organizations)"
+        "customers": "$t(customerPortal.entities.organizations)",
+        "playground": "Playground",
+        "apiPlayground": "API Playground"
       },
       "homeLink": "LiteLLM home"
     },
@@ -11636,6 +11638,20 @@
       "interactionsApi": {
         "requestFailed": "Error occurred while making Interactions API request. Error: {{error}}"
       }
+    },
+    "suggestionLabels": {
+      "poem": "Write me a poem",
+      "quantum": "Explain quantum computing",
+      "meeting": "Draft a polite email requesting a meeting",
+      "agentHelp": "What can you help me with?",
+      "agentAbout": "Tell me about yourself",
+      "agentTasks": "What tasks can you perform?",
+      "salesChart": "Generate sample sales data CSV and create a chart",
+      "gatewayChart": "Create a PNG bar chart comparing AI gateway providers including LiteLLM",
+      "pricingChart": "Generate a CSV of LLM pricing data and visualize it as a line chart",
+      "summarize": "Can you summarize the key points?",
+      "assumptions": "What assumptions did you make?",
+      "nextSteps": "What are the next steps?"
     }
   },
   "compliancePrompts": {

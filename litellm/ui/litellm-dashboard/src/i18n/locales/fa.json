@@ -9061,7 +9061,7 @@
         "customerPortal": "مدیریت مشتریان"
       },
       "items": {
-        "home": "محل پیش‌زمینه",
+        "home": "خانه",
         "virtualKeys": "کلیدهای مجازی",
         "modelsAndEndpoints": "مدیریت مدل‌ها",
         "agentic": "عامل‌محور",
@@ -9077,7 +9077,7 @@
         "searchTools": "ابزارهای جست‌وجو",
         "vectorStores": "مخازن برداری",
         "toolPolicies": "سیاست‌های ابزار",
-        "usage": "استفاده",
+        "usage": "مصرف",
         "alerts": "هشدارها",
         "costOptimization": "بهینه‌سازی هزینه",
         "logs": "گزارش‌ها",
@@ -9087,8 +9087,8 @@
         "internalUsers": "کاربران داخلی",
         "organizations": "سازمان‌ها",
         "accessGroups": "گروه‌های دسترسی",
-        "budgets": "برنامه‌های بودجه‌ای",
-        "aiHub": "هاب هوش مصنوعی",
+        "budgets": "بودجه‌ها",
+        "aiHub": "مرکز هوش مصنوعی",
         "responseCache": "کش پاسخ‌ها",
         "experimental": "آزمایشی",
         "prompts": "پرامپت‌ها",
@@ -9101,7 +9101,9 @@
         "costTracking": "ردیابی هزینه‌ها",
         "uiTheme": "تم موضوع رابط کاربری",
         "telemetry": "تله‌متری",
-        "customers": "$t(customerPortal.entities.organizations)"
+        "customers": "$t(customerPortal.entities.organizations)",
+        "playground": "محیط آزمایش",
+        "apiPlayground": "محیط آزمایش API"
       },
       "homeLink": "خانه LiteLLM"
     },
@@ -10659,10 +10661,10 @@
         "requestedModel": "مدل درخواستی",
         "metrics": {
           "label": "شاخص‌های درخواست",
-          "firstToken": "تا توکن اول",
-          "total": "مجموع",
-          "in": "در",
-          "out": "خارج",
+          "firstToken": "تا اولین توکن",
+          "total": "زمان کل",
+          "in": "توکن ورودی",
+          "out": "توکن خروجی",
           "reasoning": "استدلال",
           "cached": "کش‌شده",
           "cachedResponse": "پاسخ کش‌شده"
@@ -10867,7 +10869,7 @@
         "guardrailsGroup": "محافظ‌ها",
         "policiesGroup": "سیاست‌ها",
         "vectorStoresGroup": "مخازن برداری",
-        "inspector": "ناظر",
+        "inspector": "بازرس درخواست",
         "moreActions": "اقدامات بیشتر در چت",
         "newChatKeepSettings": "چت جدید، تنظیمات را حفظ کنید",
         "resetAll": "راه‌اندازی مجدد چت و تنظیمات"
@@ -11636,6 +11638,20 @@
       "interactionsApi": {
         "requestFailed": "در حین انجام درخواست API Interactions خطا رخ داد. خطا: {{error}}"
       }
+    },
+    "suggestionLabels": {
+      "poem": "یک شعر بنویس",
+      "quantum": "رایانش کوانتومی را توضیح بده",
+      "meeting": "یک ایمیل برای درخواست جلسه بنویس",
+      "agentHelp": "در چه کارهایی می‌توانی کمک کنی؟",
+      "agentAbout": "خودت را معرفی کن",
+      "agentTasks": "چه کارهایی می‌توانی انجام دهی؟",
+      "salesChart": "دادهٔ نمونهٔ فروش در CSV و نمودار آن را بساز",
+      "gatewayChart": "نمودار میله‌ای مقایسهٔ درگاه‌های هوش مصنوعی را بساز",
+      "pricingChart": "قیمت مدل‌ها را در CSV و نمودار خطی نمایش بده",
+      "summarize": "نکات اصلی را خلاصه کن",
+      "assumptions": "چه فرض‌هایی در نظر گرفتی؟",
+      "nextSteps": "گام‌های بعدی چیست؟"
     }
   },
   "compliancePrompts": {

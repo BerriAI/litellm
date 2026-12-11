@@ -84,7 +84,7 @@ export function DataTablePagination({
             disabled={!canPrev}
             onClick={() => onPageChange(0)}
           >
-            <ChevronsLeft />
+            <ChevronsLeft className="rtl:-scale-x-100" />
           </Button>
           <Button
             variant="outline"
@@ -94,7 +94,7 @@ export function DataTablePagination({
             disabled={!canPrev}
             onClick={() => onPageChange(page - 1)}
           >
-            <ChevronLeft />
+            <ChevronLeft className="rtl:-scale-x-100" />
           </Button>
           <Button
             variant="outline"
@@ -104,7 +104,7 @@ export function DataTablePagination({
             disabled={!canNext}
             onClick={() => onPageChange(page + 1)}
           >
-            <ChevronRight />
+            <ChevronRight className="rtl:-scale-x-100" />
           </Button>
           <Button
             variant="outline"
@@ -114,7 +114,7 @@ export function DataTablePagination({
             disabled={!canNext}
             onClick={() => onPageChange(lastPage)}
           >
-            <ChevronsRight />
+            <ChevronsRight className="rtl:-scale-x-100" />
           </Button>
         </div>
       </div>

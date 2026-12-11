@@ -62,12 +62,12 @@ export function DataTableToolbar<TData>({
       <div className="flex flex-1 flex-wrap items-center gap-2">
         {onSearchChange !== undefined && (
           <div className="relative">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Search className="pointer-events-none absolute top-1/2 start-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={searchValue ?? ""}
               onChange={(event) => onSearchChange(event.target.value)}
               placeholder={searchPlaceholder}
-              className="h-8 w-56 pl-8"
+              className="h-8 w-56 ps-8"
               data-testid="datatable-search"
             />
           </div>
@@ -81,7 +81,7 @@ export function DataTableToolbar<TData>({
               aria-label={t("shared.dataTable.toolbar.removeFilter", { label: labelFor(filter.id) })}
               data-testid={`filter-chip-remove-${filter.id}`}
               onClick={() => table.setColumnFilters((previous) => previous.filter((entry) => entry.id !== filter.id))}
-              className="ml-0.5 rounded-full text-muted-foreground hover:text-foreground"
+              className="ms-0.5 rounded-full text-muted-foreground hover:text-foreground"
             >
               <X className="size-3" />
             </button>
@@ -119,7 +119,7 @@ export function DataTableToolbar<TData>({
             <SlidersHorizontal />
             {t("shared.dataTable.toolbar.filters")}
             {filters.length > 0 && (
-              <Badge className="ml-1 h-5 min-w-5 justify-center rounded-full px-1" data-testid="datatable-filter-count">
+              <Badge className="ms-1 h-5 min-w-5 justify-center rounded-full px-1" data-testid="datatable-filter-count">
                 {filters.length}
               </Badge>
             )}
