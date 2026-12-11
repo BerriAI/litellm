@@ -154,7 +154,11 @@ def test_jwt_request_during_a_jwks_refresh_is_served_the_stale_keys_without_wait
 
 
 def _expired_reply_after_idp_fails(
-    tmp_path: Path, key_path: str, failing_target: str, failure_status: int
+    tmp_path: Path,
+    key_path: str,
+    failing_target: str,
+    failure_status: int,
+    public_key_ttl: int = _PUBLIC_KEY_TTL_SECONDS,
 ) -> tuple[httpx.Response, httpx.Response, httpx.Response]:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     failing: Final = threading.Event()
@@ -163,7 +167,10 @@ def _expired_reply_after_idp_fails(
         gateway_from_environment() as base,
         wire_server(_idp_respond(private_key, failing, failing_target, failure_status)) as idp,
         owned_proxy(
-            base, tmp_path / "proxy", {"JWT_PUBLIC_KEY_URL": f"{idp.url}{key_path}"}, config=_proxy_config(tmp_path)
+            base,
+            tmp_path / "proxy",
+            {"JWT_PUBLIC_KEY_URL": f"{idp.url}{key_path}"},
+            config=_proxy_config(tmp_path, public_key_ttl),
         ) as gateway,
     ):
 
@@ -173,9 +180,7 @@ def _expired_reply_after_idp_fails(
 
         warm, fetched = models_then_fetches()
         failing.set()
-        expired, _ = eventually(
-            models_then_fetches, lambda seen: seen[1] > fetched, seconds=_PUBLIC_KEY_TTL_SECONDS * 15
-        )
+        expired, _ = eventually(models_then_fetches, lambda seen: seen[1] > fetched, seconds=public_key_ttl * 15)
         again, _ = models_then_fetches()
         return warm, expired, again
 
@@ -195,7 +200,7 @@ def test_jwks_429_after_expiry_serves_stale_keys(tmp_path: Path) -> None:
 
 
 def test_jwks_404_after_expiry_still_denies_with_401(tmp_path: Path) -> None:
-    warm, expired, again = _expired_reply_after_idp_fails(tmp_path, "/jwks", "/jwks", 404)
+    warm, expired, again = _expired_reply_after_idp_fails(tmp_path, "/jwks", "/jwks", 404, _REFRESH_WINDOW_TTL_SECONDS)
 
     assert warm.status_code == 200, warm.text
     assert (expired.status_code, again.status_code) == (401, 401), (expired.text, again.text)

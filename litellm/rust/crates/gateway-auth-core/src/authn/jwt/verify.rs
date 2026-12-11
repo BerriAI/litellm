@@ -1150,6 +1150,14 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             .collect()
     }
 
+    fn writes(host: &ScriptedHost, key: &str) -> Vec<String> {
+        let set = format!("set {key} ");
+        host.calls()
+            .into_iter()
+            .filter(|call| call.starts_with(&set))
+            .collect()
+    }
+
     /// The settings every verifying test starts from, with the JWT crypto provider installed as the bridge installs it
     /// when Python imports it.
     #[fixture]
@@ -1737,31 +1745,24 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             })
             .into())
         };
-        assert_eq!(verified.map(|_| ()), expected);
-        let refresh_marked = [
-            format!("get litellm_jwks_refreshing_{keys_key}"),
-            format!("set litellm_jwks_refreshing_{keys_key} 30"),
-        ];
+        let marker = format!("litellm_jwks_refreshing_{keys_key}");
+        let unreachable = format!("litellm_jwks_unreachable_{keys_key}");
         assert_eq!(
-            host.calls(),
-            [
-                vec![
-                    format!("get {keys_key}"),
-                    format!("get litellm_stale_{keys_key}"),
-                    format!("get litellm_stale_written_at_{keys_key}"),
-                ],
-                if served {
-                    refresh_marked.to_vec()
-                } else {
-                    Vec::new()
-                },
-                vec![
-                    format!("get litellm_jwks_unreachable_{keys_key}"),
-                    format!("fetch {JWKS}"),
-                    format!("set litellm_jwks_unreachable_{keys_key} 30"),
-                ],
-            ]
-            .concat()
+            (
+                verified.map(|_| ()),
+                fetches(&host),
+                writes(&host, &marker),
+                writes(&host, &unreachable)
+            ),
+            (
+                expected,
+                vec![format!("fetch {JWKS}")],
+                served
+                    .then(|| format!("set {marker} 30"))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                vec![format!("set {unreachable} 30")]
+            )
         );
     }
 
@@ -1788,16 +1789,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
 
         let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
 
-        assert_eq!(verified.map(|_| ()), Ok(()));
-        assert_eq!(
-            host.calls(),
-            [
-                format!("get {keys_key}"),
-                format!("get litellm_stale_{keys_key}"),
-                format!("get litellm_stale_written_at_{keys_key}"),
-                format!("get litellm_jwks_refreshing_{keys_key}"),
-            ]
-        );
+        assert_eq!((verified.map(|_| ()), fetches(&host)), (Ok(()), Vec::new()));
     }
 
     #[rstest]
@@ -1833,13 +1825,52 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     }
 
     #[rstest]
+    #[tokio::test]
+    async fn a_discovery_document_without_jwks_uri_ends_the_grace_so_the_next_request_refetches(
+        settings: JwtSettings,
+    ) {
+        let settings = JwtSettings {
+            public_key_urls: vec![DISCOVERY.to_owned()],
+            ..settings
+        };
+        let discovery_key = format!("litellm_oidc_discovery_{DISCOVERY}");
+        let host = with_cache(
+            host(&[(DISCOVERY, Some(json!({})))]),
+            &[
+                (format!("litellm_stale_{discovery_key}"), json!(JWKS)),
+                (
+                    format!("litellm_stale_written_at_{discovery_key}"),
+                    json!(NOW - 700.0),
+                ),
+            ],
+        );
+        let token = rs256(Some("k"), json!({}));
+
+        let refused = verify(&host, &token, &settings, AT).await.map(|_| ());
+        let next = verify(&host, &token, &settings, AT).await.map(|_| ());
+
+        let no_jwks_uri: Result<(), Error> = Err(VerifyDenial::Key(KeyFailure::NoJwksUri {
+            url: DISCOVERY.to_owned(),
+        })
+        .into());
+        assert_eq!(
+            (refused, next, fetches(&host)),
+            (
+                no_jwks_uri.clone(),
+                no_jwks_uri,
+                vec![format!("fetch {DISCOVERY}"), format!("fetch {DISCOVERY}")]
+            )
+        );
+    }
+
+    #[rstest]
     #[case::usable_copy_marks_the_refresh(600.0, 3600.0, Some(NOW - 700.0), false, Some(30))]
-    #[case::mark_outlives_no_cached_keys(10.0, 3600.0, Some(NOW - 700.0), false, Some(10))]
+    #[case::marker_capped_at_public_key_ttl(10.0, 3600.0, Some(NOW - 700.0), false, Some(10))]
     #[case::zero_stale_window(600.0, 0.0, Some(NOW - 700.0), true, None)]
     #[case::copy_past_its_window(600.0, 3600.0, Some(NOW - 4201.0), true, None)]
     #[case::cold_start(600.0, 3600.0, None, false, None)]
     #[tokio::test]
-    async fn a_request_no_running_refresh_covers_refreshes_inline(
+    async fn without_a_running_refresh_a_request_refreshes_inline(
         settings: JwtSettings,
         #[case] ttl: f64,
         #[case] stale_ttl: f64,
@@ -1877,14 +1908,8 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
 
         let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
 
-        let marking = format!("set {marker} ");
-        let marks: Vec<String> = host
-            .calls()
-            .into_iter()
-            .filter(|call| call.starts_with(&marking))
-            .collect();
         assert_eq!(
-            (verified.map(|_| ()), fetches(&host), marks),
+            (verified.map(|_| ()), fetches(&host), writes(&host, &marker)),
             (
                 Ok(()),
                 vec![format!("fetch {JWKS}")],
@@ -1928,14 +1953,18 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
 
         let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
 
-        assert_eq!(verified.map(|_| ()), Ok(()));
+        let unreachable = format!("litellm_jwks_unreachable_{keys_key}");
         assert_eq!(
-            host.calls()[5..8],
-            [
-                format!("get litellm_jwks_unreachable_{keys_key}"),
-                format!("fetch {JWKS}"),
-                format!("set litellm_jwks_unreachable_{keys_key} 30"),
-            ]
+            (
+                verified.map(|_| ()),
+                fetches(&host),
+                writes(&host, &unreachable)
+            ),
+            (
+                Ok(()),
+                vec![format!("fetch {JWKS}")],
+                vec![format!("set {unreachable} 30")]
+            )
         );
     }
 
