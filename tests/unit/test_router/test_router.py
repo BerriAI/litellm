@@ -9984,6 +9984,28 @@ class TestPreRoutingStrategyRegistryLifecycle:
         hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
         assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
 
+    def test_set_model_list_renames_an_adaptive_router_in_the_registry_a_caller_holds(self):
+        def model_list(router_name: str) -> list[Mapping[str, object]]:
+            return [
+                {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+                {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+                {
+                    "model_name": router_name,
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "router-1"},
+                },
+            ]
+
+        router: Final = litellm.Router(model_list=model_list("smart-router"))
+        held: Final = router.registry().plugins("adaptive")
+
+        router.set_model_list(model_list("renamed-router"))
+
+        assert list(held) == ["renamed-router"]
+
     def test_upsert_keeps_feedback_for_a_router_registered_before_a_broken_marker(self):
         import litellm as litellm_module
         from litellm.router_api import ChangeSet
