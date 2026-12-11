@@ -142,6 +142,9 @@ def _is_parent_implementation_of_logged_call(guardrail: object, method: object, 
 _guardrail_parent_call_recorded_and_returned: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_guardrail_parent_call_recorded_and_returned", default=False
 )
+_guardrail_parent_call_left_unlogged: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "litellm_guardrail_parent_call_left_unlogged", default=False
+)
 
 
 class _ParentCallError(NamedTuple):
@@ -179,6 +182,7 @@ def _parent_call_recorded_this_error_itself(error: Exception) -> bool:
 
 @contextlib.contextmanager
 def _leaving_the_logging_to_the_child_call() -> Generator[None]:
+    _guardrail_parent_call_left_unlogged.set(True)
     self_recorded_token: Final = _guardrail_self_recorded.set(False)
     start_time: Final = time.time()
     try:
@@ -194,6 +198,9 @@ def _leaving_the_logging_to_the_child_call() -> Generator[None]:
             else deeper_call._replace(recorded_by_parent=raised_after_recording or deeper_call.recorded_by_parent)
         )
         _guardrail_parent_call_errors.set((*(call for call in earlier_calls if call.error is not e), this_call))
+        raise
+    except BaseException:
+        _guardrail_self_recorded.reset(self_recorded_token)
         raise
     returned_after_recording: Final = _guardrail_self_recorded.get()
     _guardrail_self_recorded.reset(self_recorded_token)
@@ -2313,6 +2320,15 @@ def _original_inputs_for(
     return {key: copy.deepcopy(value) for key, value in request_data.items() if key in _PRE_CALL_CONTENT_KEYS}
 
 
+def _baseline_for_the_logged_response(
+    original_inputs: dict[str, object] | None,  # mutable-ok: matches _process_response(original_inputs=) signature
+    given_positionally: bool,
+) -> dict[str, object] | None:  # mutable-ok: matches _process_response(original_inputs=) signature
+    if given_positionally and not _guardrail_parent_call_left_unlogged.get():
+        return None
+    return original_inputs
+
+
 def log_guardrail_information(func):
     """
     Decorator to add standard logging guardrail information to any function
@@ -2397,6 +2413,11 @@ def log_guardrail_information(func):
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
         parent_recorded_token: Final = _guardrail_parent_call_recorded_and_returned.set(False)
         parent_errors_token: Final = _guardrail_parent_call_errors.set(())
+        parent_unlogged_token: Final = _guardrail_parent_call_left_unlogged.set(False)
+        inputs_given_positionally: Final = (
+            method_name == "apply_guardrail"
+            and cast("Mapping[str, object]", kwargs).get("inputs") is None  # cast-ok: the decorated method is untyped
+        )
         try:
             response: Final = await func(*args, **kwargs)
             self.log_parent_call_errors_the_run_did_not_end_with(None, logged_request_data, event_type)
@@ -2413,7 +2434,7 @@ def log_guardrail_information(func):
                 end_time=datetime.now().timestamp(),
                 duration=(datetime.now() - start_time).total_seconds(),
                 event_type=event_type,
-                original_inputs=original_inputs,
+                original_inputs=_baseline_for_the_logged_response(original_inputs, inputs_given_positionally),
             )
         except Exception as e:
             self.log_parent_call_errors_the_run_did_not_end_with(e, logged_request_data, event_type)
@@ -2428,6 +2449,7 @@ def log_guardrail_information(func):
                 event_type=event_type,
             )
         finally:
+            _guardrail_parent_call_left_unlogged.reset(parent_unlogged_token)
             _guardrail_parent_call_errors.reset(parent_errors_token)
             _guardrail_parent_call_recorded_and_returned.reset(parent_recorded_token)
             _guardrail_self_recorded.reset(self_recorded_token)
@@ -2465,6 +2487,11 @@ def log_guardrail_information(func):
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
         parent_recorded_token: Final = _guardrail_parent_call_recorded_and_returned.set(False)
         parent_errors_token: Final = _guardrail_parent_call_errors.set(())
+        parent_unlogged_token: Final = _guardrail_parent_call_left_unlogged.set(False)
+        inputs_given_positionally: Final = (
+            method_name == "apply_guardrail"
+            and cast("Mapping[str, object]", kwargs).get("inputs") is None  # cast-ok: the decorated method is untyped
+        )
         try:
             response: Final = func(*args, **kwargs)
             self.log_parent_call_errors_the_run_did_not_end_with(None, logged_request_data, event_type)
@@ -2479,7 +2506,7 @@ def log_guardrail_information(func):
                 request_data=request_data,
                 duration=(datetime.now() - start_time).total_seconds(),
                 event_type=event_type,
-                original_inputs=original_inputs,
+                original_inputs=_baseline_for_the_logged_response(original_inputs, inputs_given_positionally),
             )
         except Exception as e:
             self.log_parent_call_errors_the_run_did_not_end_with(e, logged_request_data, event_type)
@@ -2492,6 +2519,7 @@ def log_guardrail_information(func):
                 event_type=event_type,
             )
         finally:
+            _guardrail_parent_call_left_unlogged.reset(parent_unlogged_token)
             _guardrail_parent_call_errors.reset(parent_errors_token)
             _guardrail_parent_call_recorded_and_returned.reset(parent_recorded_token)
             _guardrail_self_recorded.reset(self_recorded_token)

@@ -2299,6 +2299,37 @@ class TestEventTypeLogging:
         assert first_failure["duration"] == pytest.approx(first_failure["end_time"] - first_failure["start_time"])
 
     @pytest.mark.asyncio
+    async def test_block_raised_after_cancelling_a_parent_that_recorded_its_own_entry_is_logged(self):
+        class ParentGuardrail(CustomGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                self.add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response="stage 1 ok", request_data=request_data, guardrail_status="success"
+                )
+                await asyncio.Event().wait()
+                return inputs
+
+        class ChildGuardrail(ParentGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                parent_call = asyncio.current_task()
+                asyncio.get_running_loop().call_soon(parent_call.cancel)
+                try:
+                    return await super().apply_guardrail(
+                        inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
+                    )
+                except asyncio.CancelledError:
+                    parent_call.uncancel()
+                    raise GuardrailRaisedException(guardrail_name="child", message="scanner timed out") from None
+
+        request_data = {"metadata": {}}
+        with pytest.raises(GuardrailRaisedException, match="scanner timed out"):
+            await ChildGuardrail(guardrail_name="child").apply_guardrail(
+                inputs={"texts": ["x"]}, request_data=request_data, input_type="request"
+            )
+
+        logged = request_data["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_status"] for entry in logged] == ["success", "guardrail_intervened"]
+
+    @pytest.mark.asyncio
     async def test_own_block_is_logged_when_the_parent_is_called_while_handling_it(self):
         class ParentGuardrail(CustomGuardrail):
             async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
