@@ -2,7 +2,7 @@ from collections.abc import Iterator
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
+import meteorjson
 import pytest
 import respx
 from fastapi import FastAPI
@@ -141,7 +141,7 @@ def test_direct_search_body_tool_name_is_denied_under_search_tool_deny_by_defaul
 
 def _json_request(body: dict[str, object]) -> MagicMock:
     request = MagicMock()
-    request.body = AsyncMock(return_value=orjson.dumps(body))
+    request.body = AsyncMock(return_value=meteorjson.dumps(body))
     return request
 
 

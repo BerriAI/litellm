@@ -11,7 +11,7 @@ from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
-import orjson
+import meteorjson
 import pytest
 import respx
 from fastapi import FastAPI, HTTPException
@@ -99,7 +99,7 @@ async def test_image_generation_prompt_rerouting(monkeypatch):
         "path": "/v1/images/generations",
         "headers": [],
     }
-    body = orjson.dumps({"prompt": "original prompt"})
+    body = meteorjson.dumps({"prompt": "original prompt"})
 
     async def receive():
         return {"type": "http.request", "body": body, "more_body": False}
@@ -311,7 +311,7 @@ async def test_a_model_the_router_cannot_serve_answers_an_openai_typed_error(mon
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
     monkeypatch.setattr("litellm.proxy.image_endpoints.endpoints.route_request", failing_route_request)
 
-    body = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
+    body = meteorjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -369,7 +369,7 @@ async def test_failure_log_carries_the_callers_litellm_call_id(
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
     monkeypatch.setattr("litellm.proxy.image_endpoints.endpoints.route_request", failing_route_request)
 
-    body = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
+    body = meteorjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -422,7 +422,7 @@ async def test_failure_before_the_provider_call_bills_the_callers_litellm_call_i
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
 
-    body = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk", "litellm_call_id": "from-the-body"})
+    body = meteorjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk", "litellm_call_id": "from-the-body"})
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}

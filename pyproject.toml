@@ -61,7 +61,7 @@ proxy = [
     "backoff>=2.2.1,<3.0",
     "pyyaml>=6.0.3,<7.0",
     "rq>=2.7.0,<3.0",
-    "orjson>=3.11.6,<4.0",
+    "meteorjson>=3.13.0,<4.0",
     # redis-py's C response parser. It arrives with redis (via rq) either way; naming
     # it here is what makes redis-py select _HiredisParser instead of the Python one.
     "hiredis>=3.0.0,<4.0",
@@ -259,6 +259,7 @@ proxy-dev = [
     "opentelemetry-instrumentation-fastapi==0.66b2",
     "azure-identity==1.25.2",
     "a2a-sdk==1.1.0",
+    "meteorjson>=3.13.0,<4.0",
 ]
 ci = [
     "psutil==7.2.2",
@@ -389,6 +390,8 @@ mlflow-skinny = "2026-10-21T03:00:00Z"
 mlflow-tracing = "2026-10-21T03:00:00Z"
 # TODO: remove after 2026-10-31, once pypdf 6.21.4 clears the 3-day window
 pypdf = "2026-10-28T17:01:00Z"
+# TODO: remove after 2026-12-13, once meteorjson 3.13.0 (replaces orjson, CVE-2026-111182) clears the 3-day window
+meteorjson = "2026-12-09T17:07:00Z"
 
 [tool.uv.sources]
 litellm-proxy-extras = { workspace = true }
