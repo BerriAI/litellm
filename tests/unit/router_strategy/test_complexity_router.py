@@ -6656,14 +6656,17 @@ class TestSemanticKeywordTierRules:
         healthy = asyncio.ensure_future(
             router.async_pre_routing_hook(model="test-model", request_kwargs={}, messages=msg)
         )
-        gate.set()
-        await healthy
-        await asyncio.sleep(0.05)
+        try:
+            gate.set()
+            await healthy
+            await asyncio.sleep(0.05)
 
-        route_utterance = "kubernetes deployment"
-        assert fake.utterance_embedding_count(route_utterance) == 1, (
-            f"expected exactly 1 route-index build, got {fake.utterance_embedding_count(route_utterance)}"
-        )
+            route_utterance = "kubernetes deployment"
+            assert fake.utterance_embedding_count(route_utterance) == 1, (
+                f"expected exactly 1 route-index build, got {fake.utterance_embedding_count(route_utterance)}"
+            )
+        finally:
+            gate.set()
 
 
 class TestSemanticConfigValidation:

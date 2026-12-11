@@ -156,8 +156,10 @@ class AutoRouter(CustomLogger):
         return routelayer
 
     def _clear_build_task_on_failure(self, build_task: "asyncio.Task[SemanticRouter]") -> None:
-        """Runs even with no caller left awaiting, so a failure never stays cached forever."""
-        if build_task is self._routelayer_build_task and not build_task.cancelled() and build_task.exception():
+        """Runs even with no caller left awaiting, so a failed or cancelled build never stays cached forever."""
+        if build_task is self._routelayer_build_task and (
+            build_task.cancelled() or build_task.exception()
+        ):
             self._routelayer_build_task = None
 
     async def _ensure_routelayer(self) -> "SemanticRouter":
