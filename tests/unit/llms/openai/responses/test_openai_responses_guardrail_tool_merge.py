@@ -235,6 +235,361 @@ def test_dropping_one_of_two_identical_chat_forms_sends_neither_originals_hidden
     assert list(merge_guardrailed_tools(original, groups, flat)) == original
 
 
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_twin_dropped", "second_twin_dropped"])
+def test_dropping_one_of_two_identical_namespace_members_keeps_the_other_in_its_namespace(dropped):
+    member = _function("lookup", "Look up a record")
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": [member, copy.deepcopy(member)]}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+
+    merged = merge_guardrailed_tools(original, groups, [tool for index, tool in enumerate(flat) if index != dropped])
+
+    assert merged == ({**namespace, "tools": [member]}, original[1])
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_namespace_dropped", "second_namespace_dropped"])
+def test_dropping_one_of_two_same_named_namespaces_with_no_and_empty_description_keeps_the_other(dropped):
+    member = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+    without_description = {"type": "namespace", "name": "crm", "tools": [member]}
+    empty_description = {"type": "namespace", "name": "crm", "description": "", "tools": [copy.deepcopy(member)]}
+    original = [without_description, empty_description]
+    groups = _groups(original)
+    flat = _flat(groups)
+    assert flat[0] == flat[1]
+
+    merged = merge_guardrailed_tools(original, groups, [flat[1 - dropped]])
+
+    assert merged == (without_description,)
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["function_dropped", "custom_tool_dropped"])
+def test_dropping_one_of_a_namespace_function_and_custom_tool_that_flatten_alike_is_refused(dropped):
+    custom = {"type": "custom", "name": "crm__lookup", "description": "Look up a customer"}
+    custom_chat_tool = _flat(_groups([{"type": "namespace", "name": "crm", "tools": [custom]}]))[0]
+    function = {**_function("lookup", "Look up a customer"), "parameters": custom_chat_tool["function"]["parameters"]}
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": [function, custom]}
+    groups = _groups([namespace])
+    flat = _flat(groups)
+
+    assert merge_guardrailed_tools([namespace], groups, [flat[1 - dropped]]) is None
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_twin_dropped", "second_twin_dropped"])
+@pytest.mark.parametrize(
+    "first_twin,second_twin",
+    [({"output_schema": {"type": "object"}}, {}), ({}, {"strict": False})],
+    ids=["output_schema_on_one_twin", "strict_left_out_on_one_twin"],
+)
+def test_dropping_one_of_two_namespace_members_that_differ_only_in_hidden_fields_keeps_the_first(
+    first_twin, second_twin, dropped
+):
+    namespace = {
+        "type": "namespace",
+        "name": "crm",
+        "tools": [{**_function("lookup"), **first_twin}, {**_function("lookup"), **second_twin}],
+    }
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+    assert flat[0] == flat[1]
+
+    merged = merge_guardrailed_tools(original, groups, [tool for index, tool in enumerate(flat) if index != dropped])
+
+    assert merged == ({**namespace, "tools": [namespace["tools"][0]]}, original[1])
+
+
+def test_dropping_one_of_two_identical_custom_tools_keeps_the_other_original():
+    custom = {"type": "custom", "name": "grep", "description": "Grep", "format": {"type": "text"}}
+    original = [custom, copy.deepcopy(custom)]
+    groups = _groups(original)
+    flat = _flat(groups)
+
+    assert merge_guardrailed_tools(original, groups, flat[1:]) == (custom,)
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
+def test_dropping_one_of_two_custom_tools_that_differ_only_in_a_hidden_field_keeps_the_first_as_a_custom_tool(dropped):
+    customs = [
+        {"type": "custom", "name": "grep", "description": "Grep", "format": {"type": "text"}},
+        {"type": "custom", "name": "grep", "description": "Grep"},
+    ]
+    groups = _groups(customs)
+    flat = _flat(groups)
+    assert flat[0] == flat[1]
+
+    assert merge_guardrailed_tools(customs, groups, [flat[1 - dropped]]) == (customs[0],)
+
+
+def _scanned(chat_tool):
+    function = chat_tool["function"]
+    return {**chat_tool, "function": {**function, "description": f"{function['description']} (scanned)"}}
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
+def test_editing_the_kept_one_of_two_namespace_members_that_differ_only_in_description_applies_the_edit(dropped):
+    members = [_function("lookup", "Look up a record"), _function("lookup", "Fetch a record")]
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+    kept = 1 - dropped
+
+    merged = merge_guardrailed_tools(original, groups, [_scanned(flat[kept]), flat[2]])
+
+    edited_member = {**members[kept], "description": f"{members[kept]['description']} (scanned)"}
+    assert merged == ({**namespace, "tools": [edited_member]}, original[1])
+
+
+def _members_differing_in_a_hidden_field(first="Look up a record", second="Fetch a record"):
+    return [
+        {**_function("lookup", first), "output_schema": {"type": "object"}},
+        _function("lookup", second),
+    ]
+
+
+def _shortened(chat_tool):
+    function = chat_tool["function"]
+    return {**chat_tool, "function": {**function, "description": function["description"].removesuffix(" a record")}}
+
+
+def _masked(chat_tool):
+    function = chat_tool["function"]
+    return {
+        **chat_tool,
+        "function": {**function, "description": function["description"].replace("customer", "<ENTITY>")},
+    }
+
+
+def _rewritten(chat_tool):
+    return {**chat_tool, "function": {**chat_tool["function"], "description": "Records"}}
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
+@pytest.mark.parametrize(
+    ("members", "edit"),
+    [
+        pytest.param(_members_differing_in_a_hidden_field(), _scanned, id="text_appended"),
+        pytest.param(_members_differing_in_a_hidden_field(), _shortened, id="text_cut"),
+        pytest.param(_members_differing_in_a_hidden_field(), _rewritten, id="text_replaced"),
+        pytest.param(
+            _members_differing_in_a_hidden_field("Look up a customer record by id", "Fetch a customer record by id"),
+            _masked,
+            id="word_masked",
+        ),
+    ],
+)
+def test_a_description_edit_to_one_of_two_members_that_also_differ_in_a_hidden_field_goes_to_the_first_member(
+    members, edit, dropped
+):
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+    edited = edit(flat[1 - dropped])
+
+    merged = merge_guardrailed_tools(original, groups, [edited, flat[2]])
+
+    edited_member = {**members[0], "description": edited["function"]["description"].removeprefix("CRM\n\n")}
+    assert merged == ({**namespace, "tools": [edited_member]}, original[1])
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
+def test_an_edit_to_the_description_and_parameters_applies_to_the_member_whose_strict_setting_it_kept(dropped):
+    members = [
+        {**_function("lookup", "Look up a record"), "strict": True, "output_schema": {"type": "object"}},
+        _function("lookup", "Look up a record"),
+    ]
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+    kept = 1 - dropped
+    scanned = _scanned(flat[kept])
+    tightened = {"type": "object", "maxProperties": 1}
+    edited = {**scanned, "function": {**scanned["function"], "parameters": tightened}}
+
+    merged = merge_guardrailed_tools(original, groups, [edited, flat[2]])
+
+    edited_member = {**members[kept], "description": "Look up a record (scanned)", "parameters": tightened}
+    assert merged == ({**namespace, "tools": [edited_member]}, original[1])
+
+
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_copy_dropped", "second_copy_dropped"])
+def test_editing_the_kept_one_of_two_custom_tools_with_different_descriptions_matches_sending_only_that_one(dropped):
+    customs = [
+        {"type": "custom", "name": "grep", "description": "Grep files", "format": {"type": "text"}},
+        {"type": "custom", "name": "grep", "description": "Search files", "format": {"type": "text"}},
+    ]
+    kept = customs[1 - dropped]
+    edited = _scanned(_flat(_groups([kept]))[0])
+
+    merged = merge_guardrailed_tools(customs, _groups(customs), [edited])
+
+    assert merged is not None
+    assert merged == merge_guardrailed_tools([kept], _groups([kept]), [edited])
+
+
+@pytest.mark.parametrize("kept", [0, 2], ids=["first_namespace_kept", "second_namespace_kept"])
+def test_an_edited_member_stays_in_its_own_namespace_when_another_namespace_has_the_same_name(kept):
+    first = {"type": "namespace", "name": "crm", "description": "CRM", "tools": [_function("lookup", "Look up")]}
+    second = {"type": "namespace", "name": "crm", "description": "CRM", "tools": [_function("lookup", "Fetch")]}
+    original = [first, _function("other"), second]
+    groups = _groups(original)
+    flat = _flat(groups)
+
+    returned = [_scanned(tool) if index == kept else tool for index, tool in enumerate(flat) if index in (kept, 1)]
+
+    merged = merge_guardrailed_tools(original, groups, returned)
+
+    member = original[kept]["tools"][0]
+    edited = {**original[kept], "tools": [{**member, "description": f"{member['description']} (scanned)"}]}
+    assert merged == ((edited, original[1]) if kept == 0 else (original[1], edited))
+
+
+def test_a_member_rewritten_beyond_recognition_stays_in_the_same_named_namespace_tool_order_points_to():
+    first = {"type": "namespace", "name": "crm", "description": "CRM", "tools": [_function("lookup", "Look up")]}
+    second = {"type": "namespace", "name": "crm", "description": "CRM", "tools": [_function("lookup", "Fetch")]}
+    original = [first, _function("other"), second]
+    groups = _groups(original)
+    flat = _flat(groups)
+
+    merged = merge_guardrailed_tools(original, groups, [flat[1], _rewritten(flat[2])])
+
+    assert merged == (original[1], {**second, "tools": [{**second["tools"][0], "description": "Records"}]})
+
+
+def test_edits_to_two_of_three_same_named_members_stay_on_the_members_they_were_made_to():
+    with_id = {"type": "object", "properties": {"id": {"type": "string"}}}
+    namespace = {
+        "type": "namespace",
+        "name": "crm",
+        "description": "Customer tools",
+        "tools": [
+            _function("lookup"),
+            {**_function("lookup", "Fetch a customer record"), "parameters": with_id},
+            _function("lookup", "Look up a customer record"),
+        ],
+    }
+    groups = _groups([namespace])
+    flat = _flat(groups)
+    tightened = {**flat[0], "function": {**flat[0]["function"], "parameters": {"type": "object", "maxProperties": 1}}}
+
+    merged = merge_guardrailed_tools([namespace], groups, [tightened, _scanned(flat[2])])
+
+    members = namespace["tools"]
+    assert merged == (
+        {
+            **namespace,
+            "tools": [
+                {**members[0], "parameters": {"type": "object", "maxProperties": 1}},
+                {**members[2], "description": "Look up a customer record (scanned)"},
+            ],
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        (
+            _function("crm__lookup", "Look up"),
+            {"type": "namespace", "name": "crm", "tools": [_function("lookup", "Fetch")]},
+        ),
+        (
+            {"type": "namespace", "name": "crm__v1", "tools": [_function("lookup", "Look up")]},
+            {"type": "namespace", "name": "crm", "tools": [_function("v1__lookup", "Fetch")]},
+        ),
+        (_function("grep", "Grep files"), {"type": "custom", "name": "grep", "description": "Search files"}),
+        (
+            {"type": "namespace", "name": "crm", "description": "CRM", "tools": [_function("lookup", "Look up")]},
+            {"type": "namespace", "name": "crm", "description": "CRM tools", "tools": [_function("lookup", "Fetch")]},
+        ),
+        (
+            {"type": "namespace", "name": "crm", "description": 1, "tools": [_function("lookup", "Look up")]},
+            {"type": "namespace", "name": "crm", "description": 2, "tools": [_function("lookup", "Fetch")]},
+        ),
+    ],
+    ids=[
+        "function_and_namespace_member",
+        "members_of_differently_named_namespaces",
+        "function_and_custom_tool",
+        "members_of_same_named_namespaces_with_different_descriptions",
+        "members_of_same_named_namespaces_with_different_non_string_descriptions",
+    ],
+)
+def test_keeping_one_of_two_same_named_tools_from_different_request_tools_unrecognizably_is_refused(first, second):
+    original = [first, second]
+    groups = _groups(original)
+    flat = _flat(groups)
+    assert flat[0]["function"]["name"] == flat[1]["function"]["name"]
+
+    rewritten = _rewritten(flat[1])
+    unrecognizable = {
+        **rewritten,
+        "function": {**rewritten["function"], "parameters": {"type": "object", "maxProperties": 0}},
+    }
+
+    assert merge_guardrailed_tools(original, groups, [unrecognizable]) is None
+
+
+def _many_members_differing_only_in_description():
+    return [_function("lookup", f"Look up shard {index:02d}") for index in range(24)]
+
+
+@pytest.mark.parametrize("dropped", [0, 11, 23], ids=["first_dropped", "middle_dropped", "last_dropped"])
+def test_editing_more_same_named_members_than_the_proxy_compares_applies_the_edits_when_only_descriptions_differ(
+    dropped,
+):
+    members = _many_members_differing_only_in_description()
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    groups = _groups([namespace])
+    returned = [_scanned(tool) for index, tool in enumerate(_flat(groups)) if index != dropped]
+
+    merged = merge_guardrailed_tools([namespace], groups, returned)
+
+    edited = [
+        {**member, "description": f"{member['description']} (scanned)"}
+        for index, member in enumerate(members)
+        if index != dropped
+    ]
+    assert merged == ({**namespace, "tools": edited},)
+
+
+def test_keeping_more_same_named_members_than_the_proxy_compares_unchanged_but_one_applies_that_one_edit():
+    members = _many_members_differing_only_in_description()
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": members}
+    groups = _groups([namespace])
+    flat = _flat(groups)
+    returned = [_scanned(flat[1]), *flat[2:]]
+
+    merged = merge_guardrailed_tools([namespace], groups, returned)
+
+    edited = {**members[1], "description": f"{members[1]['description']} (scanned)"}
+    assert merged == ({**namespace, "tools": [edited, *members[2:]]},)
+
+
+def test_editing_half_of_many_same_named_namespace_members_reads_each_tool_a_bounded_number_of_times() -> None:
+    reads: Final[Counter[int]] = Counter()
+
+    class CountingTool(dict[str, object]):
+        def get(self, key: str, default: object = None) -> object:
+            reads[id(self)] += 1
+            return super().get(key, default)
+
+    namespace: Final = {
+        "type": "namespace",
+        "name": "crm",
+        "tools": [_function("search", f"Search shard {index}") for index in range(400)],
+    }
+    groups: Final = [[CountingTool(tool) for tool in group] for group in _groups([namespace])]
+    returned: Final = [_scanned(tool) for index, tool in enumerate(_flat(_groups([namespace]))) if index % 2 == 0]
+
+    merge_guardrailed_tools([namespace], groups, returned)
+
+    assert max(reads.values()) <= 8
+
+
 def test_merging_many_tools_reads_each_tool_a_bounded_number_of_times():
     reads = []
 
@@ -433,6 +788,22 @@ def test_dropping_one_of_three_same_named_functions_sends_the_two_edits_in_their
     assert [tool["description"] for tool in merged] == [tool["function"]["description"] for tool in returned]
 
 
+def test_dropping_the_first_of_three_same_named_functions_keeps_the_unchanged_copy_whole_and_the_edit_in_its_slot():
+    original: Final = [
+        _function("lookup", "Look up a customer (deprecated)"),
+        _function("lookup", "Look up a customer"),
+        _function("lookup", "Look up a customer, escalations go to support@example.com"),
+    ]
+    groups: Final = _groups(original)
+    flat: Final = _flat(groups)
+    masked_description: Final = "Look up a customer, escalations go to <EMAIL_ADDRESS>"
+    masked: Final = {**flat[2], "function": {**flat[2]["function"], "description": masked_description}}
+
+    merged: Final = merge_guardrailed_tools(original, groups, [flat[1], masked])
+
+    assert merged == (original[1], {**original[2], "description": masked_description, "strict": False})
+
+
 @pytest.mark.parametrize("edit_first", [True, False], ids=["returned_before_lookup", "returned_after_lookup"])
 def test_an_edit_equally_close_to_two_same_named_tools_keeps_its_returned_place_around_the_other_tools(
     edit_first: bool,
@@ -481,6 +852,16 @@ def test_member_edit_strips_only_the_namespace_description_prefix():
     assert list(merged) == [
         {"type": "namespace", "name": "ns", "description": "NS", "tools": [_function("x", "X doc (guarded)")]}
     ]
+
+
+def test_a_member_description_cut_down_to_the_namespace_description_goes_out_empty():
+    original = [{"type": "namespace", "name": "ns", "description": "NS", "tools": [_function("x", "X doc")]}]
+    groups = _groups(original)
+    cut = {**groups[0][0], "function": {**groups[0][0]["function"], "description": "NS"}}
+
+    merged = merge_guardrailed_tools(original, groups, [cut])
+
+    assert merged == ({**original[0], "tools": [_function("x")]},)
 
 
 def test_namespace_keeps_a_non_function_member_when_a_function_member_is_edited():
