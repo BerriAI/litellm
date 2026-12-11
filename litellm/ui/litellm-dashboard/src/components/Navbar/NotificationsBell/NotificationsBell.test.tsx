@@ -6,6 +6,15 @@ import type { SavedAlert } from "@/components/Alerts/alertPresentation";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const updatesVisibility = vi.hoisted(() => ({ hidden: false }));
+vi.mock("@/app/(dashboard)/hooks/blogPosts/useBlogPosts", () => ({
+  useBlogPosts: () => ({ data: { posts: [], hide_updates: updatesVisibility.hidden } }),
+}));
+
+beforeEach(() => {
+  updatesVisibility.hidden = false;
+});
+
 vi.mock("@/components/ModelDeprecationAlerts/useDeprecationAlerts", () => ({
   useDeprecationAlerts: () => ({
     data: [],
@@ -317,4 +326,29 @@ describe("combined alert notifications", () => {
     expect(alerts.getByRole("link", { name: "See all" })).toHaveAttribute("href", "/ui/alerts");
     expect(alerts.queryByRole("button")).not.toBeInTheDocument();
   });
+});
+
+it("keeps operational notices but excludes hidden announcements from the unread count", async () => {
+  updatesVisibility.hidden = true;
+  const user = userEvent.setup();
+  renderWithProviders(
+    <NotificationsBellView
+      currentVersion="1.102.0"
+      latestRelease={RELEASE}
+      deprecationAlerts={[DEPRECATION]}
+      deploymentHealthLink={<a href="/health">Deployment health</a>}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: /alerts need attention/ }));
+  expect(screen.queryByRole("article", { name: /LiteLLM v/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("article", { name: "LiteLLM Auto Router" })).not.toBeInTheDocument();
+  expect(screen.queryByText("Announcements")).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: /anthropic\/claude-sonnet-4-5 retires/ })).toBeVisible();
+  expect(screen.getByRole("link", { name: "Deployment health" })).toBeVisible();
+});
+
+it("does not count hidden announcements as unread", () => {
+  updatesVisibility.hidden = true;
+  renderWithProviders(<NotificationsBellView currentVersion="1.102.0" latestRelease={RELEASE} />);
+  expect(screen.getByRole("button", { name: "Notifications" })).toBeInTheDocument();
 });

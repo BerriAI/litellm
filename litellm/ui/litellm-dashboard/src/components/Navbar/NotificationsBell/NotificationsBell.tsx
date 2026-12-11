@@ -1,5 +1,6 @@
 "use client";
 
+import { useBlogPosts } from "@/app/(dashboard)/hooks/blogPosts/useBlogPosts";
 import { useHealthReadinessDetails } from "@/app/(dashboard)/hooks/healthReadiness/useHealthReadinessDetails";
 import {
   type LatestReleaseInfo,
@@ -146,18 +147,40 @@ function useBellAnnouncements(
   currentVersion: NotificationsBellViewProps["currentVersion"],
   latestRelease: NotificationsBellViewProps["latestRelease"],
 ) {
+  const { data: blogPosts } = useBlogPosts();
+  const hideUpdates = blogPosts?.hide_updates === true;
   const upgrade = upgradeAnnouncement(currentVersion, latestRelease);
-  const announcements = upgrade ? [upgrade, autoRouterAnnouncement()] : [autoRouterAnnouncement()];
+  const availableAnnouncements = upgrade ? [upgrade, autoRouterAnnouncement()] : [autoRouterAnnouncement()];
+  const announcements = hideUpdates ? [] : availableAnnouncements;
   const wrapped = useWrappedAnnouncement();
   const readKeys = announcements.map(({ readKey }) => readKey);
   const unreadCount = useUnreadAnnouncementCount(wrapped ? [...readKeys, wrapped.readKey] : readKeys);
-  return { announcements, wrapped, unreadCount };
+  const titleKey = hideUpdates
+    ? ("shell.notifications.bell.trigger" as const)
+    : ("shell.notifications.bell.title" as const);
+  const hasAnnouncements = announcements.length > 0 || wrapped !== null;
+  return { announcements, wrapped, unreadCount, titleKey, hasAnnouncements };
 }
 
-function BellAnnouncements({ announcements, wrapped }: Omit<ReturnType<typeof useBellAnnouncements>, "unreadCount">) {
+function BellAnnouncements({
+  announcements,
+  wrapped,
+  hasAnnouncements,
+  withHeading,
+}: Pick<ReturnType<typeof useBellAnnouncements>, "announcements" | "wrapped" | "hasAnnouncements"> & {
+  withHeading: boolean;
+}) {
   const { t } = useTranslation();
   return (
     <>
+      {withHeading && hasAnnouncements && (
+        <>
+          <Separator />
+          <p className="text-xs font-medium text-muted-foreground">
+            {t("shell.notifications.bell.announcementsHeading")}
+          </p>
+        </>
+      )}
       {wrapped && <WrappedAnnouncementItem announcement={wrapped} />}
       {announcements.map((announcement, index) => (
         <Fragment key={announcement.readKey}>
@@ -189,7 +212,10 @@ export const NotificationsBellView: React.FC<NotificationsBellViewProps> = ({
   deprecationError,
 }) => {
   const { t } = useTranslation();
-  const { announcements, wrapped, unreadCount } = useBellAnnouncements(currentVersion, latestRelease);
+  const { announcements, wrapped, unreadCount, titleKey, hasAnnouncements } = useBellAnnouncements(
+    currentVersion,
+    latestRelease,
+  );
 
   const items: AlertItem[] = [
     ...(deprecationAlerts ?? []).map((alert): AlertItem => ({ source: "deprecation", alert })),
@@ -248,51 +274,47 @@ export const NotificationsBellView: React.FC<NotificationsBellViewProps> = ({
         aria-label={t("shell.notifications.bell.trigger")}
         className="w-96 max-w-[calc(100vw-1rem)] gap-0 overflow-hidden p-0"
       >
-        <PopoverTitle className="border-b border-border px-4 py-3 text-sm font-semibold">
-          {t("shell.notifications.bell.title")}
-        </PopoverTitle>
+        <PopoverTitle className="border-b border-border px-4 py-3 text-sm font-semibold">{t(titleKey)}</PopoverTitle>
         <div className="max-h-[min(32rem,calc(100dvh-10rem))] overflow-y-auto">
-          <div className="space-y-4 p-4">
-            {showAlerts && (
-              <section aria-label={t("alerts.unified.title")}>
-                <div className="flex items-center justify-between gap-3">
-                  <h3 className="text-sm font-semibold">{t("alerts.unified.title")}</h3>
-                  <a className="text-xs text-primary hover:underline" href={uiHref("alerts")}>
-                    {t("shell.notifications.bell.seeAll")}
-                  </a>
-                </div>
-                <ul className="mt-2 divide-y divide-border">
-                  {openAlerts.map((alert) => (
-                    <li key={alert.id}>
-                      <a href={alert.href} className="-mx-2 block rounded-md px-2 py-3 hover:bg-accent">
-                        <p className="line-clamp-2 break-words text-sm font-medium">{alert.title}</p>
-                        <p className="mt-1 line-clamp-1 text-xs text-muted-foreground">{alert.description}</p>
-                      </a>
-                    </li>
-                  ))}
-                </ul>
-                {deprecationError && (
-                  <p className="mt-2 text-xs text-muted-foreground">{t("alerts.unified.deprecationsError")}</p>
-                )}
-                {performanceError && (
-                  <p className="mt-2 text-xs text-muted-foreground">{t("alerts.unified.performanceError")}</p>
-                )}
-                {!hasAlerts && !hasError && (
-                  <p className="mt-2 text-xs text-muted-foreground">{t("shell.notifications.bell.noOpenAlerts")}</p>
-                )}
-              </section>
-            )}
-            {showAlerts && (
-              <>
-                <Separator />
-                <p className="text-xs font-medium text-muted-foreground">
-                  {t("shell.notifications.bell.announcementsHeading")}
-                </p>
-              </>
-            )}
-
-            <BellAnnouncements announcements={announcements} wrapped={wrapped} />
-          </div>
+          {(showAlerts || hasAnnouncements) && (
+            <div className="space-y-4 p-4">
+              {showAlerts && (
+                <section aria-label={t("alerts.unified.title")}>
+                  <div className="flex items-center justify-between gap-3">
+                    <h3 className="text-sm font-semibold">{t("alerts.unified.title")}</h3>
+                    <a className="text-xs text-primary hover:underline" href={uiHref("alerts")}>
+                      {t("shell.notifications.bell.seeAll")}
+                    </a>
+                  </div>
+                  <ul className="mt-2 divide-y divide-border">
+                    {openAlerts.map((alert) => (
+                      <li key={alert.id}>
+                        <a href={alert.href} className="-mx-2 block rounded-md px-2 py-3 hover:bg-accent">
+                          <p className="line-clamp-2 break-words text-sm font-medium">{alert.title}</p>
+                          <p className="mt-1 line-clamp-1 text-xs text-muted-foreground">{alert.description}</p>
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                  {deprecationError && (
+                    <p className="mt-2 text-xs text-muted-foreground">{t("alerts.unified.deprecationsError")}</p>
+                  )}
+                  {performanceError && (
+                    <p className="mt-2 text-xs text-muted-foreground">{t("alerts.unified.performanceError")}</p>
+                  )}
+                  {!hasAlerts && !hasError && (
+                    <p className="mt-2 text-xs text-muted-foreground">{t("shell.notifications.bell.noOpenAlerts")}</p>
+                  )}
+                </section>
+              )}
+              <BellAnnouncements
+                announcements={announcements}
+                wrapped={wrapped}
+                hasAnnouncements={hasAnnouncements}
+                withHeading={showAlerts}
+              />
+            </div>
+          )}
           <DashboardResources>{deploymentHealthLink}</DashboardResources>
         </div>
       </PopoverContent>
