@@ -278,7 +278,10 @@ def _uisettings_table(saved: dict[str, bool]) -> SimpleNamespace:
 
 
 @pytest.mark.asyncio
-async def test_disabling_on_another_worker_stops_the_fetch_before_its_cache_catches_up() -> None:
+@pytest.mark.parametrize("expired_posts", [None, SAMPLE_POSTS])
+async def test_disabling_on_another_worker_stops_the_fetch_before_its_cache_catches_up(
+    expired_posts: tuple[BlogPost, ...] | None,
+) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY
 
@@ -286,7 +289,8 @@ async def test_disabling_on_another_worker_stops_the_fetch_before_its_cache_catc
     primary: Final = _uisettings_table({"disable_blog_posts": True})
     prisma: Final = SimpleNamespace(writer_db=primary, db=_uisettings_table({"disable_blog_posts": True}))
     await proxy_server.ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value={})
-    GetBlogPosts._cached_posts = None
+    GetBlogPosts._cached_posts = expired_posts
+    GetBlogPosts._last_fetch_time = 0.0
     try:
         with (
             patch.dict(proxy_server.general_settings, {}, clear=True),
@@ -298,7 +302,27 @@ async def test_disabling_on_another_worker_stops_the_fetch_before_its_cache_catc
         assert fetcher.await_count == 0
         assert first.posts == second.posts == ()
         assert primary.litellm_uisettings.find_unique.await_count == 1
-        assert GetBlogPosts._cached_posts is None
+        assert GetBlogPosts._cached_posts == expired_posts
     finally:
         await proxy_server.ui_settings_cache.async_delete_cache(key=UI_SETTINGS_CACHE_KEY)
+        GetBlogPosts._cached_posts = None
+
+
+@pytest.mark.asyncio
+async def test_local_blog_posts_mode_skips_the_primary_recheck(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_LOCAL_BLOG_POSTS", "true")
+    primary: Final = _uisettings_table({"disable_blog_posts": True})
+    prisma: Final = SimpleNamespace(writer_db=primary, db=_uisettings_table({}))
+    GetBlogPosts._cached_posts = None
+    try:
+        with (
+            patch.dict(proxy_server.general_settings, {}, clear=True),
+            patch.object(proxy_server, "prisma_client", prisma),
+        ):
+            response: Final = await get_litellm_blog_posts()
+        assert response.posts == GetBlogPosts.load_local_blog_posts()
+        primary.litellm_uisettings.find_unique.assert_not_awaited()
+    finally:
         GetBlogPosts._cached_posts = None

@@ -164,6 +164,13 @@ class GetBlogPosts:
         return posts
 
     @classmethod
+    def refresh_due(cls) -> bool:
+        """Whether the next aget_blog_posts call would fetch the feed."""
+        if is_offline_mode() or os.getenv("LITELLM_LOCAL_BLOG_POSTS", "").lower() == "true":
+            return False
+        return cls._cached_posts is None or (time.time() - cls._last_fetch_time) >= BLOG_POSTS_TTL_SECONDS
+
+    @classmethod
     async def aget_blog_posts(cls, url: str, fetch: Callable[[str], Awaitable[bytes]]) -> tuple[BlogPost, ...]:
         if is_offline_mode() or os.getenv("LITELLM_LOCAL_BLOG_POSTS", "").lower() == "true":
             return cls.load_local_blog_posts()

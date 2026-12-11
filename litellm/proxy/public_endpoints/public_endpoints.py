@@ -565,12 +565,12 @@ async def get_litellm_blog_posts() -> BlogPostsResponse:
     try:
         if await blog_posts_disabled():
             return BlogPostsResponse(posts=())
+        if GetBlogPosts.refresh_due() and await blog_posts_disabled(from_primary=True):
+            forget_cached_ui_settings()
+            return BlogPostsResponse(posts=())
         return BlogPostsResponse(
-            posts=await GetBlogPosts.aget_blog_posts(url=litellm.blog_posts_url, fetch=_fetch_feed_unless_disabled)
+            posts=await GetBlogPosts.aget_blog_posts(url=litellm.blog_posts_url, fetch=_fetch_remote_bytes)
         )
-    except BlogPostsDisabledError:
-        await forget_cached_ui_settings()
-        return BlogPostsResponse(posts=())
     except Exception as e:
         verbose_logger.warning("LiteLLM: get_litellm_blog_posts endpoint fallback triggered: %s", str(e))
         return BlogPostsResponse(posts=GetBlogPosts.load_local_blog_posts())
@@ -585,18 +585,6 @@ def _load_bundled_autorouter_presets() -> Mapping[str, AutoRouterPresetRecord]:
             files("litellm.proxy.public_endpoints").joinpath("autorouter_presets.json").read_text(encoding="utf-8")
         )
     )
-
-
-class BlogPostsDisabledError(Exception):
-    pass
-
-
-async def _fetch_feed_unless_disabled(url: str) -> bytes:
-    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import blog_posts_disabled
-
-    if await blog_posts_disabled(from_primary=True):
-        raise BlogPostsDisabledError("disable_blog_posts is on")
-    return await _fetch_remote_bytes(url)
 
 
 async def _fetch_remote_bytes(url: str) -> bytes:
