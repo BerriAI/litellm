@@ -1212,6 +1212,27 @@ def test_caller_supplied_stamp_never_skips_the_scrub(monkeypatch):
     assert counting.calls == 1
 
 
+def test_redaction_marker_is_not_a_record_attribute(monkeypatch):
+    """Handlers outside litellm export extra record attributes as log data, so the
+    already-scrubbed marker must not live on the record, and a caller-supplied
+    attribute of the same name must not survive the filter either. The second
+    pass must still skip the rescan."""
+    counting = _CountingPattern(secret_redaction._SECRET_RE)
+    monkeypatch.setenv("LITELLM_RUST", "0")
+    monkeypatch.setattr(secret_redaction, "_SECRET_RE", counting)
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    record = _make_record(logging.DEBUG, "receiving data: %s", (_REQUEST_DUMP,))
+    record.litellm_redacted = True
+
+    assert SecretRedactionFilter().filter(record) is True
+    assert "litellm_redacted" not in record.__dict__
+    assert counting.calls == 2
+
+    assert SecretRedactionFilter().filter(record) is True
+    assert "litellm_redacted" not in record.__dict__
+    assert counting.calls == 2
+
+
 def test_stack_info_is_scrubbed_before_the_plain_formatter(monkeypatch):
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
     record = _make_record(logging.INFO, "call failed")

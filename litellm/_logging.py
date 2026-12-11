@@ -12,6 +12,7 @@ import re
 import sys
 import threading
 import traceback
+import weakref
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from datetime import datetime
 from logging import Formatter
@@ -101,7 +102,7 @@ _redact_string = redact_string
 
 
 _REDACTED_RECORD_ATTR: Final = "litellm_redacted"
-_REDACTED_STAMP: Final = object()
+_REDACTED_RECORDS: Final[weakref.WeakSet[logging.LogRecord]] = weakref.WeakSet()
 _CALLER_ERROR_RECORD_ATTR: Final = "litellm_caller_error"
 CALLER_ERROR_LOG_EXTRA: Final = MappingProxyType({_CALLER_ERROR_RECORD_ATTR: True})
 _DECODED_LOG_PAYLOAD: Final = TypeAdapter(object)
@@ -109,7 +110,7 @@ _UNREDACTED_SCALAR_TYPES: Final = (bool, int, float, type(None))
 
 
 def _is_redacted(record: logging.LogRecord) -> bool:
-    return getattr(record, _REDACTED_RECORD_ATTR, None) is _REDACTED_STAMP
+    return record in _REDACTED_RECORDS
 
 
 def _record_attributes(record: logging.LogRecord) -> Mapping[str, object]:
@@ -589,7 +590,8 @@ def _process_record(record: logging.LogRecord, *, base64_limit: int, text_limit:
     )
     if raw_color_changed and getattr(record, "color_message", None) == substituted_color:
         setattr(record, "color_message", "REDACTED")
-    setattr(record, _REDACTED_RECORD_ATTR, _REDACTED_STAMP)
+    _REDACTED_RECORDS.add(record)
+    record.__dict__.pop(_REDACTED_RECORD_ATTR, None)
     return True
 
 
