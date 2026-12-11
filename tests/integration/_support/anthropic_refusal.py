@@ -503,7 +503,6 @@ def sink_config(
     shared: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
     settings: Final = {
         **JSON_OBJECT.validate_python(shared["litellm_settings"]),
-        "cache": False,
         "callbacks": [*sinks, *extra_callbacks],
         "DEFAULT_FLUSH_INTERVAL_SECONDS": 1,
     }
