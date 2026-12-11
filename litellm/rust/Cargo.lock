@@ -4047,6 +4047,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-callbacks-v3"
+version = "0.1.0"
+dependencies = [
+ "rstest",
+ "serde",
+ "serde_json",
+ "strum",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "litellm-circuit-breaker"
 version = "0.1.0"
 dependencies = [

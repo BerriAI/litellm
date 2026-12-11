@@ -37,6 +37,7 @@ litellm-host = { path = "crates/host" }
 litellm-host-http = { path = "crates/host-http" }
 litellm-host-rust = { path = "crates/host-rust" }
 litellm-callbacks = { path = "crates/callbacks" }
+litellm-callbacks-v3 = { path = "crates/callbacks-v3" }
 litellm-callbacks-legacy-python = { path = "crates/callbacks-legacy-python" }
 litellm-callbacks-parallel-request-limiter = { path = "crates/callbacks-parallel-request-limiter" }
 litellm-callbacks-python = { path = "crates/callbacks-python" }

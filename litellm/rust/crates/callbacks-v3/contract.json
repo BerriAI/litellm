@@ -1,0 +1,164 @@
+{
+  "surfaces": [
+    {"name": "request.messages", "writable": true},
+    {"name": "request.params", "writable": true},
+    {"name": "request.headers", "writable": true},
+    {"name": "route", "writable": true},
+    {"name": "provider.request", "writable": true},
+    {"name": "provider.response", "writable": false},
+    {"name": "response.body", "writable": true},
+    {"name": "response.headers", "writable": true},
+    {"name": "metadata", "writable": true}
+  ],
+  "records": [
+    {"name": "model", "writable_in": []},
+    {"name": "key_identity", "writable_in": []},
+    {"name": "key_limits", "writable_in": []},
+    {"name": "outcome", "writable_in": []},
+    {"name": "usage", "writable_in": []},
+    {"name": "cost", "writable_in": []},
+    {"name": "attempt_timing", "writable_in": []},
+    {"name": "log_id", "writable_in": []},
+    {"name": "error", "writable_in": ["post_call", "post_deployment_call"]}
+  ],
+  "hooks": [
+    {
+      "name": "pre_call",
+      "request_path": true,
+      "writes": ["metadata", "request.headers", "request.messages", "request.params", "route"],
+      "hook_value": null,
+      "outcomes": ["abort", "reroute", "respond"],
+      "v2": ["pre_call"]
+    },
+    {
+      "name": "pre_route",
+      "request_path": true,
+      "writes": ["request.messages", "route"],
+      "hook_value": null,
+      "outcomes": ["abort", "respond"],
+      "v2": ["pre_route"]
+    },
+    {
+      "name": "filter_deployments",
+      "request_path": true,
+      "writes": ["route"],
+      "hook_value": null,
+      "outcomes": ["abort"],
+      "v2": ["filter_deployments"]
+    },
+    {
+      "name": "prompt_resolve",
+      "request_path": true,
+      "writes": ["request.messages", "request.params", "route"],
+      "hook_value": null,
+      "outcomes": ["abort", "respond"],
+      "v2": ["prompt_resolve"]
+    },
+    {
+      "name": "pre_deployment_call",
+      "request_path": true,
+      "writes": ["provider.request", "request.headers"],
+      "hook_value": null,
+      "outcomes": ["abort", "respond"],
+      "v2": ["pre_deployment_call"]
+    },
+    {
+      "name": "during_call",
+      "request_path": true,
+      "writes": [],
+      "hook_value": null,
+      "outcomes": ["abort", "respond"],
+      "v2": ["during_call"]
+    },
+    {
+      "name": "post_deployment_call",
+      "request_path": true,
+      "writes": ["error", "response.body"],
+      "hook_value": {"name": "deployment_result", "writable": false},
+      "outcomes": ["abort", "respond"],
+      "v2": ["post_deployment_failure", "post_deployment_success"]
+    },
+    {
+      "name": "post_call",
+      "request_path": true,
+      "writes": ["error", "metadata", "response.body"],
+      "hook_value": {"name": "call_result", "writable": false},
+      "outcomes": ["abort", "respond"],
+      "v2": ["post_call_failure", "post_call_success"]
+    },
+    {
+      "name": "stream_chunk",
+      "request_path": true,
+      "writes": [],
+      "hook_value": {"name": "stream_chunk", "writable": true},
+      "outcomes": ["abort"],
+      "v2": ["stream_chunk"]
+    },
+    {
+      "name": "response_headers",
+      "request_path": true,
+      "writes": ["response.headers"],
+      "hook_value": null,
+      "outcomes": [],
+      "v2": ["response_headers"]
+    },
+    {
+      "name": "log_prepare",
+      "request_path": false,
+      "writes": [],
+      "hook_value": {"name": "log_payload", "writable": true},
+      "outcomes": [],
+      "v2": ["log_prepare"]
+    },
+    {
+      "name": "lifecycle_event",
+      "request_path": false,
+      "writes": [],
+      "hook_value": {"name": "event", "writable": false},
+      "outcomes": [],
+      "v2": [
+        "attempt_ended",
+        "audit_event",
+        "call_ended",
+        "provider_request_sent",
+        "provider_response_received",
+        "router_event"
+      ]
+    },
+    {
+      "name": "list_models",
+      "request_path": true,
+      "writes": [],
+      "hook_value": {"name": "model_list", "writable": true},
+      "outcomes": ["abort"],
+      "v2": ["list_models"]
+    },
+    {
+      "name": "mcp_tool_result",
+      "request_path": true,
+      "writes": [],
+      "hook_value": {"name": "tool_result", "writable": true},
+      "outcomes": ["abort", "respond"],
+      "v2": ["mcp_tool_result"]
+    }
+  ],
+  "lifecycle_kinds": [
+    "attempt_ended",
+    "audit_event",
+    "call_ended",
+    "provider_request_sent",
+    "provider_response_received",
+    "router_event"
+  ],
+  "outcomes": ["abort", "reroute", "respond"],
+  "capability_kinds": [
+    {"name": "counters", "namespaced": true},
+    {"name": "kv", "namespaced": true},
+    {"name": "lookup", "namespaced": false},
+    {"name": "sink", "namespaced": false},
+    {"name": "http", "namespaced": false},
+    {"name": "secrets", "namespaced": false}
+  ],
+  "fail_policies": ["fail_closed", "fail_open"],
+  "activations": ["default_on", "opt_in", "required"]
+}
