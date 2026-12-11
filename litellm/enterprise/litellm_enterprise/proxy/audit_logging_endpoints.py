@@ -41,10 +41,9 @@ def _require_audit_log_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
 
 
 def _stored_value(value: object) -> object:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not value.lstrip().startswith(("{", "[")):
         return value
-    decoded: Final = masked_audit_log_value(value)
-    return decoded if isinstance(decoded, (dict, list)) else value
+    return masked_audit_log_value(value)
 
 
 def _audit_log_response(audit_log: "prisma_models.LiteLLM_AuditLog") -> AuditLogResponse:
