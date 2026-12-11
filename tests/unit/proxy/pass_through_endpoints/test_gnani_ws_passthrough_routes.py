@@ -12,6 +12,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 
 import litellm
 from litellm.constants import WEBSOCKET_CLOSE_REASON_MAX_BYTES
@@ -381,6 +384,29 @@ async def test_gnani_tts_stops_picking_a_deployment_whose_upstream_never_connect
 
     assert {_only_call(relay).custom_headers["X-API-Key-ID"] for relay in relays} == {"gnani-working-key"}
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("connect_failure", "still_served"),
+    [
+        pytest.param(InvalidStatus(Response(401, "Unauthorized", Headers())), False, id="gnani_rejects_the_key"),
+        pytest.param(ConnectionRefusedError(111, "Connect call failed"), True, id="upstream_unreachable"),
+    ],
+)
+async def test_gnani_tts_cools_a_lone_deployment_on_a_failed_connect_as_rest_speech_does(
+    connect_failure: Exception, still_served: bool
+):
+    llm_router: Final = _router(_gnani_deployment())
+    call: Final = _only_call((await _serve(f"model={ALIAS}", llm_router))[1])
+    assert call.on_upstream_connect_failure is not None
+    call.on_upstream_connect_failure(connect_failure)
+
+    websocket, relay = await _serve(f"model={ALIAS}", llm_router)
+
+    assert (len(relay.calls), websocket.closed) == (
+        (1, None) if still_served else (0, (1008, f"No deployment is available for model '{ALIAS}'"))
+    )
 
 def _team_deployment() -> Mapping[str, object]:
     return {

@@ -103,6 +103,7 @@ from litellm.llms.deepgram.common_utils import (
 from litellm.llms.gnani.common_utils import GNANI_API_KEY_HEADER
 from litellm.llms.gnani.text_to_speech.websocket import (
     GnaniSpeechMeter,
+    gnani_tts_connect_failure,
     gnani_tts_websocket_target,
     logs_gnani_tts_frame,
     pin_tts_frame_model,
@@ -4692,11 +4693,7 @@ def _hold_failed_connect_against_deployment(
 ) -> None:
     _ = llm_router.deployment_callback_on_failure(
         {
-            "exception": litellm.ServiceUnavailableError(
-                message=f"Gnani TTS WebSocket did not connect: {error}",
-                llm_provider=LlmProviders.GNANI.value,
-                model=provider_model,
-            ),
+            "exception": gnani_tts_connect_failure(provider_model, error),
             "litellm_params": {
                 **(as_str_mapping(deployment.get("litellm_params")) or {}),
                 "model_info": deployment.get("model_info"),
