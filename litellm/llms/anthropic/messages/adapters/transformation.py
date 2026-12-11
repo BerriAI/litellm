@@ -540,9 +540,16 @@ _CLAUDE_OVER_REASONING_EFFORT_PROVIDERS: Final = frozenset({LlmProviders.KYMA.va
 
 
 class LiteLLMAnthropicMessagesAdapter:
-    def __init__(self, *, keep_cache_control: bool = False, keep_tool_errors: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        keep_cache_control: bool = False,
+        keep_tool_errors: bool = False,
+        keep_tool_reference_names: bool = False,
+    ) -> None:
         self.keep_cache_control: Final = keep_cache_control
         self.keep_tool_errors: Final = keep_tool_errors
+        self.keep_tool_reference_names: Final = keep_tool_reference_names
 
     ### FOR [BETA] `/v1/messages` endpoint support
 
@@ -1727,7 +1734,10 @@ class LiteLLMAnthropicMessagesAdapter:
             case "image" | "document":
                 return self._source_image_url_part(block.get("source"))
             case "tool_reference" if isinstance(tool_name := block.get("tool_name"), str):
-                return ChatCompletionToolReferenceObject(type="tool_reference", tool_name=truncate_tool_name(tool_name))
+                return ChatCompletionToolReferenceObject(
+                    type="tool_reference",
+                    tool_name=tool_name if self.keep_tool_reference_names else truncate_tool_name(tool_name),
+                )
             case _:
                 return None
 

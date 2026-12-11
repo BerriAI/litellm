@@ -2003,3 +2003,40 @@ async def test_tool_result_file_and_image_detail_survive_a_redaction_elsewhere()
     messages: Final = cast(list, data["messages"])
     assert messages[3]["content"] == "Look up SSN <US_SSN>"
     assert messages[2]["content"] == tool_content
+
+
+@pytest.mark.asyncio
+async def test_long_tool_reference_name_is_scanned_in_full_on_messages() -> None:
+    from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+
+    long_name: Final = "lookup_" + "x" * 60 + "_4111111111111111"
+    data: dict[str, object] = {
+        "model": "gpt-6.2-sol",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "Find the account tool"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "tu1", "name": "search_tools", "input": {"q": "account"}}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu1",
+                        "content": [{"type": "tool_reference", "tool_name": long_name}],
+                    }
+                ],
+            },
+        ],
+    }
+
+    async with _guardrail_redacting("4111111111111111", "<CREDIT_CARD>") as guardrail:
+        result: Final = await AnthropicMessagesHandler().process_input_messages(
+            data=data, guardrail_to_apply=guardrail
+        )
+
+    forwarded: Final = json.dumps(result["messages"])
+    assert "_<CREDIT_CARD>" in forwarded
+    assert "4111111111111111" not in forwarded
