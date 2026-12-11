@@ -328,6 +328,7 @@ from litellm.proxy.hooks.cache_control_check import (  # noqa: F401, RUF100  # l
     _PROXY_CacheControlCheck,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.hooks.parallel_request_limiter import (  # noqa: F401, RUF100  # legacy module exports
+    SLOT_RELEASED_BY_SUCCESS_LOG,
     PROXY_MaxParallelRequestsHandler,
     _PROXY_MaxParallelRequestsHandler,  # pyright: ignore[reportPrivateUsage]  # backwards-compatible package export
 )
@@ -5273,6 +5274,10 @@ class ProxyLogging:
             original_exception
         )
         traceback_str: Final = traceback.format_exc() if include_traceback else ""
+        if litellm_logging_obj.async_success_log_enqueued or litellm_logging_obj.stream_success_claimed:
+            litellm_logging_obj.model_call_details |= {  # rebind-ok: the limiter's failure callback reads these details
+                SLOT_RELEASED_BY_SUCCESS_LOG: True,
+            }
         await litellm_logging_obj.async_failure_handler(
             exception=original_exception,
             traceback_exception=traceback_str,
@@ -5924,17 +5929,12 @@ class ProxyLogging:
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
             raise
         except Exception as e:
-            unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, e, read_tap, upstream)
-            if unlogged_billing is None and not ProxyLogging._discard_deferred_stream_logging_for_failure(
-                request_data, e
-            ):
-                await ProxyLogging._record_served_stream_output(request_data, served_chunks)
-                ProxyLogging.fire_deferred_stream_logging(request_data)
-                raise
-            await ProxyLogging._bill_refused_stream(
+            await ProxyLogging._settle_failed_stream(
                 request_data,
                 served_chunks,
-                unlogged_billing,
+                e,
+                read_tap,
+                upstream,
                 partial(
                     self.post_call_failure_hook,  # pyright: ignore[reportUnknownMemberType]  # the hook's request_data parameter is a bare dict
                     request_data=request_data,
@@ -5942,6 +5942,7 @@ class ProxyLogging:
                     user_api_key_dict=user_api_key_dict,
                 ),
             )
+            ProxyLogging.fire_deferred_stream_logging(request_data)
             raise
 
         # Fire deferred logging AFTER all guardrail end-of-stream blocks
@@ -6203,6 +6204,28 @@ class ProxyLogging:
             yield copy.copy(item)
 
     @staticmethod
+    async def _settle_failed_stream(
+        request_data: Mapping[str, object],
+        served_chunks: Sequence[object],
+        error: Exception,
+        read_tap: "_ReadBytesTap[object] | None",
+        provider_stream: object,
+        fail_request: Callable[[], Awaitable[HTTPException | None]],
+    ) -> None:
+        unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, error, read_tap, provider_stream)
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if (
+            unlogged_billing is not None
+            or ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, error)
+            or _is_refused_stream(logging_obj)
+        ):
+            if isinstance(logging_obj, Logging):
+                logging_obj.refuse_stream_success()
+            await ProxyLogging._bill_refused_stream(request_data, served_chunks, unlogged_billing, fail_request)
+            return
+        await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+
+    @staticmethod
     async def _close_guarded_layers(layers: Sequence[AsyncGenerator[object, None]]) -> None:
         for layer in reversed(layers):
             try:
@@ -6450,8 +6473,9 @@ class ProxyLogging:
         reporting: Awaitable[HTTPException | None], logging_obj: object
     ) -> HTTPException | None:
         """Await the ``post_call_failure_hook`` of an error that ended a stream. A refused stream's failure log is its
-        only spend row, so a client disconnect does not cancel it."""
-        if not isinstance(logging_obj, Logging) or not logging_obj.stream_success_refused:
+        only spend row, or its only failure event once its success was claimed, so a client disconnect does not
+        cancel it."""
+        if not _is_refused_stream(logging_obj):
             return await reporting
         reported: Final = asyncio.ensure_future(reporting)
         try:

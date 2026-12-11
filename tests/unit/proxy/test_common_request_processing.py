@@ -13521,6 +13521,46 @@ class TestStreamingClientDisconnectBilling:
         proxy_logging_obj.arelease_max_parallel_requests_on_disconnect.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("refused", [True, False], ids=["refused", "not_refused"])
+    async def test_a_refused_stream_frees_its_slot_when_the_client_leaves_during_its_success_log(
+        self, refused: bool
+    ) -> None:
+        import types
+
+        class _StreamWhoseSuccessWasHandedToLogging:
+            def outlive_consumer_until_settled(self) -> None:
+                return None
+
+            async def settle_after_consumer_left(self, *, drain: bool) -> bool:
+                return drain
+
+        logging_obj: Final = LiteLLMLoggingObj(
+            model="gpt-5.4-mini",
+            messages=[{"role": "user", "content": "test"}],
+            stream=True,
+            call_type="aresponses",
+            start_time=None,
+            litellm_call_id="refused-stream-slot",
+            function_id="refused-stream-slot",
+        )
+        assert logging_obj.claim_stream_success() is True
+        if refused:
+            logging_obj.refuse_stream_success()
+        proxy_logging_obj: Final = types.SimpleNamespace(arelease_max_parallel_requests_on_disconnect=AsyncMock())
+
+        await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": logging_obj},
+            response=_StreamWhoseSuccessWasHandedToLogging(),
+            stream_completed=False,
+            client_disconnected=True,
+            user_api_key_dict=MagicMock(),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+        assert proxy_logging_obj.arelease_max_parallel_requests_on_disconnect.await_count == (1 if refused else 0)
+
+    @pytest.mark.asyncio
     async def test_disconnect_without_billable_chunks_releases_slot(self):
         """
         When there is nothing to bill (no chunks streamed), no success event

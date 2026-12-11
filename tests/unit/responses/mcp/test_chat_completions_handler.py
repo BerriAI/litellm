@@ -6,7 +6,7 @@ import sys
 import threading
 import types
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 from httpx import Response
 from mcp.types import CallToolResult, TextContent
 from mcp.types import Tool as MCPTool
@@ -23,9 +24,11 @@ from starlette.responses import StreamingResponse
 from starlette.types import Message
 
 import litellm
+from litellm.exceptions import BlockedPiiEntityError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.responses.mcp import chat_completions_handler
 from litellm.responses.mcp.chat_completions_handler import (
@@ -1637,12 +1640,14 @@ def _serve_chat_rounds(
     respx_mock.post("https://mcp-chat-rounds.example.com/v1/chat/completions").mock(side_effect=list(rounds))
 
 
-def _chat_rounds_logging_obj(recorder: _ChatRoundRecorder, call_id: str, stream: bool) -> Logging:
+def _chat_rounds_logging_obj(
+    recorder: _ChatRoundRecorder, call_id: str, stream: bool, call_type: str = "acompletion"
+) -> Logging:
     return Logging(
         model="openai/gpt-5.6",
         messages=[{"role": "user", "content": "Call echo with PING"}],
         stream=stream,
-        call_type="acompletion",
+        call_type=call_type,
         start_time=datetime(2026, 1, 1),
         litellm_call_id=call_id,
         function_id=call_id,
@@ -2765,6 +2770,107 @@ def test_stream_auto_execute_read_synchronously_and_dropped_after_its_loop_close
 
     assert [raised for raised in unraisable.raised if _names_chat_stream_billing(raised)] == []
     assert [str(warning.message) for warning in caught if _names_chat_stream_billing(str(warning.message))] == []
+
+
+_STREAM_REFUSALS: Final = (
+    HTTPException(status_code=400, detail="refused after the last chunk"),
+    BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output"),
+)
+_CHAT_STREAMED_ROUNDS: Final = ((_CHAT_ROUND_ONE, _CHAT_ROUND_TWO), (_CHAT_ROUND_TWO,))
+_CHAT_STREAMED_ROUNDS_IDS: Final = ("after_a_tool_round", "without_a_tool_round")
+
+
+class _RefusesAfterTheLastChunk(CustomLogger):
+    def __init__(self, refusal: Exception) -> None:
+        super().__init__()
+        self._refusal: Final = refusal
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+    ) -> AsyncIterator[object]:
+        async for chunk in response:
+            yield chunk
+        raise self._refusal
+
+
+def _chat_usage_of(bodies: Sequence[Mapping[str, object]]) -> tuple[int, int]:
+    usages: Final = tuple(cast(Mapping[str, int], body["usage"]) for body in bodies)
+    return sum(usage["prompt_tokens"] for usage in usages), sum(usage["completion_tokens"] for usage in usages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", _STREAM_REFUSALS, ids=("http_exception", "presidio_blocked_entity"))
+@pytest.mark.parametrize("bodies", _CHAT_STREAMED_ROUNDS, ids=_CHAT_STREAMED_ROUNDS_IDS)
+async def test_stream_auto_execute_bridged_to_messages_refused_after_its_last_chunk_is_billed_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    bodies: tuple[Mapping[str, object], ...],
+    refusal: Exception,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.llms.anthropic.messages.adapters.streaming_iterator import AnthropicStreamWrapper
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "callbacks", [_RefusesAfterTheLastChunk(refusal)])
+    _serve_chat_rounds(respx_mock, monkeypatch, tuple(_streamed(body) for body in bodies))
+    recorder: Final = _ChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(
+        recorder, "mcp-chat-stream-bridged-refused-after-last-chunk", stream=True, call_type="anthropic_messages"
+    )
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
+    request_data: Final = {"model": "litellm-qa-chat-mcp", "litellm_logging_obj": logging_obj}
+
+    with _echo_tool_served():
+        guarded: Final = proxy_logging.async_post_call_streaming_iterator_hook(
+            response=AnthropicStreamWrapper(
+                completion_stream=await _open_chat_echo_stream(logging_obj),
+                model="gpt-5.6",
+                litellm_logging_obj=logging_obj,
+            ).async_anthropic_sse_wrapper(),
+            user_api_key_dict=user_api_key_dict,
+            request_data=request_data,
+        )
+        with pytest.raises(type(refusal)) as raised:
+            _ = [chunk async for chunk in guarded]
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data, original_exception=raised.value, user_api_key_dict=user_api_key_dict
+    )
+    await recorder.settled(logged=1, failed=1)
+
+    assert [(row["prompt_tokens"], row["completion_tokens"]) for row in recorder.logged] == [_chat_usage_of(bodies)]
+    assert recorder.logged[0]["response_cost"] == pytest.approx(sum(_chat_round_cost(body) for body in bodies))
+    assert [row["response_cost"] for row in recorder.failed] == [0.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bodies", _CHAT_STREAMED_ROUNDS, ids=_CHAT_STREAMED_ROUNDS_IDS)
+async def test_stream_auto_execute_refused_before_its_success_log_is_released_logs_no_success(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, bodies: tuple[Mapping[str, object], ...]
+) -> None:
+    from litellm.responses.mcp.chat_stream_round_billing import ChatStreamRoundBilling
+    from litellm.responses.mcp.parked_stream_dispatch import ParkedSuccess
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+
+    _serve_chat_rounds(respx_mock, monkeypatch, tuple(_streamed(body) for body in bodies))
+    recorder: Final = _ChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-refused-before-release", stream=True)
+    success_dispatch_leaks: Final = frozenset(
+        f"coroutine '{dispatch.__code__.co_qualname}' was never awaited"
+        for dispatch in (Logging.dispatch_success_handlers, ParkedSuccess.dispatch, ChatStreamRoundBilling._log_success)
+    )
+    logging_obj.refuse_stream_success()
+
+    with _echo_tool_served(), warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        chunks: Final = await _read_all(await _open_chat_echo_stream(logging_obj))
+        await drain_logging_tasks()
+        await _settled()
+        gc.collect()
+
+    assert "PING" in [chunk.choices[0].delta.content for chunk in chunks if chunk.choices]
+    assert recorder.logged == ()
+    assert [str(warning.message) for warning in caught if str(warning.message) in success_dispatch_leaks] == []
 
 
 _MCP_ECHO_TOOL: Final = MCPTool.model_validate(

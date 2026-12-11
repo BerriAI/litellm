@@ -55,6 +55,7 @@ def _precise_minute(now: datetime) -> str:
 
 
 SLOT_RELEASED_BEFORE_LOGGING: Final = "parallel_request_slot_released_before_logging"
+SLOT_RELEASED_BY_SUCCESS_LOG: Final = "parallel_request_slot_released_by_success_log"
 
 
 def _logged_usage(kwargs: Mapping[str, object], response_obj: object) -> object:
@@ -106,6 +107,10 @@ def _slots_released(kwargs: Mapping[str, object]) -> int:
     ):
         return 0
     return 1
+
+
+def _failure_slots_released(kwargs: Mapping[str, object]) -> int:
+    return 0 if kwargs.get(SLOT_RELEASED_BY_SUCCESS_LOG) is True else _slots_released(kwargs)
 
 
 def _released_by_its_request(kwargs: Mapping[str, object]) -> bool:
@@ -822,7 +827,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             self.print_verbose("Inside Max Parallel Request Failure Hook")
             litellm_parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(kwargs=kwargs)
             _metadata: Final = kwargs["litellm_params"].get("metadata", {}) or {}
-            released: Final = _slots_released(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+            released: Final = _failure_slots_released(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             global_max_parallel_requests: Final = _metadata.get("global_max_parallel_requests", None)
             user_api_key: Final = get_litellm_metadata_from_kwargs(
                 kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped

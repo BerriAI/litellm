@@ -6122,18 +6122,16 @@ class ProxyBaseLLMRequestProcessing:
                 # A disconnect-time success event (the deferred-guardrail flush
                 # above, or the partial-spend billing below) releases the
                 # request's max_parallel_requests slot through the limiter's
-                # own success callback. Release explicitly when no event fires.
+                # own success callback. Release explicitly when no event fires,
+                # or when the stream was refused and its success log may be slow.
                 success_event_owns_slot_release = deferred_stream_logging_armed or drained_to_provider_usage
                 if not success_event_owns_slot_release:
                     success_event_owns_slot_release = await _bill_partial_streamed_spend_on_disconnect(
                         request_data, response
                     )
                 stream_refused: Final = logging_obj is not None and logging_obj.stream_success_refused
-                if (
-                    not success_event_owns_slot_release
-                    and proxy_logging_obj is not None
-                    and user_api_key_dict is not None
-                ):
+                cleanup_owns_slot_release: Final = stream_refused or not success_event_owns_slot_release
+                if cleanup_owns_slot_release and proxy_logging_obj is not None and user_api_key_dict is not None:
                     if left_before_provider_output and logging_obj is not None and not stream_refused:
                         await _log_disconnect_before_provider_output(
                             logging_obj, request_data, user_api_key_dict, proxy_logging_obj
