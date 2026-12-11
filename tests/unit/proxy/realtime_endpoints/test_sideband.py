@@ -1,5 +1,7 @@
 import asyncio
+import contextlib
 import json
+from collections.abc import Callable, Coroutine
 from typing import Final
 
 import pytest
@@ -180,6 +182,31 @@ async def test_a_joined_sideband_is_reopened_when_it_drops_while_the_call_still_
         await asyncio.sleep(0)
 
     assert opened == ["/v1/realtime"] * sessions_opened
+
+
+@pytest.mark.asyncio
+async def test_a_sideband_its_holder_stops_leaves_the_call_and_does_not_rejoin_it() -> None:
+    opened: Final[list[str]] = []
+    left: Final = asyncio.Event()
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        opened.append(client.url.path)
+        await client.send_text('{"type":"session.created"}')
+        with contextlib.suppress(WebSocketDisconnect):
+            _ = await client.receive_text()
+        left.set()
+
+    async def _stopped_at_once(supervisor: Coroutine[object, object, None], stop: Callable[[], None]) -> None:
+        stop()
+        await supervisor
+
+    joined: Final = await join_sideband("/v1/realtime", _session, rejoin_delays=(0, 0), hold=_stopped_at_once)
+    await asyncio.wait_for(left.wait(), 1)
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    assert joined == SidebandJoined()
+    assert opened == ["/v1/realtime"]
 
 
 @pytest.mark.asyncio

@@ -563,7 +563,7 @@ async def _start_realtime_billing_sideband(
     joined: Final = await join_sideband(
         call.path,
         lambda client, _metered_seconds: sidebands.session(client, call),
-        hold=lambda supervisor: sidebands.claims.held_while(claim, supervisor),
+        hold=lambda supervisor, stop: sidebands.claims.held_while(claim, supervisor, stop),
     )
     if not isinstance(joined, SidebandJoined):
         await sidebands.claims.release(claim)
@@ -1002,8 +1002,8 @@ def _attached(started: CallSidebandStart, call_id: str, model: str) -> RealtimeC
         case SidebandCallGone():
             raise _attach_refusal(
                 http_status.HTTP_404_NOT_FOUND,
-                "The call is not running, or the model's deployment does not use a key of the OpenAI project "
-                "that created the call",
+                "OpenAI would not let the proxy join this call, as happens once the call has ended or when it "
+                "rejects the API key of the model's deployment",
                 "call_id",
             )
         case SidebandRefusedByProxy():
@@ -1032,9 +1032,10 @@ async def attach_realtime_call(
 ) -> RealtimeCallAttachResponse:
     """
     Meter a Realtime WebRTC call that was created directly with OpenAI, on the calling key.
-    The proxy joins the call's sideband with the API key of the model's deployment, which must belong to the
-    OpenAI project that created the call, and logs and bills each of its turns once. It only listens and
-    sends nothing into the call. A call the proxy already meters answers 409.
+    The proxy joins the call's sideband with the API key of the model's deployment and logs and bills each of
+    its turns once. It only listens and sends nothing into the call. A call the proxy already meters answers 409.
+    The proxy cannot check which OpenAI project created a call, so keep the call id as secret as the ephemeral
+    key, since any key allowed on the model that holds it can attach the call.
     """
     from litellm.proxy.proxy_server import (
         add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params

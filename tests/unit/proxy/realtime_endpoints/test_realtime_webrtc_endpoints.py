@@ -20,6 +20,7 @@ import respx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from starlette.routing import Match
+from starlette.websockets import WebSocketDisconnect
 
 import litellm
 from litellm.litellm_core_utils.realtime_streaming import TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE
@@ -2625,11 +2626,18 @@ _NOT_ADMITTED: Final = ('{"type":"error","error":{"message":"Rate limit exceeded
 _UNREACHABLE: Final = ('{"type":"error","error":{"message":"Cannot connect to host"}}',)
 
 
+async def _left(client: SidebandClientWebSocket) -> None:
+    with contextlib.suppress(WebSocketDisconnect):
+        _ = await client.receive_text()
+
+
 class _Calls:
-    """The provider side of the calls the proxy's sidebands open, each kept running until the test hangs up."""
+    """The provider side of the calls the proxy's sidebands open, each kept running until the test hangs up
+    or its sideband leaves."""
 
     def __init__(self, answers: tuple[tuple[str, ...], ...]) -> None:
         self.opened: Final[list[tuple[str, str, str | None, str, str | None]]] = []  # mutable-ok: sessions opened
+        self.left: Final[list[str]] = []  # mutable-ok: calls a sideband left before they were hung up
         self._answers: Final = iter(answers)
         self._hung_up: Final = asyncio.Event()
 
@@ -2638,9 +2646,17 @@ class _Calls:
         answer: Final = next(self._answers, _JOINS)
         for frame in answer:
             await client.send_text(frame)
-        if answer == _JOINS:
-            await self._hung_up.wait()
+        if answer != _JOINS:
+            return
+        hung_up: Final = asyncio.create_task(self._hung_up.wait())
+        left: Final = asyncio.create_task(_left(client))
+        _ = await asyncio.wait({hung_up, left}, return_when=asyncio.FIRST_COMPLETED)
+        _ = hung_up.cancel()
+        _ = left.cancel()
+        if self._hung_up.is_set():
             await client.send_text('{"type":"session.closed"}')
+        else:
+            self.left.append(call.call_id)
 
     async def hang_up(self) -> None:
         self._hung_up.set()
@@ -2925,15 +2941,6 @@ async def test_an_attach_the_sideband_could_not_join_answers_why(
     assert (response.status_code, response.json()["error"]["type"]) == (expected_status, expected_type)
 
 
-async def test_an_attach_of_a_call_that_is_gone_says_the_deployment_may_belong_to_another_project(
-    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async with _running_calls(_CALL_GONE) as calls:
-        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls))
-
-    assert "OpenAI project that created the call" in response.json()["error"]["message"]
-
-
 @pytest.mark.parametrize("later_on", ["same-worker", "another-worker"])
 async def test_an_attach_is_refused_while_the_workers_shared_store_is_down_and_joins_once_it_is_back(
     attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch, later_on: str
@@ -2970,7 +2977,7 @@ async def test_a_sideband_takes_its_claim_back_once_the_shared_store_restarts_em
     assert len(calls.opened) == 1
 
 
-async def test_a_sideband_taking_its_claim_back_leaves_alone_a_claim_another_worker_took_first(
+async def test_a_sideband_taking_its_claim_back_leaves_the_call_to_another_worker_that_took_the_claim_first(
     attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock: Final = _Clock()
@@ -2981,10 +2988,46 @@ async def test_a_sideband_taking_its_claim_back_leaves_alone_a_claim_another_wor
         store.restart_empty()
         store.before_next_write(lambda: other.claims.claim("rtc_abc", fall_back_here=False))
         await clock.advance(SIDEBAND_CLAIM_RENEW_SECONDS)
-        await calls.hang_up()
+        left: Final = tuple(calls.left)
         while_the_other_holds: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
 
     assert (attached.status_code, while_the_other_holds.status_code) == (200, 409)
+    assert left == ("rtc_abc",)
+
+
+async def test_a_sideband_leaves_the_call_once_another_worker_attached_it_after_the_shared_store_restarted_empty(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = _Clock()
+    store: Final = _SharedStore(clock)
+    async with _running_calls() as calls:
+        attached: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store, sleep=clock.sleep))
+        store.restart_empty()
+        taken_over: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store, sleep=clock.sleep))
+        await clock.advance(SIDEBAND_CLAIM_RENEW_SECONDS)
+        left: Final = tuple(calls.left)
+        await clock.advance(SIDEBAND_CLAIM_TTL_SECONDS)
+        while_taken_over: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
+
+    assert (attached.status_code, taken_over.status_code, while_taken_over.status_code) == (200, 200, 409)
+    assert left == ("rtc_abc",)
+
+
+async def test_a_sideband_keeps_metering_while_its_renewals_cannot_reach_the_shared_store(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = _Clock()
+    store: Final = _SharedStore(clock)
+    async with _running_calls() as calls:
+        attached: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store, sleep=clock.sleep))
+        store.down = True
+        await clock.advance(SIDEBAND_CLAIM_RENEW_SECONDS * 2)
+        store.down = False
+        await clock.advance(SIDEBAND_CLAIM_RENEW_SECONDS)
+        again: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
+
+    assert (attached.status_code, again.status_code) == (200, 409)
+    assert calls.left == []
 
 
 async def test_a_claim_whose_holder_stopped_renewing_lets_a_later_attach_join_once_it_lapses(
@@ -3016,7 +3059,35 @@ async def test_a_claim_its_sideband_keeps_renewing_outlives_its_ttl(
     assert (attached.status_code, again.status_code) == (200, 409)
 
 
-async def test_a_worker_whose_claim_lapsed_leaves_the_new_holders_claim_alone(
+async def test_a_claim_stays_held_when_its_renewals_run_late(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = _Clock()
+    store: Final = _SharedStore(clock)
+    async with _running_calls() as calls:
+        late_worker: Final = _worker(calls, store, sleep=lambda seconds: clock.sleep(seconds + 1))
+        attached: Final = await _attach(monkeypatch, attach_proxy, late_worker)
+        await clock.advance(SIDEBAND_CLAIM_TTL_SECONDS + 1)
+        again: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
+
+    assert (attached.status_code, again.status_code) == (200, 409)
+
+
+async def test_a_sideband_without_a_shared_store_keeps_metering_past_its_renewals(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = _Clock()
+    async with _running_calls() as calls:
+        worker: Final = _worker(calls, None, sleep=clock.sleep)
+        attached: Final = await _attach(monkeypatch, attach_proxy, worker)
+        await clock.advance(SIDEBAND_CLAIM_RENEW_SECONDS * 3)
+        again: Final = await _attach(monkeypatch, attach_proxy, worker)
+
+    assert (attached.status_code, again.status_code) == (200, 409)
+    assert calls.left == []
+
+
+async def test_a_worker_whose_claim_lapsed_leaves_the_call_to_the_new_holder(
     attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock: Final = _Clock()
@@ -3027,13 +3098,14 @@ async def test_a_worker_whose_claim_lapsed_leaves_the_new_holders_claim_alone(
         await clock.advance(SIDEBAND_CLAIM_TTL_SECONDS)
         taken_over: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
         await late_clock.advance(SIDEBAND_CLAIM_TTL_SECONDS)
-        await late_calls.hang_up()
+        late_left: Final = tuple(late_calls.left)
         while_taken_over: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
         await calls.hang_up()
         once_released: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
 
     assert (late.status_code, taken_over.status_code) == (200, 200)
     assert (while_taken_over.status_code, once_released.status_code) == (409, 200)
+    assert (late_left, tuple(calls.left)) == (("rtc_abc",), ())
 
 
 async def test_a_call_stops_renewing_its_claim_once_its_sideband_ends(

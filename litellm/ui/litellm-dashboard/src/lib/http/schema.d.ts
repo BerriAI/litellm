@@ -15713,9 +15713,10 @@ export interface paths {
         /**
          * Attach Realtime Call
          * @description Meter a Realtime WebRTC call that was created directly with OpenAI, on the calling key.
-         *     The proxy joins the call's sideband with the API key of the model's deployment, which must belong to the
-         *     OpenAI project that created the call, and logs and bills each of its turns once. It only listens and
-         *     sends nothing into the call. A call the proxy already meters answers 409.
+         *     The proxy joins the call's sideband with the API key of the model's deployment and logs and bills each of
+         *     its turns once. It only listens and sends nothing into the call. A call the proxy already meters answers 409.
+         *     The proxy cannot check which OpenAI project created a call, so keep the call id as secret as the ephemeral
+         *     key, since any key allowed on the model that holds it can attach the call.
          */
         post: operations["attach_realtime_call_realtime_calls__call_id__attach_post"];
         delete?: never;
@@ -24260,9 +24261,10 @@ export interface paths {
         /**
          * Attach Realtime Call
          * @description Meter a Realtime WebRTC call that was created directly with OpenAI, on the calling key.
-         *     The proxy joins the call's sideband with the API key of the model's deployment, which must belong to the
-         *     OpenAI project that created the call, and logs and bills each of its turns once. It only listens and
-         *     sends nothing into the call. A call the proxy already meters answers 409.
+         *     The proxy joins the call's sideband with the API key of the model's deployment and logs and bills each of
+         *     its turns once. It only listens and sends nothing into the call. A call the proxy already meters answers 409.
+         *     The proxy cannot check which OpenAI project created a call, so keep the call id as secret as the ephemeral
+         *     key, since any key allowed on the model that holds it can attach the call.
          */
         post: operations["attach_realtime_call_v1_realtime_calls__call_id__attach_post"];
         delete?: never;
