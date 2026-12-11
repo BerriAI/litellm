@@ -4946,6 +4946,7 @@ dependencies = [
  "litellm-callbacks-python",
  "litellm-callbacks-s3-log",
  "litellm-callbacks-spend-log",
+ "litellm-callbacks-v3",
  "litellm-circuit-breaker",
  "litellm-claude",
  "litellm-config",

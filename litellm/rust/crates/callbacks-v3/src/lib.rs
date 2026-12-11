@@ -5,6 +5,7 @@ mod contract;
 mod key;
 mod manifest;
 mod planner;
+mod resolve;
 
 pub use contract::{
     Activation, CapabilityKind, FailPolicy, Hook, HookValue, LifecycleKind, OutcomeKind, Record,
@@ -12,6 +13,8 @@ pub use contract::{
 };
 pub use key::{Key, KeySet, KeySpace};
 pub use manifest::{
-    CapabilityDecl, Grant, Grants, Manifest, ManifestError, OutputDecl, Selection, Subscription,
+    CapabilityDecl, Grant, Grants, Manifest, ManifestError, NameFault, OutputDecl, Selection,
+    Subscription, WriteFault,
 };
 pub use planner::{HookPlan, PlanEntry, plan_hook};
+pub use resolve::{Plans, ResolveError, resolve};

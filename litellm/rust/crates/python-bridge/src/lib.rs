@@ -5,6 +5,7 @@ mod budgets;
 mod cache;
 mod callable;
 mod callbacks_model_capacity;
+mod callbacks_v3;
 mod claude_code;
 mod coercion;
 mod cost;
@@ -69,6 +70,8 @@ mod _rust {
     use crate::budgets::budget_check_decision;
     #[pymodule_export]
     use crate::callbacks_model_capacity::{ModelCapacityState, PyModelCapacity};
+    #[pymodule_export]
+    use crate::callbacks_v3::plan_callbacks_v3;
     #[pymodule_export]
     use crate::claude_code::{
         claude_code_listed_id, claude_code_looks_listed, claude_code_picker_accepts,

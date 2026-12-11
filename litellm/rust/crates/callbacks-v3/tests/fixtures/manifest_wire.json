@@ -1,0 +1,66 @@
+{
+  "manifest": {
+    "selection": {"name": "budgets", "activation": "required"},
+    "subscriptions": [
+      {
+        "hook": "pre_call",
+        "handler": "reserve",
+        "reads": [
+          {"kind": "surface", "surface": "request.params"},
+          {"kind": "record", "record": "key_limits"},
+          {"kind": "output", "callback": "auth", "name": "tier"}
+        ],
+        "writes": [
+          {"kind": "surface", "surface": "metadata"},
+          {"kind": "output", "callback": "budgets", "name": "reservation"}
+        ],
+        "may_abort": true,
+        "parallel": false,
+        "awaited": false
+      },
+      {
+        "hook": "stream_chunk",
+        "handler": "redact",
+        "reads": null,
+        "writes": [{"kind": "hook_value", "name": "stream_chunk"}],
+        "may_abort": false,
+        "parallel": false,
+        "awaited": false
+      },
+      {
+        "hook": "post_call",
+        "handler": "settle",
+        "reads": [{"kind": "hook_value", "name": "call_result"}],
+        "writes": [],
+        "may_abort": false,
+        "parallel": false,
+        "awaited": true
+      }
+    ],
+    "outputs": [{"name": "reservation", "type_name": "BudgetReservation"}],
+    "capabilities": [
+      {
+        "kind": "counters",
+        "name": "counters",
+        "namespace": "team_daily",
+        "fail_policy": "fail_closed",
+        "deadline_ms": 50,
+        "hosts": []
+      },
+      {
+        "kind": "http",
+        "name": "billing",
+        "namespace": null,
+        "fail_policy": "fail_open",
+        "deadline_ms": 200,
+        "hosts": ["billing.internal"]
+      }
+    ]
+  },
+  "grants": {
+    "granted": [
+      {"callback": "budgets", "kind": "counters", "namespace": "team_daily"},
+      {"callback": "budgets", "kind": "http", "namespace": null}
+    ]
+  }
+}
