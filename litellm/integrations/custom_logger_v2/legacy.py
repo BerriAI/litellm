@@ -348,6 +348,7 @@ def _build_subscribers(
 class _CachedSubscribers:
     subscribers: HookSubscribers
     pinned: tuple[object, ...]
+    detach_finalizers: tuple[Callable[[], object], ...] = ()
 
 
 _SUBSCRIBERS: Final[dict[tuple[object, ...], _CachedSubscribers]] = {}  # mutable-ok: bounded subscribers cache
@@ -357,15 +358,34 @@ def _pinned(item: object) -> bool:
     return not isinstance(item, CustomLogger) or isinstance(item, CustomLoggerV2)
 
 
+def _evict_subscribers(key: tuple[object, ...]) -> None:
+    entry: Final = _SUBSCRIBERS.pop(key, None)
+    if entry is None:
+        return
+    for detach in entry.detach_finalizers:
+        _ = detach()
+
+
+def _clear_subscribers() -> None:
+    entries: Final = tuple(_SUBSCRIBERS.values())
+    _SUBSCRIBERS.clear()
+    for entry in entries:
+        for detach in entry.detach_finalizers:
+            _ = detach()
+
+
 def _cache_subscribers(key: tuple[object, ...], subscribers: HookSubscribers, callbacks: Sequence[object]) -> None:
     if len(_SUBSCRIBERS) >= SUBSCRIBERS_CACHE_SIZE:
-        _SUBSCRIBERS.clear()
+        _clear_subscribers()
+    elif key in _SUBSCRIBERS:
+        _evict_subscribers(key)
+    unpinned: Final = tuple({id(item): item for item in callbacks if not _pinned(item)}.values())
+    detach_finalizers: Final = tuple(weakref.finalize(item, _evict_subscribers, key).detach for item in unpinned)
     _SUBSCRIBERS[key] = _CachedSubscribers(
-        subscribers=subscribers, pinned=tuple(item for item in callbacks if _pinned(item))
+        subscribers=subscribers,
+        pinned=tuple(item for item in callbacks if _pinned(item)),
+        detach_finalizers=detach_finalizers,
     )
-    for item in callbacks:
-        if not _pinned(item):
-            _ = weakref.finalize(item, _SUBSCRIBERS.pop, key, None)
 
 
 def hook_subscribers(
@@ -386,7 +406,7 @@ def hook_subscribers(
 
 
 def clear_subscribers_cache_for_tests() -> None:
-    _SUBSCRIBERS.clear()
+    _clear_subscribers()
 
 
 async def run_subscribers(

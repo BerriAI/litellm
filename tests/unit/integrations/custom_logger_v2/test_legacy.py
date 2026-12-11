@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import weakref
 from collections.abc import Awaitable, Generator
 from contextvars import ContextVar
 from typing import Final
@@ -21,6 +22,7 @@ from litellm.integrations.custom_logger_v2 import (
 from litellm.integrations.custom_logger_v2.host import reset_host_for_tests
 from litellm.integrations.custom_logger_v2.legacy import (
     PROXY_REQUEST_KEYS,
+    SUBSCRIBERS_CACHE_SIZE,
     Admit,
     KwargsFields,
     adapter_for,
@@ -177,6 +179,39 @@ def test_a_cached_subscribers_is_dropped_when_a_legacy_logger_in_it_dies() -> No
         replacement = PreCallOnly()
 
         assert hook_subscribers(Hook.pre_call, [replacement]).legacy == (replacement,)
+
+
+def _live_finalizers() -> int:
+    gc.collect()
+    return sum(1 for obj in gc.get_objects() if isinstance(obj, weakref.finalize))
+
+
+def test_subscribers_cache_overflow_detaches_finalizers_on_long_lived_loggers() -> None:
+    singleton: Final = PreCallOnly()
+    _ = adapter_for(singleton)
+    baseline: Final = _live_finalizers()
+
+    for index in range(SUBSCRIBERS_CACHE_SIZE * 3 + 10):
+        _ = hook_subscribers(Hook.pre_call, [singleton, f"req-{index}"], admit=Admit.every_entry)
+
+    assert _live_finalizers() - baseline <= SUBSCRIBERS_CACHE_SIZE
+
+    clear_subscribers_cache_for_tests()
+    assert _live_finalizers() == baseline
+
+
+def test_evicting_a_dying_logger_detaches_sibling_finalizers() -> None:
+    singleton: Final = PreCallOnly()
+    _ = adapter_for(singleton)
+    baseline: Final = _live_finalizers()
+
+    for _ in range(50):
+        dying = PreCallOnly()
+        _ = hook_subscribers(Hook.pre_call, [singleton, dying])
+        del dying
+        gc.collect()
+
+    assert _live_finalizers() == baseline
 
 
 def test_legacy_kwargs_conflict_with_every_field_so_list_order_is_kept() -> None:
