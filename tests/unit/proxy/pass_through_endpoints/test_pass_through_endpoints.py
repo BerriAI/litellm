@@ -103,6 +103,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
     EndpointType,
     PassthroughStandardLoggingPayload,
+    WebSocketRoutedDeployment,
     WebSocketSessionUsage,
 )
 from tests._master_key import MASTER_KEY
@@ -10753,17 +10754,84 @@ async def test_websocket_passthrough_relays_every_frame_but_logs_only_the_frames
     assert success_handler.call_args.kwargs["response_body"] == [frames[0], frames[2]]
 
 
+_ROUTED_TTS_DEPLOYMENT: Final = WebSocketRoutedDeployment(
+    model_group="voice-alias", model_info={"id": "voice-deployment-1"}, custom_llm_provider="tts-provider"
+)
+
+
 @pytest.mark.asyncio
-async def test_websocket_passthrough_logs_the_session_under_the_model_group_the_route_picked():
-    success_handler = await _relay_tts_session(
-        _client_websocket(_pending_receive),
-        FakeUpstreamWebSocket(json.dumps({"type": "complete"})),
-        model="narrator",
-        model_group="voice-alias",
+async def test_websocket_passthrough_bills_the_session_to_the_deployment_the_route_picked(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    callback: Final = _LegacyResponseCallback()
+    monkeypatch.setattr(litellm, "_async_success_callback", [callback])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    queued: Final[list[Coroutine[object, object, None]]] = []  # mutable-ok: collects the enqueued logging work
+    websocket: Final = _client_websocket(
+        AsyncMock(side_effect=[{"type": "websocket.receive", "text": "hello"}, {"type": "websocket.disconnect"}])
     )
 
-    logging_obj = success_handler.call_args.kwargs["logging_obj"]
-    assert logging_obj.litellm_params["metadata"]["model_group"] == "voice-alias"
+    with (
+        _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as logging_worker,
+    ):
+        logging_worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: queued.append(async_coroutine)
+        )
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://upstream.example/v1/tts",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/provider/v1/tts",
+            accept_websocket=False,
+            meter=_LengthMeter(rate=0.5),
+            model="narrator",
+            routed_deployment=_ROUTED_TTS_DEPLOYMENT,
+        )
+        assert len(queued) == 1
+        await queued[0]
+        await asyncio.wait_for(callback.logged.wait(), 30)
+
+    assert len(callback.reads) == 1
+    row: Final = _spend_log_row(callback.reads[0])
+    assert (row["model_group"], row["model_id"], row["spend"]) == ("voice-alias", "voice-deployment-1", 2.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["rejected_handshake", "unreachable_host"])
+async def test_websocket_passthrough_logs_a_failed_connect_against_the_deployment_the_route_picked(failure_kind: str):
+    from litellm.proxy.hooks.proxy_track_cost_callback import failure_spend_rows
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    connect_error: Final = _websocket_connect_failure(failure_kind)
+
+    with (
+        _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging,
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect", side_effect=connect_error),
+    ):
+        await websocket_passthrough_request(
+            websocket=_client_websocket(_pending_receive),
+            target="wss://upstream.example/v1/tts",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/provider/v1/tts",
+            accept_websocket=False,
+            model="narrator",
+            routed_deployment=_ROUTED_TTS_DEPLOYMENT,
+        )
+
+    request_data: Final = proxy_logging.post_call_failure_hook.call_args.kwargs["request_data"]
+    (failed_call,) = failure_spend_rows(request_data, connect_error, UserAPIKeyAuth(), None)
+    now: Final = datetime.now()
+    row: Final = get_logging_payload(kwargs=dict(failed_call), response_obj=connect_error, start_time=now, end_time=now)
+    assert (row["model_group"], row["model_id"], row["custom_llm_provider"]) == (
+        "voice-alias",
+        "voice-deployment-1",
+        "tts-provider",
+    )
 
 
 @pytest.mark.asyncio

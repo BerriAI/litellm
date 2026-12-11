@@ -210,6 +210,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     DeploymentPricingResolver,
     EndpointType,
     PassthroughStandardLoggingPayload,
+    WebSocketRoutedDeployment,
     WebSocketSessionMeter,
     WebSocketSessionUsage,
     WebsocketUpstreamFrameKind,
@@ -1094,7 +1095,7 @@ def _passthrough_google_model(url_route: str, google_provider: str | None) -> st
 
 
 def _build_passthrough_failure_request_payload(
-    parsed_body: dict[str, object] | None,
+    parsed_body: Mapping[str, object] | None,
     kwargs: Mapping[str, object] | None,
     logging_obj: LiteLLMLoggingObj | None,
     custom_llm_provider: str | None,
@@ -3461,11 +3462,23 @@ def _stamp_billed_turn(kwargs: Mapping[str, object], turn: _TurnAuthorization) -
         metadata["model_group"] = turn.requested_model
 
 
-def _stamp_model_group(kwargs: Mapping[str, object], model_group: str) -> None:
+def _routed_deployment_metadata(routed_deployment: WebSocketRoutedDeployment) -> Mapping[str, object]:
+    return {"model_group": routed_deployment.model_group, "model_info": dict(routed_deployment.model_info)}
+
+
+def _stamp_routed_deployment(kwargs: Mapping[str, object], routed_deployment: WebSocketRoutedDeployment) -> None:
     litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
     metadata: Final = None if litellm_params is None else litellm_params.get("metadata")
     if isinstance(metadata, MutableMapping):
-        metadata["model_group"] = model_group
+        for key, value in _routed_deployment_metadata(routed_deployment).items():
+            metadata[key] = value
+
+
+def _relay_failure_body(model: str | None, routed_deployment: WebSocketRoutedDeployment | None) -> Mapping[str, object]:
+    return {
+        **({} if model is None else {"model": model}),
+        **({} if routed_deployment is None else {"metadata": _routed_deployment_metadata(routed_deployment)}),
+    }
 
 
 async def _close_when_idle(websocket: WebSocket, frame_moved: asyncio.Event, idle_close_seconds: float) -> None:
@@ -3667,7 +3680,7 @@ async def websocket_passthrough_request(
     model: str | None = None,
     meter: WebSocketSessionMeter | None = None,
     client_text_rewriter: Callable[[str], str | None] | None = None,
-    model_group: str | None = None,
+    routed_deployment: WebSocketRoutedDeployment | None = None,
     logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
     idle_close_seconds: float | None = None,
     on_upstream_connect_failure: Callable[[Exception], None] | None = None,
@@ -3695,7 +3708,8 @@ async def websocket_passthrough_request(
         client_text_rewriter: Optional rewrite of every client text frame before it reaches the upstream, returning None
             for a frame it cannot rewrite, which refuses the client. A relay with one forwards text frames only and
             closes the client with 1003 on a binary frame
-        model_group: The router model group the route picked the upstream deployment from, logged on every row
+        routed_deployment: The router model group and deployment the route picked the upstream from, logged on
+            every success and failure row
         logs_upstream_frame: Optional filter of the upstream JSON frames the session log keeps, so frames carrying
             audio are not held in memory until the socket closes
         idle_close_seconds: Optional time with no frame in either direction after which the relay closes the session
@@ -3816,8 +3830,8 @@ async def websocket_passthrough_request(
         )
 
     kwargs: Final = init_call_kwargs(user_api_key_dict, passthrough_logging_payload, litellm_call_id, logging_obj)
-    if model_group is not None:
-        _stamp_model_group(kwargs, model_group)
+    if routed_deployment is not None:
+        _stamp_routed_deployment(kwargs, routed_deployment)
 
     def start_call_logging(call_logging: LiteLLMLoggingObj, call_kwargs: Mapping[str, object]) -> None:
         call_logging.update_environment_variables(
@@ -4235,10 +4249,10 @@ async def websocket_passthrough_request(
             user_api_key_dict=user_api_key_dict,
             original_exception=exc,
             request_data=_build_passthrough_failure_request_payload(
-                parsed_body=None if model is None else {"model": model},
+                parsed_body=_relay_failure_body(model, routed_deployment),
                 kwargs=kwargs,
                 logging_obj=logging_obj,
-                custom_llm_provider=None,
+                custom_llm_provider=None if routed_deployment is None else routed_deployment.custom_llm_provider,
                 url=httpx.URL(target),
                 builtin_provider_route=builtin_provider_route,
             ),
@@ -4263,10 +4277,10 @@ async def websocket_passthrough_request(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=_build_passthrough_failure_request_payload(
-                parsed_body=None if model is None else {"model": model},
+                parsed_body=_relay_failure_body(model, routed_deployment),
                 kwargs=kwargs,
                 logging_obj=logging_obj,
-                custom_llm_provider=None,
+                custom_llm_provider=None if routed_deployment is None else routed_deployment.custom_llm_provider,
                 url=httpx.URL(target),
                 builtin_provider_route=builtin_provider_route,
             ),

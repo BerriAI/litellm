@@ -27,7 +27,10 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
 )
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.utils import hash_token
-from litellm.types.passthrough_endpoints.pass_through_endpoints import WebSocketSessionMeter
+from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    WebSocketRoutedDeployment,
+    WebSocketSessionMeter,
+)
 from litellm.types.utils import CredentialItem
 from tests.unit.proxy._prisma import prisma_with_empty_config
 
@@ -70,7 +73,7 @@ class _RelayCall:
     meter: WebSocketSessionMeter | None
     client_text_rewriter: Callable[[str], str] | None
     model: str | None
-    model_group: str | None
+    routed_deployment: WebSocketRoutedDeployment | None
     logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None
     idle_close_seconds: float | None
     on_upstream_connect_failure: Callable[[Exception], None] | None
@@ -93,7 +96,7 @@ class _FakeRelay:
         meter: WebSocketSessionMeter | None = None,
         client_text_rewriter: Callable[[str], str] | None = None,
         model: str | None = None,
-        model_group: str | None = None,
+        routed_deployment: WebSocketRoutedDeployment | None = None,
         logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
         idle_close_seconds: float | None = None,
         on_upstream_connect_failure: Callable[[Exception], None] | None = None,
@@ -109,7 +112,7 @@ class _FakeRelay:
                 meter=meter,
                 client_text_rewriter=client_text_rewriter,
                 model=model,
-                model_group=model_group,
+                routed_deployment=routed_deployment,
                 logs_upstream_frame=logs_upstream_frame,
                 idle_close_seconds=idle_close_seconds,
                 on_upstream_connect_failure=on_upstream_connect_failure,
@@ -152,6 +155,10 @@ def _only_call(relay: _FakeRelay) -> _RelayCall:
     return relay.calls[0]
 
 
+def _served_model_group(call: _RelayCall) -> str | None:
+    return None if call.routed_deployment is None else call.routed_deployment.model_group
+
+
 def test_gnani_tts_loads_and_relays_on_the_first_session_when_routes_are_lazy(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("LITELLM_DISABLE_LAZY_ROUTES", "false")
     relay: Final = _FakeRelay()
@@ -189,7 +196,7 @@ async def test_gnani_tts_relays_to_gnani_with_the_deployment_key(monkeypatch: py
         TTS_PATH,
         False,
     )
-    assert (call.model, call.model_group) == (ALIAS, ALIAS)
+    assert (call.model, _served_model_group(call)) == (ALIAS, ALIAS)
     assert call.idle_close_seconds is not None and call.idle_close_seconds > 0
 
 
@@ -413,7 +420,23 @@ async def test_gnani_tts_routes_a_callers_model_alias_to_its_target(caller: User
     call: Final = _only_call(relay)
     assert websocket.closed is None
     assert call.custom_headers == {"X-API-Key-ID": "gnani-deployment-key"}
-    assert (call.model, call.model_group) == ("narrator", ALIAS)
+    assert (call.model, _served_model_group(call)) == ("narrator", ALIAS)
+
+
+@pytest.mark.asyncio
+async def test_gnani_tts_logs_the_session_against_the_deployment_the_router_picked():
+    websocket, relay = await _serve(
+        f"model={ALIAS}", _router({**_gnani_deployment(), "model_info": {"id": "gnani-deployment-1"}})
+    )
+
+    routed: Final = _only_call(relay).routed_deployment
+    assert websocket.closed is None
+    assert routed is not None
+    assert (routed.model_group, routed.model_info.get("id"), routed.custom_llm_provider) == (
+        ALIAS,
+        "gnani-deployment-1",
+        "gnani",
+    )
 
 
 def _openai_deployment() -> Mapping[str, object]:

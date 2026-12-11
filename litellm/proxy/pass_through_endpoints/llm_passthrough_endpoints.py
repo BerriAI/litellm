@@ -229,6 +229,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
     DeploymentPricingResolver,
+    WebSocketRoutedDeployment,
     WebSocketSessionMeter,
 )
 from litellm.types.passthrough_endpoints.tinyfish import (
@@ -4323,7 +4324,7 @@ class _WebsocketRelay(Protocol):
         meter: WebSocketSessionMeter | None = None,
         client_text_rewriter: Callable[[str], str | None] | None = None,
         model: str | None = None,
-        model_group: str | None = None,
+        routed_deployment: WebSocketRoutedDeployment | None = None,
         logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
         idle_close_seconds: float | None = None,
         on_upstream_connect_failure: Callable[[Exception], None] | None = None,
@@ -4765,7 +4766,11 @@ async def gnani_tts_websocket_route(
         meter=GnaniSpeechMeter(model=provider_model, character_rate=character_rate),
         client_text_rewriter=partial(pin_tts_frame_model, provider_model),
         model=model,
-        model_group=model_group,
+        routed_deployment=WebSocketRoutedDeployment(
+            model_group=model_group,
+            model_info=as_str_mapping(deployment.get("model_info")) or {},
+            custom_llm_provider=LlmProviders.GNANI.value,
+        ),
         logs_upstream_frame=logs_gnani_tts_frame,
         idle_close_seconds=_GNANI_WS_IDLE_CLOSE_SECONDS,
         on_upstream_connect_failure=partial(
