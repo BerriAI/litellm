@@ -6,10 +6,11 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias, get_args
 from urllib.parse import quote
 
+from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent, Tool
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
-from litellm.proxy._types import SpecialMCPServerNames, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.service import (
     Artifact,
@@ -92,9 +93,8 @@ _SHARE_DESCRIPTION: Final = (
     "same. Use this when the user asks to share a page with their team, with everyone, or with particular "
     "people, or to stop sharing it. add_users and remove_users change the invited people one at a time and "
     "leave everyone else as they are. Name each person by their exact email address or user ID. When you only "
-    "have a name, pass it: nothing is changed, and you get back the people it could be. Ask the user which "
-    "person they mean before calling again with that person's email address or user ID, and never pick one "
-    "yourself."
+    "have a name, keys with directory search access can get suggestions. Ask the user to confirm the exact "
+    "email address or user ID before sharing with a suggested person."
 )
 
 
@@ -463,8 +463,23 @@ def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
+def _can_suggest_recipients(key: UserAPIKeyAuth) -> bool:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    route: Final = "/user/filter/ui"
+    if not RouteChecks.is_allowed_on_proxy(route):
+        return False
+    try:
+        RouteChecks.should_call_route(route, key)
+        if key.user_role != LitellmUserRoles.PROXY_ADMIN:
+            RouteChecks.custom_admin_only_route_check(route)
+    except HTTPException:
+        return False
+    return True
+
+
 async def _run(
-    call: _ToolCall, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
+    call: _ToolCall, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, key: UserAPIKeyAuth
 ) -> "GatewayNativeToolRun":
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
 
@@ -538,6 +553,7 @@ async def _run(
                 viewer,
                 call.artifact_id,
                 visibility=call.visibility,
+                suggest_recipients=_can_suggest_recipients(key),
                 add=call.add_users,
                 remove=call.remove_users,
             )
@@ -622,7 +638,7 @@ async def dispatch_artifact_tool(
                 if manage_requested and isinstance(call, _FindArguments) and call.scope == "manage"
                 else replace(caller, is_admin=False)
             )
-            return await _run(call, prisma_client, settings, viewer)
+            return await _run(call, prisma_client, settings, viewer, user_api_key_auth)
         except ValidationError as error:
             return GatewayNativeToolRun(_invalid(bare_name, error))
 
