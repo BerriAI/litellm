@@ -6,6 +6,9 @@ Covers ``failed_tracking_alert``, ``budget_alerts``, ``alerting_handler``,
 
 from __future__ import annotations
 
+import asyncio
+import smtplib
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock
@@ -15,8 +18,10 @@ from fastapi import HTTPException
 from prisma.errors import PrismaError
 
 from litellm._service_logger import ServiceTypes
+from litellm.caching.redis_cache import RedisCache
 from litellm.litellm_core_utils import litellm_logging
 from litellm.proxy._types import AlertType, CallInfo, Litellm_EntityType
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import ProxyLogging
 
 
@@ -161,9 +166,7 @@ async def test_budget_alerts_soft_budget_with_alert_emails_bypasses_global(proxy
 @pytest.mark.asyncio
 async def test_budget_alerts_slack_failure_is_reported_without_escaping_dispatch(proxy_logging, caplog):
     proxy_logging.alerting = ["slack"]
-    proxy_logging.slack_alerting_instance = MagicMock(
-        budget_alerts=AsyncMock(side_effect=ConnectionError("slack"))
-    )
+    proxy_logging.slack_alerting_instance = MagicMock(budget_alerts=AsyncMock(side_effect=ConnectionError("slack")))
     proxy_logging.email_logging_instance = None
     await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
     assert "Budget alert dispatch failed (ConnectionError)" in caplog.text
@@ -352,18 +355,16 @@ async def test_failure_handler_with_capture_exception_invoked(proxy_logging, mon
 async def test_failure_handler_propagates_service_logging_error_raises(proxy_logging, monkeypatch):
     proxy_logging.alert_types = [AlertType.db_exceptions]
     proxy_logging.alerting_handler = AsyncMock()
-    proxy_logging.service_logging_obj = MagicMock(
-        async_service_failure_hook=AsyncMock(side_effect=RuntimeError("svc"))
-    )
+    proxy_logging.service_logging_obj = MagicMock(async_service_failure_hook=AsyncMock(side_effect=RuntimeError("svc")))
     monkeypatch.setattr(litellm_logging, "capture_exception", None)
     with pytest.raises(RuntimeError):
-        await proxy_logging.failure_handler(
-            original_exception=Exception("x"), duration=0.0, call_type="db_read"
-        )
+        await proxy_logging.failure_handler(original_exception=Exception("x"), duration=0.0, call_type="db_read")
 
 
 @pytest.mark.asyncio
-async def test_team_percentage_event_does_not_duplicate_legacy_hard_budget_dispatch(proxy_logging: ProxyLogging) -> None:
+async def test_team_percentage_event_does_not_duplicate_legacy_hard_budget_dispatch(
+    proxy_logging: ProxyLogging,
+) -> None:
     proxy_logging.alerting = ["webhook", "email"]
     webhook: Final = AsyncMock()
     email: Final = AsyncMock()
@@ -377,3 +378,64 @@ async def test_team_percentage_event_does_not_duplicate_legacy_hard_budget_dispa
     dispatched: Final = [(call.kwargs["type"], call.kwargs["user_info"].team_id) for call in webhook.await_args_list]
     assert dispatched == [("team_budget", "shared-team")]
     assert [call.kwargs["type"] for call in email.await_args_list] == ["max_budget_alert", "team_budget"]
+
+
+class _SharedCounterRedis(RedisCache):
+    def __init__(self) -> None:
+        self.counts: dict[str, float] = {}  # mutable-ok: stands in for the Redis server both workers write to
+
+    async def async_increment(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double skips the span
+        self, key: str, value: float, ttl: int | None = None, **kwargs: object
+    ) -> float:
+        self.counts[key] = self.counts.get(key, 0) + value
+        return self.counts[key]
+
+
+def _shared_by_router(worker: ProxyLogging, redis: RedisCache) -> None:
+    worker.share_budget_alert_claims(redis)
+
+
+def _shared_by_coordination(worker: ProxyLogging, redis: RedisCache) -> None:
+    worker.update_values(redis_cache=redis)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("share", (_shared_by_router, _shared_by_coordination))
+async def test_two_workers_sharing_redis_send_one_team_member_threshold_email(
+    mock_callbacks_disabled: object,
+    monkeypatch: pytest.MonkeyPatch,
+    share: Callable[[ProxyLogging, RedisCache], None],
+) -> None:
+    for provider in ("SENDGRID_API_KEY", "RESEND_API_KEY", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_USE_SSL"):
+        monkeypatch.delenv(provider, raising=False)
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_PORT", "25")
+    monkeypatch.setenv("SMTP_TLS", "False")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
+    connection: Final = MagicMock()
+    monkeypatch.setattr(smtplib, "SMTP", MagicMock(return_value=connection))
+    redis: Final = _SharedCounterRedis()
+    workers: Final = (
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+    member: Final = CallInfo(
+        user_id="member",
+        team_id="team",
+        user_email="member@example.com",
+        spend=6.0,
+        max_budget=10.0,
+        event_group=Litellm_EntityType.TEAM_MEMBER,
+        max_budget_alert_emails={"50": []},
+    )
+    running: Final = asyncio.all_tasks()
+    for worker in workers:
+        share(worker, redis)
+        assert worker.email_logging_instance is not None
+        await worker.email_logging_instance.budget_alerts(type="max_budget_alert", user_info=member)
+    await asyncio.gather(*(asyncio.all_tasks() - running))
+
+    assert [call.kwargs["to_addrs"] for call in connection.__enter__.return_value.send_message.call_args_list] == [
+        "member@example.com"
+    ]
+    assert redis.counts == {"email_budget_alerts:max_budget_alert:50:team_member:member:team": 2}

@@ -2789,14 +2789,12 @@ class ProxyLogging:
             alerting=self.alerting,
             internal_usage_cache=self.internal_usage_cache.dual_cache,
         )
+        self.budget_alert_claims: Final = DualCache()
         self.email_logging_instance: _BudgetAlertEmailer | None = None
         if BaseEmailLogger is not None:
             email_logger_class: Final = _get_email_logger_class()
             if email_logger_class is not None:
-                # All email logger classes now accept internal_usage_cache
-                self.email_logging_instance = email_logger_class(
-                    internal_usage_cache=self.internal_usage_cache.dual_cache,
-                )
+                self.email_logging_instance = email_logger_class(internal_usage_cache=self.budget_alert_claims)
         self.premium_user = premium_user
         self.service_logging_obj = ServiceLogging()
         self.session_spend_totals: Final = SessionSpendTotals(lambda: self.internal_usage_cache.dual_cache.redis_cache)
@@ -2936,10 +2934,14 @@ class ProxyLogging:
 
         if redis_cache is not None:
             self.internal_usage_cache.dual_cache.redis_cache = redis_cache
+            self.budget_alert_claims.redis_cache = redis_cache
             self.file_usage_cache.dual_cache.redis_cache = redis_cache
             self.message_thread_owner_cache.dual_cache.redis_cache = redis_cache
             self.db_spend_update_writer.redis_update_buffer.redis_cache = redis_cache
             self.db_spend_update_writer.pod_lock_manager.redis_cache = redis_cache
+
+    def share_budget_alert_claims(self, redis_cache: RedisCache) -> None:
+        self.budget_alert_claims.redis_cache = redis_cache
 
     def _add_proxy_hooks(self, llm_router: Router | None = None):
         """
