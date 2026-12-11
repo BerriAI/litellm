@@ -20,6 +20,7 @@ use litellm_auth_aws::{
     resolve_bedrock_region,
 };
 use litellm_llms_types::formats::messages::{MessagesOptionalParams, MessagesRequest};
+use litellm_llms_types::providers::bedrock::split_bedrock_region_path;
 use litellm_llms_types::providers::bedrock::{INVOKE_PATH, INVOKE_STREAM_PATH};
 use litellm_router_types::LitellmParams;
 use serde_json::Value;
@@ -43,7 +44,6 @@ use crate::bedrock::{
         GUARDRAIL_CONFIG_PARAM, bedrock_invoke_guardrail_headers,
     },
     common_utils::{
-        split_bedrock_region_path,
         structured_output::{
             NATIVE_OUTPUT_UNSUPPORTED, bedrock_native_output_format,
             bedrock_native_output_retry_requested, is_bedrock_native_output_rejection,
@@ -154,6 +154,19 @@ pub(crate) fn region_from_model(model: &str) -> Option<String> {
         .or_else(|| split_bedrock_region_path(model).0.map(str::to_string))
 }
 
+fn model_id_param(litellm_params: &LitellmParams) -> Option<&str> {
+    litellm_params
+        .extra
+        .get(MODEL_ID_PARAM)
+        .and_then(Value::as_str)
+}
+
+fn invoke_region(model: &str, litellm_params: &LitellmParams) -> Option<String> {
+    model_id_param(litellm_params)
+        .and_then(get_aws_region_from_model_arn)
+        .or_else(|| region_from_model(model))
+}
+
 /// Port of Python's `AmazonInvokeConfig.get_complete_url`.
 fn invoke_url(
     api_base: Option<&str>,
@@ -163,14 +176,12 @@ fn invoke_url(
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String, Error> {
     let aws = &litellm_params.aws;
-    let model_id = get_bedrock_model_id(
-        model,
-        litellm_params
-            .extra
-            .get(MODEL_ID_PARAM)
-            .and_then(Value::as_str),
+    let model_id = get_bedrock_model_id(model, model_id_param(litellm_params));
+    let region = resolve_bedrock_region(
+        invoke_region(model, litellm_params).as_deref(),
+        aws,
+        env_lookup,
     );
-    let region = resolve_bedrock_region(region_from_model(model).as_deref(), aws, env_lookup);
     let path = if stream {
         INVOKE_STREAM_PATH
     } else {
@@ -328,6 +339,14 @@ impl MessagesAuth for BedrockInvokeMessagesConfig {
 }
 
 impl MessagesDialect for BedrockInvokeMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
@@ -806,6 +825,50 @@ mod tests {
                 })
                 .unwrap(),
             "https://bedrock-runtime.us-west-2.amazonaws.com/model/my%2Fprofile/invoke"
+        );
+    }
+
+    #[rstest]
+    #[case::arn_model_id_beats_the_region_segment(
+        ARN,
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A086734376398%3Ainference-profile%2Fglobal.anthropic.claude-sonnet-4-5-20250929-v1%3A0/invoke",
+        "us-east-1"
+    )]
+    #[case::plain_model_id_keeps_the_region_segment(
+        "my/profile",
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/my%2Fprofile/invoke",
+        "us-west-2"
+    )]
+    fn a_region_path_with_a_model_id_goes_to_and_signs_for_the_same_region(
+        #[case] model_id: &str,
+        #[case] expected_url: &str,
+        #[case] expected_region: &str,
+    ) {
+        let model = "bedrock/invoke/us-west-2/us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+        let litellm_params: LitellmParams = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "model_id": model_id,
+        }))
+        .unwrap();
+        let url = BedrockInvokeMessagesConfig
+            .get_complete_url(None, model, &litellm_params, false, &|_| None)
+            .unwrap();
+        let validated = BedrockInvokeMessagesConfig
+            .validate_environment(
+                Vec::new(),
+                None,
+                model,
+                &MessagesOptionalParams::default(),
+                &litellm_params,
+                &|_| None,
+            )
+            .unwrap();
+        let AuthScheme::AwsSigV4 { region, .. } = validated.auth.signed_for_aws_host(&url) else {
+            panic!("expected SigV4");
+        };
+        assert_eq!(
+            (url.as_str(), region.as_str()),
+            (expected_url, expected_region)
         );
     }
 

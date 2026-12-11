@@ -325,18 +325,21 @@ def make_spend_log_row() -> Callable[..., Dict[str, Any]]:
 class FakeRedisList:
     def __init__(self) -> None:
         self.items: dict[str, list[str]] = {}
+        self.ttls: dict[str, int] = {}
         self.down = False
 
     def _check_up(self) -> None:
         if self.down:
             raise ConnectionError("redis unreachable")
 
-    async def async_rpush_and_trim(self, key: str, values: list[str], max_len: int) -> int:
+    async def async_rpush_and_trim(self, key: str, values: list[str], max_len: int, ttl: int | None = None) -> int:
         self._check_up()
         stored = self.items.setdefault(key, [])
         stored.extend(str(v) for v in values)
         pushed_len = len(stored)
         del stored[:-max_len]
+        if ttl is not None and ttl > 0:
+            self.ttls[key] = ttl
         return pushed_len
 
     async def async_lpop(self, key: str, count: int | None = None, **kwargs: object) -> str | list[str] | None:

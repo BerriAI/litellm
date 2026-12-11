@@ -28,7 +28,7 @@ from litellm.models.plugin_upload import (
     PublishedPlugin,
     has_agent_skill_metadata,
 )
-from litellm.models.skill_submission import SkillProposal, SkillSubmission, SkillSubmissionStore
+from litellm.models.skill_submission import SkillProposal, SkillScanInput, SkillSubmission, SkillSubmissionStore
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_marketplace import (
     MANIFEST_FIELDS,
@@ -60,12 +60,14 @@ from litellm.proxy.deps.repositories import PluginUploadRepositoryDep, SkillSubm
 from litellm.proxy.discovery_endpoints.agent_skills_archive import (
     SkillArchive,
     build_agent_skill_archive,
+    pack_skill_archive,
     read_skill_archive_members,
 )
 from litellm.proxy.discovery_endpoints.skill_download_export import router as download_export_router
 from litellm.proxy.discovery_endpoints.skill_hub_mutations import (
     SkillMutationError,
     archive_writer,
+    draft_scanner,
     publication_error,
     write_skill,
     write_target,
@@ -77,6 +79,7 @@ from litellm.proxy.discovery_endpoints.skill_import import (
     parse_skill_source,
     select_imported_skill,
 )
+from litellm.proxy.discovery_endpoints.skill_scanning import require_scanner, run_scan, running_scan
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.types.proxy.claude_code_endpoints import (
     PluginListItem,
@@ -102,6 +105,7 @@ from litellm.types.proxy.skill_hub import (
     SkillHubVersions,
     SkillSortField,
 )
+from litellm.types.proxy.skill_scanning import SkillScanReport
 
 router: Final = APIRouter(prefix="/skill-hub/skills", tags=["Skills Hub"])
 router.include_router(download_export_router)
@@ -408,15 +412,20 @@ async def upload_skill(
 ) -> SkillHubMutationResponse:
     """Publish a portable skill while retaining Claude marketplace compatibility."""
     store: Final = _require_store(uploads)
-    content: Final = await file.read(MAX_IMPORT_BYTES + 1)
-    if len(content) > MAX_IMPORT_BYTES:
-        raise HTTPException(413, "Skill ZIP must be 10 MiB or smaller")
+    content: Final = await read_skill_zip(file)
     archive: Final = await asyncio.to_thread(build_agent_skill_archive, content)
     if archive is None:
         if metadata is not None:
             return await _publish_legacy_upload(request, store, submissions, caller, content, metadata, version)
         raise HTTPException(422, "Upload a valid Agent Skill with name and description in SKILL.md")
     return await _publish(request, store, submissions, caller, archive, version, None, metadata)
+
+
+async def read_skill_zip(file: UploadFile) -> bytes:
+    content: Final = await file.read(MAX_IMPORT_BYTES + 1)
+    if len(content) > MAX_IMPORT_BYTES:
+        raise HTTPException(413, "Skill ZIP must be 10 MiB or smaller")
+    return content
 
 
 def _creation_version(version: str | None, metadata: SkillHubUpload | None) -> str | None:
@@ -504,6 +513,11 @@ async def import_skill(
             RegisterPluginRequest.model_validate(body.model_dump()),
         )
     store: Final = _require_store(uploads)
+    archive: Final = await import_archive(body, client)
+    return await _publish(request, store, submissions, caller, archive, body.version, body.url, body.metadata)
+
+
+async def import_archive(body: ImportSkillRequest, client: httpx.AsyncClient) -> SkillArchive:
     source: Final = parse_skill_source(body.url, skill=body.skill, ref=body.ref, path=body.path)
     if isinstance(source, SkillImportError):
         raise HTTPException(source.status, source.message)
@@ -513,7 +527,40 @@ async def import_skill(
     archive: Final = await asyncio.to_thread(select_imported_skill, content, source)
     if isinstance(archive, SkillImportError):
         raise HTTPException(archive.status, archive.message)
-    return await _publish(request, store, submissions, caller, archive, body.version, body.url, body.metadata)
+    return archive
+
+
+async def draft_archive(file: UploadFile | None, source: ImportSkillRequest | None, client: httpx.AsyncClient) -> bytes:
+    if source is not None and file is None:
+        return (await import_archive(source, client)).content
+    if file is None or source is not None:
+        raise HTTPException(422, "Provide exactly one skill ZIP or import source")
+    members: Final = await asyncio.to_thread(read_skill_archive_members, await read_skill_zip(file), for_upload=True)
+    if members is None:
+        raise HTTPException(422, "Upload a valid ZIP with SKILL.md and safe supporting files")
+    return await asyncio.to_thread(pack_skill_archive, members)
+
+
+@router.post("/scan", response_model=SkillScanReport)
+async def scan_draft_skill(
+    caller: Annotated[UserAPIKeyAuth, Depends(draft_scanner)],
+    client: Annotated[httpx.AsyncClient, Depends(import_http_client)],
+    file: Annotated[UploadFile | None, File(description="Unpublished Agent Skill ZIP")] = None,
+    source: Annotated[
+        Json[ImportSkillRequest] | None, Form(description="Public skill import selection as JSON")
+    ] = None,
+) -> SkillScanReport:
+    """Scan one ZIP or public import before publishing. Returns a private report without creating a submission."""
+    config, api_key = require_scanner()
+    content: Final = await draft_archive(file, source, client)
+    target: Final = SkillScanInput(running_scan(caller, config), {"source": "archive"}, content)
+    try:
+        report: Final = await run_scan(config, api_key, target)
+    except (asyncio.TimeoutError, TimeoutError):
+        raise HTTPException(504, "Scan timed out. Try scanning again.") from None
+    if isinstance(report, str):
+        raise HTTPException(502, report)
+    return report
 
 
 async def _register_reference(
@@ -614,9 +661,7 @@ async def replace_skill_archive(
         raise HTTPException(existing.status, existing.message)
     if existing is None:
         raise HTTPException(404, "Skill not found")
-    content: Final = await file.read(MAX_IMPORT_BYTES + 1)
-    if len(content) > MAX_IMPORT_BYTES:
-        raise HTTPException(413, "Skill ZIP must be 10 MiB or smaller")
+    content: Final = await read_skill_zip(file)
     publication: Final = await prepare_skill_replacement(request, content, existing, version, caller.user_id)
     return await _mutate(request, publication, existing, _require_store(uploads), submissions, caller)
 

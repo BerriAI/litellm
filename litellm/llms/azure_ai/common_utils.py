@@ -10,6 +10,8 @@ from urllib.parse import urlparse
 import httpx
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import SupportsGet
+from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
 from litellm.secret_managers.main import get_secret_str
@@ -61,6 +63,11 @@ CHAT_COMPLETIONS_PATH: Final = ("chat", "completions")
 _OPENAI_V1_ROUTES: Final = (CHAT_COMPLETIONS_PATH, ("responses",), ("responses", "compact"))
 FOUNDRY_PROJECT_NEXT_SEGMENTS: Final = ((), ("openai",), ("models",), ("v1",))
 FOUNDRY_ROUTE_SUFFIX: Final = re.compile(r"(/api/projects/[^/]+)?(/openai/v1|/openai|/models|/v1)?$")
+
+
+def is_azure_openai_host(api_base: str) -> bool:
+    host: Final = urlparse(api_base).hostname
+    return host is not None and host.endswith((*AZURE_OPENAI_V1_HOST_SUFFIXES, *AZURE_OPENAI_RESOURCE_HOST_SUFFIXES))
 
 
 def is_openai_v1_resource_base(base_url: httpx.URL) -> bool:
@@ -369,8 +376,15 @@ class AzureFoundryModelInfo(BaseLLMModelInfo):
         return api_base or litellm.api_base or get_secret_str("AZURE_AI_API_BASE")
 
     @staticmethod
-    def get_api_key(api_key: str | None = None) -> str | None:
-        return api_key or litellm.api_key or get_secret_str("AZURE_AI_API_KEY")
+    def get_api_key(
+        api_key: str | None = None,
+        litellm_params: SupportsGet | None = None,
+    ) -> str | None:
+        if api_key:
+            return api_key
+        if has_explicit_azure_entra_credentials(litellm_params):
+            return None
+        return litellm.api_key or get_secret_str("AZURE_AI_API_KEY")
 
     @staticmethod
     def get_api_version(api_version: str | None = None) -> str | None:

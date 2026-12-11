@@ -24,6 +24,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm import Router
+from litellm._internal_context import nested_tool_call_failure
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
@@ -51,9 +52,11 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     ParallelSlotAcquisition,
     RateLimitDescriptor,
     RateLimitedModel,
+    RateLimitStatus,
     ReservationOperation,
     ResponsesWebSocketClose,
     TagRateLimit,
+    _merge_ratelimit_statuses_into_additional_headers,  # pyright: ignore[reportPrivateUsage]  # the header merge has no public entry point
     _request_stash,
     atomic_check_and_increment_by_n,
     current_time,
@@ -66,6 +69,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     no_max_tokens_output_floor,
     raise_if_over_limit_before_body,
     request_capacity,
+    resolve_deployment_id_group,
     should_rate_limit,
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3_native import limiter_policy
@@ -82,9 +86,14 @@ from litellm.redis.stores.rate_limits import (
     RateLimitScope,
     RateLimitStore,
 )
-from litellm.responses.streaming_iterator import _record_usage_for_failure
+from litellm.responses.streaming_iterator import (
+    ResponsesWsTokenLimits,
+    _record_usage_for_failure,
+    with_token_limit_checks,
+)
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.extraction import ExtractionResponse
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.mcp import MCPPreCallRequestObject, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -914,6 +923,39 @@ async def test_unconverted_mcp_request_keeps_its_reservation() -> None:
     assert stash is not None
     assert stash.reserved_tokens == 16
     assert _local(handler, _counter("api_key", caller.api_key)) == 16
+
+
+@pytest.mark.asyncio
+async def test_a_rest_mcp_tool_request_and_its_tool_call_spend_one_request_of_the_keys_rpm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.mcp_server.utils import build_synthetic_mcp_request
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(litellm, "callbacks", [handler])
+    caller: Final = UserAPIKeyAuth(api_key=hash_token("rest-mcp-rpm"), rpm_limit=2)
+
+    await ProxyBaseLLMRequestProcessing(
+        data={"name": "add", "arguments": {"a": 1}, "server_id": "math"}
+    ).common_processing_pre_call_logic(
+        request=build_synthetic_mcp_request(path="/mcp-rest/tools/call"),
+        general_settings={},
+        user_api_key_dict=caller,
+        proxy_logging_obj=logger,
+        proxy_config=ProxyConfig(),
+        route_type="call_mcp_tool",
+        skip_guardrails=True,
+    )
+    await logger.pre_call_hook(
+        user_api_key_dict=caller,
+        data=logger.convert_mcp_to_llm_format(MCPPreCallRequestObject(tool_name="add", arguments={"a": 1}), {}),
+        call_type="call_mcp_tool",
+    )
+
+    assert _local(handler, _counter("api_key", caller.api_key, "requests")) == 1
 
 
 @pytest.mark.asyncio
@@ -2929,7 +2971,7 @@ async def test_a_pre_call_after_a_failure_leaves_the_success_charging_project_io
         (("tool-model-over-io-limit", "success"), 100_000, (20, 7, 0, 0)),
     ],
 )
-async def test_a_nested_mcp_pre_call_settles_each_project_io_hold_once_v3(
+async def test_a_nested_mcp_pre_call_is_checked_against_project_io_without_a_hold_of_its_own_v3(
     steps: tuple[str, ...], key_tpm_limit: int | None, expected_counters: tuple[int, int, int, int]
 ) -> None:
     api_key: Final = hash_token("sk-nested-mcp-hold-flags")
@@ -2988,8 +3030,9 @@ async def test_a_nested_mcp_pre_call_settles_each_project_io_hold_once_v3(
                     end_time=now,
                 )
             case "tool-model-over-io-limit":
-                with pytest.raises(ProxyRateLimitError):
+                with pytest.raises(HTTPException) as refused:
                     await mcp_pre_call(data={**request, "model": step})
+                assert refused.value.status_code == 429
             case _:
                 await mcp_pre_call(data={**request, "model": step})
 
@@ -3296,6 +3339,51 @@ async def test_a_later_socket_turn_is_refused_once_the_sockets_agent_tpm_window_
 
 
 @pytest.mark.asyncio
+async def test_a_later_socket_turn_is_refused_once_its_turns_spent_the_teams_ptu_share_v3() -> None:
+    local_cache: Final = DualCache()
+    resolve, _ = _ptu_ceiling_for("t", "test-model", tpm_limit=2000, ratio=4.0)
+    handler: Final = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(local_cache), ptu_team_ceiling_resolver=resolve
+    )
+    api_key: Final = hash_token("sk-socket-turn-ptu")
+    auth: Final = UserAPIKeyAuth(api_key=api_key, team_id="t")
+    await handler.async_pre_call_hook(
+        user_api_key_dict=auth,
+        cache=local_cache,
+        data={"model": "test-model", "litellm_call_id": "socket-open"},
+        call_type=CallTypes.aresponses_websocket.value,
+    )
+
+    async def log_turn(call_id: str) -> None:
+        await handler.async_log_success_event(
+            kwargs={
+                **_socket_turn_kwargs(call_id, {"user_api_key_hash": api_key, "user_api_key_team_id": "t"}),
+                "litellm_params": {"metadata": {"model_group": "test-model"}},
+            },
+            response_obj=_responses_websocket_turn_events(total_tokens=970),
+            start_time=None,
+            end_time=None,
+        )
+
+    async def check() -> None:
+        await handler.enforce_token_limits_for_frame(user_api_key_dict=auth, requested_model="test-model")
+
+    ptu_tokens_at_open: Final = _tokens_counted(handler, "model_per_team_ptu", "t:test-model")
+    await log_turn("turn-1")
+    await check()
+    await log_turn("turn-2")
+    ptu_tokens_before_check: Final = _tokens_counted(handler, "model_per_team_ptu", "t:test-model")
+
+    with pytest.raises(ProxyRateLimitError) as exc_info:
+        await check()
+
+    assert ptu_tokens_before_check - ptu_tokens_at_open == 2 * (960 + 4 * 10)
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.headers["rate_limited_by"] == "model_per_team_ptu"
+    assert _tokens_counted(handler, "model_per_team_ptu", "t:test-model") == ptu_tokens_before_check
+
+
+@pytest.mark.asyncio
 async def test_the_socket_turn_check_ignores_request_limits_and_charges_nothing_v3(monkeypatch) -> None:
     monkeypatch.setenv("LITELLM_RATE_LIMIT_WINDOW_SIZE", "60")
     api_key: Final = hash_token("sk-socket-turn-rpm")
@@ -3315,6 +3403,30 @@ async def test_the_socket_turn_check_ignores_request_limits_and_charges_nothing_
 
     assert _tokens_counted(handler, "api_key", api_key) == tokens_after_open
 
+
+
+@pytest.mark.asyncio
+async def test_a_socket_on_a_key_with_an_output_estimate_admits_a_turn_while_the_last_is_unsettled_v3() -> None:
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    api_key: Final = hash_token("socket-output-estimate")
+    key: Final = UserAPIKeyAuth(api_key=api_key, tpm_limit=20000, metadata={"default_estimated_output_tokens": 8000})
+    await handler.async_pre_call_hook(
+        user_api_key_dict=key,
+        cache=local_cache,
+        data={"model": "gpt-5.4", "litellm_call_id": "socket-open"},
+        call_type=CallTypes.aresponses_websocket.value,
+    )
+    admit: Final = with_token_limit_checks(
+        None, ResponsesWsTokenLimits((handler,), key, "gpt-5.4"), ResponsesWsTurnHistory()
+    )
+    assert admit is not None
+    hundred_token_turn: Final = {"input": "x" * 400}
+
+    _ = await admit(hundred_token_turn)
+    _ = await admit(hundred_token_turn)
+
+    assert _tokens_counted(handler, "api_key", api_key) == 1 + 2 * (100 + 8000)
 
 _REALTIME_MODEL: Final = "gpt-realtime"
 
@@ -3561,7 +3673,7 @@ async def test_a_realtime_turn_charges_the_team_model_window_unless_the_key_owns
 async def test_a_realtime_session_close_charges_no_tokens_beyond_its_turns_v3(
     reservation: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from litellm.cost_calculator import RealtimeAPITokenUsageProcessor
+    from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
 
     monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", reservation)
     local_cache: Final = DualCache()
@@ -4323,6 +4435,132 @@ async def test_mcp_tool_call_inside_admitted_request_reuses_its_parallel_slot() 
         CallTypes.aresponses.value,
     )
     assert await in_flight() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tools_reached_their_pre_calls",
+    [True, False],
+    ids=["tools_failed_after_their_pre_calls", "tools_failed_before_their_pre_calls"],
+)
+@pytest.mark.parametrize(
+    ("request_succeeds", "tokens_counted_at_the_end"),
+    [(False, 0), (True, 15)],
+    ids=["request_fails", "request_succeeds"],
+)
+async def test_failed_mcp_tool_calls_keep_their_requests_parallel_slot_and_reservation(
+    tools_reached_their_pre_calls: bool,
+    request_succeeds: bool,
+    tokens_counted_at_the_end: int,
+) -> None:
+    api_key: Final = hash_token("sk-mcp-tool-failure")
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=api_key, max_parallel_requests=1, tpm_limit=10_000)
+    parallel_key: Final = RateLimitScope("api_key", api_key).gauge
+    owner_call_id: Final = "mcp-tool-failure-owner"
+
+    async def in_flight() -> int:
+        return _gauge_in_flight(handler, _local(handler, parallel_key))
+
+    async def pre_call(data: dict[str, object], call_type: str) -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            cache=local_cache,
+            data=data,
+            call_type=call_type,
+        )
+
+    async def pre_call_from_another_request() -> None:
+        await contextvars.Context().run(
+            asyncio.create_task,
+            pre_call({"model": "gpt-4o-mini", "input": "next request"}, CallTypes.aresponses.value),
+        )
+
+    async def post_call_failure(request_data: dict[str, object]) -> None:
+        await handler.async_post_call_failure_hook(
+            request_data=request_data,
+            original_exception=Exception("call failed"),
+            user_api_key_dict=user_api_key_dict,
+        )
+
+    await pre_call(
+        {
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "add 2 and 3"}],
+            "max_tokens": 50,
+            "litellm_call_id": owner_call_id,
+        },
+        CallTypes.acompletion.value,
+    )
+    request_reservation: Final = _tokens_counted(handler, "api_key", api_key)
+
+    for tool_call_id in ("call_1", "call_2"):
+        if tools_reached_their_pre_calls:
+            await pre_call(
+                {"model": "MCP: add", "messages": [{"role": "user", "content": "Tool: add"}], "mcp_server_name": "math"},
+                CallTypes.call_mcp_tool.value,
+            )
+        with nested_tool_call_failure():
+            await post_call_failure(
+                {"call_type": CallTypes.call_mcp_tool.value, "litellm_call_id": f"{owner_call_id}_{tool_call_id}"}
+            )
+
+    assert request_reservation > 0
+    assert _tokens_counted(handler, "api_key", api_key) == request_reservation
+    assert await in_flight() == 1
+    with pytest.raises(HTTPException):
+        await pre_call_from_another_request()
+
+    if request_succeeds:
+        await handler.async_log_success_event(
+            {"litellm_call_id": owner_call_id, "standard_logging_object": {"metadata": {"user_api_key_hash": api_key}}},
+            ModelResponse(model="gpt-4o-mini", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)),
+            None,
+            None,
+        )
+    else:
+        await post_call_failure({"call_type": CallTypes.acompletion.value, "litellm_call_id": owner_call_id})
+
+    assert _tokens_counted(handler, "api_key", api_key) == tokens_counted_at_the_end
+    assert await in_flight() == 0
+    await pre_call_from_another_request()
+
+
+@pytest.mark.asyncio
+async def test_failed_standalone_mcp_tool_call_frees_its_own_parallel_slot() -> None:
+    api_key: Final = hash_token("sk-standalone-mcp-tool-failure")
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=api_key, max_parallel_requests=1)
+    parallel_key: Final = RateLimitScope("api_key", api_key).gauge
+
+    call_id: Final = "standalone-mcp-tool-call"
+
+    async def pre_call() -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            cache=local_cache,
+            data={
+                "model": "MCP: add",
+                "messages": [{"role": "user", "content": "Tool: add"}],
+                "mcp_server_name": "math",
+                "litellm_call_id": call_id,
+            },
+            call_type=CallTypes.call_mcp_tool.value,
+        )
+
+    await pre_call()
+    assert _gauge_in_flight(handler, _local(handler, parallel_key)) == 1
+
+    await handler.async_post_call_failure_hook(
+        request_data={"call_type": CallTypes.call_mcp_tool.value, "litellm_call_id": call_id},
+        original_exception=Exception("tool failed"),
+        user_api_key_dict=user_api_key_dict,
+    )
+
+    assert _gauge_in_flight(handler, _local(handler, parallel_key)) == 0
+    await contextvars.Context().run(asyncio.create_task, pre_call())
 
 
 @pytest.mark.asyncio
@@ -6649,6 +6887,19 @@ async def test_fail_closed_socket_turn_check_refuses_with_503_when_redis_counter
 
 
 @pytest.mark.asyncio
+async def test_fail_closed_socket_turn_reservation_refuses_with_503_when_redis_counters_are_unreachable():
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("fail-closed-socket-turn-reservation"), tpm_limit=1000)
+    get_or_create_request_stash().owner_litellm_call_id = "responses-websocket-open"
+
+    with pytest.raises(ServiceUnavailableError) as exc:
+        await _handler_with_unreachable_redis(fail_closed=True).reserve_token_limits_for_turn(
+            user_api_key_dict=auth, requested_model="gpt-5.4", turn={"input": "hi"}, history=ResponsesWsTurnHistory()
+        )
+    assert exc.value.status_code == 503
+    assert "fail_closed_rate_limit_enforcement" in str(exc.value)
+
+
+@pytest.mark.asyncio
 async def test_fail_closed_rate_limit_enforcement_is_read_from_general_settings(monkeypatch):
     from litellm.proxy import proxy_server
 
@@ -7297,6 +7548,78 @@ async def test_model_rpm_limit_keyed_by_the_alias_name_still_limits_alias_reques
     assert "model_per_key" in str(exc.value.detail)
 
     await _rpm_request(handler, cache, auth, "target")
+
+
+def _deployment_id_handler(cache: DualCache) -> _PROXY_MaxParallelRequestsHandler:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "group",
+                "litellm_params": {"model": "openai/gpt-5", "api_key": "sk-unused"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("deployment-id", "other-deployment-id")
+        ]
+    )
+    return _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(cache),
+        model_group_resolver=lambda _model: None,
+        deployment_id_group_resolver=partial(resolve_deployment_id_group, router),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "limits, counter_scope",
+    [
+        ({"metadata": {"model_rpm_limit": {"group": 1}}}, "model_per_key"),
+        ({"team_id": "t", "team_metadata": {"model_rpm_limit": {"group": 1}}}, "model_per_key"),
+        ({"org_id": "o", "organization_metadata": {"model_rpm_limit": {"group": 1}}}, "model_per_organization"),
+        ({"project_id": "p", "project_metadata": {"model_rpm_limit": {"group": 1}}}, "model_per_project"),
+    ],
+    ids=["key_metadata", "team_metadata", "organization_metadata", "project_metadata"],
+)
+@pytest.mark.parametrize(
+    "first_name, second_name",
+    [("group", "deployment-id"), ("deployment-id", "group"), ("deployment-id", "deployment-id")],
+    ids=["group_then_id", "id_then_group", "id_twice"],
+)
+async def test_deployment_id_shares_model_rpm_bucket_with_its_model_group(
+    limits: dict[str, object], counter_scope: str, first_name: str, second_name: str
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = _deployment_id_handler(cache)
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-deployment-id"), **limits)
+
+    await _rpm_request(handler, cache, auth, first_name)
+    with pytest.raises(HTTPException) as exc:
+        await _rpm_request(handler, cache, auth, second_name)
+
+    assert exc.value.status_code == 429
+    assert counter_scope in str(exc.value.detail)
+    assert ":group" in str(exc.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_rpm_limit, allowed",
+    [({"group": 1, "deployment-id": 3}, 1), ({"group": 3, "deployment-id": 1}, 1), ({"deployment-id": 2}, 2)],
+    ids=["group_limit_is_lower", "id_limit_is_lower", "id_limit_only"],
+)
+async def test_deployment_id_requests_get_the_lower_of_the_id_and_model_group_rpm_limits(
+    model_rpm_limit: dict[str, int], allowed: int
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = _deployment_id_handler(cache)
+    auth: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-deployment-id-lower"), metadata={"model_rpm_limit": model_rpm_limit}
+    )
+
+    await asyncio.gather(*(_rpm_request(handler, cache, auth, "deployment-id") for _ in range(allowed)))
+    with pytest.raises(HTTPException) as exc:
+        await _rpm_request(handler, cache, auth, "deployment-id")
+
+    assert exc.value.status_code == 429
 
 
 # --- a team's PTU share on a shared Azure provisioned deployment ---------------------------
@@ -8298,18 +8621,13 @@ async def test_a_closed_responses_websocket_gives_back_its_slot_and_tpm_reservat
     cache: Final = DualCache()
     handler, proxy_logging_obj = _responses_websocket_limiter(cache)
     api_key: Final = hash_token("sk-responses-websocket-close")
-    auth: Final = UserAPIKeyAuth(
-        api_key=api_key,
-        tpm_limit=100,
-        max_parallel_requests=1,
-        metadata={"default_estimated_output_tokens": 60},
-    )
+    auth: Final = UserAPIKeyAuth(api_key=api_key, tpm_limit=1, max_parallel_requests=1)
     tokens_key: Final = _counter("api_key", api_key)
     parallel_key: Final = RateLimitScope("api_key", api_key).gauge
 
     await _admit_responses_websocket(handler, cache, auth, "first-socket")
     reserved: Final = int(_local(handler, tokens_key) or 0)
-    assert 2 * reserved > 100
+    assert 2 * reserved > 1
     assert _gauge_in_flight(handler, _local(handler, parallel_key)) == 1
 
     async with _background_work_awaited():
@@ -8525,9 +8843,9 @@ async def test_closing_a_responses_websocket_the_limiter_never_admitted_reports_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("close", "keeps_the_ptu_estimate"), [("turns_finished", True), ("refused_at_open", False)])
-async def test_a_closed_responses_websocket_keeps_the_team_ptu_estimate_only_once_it_served_turns(
-    close: ResponsesWebSocketClose, keeps_the_ptu_estimate: bool
+@pytest.mark.parametrize("close", ["turns_finished", "refused_at_open"])
+async def test_a_closed_responses_websocket_gives_back_its_team_ptu_estimate_whether_or_not_it_served_turns(
+    close: ResponsesWebSocketClose,
 ) -> None:
     cache: Final = DualCache()
     resolve, _ = _ptu_ceiling_for("t", "test-model", tpm_limit=2000, ratio=4.0)
@@ -8554,7 +8872,7 @@ async def test_a_closed_responses_websocket_keeps_the_team_ptu_estimate_only_onc
         await proxy_logging_obj.arelease_responses_websocket_slot(auth, close)
 
     assert ptu_reserved > 0 and key_reserved > 0
-    assert int(_local(handler, ptu_key) or 0) == (ptu_reserved if keeps_the_ptu_estimate else 0)
+    assert int(_local(handler, ptu_key) or 0) == 0
     assert int(_local(handler, tokens_key) or 0) == 0
 
 
@@ -8742,3 +9060,45 @@ async def test_a_responses_websocket_whose_relay_crashed_refunds_its_whole_reser
     await socket.close("relay_failed")
 
     assert socket.key_and_ptu_tokens() == key_and_ptu_tokens_after_close
+
+
+@pytest.mark.asyncio
+async def test_deployment_ids_of_one_model_group_keep_separate_buckets_for_their_own_rpm_limits() -> None:
+    cache: Final = DualCache()
+    handler: Final = _deployment_id_handler(cache)
+    auth: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-deployment-id-separate"),
+        metadata={"model_rpm_limit": {"deployment-id": 1, "other-deployment-id": 1}},
+    )
+
+    await _rpm_request(handler, cache, auth, "deployment-id")
+    await _rpm_request(handler, cache, auth, "group")
+    await _rpm_request(handler, cache, auth, "other-deployment-id")
+    with pytest.raises(HTTPException) as exc:
+        await _rpm_request(handler, cache, auth, "other-deployment-id")
+
+    assert exc.value.status_code == 429
+    assert ":other-deployment-id" in str(exc.value.detail)
+
+
+@pytest.mark.parametrize("counters", [((3, 5), (0, 2)), ((0, 2), (3, 5))], ids=["tightest_last", "tightest_first"])
+def test_ratelimit_headers_report_the_tightest_counter_sharing_a_descriptor_key(
+    counters: tuple[tuple[int, int], ...],
+) -> None:
+    statuses: Final[list[RateLimitStatus]] = [
+        {
+            "code": "OK",
+            "current_limit": limit,
+            "limit_remaining": remaining,
+            "rate_limit_type": "requests",
+            "descriptor_key": "model_per_key",
+        }
+        for remaining, limit in counters
+    ]
+
+    headers: Final = _merge_ratelimit_statuses_into_additional_headers({}, statuses)
+
+    assert headers == {
+        "x-ratelimit-model_per_key-remaining-requests": 0,
+        "x-ratelimit-model_per_key-limit-requests": 2,
+    }

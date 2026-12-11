@@ -8,7 +8,7 @@ use std::{
 use litellm_python_compat::Value;
 use parking_lot::Mutex;
 
-use super::CachedMember;
+use super::MemberEntry;
 use crate::{DecodeError, FromValue, IntoValue, Number};
 
 /// The wire value and the local-only state held for exactly as long as the cache entry.
@@ -56,6 +56,10 @@ impl IntoValue for LocalValue {
 }
 
 impl LocalValue {
+    pub(super) fn is_bool(&self) -> bool {
+        matches!(*self.0.value.lock(), Value::Bool(_))
+    }
+
     pub(super) fn team_roster(&self) -> Option<TeamRoster> {
         let value = self.0.value.lock();
         let Value::Dict(row) = &*value else {
@@ -73,7 +77,7 @@ impl LocalValue {
         Value::Dict(match fields {
             Some(fields) => row
                 .iter()
-                .filter(|(key, _)| fields.iter().any(|field| named(key, field)))
+                .filter(|(key, _)| fields.iter().any(|field| is_named(key, field)))
                 .cloned()
                 .collect::<Vec<_>>(),
             None => {
@@ -85,7 +89,7 @@ impl LocalValue {
                     .filter(|(key, _)| {
                         !["members_with_roles", "members", "admins"]
                             .iter()
-                            .any(|n| named(key, n))
+                            .any(|n| is_named(key, n))
                     })
                     .cloned()
                     .collect::<Vec<_>>();
@@ -100,12 +104,12 @@ impl LocalValue {
         })
     }
 
-    pub(super) fn add_team_spend(&self, delta: f64) -> bool {
+    pub(super) fn add_spend(&self, delta: f64) -> bool {
         let mut value = self.0.value.lock();
         let Value::Dict(fields) = &mut *value else {
             return false;
         };
-        let Some((_, spend)) = fields.iter_mut().find(|(key, _)| named(key, "spend")) else {
+        let Some((_, spend)) = fields.iter_mut().find(|(key, _)| is_named(key, "spend")) else {
             fields.push((Value::Str("spend".into()), Value::Float(delta)));
             return true;
         };
@@ -138,13 +142,13 @@ fn member<'a>(
     }
 }
 
-fn named(key: &Value, name: &str) -> bool {
+fn is_named(key: &Value, name: &str) -> bool {
     matches!(key, Value::Str(key) if key == name)
 }
 
 fn field<'a>(row: &'a [(Value, Value)], name: &str) -> Option<&'a Value> {
     row.iter()
-        .find(|(key, _)| named(key, name))
+        .find(|(key, _)| is_named(key, name))
         .map(|(_, value)| value)
 }
 
@@ -165,11 +169,9 @@ fn member_index(row: &[(Value, Value)]) -> Option<HashMap<String, usize>> {
     };
     let mut index = HashMap::new();
     for (position, value) in members.iter().enumerate() {
-        let member = CachedMember::from_value(value).ok()?;
+        let member = MemberEntry::from_value(value).ok()?;
         if let Some(user_id) = member.user_id {
             index.entry(user_id).or_insert(position);
-        } else if member.user_email.is_none() {
-            return None;
         }
     }
     Some(index)

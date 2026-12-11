@@ -91,7 +91,7 @@ from ..safeguards import (
     proxy_serves_safeguards,
     with_safeguard_results,
 )
-from ..utils import RESPONSES_API_PROVIDERS
+from ..utils import RESPONSES_API_PROVIDERS, messages_with_valid_roles
 from .interceptors import get_messages_interceptors
 from .utils import (
     AnthropicMessagesRequestUtils,
@@ -109,6 +109,7 @@ __all__ = ("anthropic_messages", "anthropic_messages_handler")
 _SAFEGUARD_KWARGS: Final = TypeAdapter(Mapping[str, object])
 _SAFEGUARD_MESSAGES: Final = TypeAdapter(Sequence[Mapping[str, object]])
 _DROP_PATHS: Final = TypeAdapter(list[object])
+_FORWARDED_KWARGS: Final = TypeAdapter(dict[str, object])
 
 
 def additional_drop_paths(kwargs: Mapping[str, object]) -> tuple[str, ...]:
@@ -350,6 +351,16 @@ def _deployment_supports_cache_control_ttl(model_info: object) -> bool:
     return isinstance(model_info, dict) and model_info.get("cache_control_ttl") is True
 
 
+def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
+    match model_info:
+        case {"thinking_always_on": True, "supports_between_tools_thinking": True}:
+            return frozenset({"thinking_always_on", "supports_between_tools_thinking"})
+        case {"thinking_always_on": True}:
+            return frozenset({"thinking_always_on"})
+        case _:
+            return frozenset()
+
+
 def _native_messages_config(
     model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
 ) -> BaseAnthropicMessagesConfig | None:
@@ -360,7 +371,10 @@ def _native_messages_config(
         OpenAILikeAnthropicMessagesConfig,
     )
 
-    return OpenAILikeAnthropicMessagesConfig(cache_control_ttl=_deployment_supports_cache_control_ttl(model_info))
+    return OpenAILikeAnthropicMessagesConfig(
+        cache_control_ttl=_deployment_supports_cache_control_ttl(model_info),
+        thinking_capabilities=_deployment_thinking_capabilities(model_info),
+    )
 
 
 async def _proxy_classifies(model: str, safeguards: object, native_config: BaseAnthropicMessagesConfig | None) -> bool:
@@ -602,7 +616,7 @@ async def anthropic_messages(
     api_base: str | None = None,
     client: AsyncHTTPHandler | None = None,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> AnthropicMessagesResponse | Iterator[bytes] | AsyncIterator[object]:
     """
     Async: Make llm api request in Anthropic /messages API spec.
@@ -613,7 +627,7 @@ async def anthropic_messages(
         messages, system, kwargs, model=model, custom_llm_provider=custom_llm_provider, tools=tools, api_base=api_base
     )
 
-    original_stream: Final = stream or kwargs.get("_websearch_interception_converted_stream", False)
+    original_stream: Final = stream or bool(kwargs.get("_websearch_interception_converted_stream", False))
 
     # Execute pre-request hooks to allow CustomLoggers to modify request.
     # tool_choice is forwarded explicitly (it is a named param, not in kwargs)
@@ -879,7 +893,7 @@ def anthropic_messages_handler(
             api_base=bridge.api_base,
             client=client,
             custom_llm_provider=custom_llm_provider,
-            **kwargs,
+            **_FORWARDED_KWARGS.validate_python(kwargs),
         )
 
     anthropic_messages_provider_config: Final = _native_messages_config(
@@ -941,7 +955,12 @@ def anthropic_messages_handler(
         _refuse_deferred_tools(
             native_stop_sequences_refusal(deferred_tools, stop_sequences, request_tools), drops_deferred_tools_setting
         )
-        request_messages: Final = cast("list[dict[str, object]]", messages)  # cast-ok: the handler takes untyped dicts
+        request_messages: Final = messages_with_valid_roles(
+            cast("list[dict[str, object]]", messages),  # cast-ok: the handler takes untyped dicts
+            original_model,
+            custom_llm_provider,
+            litellm_params.drop_params,
+        )
         from ..deferred_tool_emulation import deferred_tool_emulation, deferred_tools_messages
 
         emulation: Final = deferred_tool_emulation(

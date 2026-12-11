@@ -7,7 +7,8 @@ response-shape helpers the v3 limiter's post-call hooks rely on.
 """
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from types import MappingProxyType
 from typing import Final
 
@@ -132,7 +133,11 @@ async def test_in_memory_project_model_scope_is_charged_its_own_tokens_and_refun
     await store.save_reservation("batch_project_model", reservation)
     popped: Final = await store.pop_reservation("batch_project_model")
     assert popped == BatchEnqueuedTokenReservation(
-        tokens=100, scopes=(key_scope, model_scope), backend="memory", owner=reservation.owner
+        tokens=100,
+        scopes=(key_scope, model_scope),
+        backend="memory",
+        owner=reservation.owner,
+        reservation_id=reservation.reservation_id,
     )
     await store.refund(popped)
     assert isinstance(await store.reserve(tokens=1000, scopes=(key_scope,)), BatchEnqueuedTokenReservation)
@@ -239,15 +244,22 @@ class _OpenBreakerRedis:
         return refused
 
 
-def _counted_batch(monkeypatch: pytest.MonkeyPatch, row_model: str = "gpt-4o", total_tokens: int = 600) -> None:
+def _counted_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    row_model: str = "gpt-4o",
+    total_tokens: int = 600,
+    serving_model: str | None = None,
+) -> None:
     from litellm.proxy.hooks.batch_rate_limiter import BatchFileUsage, PROXY_BatchRateLimiter
+
+    row_models: Final = (row_model,) if serving_model is None else (serving_model, row_model)
 
     async def counted(*_: object, **__: object) -> BatchFileUsage:
         return BatchFileUsage(
             total_tokens=total_tokens,
             request_count=6,
             output_tokens=100,
-            per_model_usage={(row_model,): {"total_tokens": total_tokens, "output_tokens": 100}},
+            per_model_usage={row_models: {"total_tokens": total_tokens, "output_tokens": 100}},
         )
 
     monkeypatch.setattr(PROXY_BatchRateLimiter, "count_input_file_usage", counted)
@@ -262,25 +274,65 @@ def _project_batch_auth(cap: int, **limits: object) -> UserAPIKeyAuth:
     )
 
 
-async def _submit_batch(handler: PROXY_MaxParallelRequestsHandler_v3, auth: UserAPIKeyAuth) -> object:
+async def _submit_batch(
+    handler: PROXY_MaxParallelRequestsHandler_v3, auth: UserAPIKeyAuth, model: str = "gpt-4o"
+) -> object:
     return await handler.async_pre_call_hook(
         auth,
         DualCache(),
-        {"model": "gpt-4o", "input_file_id": "file-abc", "endpoint": "/v1/chat/completions"},
+        {"model": model, "input_file_id": "file-abc", "endpoint": "/v1/chat/completions"},
         "acreate_batch",
     )
 
 
-async def _project_enqueued(handler: PROXY_MaxParallelRequestsHandler_v3, auth: UserAPIKeyAuth) -> int:
-    probe: Final = BatchEnqueuedTokenScope(key="project_model", value=f"{auth.project_id}:gpt-4o", limit=1)
+async def _enqueued_on(handler: PROXY_MaxParallelRequestsHandler_v3, probe: BatchEnqueuedTokenScope) -> int:
     outcome: Final = await handler.batch_enqueued_token_store.reserve(tokens=10**15, scopes=(probe,))
     assert isinstance(outcome, BatchEnqueuedTokenOverLimit)
     return outcome.enqueued
 
 
+async def _project_enqueued(handler: PROXY_MaxParallelRequestsHandler_v3, auth: UserAPIKeyAuth) -> int:
+    return await _enqueued_on(
+        handler, BatchEnqueuedTokenScope(key="project_model", value=f"{auth.project_id}:gpt-4o", limit=1)
+    )
+
+
+async def _pool_enqueued(handler: PROXY_MaxParallelRequestsHandler_v3) -> int:
+    return await _enqueued_on(handler, BatchEnqueuedTokenScope(key="model", value="gpt-4o", limit=1))
+
+
 def _native_handler() -> PROXY_MaxParallelRequestsHandler_v3:
     return PROXY_MaxParallelRequestsHandler_v3(
         internal_usage_cache=InternalUsageCache(DualCache(default_in_memory_ttl=60))
+    )
+
+
+def _no_wildcard_route(_: str) -> None:
+    return None
+
+
+def _pooled_native_handler(
+    pools: Mapping[str, int], wildcard_route: Callable[[str], str | None] = _no_wildcard_route
+) -> PROXY_MaxParallelRequestsHandler_v3:
+    from litellm.proxy.hooks.batch_rate_limiter import PROXY_BatchRateLimiter
+
+    handler: Final = _native_handler()
+    handler.batch_limiter = PROXY_BatchRateLimiter(
+        internal_usage_cache=handler.internal_usage_cache,
+        parallel_request_limiter=handler,
+        time_provider=handler.time_provider,
+        model_batch_enqueued_token_pools=lambda: pools,
+        wildcard_route=wildcard_route,
+    )
+    return handler
+
+
+def _team_batch_auth(team_id: str, model_limits: Mapping[str, int] | None = None, **limits: int) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        api_key=f"team-batch-{uuid.uuid4().hex}",
+        team_id=team_id,
+        team_metadata=None if model_limits is None else {"model_batch_enqueued_token_limit": model_limits},
+        **limits,
     )
 
 
@@ -349,3 +401,133 @@ async def test_a_project_cap_keeps_the_daily_token_cap_and_refunds_the_reservati
 
     assert exc.value.status_code == 429
     assert await _project_enqueued(handler, auth) == 600
+
+
+@pytest.mark.asyncio
+async def test_teams_share_a_models_pool_so_a_second_teams_batch_waits_for_the_first_to_be_refunded(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from starlette.exceptions import HTTPException
+
+    from tests._support.rust_parallel_request_limiter import get_request_stash
+
+    _counted_batch(monkeypatch)
+    handler: Final = _pooled_native_handler(MappingProxyType({"gpt-4o": 1000}))
+
+    await _submit_batch(handler, _team_batch_auth("team-a"))
+    stash: Final = get_request_stash()
+    assert stash is not None and stash.batch_enqueued_reservation is not None
+    first: Final = stash.batch_enqueued_reservation
+    with pytest.raises(HTTPException) as exc:
+        await _submit_batch(handler, _team_batch_auth("team-b"))
+
+    assert exc.value.status_code == 429
+    assert "Batch enqueued token limit exceeded for model: gpt-4o." in str(exc.value.detail)
+    assert "Batch requires 600 tokens but only 400 enqueued tokens remaining out of 1000" in str(exc.value.detail)
+    await handler.batch_enqueued_token_store.refund(first)
+    await _submit_batch(handler, _team_batch_auth("team-b"))
+    assert await _pool_enqueued(handler) == 600
+
+
+@pytest.mark.asyncio
+async def test_models_only_a_wildcard_route_serves_share_that_routes_pool(monkeypatch: pytest.MonkeyPatch):
+    from starlette.exceptions import HTTPException
+
+    from litellm import Router
+    from litellm.proxy.hooks.batch_rate_limiter import wildcard_route_of
+
+    router: Final = Router(
+        model_list=[{"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "sk-wildcard"}}]
+    )
+    _counted_batch(monkeypatch, row_model="openai/gpt-5.5")
+    handler: Final = _pooled_native_handler(
+        MappingProxyType({"openai/*": 1000}), wildcard_route=partial(wildcard_route_of, router)
+    )
+
+    await _submit_batch(handler, _team_batch_auth("team-a"), model="openai/gpt-5.5")
+    with pytest.raises(HTTPException) as exc:
+        await _submit_batch(handler, _team_batch_auth("team-b"), model="openai/gpt-5.4-nano")
+
+    assert exc.value.status_code == 429
+    assert "Batch requires 600 tokens but only 400 enqueued tokens remaining out of 1000" in str(exc.value.detail)
+    assert await _enqueued_on(handler, BatchEnqueuedTokenScope(key="model", value="openai/*", limit=1)) == 600
+
+
+@pytest.mark.asyncio
+async def test_rows_a_model_routed_upload_rewrote_draw_only_from_the_pool_of_the_model_serving_them(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm import Router
+    from litellm.proxy.hooks.batch_rate_limiter import wildcard_route_of
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "batch-gpt", "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "sk-alias"}},
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "sk-wildcard"}},
+        ]
+    )
+    _counted_batch(monkeypatch, row_model="gpt-5.4-mini", serving_model="batch-gpt")
+    handler: Final = _pooled_native_handler(
+        MappingProxyType({"batch-gpt": 1000, "openai/*": 1000}), wildcard_route=partial(wildcard_route_of, router)
+    )
+
+    await _submit_batch(handler, _team_batch_auth("team-a"), model="batch-gpt")
+
+    assert await _enqueued_on(handler, BatchEnqueuedTokenScope(key="model", value="batch-gpt", limit=1)) == 600
+    assert await _enqueued_on(handler, BatchEnqueuedTokenScope(key="model", value="openai/*", limit=1)) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_pool_only_batch_still_hits_the_per_minute_counters_and_its_pool_reservation_is_refunded(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from starlette.exceptions import HTTPException
+
+    _counted_batch(monkeypatch)
+    handler: Final = _pooled_native_handler(MappingProxyType({"gpt-4o": 10_000}))
+
+    with pytest.raises(HTTPException) as exc:
+        await _submit_batch(handler, _team_batch_auth("team-a", rpm_limit=1, tpm_limit=10))
+
+    assert exc.value.status_code == 429
+    assert "Batch enqueued token limit" not in str(exc.value.detail)
+    assert await _pool_enqueued(handler) == 0
+
+
+@pytest.mark.asyncio
+async def test_pooled_team_allocations_on_every_model_the_batch_runs_keep_the_per_minute_limits_and_refund_the_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from starlette.exceptions import HTTPException
+
+    _counted_batch(monkeypatch)
+    handler: Final = _pooled_native_handler(MappingProxyType({"gpt-4o": 10_000}))
+    auth: Final = _team_batch_auth("team-a", {"gpt-4o": 10_000}, rpm_limit=1, tpm_limit=10, tpd_limit=10)
+
+    with pytest.raises(HTTPException) as exc:
+        await _submit_batch(handler, auth)
+
+    assert exc.value.status_code == 429
+    assert "Batch enqueued token limit" not in str(exc.value.detail)
+    assert await _pool_enqueued(handler) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_team_wide_enqueued_token_limit_lifts_the_per_minute_and_daily_counters(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _counted_batch(monkeypatch)
+    handler: Final = _pooled_native_handler(MappingProxyType({"gpt-4o": 10_000}))
+    auth: Final = UserAPIKeyAuth(
+        api_key=f"team-batch-{uuid.uuid4().hex}",
+        team_id="team-a",
+        team_metadata={"batch_enqueued_token_limit": 10_000, "model_batch_enqueued_token_limit": {"gpt-4o": 10_000}},
+        rpm_limit=1,
+        tpm_limit=10,
+        tpd_limit=10,
+    )
+
+    await _submit_batch(handler, auth)
+    await _submit_batch(handler, auth)
+
+    assert await _pool_enqueued(handler) == 1200

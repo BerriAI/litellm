@@ -6,27 +6,31 @@ import datetime
 import functools
 import gc
 import importlib.abc
+import inspect
 import io
 import json
 import logging
 import os
 import sys
-import types
 import threading
-import wave
-from concurrent.futures import Future
 import time
 import traceback
 import tracemalloc
+import types
+import uuid
+import wave
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
-from datetime import datetime as datetime_standard_logging, datetime as datetime_unit_test, datetime as dt_object
+from datetime import datetime as datetime_standard_logging
+from datetime import datetime as datetime_unit_test
+from datetime import datetime as dt_object
 from importlib.machinery import ModuleSpec
 from io import BytesIO
 from pathlib import Path
 from types import MappingProxyType, ModuleType
-from typing import ClassVar, Final, Literal, TypeAlias, cast
+from typing import ClassVar, Final, List, Literal, Optional, TypeAlias, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -34,7 +38,8 @@ import pytest
 import pytest_asyncio
 import respx
 from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
-from openai import AsyncOpenAI, BadRequestError as OpenAIBadRequestError
+from openai import AsyncOpenAI
+from openai import BadRequestError as OpenAIBadRequestError
 from openai._legacy_response import HttpxBinaryResponseContent
 from pydantic import BaseModel, TypeAdapter
 
@@ -50,32 +55,24 @@ from litellm.constants import (
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
     LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
     REDACTED_BY_LITELLM,
+    REDACTED_HEADER_VALUE,
     SENTRY_PII_DENYLIST,
 )
-from litellm.cost_calculator import ocr_batch_cost
+from litellm.cost.ocr.calculator import ocr_batch_cost
 from litellm.files.streaming import FileContentStreamingResponse
 from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.athina import AthinaLogger
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import Abort, CallContext, CustomLoggerV2, Field, Hook, OptOutBy, Patch, on
-from litellm.integrations.custom_logger_v2.host import V2Outcome, get_dispatcher
 from litellm.integrations.custom_logger_v2.call import CallFacts
+from litellm.integrations.custom_logger_v2.host import V2Outcome, get_dispatcher
 from litellm.integrations.custom_logger_v2.offpath import InProcessSink
 from litellm.integrations.custom_logger_v2.selection import RequestSelection, Selection
-from litellm.types.integrations.custom_logger_v2 import LoggedKeyIdentity as V2LoggedKeyIdentity
-from litellm.types.integrations.custom_logger_v2 import MetadataKind as V2MetadataKind
-from litellm.types.integrations.custom_logger_v2 import Outcome as V2RecordOutcome
-from litellm.types.integrations.custom_logger_v2 import Usage as V2Usage
-from litellm.types.integrations.custom_logger_v2 import UsageRecord as V2UsageRecord
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.llms.custom_llm import CustomLLM, CustomLLMError
 from litellm.integrations.opentelemetry import OpenTelemetry
 from litellm.integrations.otel.logger import OpenTelemetryV2
 from litellm.integrations.prompt_cache_alerts.detector import PromptCacheAlertLogger
 from litellm.litellm_core_utils import litellm_logging, streaming_handler
-from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
-from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsSpend,
     Logging,
@@ -85,30 +82,40 @@ from litellm.litellm_core_utils.litellm_logging import (
     get_standard_logging_object_payload,
     set_callbacks,
 )
+from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.anthropic.messages.native.handler import anthropic_messages as python_anthropic_messages
 from litellm.llms.base_llm.ocr.transformation import OCRUsageInfo
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.custom_llm import CustomLLM, CustomLLMError
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.hooks.parallel_request_limiter_v3_native import ParallelRequestLimiterNativeLogger
-from litellm.proxy.types_utils.utils import get_instance_fn
 from litellm.proxy.hooks.cache_control_check import PROXY_CacheControlCheck
-from litellm.proxy.mcp_server.operations import fire_mcp_tool_call_failure_logging
 from litellm.proxy.hooks.max_iterations_limiter import PROXY_MaxIterationsHandler
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
+from litellm.proxy.hooks.parallel_request_limiter_v3_native import ParallelRequestLimiterNativeLogger
+from litellm.proxy.mcp_server.operations import fire_mcp_tool_call_failure_logging
+from litellm.proxy.types_utils.utils import get_instance_fn
 from litellm.proxy.utils import InternalUsageCache
-from litellm.types.mcp import MCPPostCallResponseObject
-from litellm.vector_stores.main import asearch as vector_store_search
+from litellm.types.integrations.custom_logger_v2 import LoggedKeyIdentity as V2LoggedKeyIdentity
+from litellm.types.integrations.custom_logger_v2 import MetadataKind as V2MetadataKind
+from litellm.types.integrations.custom_logger_v2 import Outcome as V2RecordOutcome
+from litellm.types.integrations.custom_logger_v2 import Usage as V2Usage
+from litellm.types.integrations.custom_logger_v2 import UsageRecord as V2UsageRecord
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage, ResponseCompletedEvent, ResponsesAPIResponse
+from litellm.types.mcp import MCPPostCallResponseObject
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     CallTypes,
     CostBreakdown,
     Delta,
+    GenericStreamingChunk,
     ImageResponse,
     ImageUsage,
     ImageUsageInputTokensDetails,
+    LiteLLMCommonStrings,
     LiteLLMRealtimeStreamLoggingObject,
     ModelResponse,
     ModelResponseStream,
@@ -121,12 +128,8 @@ from litellm.types.utils import (
     TextCompletionResponse,
     Usage,
 )
+from litellm.vector_stores.main import asearch as vector_store_search
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-
-
-import inspect
-from typing import List, Optional
-from litellm.types.utils import GenericStreamingChunk, LiteLLMCommonStrings
 
 
 @pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))
@@ -868,6 +871,16 @@ def test_input_events_reach_the_replacement_and_not_the_global_callback_it_repla
     logging_obj.post_call(original_response="ok", input="", api_key="")
 
     assert events == ["replacement pre", "replacement post"]
+
+
+def test_a_request_param_named_call_type_does_not_change_the_call_type_callbacks_see(
+    logging_obj: LitellmLogging,
+) -> None:
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={"call_type": CallTypes.pass_through.value}
+    )
+
+    assert logging_obj.model_call_details["call_type"] == "completion"
 
 
 def test_get_masked_api_base(logging_obj):
@@ -1617,6 +1630,144 @@ def test_logging_success_path_reads_custom_pydantic_hidden_params() -> None:
         "request_tag": "preserved",
         "hidden_params": {"response_cost": 0.25, "custom_field": "preserved"},
     }
+
+
+UNPRICED_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a5md7k8bk571"
+
+
+def _unpriced_bedrock_arn_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    return tuple(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "LiteLLM" and "priced at $0" in record.getMessage()
+    )
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "model_info", "warns"),
+    [
+        ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {}, True),
+        (
+            {"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"},
+            {"base_model": "anthropic.claude-haiku-5-5-typo"},
+            True,
+        ),
+        ({"model": "bedrock/converse/my-claude", "model_id": UNPRICED_PROFILE_ARN}, {}, True),
+        ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {"base_model": "us.anthropic.claude-haiku-5-5"}, False),
+        (
+            {
+                "model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}",
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            },
+            {},
+            False,
+        ),
+    ],
+    ids=[
+        "no-base_model",
+        "unpriced-base_model",
+        "profile-arn-as-model_id",
+        "priced-base_model",
+        "explicitly-free-custom-pricing",
+    ],
+)
+def test_every_call_logged_at_zero_through_an_unpriced_bedrock_arn_warns_with_its_own_reason(
+    litellm_params: dict[str, object],
+    model_info: dict[str, object],
+    warns: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude-arn",
+                "litellm_params": {"aws_region_name": "us-east-1", **litellm_params},
+                "model_info": model_info,
+            }
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        costs: Final = tuple(
+            router.completion(
+                model="claude-arn", messages=[{"role": "user", "content": "hi"}], mock_response="hello there"
+            )._hidden_params["response_cost"]
+            for _ in range(2)
+        )
+
+    warnings: Final = _unpriced_bedrock_arn_warnings(caplog)
+    assert len(warnings) == (len(costs) if warns else 0)
+    assert all(f"Bedrock ARN '{UNPRICED_PROFILE_ARN}'" in warning for warning in warnings)
+    assert all('reason="unpriced_bedrock_arn"' in warning for warning in warnings)
+    assert all(cost == 0.0 for cost in costs) or not warns
+
+
+def test_every_call_through_a_bedrock_arn_registered_with_only_a_multiplier_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model: Final = f"bedrock/converse/{UNPRICED_PROFILE_ARN}"
+    litellm.register_model(
+        {model: {"regional_processing_uplift_multiplier_us": 1.1, "litellm_provider": "bedrock", "mode": "chat"}}
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "claude-arn", "litellm_params": {"model": model, "aws_region_name": "us-east-1"}}]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        costs: Final = tuple(
+            router.completion(
+                model="claude-arn", messages=[{"role": "user", "content": "hi"}], mock_response="hello there"
+            )._hidden_params["response_cost"]
+            for _ in range(2)
+        )
+
+    warnings: Final = _unpriced_bedrock_arn_warnings(caplog)
+    assert costs == (0.0, 0.0)
+    assert len(warnings) == len(costs)
+    assert all(f"Bedrock ARN '{UNPRICED_PROFILE_ARN}'" in warning for warning in warnings)
+
+
+def test_every_sdk_call_through_an_unpriced_bedrock_arn_warns_though_its_cost_cannot_be_calculated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        costs: Final = tuple(
+            litellm.completion(
+                model=f"bedrock/converse/{UNPRICED_PROFILE_ARN}",
+                messages=[{"role": "user", "content": "hi"}],
+                aws_region_name="us-east-1",
+                mock_response=ModelResponse(
+                    model=UNPRICED_PROFILE_ARN, usage=Usage(prompt_tokens=15, completion_tokens=14, total_tokens=29)
+                ),
+            )._hidden_params.get("response_cost")
+            for _ in range(2)
+        )
+
+    warnings: Final = _unpriced_bedrock_arn_warnings(caplog)
+    assert not any(costs)
+    assert len(warnings) == len(costs)
+    assert all(f"Bedrock ARN '{UNPRICED_PROFILE_ARN}'" in warning for warning in warnings)
+    assert all('reason="unpriced_bedrock_arn"' in warning for warning in warnings)
+
+
+def test_an_sdk_call_through_a_bedrock_arn_with_zero_per_call_rates_is_not_flagged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        response: Final = litellm.completion(
+            model=f"bedrock/converse/{UNPRICED_PROFILE_ARN}",
+            messages=[{"role": "user", "content": "hi"}],
+            aws_region_name="us-east-1",
+            input_cost_per_token=0,
+            output_cost_per_token=0,
+            mock_response=ModelResponse(
+                model=UNPRICED_PROFILE_ARN, usage=Usage(prompt_tokens=15, completion_tokens=14, total_tokens=29)
+            ),
+        )
+
+    assert response._hidden_params.get("response_cost") == 0.0
+    assert _unpriced_bedrock_arn_warnings(caplog) == ()
 
 
 class TestZeroCostDiagnostic:
@@ -4897,7 +5048,9 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
 
     class LoggingOnlyGuardrail(CustomGuardrail):
         def logging_hook(self, kwargs: dict[str, object], result: object, call_type: str) -> tuple[dict, object]:
-            return ({**kwargs, "messages": list(_VLLM_MASKED_MESSAGES)} if masks else {**kwargs, "scanned": True}), result
+            return (
+                {**kwargs, "messages": list(_VLLM_MASKED_MESSAGES)} if masks else {**kwargs, "scanned": True}
+            ), result
 
         async def async_logging_hook(
             self, kwargs: dict[str, object], result: object, call_type: str
@@ -6003,6 +6156,49 @@ def test_logging_preserves_missing_usage_without_accepting_request_metadata(
     assert payload is not None
     assert payload["metadata"]["usage_object"] == (response.usage.model_dump() if usage is not None else {})
     assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("turn_off_message_logging", [True, False])
+def test_standard_logging_payload_redacts_recovered_provider_errors_when_message_logging_is_off(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, turn_off_message_logging: bool
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", turn_off_message_logging)
+    echoed: Final = "-".join(("echoed", "prompt", str(uuid.uuid4())))
+    logging_obj.record_recovered_provider_errors(
+        [
+            {
+                "attempt": 1,
+                "status_code": 400,
+                "trigger": "thinking_strip",
+                "error_type": "invalid_request_error",
+                "error_message": f"messages.0.content: {echoed}",
+            }
+        ]
+    )
+    now: Final = datetime_unit_test(2026, 1, 1, 12, 0, 0)
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+
+    assert payload is not None
+    expected_message: Final = REDACTED_BY_LITELLM if turn_off_message_logging else f"messages.0.content: {echoed}"
+    assert payload["recovered_provider_errors"] == [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": expected_message,
+        }
+    ], payload["recovered_provider_errors"]
 
 
 @pytest.mark.parametrize(
@@ -10280,8 +10476,8 @@ def test_restore_correlation_context_safe_to_call_repeatedly(monkeypatch):
 
 
 def test_restore_correlation_context_does_not_resanitize(monkeypatch):
-    from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm._logging import _sanitize_correlation_id
+    from litellm.litellm_core_utils.litellm_logging import Logging
 
     monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
     trace_id_var.set("outer-trace")
@@ -10428,11 +10624,11 @@ class TestNonInferenceCallTypesAreNotBilled:
         assert cost == 0.0
 
     def test_retrieved_usage_is_not_re_reported_in_standard_logging_payload(self):
+        from datetime import datetime
+
         from litellm.litellm_core_utils.litellm_logging import (
             get_standard_logging_object_payload,
         )
-
-        from datetime import datetime
 
         logging_obj = self._logging_obj("aget_responses")
         now = datetime.now()
@@ -10765,6 +10961,31 @@ def test_pre_call_redacts_and_masks_raw_request(logging_obj):
     raw_api_base = logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_api_base"]
     assert _GEMINI_KEY not in raw_api_base
     assert "key=*****" in raw_api_base
+
+
+def test_pre_call_masks_the_vertex_labels_header_in_logs_but_not_on_the_wire(logging_obj):
+    labels: Final = base64.b64encode(json.dumps({"user": "jane@example.com"}).encode()).decode()
+    outbound_headers: Final = {"X-Vertex-AI-Labels": labels, "anthropic-version": "vertex-2023-10-16"}
+    metadata: Final = {"user_api_key_alias": "qa-key"}
+    logging_obj.model_call_details["litellm_params"] = {"metadata": metadata}
+    logging_obj.log_raw_request_response = True
+
+    logging_obj.pre_call(
+        input="hi",
+        api_key="",
+        additional_args={
+            "api_base": "https://us-east5-aiplatform.googleapis.com/v1/claude:rawPredict",
+            "headers": outbound_headers,
+            "complete_input_dict": {},
+        },
+    )
+
+    assert logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_headers"] == {
+        "X-Vertex-AI-Labels": REDACTED_HEADER_VALUE,
+        "anthropic-version": "vertex-2023-10-16",
+    }
+    assert labels not in metadata["raw_request"]
+    assert outbound_headers["X-Vertex-AI-Labels"] == labels
 
 
 _PRIVATE_RAW_REQUEST_ARGS: Final = {
@@ -11372,25 +11593,35 @@ def test_resolve_vertex_location_for_cost_default_region(monkeypatch):
     assert _resolve("vertex_ai", None, None, "gemini-3.5-flash") == "us-central1"
 
 
+def test_resolve_vertex_location_for_cost_without_a_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A retrieve of a raw Vertex batch id carries no model, and still prices in its configured location."""
+    monkeypatch.delenv("VERTEXAI_LOCATION", raising=False)
+    monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+    monkeypatch.setattr(litellm, "vertex_location", None)
+
+    assert _resolve("vertex_ai", {"vertex_location": "europe-west1"}, None, None) == "europe-west1"
+    assert _resolve("vertex_ai", {}, None, None) == _resolve("vertex_ai", {}, None, "a-model-missing-from-the-cost-map")
+
+
 def test_resolve_mantle_region_for_cost(monkeypatch):
     """Bedrock Mantle requests resolve the served region the way dispatch does (explicit
     aws_region_name, then the api_base host, then the default); other providers get None."""
-    from litellm.litellm_core_utils.litellm_logging import _resolve_mantle_region_for_cost
+    from litellm.litellm_core_utils.litellm_logging import resolve_mantle_region_for_cost
 
     for var in ("BEDROCK_MANTLE_REGION", "BEDROCK_MANTLE_API_BASE", "AWS_REGION_NAME", "AWS_REGION"):
         monkeypatch.delenv(var, raising=False)
 
-    assert _resolve_mantle_region_for_cost("bedrock", {"aws_region_name": "us-gov-west-1"}) is None
-    assert _resolve_mantle_region_for_cost(None, {"aws_region_name": "us-gov-west-1"}) is None
-    assert _resolve_mantle_region_for_cost("bedrock_mantle", {"aws_region_name": "us-gov-west-1"}) == "us-gov-west-1"
+    assert resolve_mantle_region_for_cost("bedrock", {"aws_region_name": "us-gov-west-1"}) is None
+    assert resolve_mantle_region_for_cost(None, {"aws_region_name": "us-gov-west-1"}) is None
+    assert resolve_mantle_region_for_cost("bedrock_mantle", {"aws_region_name": "us-gov-west-1"}) == "us-gov-west-1"
     assert (
-        _resolve_mantle_region_for_cost(
+        resolve_mantle_region_for_cost(
             "bedrock_mantle",
             {"api_base": "https://bedrock-mantle.us-gov-west-1.api.aws/openai/v1/chat/completions"},
         )
         == "us-gov-west-1"
     )
-    assert _resolve_mantle_region_for_cost("bedrock_mantle", None) == "us-east-1"
+    assert resolve_mantle_region_for_cost("bedrock_mantle", None) == "us-east-1"
 
 
 @pytest.mark.parametrize(
@@ -12665,7 +12896,7 @@ def test_deployment_pricing_model_info_carries_the_published_output_batch_tier_w
 def test_batch_cost_calculator_bills_the_carried_output_tier_when_the_deployment_declares_its_own_input_rate(
     _published_batch_model: None,
 ) -> None:
-    from litellm.cost_calculator import batch_cost_calculator
+    from litellm.cost.batch.calculator import batch_cost_calculator
     from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
     from litellm.types.utils import Usage
 
@@ -14323,6 +14554,7 @@ def test_enterprise_alerting_loggers_resolves_real_classes():
     from litellm_enterprise.enterprise_callbacks.send_emails.resend_email import ResendEmailLogger
     from litellm_enterprise.enterprise_callbacks.send_emails.sendgrid_email import SendGridEmailLogger
     from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPEmailLogger
+
     from litellm.litellm_core_utils import litellm_logging as logging_module
 
     logging_module._enterprise_alerting_loggers.cache_clear()
@@ -14342,6 +14574,7 @@ def test_enterprise_alerting_loggers_falls_back_without_disabling_callback_contr
     from litellm_enterprise.enterprise_callbacks.callback_controls import (
         EnterpriseCallbackControls,
     )
+
     from litellm.integrations.custom_logger import CustomLogger
     from litellm.litellm_core_utils import litellm_logging as logging_module
 
@@ -14382,10 +14615,11 @@ def test_init_email_alerting_logger_reuses_instance(
     integration: Literal["smtp_email", "resend_email", "sendgrid_email"],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.litellm_core_utils import litellm_logging as logging_module
     from litellm_enterprise.enterprise_callbacks.send_emails.resend_email import ResendEmailLogger
     from litellm_enterprise.enterprise_callbacks.send_emails.sendgrid_email import SendGridEmailLogger
     from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPEmailLogger
+
+    from litellm.litellm_core_utils import litellm_logging as logging_module
 
     logger_class: Final = (
         SMTPEmailLogger
@@ -14420,9 +14654,10 @@ def test_init_email_alerting_logger_reuses_instance(
 
 
 def test_init_pagerduty_logger_reuses_instance(monkeypatch):
-    from litellm.types.integrations.pagerduty import AlertingConfig
     from litellm_enterprise.enterprise_callbacks.pagerduty.pagerduty import PagerDutyAlerting
+
     from litellm.litellm_core_utils import litellm_logging as logging_module
+    from litellm.types.integrations.pagerduty import AlertingConfig
 
     monkeypatch.setenv("PAGERDUTY_API_KEY", "test-pagerduty-key")
     logging_module._in_memory_loggers.clear()
@@ -14965,6 +15200,37 @@ def test_get_model_cost_information_keeps_a_priced_response_model_that_echoes_wi
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+def test_get_model_cost_information_reports_deployment_prices_declared_under_another_provider() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "cross-provider-priced",
+                "litellm_params": {
+                    "model": "anthropic/deepseek-v4-flash",
+                    "api_base": "https://example.invalid",
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_token": 2.1e-6,
+                    "output_cost_per_token": 8.4e-6,
+                },
+                "model_info": {"litellm_provider": "deepseek"},
+            },
+        ]
+    )
+
+    result: Final = StandardLoggingPayloadSetup.get_model_cost_information(
+        base_model=None,
+        custom_pricing=True,
+        custom_llm_provider="anthropic",
+        init_response_obj=ModelResponse(model="deepseek-v4-flash", choices=[]),
+        router_model_id=router.registry().all()[0]["model_info"]["id"],
+    )
+
+    assert result["model_map_value"] is not None
+    assert result["model_map_value"]["input_cost_per_token"] == 2.1e-6
+    assert result["model_map_value"]["output_cost_per_token"] == 8.4e-6
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 def test_standard_logging_payload_uses_deployment_when_no_base_model():
     """metadata["deployment"] is used for cost-map lookup when base_model is not set."""
     from datetime import datetime as datetime_standard_logging
@@ -15035,7 +15301,11 @@ def test_get_hidden_params():
     assert result.get("upstream_provider") is None
 
     # assert all fields in StandardLoggingHiddenParams are present
-    assert all(field in result for field in StandardLoggingHiddenParams.__annotations__ if field != "upstream_provider")
+    assert all(
+        field in result
+        for field in StandardLoggingHiddenParams.__annotations__
+        if field not in {"upstream_provider", "provider_response_id"}
+    )
 
     # Test with valid params
     hidden_params = {
@@ -15058,7 +15328,11 @@ def test_get_hidden_params():
     assert result["additional_headers"]["x_ratelimit_limit_requests"] == 2000
     assert result.get("upstream_provider") == "serving-site-a"
     # assert all fields in StandardLoggingHiddenParams are present
-    assert all(field in result for field in StandardLoggingHiddenParams.__annotations__ if field != "upstream_provider")
+    assert all(
+        field in result
+        for field in StandardLoggingHiddenParams.__annotations__
+        if field not in {"upstream_provider", "provider_response_id"}
+    )
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
@@ -15394,7 +15668,6 @@ def test_cost_breakdown_in_standard_logging_payload():
     Tests input_cost, output_cost, tool_usage_cost, and total_cost fields.
     """
     import time
-
     from datetime import datetime as datetime_standard_logging
 
     from litellm.litellm_core_utils.litellm_logging import (
@@ -16717,8 +16990,8 @@ def test_record_native_bedrock_guardrail_bills_nothing_for_a_response_served_fro
 def test_record_native_bedrock_guardrail_bills_each_call_its_own_trace_when_calls_share_one_metadata_dict() -> None:
     import datetime
 
+    from litellm.cost.shared.guardrail_cost import guardrail_information_cost
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_information_cost
 
     shared_metadata = {"tag": "x"}
     traces = tuple(
@@ -16788,6 +17061,113 @@ async def test_a_redacted_video_poll_still_tells_the_spend_callbacks_the_video_f
     ((kwargs, response_obj),) = recorder.events
     assert not isinstance(response_obj, VideoObject)
     assert job_to_charge_once(kwargs, response_obj, 0.42) == ChargeOnceJob(kind="video", job_id="video_abc")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("recorded_prompt_tokens", "priced"),
+    [(20, False), (None, True)],
+    ids=["recorded_charge", "no_recorded_charge"],
+)
+async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_without_pricing_it_again(
+    monkeypatch: pytest.MonkeyPatch, recorded_prompt_tokens: int | None, priced: bool
+) -> None:
+    from litellm.batches.batch_utils import BatchCostUsageResult, RecordedBatchCost
+    from litellm.litellm_core_utils import litellm_logging as logging_module
+    from litellm.types.utils import LiteLLMBatch, Usage
+
+    class Recorder(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.costs: tuple[object, ...] = ()
+            self.metadata: tuple[object, ...] = ()
+            self.models: tuple[object, ...] = ()
+            self.total_tokens: tuple[object, ...] = ()
+            self.request_counts: tuple[object, ...] = ()
+            self.cost_splits: tuple[object, ...] = ()
+
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            self.costs = (*self.costs, kwargs.get("response_cost"))
+            self.metadata = (*self.metadata, kwargs["litellm_params"]["litellm_metadata"])
+            self.models = (*self.models, kwargs.get("model"))
+            self.total_tokens = (
+                *self.total_tokens,
+                getattr(getattr(response_obj, "usage", None), "total_tokens", None),
+            )
+            cost_breakdown: Final = kwargs["standard_logging_object"]["cost_breakdown"]
+            self.cost_splits = (*self.cost_splits, (cost_breakdown["input_cost"], cost_breakdown["output_cost"]))
+            hidden_params: Final = getattr(response_obj, "_hidden_params", {})
+            self.request_counts = (
+                *self.request_counts,
+                (hidden_params.get("batch_successful_requests"), hidden_params.get("batch_failed_requests")),
+            )
+
+    handle_completed_batch: Final = AsyncMock(
+        return_value=BatchCostUsageResult(
+            cost=0.42,
+            usage=Usage(prompt_tokens=20, completion_tokens=18, total_tokens=38),
+            models=["gpt-4o-mini"],
+            successful_requests=1,
+            failed_requests=0,
+            prompt_cost=0.1,
+            completion_cost=0.32,
+        )
+    )
+    monkeypatch.setattr(logging_module, "handle_completed_batch", handle_completed_batch)
+    recorder: Final = Recorder()
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    logging_obj: Final = LitellmLogging(
+        model=None,
+        messages=[],
+        stream=False,
+        call_type="aretrieve_batch",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="retrieve-1",
+        function_id="retrieve-1",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"metadata": {}, "litellm_metadata": {}},
+        optional_params={},
+        custom_llm_provider="openai",
+    )
+    if recorded_prompt_tokens is not None:
+        logging_obj.recorded_batch_cost = RecordedBatchCost(
+            cost=0.42,
+            model="gpt-4o-mini",
+            prompt_tokens=recorded_prompt_tokens,
+            completion_tokens=18,
+            total_tokens=38,
+            successful_requests=1,
+            failed_requests=0,
+            prompt_cost=0.1,
+            completion_cost=0.32,
+        )
+
+    batch_sent_to_the_client: Final = LiteLLMBatch(
+        id="batch_abc",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-in",
+        object="batch",
+        status="completed",
+        output_file_id="file-out",
+    )
+    await logging_obj.async_success_handler(result=batch_sent_to_the_client)
+
+    assert handle_completed_batch.await_count == (1 if priced else 0)
+    assert priced or batch_sent_to_the_client.usage is None
+    assert priced or "response_cost" not in batch_sent_to_the_client._hidden_params
+    assert recorder.costs == (0.42,)
+    assert recorder.metadata == ({},), "the recorded cost must stay out of the metadata callbacks receive"
+    assert recorder.models == ("gpt-4o-mini",)
+    assert recorder.total_tokens == (38,)
+    assert recorder.request_counts == ((1, 0),)
+    assert recorder.cost_splits == ((0.1, 0.32),)
 
 
 @pytest.mark.asyncio
@@ -17857,12 +18237,15 @@ async def test_an_unscoped_acompletion_hands_attempt_ended_call_facts_and_derive
 
 
 class _IdentityReader(CustomLoggerV2):
-    def __init__(self) -> None:
+    def __init__(self, call_id: str) -> None:
+        self.call_id = call_id
         self.seen: list[tuple[object, object]] = []
         self.done = threading.Event()
 
     @on(Hook.attempt_ended, reads={Field.logged_key_identity, Field.key_identity}, awaited=True)
     async def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
+        if ctx.call is None or ctx.call.ids.call_id != self.call_id:
+            return
         self.seen.append((getattr(view, "logged_key_identity", None), getattr(view, "key_identity", None)))
         self.done.set()
 
@@ -17870,7 +18253,7 @@ class _IdentityReader(CustomLoggerV2):
 async def test_an_sdk_call_hands_attempt_ended_the_key_identity_its_logged_metadata_carries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reader: Final = _IdentityReader()
+    reader: Final = _IdentityReader("identity-call")
     _plane_lists(monkeypatch)
     monkeypatch.setattr(litellm, "callbacks", [reader])
 
@@ -17878,6 +18261,7 @@ async def test_an_sdk_call_hands_attempt_ended_the_key_identity_its_logged_metad
         model="gpt-4o",
         messages=[{"role": "user", "content": "hi"}],
         mock_response="ok",
+        litellm_call_id="identity-call",
         user="end-user-body",
         metadata={"user_api_key_team_id": 7, "user_api_key_alias": "sdk-key", "user_api_key_end_user_id": "eu-1"},
     )
@@ -18454,3 +18838,101 @@ async def test_a_provider_set_after_setup_reaches_callbacks_in_both_fields(
 
     assert await provider_logs.next_providers() == ("cohere", "cohere")
     assert request_params == {"metadata": {}}
+
+
+def test_standard_logging_and_spend_logs_record_fireworks_served_model():
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    now: Final = datetime_unit_test(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    response: Final = ModelResponse(
+        id="chatcmpl-auto-1",
+        model="auto",
+        usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+    )
+    response.hidden_params = {
+        "additional_headers": {
+            "llm_provider-x-firerouter-served-model": "glm-5p3-flash",
+        }
+    }
+    logging_obj: Final = LitellmLogging(
+        model="accounts/fireworks/routers/auto",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    kwargs: Final = {
+        "model": "accounts/fireworks/routers/auto",
+        "custom_llm_provider": "fireworks_ai",
+        "call_type": "completion",
+        "response_cost": 0.0042,
+        "litellm_call_id": "call-1",
+        "litellm_params": {
+            "metadata": {
+                "model_group": "auto",
+                "user_api_key_hash": "key-hash-1",
+                "user_api_key_user_id": "dev-1",
+                "user_api_key_team_id": "team-1",
+            }
+        },
+    }
+
+    slp: Final = get_standard_logging_object_payload(
+        kwargs=kwargs,
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert slp is not None
+    assert slp["model"] == "glm-5p3-flash"
+    assert slp["model_group"] == "auto"
+    assert slp["response_cost"] == 0.0042
+
+    spend_payload: Final = get_logging_payload(
+        kwargs={**kwargs, "standard_logging_object": slp},
+        response_obj=response,
+        start_time=now,
+        end_time=now,
+    )
+    assert spend_payload["model"] == "glm-5p3-flash"
+    assert spend_payload["model_group"] == "auto"
+    assert spend_payload["spend"] == 0.0042
+
+
+def test_non_fireworks_provider_ignores_firerouter_served_model_header():
+    now: Final = datetime_unit_test(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    response: Final = ModelResponse(
+        id="chatcmpl-openai-1",
+        model="gpt-4o",
+        usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+    response.hidden_params = {"additional_headers": {"llm_provider-x-firerouter-served-model": "spoofed-model"}}
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="call-2",
+        function_id="fn-2",
+    )
+    slp: Final = get_standard_logging_object_payload(
+        kwargs={
+            "model": "gpt-4o",
+            "custom_llm_provider": "openai",
+            "call_type": "completion",
+            "litellm_call_id": "call-2",
+            "litellm_params": {"metadata": {"model_group": "gpt-4o"}},
+        },
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert slp is not None
+    assert slp["model"] == "gpt-4o"

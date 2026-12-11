@@ -21,12 +21,14 @@ from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.redact_messages import perform_redaction
 from litellm.llms.gemini.empty_image_response import UnservedImageError
-from litellm.proxy._types import ProxyException, SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.collector import SpendEventConsumer
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction
 from litellm.proxy.db.spend_log_tool_index import response_tool_call_names
+from litellm._internal_context import nested_tool_call_failure
 from litellm.proxy.hooks.proxy_track_cost_callback import (
     HealthProbeFailureBiller,
     ProxyDBLogger,
@@ -1164,6 +1166,28 @@ async def test_async_post_call_failure_hook_releases_budget_reservation_before_r
 
 
 @pytest.mark.asyncio
+async def test_a_failed_tool_call_inside_the_request_leaves_the_requests_budget_reservation_open() -> None:
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="test_api_key",
+        request_route="/custom/route",
+        budget_reservation={"reserved_cost": 0.5, "entries": []},
+    )
+
+    async def fail(error: str) -> None:
+        await ProxyDBLogger().async_post_call_failure_hook(
+            request_data={}, original_exception=Exception(error), user_api_key_dict=user_api_key_dict
+        )
+
+    with nested_tool_call_failure():
+        await fail("tool failed")
+    assert user_api_key_dict.budget_reservation is not None
+    assert user_api_key_dict.budget_reservation.get("finalized") is None
+
+    await fail("request failed")
+    assert user_api_key_dict.budget_reservation.get("finalized") is True
+
+
+@pytest.mark.asyncio
 async def test_should_continue_failure_tracking_when_budget_release_fails():
     logger = ProxyDBLogger()
     budget_reservation = {"reserved_cost": 0.5, "entries": []}
@@ -1828,8 +1852,20 @@ class _FailedTrackingAlerts:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("call_type", "alerted"), [("_aresponses_websocket", True), ("_arealtime", False)])
-async def test_track_cost_callback_alerts_on_a_websocket_turn_with_no_logging_object(call_type: str, alerted: bool):
+@pytest.mark.parametrize(
+    ("call_type", "alerted"),
+    [
+        ("_aresponses_websocket", True),
+        ("acreate_interaction", True),
+        ("_arealtime", False),
+        ("aget_interaction", False),
+        ("adelete_interaction", False),
+        ("acancel_interaction", False),
+    ],
+)
+async def test_track_cost_callback_alerts_on_a_call_with_no_logging_object_only_when_it_is_billed(
+    call_type: str, alerted: bool
+):
     kwargs: Final = {
         "call_type": call_type,
         "model": "gpt-5-mini",
@@ -2407,6 +2443,67 @@ async def test_enrich_failure_metadata_with_full_key_lookup():
         assert result["user_api_key_org_id"] == "fetched-org-id"
         assert result["user_api_key_project_id"] == "fetched-project-id"
         assert result["user_api_key_team_alias"] == "fetched-team-alias"
+
+
+@pytest.mark.asyncio
+async def test_enrich_remembers_a_key_missing_from_the_db_for_the_auth_cache_ttl():
+    """
+    A custom_auth identity is not a stored virtual key. Its lookup miss must not reach the database again on every
+    request, and the database is asked again once the auth cache TTL has passed so a key created later is picked up.
+    """
+    stored_key: Final = UserAPIKeyAuth(token="custom-auth-hash-not-stored", key_alias="created-later")
+    load_key: Final = AsyncMock(return_value=None)
+
+    def unresolved_metadata() -> dict[str, object]:
+        return {"user_api_key": "custom-auth-hash-not-stored", "user_api_key_team_alias": "team-alias"}
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache(default_in_memory_ttl=0.2)),
+        patch("litellm.proxy.auth.auth_checks.load_key_object", load_key),
+    ):
+        for _ in range(5):
+            result = await ProxyDBLogger._enrich_failure_metadata_with_key_info(unresolved_metadata())
+            assert result.get("user_api_key_alias") is None
+        assert load_key.await_count == 1
+
+        load_key.return_value = stored_key
+        await asyncio.sleep(0.25)
+        result = await ProxyDBLogger._enrich_failure_metadata_with_key_info(unresolved_metadata())
+        assert result["user_api_key_alias"] == "created-later"
+        assert load_key.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_enrich_remembers_as_many_missing_keys_as_the_auth_cache_holds_and_none_with_a_zero_ttl():
+    load_key: Final = AsyncMock(return_value=None)
+    callers: Final = tuple(f"custom-auth-caller-{n}" for n in range(300))
+
+    async def aliases_of_every_caller() -> set[object]:
+        return {
+            (await ProxyDBLogger._enrich_failure_metadata_with_key_info({"user_api_key": caller})).get(
+                "user_api_key_alias"
+            )
+            for caller in callers
+        }
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.auth.auth_checks.load_key_object", load_key),
+    ):
+        with patch(
+            "litellm.proxy.proxy_server.user_api_key_cache",
+            UserApiKeyCache(default_in_memory_ttl=60, max_size_in_memory=300),
+        ):
+            assert await aliases_of_every_caller() == {None}
+            load_key.return_value = UserAPIKeyAuth(token="created-later-hash", key_alias="created-later")
+            assert await aliases_of_every_caller() == {None}
+
+        load_key.return_value = None
+        with patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache(default_in_memory_ttl=0)):
+            assert await aliases_of_every_caller() == {None}
+            load_key.return_value = UserAPIKeyAuth(token="created-later-hash", key_alias="created-later")
+            assert await aliases_of_every_caller() == {"created-later"}
 
 
 @pytest.mark.asyncio
@@ -4710,6 +4807,30 @@ async def test_async_post_call_failure_hook_settles_the_reservation_but_writes_n
     assert release.await_args.kwargs["budget_reservation"] is user_api_key_dict.budget_reservation
     assert len(writer.rows) == rows_written
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("marked", "rows_written"), [(False, 1), (True, 0)], ids=["refused-caller", "failed-authentication"]
+)
+async def test_async_post_call_failure_hook_writes_no_row_for_a_failed_authentication(
+    marked: bool, rows_written: int
+) -> None:
+    writer: Final = _RecordingSpendWriter()
+    refusal: Final = ProxyException(
+        message="Authentication Error, Invalid API key provided.",
+        type=ProxyErrorTypes.auth_error,
+        param=None,
+        code=401,
+    )
+    if marked:
+        mark_authentication_failure(refusal)
+    await ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, writer)).async_post_call_failure_hook(
+        request_data={"metadata": dict[str, object]()},
+        original_exception=refusal,
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", request_route="/chat/completions"),
+    )
+    assert len(writer.rows) == rows_written
 
 class _RecordedCharges:
     def __init__(self, outcomes: tuple[bool, ...]) -> None:

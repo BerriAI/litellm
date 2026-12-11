@@ -12,11 +12,12 @@ import contextlib
 import contextvars
 import os
 import re
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal, NoReturn
 from unittest.mock import patch
 
 import pytest
@@ -25,10 +26,11 @@ pytest.importorskip("opentelemetry")
 
 from opentelemetry import baggage, trace  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from opentelemetry.context import attach  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from opentelemetry.sdk.trace import ReadableSpan  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
     InMemorySpanExporter,
 )
-from opentelemetry.trace import SpanKind  # noqa: E402
+from opentelemetry.trace import INVALID_SPAN, SpanKind  # noqa: E402
 from opentelemetry.trace.status import StatusCode  # noqa: E402
 
 from litellm._internal_context import (  # noqa: E402
@@ -41,6 +43,7 @@ from litellm.constants import (  # noqa: E402
     SESSION_ID_GENERATED_METADATA_KEY,
 )
 from litellm.integrations.otel import (  # noqa: E402
+    DEFAULT_BAGGAGE_METADATA_KEYS,
     GenAI,
     LiteLLM,
     OpenTelemetryV2Config,
@@ -55,6 +58,7 @@ from litellm.integrations.otel.model.spans import (  # noqa: E402
 from litellm.integrations.otel.model.utils import to_ns, to_seconds  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.context import (  # noqa: E402
+    request_trace_scope,
     reset_mcp_message_trace_carrier,
     reset_mcp_message_transport_span,
     set_mcp_message_trace_carrier,
@@ -1865,6 +1869,94 @@ def test_pre_call_hook_seeds_baggage_onto_server_and_child_spans():
     )
 
 
+_KEY_IDENTITY_ATTRIBUTES: Final = frozenset(
+    {
+        LiteLLM.TEAM_ID,
+        LiteLLM.TEAM_ALIAS,
+        LiteLLM.TEAM_METADATA,
+        LiteLLM.KEY_HASH,
+        LiteLLM.END_USER,
+        f"{LiteLLM.METADATA_PREFIX}team_id",
+        f"{LiteLLM.METADATA_PREFIX}team_alias",
+    }
+)
+
+
+def _key_identity_attributes(span: ReadableSpan) -> frozenset[str]:
+    return frozenset(
+        key
+        for key in span.attributes
+        if key in _KEY_IDENTITY_ATTRIBUTES or key.startswith(f"{LiteLLM.METADATA_PREFIX}user_api_key")
+    )
+
+
+@pytest.mark.parametrize("opened_at_provider_handoff", [True, False])
+def test_redact_user_api_key_info_keeps_key_identity_off_every_span(
+    monkeypatch: pytest.MonkeyPatch, opened_at_provider_handoff: bool
+) -> None:
+    import litellm
+
+    class _EndUserAuth(_Auth):
+        org_id = "o1"
+        end_user_id = "eu1"
+
+    monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(
+            exporter="in_memory",
+            baggage_promoted_keys=[
+                LiteLLM.TEAM_ID,
+                LiteLLM.TEAM_ALIAS,
+                LiteLLM.TEAM_METADATA,
+                LiteLLM.KEY_HASH,
+                LiteLLM.END_USER,
+                GenAI.REQUEST_MODEL,
+            ],
+            baggage_team_metadata_keys=["tier"],
+            baggage_metadata_keys=[*DEFAULT_BAGGAGE_METADATA_KEYS, "team_id", "team_alias"],
+        )
+    )
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    kwargs: Final = {
+        **_kwargs(
+            payload=_payload(
+                end_user="eu1",
+                metadata={
+                    "team_id": "t1",
+                    "team_alias": "team one",
+                    "user_api_key_team_id": "t1",
+                    "user_api_key_team_alias": "team one",
+                    "user_api_key_hash": "hash1",
+                    "user_api_key_user_id": "u1",
+                    "user_api_key_org_id": "o1",
+                    "user_api_key_alias": "k1",
+                    "user_api_key_end_user_id": "eu1",
+                    "user_api_key_team_metadata": {"tier": "gold"},
+                },
+            )
+        ),
+        "api_call_start_time": datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc),
+    }
+
+    async def _flow() -> None:
+        await logger.async_pre_call_hook(_EndUserAuth(), None, {"model": "gpt-4o"}, "completion")
+        if opened_at_provider_handoff:
+            logger.log_pre_api_call(model="gpt-4o", messages=[], kwargs=kwargs)
+        await logger.async_log_success_event(kwargs, None, None, None)
+        await logger.async_service_success_hook(payload=_ServicePayload("redis", "set"), parent_otel_span=server)
+
+    with trace.use_span(server, end_on_exit=False):
+        asyncio.run(_flow())
+    server.end()
+
+    spans: Final = exporter.get_finished_spans()
+    assert {span.name for span in spans} == {LITELLM_PROXY_REQUEST_SPAN_NAME, "chat gpt-4o", "redis set"}
+    assert {span.name: _key_identity_attributes(span) for span in spans} == dict.fromkeys(
+        (span.name for span in spans), frozenset()
+    )
+    assert all(span.attributes[GenAI.REQUEST_MODEL] == "gpt-4o" for span in spans)
+
+
 @pytest.mark.parametrize("guardrails_only", [False, True])
 def test_proxy_pre_call_hook_seeds_request_metadata_without_a_listed_otel_callback(monkeypatch, guardrails_only):
     """A V2 logger that is registered but not in ``litellm.callbacks`` (a team-only destination) still gets the
@@ -2393,6 +2485,195 @@ def test_background_service_call_with_timing_emits_root_span(monkeypatch):
     assert spans[0].kind is SpanKind.CLIENT
 
 
+@pytest.fixture
+def set_background_job_tracing(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[bool], None]]:
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    def set_enabled(enabled: bool) -> None:
+        monkeypatch.setenv("LITELLM_OTEL_V2", str(enabled))
+        is_otel_v2_enabled.cache_clear()
+
+    yield set_enabled
+    is_otel_v2_enabled.cache_clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("v2_enabled", "config_value", "db_override", "tracing"),
+    [
+        (True, True, None, "grouped"),
+        (True, False, True, "grouped"),
+        (True, False, None, "off"),
+        (True, True, False, "off"),
+        (False, True, None, "unchanged"),
+    ],
+)
+async def test_each_background_job_run_groups_service_spans_only_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    set_background_job_tracing: Callable[[bool], None],
+    v2_enabled: bool,
+    config_value: bool,
+    db_override: bool | None,
+    tracing: Literal["grouped", "off", "unchanged"],
+) -> None:
+    from litellm.integrations.otel.runtime import background_job_span, traced_background_job
+    from litellm.proxy import proxy_server
+
+    set_background_job_tracing(v2_enabled)
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(exporter="in_memory", emit_background_service_spans=config_value)
+    )
+    logger.background_service_spans_db_override = db_override
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+
+    async def flush(*, operation: str) -> str:
+        with background_job_span("nested_flush"):
+            for service in ("postgres", "redis"):
+                await logger.async_service_success_hook(
+                    payload=_ServicePayload(service, operation), start_time=1.0, end_time=2.0
+                )
+        return operation
+
+    run = traced_background_job("spend_flush", flush)
+    assert await run(operation="first") == "first"
+    assert await run(operation="second") == "second"
+    spans = exporter.get_finished_spans()
+    roots = [span for span in spans if span.parent is None]
+    if tracing == "grouped":
+        assert [(span.name, span.kind, span.links) for span in roots] == [
+            ("litellm.background.spend_flush", SpanKind.INTERNAL, ()),
+            ("litellm.background.spend_flush", SpanKind.INTERNAL, ()),
+        ]
+        assert roots[0].context.trace_id != roots[1].context.trace_id
+        assert len(spans) == 6
+        for root, operation in zip(roots, ("first", "second"), strict=True):
+            assert {span.name for span in spans if span.parent == root.context} == {
+                f"postgres {operation}",
+                f"redis {operation}",
+            }
+    elif tracing == "off":
+        assert spans == ()
+    else:
+        assert len(spans) == len(roots) == 4
+        assert {span.name for span in roots} == {"postgres first", "redis first", "postgres second", "redis second"}
+
+
+@pytest.mark.asyncio
+async def test_idle_spend_monitor_recovery_groups_the_baseline_transaction(
+    monkeypatch: pytest.MonkeyPatch, set_background_job_tracing: Callable[[bool], None]
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.db.baseline_accounting import flush_baseline_accounting
+    from litellm.proxy.db.log_db_metrics import record_db_io
+
+    set_background_job_tracing(True)
+    logger, exporter = _logger()
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+    monkeypatch.setattr(litellm, "service_callback", [logger])
+
+    async def claim(_statement: str) -> tuple[()]:
+        record_db_io()
+        return ()
+
+    @contextlib.asynccontextmanager
+    async def transaction(*, timeout: timedelta) -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(execute_raw=AsyncMock(), query_raw=claim)
+
+    client = SimpleNamespace(
+        db=SimpleNamespace(tx=transaction),
+        baseline_accounting_lock=asyncio.Lock(),
+        baseline_accounting_transactions=[],
+        baseline_accounting_recovery_due_at=float("-inf"),
+    )
+    await flush_baseline_accounting(client)
+    await asyncio.sleep(0)
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert set(spans) == {
+        "litellm.background.flush_baseline_accounting",
+        "postgres.transaction LiteLLM_AutoRouterBaselineComparison",
+    }
+    root = spans["litellm.background.flush_baseline_accounting"]
+    assert root.parent is None
+    assert spans["postgres.transaction LiteLLM_AutoRouterBaselineComparison"].parent == root.context
+
+
+@pytest.mark.asyncio
+async def test_background_response_sweep_groups_the_prune_and_lookup(
+    monkeypatch: pytest.MonkeyPatch, set_background_job_tracing: Callable[[bool], None]
+) -> None:
+    from types import SimpleNamespace
+
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.db.db_span import db_span
+    from litellm.proxy.db.log_db_metrics import record_db_io
+    from litellm.proxy.pass_through_endpoints.background_response_polling import (
+        BackgroundResponsePoller,
+        sweep_background_response_polls,
+    )
+
+    set_background_job_tracing(True)
+    logger, exporter = _logger()
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+    monkeypatch.setattr(litellm, "service_callback", [logger])
+
+    async def prune(_created_before: datetime) -> None:
+        async with db_span("delete_many", "LiteLLM_BackgroundResponseCreator"):
+            record_db_io()
+
+    async def unleased(_created_after: datetime, _now: datetime) -> tuple[()]:
+        async with db_span("find_many", "LiteLLM_BackgroundResponseCreator"):
+            record_db_io()
+            return ()
+
+    async def unused(*_args: object) -> NoReturn:
+        pytest.fail("An empty sweep must not start polling")
+
+    assert await sweep_background_response_polls(
+        SimpleNamespace(prune=prune, unleased=unleased),
+        BackgroundResponsePoller(now=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc)),
+        unused,
+        "https://api.example.com",
+        unused,
+        lambda creator: True,
+    ) == ()
+    await asyncio.sleep(0)
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    root = spans.pop("litellm.background.sweep_background_response_polls")
+    assert root.parent is None
+    assert {name: span.parent for name, span in spans.items()} == {
+        "postgres.delete LiteLLM_BackgroundResponseCreator": root.context,
+        "postgres.select LiteLLM_BackgroundResponseCreator": root.context,
+    }
+
+
+@pytest.mark.asyncio
+async def test_background_job_scope_does_not_change_request_service_parenting(
+    monkeypatch: pytest.MonkeyPatch, set_background_job_tracing: Callable[[bool], None]
+) -> None:
+    from litellm.integrations.otel.runtime import background_job_span
+    from litellm.proxy import proxy_server
+
+    set_background_job_tracing(True)
+    logger, exporter = _logger()
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+    with logger.tracer_provider.get_tracer("test").start_as_current_span("request") as request:
+        with background_job_span("redis_cache_flush"):
+            await logger.async_service_success_hook(
+                payload=_ServicePayload("redis", "write"), start_time=1.0, end_time=2.0
+            )
+
+    redis, request_span = exporter.get_finished_spans()
+    assert redis.name == "redis write"
+    assert redis.parent == request_span.context == request.get_span_context()
+
+
 @pytest.mark.parametrize("config_source", ["env", "yaml"])
 def test_disabled_background_service_spans_drop_parentless_successes_and_failures(monkeypatch, config_source):
     if config_source == "env":
@@ -2407,6 +2688,134 @@ def test_disabled_background_service_spans_drop_parentless_successes_and_failure
     asyncio.run(logger.async_service_success_hook(payload=payload, start_time=1.0, end_time=2.0))
     asyncio.run(logger.async_service_failure_hook(payload=payload, error="failed", start_time=1.0, end_time=2.0))
 
+    assert exporter.get_finished_spans() == ()
+
+
+def _logger_without_background_service_spans() -> tuple[OpenTelemetryV2, InMemorySpanExporter]:
+    return _logger(config=OpenTelemetryV2Config(exporter="in_memory", emit_background_service_spans=False))
+
+
+@pytest.mark.parametrize("parent_source", ["ambient", "threaded"])
+@pytest.mark.parametrize("detached_by", ["post_response_phase", "ended_request"])
+def test_disabled_background_service_spans_drop_service_calls_detached_from_their_request(
+    parent_source: str, detached_by: str
+) -> None:
+    logger, exporter = _logger_without_background_service_spans()
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    payload: Final = _ServicePayload("redis", "async_set_cache")
+    parent: Final = server if parent_source == "threaded" else None
+    ambient: Final = server if parent_source == "ambient" else None
+    if detached_by == "post_response_phase":
+        try:
+            _service_hook_from_post_response_task(logger, payload, parent=parent, ambient=ambient, end_time=_REQUEST_END)
+        finally:
+            server.end(end_time=to_ns(_REQUEST_END + 1))
+    else:
+        server.end(end_time=to_ns(_REQUEST_END))
+        hook: Final = logger.async_service_success_hook(
+            payload=payload, parent_otel_span=parent, start_time=_REQUEST_END + 0.1, end_time=_REQUEST_END + 0.5
+        )
+        with trace.use_span(ambient or INVALID_SPAN, end_on_exit=False):
+            asyncio.run(hook)
+
+    assert [s.name for s in exporter.get_finished_spans()] == [LITELLM_PROXY_REQUEST_SPAN_NAME]
+
+
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_disabled_background_service_spans_drop_the_post_response_cache_write_but_keep_request_cache_reads(
+    write_fails: bool,
+) -> None:
+    logger, exporter = _logger_without_background_service_spans()
+    server: Final = _service_parent(logger)
+
+    async def _write_task() -> None:
+        payload: Final = _ServicePayload("redis", "async_set_cache", target="llm_response")
+        with logger.start_phase_span("cache.set llm_response"):
+            await (
+                logger.async_service_failure_hook(payload=payload, error="redis down", parent_otel_span=server)
+                if write_fails
+                else logger.async_service_success_hook(payload=payload, parent_otel_span=server)
+            )
+
+    async def _request() -> None:
+        with logger.start_phase_span("cache.get llm_response"):
+            await logger.async_service_success_hook(
+                payload=_ServicePayload("redis", "async_get_cache", target="llm_response"),
+                parent_otel_span=server,
+            )
+        with post_response_phase():
+            task: Final = asyncio.create_task(_write_task())
+        await task
+
+    try:
+        with trace.use_span(server, end_on_exit=False):
+            asyncio.run(_request())
+    finally:
+        server.end()
+    spans: Final = {s.name: s for s in exporter.get_finished_spans()}
+    assert set(spans) == {LITELLM_PROXY_REQUEST_SPAN_NAME, "cache.get llm_response", "redis.get llm_response"}
+    assert spans["cache.get llm_response"].parent.span_id == server.get_span_context().span_id
+    assert spans["redis.get llm_response"].parent.span_id == spans["cache.get llm_response"].context.span_id
+
+
+@pytest.mark.parametrize("opened_at_boundary", [True, False])
+def test_disabled_background_service_spans_keep_model_calls_from_a_dropped_post_response_phase_in_the_request(
+    opened_at_boundary: bool,
+) -> None:
+    logger, exporter = _logger_without_background_service_spans()
+    root: Final = logger.tracer.start_span("POST /v1/chat/completions", kind=SpanKind.SERVER)
+    set_request_root_span(root)
+    classifier_kwargs: Final = {
+        **_kwargs(_payload(model="gpt-4o-mini", litellm_call_id="call_classifier")),
+        "api_call_start_time": datetime(2026, 5, 26, 12, 0, 0, tzinfo=timezone.utc),
+    }
+    classifier_kwargs["litellm_params"]["metadata"][INTERNAL_CALL_ORIGIN_METADATA_KEY] = (
+        AUTOROUTER_CLASSIFIER_CALL_ORIGIN
+    )
+
+    with trace.use_span(root, end_on_exit=True), post_response_phase():
+        with logger.start_phase_span("route auto-router"):
+            if opened_at_boundary:
+                _emit_llm(logger, classifier_kwargs)
+            else:
+                asyncio.run(logger.async_log_success_event(classifier_kwargs, None, None, None))
+            redis_call: Final = logger.async_service_success_hook(
+                payload=_ServicePayload("redis", "async_get_cache"), start_time=1.0, end_time=2.0
+            )
+            asyncio.run(redis_call)
+
+    spans: Final = {s.name: s for s in exporter.get_finished_spans()}
+    assert set(spans) == {"POST /v1/chat/completions", "chat gpt-4o-mini"}
+    assert spans["chat gpt-4o-mini"].parent.span_id == root.get_span_context().span_id
+
+
+@pytest.mark.parametrize("after_response", [False, True])
+def test_disabled_background_service_spans_drop_phases_with_no_parent_and_their_service_calls(
+    after_response: bool,
+) -> None:
+    logger, exporter = _logger_without_background_service_spans()
+
+    async def _sdk_call() -> None:
+        with post_response_phase() if after_response else contextlib.nullcontext():
+            with logger.start_phase_span("cache.set llm_response" if after_response else "route chat-model"):
+                await logger.async_service_success_hook(
+                    payload=_ServicePayload("redis", "async_get_cache"), start_time=1.0, end_time=2.0
+                )
+
+    asyncio.run(_sdk_call())
+    assert exporter.get_finished_spans() == ()
+
+
+@pytest.mark.parametrize("emit_background_service_spans", [True, False])
+def test_a_route_excluded_from_tracing_still_anchors_its_request_trace_id(emit_background_service_spans: bool) -> None:
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(exporter="in_memory", emit_background_service_spans=emit_background_service_spans)
+    )
+
+    with request_trace_scope(True), logger.start_phase_span("auth /v1/chat/completions"):
+        anchored: Final = logger.create_litellm_proxy_request_started_span(start_time=datetime.now(), headers=None)
+
+    assert anchored is not None and anchored.get_span_context().is_valid
     assert exporter.get_finished_spans() == ()
 
 
@@ -2678,17 +3087,11 @@ def _service_hook_from_post_response_task(logger, payload, *, parent, ambient, e
 
 
 @pytest.mark.parametrize("parent_source", ["ambient", "threaded"])
-@pytest.mark.parametrize("emit_background", ["true", "false"])
-def test_service_call_from_the_post_response_phase_detaches_before_the_server_span_ends(
-    monkeypatch,
-    parent_source,
-    emit_background,
-):
+def test_service_call_from_the_post_response_phase_detaches_before_the_server_span_ends(parent_source: str) -> None:
     """The streaming tail: the response-cache write and the success callbacks run
     after the client has the whole response but before the ASGI server span closes,
     so the call ends before its parent does. Timing alone would keep it a child;
     being dispatched from the post-response phase is what detaches it, with a link."""
-    monkeypatch.setenv("LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS", emit_background)
     logger, exporter = _logger()
     server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
     assert server.is_recording()

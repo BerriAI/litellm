@@ -408,6 +408,10 @@ class MissingMessageRoleError(MalformedRequestFieldError):
     pass
 
 
+class MissingResponsesMessageRoleError(MissingMessageRoleError):
+    pass
+
+
 class UnresolvablePreviousResponseError(MalformedRequestFieldError):
     pass
 
@@ -417,6 +421,10 @@ class UnknownPreviousResponseError(UnresolvablePreviousResponseError):
 
 
 class UnsupportedEndpointError(BadRequestError):
+    pass
+
+
+class DocumentFetchError(BadRequestError):
     pass
 
 
@@ -1165,6 +1173,7 @@ LITELLM_EXCEPTION_TYPES: Final = [
     UnprocessableEntityError,
     UnsupportedParamsError,
     UnsupportedEndpointError,
+    DocumentFetchError,
     Timeout,
     PermissionDeniedError,
     RateLimitError,
@@ -1416,6 +1425,13 @@ class MidStreamFallbackError(ServiceUnavailableError):
 
     def __repr__(self):
         return self.__str__()
+
+
+def is_stream_ttft_expiry(exception: BaseException | None) -> bool:
+    return getattr(exception, "stream_ttft_expired", None) is True or (
+        isinstance(exception, MidStreamFallbackError)
+        and getattr(exception.original_exception, "stream_ttft_expired", None) is True
+    )
 
 
 class ModifyResponseException(Exception):

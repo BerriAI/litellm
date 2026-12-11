@@ -9,6 +9,7 @@ import json
 import sys
 import threading
 import time
+import wave
 from collections.abc import Callable, Collection, Mapping, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import chain
@@ -44,6 +45,7 @@ from litellm.litellm_core_utils.token_counter import (
     _resolve_exact_count,
     calculate_img_tokens,
     estimate_image_tokens,
+    estimate_media_block_tokens,
     has_only_text_content,
     high_detail_image_token_upper_bound,
     inline_pdf_token_delta,
@@ -56,7 +58,13 @@ from litellm.litellm_core_utils.token_counter import (
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
-from litellm.types.utils import SelectTokenizerResponse
+from litellm.types.utils import (
+    ChatCompletionCustomToolCallPayload,
+    ChatCompletionMessageCustomToolCall,
+    ChatCompletionMessageToolCall,
+    Function,
+    SelectTokenizerResponse,
+)
 from tests.large_text import text
 from tests.unit.litellm_core_utils.event_loop_lag import (
     assert_loop_stayed_free,
@@ -372,6 +380,36 @@ def test_token_counter_normal_plus_function_calling():
 # test_token_counter_normal_plus_function_calling()
 
 
+def _tool_turn(tool_call_id: str) -> list[AllMessageValues]:
+    return [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": tool_call_id,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": tool_call_id, "content": "18C and sunny"},
+    ]
+
+
+def test_token_counter_counts_a_gemini_signed_tool_call_id_like_its_unsigned_id():
+    signature: Final = base64.b64encode(bytes(range(256)) * 40).decode()
+    plain_id: Final = "call_abc123_" + "weather" * 20
+
+    unsigned: Final = token_counter_new(model="gpt-4o", messages=_tool_turn(plain_id))
+    signed: Final = token_counter_new(model="gpt-4o", messages=_tool_turn(f"{plain_id}__thought__{signature}"))
+    short_id: Final = token_counter_new(model="gpt-4o", messages=_tool_turn("call_abc123"))
+
+    assert signed == unsigned
+    assert unsigned > short_id
+
+
 def test_token_counter_legacy_function_call_counts_arguments():
     """
     Regression for VERIA-492 (Token-counter function_call bypass).
@@ -414,6 +452,234 @@ def test_token_counter_legacy_function_call_counts_arguments():
         f"got function_call={fc_tokens}, tool_calls={tc_tokens}"
     )
     assert fc_tokens > 500, f"4000-char arguments payload must contribute real tokens, got {fc_tokens}"
+
+
+def _tool_call_turn(tool_call: object) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "run the code"},
+        {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "done"},
+    ]
+
+
+_CUSTOM_CODE = "print('hello world from a custom tool')\n" * 50
+
+
+@pytest.mark.parametrize(
+    "custom_call",
+    (
+        {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+        {"id": "call_1", "type": "custom", "function": None, "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+        {"id": "call_1", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+    ),
+    ids=("typed", "sdk-shaped-null-function", "typeless"),
+)
+def test_token_counter_custom_tool_call_counts_input_like_function_arguments(custom_call: dict[str, object]):
+    custom_tokens = token_counter(model="gpt-4o", messages=_tool_call_turn(custom_call))
+    function_tokens = token_counter(
+        model="gpt-4o",
+        messages=_tool_call_turn(
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}}
+        ),
+    )
+
+    assert custom_tokens == function_tokens, (
+        f"custom tool call input must count like function arguments, got {custom_tokens} vs {function_tokens}"
+    )
+    assert custom_tokens > 300, f"custom tool call input must contribute real tokens, got {custom_tokens}"
+
+
+_FUNCTION_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}}
+
+
+@pytest.mark.parametrize(
+    "call_with_function_payload",
+    (
+        {**_FUNCTION_CALL, "custom": {}},
+        {"id": "call_1", "function": _FUNCTION_CALL["function"], "custom": {}},
+        {"id": "call_1", "type": "custom", "function": _FUNCTION_CALL["function"], "custom": {"name": "code_exec"}},
+    ),
+    ids=("function-typed-stray-custom", "typeless-stray-custom", "custom-typed-with-function"),
+)
+def test_token_counter_tool_call_carrying_a_function_payload_counts_its_arguments(
+    call_with_function_payload: dict[str, object],
+):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(call_with_function_payload)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_FUNCTION_CALL)
+    )
+
+
+@pytest.mark.parametrize(
+    "text_call",
+    (
+        {"id": "call_1", "type": "function", "function": _CUSTOM_CODE},
+        {"id": "call_1", "type": "custom", "custom": _CUSTOM_CODE},
+    ),
+    ids=("function", "custom"),
+)
+def test_token_counter_counts_a_plain_text_tool_call_payload_by_its_text(text_call: dict[str, object]):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(text_call)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_FUNCTION_CALL)
+    )
+
+
+_CUSTOM_CALL: Final = {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}}
+
+
+@pytest.mark.parametrize(
+    "call_with_custom_input",
+    (
+        {**_CUSTOM_CALL, "function": {}},
+        {**_CUSTOM_CALL, "type": "function"},
+    ),
+    ids=("custom-typed-empty-function", "function-typed-custom-only"),
+)
+def test_token_counter_counts_the_custom_input_of_a_call_whatever_else_it_carries(
+    call_with_custom_input: dict[str, object],
+):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(call_with_custom_input)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_CUSTOM_CALL)
+    )
+
+
+def test_token_counter_counts_both_payloads_of_a_call_carrying_both():
+    both, neither, custom_only, function_only = (
+        token_counter(model="gpt-4o", messages=_tool_call_turn(call))
+        for call in (
+            {**_CUSTOM_CALL, "function": _FUNCTION_CALL["function"]},
+            {**_FUNCTION_CALL, "function": {"name": "code_exec", "arguments": ""}},
+            _CUSTOM_CALL,
+            _FUNCTION_CALL,
+        )
+    )
+
+    assert both - neither == (custom_only - neither) + (function_only - neither)
+
+
+@pytest.mark.parametrize(
+    ("sdk_call", "dict_call"),
+    (
+        (
+            ChatCompletionMessageToolCall(
+                id="call_1", type="function", function=Function(name="code_exec", arguments=_CUSTOM_CODE)
+            ),
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}},
+        ),
+        (
+            ChatCompletionMessageCustomToolCall(
+                id="call_1", custom=ChatCompletionCustomToolCallPayload(name="code_exec", input=_CUSTOM_CODE)
+            ),
+            {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+        ),
+        (
+            {"id": "call_1", "type": "function", "function": Function(name="code_exec", arguments=_CUSTOM_CODE)},
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}},
+        ),
+    ),
+    ids=("function", "custom", "dict-holding-function-object"),
+)
+def test_token_counter_counts_reused_sdk_tool_call_objects_like_their_dicts(
+    sdk_call: object, dict_call: dict[str, object]
+):
+    sdk_tokens = token_counter(model="gpt-4o", messages=_tool_call_turn(sdk_call))
+
+    assert sdk_tokens == token_counter(model="gpt-4o", messages=_tool_call_turn(dict_call))
+    assert sdk_tokens > 300, f"a reused SDK tool call must contribute its payload tokens, got {sdk_tokens}"
+
+
+@pytest.mark.parametrize(
+    ("null_call", "empty_call"),
+    (
+        (
+            {"id": "call_1", "type": "custom", "custom": None},
+            {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": ""}},
+        ),
+        (
+            {"id": "call_1", "type": "function", "function": None},
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": ""}},
+        ),
+    ),
+    ids=("custom", "function"),
+)
+def test_token_counter_null_tool_call_payload_counts_as_empty_call(
+    null_call: dict[str, object], empty_call: dict[str, object]
+):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(null_call)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(empty_call)
+    )
+
+
+def test_token_counter_rejects_tool_call_without_function_or_custom_payload():
+    with pytest.raises(ValueError, match="must contain a function or custom key"):
+        token_counter(model="gpt-4o", messages=_tool_call_turn({"id": "call_1", "type": "function"}))
+
+
+def test_token_counter_counts_custom_tool_definition_description_and_grammar():
+    messages = [{"role": "user", "content": "run the code"}]
+    grammar = "start: " + " | ".join(f'"command_{index}"' for index in range(100))
+
+    def custom_tool(**fields: object) -> dict[str, object]:
+        return {"type": "custom", "custom": {"name": "code_exec", **fields}}
+
+    no_tools = token_counter(model="gpt-4o", messages=messages)
+    bare = token_counter(model="gpt-4o", messages=messages, tools=[custom_tool()])
+    described = token_counter(
+        model="gpt-4o",
+        messages=messages,
+        tools=[
+            custom_tool(
+                description="Runs one shell command",
+                format={"type": "grammar", "grammar": {"syntax": "lark", "definition": grammar}},
+            )
+        ],
+    )
+
+    assert bare > no_tools, f"a custom tool's name must count, got {bare} vs {no_tools} without tools"
+    assert described - bare > 300, f"description and grammar must count, got {described} vs {bare} bare"
+
+
+@pytest.mark.parametrize("type_field", ({"type": "function"}, {}), ids=("function-typed", "typeless"))
+def test_token_counter_counts_a_flat_function_tool_with_a_stray_custom_key_like_without_it(
+    type_field: dict[str, str],
+) -> None:
+    messages = [{"role": "user", "content": "run the code"}]
+    flat_tool = {
+        **type_field,
+        "name": "code_exec",
+        "description": "Runs one shell command",
+        "parameters": {
+            "type": "object",
+            "properties": {f"arg_{index}": {"type": "string", "description": "A command flag"} for index in range(40)},
+        },
+    }
+
+    assert token_counter(model="gpt-4o", messages=messages, tools=[{**flat_tool, "custom": {}}]) == token_counter(
+        model="gpt-4o", messages=messages, tools=[flat_tool]
+    )
+
+
+def test_token_counter_counts_responses_shaped_custom_tool_like_the_chat_shape():
+    messages = [{"role": "user", "content": "run the code"}]
+    grammar = "start: " + " | ".join(f'"command_{index}"' for index in range(100))
+    chat_tool = {
+        "type": "custom",
+        "custom": {
+            "name": "code_exec",
+            "description": "Runs one shell command",
+            "format": {"type": "grammar", "grammar": {"syntax": "lark", "definition": grammar}},
+        },
+    }
+    responses_tool = {
+        "type": "custom",
+        "name": "code_exec",
+        "description": "Runs one shell command",
+        "format": {"type": "grammar", "syntax": "lark", "definition": grammar},
+    }
+
+    chat_count = token_counter(model="gpt-4o", messages=messages, tools=[chat_tool])
+
+    assert token_counter(model="gpt-4o", messages=messages, tools=[responses_tool]) == chat_count
+    assert token_counter(model="gpt-4o", messages=messages, tools=[{**responses_tool, "custom": {}}]) == chat_count
 
 
 @pytest.mark.parametrize(
@@ -780,8 +1046,18 @@ def test_token_counter_tool_choice_adds_nothing_for_gemini(model: str, tool_choi
 
 # xAI grok-4.3 and grok-4-1-fast-reasoning each billed 275 prompt tokens for the weather tool with no tool_choice,
 # 296 with "none", 286 with "required" and 289 with the named tool on 2026-11-10, and OpenRouter, which served
-# x-ai/grok-4.3 from xAI, billed the same on 2026-11-11
-@pytest.mark.parametrize("model", ["xai/grok-4.3", "grok-4-1-fast-reasoning", "openrouter/x-ai/grok-4.3"])
+# x-ai/grok-4.3 from xAI, billed the same on 2026-11-11. xAI grok-4.5 to 4.7 and grok-4.20 billed the same three
+# costs over no tool_choice on 2026-12-03
+@pytest.mark.parametrize(
+    "model",
+    [
+        "xai/grok-4.3",
+        "grok-4-1-fast-reasoning",
+        "openrouter/x-ai/grok-4.3",
+        "xai/grok-4.7",
+        "xai/grok-4.20-0309-reasoning",
+    ],
+)
 @pytest.mark.parametrize(
     ("tool_choice", "billed_over_unset"),
     [
@@ -805,6 +1081,27 @@ def test_token_counter_counts_each_grok_tool_choice_the_way_xai_bills_it(
         - token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=tools)
         == billed_over_unset
     )
+
+
+@pytest.mark.parametrize("new_model", ["xai/grok-9", "grok-9"])
+@pytest.mark.parametrize(("template", "named_model"), [("grok-4.1", "grok-4-1-fast-reasoning"), ("grok-4.3", "grok-4.3")])
+def test_token_counter_counts_tools_with_the_grok_template_a_new_model_names_in_the_cost_map(
+    monkeypatch: pytest.MonkeyPatch, template: str, named_model: str, new_model: str
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "xai/grok-9",
+        {"litellm_provider": "xai", "mode": "chat", "token_count_tool_template": template},
+    )
+    tools: Final = [_openai_tool(_WEATHER_FUNCTION)]
+
+    def counts(model: str) -> tuple[int, int]:
+        return (
+            token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=tools),
+            token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=tools, tool_choice="none"),
+        )
+
+    assert counts(new_model) == counts(named_model)
 
 
 # Azure AI Foundry grok-4-1 billed 351 prompt tokens for the weather tool with no tool_choice, 163 with "none" and
@@ -898,6 +1195,7 @@ def test_token_counter_counts_anthropic_tool_choices_like_openai_choices(
         {**_anthropic_tool(_WEATHER_FUNCTION), "strict": True},
         {**_anthropic_tool(_WEATHER_FUNCTION), "defer_loading": True, "input_examples": [{"location": "Paris"}]},
         {**_anthropic_tool(_WEATHER_FUNCTION), "custom": {"eager_input_streaming": True}},
+        {**_anthropic_tool(_WEATHER_FUNCTION), "type": "custom", "custom": {"eager_input_streaming": True}},
         _anthropic_tool(_WEB_SEARCH_FUNCTION),
     ],
 )
@@ -1631,9 +1929,9 @@ class _NativePanic(BaseException):
 
 
 def _fork_guard_error() -> BaseException:
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
 
-    return ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+    return ForkedAfterRustRuntimeStarted("native runtime started before fork")
 
 
 def _native_panic() -> BaseException:
@@ -1731,14 +2029,14 @@ def test_retry_thread_that_cannot_start_answers_the_count_and_retries_after_the_
 
 
 def test_fork_guard_error_while_loading_a_tokenizer_is_raised_and_not_remembered():
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted
 
     _HUGGINGFACE_TOKENIZER_LOAD_OUTCOMES.flush_cache()
     model: Final = "databricks/databricks-meta-llama-3-3-70b-instruct"
-    forked: Final = ForkedAfterNativeRuntimeStarted("native runtime started before fork")
+    forked: Final = ForkedAfterRustRuntimeStarted("native runtime started before fork")
     try:
         with patch("litellm.utils.tokenizer_dispatch.from_pretrained", side_effect=forked):
-            with pytest.raises(ForkedAfterNativeRuntimeStarted):
+            with pytest.raises(ForkedAfterRustRuntimeStarted):
                 _select_tokenizer_helper(model)
         with patch("litellm.utils.tokenizer_dispatch.from_pretrained", return_value=sentinel.tokenizer):
             loaded: Final = _select_tokenizer_helper(model)
@@ -4286,3 +4584,132 @@ def test_custom_tokenizer_counts_are_not_memoized():
 
     assert counts == (len(_MEMOIZED_TEXT), len(_MEMOIZED_TEXT))
     assert encoder.calls == 2
+
+
+def test_token_counter_with_input_audio_content_block():
+    from litellm.litellm_core_utils.audio_utils.utils import AUDIO_BYTES_PER_TOKEN, DEFAULT_AUDIO_TOKEN_ESTIMATE
+
+    small_b64: Final = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA="
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What does the audio say?"},
+                {"type": "input_audio", "input_audio": {"data": small_b64, "format": "wav"}},
+            ],
+        }
+    ]
+
+    tokens: Final = token_counter_new(model="gpt-4o-audio-preview", messages=messages)
+    assert tokens >= DEFAULT_AUDIO_TOKEN_ESTIMATE, f"Expected at least the per-block floor, got {tokens}"
+
+    big_b64: Final = "A" * (AUDIO_BYTES_PER_TOKEN * 4000)
+    tokens_big: Final = token_counter_new(
+        model="gpt-4o-audio-preview",
+        messages=[
+            {
+                "role": "user",
+                "content": [{"type": "input_audio", "input_audio": {"data": big_b64, "format": "wav"}}],
+            }
+        ],
+    )
+    assert tokens_big >= 2900, f"large audio payload must scale the estimate, got {tokens_big}"
+    assert tokens_big > tokens
+
+    tokens_bare: Final = token_counter_new(
+        model="gpt-4o-audio-preview",
+        messages=[{"role": "user", "content": [{"type": "input_audio", "input_audio": {"format": "wav"}}]}],
+    )
+    assert tokens_bare >= DEFAULT_AUDIO_TOKEN_ESTIMATE
+
+
+
+@pytest.mark.parametrize("model", ["gpt-4o-audio-preview", "gemini/gemini-3.8-flash"])
+def test_token_counter_counts_input_audio_like_the_tpm_limiter(model: str):
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 16000 * 30)
+    audio: Final = {
+        "type": "input_audio",
+        "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"},
+    }
+    prompt: Final = {"type": "text", "text": "Transcribe this recording."}
+
+    with_audio: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt, audio]}])
+    text_only: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt]}])
+
+    assert with_audio - text_only == estimate_media_block_tokens(audio, (model,), model)
+
+def test_trim_messages_with_input_audio_content_block():
+    small_b64: Final = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA="
+    messages: Final = [
+        {"role": "user", "content": "filler message " * 200},
+        {"role": "user", "content": "filler message " * 200},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What does the audio say?"},
+                {"type": "input_audio", "input_audio": {"data": small_b64, "format": "wav"}},
+            ],
+        },
+    ]
+
+    trimmed: Final = litellm.utils.trim_messages(messages, model="gpt-4o-audio-preview", max_tokens=500)
+
+    assert trimmed is not None
+    assert len(trimmed) < len(messages), (
+        "trim_messages must actually trim an over-budget conversation containing an input_audio block"
+    )
+
+
+def _wav_clip(seconds: int) -> str:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\x00\x00" * 8000 * seconds)
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def _in_tool_result(block: Mapping[str, object]) -> Mapping[str, object]:
+    return {"type": "tool_result", "tool_use_id": "toolu_01", "content": [block]}
+
+
+def _in_document(block: Mapping[str, object]) -> Mapping[str, object]:
+    return {"type": "document", "source": {"type": "content", "content": [block]}}
+
+
+@pytest.mark.parametrize("nest", [_in_tool_result, _in_document])
+def test_token_counter_counts_nested_input_audio_at_the_model_audio_rate(
+    nest: Callable[[Mapping[str, object]], Mapping[str, object]],
+) -> None:
+    model: Final = "gemini/gemini-3.8-flash"
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _wav_clip(30), "format": "wav"}}
+    prompt: Final = {"type": "text", "text": "Transcribe this recording."}
+
+    nested: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt, nest(clip)]}])
+    top_level: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt, clip]}])
+
+    assert nested == top_level
+
+
+def test_trim_messages_drops_an_older_audio_turn_that_no_longer_fits():
+    history: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Here is the voicemail."},
+                {"type": "input_audio", "input_audio": {"data": _wav_clip(60), "format": "wav"}},
+            ],
+        },
+        {"role": "assistant", "content": "The caller wants the delivery moved to Friday."},
+        {"role": "user", "content": "Draft a short reply to them."},
+    ]
+
+    trimmed: Final = litellm.utils.trim_messages(history, model="gpt-audio-1.5", max_tokens=500)
+
+    assert trimmed == history[1:]

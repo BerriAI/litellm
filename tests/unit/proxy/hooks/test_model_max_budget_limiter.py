@@ -2,16 +2,17 @@ import asyncio
 import functools
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
-from typing import Final
+from typing import Final, cast
 
 import pytest
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
@@ -33,6 +34,7 @@ from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 
 KEY_HASH: Final = "key-hash-batch"
+SECOND_KEY_HASH: Final = "key-hash-second"
 USER_ID: Final = "user-batch"
 TEAM_ID: Final = "team-batch"
 MODEL_GROUP: Final = "batch-qa-primary"
@@ -153,6 +155,87 @@ async def test_team_member_budget_is_charged_and_enforced_after_success():
         )
 
 
+@pytest.mark.parametrize(
+    ("entity_type", "metadata_key", "refusal"),
+    [
+        (
+            Litellm_EntityType.ORGANIZATION,
+            "user_api_key_organization_model_max_budgets",
+            "LiteLLM Organization: scope-1",
+        ),
+        (Litellm_EntityType.PROJECT, "user_api_key_project_model_max_budgets", "LiteLLM Project: scope-1"),
+        (Litellm_EntityType.TAG, "user_api_key_tag_model_max_budgets", "LiteLLM Tag: scope-1"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_organization_project_and_tag_model_budgets_are_charged_and_enforced_after_success(
+    entity_type: Litellm_EntityType, metadata_key: str, refusal: str
+):
+    budget: Final = {MODEL_GROUP: {"max_budget": 0.0005, "budget_duration": "1d"}}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    event: Final = _event("acompletion", CHAT_COST)
+    checks: Final = {
+        Litellm_EntityType.ORGANIZATION: lambda entity_id: limiter.is_organization_within_model_budget(
+            organization_id=entity_id, organization_model_max_budget=budget, model=MODEL_GROUP
+        ),
+        Litellm_EntityType.PROJECT: lambda entity_id: limiter.is_project_within_model_budget(
+            project_id=entity_id, project_model_max_budget=budget, model=MODEL_GROUP
+        ),
+        Litellm_EntityType.TAG: lambda entity_id: limiter.is_tag_within_model_budget(
+            tag=entity_id, tag_model_max_budget=budget, model=MODEL_GROUP
+        ),
+    }
+    assert await checks[entity_type]("scope-1") is True
+
+    await _log_success(
+        limiter,
+        {
+            **event,
+            "litellm_params": {
+                "metadata": {
+                    **cast(Mapping[str, Mapping[str, object]], event["litellm_params"])["metadata"],
+                    metadata_key: {"scope-1": budget},
+                }
+            },
+        },
+    )
+
+    spend_key: Final = model_budget_spend_cache_key(
+        entity_type=entity_type, entity_id="scope-1", budget_model=MODEL_GROUP, budget_duration="1d"
+    )
+    assert await _spend(limiter, spend_key) == CHAT_COST
+    with pytest.raises(litellm.BudgetExceededError, match=refusal):
+        await checks[entity_type]("scope-1")
+    assert await checks[entity_type]("scope-2") is True
+
+
+@pytest.mark.parametrize("scope", ("organization", "project", "tag"))
+@pytest.mark.asyncio
+async def test_a_cap_on_a_team_model_access_group_blocks_the_organization_project_or_tag(scope: str):
+    budget: Final = {"team-group": {"max_budget": 0, "budget_duration": "1d"}}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(
+        dual_cache=DualCache(),
+        model_access_groups=lambda _model, team_id: frozenset({"team-group"}) if team_id == TEAM_ID else frozenset(),
+    )
+
+    def check(team_id: str | None) -> Awaitable[bool]:
+        return {
+            "organization": lambda: limiter.is_organization_within_model_budget(
+                organization_id="scope-1", organization_model_max_budget=budget, model=MODEL_GROUP, team_id=team_id
+            ),
+            "project": lambda: limiter.is_project_within_model_budget(
+                project_id="scope-1", project_model_max_budget=budget, model=MODEL_GROUP, team_id=team_id
+            ),
+            "tag": lambda: limiter.is_tag_within_model_budget(
+                tag="scope-1", tag_model_max_budget=budget, model=MODEL_GROUP, team_id=team_id
+            ),
+        }[scope]()
+
+    with pytest.raises(litellm.BudgetExceededError, match="scope-1, exceeded budget"):
+        await check(TEAM_ID)
+    assert await check("different-team") is True
+
+
 @pytest.mark.asyncio
 async def test_a_failure_the_provider_billed_uses_up_the_key_model_budget():
     limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
@@ -165,6 +248,26 @@ async def test_a_failure_the_provider_billed_uses_up_the_key_model_budget():
         await limiter.is_key_within_model_budget(
             _key({MODEL_GROUP: {"max_budget": 0.0001, "budget_duration": "1d"}}), MODEL_GROUP
         )
+
+
+@pytest.mark.asyncio
+async def test_key_model_budget_is_charged_when_metadata_is_excluded_from_the_logging_payload():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    event: Final = _event("acompletion", CHAT_COST)
+    payload: Final = cast(Mapping[str, object], event["standard_logging_object"])
+    request_metadata: Final = cast(Mapping[str, Mapping[str, object]], event["litellm_params"])["metadata"]
+
+    await _log_success(
+        limiter,
+        {
+            **event,
+            "standard_logging_object": {key: value for key, value in payload.items() if key != "metadata"},
+            "litellm_params": {"metadata": {**request_metadata, **cast(Mapping[str, object], payload["metadata"])}},
+        },
+    )
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == CHAT_COST
+    assert await _spend(limiter, USER_SPEND_KEY) == CHAT_COST
 
 
 @pytest.mark.asyncio
@@ -195,7 +298,9 @@ async def test_a_retry_counts_the_follow_up_its_failure_already_billed_once_towa
         custom_llm_provider="openai",
     )
     earlier_attempt: Final = (Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500), 0.5)
-    served: Final = ModelResponse(model="gpt-4o-mini", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
+    served: Final = ModelResponse(
+        model="gpt-4o-mini", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    )
     now: Final = datetime.now()
 
     logging_obj.record_served_rounds_for_failure((earlier_attempt,))
@@ -347,6 +452,55 @@ async def test_polls_of_a_finished_batch_charge_each_per_model_budget_once():
 
     assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(BATCH_COST)
     assert await _spend(limiter, USER_SPEND_KEY) == pytest.approx(BATCH_COST)
+
+
+def _event_of_a_request_holding_a_recorded_batch_cost(
+    call_type: str, response_cost: float, key_hash: str = KEY_HASH
+) -> dict[str, object]:
+    event: Final = _event(call_type, response_cost)
+    logged: Final = event["standard_logging_object"]
+    logging_obj: Final = LitellmLogging(
+        model="openai/gpt-5.4-mini",
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="call-holding-a-recorded-batch-cost",
+        function_id="function-holding-a-recorded-batch-cost",
+    )
+    logging_obj.recorded_batch_cost = RecordedBatchCost(
+        cost=response_cost, model="openai/gpt-5.4-mini", prompt_tokens=10, completion_tokens=5, total_tokens=15
+    )
+    return {
+        **event,
+        "standard_logging_object": {**logged, "metadata": {**logged["metadata"], "user_api_key_hash": key_hash}},
+        "litellm_logging_obj": logging_obj,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_key_retrieving_a_batch_whose_cost_is_already_recorded_is_not_charged_for_it():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    finished: Final = _batch("batch_first", "completed")
+    second_key_event: Final = _event_of_a_request_holding_a_recorded_batch_cost(
+        "aretrieve_batch", BATCH_COST, key_hash=SECOND_KEY_HASH
+    )
+
+    await _poll(limiter, finished, response_cost=BATCH_COST)
+    await _log_success(limiter, second_key_event, response_obj=finished)
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(BATCH_COST)
+    assert await _spend(limiter, f"virtual_key_spend:{SECOND_KEY_HASH}:{MODEL_GROUP}:1d") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_chat_request_holding_an_already_recorded_batch_cost_is_still_charged():
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    chat_event: Final = _event_of_a_request_holding_a_recorded_batch_cost("acompletion", CHAT_COST)
+
+    await _log_success(limiter, chat_event, response_obj=None)
+
+    assert await _spend(limiter, KEY_SPEND_KEY) == pytest.approx(CHAT_COST)
 
 
 @pytest.mark.asyncio
@@ -1368,3 +1522,94 @@ async def test_a_delegated_response_is_charged_at_the_regional_price_of_its_sess
     )
 
     assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{model}:1d") == pytest.approx(regional_cost), model
+
+
+@pytest.mark.asyncio
+async def test_direct_call_charges_the_called_models_budget_when_a_provider_router_served_another_model() -> None:
+    called_model: Final = "accounts/fireworks/routers/auto"
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "model": called_model,
+            "custom_llm_provider": "fireworks_ai",
+            "standard_logging_object": {
+                "call_type": "acompletion",
+                "response_cost": CHAT_COST,
+                "model": "glm-5p3-flash",
+                "model_group": "",
+                "hidden_params": {"additional_headers": {"llm_provider-x-firerouter-served-model": "glm-5p3-flash"}},
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {called_model: {"budget_limit": 0.0001, "time_period": "1d"}}
+                }
+            },
+        },
+    )
+
+    assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{called_model}:1d") == pytest.approx(CHAT_COST)
+
+
+@pytest.mark.asyncio
+async def test_direct_call_without_a_served_model_header_charges_the_logged_models_budget() -> None:
+    logged_model: Final = "openai/gpt-5.4-mini"
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "model": "gpt-5.4-mini",
+            "custom_llm_provider": "openai",
+            "standard_logging_object": {
+                "call_type": "acompletion",
+                "response_cost": CHAT_COST,
+                "model": logged_model,
+                "model_group": "",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {logged_model: {"budget_limit": 0.0001, "time_period": "1d"}}
+                }
+            },
+        },
+    )
+
+    assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{logged_model}:1d") == pytest.approx(CHAT_COST)
+
+
+@pytest.mark.asyncio
+async def test_direct_firerouter_call_charges_the_called_models_budget_when_hidden_params_are_excluded() -> None:
+    called_model: Final = "accounts/fireworks/routers/auto"
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    response: Final = ModelResponse()
+    response._hidden_params = {"additional_headers": {"llm_provider-x-firerouter-served-model": "glm-5p3-flash"}}
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "model": called_model,
+            "custom_llm_provider": "fireworks_ai",
+            "standard_logging_object": {
+                "call_type": "acompletion",
+                "response_cost": CHAT_COST,
+                "model": "glm-5p3-flash",
+                "model_group": "",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": {called_model: {"budget_limit": 0.0001, "time_period": "1d"}}
+                }
+            },
+        },
+        response_obj=response,
+    )
+
+    assert await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{called_model}:1d") == pytest.approx(CHAT_COST)
