@@ -46,7 +46,6 @@ from typing import TYPE_CHECKING
 
 import dotenv
 import httpx
-import meteorjson
 import openai
 from httpx import Proxy
 from httpx._utils import get_environment_proxies
@@ -166,6 +165,7 @@ from litellm.rust_bridge.configuration import Decision
 if TYPE_CHECKING:
     import litellm.utils as _lazy
     from litellm.integrations.custom_guardrail import CustomGuardrail as CustomGuardrail
+    from litellm.litellm_core_utils.tokenizers.anthropic_tokenizer_json import claude_json_str as claude_json_str
     from litellm.llms.base_llm.evals.transformation import BaseEvalsAPIConfig as BaseEvalsAPIConfig
     from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig as BaseResponsesAPIConfig
     from litellm.llms.base_llm.skills.transformation import BaseSkillsAPIConfig as BaseSkillsAPIConfig
@@ -10707,7 +10707,7 @@ def validate_openai_optional_params(stop: str | list[str] | None = None, **kwarg
 def get_bundled_model_cost_map() -> Mapping[str, Mapping[str, object]]:
     try:
         model_cost_path: Final = resources.files("litellm").joinpath("model_prices_and_context_window_backup.json")
-        bundled_entries: Final = _OPAQUE_VALUE.validate_python(meteorjson.loads(model_cost_path.read_bytes()))
+        bundled_entries: Final = _OPAQUE_VALUE.validate_python(json.loads(model_cost_path.read_text()))
     except Exception:
         return {}
     else:
