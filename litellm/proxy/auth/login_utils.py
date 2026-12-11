@@ -477,7 +477,7 @@ async def _sign_in(
         else:
             await attempt.failed()
             raise ProxyException(
-                message=_invalid_credentials_message(general_settings),
+                message=await asyncio.to_thread(_invalid_credentials_message, general_settings),
                 type=ProxyErrorTypes.auth_error,
                 param="invalid_credentials",
                 code=401,
@@ -485,7 +485,7 @@ async def _sign_in(
     else:
         await attempt.failed()
         raise ProxyException(
-            message=_invalid_credentials_message(general_settings),
+            message=await asyncio.to_thread(_invalid_credentials_message, general_settings),
             type=ProxyErrorTypes.auth_error,
             param="invalid_credentials",
             code=401,
