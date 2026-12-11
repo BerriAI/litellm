@@ -94,6 +94,7 @@ def _row(visibility: str, invited: tuple[str, ...] = (), team_id: str | None = "
         user_id="owner",
         team_id=team_id,
         visibility=visibility,
+        team=None,
         shares=[SimpleNamespace(user_id=user_id) for user_id in invited],
     )
 
@@ -300,7 +301,9 @@ def test_a_team_artifact_that_lost_its_team_opens_for_nobody_but_its_owner_and_a
 @pytest.mark.parametrize("sharing", [OPEN, PUBLIC_LINKS, ORGANIZATIONS_KEPT_APART])
 @pytest.mark.parametrize("viewer", [OWNER, TEAMMATE, OUTSIDER, GUEST])
 def test_the_listing_holds_exactly_what_the_viewer_can_open_apart_from_link_only_public_pages(viewer, sharing):
-    listed = [matches(row, service._listed_for(viewer, sharing)) for row in EVERY_ROW]
+    policy = service._listed_for(viewer, sharing, "accessible")
+    assert not isinstance(policy, Refused)
+    listed = [matches(row, policy.where) for row in EVERY_ROW]
     opens_without_a_public_link = [
         service.can_view(row, viewer, Sharing(public_links=False, everyone=sharing.everyone)) for row in EVERY_ROW
     ]
@@ -421,7 +424,7 @@ async def test_a_shared_page_names_its_owner_and_never_its_team_or_who_else_it_w
             shared_with=(),
             updated_at=(UPDATED_AT + timedelta(minutes=1)).isoformat(),
             can_edit=False,
-            shared_via="direct",
+            shared_via=service.DirectShare(kind="direct"),
         ),
         Artifact(
             artifact_id=published.artifact_id,
@@ -433,7 +436,7 @@ async def test_a_shared_page_names_its_owner_and_never_its_team_or_who_else_it_w
             shared_with=(),
             updated_at=UPDATED_AT.isoformat(),
             can_edit=False,
-            shared_via="direct",
+            shared_via=service.DirectShare(kind="direct"),
         ),
     )
 
@@ -1986,5 +1989,27 @@ async def test_gateway_discovery_obeys_sharing_limits_even_for_the_owner_an_invi
     for viewer in (OWNER, ADMIN, GUEST, OUTSIDER):
         assert not (await service.list_visible(prisma, viewer, OPEN, scope="explore")).artifacts
     invited = (await service.list_visible(prisma, GUEST, OPEN, scope="shared")).artifacts
-    assert [(a.title, a.shared_via, a.in_explore) for a in invited] == [("Field guide", "direct", False)]
+    assert [(a.title, a.shared_via, a.in_explore) for a in invited] == [
+        ("Field guide", service.DirectShare(kind="direct"), False)
+    ]
     assert not (await service.list_visible(prisma, ADMIN, OPEN, scope="library")).artifacts
+
+
+@pytest.mark.asyncio
+async def test_manage_refuses_a_non_admin_even_when_they_own_matching_artifacts():
+    prisma = fake_prisma()
+    await _publish(prisma)
+    result = await service.list_visible(prisma, OWNER, OPEN, scope="manage")
+    assert _refusal(result) == "Only a proxy admin can manage all artifacts"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["library", "shared", "accessible", "others", "manage"])
+async def test_every_scope_that_lists_a_team_share_returns_the_team_id_and_alias(scope):
+    prisma = fake_prisma()
+    await _publish(prisma, visibility="team")
+    viewer = replace(TEAMMATE, is_admin=scope == "manage")
+    page = await service.list_visible(prisma, viewer, OPEN, scope=scope)
+    assert not isinstance(page, Refused)
+    (artifact,) = page.artifacts
+    assert artifact.shared_via == service.TeamShare(kind="team", team_id="team-a", team_alias="team-a")

@@ -21,10 +21,13 @@ import { toast } from "@/lib/toast";
 
 import { artifactViewerHref } from "../utils";
 
-function sharedLabel(artifact: Artifact, t: TFunction) {
-  if (artifact.shared_via === "direct") return t("artifacts.browse.sharedDirect");
-  if (artifact.shared_via_team) return t("artifacts.browse.via", { team: artifact.shared_via_team });
-  return t("artifacts.browse.viaTeam");
+function sharedLabel(share: NonNullable<Artifact["shared_via"]>, t: TFunction): string {
+  switch (share.kind) {
+    case "direct":
+      return t("artifacts.browse.sharedDirect");
+    case "team":
+      return t("artifacts.browse.via", { team: share.team_alias ?? share.team_id });
+  }
 }
 
 interface ArtifactRowActionsProps {
@@ -105,7 +108,7 @@ export const getArtifactsTableColumns = ({
           {row.original.title}
         </a>
         {row.original.shared_via && (
-          <span className="text-xs text-muted-foreground">{sharedLabel(row.original, t)}</span>
+          <span className="text-xs text-muted-foreground">{sharedLabel(row.original.shared_via, t)}</span>
         )}
       </div>
     ),

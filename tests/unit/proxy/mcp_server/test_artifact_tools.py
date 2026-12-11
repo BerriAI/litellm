@@ -577,7 +577,6 @@ async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma)
         "updated_at": published["updated_at"],
         "can_edit": True,
         "shared_via": None,
-        "shared_via_team": None,
         "in_explore": False,
         "max_audience": None,
         "organization_id": None,
@@ -649,8 +648,7 @@ async def test_find_returns_a_page_shared_with_the_caller_with_its_owner_and_lin
             {
                 "artifact_id": shared["artifact_id"],
                 "title": "Q4 dashboard",
-                "shared_via": "direct",
-                "shared_via_team": None,
+                "shared_via": {"kind": "direct"},
                 "in_explore": False,
                 "owner_user_id": "owner",
                 "owner_user_email": "owner@example.com",
@@ -1384,7 +1382,8 @@ async def test_listing_shared_and_finding_gateway_pages_explain_both_ways_to_ope
     shared = await _call_gateway_tool("litellm_list_artifacts", {"scope": "shared"}, GUEST_KEY)
     assert not shared.is_error
     assert {
-        (item["title"], item["shared_via"], item["in_explore"]) for item in json.loads(_text(shared))["artifacts"]
+        (item["title"], item["shared_via"]["kind"], item["in_explore"])
+        for item in json.loads(_text(shared))["artifacts"]
     } == {("Studio guide", "direct", True), ("Invitation", "direct", False)}
     picked = await _found(GUEST_KEY, title="Studio")
     assert {item["title"] for item in picked["artifacts"]} == {"Studio radio", "Studio guide"}

@@ -29970,9 +29970,7 @@ export interface components {
             /** Owner User Id */
             owner_user_id: string;
             /** Shared Via */
-            shared_via?: ("direct" | "team") | null;
-            /** Shared Via Team */
-            shared_via_team?: string | null;
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
             /** Team Id */
@@ -36428,6 +36426,14 @@ export interface components {
             api_key: string;
             /** Tag */
             tag: string;
+        };
+        /** DirectShare */
+        DirectShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "direct";
         };
         /** DiscoverAgentRequest */
         DiscoverAgentRequest: {
@@ -45469,9 +45475,7 @@ export interface components {
             /** Owner User Id */
             owner_user_id: string;
             /** Shared Via */
-            shared_via?: ("direct" | "team") | null;
-            /** Shared Via Team */
-            shared_via_team?: string | null;
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
             source: components["schemas"]["ArtifactSource"];
@@ -53965,6 +53969,18 @@ export interface components {
             budget_override?: components["schemas"]["Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
+        };
+        /** TeamShare */
+        TeamShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "team";
+            /** Team Alias */
+            team_alias: string | null;
+            /** Team Id */
+            team_id: string;
         };
         /** TeamUserSpendResponse */
         TeamUserSpendResponse: {

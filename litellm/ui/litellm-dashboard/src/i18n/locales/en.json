@@ -1987,7 +1987,6 @@
       "shared": "Shared with me",
       "sharedDirect": "Shared with you",
       "via": "Via {{team}}",
-      "viaTeam": "Shared with your team",
       "search": "Search Explore",
       "audience": "Shared with everyone on this gateway.",
       "open": "Open artifact",

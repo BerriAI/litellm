@@ -31,6 +31,7 @@ const SHARED = {
   ...OWNED,
   artifact_id: "art-2",
   title: "Roadmap",
+  shared_via: { kind: "team", team_id: "design-team", team_alias: null },
   owner_user_id: "u2",
   owner_user_email: null,
   can_edit: false,
@@ -120,6 +121,7 @@ describe("Artifacts page", () => {
     expect(new URL(link.getAttribute("href") ?? "", "http://gateway.test").search).toBe("?id=art-1");
     expect(link).toHaveAttribute("target", "_blank");
     expect(screen.getByRole("link", { name: "Roadmap" })).toBeInTheDocument();
+    expect(screen.getByText("Via design-team")).toBeInTheDocument();
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
   });
 
