@@ -425,14 +425,6 @@ def bedrock_chat_uses_native_structured_output(
     )
 
 
-def bedrock_native_output_is_deployment_opt_in(
-    model: str, custom_llm_provider: str = "bedrock", model_info: Mapping[str, object] | None = None
-) -> bool:
-    return not _bedrock_native_output_enabled(model, custom_llm_provider, model_info) and _bedrock_native_output_opt_in(
-        model, custom_llm_provider, model_info
-    )
-
-
 def bedrock_native_output_is_opt_in(
     model: str, custom_llm_provider: str = "bedrock", model_info: Mapping[str, object] | None = None
 ) -> bool:
