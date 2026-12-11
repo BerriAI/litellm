@@ -2431,7 +2431,7 @@ async def test_embedding_mode_wildcard_health_check_that_fails_on_every_served_m
 
 
 @pytest.mark.asyncio
-async def test_failing_embedding_wildcard_health_check_tries_a_bounded_number_of_models_and_reports_the_error_of_the_request_it_shows(
+async def test_failing_embedding_wildcard_health_check_tries_a_bounded_number_of_models_and_reports_the_first_models_error_and_request(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     served_models: Final = tuple(
@@ -2448,9 +2448,9 @@ async def test_failing_embedding_wildcard_health_check_tries_a_bounded_number_of
         {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
     )
 
-    shown_model: Final = response["raw_request_typed_dict"]["raw_request_body"]["model"]
     assert tuple(_sent_models(upstream)) == served_models[:WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT]
-    assert f"{shown_model} does not exist" in response["error"], response
+    assert f"{served_models[0]} does not exist" in response["error"], response
+    assert response["raw_request_typed_dict"]["raw_request_body"]["model"] == served_models[0]
 
 
 @pytest.mark.asyncio
@@ -2726,6 +2726,39 @@ _TEXT_COMPLETION_BODY: Final = MappingProxyType(
         "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
     }
 )
+
+
+@pytest.mark.asyncio
+async def test_responses_mode_wildcard_health_check_probes_the_chat_probe_model_over_a_cheaper_first_price_tier(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    first_tier_costs: Final = {"openai/gpt-fixture-flash": 5e-9, "openai/gpt-fixture-thinking-flash": 1e-9}
+    for model, first_tier_cost in first_tier_costs.items():
+        monkeypatch.setitem(
+            litellm.model_cost,
+            model,
+            {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "tiered_pricing": [
+                    {"input_cost_per_token": first_tier_cost, "output_cost_per_token": first_tier_cost, "range": [0, 1]}
+                ],
+            },
+        )
+    monkeypatch.setitem(litellm.models_by_provider, "openai", tuple(first_tier_costs))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+    responses_route: Final = respx_mock.post(_OPENAI_RESPONSES_URL).respond(json=dict(_RESPONSES_API_BODY))
+
+    chat_response: Final = await ahealth_check({"model": "openai/gpt-fixture-*", "api_key": "fake-key"}, mode="chat")
+    responses_response: Final = await ahealth_check(
+        {"model": "openai/gpt-fixture-*", "api_key": "fake-key"}, mode="responses"
+    )
+
+    assert "error" not in chat_response, chat_response
+    assert "error" not in responses_response, responses_response
+    assert _sent_models(responses_route) == _sent_models(chat_route)
 
 
 @pytest.mark.asyncio

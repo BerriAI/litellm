@@ -6,6 +6,7 @@ import base64
 import itertools
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeVar
 
@@ -39,8 +40,9 @@ WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT: Final = 3
 WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT: Final = 5
 WILDCARD_HEALTH_CHECK_MAX_TOKENS: Final = 16
 _WILDCARD_PROBE_COST_MAP_MODES: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
-    {"decisions": DECISIONS_MODEL_MODES, "responses": frozenset({"responses", "chat"})}
+    {"decisions": DECISIONS_MODEL_MODES}
 )
+_WILDCARD_RESPONSES_PROBE_COST_MAP_MODES: Final = frozenset({"responses", "chat"})
 _WILDCARD_TOKEN_CAPPED_MODES: Final = frozenset({"completion", "responses"})
 _WILDCARD_CHAT_PROBED_MODES: Final = frozenset({"chat", "image_generation", "image_edit", "video_generation"})
 _PREVIEW_MODEL_ID: Final = re.compile(r"(?<![a-z0-9])(?:preview|exp|experimental)(?![a-z0-9])", re.IGNORECASE)
@@ -224,8 +226,19 @@ def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tup
 
 
 def wildcard_mode_health_check_models(wildcard: str, custom_llm_provider: str, handler_mode: str) -> tuple[str, ...]:
-    from litellm.litellm_core_utils.llm_request_utils import rank_models_from_llm_provider
+    from litellm.litellm_core_utils.llm_request_utils import (
+        rank_chat_models_from_llm_provider,
+        rank_models_from_llm_provider,
+    )
 
+    if handler_mode == "responses":
+        return _wildcard_served_models(
+            wildcard,
+            custom_llm_provider,
+            rank_chat_models_from_llm_provider(custom_llm_provider, _WILDCARD_RESPONSES_PROBE_COST_MAP_MODES),
+            WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT,
+            previews_last=False,
+        )
     cost_map_modes: Final = _WILDCARD_PROBE_COST_MAP_MODES.get(handler_mode, frozenset({handler_mode}))
     return _wildcard_served_models(
         wildcard,
@@ -240,15 +253,32 @@ def _optional_text(value: object) -> str | None:
     return None if value is None else str(value)
 
 
-async def _first_answer(probes: Sequence[Callable[[], Awaitable[object]]]) -> object:
+@dataclass(frozen=True, slots=True)
+class _WalkError:
+    error: Exception
+
+
+async def _answer_or_walk_error(probe: Callable[[], Awaitable[object]]) -> object:
     from litellm.exceptions import BadRequestError, NotFoundError, PermissionDeniedError
 
     try:
-        return await probes[0]()
-    except (BadRequestError, NotFoundError, PermissionDeniedError):
-        if len(probes) == 1:
-            raise
-        return await _first_answer(probes[1:])
+        return await probe()
+    except (BadRequestError, NotFoundError, PermissionDeniedError) as error:
+        return _WalkError(error)
+
+
+async def _first_answer(probes: Sequence[Callable[[], Awaitable[object]]], litellm_logging_obj: "Logging") -> object:
+    answer: Final = await _answer_or_walk_error(probes[0])
+    if not isinstance(answer, _WalkError):
+        return answer
+    if len(probes) == 1:
+        raise answer.error
+    raw_request: Final[object] = litellm_logging_obj.model_call_details.get("raw_request_typed_dict")
+    later_answer: Final = await _answer_or_walk_error(lambda: _first_answer(probes[1:], litellm_logging_obj))
+    if not isinstance(later_answer, _WalkError):
+        return later_answer
+    litellm_logging_obj.model_call_details.update({"raw_request_typed_dict": raw_request})
+    raise answer.error
 
 
 class HealthCheckHelpers:
@@ -284,7 +314,7 @@ class HealthCheckHelpers:
                 missing_models="chat" if handler_mode in _WILDCARD_CHAT_PROBED_MODES else f"{handler_mode} or chat",
             )
             return {}
-        return health_check_response(await _first_answer(mode_probes))
+        return health_check_response(await _first_answer(mode_probes, litellm_logging_obj))
 
     @staticmethod
     async def _ahealth_check_wildcard_chat_models(

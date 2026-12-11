@@ -174,8 +174,10 @@ class RankedModel:
 _CHAT_MODES: Final = frozenset({"chat"})
 
 
-def rank_chat_models_from_llm_provider(custom_llm_provider: str) -> tuple[RankedModel, ...]:
-    return _rank_models(custom_llm_provider, _CHAT_MODES, _token_price)
+def rank_chat_models_from_llm_provider(
+    custom_llm_provider: str, modes: frozenset[str] = _CHAT_MODES
+) -> tuple[RankedModel, ...]:
+    return _rank_models(custom_llm_provider, modes, _token_price)
 
 
 def rank_models_from_llm_provider(custom_llm_provider: str, modes: frozenset[str]) -> tuple[RankedModel, ...]:
