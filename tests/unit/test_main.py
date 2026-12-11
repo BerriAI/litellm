@@ -4409,21 +4409,38 @@ def test_an_openai_config_default_litellm_does_not_list_for_the_model_is_still_s
     assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)[field] == 0.1
 
 
+def _sent_and_warned(
+    field: str, route: respx.Route, caplog: pytest.LogCaptureFixture, **params: object
+) -> tuple[bool, bool]:
+    litellm.utils._warned_dropped_params.clear()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        _openai_chat("gpt-5.4-mini", **params)
+    sent: Final = field in _REQUEST_BODY.validate_json(route.calls.last.request.content)
+    warned: Final = any(
+        "Dropping unsupported params" in record.getMessage() and field in record.getMessage()
+        for record in caplog.records
+    )
+    return sent, warned
+
+
 @pytest.mark.usefixtures("provider_config_defaults")
 @pytest.mark.parametrize("drop_switch", ["request", "global"])
 @pytest.mark.parametrize("field, value", [("stop", ["."]), ("frequency_penalty", 0.1)], ids=["stop", "penalty"])
 def test_drop_params_treats_an_openai_config_default_litellm_does_not_list_like_the_same_call_value(
-    field: str, value: object, drop_switch: str, openai_chat_route: respx.Route, monkeypatch: pytest.MonkeyPatch
+    field: str,
+    value: object,
+    drop_switch: str,
+    openai_chat_route: respx.Route,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ):
     monkeypatch.setattr(litellm, "drop_params", drop_switch == "global")
     request_drop: Final = {"drop_params": True} if drop_switch == "request" else {}
-    _openai_chat("gpt-5.4-mini", **request_drop, **{field: value})
-    sent_from_call: Final = field in _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)
+    from_call: Final = _sent_and_warned(field, openai_chat_route, caplog, **request_drop, **{field: value})
     litellm.OpenAIConfig(**{field: value})
 
-    _openai_chat("gpt-5.4-mini", **request_drop)
-
-    assert (field in _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)) == sent_from_call
+    assert _sent_and_warned(field, openai_chat_route, caplog, **request_drop) == from_call == (False, True)
 
 
 @pytest.mark.usefixtures("provider_config_defaults")
