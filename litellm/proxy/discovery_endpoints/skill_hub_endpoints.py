@@ -503,7 +503,7 @@ async def import_skill(
     caller: Annotated[UserAPIKeyAuth, Depends(archive_writer)],
     client: Annotated[httpx.AsyncClient, Depends(import_http_client)],
 ) -> SkillHubMutationResponse:
-    """Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot."""
+    """Register a source reference, or import a GitHub, GitLab, skills.sh, or self-hosted Git URL as a cached copy."""
     if isinstance(body, SkillHubRegistration):
         return await _register_reference(
             request,
@@ -518,10 +518,10 @@ async def import_skill(
 
 
 async def import_archive(body: ImportSkillRequest, client: httpx.AsyncClient) -> SkillArchive:
-    source: Final = parse_skill_source(body.url, skill=body.skill, ref=body.ref, path=body.path)
+    source: Final = parse_skill_source(body.url, skill=body.skill, ref=body.ref, path=body.path, git_host=body.git_host)
     if isinstance(source, SkillImportError):
         raise HTTPException(source.status, source.message)
-    content: Final = await fetch_skill_source(source, client)
+    content: Final = await fetch_skill_source(source, client, body.access_token)
     if isinstance(content, SkillImportError):
         raise HTTPException(content.status, content.message)
     archive: Final = await asyncio.to_thread(select_imported_skill, content, source)

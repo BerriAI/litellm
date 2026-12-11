@@ -2645,6 +2645,16 @@ if MCP_AVAILABLE:
                 },
             )
 
+        from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+        if server_id == ARTIFACTS_MCP_ID:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "The built-in artifacts MCP server cannot be deleted. Set general_settings.artifacts_enabled to false to disable it."
+                },
+            )
+
         # try to delete the mcp server
         mcp_server_record_deleted: Final = await delete_mcp_server(prisma_client, server_id)
 
@@ -3271,6 +3281,16 @@ if MCP_AVAILABLE:
                     "error": "Call not allowed to update MCP server. User is not a proxy admin. route={}".format(
                         "PUT /v1/mcp/server"
                     )
+                },
+            )
+
+        from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+        if payload.server_id == ARTIFACTS_MCP_ID:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "The built-in artifacts MCP server cannot be edited. Set general_settings.artifacts_enabled to false to disable it."
                 },
             )
 
