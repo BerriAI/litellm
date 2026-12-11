@@ -53,11 +53,10 @@ _TARGET_SCHEMA: Final = {
 }
 
 _PUBLISH_DESCRIPTION: Final = (
-    "Publish an HTML or Markdown file and get a shareable link to it. Pass the file contents in exactly one of "
-    "html or markdown. Markdown gets a LiteLLM reading view with headings, lists, tables, and code blocks. "
-    "Use this when the user asks for an "
-    "artifact, or for a report, dashboard, diagram, prototype or other visual result they want to open in a "
-    "browser or share. For interactive pages, send a complete HTML document with inline CSS and JavaScript. "
+    "Publish a Markdown document or HTML page and return its shareable browser link. Give it a title and pass "
+    "the full file contents in exactly one of markdown or html. Use markdown for reports, notes, and guides. "
+    "The LiteLLM reader renders headings, lists, tables, and code, with a section outline and links to selected text. "
+    "Use html for custom layouts, dashboards, or interactive prototypes, with CSS and JavaScript inline. "
     "Artifacts cannot load external resources, call a backend, or navigate to another site. "
     "To change a page you published before, pass its artifact_id so the link stays the same. A page is private "
     "to the caller unless visibility or share_with says otherwise. Give every page a short, specific title."
@@ -111,8 +110,14 @@ _ARTIFACT_TOOLS: Final = (
             "type": "object",
             "properties": {
                 _TARGET: _TARGET_SCHEMA,
-                "html": {"type": "string", "description": "The complete HTML document."},
-                "markdown": {"type": "string", "description": "The Markdown source, including any indentation."},
+                "html": {
+                    "type": "string",
+                    "description": "Full .html file contents, including any inline CSS and JavaScript.",
+                },
+                "markdown": {
+                    "type": "string",
+                    "description": "Full .md file contents, preserving newlines and indentation.",
+                },
                 "title": {"type": "string", "description": "Short, specific title."},
                 "artifact_id": {"type": "string", "description": "Update this existing artifact in place."},
                 "visibility": _VISIBILITY_SCHEMA,

@@ -117,7 +117,7 @@ class FakeArtifacts:
         if nested is None:
             return list(current)
         kept = [] if "deleteMany" in nested else list(current)
-        pages = kept + [SimpleNamespace(html=page["html"]) for page in nested.get("create", ())]
+        pages = kept + [SimpleNamespace(html=page["html"], markdown=page.get("markdown")) for page in nested.get("create", ())]
         assert len(pages) <= 1, "an artifact has one page row at most"
         return pages
 

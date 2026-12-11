@@ -68,10 +68,9 @@ async def test_published_markdown_opens_at_the_same_shared_link_as_its_html_pred
     assert not updated.is_error and json.loads(_text(updated))["url"] == first["url"]
     page = await service.opened(prisma, service.ArtifactSettings(), service.Viewer("guest"), first["artifact_id"])
     assert page is not None
-    assert "<title>Costs &lt; estimates</title>" in page.html
-    assert "<pre><code>preserved indent\n</code></pre>" in page.html
-    assert "<h1>Costs</h1>" in page.html and "<table>" in page.html
-    assert "&lt;aside&gt;literal&lt;/aside&gt;" in page.html
+    assert page.html == ""
+    assert page.markdown is not None and page.markdown.startswith("    preserved indent")
+    assert page.content_hash
     assert await service.opened(prisma, service.ArtifactSettings(), service.Viewer("out"), first["artifact_id"]) is None
 
     await _publish(artifact_id=first["artifact_id"], html="<p>Revised</p>")
@@ -92,12 +91,12 @@ async def test_invalid_document_leaves_the_previous_version_available(prisma, co
 
 
 @pytest.mark.asyncio
-async def test_a_markdown_page_that_exceeds_the_storage_limit_after_rendering_is_refused(prisma, monkeypatch):
+async def test_a_markdown_page_that_exceeds_the_utf8_byte_limit_is_refused(prisma, monkeypatch):
     monkeypatch.setattr(service, "MAX_ARTIFACT_BYTES", 8192)
     result = await _call_gateway_tool(
-        "litellm_publish_artifact", {"title": "Report", "markdown": "&" * 2000}, OWNER_KEY
+        "litellm_publish_artifact", {"title": "Report", "markdown": "é" * 5000}, OWNER_KEY
     )
-    assert result.is_error and "rendered page" in _text(result)
+    assert result.is_error and "8192 bytes" in _text(result)
     assert stored_pages(prisma) == []
 
 
