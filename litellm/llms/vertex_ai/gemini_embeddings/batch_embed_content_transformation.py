@@ -63,6 +63,7 @@ VERTEX_AI_EMBEDDING_MIME_TYPES: Final = SUPPORTED_EMBEDDING_MIME_TYPES | {
     "image/avif",
 }
 _EmbeddingProvider: TypeAlias = Literal["gemini", "vertex_ai"]
+_WIDEST_ALLOWLIST_PROVIDER: Final[_EmbeddingProvider] = "vertex_ai"
 
 
 def _supported_mime_types(custom_llm_provider: _EmbeddingProvider) -> Set[str]:
@@ -376,12 +377,12 @@ def _source_mime_type(
         return mime_type_override
     if _is_data_url(source):
         try:
-            return _parse_data_url(source)[0]
+            return _parse_data_url(source, custom_llm_provider=_WIDEST_ALLOWLIST_PROVIDER)[0]
         except ValueError:
             return None
     if _is_gcs_url(source):
         try:
-            return _infer_mime_type_from_gcs_url(source)
+            return _infer_mime_type_from_gcs_url(source, _WIDEST_ALLOWLIST_PROVIDER)
         except ValueError:
             return None
     if is_file_reference(source):
