@@ -314,6 +314,8 @@ class ResponseHeaderRecorder(CustomLogger):
             }}
         if mode == "non_str_name":
             return {{"x-custom-header": "custom-value", 5: "x", b"x-callback-bytes": "v"}}
+        if mode == "obs_text":
+            return {{"x-custom-header": "custom-value", "x-callback-obs-text": "caf\\u00e9"}}
         return {{"x-custom-header": "custom-value"}}
 
 
@@ -1020,6 +1022,30 @@ def test_native_tool_call_returns_the_same_result_whatever_the_response_headers_
     ), called.headers
     assert after.headers.get("x-custom-header") == "custom-value", (after.headers, after.text)
     assert len(_traced(sunk, trace)) == 1, sunk
+
+
+@pytest.mark.parametrize("entry", NATIVE_ENTRY_POINTS)
+def test_native_tool_call_sends_a_callback_header_value_as_the_same_bytes_a_chat_completion_sends(
+    hooks_rig: HooksRig, entry: EntryPoint
+) -> None:
+    callback: Final = {"x-integration-callback": "obs_text"}
+    with scripted_peer(_lookup_tool()) as peer, hooks_rig.sibling.scenario() as scenario:
+        server: Final = _lookup_server(scenario, peer)
+        model: Final = scenario.model()
+        called: Final = _lookup_response(hooks_rig.sibling, server, entry, callback)
+        chat: Final = hooks_rig.sibling.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": "integration control"}]},
+            headers=callback,
+        )
+    assert _lookup_outcome(called) == (200, "found", False), called.text
+    assert chat.status_code == 200, chat.text
+    sent: Final = tuple(
+        tuple(value for name, value in response.headers.raw if name.lower() == b"x-callback-obs-text")
+        for response in (called, chat)
+    )
+    assert len(sent[1]) == 1 and sent[0] == sent[1], sent
 
 
 UPSTREAM_INTERNAL_ERROR: Final = {"code": -32603, "message": "upstream internal failure"}

@@ -234,7 +234,7 @@ class _DiagnosticSend:
                 {
                     **start,
                     "headers": tuple(start.get("headers", ()))
-                    + tuple((key.encode(), value.encode()) for key, value in headers.items()),
+                    + tuple((key.encode("latin-1"), value.encode("latin-1")) for key, value in headers.items()),
                 }
             )
         await self._send(message)
