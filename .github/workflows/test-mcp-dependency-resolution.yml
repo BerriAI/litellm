@@ -145,10 +145,26 @@ jobs:
           done
           uv pip install --python .venv-core-highest coverage==7.14.0
           .venv-core-highest/bin/python -I -m coverage run --rcfile=/dev/null --append --branch --include="*/tests/base_sdk_tests/check_base_sdk_install.py" tests/base_sdk_tests/check_base_sdk_install.py --profile core
-          uv pip install --python .venv-core-highest boto3 tokenizers huggingface-hub
+          uv venv --python ${{ matrix.python-version }} .venv-core-bedrock
+          uv pip install --python .venv-core-bedrock "litellm-core[bedrock] @ file://$wheel"
+          .venv-core-bedrock/bin/python -I -c 'import importlib.util as u; assert u.find_spec("boto3") and not u.find_spec("tokenizers")'
+          uv pip install --python .venv-core-highest "litellm-core[all] @ file://$wheel"
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-core-highest/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_base_sdk_install.py" --profile dependencies)
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-core-highest/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_sdk_http.py")
           uv run --no-project --with coverage==7.14.0 python -m coverage xml --rcfile=/dev/null -o coverage-core.xml
+      - name: Verify the litellm wheel that installs through litellm-core[all]
+        run: |
+          uv build --wheel --out-dir dist/full
+          uv run --no-project --with packaging==26.0 python litellm/scripts/build_thin_distribution.py --litellm-wheel "$(realpath dist/full/litellm-[0-9]*.whl)" --core-wheel "$(realpath dist/core/litellm_core-*.whl)" --out-dir dist/thin
+          uv venv --python ${{ matrix.python-version }} .venv-full
+          uv pip install --python .venv-full "$(realpath dist/full/litellm-[0-9]*.whl)"
+          uv venv --python ${{ matrix.python-version }} .venv-thin
+          uv pip install --python .venv-thin --find-links dist/core "$(realpath dist/thin/litellm-[0-9]*.whl)"
+          uv pip check --python .venv-thin
+          diff <(uv pip freeze --python .venv-full) <(uv pip freeze --python .venv-thin | grep -v '^litellm-core')
+          diff <(cd .venv-full/lib/python*/site-packages && find litellm -type f ! -name '*.pyc' ! -name '*.so' | sort) <(cd .venv-thin/lib/python*/site-packages && find litellm -type f ! -name '*.pyc' ! -name '*.so' | sort)
+          (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-thin/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_base_sdk_install.py")
+          (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-thin/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_sdk_http.py")
       - name: Upload core packaging coverage
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
         with:

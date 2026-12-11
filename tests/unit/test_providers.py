@@ -9,6 +9,7 @@ from typing import Final
 import pytest
 
 from litellm import _providers
+from litellm._provider_install import missing_provider_error
 from litellm._providers import (
     PROVIDER_ATTRIBUTES,
     PROVIDER_INSTANCES,
@@ -92,3 +93,31 @@ def test_completion_raises_the_missing_provider_error_when_the_resolved_provider
     result: Final = run_child_interpreter(_UNINSTALLED_GROQ, env=dict(os.environ), timeout=120.0)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip().splitlines()[-1] == "provider=groq"
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "extra"),
+    [
+        ("bedrock/anthropic.claude-3-sonnet-20240229-v1:0", "bedrock", "litellm-core[bedrock]"),
+        ("sagemaker/an-endpoint", "sagemaker", "litellm-core[sagemaker]"),
+    ],
+)
+def test_completion_names_the_extra_when_the_resolved_provider_lacks_a_requirement(
+    monkeypatch: pytest.MonkeyPatch, model: str, provider: str, extra: str
+) -> None:
+    for dependency in ("botocore", "boto3"):
+        monkeypatch.setitem(sys.modules, dependency, None)
+
+    with pytest.raises(ProviderNotInstalledError) as raised:
+        litellm.completion(model=model, messages=[{"role": "user", "content": "hi"}])
+    assert raised.value.provider == provider
+    assert raised.value.name == "botocore"
+    assert f"pip install '{extra}'" in str(raised.value)
+
+
+def test_a_missing_module_that_the_resolved_provider_does_not_require_is_not_reported_as_a_missing_provider() -> None:
+    unrelated: Final = ModuleNotFoundError("No module named 'botocore'", name="botocore")
+    assert missing_provider_error(unrelated, "openai") is None
+    assert missing_provider_error(unrelated, None) is None
+    assert missing_provider_error(ModuleNotFoundError("No module named 'yaml'", name="yaml"), "bedrock") is None
+    assert missing_provider_error(ImportError("boto3 failed to load"), "bedrock") is None
