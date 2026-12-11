@@ -22,6 +22,7 @@ const JWKS_UNREACHABLE_BACKOFF: Duration = Duration::from_secs(30);
 const STALE_CACHE_KEY_PREFIX: &str = "litellm_stale_";
 const STALE_WRITTEN_AT_CACHE_KEY_PREFIX: &str = "litellm_stale_written_at_";
 const UNREACHABLE_CACHE_KEY_PREFIX: &str = "litellm_jwks_unreachable_";
+const REFRESHING_CACHE_KEY_PREFIX: &str = "litellm_jwks_refreshing_";
 const OIDC_DISCOVERY_PATH: &str = ".well-known/openid-configuration";
 
 /// The JWK members the verifier reads.
@@ -455,7 +456,9 @@ enum Source<'a> {
 }
 
 /// `_cached_with_stale_fallback` and `_refresh_or_serve_stale`. A copy taken more than
-/// `public_key_ttl + public_key_stale_ttl` ago is never served, whatever its cache expiry says.
+/// `public_key_ttl + public_key_stale_ttl` ago is never served, whatever its cache expiry says. A usable
+/// copy is also served while another request's refresh is running, so only that one request waits on it. A
+/// refresh that fails other than as an outage ends that grace, so the next request refetches and is denied too.
 async fn cached_with_stale_fallback(
     host: &impl AuthHost,
     cache_key: &str,
@@ -470,14 +473,37 @@ async fn cached_with_stale_fallback(
         settings.config.public_key_ttl,
         settings.config.public_key_stale_ttl,
     );
-    let error = match refresh_or_record_outage(host, cache_key, source, ttl, stale_ttl, now).await?
-    {
-        Err(KeyFailure::Unreachable { error }) => error,
-        refreshed => return Ok(refreshed),
-    };
-    let unreachable = KeyFailure::Unreachable { error };
+    let stale = usable_stale_copy(host, cache_key, ttl, stale_ttl, now).await?;
+    let refreshing_key = format!("{REFRESHING_CACHE_KEY_PREFIX}{cache_key}");
+    let refresh_window = self::ttl(ttl).min(JWKS_UNREACHABLE_BACKOFF);
+    if let Some(stale) = &stale {
+        if host.cached_document(&refreshing_key).await? == Some(Value::Bool(true)) {
+            return Ok(Ok(stale.clone()));
+        }
+        host.cache_document(&refreshing_key, &Value::Bool(true), refresh_window)
+            .await?;
+    }
+    let refreshed = refresh_or_record_outage(host, cache_key, source, ttl, stale_ttl, now).await;
+    if stale.is_some() && !matches!(refreshed, Ok(Ok(_) | Err(KeyFailure::Unreachable { .. }))) {
+        host.cache_document(&refreshing_key, &Value::Bool(false), refresh_window)
+            .await?;
+    }
+    Ok(match refreshed? {
+        Err(KeyFailure::Unreachable { error }) => stale.ok_or(KeyFailure::Unreachable { error }),
+        refreshed => refreshed,
+    })
+}
+
+/// The copy `refresh_or_record_outage` kept, while it was taken at most `ttl + stale_ttl` ago.
+async fn usable_stale_copy(
+    host: &impl AuthHost,
+    cache_key: &str,
+    ttl: f64,
+    stale_ttl: f64,
+    now: Timestamp,
+) -> Result<Option<Value>, Error> {
     if stale_ttl <= 0.0 {
-        return Ok(Err(unreachable));
+        return Ok(None);
     }
     let stale = host
         .cached_document(&format!("{STALE_CACHE_KEY_PREFIX}{cache_key}"))
@@ -490,8 +516,8 @@ async fn cached_with_stale_fallback(
         .and_then(Value::as_f64)
         .map(|written_at| epoch_seconds(now) - written_at);
     Ok(match (stale, age) {
-        (Some(stale), Some(age)) if age <= ttl + stale_ttl => Ok(stale),
-        _ => Err(unreachable),
+        (Some(stale), Some(age)) if age <= ttl + stale_ttl => Some(stale),
+        _ => None,
     })
 }
 
@@ -1604,12 +1630,16 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             host.calls(),
             [
                 format!("get {discovery_key}"),
+                format!("get litellm_stale_{discovery_key}"),
+                format!("get litellm_stale_written_at_{discovery_key}"),
                 format!("get litellm_jwks_unreachable_{discovery_key}"),
                 format!("fetch {DISCOVERY}"),
                 format!("set {discovery_key} 600"),
                 format!("set litellm_stale_{discovery_key} 4200"),
                 format!("set litellm_stale_written_at_{discovery_key} 4200"),
                 format!("get {keys_key}"),
+                format!("get litellm_stale_{keys_key}"),
+                format!("get litellm_stale_written_at_{keys_key}"),
                 format!("get litellm_jwks_unreachable_{keys_key}"),
                 format!("fetch {JWKS}"),
                 format!("set {keys_key} 600"),
@@ -1710,16 +1740,161 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             .into())
         };
         assert_eq!(verified.map(|_| ()), expected);
+        let refresh_marked = [
+            format!("get litellm_jwks_refreshing_{keys_key}"),
+            format!("set litellm_jwks_refreshing_{keys_key} 30"),
+        ];
+        assert_eq!(
+            host.calls(),
+            [
+                vec![
+                    format!("get {keys_key}"),
+                    format!("get litellm_stale_{keys_key}"),
+                    format!("get litellm_stale_written_at_{keys_key}"),
+                ],
+                if served {
+                    refresh_marked.to_vec()
+                } else {
+                    Vec::new()
+                },
+                vec![
+                    format!("get litellm_jwks_unreachable_{keys_key}"),
+                    format!("fetch {JWKS}"),
+                    format!("set litellm_jwks_unreachable_{keys_key} 30"),
+                ],
+            ]
+            .concat()
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_running_refresh_serves_the_usable_stale_copy_without_fetching(
+        settings: JwtSettings,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let host = with_cache(
+            host(&[]),
+            &[
+                (
+                    format!("litellm_stale_{keys_key}"),
+                    json!([rsa_jwk("k", RSA_A_N)]),
+                ),
+                (
+                    format!("litellm_stale_written_at_{keys_key}"),
+                    json!(NOW - 700.0),
+                ),
+                (format!("litellm_jwks_refreshing_{keys_key}"), json!(true)),
+            ],
+        );
+
+        let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        assert_eq!(verified.map(|_| ()), Ok(()));
         assert_eq!(
             host.calls(),
             [
                 format!("get {keys_key}"),
-                format!("get litellm_jwks_unreachable_{keys_key}"),
-                format!("fetch {JWKS}"),
-                format!("set litellm_jwks_unreachable_{keys_key} 30"),
                 format!("get litellm_stale_{keys_key}"),
                 format!("get litellm_stale_written_at_{keys_key}"),
+                format!("get litellm_jwks_refreshing_{keys_key}"),
             ]
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_refused_refresh_ends_the_grace_so_the_next_request_refetches(settings: JwtSettings) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let host = with_cache(
+            host(&[]),
+            &[
+                (
+                    format!("litellm_stale_{keys_key}"),
+                    json!([rsa_jwk("k", RSA_A_N)]),
+                ),
+                (
+                    format!("litellm_stale_written_at_{keys_key}"),
+                    json!(NOW - 700.0),
+                ),
+            ],
+        );
+        let token = rs256(Some("k"), json!({}));
+
+        let refused = verify(&host, &token, &settings, AT).await.map(|_| ());
+        let next = verify(&host, &token, &settings, AT).await.map(|_| ());
+
+        assert_eq!(
+            (refused, next, fetches(&host)),
+            (
+                Err(Error::HostFailed),
+                Err(Error::HostFailed),
+                vec![format!("fetch {JWKS}"), format!("fetch {JWKS}")]
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::usable_copy_marks_the_refresh(600.0, 3600.0, Some(NOW - 700.0), false, Some(30))]
+    #[case::mark_outlives_no_cached_keys(10.0, 3600.0, Some(NOW - 700.0), false, Some(10))]
+    #[case::zero_stale_window(600.0, 0.0, Some(NOW - 700.0), true, None)]
+    #[case::copy_past_its_window(600.0, 3600.0, Some(NOW - 4201.0), true, None)]
+    #[case::cold_start(600.0, 3600.0, None, false, None)]
+    #[tokio::test]
+    async fn a_request_no_running_refresh_covers_refreshes_inline(
+        settings: JwtSettings,
+        #[case] ttl: f64,
+        #[case] stale_ttl: f64,
+        #[case] stale_written_at: Option<f64>,
+        #[case] marked: bool,
+        #[case] marker_lifetime: Option<u64>,
+    ) {
+        let settings = JwtSettings {
+            config: JwtAuthSettings {
+                public_key_ttl: ttl,
+                public_key_stale_ttl: stale_ttl,
+                ..settings.config
+            },
+            ..settings
+        };
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let marker = format!("litellm_jwks_refreshing_{keys_key}");
+        let stale = stale_written_at.map(|at| {
+            [
+                (
+                    format!("litellm_stale_{keys_key}"),
+                    json!([rsa_jwk("k", RSA_B_N)]),
+                ),
+                (format!("litellm_stale_written_at_{keys_key}"), json!(at)),
+            ]
+        });
+        let host = with_cache(
+            host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]),
+            &stale
+                .into_iter()
+                .flatten()
+                .chain(marked.then(|| (marker.clone(), json!(true))))
+                .collect::<Vec<_>>(),
+        );
+
+        let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        let marking = format!("set {marker} ");
+        let marks: Vec<String> = host
+            .calls()
+            .into_iter()
+            .filter(|call| call.starts_with(&marking))
+            .collect();
+        assert_eq!(
+            (verified.map(|_| ()), fetches(&host), marks),
+            (
+                Ok(()),
+                vec![format!("fetch {JWKS}")],
+                marker_lifetime
+                    .map(|lifetime| format!("set {marker} {lifetime}"))
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            )
         );
     }
 
@@ -1757,7 +1932,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
 
         assert_eq!(verified.map(|_| ()), Ok(()));
         assert_eq!(
-            host.calls()[1..4],
+            host.calls()[5..8],
             [
                 format!("get litellm_jwks_unreachable_{keys_key}"),
                 format!("fetch {JWKS}"),
