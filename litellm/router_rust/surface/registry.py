@@ -1049,6 +1049,8 @@ class HostRegistry(HostModelInfo):
         )
         if any(workers_changed):
             self._invalidate_model_group_info_cache()
+        else:
+            self._invalidate_deployment_price_caches()
 
     async def _arefresh_deployment_model_info_or_unchanged(
         self, raw_deployment: Mapping[str, object], *, client: "AsyncHTTPHandler | None"
@@ -1242,11 +1244,14 @@ class HostRegistry(HostModelInfo):
         if configured is not None:
             configured.cache_clear()
         self._unconfigured_group_info.cache_clear()
+        self._invalidate_deployment_price_caches()
+        self._group_members_cache.clear()
+        self._routing_group_rows = None
+
+    def _invalidate_deployment_price_caches(self) -> None:
         self._core_cached_deployment_model_info.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self.cached_deployment_tracks_usage.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self._zero_cost_cache.clear()
-        self._group_members_cache.clear()
-        self._routing_group_rows = None
 
     def set_routing_groups(self, groups: Sequence[RoutingGroup]) -> None:
         """``_init_routing_groups``' registry side: the groups by name, and the caches they feed."""

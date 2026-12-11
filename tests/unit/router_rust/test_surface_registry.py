@@ -360,6 +360,36 @@ async def test_a_model_info_refresh_rebuilds_cached_group_info_only_when_discove
         router.retire()
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
+async def test_a_price_registered_at_runtime_reaches_the_cached_deployment_price_after_a_model_info_refresh() -> None:
+    model: Final = "openai/runtime-price-test"
+    base: Final = {"litellm_provider": "openai", "mode": "chat", "output_cost_per_token": 0.002}
+    litellm.register_model({model: {**base, "input_cost_per_token": 0.001}})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "runtime-price-group",
+                "litellm_params": {"model": model, "api_key": "<API_KEY>"},
+                "model_info": {"id": "runtime-price-deployment"},
+            }
+        ]
+    )
+    try:
+        registry: Final = router.registry()
+        before: Final = registry.deployment_model_info("runtime-price-deployment", model, cached=True)
+        litellm.register_model({model: {**base, "input_cost_per_token": 0.005}})
+
+        await _refresh_discovering(router, 4096)
+        after: Final = registry.deployment_model_info("runtime-price-deployment", model, cached=True)
+
+        assert before is not None
+        assert before["input_cost_per_token"] == 0.001
+        assert after is not None
+        assert after["input_cost_per_token"] == 0.005
+    finally:
+        router.retire()
+
+
 async def test_a_model_re_added_under_the_same_id_gets_its_discovered_limits_after_the_next_refresh() -> None:
     router: Final = Router(model_list=[_local_deployment("local-group")])
     try:
