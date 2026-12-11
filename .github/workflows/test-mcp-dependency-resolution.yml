@@ -161,7 +161,7 @@ jobs:
           uv venv --python ${{ matrix.python-version }} .venv-thin
           uv pip install --python .venv-thin --find-links dist/core "$(realpath dist/thin/litellm-[0-9]*.whl)"
           uv pip check --python .venv-thin
-          diff <(uv pip freeze --python .venv-full) <(uv pip freeze --python .venv-thin | grep -v '^litellm-core')
+          diff <(uv pip freeze --python .venv-full | grep -v '^litellm ') <(uv pip freeze --python .venv-thin | grep -Ev '^litellm(-core)?( |==)')
           diff <(cd .venv-full/lib/python*/site-packages && find litellm -type f ! -name '*.pyc' ! -name '*.so' | sort) <(cd .venv-thin/lib/python*/site-packages && find litellm -type f ! -name '*.pyc' ! -name '*.so' | sort)
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-thin/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_base_sdk_install.py")
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-thin/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_sdk_http.py")
