@@ -216,3 +216,42 @@ def test_assistants_routes_keep_the_mapped_provider_status(
         "param": None,
         "code": "404",
     }
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "router_method"),
+    [
+        ("GET", "/v1/assistants", "aget_assistants"),
+        ("POST", "/v1/assistants", "acreate_assistants"),
+        ("DELETE", "/v1/assistants/asst_1", "adelete_assistant"),
+    ],
+)
+def test_failed_assistants_call_answers_and_logs_under_the_callers_call_id(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_assistants: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    router_method: str,
+) -> None:
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+    getattr(patched_assistants, router_method).side_effect = litellm.NotFoundError(
+        message="NotFoundError: OpenAIException - Error code: 404", model="gpt-5.4-mini", llm_provider="openai"
+    )
+    with auth_as():
+        response: Final = client.request(
+            method,
+            path,
+            json={"model": "gpt-5.4-mini"} if method == "POST" else None,
+            headers={"x-litellm-call-id": "caller-call-id"},
+        )
+    assert failure_hook.await_args is not None
+    logged: Final = failure_hook.await_args.kwargs
+    assert (
+        response.status_code,
+        response.headers["x-litellm-call-id"],
+        logged["request_data"]["litellm_call_id"],
+        logged["dispatched_call_type"],
+    ) == (404, "caller-call-id", "caller-call-id", router_method)

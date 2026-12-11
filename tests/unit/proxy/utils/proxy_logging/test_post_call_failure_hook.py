@@ -1514,8 +1514,10 @@ async def test_a_fallback_refusal_the_client_gets_is_logged_on_the_fallback_depl
 
 @pytest.mark.asyncio
 async def test_failed_requests_without_a_call_id_each_get_their_own_spend_log_row(
-    proxy_logging, make_user_api_key_auth, monkeypatch
-):
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth: Callable[..., UserAPIKeyAuth],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
