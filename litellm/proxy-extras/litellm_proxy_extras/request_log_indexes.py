@@ -84,6 +84,27 @@ REQUEST_LOG_INDEXES: Final = (
         '("tool_name", "start_time")',
     ),
     RequestLogIndex("LiteLLM_SpendLogToolIndex", "LiteLLM_SpendLogToolIndex_start_time_idx", '("start_time")'),
+    RequestLogIndex("LiteLLM_AuditLog", "LiteLLM_AuditLog_updated_at_idx", '("updated_at")'),
+    RequestLogIndex(
+        "LiteLLM_AuditLog",
+        "LiteLLM_AuditLog_object_id_updated_at_idx",
+        '("object_id", "updated_at")',
+    ),
+    RequestLogIndex(
+        "LiteLLM_AuditLog",
+        "LiteLLM_AuditLog_changed_by_updated_at_idx",
+        '("changed_by", "updated_at")',
+    ),
+    RequestLogIndex(
+        "LiteLLM_AuditLog",
+        "LiteLLM_AuditLog_table_name_updated_at_idx",
+        '("table_name", "updated_at")',
+    ),
+    RequestLogIndex(
+        "LiteLLM_ErrorLogs",
+        "LiteLLM_ErrorLogs_model_group_startTime_status_code_idx",
+        '("model_group", "startTime", "status_code")',
+    ),
 )
 
 _IDENTIFIER_MAX_BYTES: Final = 63
