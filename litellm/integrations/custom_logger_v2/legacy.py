@@ -9,6 +9,7 @@ from typing import Final, TypeAlias, TypeVar
 
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the untyped legacy kwargs without copying them
 
+from litellm._lazy_imports import resolve_lazy_attribute
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.call import CallFacts
 from litellm.integrations.custom_logger_v2.dispatcher import (
@@ -434,3 +435,7 @@ def kwargs_after(result: HookResult) -> object:
             raise V2Outcome(terminal, result.patches)
         case _:
             return result.fields[Field.deprecated_kwargs]
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

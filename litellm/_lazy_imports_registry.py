@@ -31,6 +31,89 @@ def _from(module: str, *names: str) -> Mapping[str, tuple[str, str]]:
     return {name: (module, name) for name in names}
 
 
+_OPENAI_RESPONSES_TYPES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
+    _from(
+        "litellm.types.llms.openai_responses",
+        "ALL_RESPONSES_API_TOOL_PARAMS",
+        "BaseResponsesStreamEvent",
+        "CacheWriteTokensDetails",
+        "ComputerToolParam",
+        "ContentPartAddedEvent",
+        "ContentPartDoneEvent",
+        "ContentPartDonePartOutputText",
+        "ContentPartDonePartReasoningText",
+        "ContentPartDonePartRefusal",
+        "ContextManagementEntry",
+        "ErrorEvent",
+        "ErrorEventError",
+        "FileSearchCallCompletedEvent",
+        "FileSearchCallInProgressEvent",
+        "FileSearchCallSearchingEvent",
+        "FunctionCallArgumentsDeltaEvent",
+        "FunctionCallArgumentsDoneEvent",
+        "GenericEvent",
+        "ImageGenTokenDetails",
+        "ImageGenToolUsage",
+        "ImageGenerationPartialImageEvent",
+        "InputTokensDetails",
+        "MCPCallArgumentsDeltaEvent",
+        "MCPCallArgumentsDoneEvent",
+        "MCPCallCompletedEvent",
+        "MCPCallFailedEvent",
+        "MCPCallInProgressEvent",
+        "MCPListToolsCompletedEvent",
+        "MCPListToolsFailedEvent",
+        "MCPListToolsInProgressEvent",
+        "OpenAIToolSearchToolParam",
+        "OutputItemAddedEvent",
+        "OutputItemDoneEvent",
+        "OutputTextAnnotationAddedEvent",
+        "OutputTextDeltaEvent",
+        "OutputTextDoneEvent",
+        "OutputTokensDetails",
+        "PART_UNION_TYPES",
+        "PromptObject",
+        "ReasoningSummaryPartDoneEvent",
+        "ReasoningSummaryTextDeltaEvent",
+        "ReasoningSummaryTextDoneEvent",
+        "RefusalDeltaEvent",
+        "RefusalDoneEvent",
+        "ResponseAPIUsage",
+        "ResponseCompletedEvent",
+        "ResponseCreatedEvent",
+        "ResponseFailedEvent",
+        "ResponseInProgressEvent",
+        "ResponseIncompleteEvent",
+        "ResponsePartAddedEvent",
+        "ResponsesAPIBackgroundOptions",
+        "ResponsesAPIModeration",
+        "ResponsesAPIOptionalRequestParams",
+        "ResponsesAPIRequestParams",
+        "ResponsesAPIResponse",
+        "ResponsesAPIStatus",
+        "ResponsesAPIStreamEvents",
+        "ResponsesAPIStreamOptions",
+        "ResponsesAPIStreamingResponse",
+        "ResponsesTerminalEvent",
+        "ResponsesToolUsage",
+        "ShellToolParam",
+        "WebSearchCallCompletedEvent",
+        "WebSearchCallInProgressEvent",
+        "WebSearchCallSearchingEvent",
+        "WebSearchToolUsage",
+        "_NO_EXTRAS",
+        "_NULL_DROPPED_REASONING_ITEM_KEYS",
+        "_drops",
+        "_drops_created_by",
+        "_is_none",
+        "_replayable_output_value",
+        "_without_created_by",
+        "replayable_responses_input",
+        "replayable_responses_item",
+    )
+)
+
+
 _LITELLM_EXPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
     {
         **_from(
@@ -57,7 +140,6 @@ _LITELLM_EXPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         **_from("litellm._logging", "WarningLogger", "print_verbose", "redact_string"),
         **_from(
             "litellm.assistants.main",
-            "ALL_RESPONSES_API_TOOL_PARAMS",
             "AllEmbeddingInputValues",
             "AllMessageValues",
             "AllPromptValues",
@@ -83,14 +165,11 @@ _LITELLM_EXPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
             "OpenAIMessageContentListBlock",
             "OpenAIRealtimeEvents",
             "OpenAIRealtimeStreamList",
-            "PART_UNION_TYPES",
             "REASONING_EFFORT",
             "ResponseIncludable",
             "ResponseInputParam",
             "ResponseOutputItem",
-            "ResponsesAPIStatus",
             "ResponsesAPIStreamingResponse",
-            "ResponsesTerminalEvent",
             "Tool",
             "ToolChoice",
             "ToolMessageContentPart",
@@ -122,6 +201,13 @@ _LITELLM_EXPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
             "openai_assistants_api",
             "run_thread",
             "run_thread_stream",
+        ),
+        **_from(
+            "litellm.types.llms.openai_responses",
+            "ALL_RESPONSES_API_TOOL_PARAMS",
+            "PART_UNION_TYPES",
+            "ResponsesAPIStatus",
+            "ResponsesTerminalEvent",
         ),
         **_from("litellm.assistants.utils", "get_optional_params_add_message"),
         **_from(
@@ -1329,7 +1415,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "AzureOpenAIFineTuningAPI": (".fine_tuning.main", "AzureOpenAIFineTuningAPI"),
                 "OpenAIFineTuningAPI": (".fine_tuning.main", "OpenAIFineTuningAPI"),
                 "VertexFineTuningAPI": (".fine_tuning.main", "VertexFineTuningAPI"),
-                "LiteLLMFineTuningJob": (".fine_tuning.main", "LiteLLMFineTuningJob"),
+                "LiteLLMFineTuningJob": ("litellm.types.fine_tuning_job", "LiteLLMFineTuningJob"),
                 "AzureOpenAIFilesAPI": (".files.main", "AzureOpenAIFilesAPI"),
                 "BedrockFilesHandler": (".files.main", "BedrockFilesHandler"),
                 "FILE_CONTENT_STREAMING_PROVIDERS": (".files.main", "FILE_CONTENT_STREAMING_PROVIDERS"),
@@ -2037,6 +2123,8 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         ),
         "litellm.utils": MappingProxyType(
             {
+                "BaseResponsesAPIConfig": ("litellm.llms.base_llm.responses.transformation", "BaseResponsesAPIConfig"),
+                "LLMResponseTypes": ("litellm.types.llm_response_types", "LLMResponseTypes"),
                 "CustomGuardrail": ("litellm.integrations.custom_guardrail", "CustomGuardrail"),
                 "AzureBlobCache": ("litellm.caching.azure_blob_cache", "AzureBlobCache"),
                 "QdrantSemanticCache": ("litellm.caching.qdrant_semantic_cache", "QdrantSemanticCache"),
@@ -2304,6 +2392,63 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         ),
         "litellm.litellm_core_utils.litellm_logging": MappingProxyType(
             {
+                "AgentOps": ("litellm.integrations.agentops", "AgentOps"),
+                "AnthropicCacheControlHook": (
+                    "litellm.integrations.anthropic_cache_control_hook",
+                    "AnthropicCacheControlHook",
+                ),
+                "ArgillaLogger": ("litellm.integrations.argilla", "ArgillaLogger"),
+                "ArizeLogger": ("litellm.integrations.arize.arize", "ArizeLogger"),
+                "ArizePhoenixLogger": ("litellm.integrations.arize.arize_phoenix", "ArizePhoenixLogger"),
+                "AthinaLogger": ("litellm.integrations.athina", "AthinaLogger"),
+                "AzureBlobStorageLogger": (
+                    "litellm.integrations.azure_storage.azure_storage",
+                    "AzureBlobStorageLogger",
+                ),
+                "AzureSentinelLogger": ("litellm.integrations.azure_sentinel.azure_sentinel", "AzureSentinelLogger"),
+                "ClickHouseSpendLogger": (
+                    "litellm.integrations.clickhouse.clickhouse_spend_logger",
+                    "ClickHouseSpendLogger",
+                ),
+                "DataDogLLMObsLogger": ("litellm.integrations.datadog.datadog_llm_obs", "DataDogLLMObsLogger"),
+                "DataDogLogger": ("litellm.integrations.datadog.datadog", "DataDogLogger"),
+                "DatadogMetricsLogger": ("litellm.integrations.datadog.datadog_metrics", "DatadogMetricsLogger"),
+                "DeepEvalLogger": ("litellm.integrations.deepeval.deepeval", "DeepEvalLogger"),
+                "DotpromptManager": ("litellm.integrations.dotprompt", "DotpromptManager"),
+                "DyanmoDBLogger": ("litellm.integrations.dynamodb", "DyanmoDBLogger"),
+                "GCSBucketLogger": ("litellm.integrations.gcs_bucket.gcs_bucket", "GCSBucketLogger"),
+                "GalileoObserve": ("litellm.integrations.galileo", "GalileoObserve"),
+                "GcsPubSubLogger": ("litellm.integrations.gcs_pubsub.pub_sub", "GcsPubSubLogger"),
+                "GreenscaleLogger": ("litellm.integrations.greenscale", "GreenscaleLogger"),
+                "HeliconeLogger": ("litellm.integrations.helicone", "HeliconeLogger"),
+                "HumanloopLogger": ("litellm.integrations.humanloop", "HumanloopLogger"),
+                "LagoLogger": ("litellm.integrations.lago", "LagoLogger"),
+                "LangFuseHandler": ("litellm.integrations.langfuse.langfuse_handler", "LangFuseHandler"),
+                "LangFuseLogger": ("litellm.integrations.langfuse.langfuse", "LangFuseLogger"),
+                "LangfusePromptManagement": (
+                    "litellm.integrations.langfuse.langfuse_prompt_management",
+                    "LangfusePromptManagement",
+                ),
+                "LangsmithLogger": ("litellm.integrations.langsmith", "LangsmithLogger"),
+                "LiteLLMAgentModelResolver": ("litellm.integrations.litellm_agent", "LiteLLMAgentModelResolver"),
+                "LiteralAILogger": ("litellm.integrations.literal_ai", "LiteralAILogger"),
+                "LogfireLevel": ("litellm.integrations.logfire_logger", "LogfireLevel"),
+                "LogfireLogger": ("litellm.integrations.logfire_logger", "LogfireLogger"),
+                "LunaryLogger": ("litellm.integrations.lunary", "LunaryLogger"),
+                "MlflowLogger": ("litellm.integrations.mlflow", "MlflowLogger"),
+                "NewRelicLogger": ("litellm.integrations.newrelic", "NewRelicLogger"),
+                "OpenMeterLogger": ("litellm.integrations.openmeter", "OpenMeterLogger"),
+                "OpikLogger": ("litellm.integrations.opik.opik", "OpikLogger"),
+                "PointFiveLogger": ("litellm.integrations.pointfive", "PointFiveLogger"),
+                "PostHogLogger": ("litellm.integrations.posthog", "PostHogLogger"),
+                "PromptLayerLogger": ("litellm.integrations.prompt_layer", "PromptLayerLogger"),
+                "S3Logger": ("litellm.integrations.s3", "S3Logger"),
+                "SQSLogger": ("litellm.integrations.sqs", "SQSLogger"),
+                "Supabase": ("litellm.integrations.supabase", "Supabase"),
+                "TraceloopLogger": ("litellm.integrations.traceloop", "TraceloopLogger"),
+                "ZerobusLogger": ("litellm.integrations.zerobus", "ZerobusLogger"),
+                "is_vertex_labels_header": ("litellm.llms.vertex_ai.request_labels", "is_vertex_labels_header"),
+                "langtrace_trace_endpoint": ("litellm.integrations.langtrace", "langtrace_trace_endpoint"),
                 "ContainerObject": ("litellm.types.containers.main", "ContainerObject"),
                 "InteractionsAPIResponse": ("litellm.types.interactions", "InteractionsAPIResponse"),
                 "InteractionsAPIStreamingResponse": ("litellm.types.interactions", "InteractionsAPIStreamingResponse"),
@@ -2314,6 +2459,16 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         ),
         "litellm.types.utils": MappingProxyType(
             {
+                "AnthropicMessagesResponse": (
+                    "litellm.types.llms.anthropic_messages.anthropic_response",
+                    "AnthropicMessagesResponse",
+                ),
+                "LiteLLMSendMessageResponse": ("litellm.types.agents", "LiteLLMSendMessageResponse"),
+                "OpenAIFileObject": ("litellm.types.llms.openai", "OpenAIFileObject"),
+                "FineTuningJob": ("openai.types.fine_tuning.fine_tuning_job", "FineTuningJob"),
+                "LiteLLMFineTuningJob": ("litellm.types.fine_tuning_job", "LiteLLMFineTuningJob"),
+                "LLMResponseTypes": ("litellm.types.llm_response_types", "LLMResponseTypes"),
+                "ResponsesAPIResponse": ("litellm.types.llms.openai_responses", "ResponsesAPIResponse"),
                 "CreateCredentialItem": ("litellm.models.credentials", "CreateCredentialItem"),
                 "CredentialBase": ("litellm.models.credentials", "CredentialBase"),
                 "CredentialItem": ("litellm.models.credentials", "CredentialItem"),
@@ -2326,11 +2481,16 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         ),
         "litellm.integrations.custom_logger": MappingProxyType(
             {
+                "LLMResponseTypes": ("litellm.types.llm_response_types", "LLMResponseTypes"),
                 "PromptSpec": ("litellm.types.prompts.init_prompts", "PromptSpec"),
             }
         ),
         "litellm.llms.custom_httpx.llm_http_handler": MappingProxyType(
             {
+                "SignsRequestsWithAWS": ("litellm.llms.bedrock.base_aws_llm", "SignsRequestsWithAWS"),
+                "merge_anthropic_beta_headers": ("litellm.llms.anthropic.common_utils", "merge_anthropic_beta_headers"),
+                "run_aws_signing": ("litellm.llms.bedrock.base_aws_llm", "run_aws_signing"),
+                "run_off_loop_if_aws": ("litellm.llms.bedrock.base_aws_llm", "run_off_loop_if_aws"),
                 "close_after_upstream_handshake_refusal": (
                     "litellm.litellm_core_utils.realtime_errors",
                     "close_after_upstream_handshake_refusal",
@@ -2341,6 +2501,8 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         ),
         "litellm.litellm_core_utils.prompt_templates.factory": MappingProxyType(
             {
+                "dataclass": ("dataclasses", "dataclass"),
+                "replace": ("dataclasses", "replace"),
                 "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB": ("litellm.constants", "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB"),
                 "as_openai_image_part": (
                     "litellm.litellm_core_utils.prompt_templates.common_utils",
@@ -2514,7 +2676,25 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 ),
             }
         ),
-        "litellm.types.llms.openai": _OPENAI_ASSISTANTS_SDK_TYPES,
+        "litellm.types.llms.openai": MappingProxyType(
+            {
+                **_OPENAI_ASSISTANTS_SDK_TYPES,
+                **_OPENAI_RESPONSES_TYPES,
+                "FineTuningJob": ("openai.types.fine_tuning.fine_tuning_job", "FineTuningJob"),
+                **_from(
+                    "litellm.types.fine_tuning_job",
+                    "FineTuningJobCreate",
+                    "Hyperparameters",
+                    "LiteLLMFineTuningJobCreate",
+                ),
+            }
+        ),
+        "litellm.litellm_core_utils.health_check_utils": MappingProxyType(
+            {
+                "DecisionsCallParams": ("litellm.types.decisions", "DecisionsCallParams"),
+                "ExtractionCallParams": ("litellm.types.extraction", "ExtractionCallParams"),
+            }
+        ),
         "litellm.assistants.utils": _OPENAI_ASSISTANTS_SDK_TYPES,
         "litellm.assistants.main": _OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
         "litellm.llms.openai.openai": _OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
@@ -2522,5 +2702,31 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         "litellm.llms.azure.files.handler": _OPENAI_ASSISTANTS_SDK_TYPES,
         "litellm.llms.azure.responses.transformation": _OPENAI_ASSISTANTS_SDK_TYPES,
         "litellm.llms.openai.responses.transformation": _OPENAI_ASSISTANTS_SDK_TYPES,
+        "litellm.cost.shared.response_usage": MappingProxyType(
+            {
+                "InteractionsAPIResponse": ("litellm.types.interactions", "InteractionsAPIResponse"),
+            }
+        ),
+        "litellm.integrations.custom_logger_v2.legacy": MappingProxyType(
+            {
+                "CustomGuardrail": ("litellm.integrations.custom_guardrail", "CustomGuardrail"),
+            }
+        ),
+        "litellm.llms.litellm_proxy.chat.transformation": MappingProxyType(
+            {
+                "get_secret_bool": ("litellm.secret_managers.main", "get_secret_bool"),
+            }
+        ),
+        "litellm.types.responses.streaming_websocket": MappingProxyType(
+            {
+                "PresidioPerRequestConfig": ("litellm.types.guardrails", "PresidioPerRequestConfig"),
+            }
+        ),
+        "litellm.types.router": MappingProxyType(
+            {
+                "_AdminApiKeySecretReference": ("litellm.types.utils", "AdminApiKeySecretReference"),
+                "_OIDC_SECRET_REFERENCE_PREFIX": ("litellm.types.utils", "OIDC_SECRET_REFERENCE_PREFIX"),
+            }
+        ),
     }
 )

@@ -1,3 +1,5 @@
+from litellm._lazy_imports import resolve_lazy_attribute
+
 """
 litellm.Router Types - includes RouterConfig, UpdateRouterConfig, ModelInfo etc
 """
@@ -1098,3 +1100,7 @@ class ForwardedClientHeaders(BaseModel):
         """Whether ``name`` still holds the value the proxy forwarded, rather than one a later hook set."""
         stamped: Final = self.digests.get(name.lower())
         return stamped is not None and hmac.compare_digest(stamped, _forwarded_header_digest(value))
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

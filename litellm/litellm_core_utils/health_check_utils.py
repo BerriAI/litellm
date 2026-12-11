@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
 
+from litellm._lazy_imports import resolve_lazy_attribute
+
 if TYPE_CHECKING:
     from litellm.types.decisions import DecisionsCallParams
     from litellm.types.extraction import ExtractionCallParams
@@ -40,9 +42,7 @@ _ADAPTERS_BUILT_ON_FIRST_USE: Final[Mapping[str, Callable[[], object]]] = Mappin
 
 def __getattr__(name: str) -> object:
     build: Final = _ADAPTERS_BUILT_ON_FIRST_USE.get(name)
-    if build is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return build()
+    return resolve_lazy_attribute(__name__, name) if build is None else build()
 
 
 def _filter_model_params(model_params: dict) -> dict:

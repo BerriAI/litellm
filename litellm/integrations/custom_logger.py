@@ -23,7 +23,6 @@ from litellm.types.utils import (
     AdapterCompletionStreamWrapper,
     CallTypes,
     CallTypesLiteral,
-    LLMResponseTypes,
     ModelResponse,
     StandardAuditLogPayload,
     StandardBatchLineItemsPayload,
@@ -33,6 +32,7 @@ from litellm.types.utils import (
 
 if TYPE_CHECKING:
     import litellm.integrations.custom_logger as _lazy
+    from litellm.types.llm_response_types import LLMResponseTypes as LLMResponseTypes
     from litellm.types.prompts.init_prompts import PromptSpec as PromptSpec
 else:
     _lazy = sys.modules[__name__]
@@ -356,7 +356,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     async def async_post_call_success_deployment_hook(
         self,
         request_data: dict,
-        response: LLMResponseTypes,
+        response: "LLMResponseTypes",
         call_type: CallTypes | None,
     ) -> object:
         """
@@ -564,7 +564,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         self,
         data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
-        response: LLMResponseTypes,
+        response: "LLMResponseTypes",
     ) -> Any:
         pass
 

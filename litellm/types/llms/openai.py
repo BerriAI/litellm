@@ -21,7 +21,6 @@ from openai.types.chat.chat_completion_prediction_content_param import (
     ChatCompletionPredictionContentParam,
 )
 from openai.types.embedding import Embedding as OpenAIEmbedding
-from openai.types.fine_tuning.fine_tuning_job import FineTuningJob
 from openai.types.responses.response import (
     IncompleteDetails,
     Response,
@@ -102,7 +101,245 @@ if TYPE_CHECKING:
     from openai.types.beta.threads.message import Message as OpenAIMessage
     from openai.types.beta.threads.message_content import MessageContent
     from openai.types.beta.threads.run import Run
+    from openai.types.fine_tuning.fine_tuning_job import FineTuningJob as FineTuningJob
 
+    from litellm.types.fine_tuning_job import (
+        FineTuningJobCreate as FineTuningJobCreate,
+    )
+    from litellm.types.fine_tuning_job import (
+        Hyperparameters as Hyperparameters,
+    )
+    from litellm.types.fine_tuning_job import (
+        LiteLLMFineTuningJobCreate as LiteLLMFineTuningJobCreate,
+    )
+    from litellm.types.llms.openai_responses import (
+        _NO_EXTRAS as _NO_EXTRAS,
+    )
+    from litellm.types.llms.openai_responses import (
+        _NULL_DROPPED_REASONING_ITEM_KEYS as _NULL_DROPPED_REASONING_ITEM_KEYS,
+    )
+    from litellm.types.llms.openai_responses import (
+        ALL_RESPONSES_API_TOOL_PARAMS as ALL_RESPONSES_API_TOOL_PARAMS,
+    )
+    from litellm.types.llms.openai_responses import (
+        PART_UNION_TYPES as PART_UNION_TYPES,
+    )
+    from litellm.types.llms.openai_responses import (
+        BaseResponsesStreamEvent as BaseResponsesStreamEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        CacheWriteTokensDetails as CacheWriteTokensDetails,
+    )
+    from litellm.types.llms.openai_responses import (
+        ComputerToolParam as ComputerToolParam,
+    )
+    from litellm.types.llms.openai_responses import (
+        ContentPartAddedEvent as ContentPartAddedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ContentPartDoneEvent as ContentPartDoneEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ContentPartDonePartOutputText as ContentPartDonePartOutputText,
+    )
+    from litellm.types.llms.openai_responses import (
+        ContentPartDonePartReasoningText as ContentPartDonePartReasoningText,
+    )
+    from litellm.types.llms.openai_responses import (
+        ContentPartDonePartRefusal as ContentPartDonePartRefusal,
+    )
+    from litellm.types.llms.openai_responses import (
+        ContextManagementEntry as ContextManagementEntry,
+    )
+    from litellm.types.llms.openai_responses import (
+        ErrorEvent as ErrorEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ErrorEventError as ErrorEventError,
+    )
+    from litellm.types.llms.openai_responses import (
+        FileSearchCallCompletedEvent as FileSearchCallCompletedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        FileSearchCallInProgressEvent as FileSearchCallInProgressEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        FileSearchCallSearchingEvent as FileSearchCallSearchingEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        FunctionCallArgumentsDeltaEvent as FunctionCallArgumentsDeltaEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        FunctionCallArgumentsDoneEvent as FunctionCallArgumentsDoneEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        GenericEvent as GenericEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ImageGenerationPartialImageEvent as ImageGenerationPartialImageEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ImageGenTokenDetails as ImageGenTokenDetails,
+    )
+    from litellm.types.llms.openai_responses import (
+        ImageGenToolUsage as ImageGenToolUsage,
+    )
+    from litellm.types.llms.openai_responses import (
+        InputTokensDetails as InputTokensDetails,
+    )
+    from litellm.types.llms.openai_responses import (
+        MCPCallArgumentsDeltaEvent as MCPCallArgumentsDeltaEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        MCPCallArgumentsDoneEvent as MCPCallArgumentsDoneEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        MCPCallCompletedEvent as MCPCallCompletedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        MCPCallFailedEvent as MCPCallFailedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        MCPCallInProgressEvent as MCPCallInProgressEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        MCPListToolsCompletedEvent as MCPListToolsCompletedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        MCPListToolsFailedEvent as MCPListToolsFailedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        MCPListToolsInProgressEvent as MCPListToolsInProgressEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        OpenAIToolSearchToolParam as OpenAIToolSearchToolParam,
+    )
+    from litellm.types.llms.openai_responses import (
+        OutputItemAddedEvent as OutputItemAddedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        OutputItemDoneEvent as OutputItemDoneEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        OutputTextAnnotationAddedEvent as OutputTextAnnotationAddedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        OutputTextDeltaEvent as OutputTextDeltaEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        OutputTextDoneEvent as OutputTextDoneEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        OutputTokensDetails as OutputTokensDetails,
+    )
+    from litellm.types.llms.openai_responses import (
+        PromptObject as PromptObject,
+    )
+    from litellm.types.llms.openai_responses import (
+        ReasoningSummaryPartDoneEvent as ReasoningSummaryPartDoneEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ReasoningSummaryTextDeltaEvent as ReasoningSummaryTextDeltaEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ReasoningSummaryTextDoneEvent as ReasoningSummaryTextDoneEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        RefusalDeltaEvent as RefusalDeltaEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        RefusalDoneEvent as RefusalDoneEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponseAPIUsage as ResponseAPIUsage,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponseCompletedEvent as ResponseCompletedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponseCreatedEvent as ResponseCreatedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponseFailedEvent as ResponseFailedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponseIncompleteEvent as ResponseIncompleteEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponseInProgressEvent as ResponseInProgressEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsePartAddedEvent as ResponsePartAddedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsesAPIBackgroundOptions as ResponsesAPIBackgroundOptions,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsesAPIModeration as ResponsesAPIModeration,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsesAPIOptionalRequestParams as ResponsesAPIOptionalRequestParams,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsesAPIRequestParams as ResponsesAPIRequestParams,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsesAPIResponse as ResponsesAPIResponse,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsesAPIStatus as ResponsesAPIStatus,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsesAPIStreamEvents as ResponsesAPIStreamEvents,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsesAPIStreamingResponse as ResponsesAPIStreamingResponse,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsesAPIStreamOptions as ResponsesAPIStreamOptions,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsesTerminalEvent as ResponsesTerminalEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        ResponsesToolUsage as ResponsesToolUsage,
+    )
+    from litellm.types.llms.openai_responses import (
+        ShellToolParam as ShellToolParam,
+    )
+    from litellm.types.llms.openai_responses import (
+        WebSearchCallCompletedEvent as WebSearchCallCompletedEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        WebSearchCallInProgressEvent as WebSearchCallInProgressEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        WebSearchCallSearchingEvent as WebSearchCallSearchingEvent,
+    )
+    from litellm.types.llms.openai_responses import (
+        WebSearchToolUsage as WebSearchToolUsage,
+    )
+    from litellm.types.llms.openai_responses import (
+        _drops as _drops,
+    )
+    from litellm.types.llms.openai_responses import (
+        _drops_created_by as _drops_created_by,
+    )
+    from litellm.types.llms.openai_responses import (
+        _is_none as _is_none,
+    )
+    from litellm.types.llms.openai_responses import (
+        _replayable_output_value as _replayable_output_value,
+    )
+    from litellm.types.llms.openai_responses import (
+        _without_created_by as _without_created_by,
+    )
+    from litellm.types.llms.openai_responses import (
+        replayable_responses_input as replayable_responses_input,
+    )
+    from litellm.types.llms.openai_responses import (
+        replayable_responses_item as replayable_responses_item,
+    )
     from litellm.types.utils import Usage
 
 
@@ -1269,51 +1506,6 @@ class OpenAIChatCompletionChunk(ChatCompletionChunk):
         super().__init__(**kwargs)
 
 
-class Hyperparameters(LiteLLMBaseModel):
-    batch_size: str | int | None = None  # "Number of examples in each batch."
-    learning_rate_multiplier: str | float | None = None  # Scaling factor for the learning rate
-    n_epochs: str | int | None = None  # "The number of epochs to train the model for"
-
-    model_config = {"extra": "allow"}
-
-
-class FineTuningJobCreate(LiteLLMBaseModel):
-    """
-    FineTuningJobCreate - Create a fine-tuning job
-
-    Example Request
-    ```
-    {
-        "model": "gpt-3.5-turbo",
-        "training_file": "file-abc123",
-        "hyperparameters": {
-            "batch_size": "auto",
-            "learning_rate_multiplier": 0.1,
-            "n_epochs": 3
-        },
-        "suffix": "custom-model-name",
-        "validation_file": "file-xyz789",
-        "integrations": ["slack"],
-        "seed": 42
-    }
-    ```
-    """
-
-    model: str  # "The name of the model to fine-tune."
-    training_file: str  # "The ID of an uploaded file that contains training data."
-    hyperparameters: Hyperparameters | None = None  # "The hyperparameters used for the fine-tuning job."
-    suffix: str | None = None  # "A string of up to 18 characters that will be added to your fine-tuned model name."
-    validation_file: str | None = None  # "The ID of an uploaded file that contains validation data."
-    integrations: list[str] | None = None  # "A list of integrations to enable for your fine-tuning job."
-    seed: int | None = None  # "The seed controls the reproducibility of the job."
-
-
-class LiteLLMFineTuningJobCreate(FineTuningJobCreate):
-    custom_llm_provider: Literal["openai", "azure", "vertex_ai"] | None = None
-
-    model_config = ConfigDict(extra="allow")  # This allows the model to accept additional fields
-
-
 AllEmbeddingInputValues = str | list[str] | list[int] | list[list[int]]
 
 OpenAIAudioTranscriptionOptionalParams = Literal[
@@ -1375,587 +1567,12 @@ OpenAIImageEditOptionalParams = Literal[
 ]
 
 
-class ComputerToolParam(TypedDict, total=False):
-    display_height: Required[float]
-    """The height of the computer display."""
-
-    display_width: Required[float]
-    """The width of the computer display."""
-
-    environment: Required[Literal["mac", "windows", "ubuntu", "browser"] | str]
-    """The type of computer environment to control."""
-
-    type: Required[Literal["computer_use_preview"] | str]
-
-
-class ShellToolParam(TypedDict, total=False):
-    """
-    Shell tool for Responses API: run commands in hosted containers or local runtime.
-    See https://developers.openai.com/api/docs/guides/tools-shell.
-    """
-
-    type: Required[Literal["shell"] | str]
-    """The type of tool. Use ``\"shell\"``."""
-
-    environment: Required[dict[str, object]]
-    """Environment config: ``type`` (e.g. ``\"container_auto\"``, ``\"container_reference\"``, ``\"local\"``), optional ``container_id``, ``network_policy``, ``domain_secrets``, ``skills``."""
-
-
-class OpenAIToolSearchToolParam(TypedDict, total=False):
-    type: Required[ReadOnly[Literal["tool_search"]]]
-    execution: ReadOnly[str]
-
-
-ALL_RESPONSES_API_TOOL_PARAMS = ToolParam | ComputerToolParam | ShellToolParam | OpenAIToolSearchToolParam
-
-
-class PromptObject(TypedDict, total=False):
-    """Reference to a stored prompt template."""
-
-    id: Required[str]
-    """The unique identifier of the prompt template to use."""
-
-    variables: dict | None
-    """Variables to substitute into the prompt template."""
-
-    version: str | None
-    """Optional version of the prompt template."""
-
-
-class ContextManagementEntry(TypedDict, total=False):
-    """
-    Context management configuration entry for a request.
-    See https://developers.openai.com/api/docs/guides/compaction.
-    """
-
-    type: str
-    """The context management entry type. Currently only ``'compaction'`` is supported."""
-
-    compact_threshold: int
-    """Token threshold at which compaction is triggered for this entry. Minimum 1000."""
-
-
-class ResponsesAPIStreamOptions(TypedDict, total=False):
-    include_obfuscation: bool
-
-
-class ResponsesAPIModeration(TypedDict, total=False):
-    model: Required[ReadOnly[str]]
-
-
-class ResponsesAPIBackgroundOptions(TypedDict, total=False):
-    completion_window: ReadOnly[Literal["soonest", "2h", "8h"]]
-    continuation_id: ReadOnly[str]
-
-
-class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
-    """TypedDict for Optional parameters supported by the responses API."""
-
-    include: list[ResponseIncludable] | None
-    instructions: str | None
-    max_output_tokens: int | None
-    metadata: Mapping[str, object] | None
-    parallel_tool_calls: bool | None
-    previous_response_id: str | None
-    reasoning: Reasoning | None
-    store: bool | None
-    background: bool | None
-    background_options: ReadOnly[ResponsesAPIBackgroundOptions | None]
-    stream: bool | None
-    temperature: float | None
-    text: Optional["ResponseText"]
-    tool_choice: ToolChoice | None
-    tools: list[ALL_RESPONSES_API_TOOL_PARAMS] | None
-    top_p: float | None
-    truncation: Literal["auto", "disabled"] | None
-    user: str | None
-    service_tier: str | None
-    safety_identifier: str | None
-    prompt: PromptObject | None
-    max_tool_calls: int | None
-    prompt_cache_key: str | None
-    prompt_cache_retention: str | None
-    prompt_cache_options: ReadOnly[PromptCacheOptions | None]
-    moderation: ReadOnly[ResponsesAPIModeration | None]
-    stream_options: ResponsesAPIStreamOptions | None
-    top_logprobs: int | None
-    partial_images: int | None  # Number of partial images to generate (1-3) for streaming image generation
-    context_management: list[ContextManagementEntry] | None
-    """Context management configuration. E.g. [{\"type\": \"compaction\", \"compact_threshold\": 200000}] for server-side compaction (minimum 1000)."""
-
-
-class ResponsesAPIRequestParams(ResponsesAPIOptionalRequestParams, total=False):
-    """TypedDict for request parameters supported by the responses API."""
-
-    input: Required[ReadOnly[str | ResponseInputParam]]
-    model: Required[ReadOnly[str]]
-
-
-class OutputTokensDetails(BaseLiteLLMOpenAIResponseObject):
-    audio_tokens: int | None = None
-
-    reasoning_tokens: int | None = None
-
-    text_tokens: int | None = None
-
-    model_config = {"extra": "allow"}
-
-
-class CacheWriteTokensDetails(BaseLiteLLMOpenAIResponseObject):
-    ttl_30m_tokens: int
-    ttl_12h_tokens: int
-
-    model_config = ConfigDict(extra="allow", frozen=True)
-
-
-def _is_none(value: object) -> bool:
-    return value is None
-
-
-class InputTokensDetails(BaseLiteLLMOpenAIResponseObject):
-    audio_tokens: int | None = None
-    cached_tokens: int = 0
-    cached_tokens_details: CachedTokensDetails | None = None
-    cache_write_tokens: int | None = Field(default=None, exclude_if=_is_none)
-    cache_write_tokens_details: CacheWriteTokensDetails | None = Field(default=None, exclude_if=_is_none)
-    image_tokens: int | None = None
-    text_tokens: int | None = None
-    video_tokens: int | None = None
-
-    model_config = {"extra": "allow"}
-
-
-class ResponseAPIUsage(BaseLiteLLMOpenAIResponseObject):
-    input_tokens: int
-    """The number of input tokens."""
-
-    input_tokens_details: InputTokensDetails | None = None
-    """A detailed breakdown of the input tokens."""
-
-    output_tokens: int
-    """The number of output tokens."""
-
-    output_tokens_details: OutputTokensDetails | None = None
-    """A detailed breakdown of the output tokens."""
-
-    total_tokens: int
-    """The total number of tokens used."""
-
-    cost: float | None = None
-    """The cost of the request."""
-
-    @field_validator("cost", mode="before")
-    @classmethod
-    def parse_cost(cls, v: object) -> object:
-        """Normalise cost: accept either a float or a dict with a ``total_cost`` key."""
-        cost: Final = v.get("total_cost") if isinstance(v, dict) else v
-        if isinstance(cost, float) and not math.isfinite(cost):
-            verbose_logger.warning("Dropping a non-finite provider usage cost")
-            return None
-        return cost
-
-    model_config = ConfigDict(extra="allow")
-
-
-class WebSearchToolUsage(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    num_requests: NonNegativeInt
-
-
-class ImageGenTokenDetails(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    image_tokens: NonNegativeInt = 0
-    text_tokens: NonNegativeInt = 0
-
-
-class ImageGenToolUsage(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    total_tokens: NonNegativeInt = 0
-    input_tokens_details: ImageGenTokenDetails | None = None
-    output_tokens_details: ImageGenTokenDetails | None = None
-
-
-class ResponsesToolUsage(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    web_search: WebSearchToolUsage | None = None
-    image_gen: ImageGenToolUsage | None = None
-
-
-ResponsesAPIStatus = Literal["completed", "failed", "in_progress", "cancelled", "queued", "incomplete"]
-"""
-The status of the response generation.
-One of: completed, failed, in_progress, cancelled, queued, or incomplete.
-"""
-
-
-_NULL_DROPPED_REASONING_ITEM_KEYS: Final = frozenset(("status", "content", "encrypted_content"))
-
-
 def _as_json_object(value: object) -> Mapping[str, object] | None:
     return value if isinstance(value, dict) else None
 
 
 def _as_json_array(value: object) -> Sequence[object] | None:
     return value if isinstance(value, list) else None
-
-
-def _drops_created_by(value: object, *, drops_set_created_by: bool) -> bool:
-    return value is None or drops_set_created_by
-
-
-def _drops(item_type: object, key: object, value: object, *, drops_set_created_by: bool) -> bool:
-    if key == "created_by":
-        return _drops_created_by(value, drops_set_created_by=drops_set_created_by)
-    return value is None and item_type == "reasoning" and key in _NULL_DROPPED_REASONING_ITEM_KEYS
-
-
-def _without_created_by(entry: object, *, drops_set_created_by: bool) -> object:
-    entry_object: Final = _as_json_object(entry)
-    if entry_object is None:
-        return entry
-    return {
-        k: v
-        for k, v in entry_object.items()
-        if k != "created_by" or not _drops_created_by(v, drops_set_created_by=drops_set_created_by)
-    }
-
-
-def _replayable_output_value(item_type: object, key: object, value: object, *, drops_set_created_by: bool) -> object:
-    entries: Final = _as_json_array(value)
-    if item_type != "shell_call_output" or key != "output" or entries is None:
-        return value
-    return [_without_created_by(entry, drops_set_created_by=drops_set_created_by) for entry in entries]
-
-
-def replayable_responses_item(
-    item: Mapping[str, object], *, drops_set_created_by: bool = False
-) -> Mapping[str, object]:
-    item_type: Final = item.get("type")
-    return {
-        k: _replayable_output_value(item_type, k, v, drops_set_created_by=drops_set_created_by)
-        for k, v in item.items()
-        if not _drops(item_type, k, v, drops_set_created_by=drops_set_created_by)
-    }
-
-
-def replayable_responses_input(value: object, *, drops_set_created_by: bool = False) -> object:
-    items: Final = _as_json_array(value)
-    if items is None:
-        return value
-    return [
-        replayable_responses_item(obj, drops_set_created_by=drops_set_created_by)
-        if (obj := _as_json_object(item)) is not None
-        else item
-        for item in items
-    ]
-
-
-class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
-    id: str
-    created_at: int
-    error: dict | None = None
-    incomplete_details: IncompleteDetails | None = None
-    instructions: str | None = None
-    metadata: dict | None = None
-    model: str | None = None
-    object: str | None = None
-    output: (
-        list[ResponseOutputItem | dict]
-        | list[
-            GenericResponseOutputItem
-            | OutputCodeInterpreterCall
-            | OutputFunctionToolCall
-            | OutputImageGenerationCall
-            | ResponseFunctionToolCall
-            | ResponseFunctionWebSearch
-            | CustomToolCallOutputItem
-            | OutputToolSearchCall
-            | OutputToolSearchOutput
-            | ResponseCompactionItem
-        ]
-    )
-    parallel_tool_calls: bool | None = None
-    temperature: float | None = None
-    tool_choice: ToolChoice | None = None
-    tools: list[Tool] | list[ResponseFunctionToolCall] | list[dict[str, builtins.object]] | None = None
-    top_p: float | None = None
-    max_output_tokens: int | None = None
-    previous_response_id: str | None = None
-    reasoning: dict[str, builtins.object] | None = None
-    status: str | None = None
-    text: Union["ResponseText", dict[str, builtins.object]] | None = None
-    truncation: Literal["auto", "disabled"] | None = None
-    usage: ResponseAPIUsage | None = None
-    user: str | None = None
-    store: bool | None = None
-    # Define private attributes using PrivateAttr
-    _hidden_params: dict[str, _JsonValue] = PrivateAttr(default_factory=dict)
-
-    @property
-    def hidden_params(self) -> dict[str, builtins.object]:  # mutable-ok: API requires mutation
-        return self._hidden_params
-
-    @hidden_params.setter
-    def hidden_params(self, hidden_params: dict[str, builtins.object]) -> None:  # mutable-ok: API requires mutation
-        self._hidden_params = hidden_params
-
-    @field_validator("reasoning", mode="before")
-    @classmethod
-    def validate_reasoning_to_dict(cls, value: builtins.object) -> builtins.object:
-        """Accept API reasoning dict (including effort 'none'/'xhigh'); always store as dict."""
-        if value is None:
-            return None
-        if isinstance(value, dict):
-            return value
-        from litellm.litellm_core_utils.core_helpers import has_attributes
-
-        if has_attributes(value, _ModelDumpable, "model_dump"):
-            return value.model_dump()
-        return value
-
-    @field_validator("usage", mode="before")
-    @classmethod
-    def validate_usage(cls, value: _JsonValue) -> _JsonValue:
-        """Convert usage dict to ResponseAPIUsage object if needed"""
-        if value is None:
-            return value
-        if isinstance(value, dict):
-            return ResponseAPIUsage(**value)
-        return value
-
-    @field_serializer("output", mode="wrap")
-    @classmethod
-    def _serialize_output_as_replayable(
-        cls, value: builtins.object, handler: SerializerFunctionWrapHandler, _info: FieldSerializationInfo
-    ):
-        """
-        Drop the nulls the SDK types default in but providers never send: created_by on every output item
-        (OpenAI rejects it when `output` is replayed as `input`), and status/content/encrypted_content on
-        reasoning items (the OpenAI C# SDK crashes on status=null, issue #16824).
-        """
-        serialized: Final = _serialized_by(handler, value)
-        return replayable_responses_input(serialized)
-
-    @property
-    def output_text(self) -> str:
-        """
-        Convenience property that aggregates all `output_text` items from the `output` list.
-
-        If no `output_text` content blocks exist, then an empty string is returned.
-
-        This matches the OpenAI SDK's Response.output_text behavior.
-        """
-        texts: Final[list[str]] = []
-        for output_item in self.output:
-            # Handle both dict and object access patterns
-            if isinstance(output_item, dict):
-                item_type = output_item.get("type")
-                content = output_item.get("content", [])
-            else:
-                item_type = getattr(output_item, "type", None)
-                content = getattr(output_item, "content", [])
-
-            if item_type == "message" and content:
-                for content_item in content:
-                    if isinstance(content_item, dict):
-                        content_type = content_item.get("type")
-                        text = content_item.get("text", "") or ""
-                    else:
-                        content_type = getattr(content_item, "type", None)
-                        text = getattr(content_item, "text", "") or ""
-
-                    if content_type == "output_text":
-                        texts.append(text)
-
-        return "".join(texts)
-
-
-class ResponsesAPIStreamEvents(str, Enum):
-    """
-    Enum representing all supported OpenAI stream event types for the Responses API.
-
-    Inherits from str to allow direct string comparison and usage as dictionary keys.
-    """
-
-    # Response lifecycle events
-    RESPONSE_CREATED = "response.created"
-    RESPONSE_IN_PROGRESS = "response.in_progress"
-    RESPONSE_COMPLETED = "response.completed"
-    RESPONSE_FAILED = "response.failed"
-    RESPONSE_INCOMPLETE = "response.incomplete"
-
-    # Reasoning summary events
-    RESPONSE_PART_ADDED = "response.reasoning_summary_part.added"
-    REASONING_SUMMARY_TEXT_DELTA = "response.reasoning_summary_text.delta"
-    REASONING_SUMMARY_TEXT_DONE = "response.reasoning_summary_text.done"
-    REASONING_SUMMARY_PART_DONE = "response.reasoning_summary_part.done"
-
-    # Output item events
-    OUTPUT_ITEM_ADDED = "response.output_item.added"
-    OUTPUT_ITEM_DONE = "response.output_item.done"
-
-    # Content part events
-    CONTENT_PART_ADDED = "response.content_part.added"
-    CONTENT_PART_DONE = "response.content_part.done"
-
-    # Output text events
-    OUTPUT_TEXT_DELTA = "response.output_text.delta"
-    OUTPUT_TEXT_ANNOTATION_ADDED = "response.output_text.annotation.added"
-    OUTPUT_TEXT_DONE = "response.output_text.done"
-
-    # Refusal events
-    REFUSAL_DELTA = "response.refusal.delta"
-    REFUSAL_DONE = "response.refusal.done"
-
-    # Function call events
-    FUNCTION_CALL_ARGUMENTS_DELTA = "response.function_call_arguments.delta"
-    FUNCTION_CALL_ARGUMENTS_DONE = "response.function_call_arguments.done"
-
-    # Custom tool call events (grammar/freeform tools, e.g. Cursor agent tools)
-    CUSTOM_TOOL_CALL_INPUT_DELTA = "response.custom_tool_call_input.delta"
-    CUSTOM_TOOL_CALL_INPUT_DONE = "response.custom_tool_call_input.done"
-
-    # File search events
-    FILE_SEARCH_CALL_IN_PROGRESS = "response.file_search_call.in_progress"
-    FILE_SEARCH_CALL_SEARCHING = "response.file_search_call.searching"
-    FILE_SEARCH_CALL_COMPLETED = "response.file_search_call.completed"
-
-    # Web search events
-    WEB_SEARCH_CALL_IN_PROGRESS = "response.web_search_call.in_progress"
-    WEB_SEARCH_CALL_SEARCHING = "response.web_search_call.searching"
-    WEB_SEARCH_CALL_COMPLETED = "response.web_search_call.completed"
-
-    # MCP events - matching OpenAI's official specification
-    MCP_LIST_TOOLS_IN_PROGRESS = "response.mcp_list_tools.in_progress"
-    MCP_LIST_TOOLS_COMPLETED = "response.mcp_list_tools.completed"
-    MCP_LIST_TOOLS_FAILED = "response.mcp_list_tools.failed"
-    MCP_CALL_IN_PROGRESS = "response.mcp_call.in_progress"
-    MCP_CALL_ARGUMENTS_DELTA = "response.mcp_call_arguments.delta"
-    MCP_CALL_ARGUMENTS_DONE = "response.mcp_call_arguments.done"
-    MCP_CALL_COMPLETED = "response.mcp_call.completed"
-    MCP_CALL_FAILED = "response.mcp_call.failed"
-
-    # Image generation events
-    IMAGE_GENERATION_PARTIAL_IMAGE = "image_generation.partial_image"
-
-    # Shell tool events (Responses API; passthrough via GenericEvent)
-    SHELL_CALL_IN_PROGRESS = "response.shell_call.in_progress"
-    SHELL_CALL_COMPLETED = "response.shell_call.completed"
-    SHELL_CALL_OUTPUT = "response.shell_call_output.done"
-
-    # Error event
-    ERROR = "error"
-
-
-_NO_EXTRAS: Final[Mapping[str, object]] = MappingProxyType({})
-
-
-class BaseResponsesStreamEvent(BaseLiteLLMOpenAIResponseObject):  # frozen-ok: guardrails rewrite events in place
-    def __getitem__(self, key: str) -> object:
-        return self._mapping_holding(key)[key]
-
-    def get(self, key: str, default: object = None) -> object:
-        return self._mapping_holding(key).get(key, default)
-
-    def __contains__(self, key: object) -> bool:
-        return key in self.__dict__ or key in self._extras()
-
-    def items(self) -> ItemsView[str, object]:
-        return MappingProxyType({**self.__dict__, **self._extras()}).items()
-
-    def _extras(self) -> Mapping[str, object]:
-        return self.__pydantic_extra__ or _NO_EXTRAS
-
-    def _mapping_holding(self, key: str) -> Mapping[str, object]:
-        return self.__dict__ if key in self.__dict__ else self._extras()
-
-
-class ResponseCreatedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.RESPONSE_CREATED]
-    response: ResponsesAPIResponse
-
-
-class ResponseInProgressEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.RESPONSE_IN_PROGRESS]
-    response: ResponsesAPIResponse
-
-
-class ResponseCompletedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.RESPONSE_COMPLETED]
-    response: ResponsesAPIResponse
-    _hidden_params: dict[str, _JsonValue] = PrivateAttr(default_factory=dict)
-
-    @property
-    def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
-        return self._hidden_params
-
-    @hidden_params.setter
-    def hidden_params(self, hidden_params: dict[str, object]) -> None:  # mutable-ok: API requires mutation
-        self._hidden_params = hidden_params
-
-
-class ResponseFailedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.RESPONSE_FAILED]
-    response: ResponsesAPIResponse
-
-
-class ResponseIncompleteEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE]
-    response: ResponsesAPIResponse
-
-
-ResponsesTerminalEvent: TypeAlias = ResponseCompletedEvent | ResponseIncompleteEvent | ResponseFailedEvent
-
-
-class ResponsePartAddedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.RESPONSE_PART_ADDED]
-    item_id: str
-    output_index: int
-    summary_index: int = 0
-    part: dict
-
-
-class ReasoningSummaryTextDeltaEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA]
-    item_id: str
-    output_index: int
-    summary_index: int = 0
-    delta: str
-
-
-class ReasoningSummaryTextDoneEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DONE]
-    item_id: str
-    output_index: int
-    sequence_number: int
-    summary_index: int = 0
-    text: str
-
-
-class ReasoningSummaryPartDoneEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.REASONING_SUMMARY_PART_DONE]
-    item_id: str
-    output_index: int
-    sequence_number: int
-    summary_index: int = 0
-    part: BaseLiteLLMOpenAIResponseObject
-
-
-class OutputItemAddedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED]
-    output_index: int
-    item: BaseLiteLLMOpenAIResponseObject | None
-
-
-class OutputItemDoneEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE]
-    output_index: int
-    sequence_number: int = 1
-    item: BaseLiteLLMOpenAIResponseObject
 
 
 class OpenAIChatCompletionLogprobsContentTopLogprobs(TypedDict, total=False):
@@ -1969,267 +1586,6 @@ class OpenAIChatCompletionLogprobsContent(TypedDict, total=False):
     logprob: Required[float]
     token: Required[str]
     top_logprobs: list[OpenAIChatCompletionLogprobsContentTopLogprobs]
-
-
-class ContentPartAddedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.CONTENT_PART_ADDED]
-    item_id: str
-    output_index: int
-    content_index: int
-    part: SerializeAsAny[BaseLiteLLMOpenAIResponseObject]
-
-
-class ContentPartDonePartOutputText(BaseLiteLLMOpenAIResponseObject):
-    type: Literal["output_text"]
-    text: str
-    annotations: list[BaseLiteLLMOpenAIResponseObject]
-    logprobs: list[OpenAIChatCompletionLogprobsContent] | None = None
-
-
-class ContentPartDonePartRefusal(BaseLiteLLMOpenAIResponseObject):
-    type: Literal["refusal"]
-    refusal: str
-
-
-class ContentPartDonePartReasoningText(BaseLiteLLMOpenAIResponseObject):
-    type: Literal["reasoning_text"]
-    reasoning: str
-
-
-PART_UNION_TYPES = ContentPartDonePartOutputText | ContentPartDonePartRefusal | ContentPartDonePartReasoningText
-
-
-class ContentPartDoneEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.CONTENT_PART_DONE]
-    item_id: str
-    output_index: int
-    content_index: int
-    part: PART_UNION_TYPES
-
-
-class OutputTextDeltaEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA]
-    item_id: str
-    output_index: int
-    content_index: int
-    delta: str
-
-
-class OutputTextAnnotationAddedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.OUTPUT_TEXT_ANNOTATION_ADDED]
-    item_id: str
-    output_index: int
-    content_index: int
-    annotation_index: int
-    annotation: dict
-
-
-class OutputTextDoneEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.OUTPUT_TEXT_DONE]
-    item_id: str
-    output_index: int
-    content_index: int
-    text: str
-
-
-class RefusalDeltaEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.REFUSAL_DELTA]
-    item_id: str
-    output_index: int
-    content_index: int
-    delta: str
-
-
-class RefusalDoneEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.REFUSAL_DONE]
-    item_id: str
-    output_index: int
-    content_index: int
-    refusal: str
-
-
-class FunctionCallArgumentsDeltaEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA]
-    item_id: str
-    output_index: int
-    delta: str
-
-
-class FunctionCallArgumentsDoneEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DONE]
-    item_id: str
-    output_index: int
-    arguments: str
-
-
-class FileSearchCallInProgressEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.FILE_SEARCH_CALL_IN_PROGRESS]
-    output_index: int
-    item_id: str
-
-
-class FileSearchCallSearchingEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.FILE_SEARCH_CALL_SEARCHING]
-    output_index: int
-    item_id: str
-
-
-class FileSearchCallCompletedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.FILE_SEARCH_CALL_COMPLETED]
-    output_index: int
-    item_id: str
-
-
-class WebSearchCallInProgressEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.WEB_SEARCH_CALL_IN_PROGRESS]
-    output_index: int
-    item_id: str
-
-
-class WebSearchCallSearchingEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.WEB_SEARCH_CALL_SEARCHING]
-    output_index: int
-    item_id: str
-
-
-class WebSearchCallCompletedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.WEB_SEARCH_CALL_COMPLETED]
-    output_index: int
-    item_id: str
-
-
-# MCP List Tools Events
-class MCPListToolsInProgressEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.MCP_LIST_TOOLS_IN_PROGRESS]
-    sequence_number: int
-    output_index: int
-    item_id: str
-
-
-class MCPListToolsCompletedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.MCP_LIST_TOOLS_COMPLETED]
-    sequence_number: int
-    output_index: int
-    item_id: str
-
-
-class MCPListToolsFailedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.MCP_LIST_TOOLS_FAILED]
-    sequence_number: int
-    output_index: int
-    item_id: str
-
-
-# MCP Call Events
-class MCPCallInProgressEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.MCP_CALL_IN_PROGRESS]
-    sequence_number: int
-    output_index: int
-    item_id: str
-
-
-class MCPCallArgumentsDeltaEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.MCP_CALL_ARGUMENTS_DELTA]
-    output_index: int
-    item_id: str
-    delta: str  # JSON string containing partial update to arguments
-    sequence_number: int
-
-
-class MCPCallArgumentsDoneEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.MCP_CALL_ARGUMENTS_DONE]
-    output_index: int
-    item_id: str
-    arguments: str  # JSON string containing finalized arguments
-    sequence_number: int
-
-
-class MCPCallCompletedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.MCP_CALL_COMPLETED]
-    sequence_number: int
-    item_id: str
-    output_index: int
-
-
-class MCPCallFailedEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.MCP_CALL_FAILED]
-    sequence_number: int
-    item_id: str
-    output_index: int
-
-
-class ImageGenerationPartialImageEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.IMAGE_GENERATION_PARTIAL_IMAGE]
-    partial_image_index: int
-    b64_json: str
-
-
-class ErrorEventError(BaseLiteLLMOpenAIResponseObject):
-    """Nested error object within ErrorEvent."""
-
-    type: str  # e.g., 'invalid_request_error'
-    code: str  # e.g., 'context_length_exceeded'
-    message: str
-    param: str | dict[str, object] | None = None
-
-
-class ErrorEvent(BaseResponsesStreamEvent):
-    type: Literal[ResponsesAPIStreamEvents.ERROR]
-    sequence_number: int
-    error: ErrorEventError | None = None
-    code: str | int | None = None
-    message: str | None = None
-    param: str | Mapping[str, object] | None = None
-
-
-class GenericEvent(BaseResponsesStreamEvent):
-    type: str
-
-    model_config = ConfigDict(extra="allow", protected_namespaces=())
-
-
-# Union type for all possible streaming responses
-ResponsesAPIStreamingResponse = Annotated[
-    ResponseCreatedEvent
-    | ResponseInProgressEvent
-    | ResponseCompletedEvent
-    | ResponseFailedEvent
-    | ResponseIncompleteEvent
-    | ResponsePartAddedEvent
-    | ReasoningSummaryTextDeltaEvent
-    | ReasoningSummaryTextDoneEvent
-    | ReasoningSummaryPartDoneEvent
-    | OutputItemAddedEvent
-    | OutputItemDoneEvent
-    | ContentPartAddedEvent
-    | ContentPartDoneEvent
-    | OutputTextDeltaEvent
-    | OutputTextAnnotationAddedEvent
-    | OutputTextDoneEvent
-    | RefusalDeltaEvent
-    | RefusalDoneEvent
-    | FunctionCallArgumentsDeltaEvent
-    | FunctionCallArgumentsDoneEvent
-    | FileSearchCallInProgressEvent
-    | FileSearchCallSearchingEvent
-    | FileSearchCallCompletedEvent
-    | WebSearchCallInProgressEvent
-    | WebSearchCallSearchingEvent
-    | WebSearchCallCompletedEvent
-    | MCPListToolsInProgressEvent
-    | MCPListToolsCompletedEvent
-    | MCPListToolsFailedEvent
-    | MCPCallInProgressEvent
-    | MCPCallArgumentsDeltaEvent
-    | MCPCallArgumentsDoneEvent
-    | MCPCallCompletedEvent
-    | MCPCallFailedEvent
-    | ImageGenerationPartialImageEvent
-    | ErrorEvent
-    | GenericEvent
-    | BaseLiteLLMOpenAIResponseObject,
-    Discriminator("type"),
-]
 
 
 REASONING_EFFORT = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]

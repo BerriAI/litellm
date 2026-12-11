@@ -4,6 +4,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
+from litellm._lazy_imports import resolve_lazy_attribute
+
 if TYPE_CHECKING:
     from litellm.types.guardrails import PresidioPerRequestConfig
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -80,3 +82,7 @@ class ResponsesWebSocketRequestDefaults:
 
     def merged_into(self, request: Mapping[str, object]) -> dict[str, object]:
         return {**self.fill_missing, **request, **self.overrides}
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

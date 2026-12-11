@@ -196,6 +196,9 @@ if TYPE_CHECKING:
     from litellm.llms.vllm.completion import handler as vllm_handler
     from litellm.llms.watsonx.chat.handler import WatsonXChatHandler as WatsonXChatHandler
     from litellm.llms.watsonx.common_utils import IBMWatsonXMixin as IBMWatsonXMixin
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        LiteLLMCompletionResponsesConfig as LiteLLMCompletionResponsesConfig,
+    )
 
     anthropic_chat_completions: AnthropicChatCompletion
     azure_ai_embedding: AzureAIEmbedding
@@ -302,6 +305,10 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
             "NvidiaRivaAudioTranscriptionConfig",
         ),
         "OVHCloudChatConfig": ("litellm.llms.ovhcloud.chat.transformation", "OVHCloudChatConfig"),
+        "LiteLLMCompletionResponsesConfig": (
+            "litellm.responses.litellm_completion_transformation.transformation",
+            "LiteLLMCompletionResponsesConfig",
+        ),
         "OllamaResponseIdNormalizer": ("litellm.llms.ollama.common_utils", "OllamaResponseIdNormalizer"),
         "OpenAIAudioTranscription": ("litellm.llms.openai.transcriptions.handler", "OpenAIAudioTranscription"),
         "OpenAIChatCompletion": ("litellm.llms.openai.openai", "OpenAIChatCompletion"),

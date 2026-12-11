@@ -1207,7 +1207,8 @@ class AnthropicModelInfo(BaseLLMModelInfo):
 
         try:
             candidates: Final = AnthropicModelInfo._model_map_lookup_candidates(model)
-            for model_cost in (litellm.model_cost, get_bundled_model_cost_map()):
+            for load_model_cost in (lambda: litellm.model_cost, get_bundled_model_cost_map):
+                model_cost = load_model_cost()
                 for cand in candidates:
                     value = model_cost.get(cand, {}).get(key)
                     if isinstance(value, bool):

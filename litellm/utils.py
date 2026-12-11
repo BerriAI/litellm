@@ -166,7 +166,9 @@ if TYPE_CHECKING:
     import litellm.utils as _lazy
     from litellm.integrations.custom_guardrail import CustomGuardrail as CustomGuardrail
     from litellm.llms.base_llm.evals.transformation import BaseEvalsAPIConfig as BaseEvalsAPIConfig
+    from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig as BaseResponsesAPIConfig
     from litellm.llms.base_llm.skills.transformation import BaseSkillsAPIConfig as BaseSkillsAPIConfig
+    from litellm.types.llm_response_types import LLMResponseTypes as LLMResponseTypes
 else:
     _lazy = sys.modules[__name__]
 
@@ -290,7 +292,6 @@ from litellm.types.utils import (
     ImageResponse,
     LlmProviders,
     LlmProvidersSet,
-    LLMResponseTypes,
     Message,
     ModelInfo,
     ModelInfoBase,
@@ -514,7 +515,6 @@ if TYPE_CHECKING:
 
 from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.base_llm.completion.transformation import BaseTextCompletionConfig
-from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.secret_managers.main import (
     API_KEY_OIDC_SECRET_PREFIXES,
     GOOGLE_OIDC_SECRET_PREFIX,
@@ -2287,7 +2287,7 @@ async def _post_deployment_success(
             response,
             callback.async_post_call_success_deployment_hook(
                 request_data,  # pyright: ignore[reportArgumentType]  # the attempt's request dict
-                cast(LLMResponseTypes, response),
+                cast("LLMResponseTypes", response),
                 call_type,
             ),
         )

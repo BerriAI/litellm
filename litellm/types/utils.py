@@ -81,7 +81,6 @@ from litellm.types.workload_identity import (
 from ..litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason, process_response_headers
 from ..litellm_core_utils.hidden_params import set_extra_attribute
 from . import litellm_params as _litellm_params
-from .agents import LiteLLMSendMessageResponse
 from .guardrail_event_hooks import GuardrailEventHooks
 from .litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
@@ -89,7 +88,6 @@ from .litellm_params import (
     KWARG_ARTIFACTS,
     OWNED_KWARG_NAMES,
 )
-from .llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from .llms.base import HiddenParams
 from .llms.openai import (
     AllMessageValues,
@@ -103,13 +101,10 @@ from .llms.openai import (
     ChatCompletionToolParam,
     ChatCompletionUsageBlock,
     FileSearchTool,
-    FineTuningJob,
     ImageURLListItem,
     OpenAIChatCompletionChunk,
     OpenAIChatCompletionFinishReason,
-    OpenAIFileObject,
     OpenAIRealtimeStreamList,
-    ResponsesAPIResponse,
     WebSearchOptions,
     _JsonValue,
 )
@@ -120,6 +115,10 @@ if TYPE_CHECKING:
     from litellm.models.credentials import CreateCredentialItem as CreateCredentialItem
     from litellm.models.credentials import CredentialBase as CredentialBase
     from litellm.models.credentials import CredentialItem as CredentialItem
+    from litellm.types.fine_tuning_job import LiteLLMFineTuningJob as LiteLLMFineTuningJob
+    from litellm.types.llm_response_types import LLMResponseTypes as LLMResponseTypes
+    from litellm.types.llms.openai import FineTuningJob as FineTuningJob
+    from litellm.types.llms.openai import ResponsesAPIResponse as ResponsesAPIResponse
 else:
     _lazy = sys.modules[__name__]
 
@@ -5196,28 +5195,6 @@ class SelectTokenizerResponse(TypedDict):
     tokenizer: ReadOnly["Tokenizer"]
 
 
-class LiteLLMFineTuningJob(FineTuningJob):
-    _hidden_params: dict = {}
-
-    @property
-    def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
-        return self._hidden_params
-
-    @hidden_params.setter
-    def hidden_params(self, hidden_params: dict[str, object]) -> None:  # mutable-ok: API requires mutation
-        self._hidden_params = hidden_params
-
-    seed: int | None = None
-
-    def __init__(self, **kwargs) -> None:
-        if "error" in kwargs and kwargs["error"] is not None:
-            # check if error is all None - if so, set error to None
-            if all(value is None for value in kwargs["error"].values()):
-                kwargs["error"] = None
-        super().__init__(**kwargs)
-        self._hidden_params = kwargs.get("_hidden_params", {})
-
-
 class _BatchInputTokensDetails(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -5534,19 +5511,6 @@ class DataResidency(Enum):
     US = "us"
     EU = "eu"
     FEDRAMP = "fedramp"
-
-
-LLMResponseTypes = (
-    ModelResponse
-    | EmbeddingResponse
-    | ImageResponse
-    | OpenAIFileObject
-    | LiteLLMBatch
-    | LiteLLMFineTuningJob
-    | AnthropicMessagesResponse
-    | ResponsesAPIResponse
-    | LiteLLMSendMessageResponse
-)
 
 
 class DynamicPromptManagementParamLiteral(str, Enum):

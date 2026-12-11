@@ -7,6 +7,7 @@ from typing_extensions import TypedDict, assert_never
 
 import litellm
 from litellm import verbose_logger
+from litellm._lazy_imports import resolve_lazy_attribute
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE as _ATTRIBUTE_VALUE
 from litellm.cost.shared.constants import SupportsGet as _SupportsGet
 from litellm.cost.shared.constants import SupportsGetWithDefault as _SupportsGetWithDefault
@@ -367,3 +368,7 @@ _infer_call_type = infer_call_type
 
 def attribute_value(obj: object, name: str) -> object:
     return _ATTRIBUTE_VALUE.validate_python(getattr(obj, name))
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

@@ -1,3 +1,5 @@
+from litellm._lazy_imports import resolve_lazy_attribute
+
 """
 Translate from OpenAI's `/v1/chat/completions` to VLLM's `/v1/chat/completions`
 """
@@ -162,3 +164,7 @@ class LiteLLMProxyChatConfig(OpenAIGPTConfig):
             "messages": messages,
             **optional_params,
         }
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)
