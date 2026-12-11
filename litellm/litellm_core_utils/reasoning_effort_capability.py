@@ -132,7 +132,7 @@ _LOGGABLE_REQUESTED_LEVELS: Final = frozenset((*REASONING_EFFORT_ADVERTISEMENT_O
 _UNRECOGNIZED_LEVEL: Final = "unrecognized"
 _PROVIDERS_SENDING_THINKING_AS_EFFORT: Final = frozenset(("hosted_vllm",))
 _ROUTES_SENDING_ANTHROPIC_THINKING: Final = frozenset(
-    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "snowflake", "vertex_ai")
+    ("anthropic", "azure_ai", "bedrock", "bedrock_mantle", "databricks", "vertex_ai")
 )
 _ROUTES_TURNING_THINKING_OFF_WITH_EFFORT_NONE: Final = frozenset(("openrouter",))
 
@@ -193,8 +193,7 @@ def _cost_map_knows_model(model: str, custom_llm_provider: str) -> bool:
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for unmapped models
         return False
     return info["key"] in catalog_with_runtime_registrations() or any(
-        flag is not None
-        for flag in (info.get("supports_reasoning"), info.get("thinking_on_by_default"), info.get("thinking_always_on"))
+        flag is not None for flag in (info.get("thinking_on_by_default"), info.get("thinking_always_on"))
     )
 
 

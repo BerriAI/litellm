@@ -13473,7 +13473,6 @@ def _thinking_sent_on_route(respx_mock: respx.MockRouter, model: str, **params: 
         ("bedrock/invoke/us.anthropic.{}", _AWS_TEST_CREDENTIALS),
         ("bedrock_mantle/anthropic.{}", _AWS_TEST_CREDENTIALS),
         ("databricks/databricks-{}", _FAKE_ENDPOINT),
-        ("snowflake/{}", _FAKE_ENDPOINT),
     ],
 )
 def test_thinking_false_turns_off_default_thinking_on_every_route_that_builds_anthropic_thinking(
@@ -13483,16 +13482,28 @@ def test_thinking_false_turns_off_default_thinking_on_every_route_that_builds_an
 
 
 @pytest.mark.parametrize(
-    "deployed, sent",
+    "deployed, model_info, sent",
     [
-        ("anthropic/an-alias-only-the-deployment-knows", {"type": "disabled"}),
-        ("litellm_proxy/an-alias-only-the-proxy-knows", None),
-        ("anthropic/a-model-the-cost-map-says-nothing-about-thinking-for", None),
+        ("anthropic/an-alias-only-the-deployment-knows", {}, {"type": "disabled"}),
+        ("anthropic/an-alias-only-the-deployment-knows", {"supports_reasoning": True}, {"type": "disabled"}),
+        ("anthropic/an-alias-only-the-deployment-knows", {"thinking_on_by_default": False}, None),
+        ("litellm_proxy/an-alias-only-the-proxy-knows", {}, None),
+        ("anthropic/a-model-the-cost-map-says-nothing-about-thinking-for", {}, None),
     ],
-    ids=["unmapped-alias", "litellm-proxy", "mapped-model-without-thinking-flags"],
+    ids=[
+        "unmapped-alias",
+        "unmapped-alias-that-says-it-can-reason",
+        "unmapped-alias-that-says-it-does-not-think-by-default",
+        "litellm-proxy",
+        "mapped-model-without-thinking-flags",
+    ],
 )
 def test_thinking_false_on_a_router_deployment_whose_base_model_thinks_by_default(
-    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, deployed: str, sent: object
+    thinking_rows: tuple[str, str, str],
+    respx_mock: respx.MockRouter,
+    deployed: str,
+    model_info: Mapping[str, object],
+    sent: object,
 ) -> None:
     from litellm.router import Router
 
@@ -13501,7 +13512,7 @@ def test_thinking_false_on_a_router_deployment_whose_base_model_thinks_by_defaul
             {
                 "model_name": "aliased-opus",
                 "litellm_params": {"model": deployed, **_FAKE_ENDPOINT},
-                "model_info": {"base_model": thinking_rows[0]},
+                "model_info": {"base_model": thinking_rows[0], **model_info},
             }
         ],
         num_retries=0,
