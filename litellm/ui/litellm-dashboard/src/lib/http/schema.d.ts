@@ -12638,29 +12638,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/openai/v1/realtime/calls/{call_id}/attach": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Attach Realtime Call
-         * @description Meter a Realtime WebRTC call that was created directly with OpenAI, on the calling key.
-         *     The proxy joins the call's sideband with the API key of the model's deployment, which must belong to the
-         *     OpenAI project that created the call, and logs and bills each of its turns once. It only listens and
-         *     sends nothing into the call. A call the proxy already meters answers 409.
-         */
-        post: operations["attach_realtime_call_openai_v1_realtime_calls__call_id__attach_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/openai/v1/realtime/client_secrets": {
         parameters: {
             query?: never;
@@ -77945,49 +77922,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-        };
-    };
-    attach_realtime_call_openai_v1_realtime_calls__call_id__attach_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                call_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                /**
-                 * @example {
-                 *       "model": "gpt-realtime"
-                 *     }
-                 */
-                "application/json": {
-                    /** Model */
-                    model: string;
-                };
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RealtimeCallAttachResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

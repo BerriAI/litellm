@@ -994,7 +994,6 @@ def _attached(started: CallSidebandStart, call_id: str, model: str) -> RealtimeC
 
 @router.post("/v1/realtime/calls/{call_id}/attach", openapi_extra=_CALL_ATTACH_BODY, tags=["realtime"])
 @router.post("/realtime/calls/{call_id}/attach", openapi_extra=_CALL_ATTACH_BODY, tags=["realtime"])
-@router.post("/openai/v1/realtime/calls/{call_id}/attach", openapi_extra=_CALL_ATTACH_BODY, tags=["realtime"])
 async def attach_realtime_call(
     call_id: str,
     request: Request,

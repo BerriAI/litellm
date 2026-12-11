@@ -29501,25 +29501,6 @@
           "title": "RankingOptionsHybridSearch",
           "type": "object"
         },
-        "RealtimeCallAttachResponse": {
-          "description": "Response from POST /v1/realtime/calls/{call_id}/attach, once the proxy's sideband meters the call.",
-          "properties": {
-            "call_id": {
-              "title": "Call Id",
-              "type": "string"
-            },
-            "model": {
-              "title": "Model",
-              "type": "string"
-            }
-          },
-          "required": [
-            "call_id",
-            "model"
-          ],
-          "title": "RealtimeCallAttachResponse",
-          "type": "object"
-        },
         "RealtimeClientSecretResponse": {
           "description": "Response from POST /v1/realtime/client_secrets.\n\nBoth the top-level `value` and `session.client_secret.value`\nwill contain the encrypted token instead of the raw ephemeral key.\nThe `session` field is kept as a raw dict so unknown fields pass through.",
           "properties": {
@@ -37079,79 +37060,6 @@
             }
           },
           "summary": "Proxy Realtime Calls",
-          "tags": [
-            "llm_passthrough"
-          ]
-        }
-      },
-      "/openai/v1/realtime/calls/{call_id}/attach": {
-        "post": {
-          "description": "Meter a Realtime WebRTC call that was created directly with OpenAI, on the calling key.\nThe proxy joins the call's sideband with the API key of the model's deployment, which must belong to the\nOpenAI project that created the call, and logs and bills each of its turns once. It only listens and\nsends nothing into the call. A call the proxy already meters answers 409.",
-          "operationId": "attach_realtime_call_openai_v1_realtime_calls__call_id__attach_post",
-          "parameters": [
-            {
-              "in": "path",
-              "name": "call_id",
-              "required": true,
-              "schema": {
-                "title": "Call Id",
-                "type": "string"
-              }
-            }
-          ],
-          "requestBody": {
-            "content": {
-              "application/json": {
-                "example": {
-                  "model": "gpt-realtime"
-                },
-                "schema": {
-                  "description": "Request body for POST /v1/realtime/calls/{call_id}/attach: the proxy model the call is metered as.",
-                  "properties": {
-                    "model": {
-                      "minLength": 1,
-                      "title": "Model",
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "model"
-                  ],
-                  "title": "RealtimeCallAttachRequest",
-                  "type": "object"
-                }
-              }
-            },
-            "required": true
-          },
-          "responses": {
-            "200": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/RealtimeCallAttachResponse"
-                  }
-                }
-              },
-              "description": "Successful Response"
-            },
-            "422": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HTTPValidationError"
-                  }
-                }
-              },
-              "description": "Validation Error"
-            }
-          },
-          "security": [
-            {
-              "APIKeyHeader": []
-            }
-          ],
-          "summary": "Attach Realtime Call",
           "tags": [
             "llm_passthrough"
           ]
@@ -58686,79 +58594,6 @@
             }
           },
           "summary": "Proxy Realtime Calls",
-          "tags": [
-            "realtime"
-          ]
-        }
-      },
-      "/openai/v1/realtime/calls/{call_id}/attach": {
-        "post": {
-          "description": "Meter a Realtime WebRTC call that was created directly with OpenAI, on the calling key.\nThe proxy joins the call's sideband with the API key of the model's deployment, which must belong to the\nOpenAI project that created the call, and logs and bills each of its turns once. It only listens and\nsends nothing into the call. A call the proxy already meters answers 409.",
-          "operationId": "attach_realtime_call_openai_v1_realtime_calls__call_id__attach_post_2",
-          "parameters": [
-            {
-              "in": "path",
-              "name": "call_id",
-              "required": true,
-              "schema": {
-                "title": "Call Id",
-                "type": "string"
-              }
-            }
-          ],
-          "requestBody": {
-            "content": {
-              "application/json": {
-                "example": {
-                  "model": "gpt-realtime"
-                },
-                "schema": {
-                  "description": "Request body for POST /v1/realtime/calls/{call_id}/attach: the proxy model the call is metered as.",
-                  "properties": {
-                    "model": {
-                      "minLength": 1,
-                      "title": "Model",
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "model"
-                  ],
-                  "title": "RealtimeCallAttachRequest",
-                  "type": "object"
-                }
-              }
-            },
-            "required": true
-          },
-          "responses": {
-            "200": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/RealtimeCallAttachResponse"
-                  }
-                }
-              },
-              "description": "Successful Response"
-            },
-            "422": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HTTPValidationError"
-                  }
-                }
-              },
-              "description": "Validation Error"
-            }
-          },
-          "security": [
-            {
-              "APIKeyHeader": []
-            }
-          ],
-          "summary": "Attach Realtime Call",
           "tags": [
             "realtime"
           ]
