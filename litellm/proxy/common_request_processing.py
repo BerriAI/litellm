@@ -4306,16 +4306,22 @@ class ProxyBaseLLMRequestProcessing:
         hold the attribute at all, and Google :generateContent carries
         ``_hidden_params`` but no synchronously-populated ``response_cost``. In both
         cases the cost is read back from the logging object instead, recomputing from
-        the same calculator only when it has not been stored yet. A response served
-        from the cache costs 0, which the calculator cannot tell from a fresh call, and any
-        other zero or unknown cost comes back empty so no cost header is sent.
+        the same calculator only when it has not been stored yet. The recompute prices
+        the deferred provider-shaped result when there is one, since translation to the
+        served shape drops cost-relevant hidden params such as the served service tier.
+        A response served from the cache costs 0, which the calculator cannot tell from
+        a fresh call, and any other zero or unknown cost comes back empty so no cost
+        header is sent.
         """
         if _is_cache_hit(logging_obj):
             return 0.0
         stored_cost: Final = logging_obj.model_call_details.get("response_cost")
         if isinstance(stored_cost, (int, float)):
             return float(stored_cost) or ""
-        recomputed_cost: Final = logging_obj.response_cost_calculator(result=response)
+        deferred: Final = logging_obj.deferred_success_result
+        recomputed_cost: Final = logging_obj.response_cost_calculator(
+            result=deferred[0] if deferred is not None else response
+        )
         return recomputed_cost or "" if isinstance(recomputed_cost, (int, float)) else ""
 
     def _debug_log_request_payload(self) -> None:

@@ -18046,6 +18046,46 @@ class TestResponseCostFromLoggingObjForBridgedMessages:
         assert logging_obj.cost_breakdown["output_cost"] == pytest.approx(expected_output)
         assert logging_obj.cost_breakdown["reasoning_cost"] == pytest.approx(expected_reasoning)
 
+    def test_recomputed_cost_prices_the_served_tier_of_the_deferred_chat_completion(self):
+        from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
+        from litellm.types.utils import ModelResponse, Usage
+
+        model = "vertex_ai/gemini-3.5-flash"
+        pricing = litellm.get_model_info(model)
+        input_rate = pricing["input_cost_per_token"]
+        priority_input_rate = pricing["input_cost_per_token_priority"]
+        assert input_rate is not None and priority_input_rate is not None
+        assert priority_input_rate != input_rate
+
+        def recomputed_cost(traffic_type: str) -> float | str:
+            chat_completion = ModelResponse(
+                id="chatcmpl-upstream",
+                model="gemini-3.5-flash",
+                choices=[
+                    {"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}
+                ],
+                usage=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500),
+            )
+            chat_completion._hidden_params = {
+                "custom_llm_provider": "vertex_ai",
+                "provider_specific_fields": {"traffic_type": traffic_type},
+            }
+            served = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response=chat_completion)
+            assert served is not None and "traffic_type" not in json.dumps(served)
+            logging_obj = self._logging_obj(model)
+            logging_obj.model_call_details["custom_llm_provider"] = "vertex_ai"
+            now = datetime.datetime(2026, 12, 11, tzinfo=datetime.timezone.utc)
+            logging_obj.deferred_success_result = (chat_completion, now, now)
+            return ProxyBaseLLMRequestProcessing._response_cost_from_logging_obj(
+                response=dict(served), logging_obj=logging_obj
+            )
+
+        standard_cost = recomputed_cost("ON_DEMAND")
+        priority_cost = recomputed_cost("ON_DEMAND_PRIORITY")
+
+        assert isinstance(standard_cost, float) and isinstance(priority_cost, float)
+        assert priority_cost == pytest.approx(standard_cost * priority_input_rate / input_rate)
+
 
 class TestResponseCostFromLoggingObjForCacheHits:
     BODY: Final = MappingProxyType(
