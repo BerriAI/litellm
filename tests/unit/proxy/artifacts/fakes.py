@@ -61,22 +61,29 @@ def _field_matches(value: object, condition: object) -> bool:
     if "not" in condition:
         return value != condition["not"]
     if "is" in condition:
-        return matches(value, condition["is"])
+        return value is not None and matches(value, condition["is"])
     if "contains" in condition and condition.get("mode") == "insensitive":
         return ilike(value, f"%{condition['contains']}%")
     if "some" in condition:
-        return any(matches(item, condition["some"]) for item in value)
+        return any(matches(item, condition["some"]) for item in value) and (
+            "every" not in condition or all(matches(item, condition["every"]) for item in value)
+        )
     raise AssertionError(f"unsupported filter {condition}")
 
 
 def matches(row: SimpleNamespace, where: Mapping[str, object] | None) -> bool:
     """Evaluate the Prisma ``where`` shapes the artifact service sends, so a wrong filter returns wrong rows."""
-    return all(
-        any(matches(row, clause) for clause in condition)
-        if field == "OR"
-        else _field_matches(getattr(row, field), condition)
-        for field, condition in (where or {}).items()
-    )
+
+    def accepts(field: str, condition: object) -> bool:
+        if field == "OR":
+            return any(matches(row, clause) for clause in condition)
+        if field == "AND":
+            return all(matches(row, clause) for clause in condition)
+        if field == "NOT":
+            return not matches(row, condition)
+        return _field_matches(getattr(row, field), condition)
+
+    return all(accepts(field, condition) for field, condition in (where or {}).items())
 
 
 class FakeArtifacts:
@@ -85,12 +92,12 @@ class FakeArtifacts:
     open's access check and its read of the page. ``fail_next_write`` is a write the database refuses, and
     ``lose_next_answer`` one it commits before the connection drops."""
 
-    def __init__(self, users: dict[str, dict[str, object]], team_ids: set[str]) -> None:
+    def __init__(self, users: dict[str, dict[str, object]], team_organizations: Mapping[str, str | None]) -> None:
         self.rows: dict[str, SimpleNamespace] = {}
         self.before_write: Callable[[], Awaitable[None]] | None = None
         self.before_page_read: Callable[[], None] | None = None
         self.users = users
-        self.team_ids = team_ids
+        self.team_organizations = team_organizations
         self.fail_next_write = False
         self.lose_next_answer = False
         self.lookups = 0
@@ -122,8 +129,14 @@ class FakeArtifacts:
         return pages
 
     def _with_owner(self, row: SimpleNamespace) -> SimpleNamespace:
-        owner = SimpleNamespace(user_id=row.user_id, user_email=self.users.get(row.user_id, {}).get("user_email"))
-        return SimpleNamespace(**vars(row), owner=owner)
+        user = self.users.get(row.user_id, {})
+        owner = SimpleNamespace(
+            user_id=row.user_id,
+            user_email=user.get("user_email"),
+            organization_memberships=[SimpleNamespace(organization_id=org) for org in user.get("orgs", ())],
+        )
+        team = SimpleNamespace(organization_id=self.team_organizations.get(row.team_id)) if row.team_id else None
+        return SimpleNamespace(**vars(row), owner=owner, team=team)
 
     def _read(self, row: SimpleNamespace | None, include: Mapping[str, object] | None) -> SimpleNamespace | None:
         """A relation that was not included comes back as None, as from Prisma."""
@@ -154,7 +167,7 @@ class FakeArtifacts:
         if self.fail_next_write:
             self.fail_next_write = False
             raise RuntimeError("database unavailable")
-        if row.user_id not in self.users or (row.team_id is not None and row.team_id not in self.team_ids):
+        if row.user_id not in self.users or (row.team_id is not None and row.team_id not in self.team_organizations):
             raise ForeignKeyViolationError({"user_facing_error": {"message": "owner or team", "meta": {}}})
         return row
 
@@ -359,7 +372,7 @@ def fake_prisma(
     organizations = {"team-a": None, "team-b": None, **(team_organizations or {})}
     config = FakeConfig()
     database = SimpleNamespace(
-        litellm_artifacttable=FakeArtifacts(people, set(organizations)),
+        litellm_artifacttable=FakeArtifacts(people, organizations),
         litellm_usertable=FakeUsers(people),
         litellm_uisettings=FakeUISettings(),
         litellm_teamtable=FakeTeams(organizations),

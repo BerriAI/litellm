@@ -632,9 +632,9 @@ async def test_list_returns_only_what_the_caller_published_with_links(prisma):
 @pytest.mark.parametrize("scope", ["mine", "shared"])
 async def test_list_pages_through_all_results_using_the_offset_it_returns(prisma, monkeypatch, scope):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
-    pages = [await _publish(title=title, share_with=["guest"]) for title in ("a", "b", "c")]
+    pages = [await _publish(title=title, share_with=["guest"]) for title in ("a", "b", "c", "d")]
     published_minutes_apart(prisma, *[page["artifact_id"] for page in pages])
-    await limits.set_limit(prisma, "artifact", pages[1]["artifact_id"], "none", "root")
+    await limits.set_limit(prisma, "artifact", pages[2]["artifact_id"], "none", "root")
 
     caller = OWNER_KEY if scope == "mine" else GUEST_KEY
     first = json.loads(_text(await _call_gateway_tool("litellm_list_artifacts", {"scope": scope}, caller)))
@@ -644,9 +644,9 @@ async def test_list_pages_through_all_results_using_the_offset_it_returns(prisma
         )
     )
 
-    assert [item["title"] for item in first["artifacts"]] == (["c", "b"] if scope == "mine" else ["c"])
+    assert [item["title"] for item in first["artifacts"]] == (["d", "c"] if scope == "mine" else ["d", "b"])
     assert first["next_offset"] == 2
-    assert [item["title"] for item in second["artifacts"]] == ["a"]
+    assert [item["title"] for item in second["artifacts"]] == (["b", "a"] if scope == "mine" else ["a"])
     assert second["next_offset"] is None
 
 
@@ -1368,9 +1368,9 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
 
 
 @pytest.mark.asyncio
-async def test_find_leaves_out_a_page_a_limit_closed_and_pages_past_it(prisma, monkeypatch):
+async def test_find_pages_through_visible_results(prisma, monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
-    published = [await _publish(title=title, visibility="everyone") for title in ("a", "b", "c")]
+    published = [await _publish(title=title, visibility="everyone") for title in ("a", "b", "c", "d")]
     published_minutes_apart(prisma, *[artifact["artifact_id"] for artifact in published])
     await limits.set_limit(prisma, "artifact", published[1]["artifact_id"], "users", "root")
 
@@ -1380,7 +1380,7 @@ async def test_find_leaves_out_a_page_a_limit_closed_and_pages_past_it(prisma, m
     assert [
         ([item["title"] for item in page["artifacts"]], page["has_more"], page["next_offset"])
         for page in (first, second)
-    ] == [(["c"], True, 2), (["a"], False, None)]
+    ] == [(["d", "c"], True, 2), (["a"], False, None)]
 
 
 @pytest.mark.asyncio

@@ -90,6 +90,10 @@ class StoredLimit(BaseModel):
     updated_by: str | None
     updated_at: str | None
 
+    @property
+    def limit(self) -> Limit:
+        return Limit(_KNOWN.get(self.max_audience, "none"), self.level, self.target_id)
+
 
 @dataclass(frozen=True, slots=True)
 class NoSuchTarget:
@@ -164,7 +168,67 @@ def limit_of(scope: Scope, stored: Sequence[StoredLimit]) -> Limit:
     first: Final = next(limits_applying(scope, stored), None)
     if first is None:
         return UNLIMITED
-    return Limit(_KNOWN.get(first.max_audience, "none"), first.level, first.target_id)
+    return first.limit
+
+
+def _target_filter(level: LimitLevel, ids: Sequence[str]) -> Mapping[str, object]:
+    if level == "organization":
+        # A team with an organization decides it. Otherwise exactly one owner membership must match.
+        unplaced: Final = {"OR": [{"team_id": None}, {"team": {"is": {"organization_id": None}}}]}
+        memberships: Final = [
+            {
+                "owner": {
+                    "is": {
+                        "organization_memberships": {
+                            "some": {"organization_id": org},
+                            "every": {"organization_id": org},
+                        }
+                    }
+                }
+            }
+            for org in ids
+        ]
+        return {
+            "OR": [
+                {"team": {"is": {"organization_id": {"in": ids, "not": None}}}},
+                {**unplaced, "AND": [{"OR": memberships}]},
+            ]
+        }
+    if level == "team":
+        return {"team_id": {"in": ids, "not": None}}
+    return {"artifact_id" if level == "artifact" else "user_id": {"in": ids}}
+
+
+def list_grant(grant: Mapping[str, object], audience: Audience, stored: Sequence[StoredLimit]) -> Mapping[str, object]:
+    """A grant survives each limit that denies it only when a more specific exception allows it."""
+    if not stored:
+        return grant
+    denied: Final = tuple(rule for rule in stored if not rule.limit.allows(audience))
+    if not denied:
+        return grant
+
+    def targets(rules: Sequence[StoredLimit], level: LimitLevel) -> tuple[str, ...]:
+        return tuple(rule.target_id for rule in rules if rule.level == level and rule.target_id is not None)
+
+    allowed: Final = tuple(rule for rule in stored if rule.limit.allows(audience))
+    exceptions: Final = {
+        level: _target_filter(level, ids) for level in _MOST_SPECIFIC_FIRST if (ids := targets(allowed, level))
+    }
+
+    def survives(level: LimitLevel, more_specific: Sequence[LimitLevel]) -> Mapping[str, object] | None:
+        if not any(rule.level == level for rule in denied):
+            return None
+        overrides: Final = [exceptions[higher] for higher in more_specific if higher in exceptions]
+        if level == "gateway":
+            return {"OR": overrides} if overrides else {"artifact_id": {"in": []}}
+        return {"OR": [{"NOT": _target_filter(level, targets(denied, level))}, *overrides]}
+
+    conditions: Final = [
+        condition
+        for index, level in enumerate(_MOST_SPECIFIC_FIRST)
+        if (condition := survives(level, _MOST_SPECIFIC_FIRST[:index])) is not None
+    ]
+    return {**grant, "AND": conditions}
 
 
 async def organizations_of(
