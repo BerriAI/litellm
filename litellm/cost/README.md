@@ -14,7 +14,9 @@ Two cases sit outside that file. The arithmetic that turns a row and a usage blo
 
 The proxy and the SDK price a call from `Logging.response_cost_calculator` in `litellm/litellm_core_utils/litellm_logging.py`, which calls `litellm.response_cost_calculator`. That function only reorders arguments and calls `completion_cost`.
 
-`completion_cost` in `entry.py` runs these steps in order.
+`completion_cost` in `entry.py` copies what pricing reads off the logging object into a `LoggedCall` (`shared/logged_call.py`), puts it and its other arguments into a `CostCall`, and calls `price_call`, which returns the cost and its breakdown. `completion_cost` then stores that breakdown on the logging object and returns the cost. Nothing below `price_call` holds the logging object.
+
+`price_call` runs these steps in order.
 
 1. A cache hit returns 0.
 2. When the caller set no prices of its own, a cost the provider stated in the `llm_provider-x-litellm-response-cost` response header is returned as is.
@@ -23,7 +25,7 @@ The proxy and the SDK price a call from `Logging.response_cost_calculator` in `l
 5. The usage block is read off the response, and an unbilled Anthropic refusal returns 0.
 6. `_cost_request` resolves the service tier, base model, pricing provider, and the model name to price under with the helpers in `shared/model_resolution.py`.
 7. In the same function the model names to try become `Candidate`s, and everything resolved is frozen into one `CostRequest` (`shared/cost_request.py`).
-8. `cost_route(call_type)` in `routes.py` picks the route, and the `match` at the end of `completion_cost` returns that route's cost.
+8. `cost_route(call_type)` in `routes.py` picks the route, and the `match` at the end of `_priced_cost` returns that route's cost.
 
 The routes are listed in the order `cost_route` checks them.
 
@@ -52,7 +54,7 @@ The A2A, MCP, and search routes price the call directly from the `CostRequest`. 
 2. Together AI models priced by size and unmapped Replicate models take their own paths.
 3. `cost_per_token` in `dispatch.py` returns the prompt and completion cost.
 4. Azure routing fees and built-in tool costs (`shared/tool_call_cost_tracking.py`) are added.
-5. `adjusted_stored_cost` in `shared/response_costs.py` applies the configured discount and margin, stores the cost breakdown on the logging object, and returns the total.
+5. `adjusted_stored_cost` in `shared/response_costs.py` applies the configured discount and margin, records the cost breakdown for `price_call` to return, and returns the total.
 
 The rerank, speech, and transcription routes read their billed units off the response (search units, characters, audio seconds) and then call `token_cost` with them. The image and realtime routes call `token_cost` when the response is not an `ImageResponse` or a realtime session.
 
@@ -62,7 +64,7 @@ The rerank, speech, and transcription routes read their billed units off the res
 
 | Path | What it holds |
 | --- | --- |
-| `entry.py` | `completion_cost` and `response_cost_calculator` |
+| `entry.py` | `completion_cost`, `response_cost_calculator`, and `price_call` |
 | `routes.py` | `cost_route` and the route types |
 | `dispatch.py` | `cost_per_token` |
 | `chat/` | the token route and the per-provider token pricing in `chat/providers/` |

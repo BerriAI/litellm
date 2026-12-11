@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm import verbose_logger
 from litellm.constants import SUBSCRIPTION_BACKED_PROVIDERS
+from litellm.cost.shared.logged_call import LoggedCall, logged_call
 from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model_info
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -244,9 +245,9 @@ def pricing_provider_for_cost_candidate(
 
 def invoked_model_id_for_cost(
     optional_params: object,
-    logging_obj: LitellmLoggingObject | None,
+    call: LoggedCall | None,
 ) -> str | None:
-    recorded: Final[object] = getattr(logging_obj, "model_call_details", None)
+    recorded: Final[object] = None if call is None else call.model_call_details
     return get_hidden_str_for_cost_calc(optional_params, "model_id") or get_hidden_str_for_cost_calc(
         recorded, "model_id"
     )
@@ -431,8 +432,8 @@ def _model_contains_known_llm_provider(model: str) -> bool:
 LOGGED_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
 
-def configured_search_cost_per_query(litellm_logging_obj: LitellmLoggingObject | None) -> float | None:
-    logged_params: Final = getattr(litellm_logging_obj, "litellm_params", None)
+def configured_search_cost_per_query(call: LoggedCall | None) -> float | None:
+    logged_params: Final = None if call is None else call.litellm_params
     if logged_params is None:
         return None
     cost_per_query: Final = LOGGED_LITELLM_PARAMS.validate_python(logged_params).get("input_cost_per_query")
@@ -443,21 +444,21 @@ def response_api_base(completion_response: object) -> str | None:
     return get_hidden_str_for_cost_calc(attribute_or_none(completion_response, "_hidden_params"), "api_base")
 
 
-def _logged_api_base(litellm_logging_obj: LitellmLoggingObject | None) -> str | None:
-    logged_params: Final = getattr(litellm_logging_obj, "litellm_params", None)
+def _logged_api_base(call: LoggedCall | None) -> str | None:
+    logged_params: Final = None if call is None else call.litellm_params
     if not isinstance(logged_params, Mapping):
         return None
     api_base: Final = LOGGED_LITELLM_PARAMS.validate_python(logged_params).get("api_base")
     return api_base if isinstance(api_base, str) and api_base else None
 
 
-def request_api_base(litellm_logging_obj: LitellmLoggingObject | None, response_api_base: str | None) -> str | None:
-    return _logged_api_base(litellm_logging_obj) or response_api_base
+def request_api_base(call: LoggedCall | None, response_api_base: str | None) -> str | None:
+    return _logged_api_base(call) or response_api_base
 
 
-def request_api_key(litellm_logging_obj: LitellmLoggingObject | None) -> str | None:
-    api_key: Final = getattr(litellm_logging_obj, "model_info_api_key", None)
-    return api_key if isinstance(api_key, str) and _logged_api_base(litellm_logging_obj) else None
+def request_api_key(call: LoggedCall | None) -> str | None:
+    api_key: Final = None if call is None else call.model_info_api_key
+    return api_key if isinstance(api_key, str) and _logged_api_base(call) else None
 
 
 def model_info_with_rates(model_info: Mapping[str, object], rates: Mapping[str, object]) -> ModelInfo:
@@ -465,7 +466,7 @@ def model_info_with_rates(model_info: Mapping[str, object], rates: Mapping[str, 
 
 
 def deployment_model_info(
-    litellm_logging_obj: LitellmLoggingObject | None,
+    call: LoggedCall | None,
     custom_pricing: bool | None,
     router_model_id: str | None,
 ) -> ModelInfo | None:
@@ -474,16 +475,17 @@ def deployment_model_info(
     registered_deployment_info: Final = raw_cost_map_entry(router_model_id) if router_model_id is not None else None
     if registered_deployment_info is not None:
         return cast(ModelInfo, registered_deployment_info)
-    if litellm_logging_obj is None:
+    if call is None:
         return None
-    litellm_params: Final = litellm_logging_obj.litellm_params
+    litellm_params: Final = call.litellm_params
     if not litellm_params:
         return None
     return next(
         (
-            model_info
+            cast(ModelInfo, model_info)  # cast-ok: the deployment row the router logged, read as it stands
             for metadata_key in ("metadata", "litellm_metadata")
-            if (metadata := litellm_params.get(metadata_key)) and (model_info := metadata.get("model_info")) is not None
+            if isinstance(metadata := litellm_params.get(metadata_key), Mapping)
+            and (model_info := LOGGED_LITELLM_PARAMS.validate_python(metadata).get("model_info")) is not None
         ),
         None,
     )
@@ -578,7 +580,8 @@ def pricing_entry_for_cost_calc(
     region_name: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
 ) -> tuple[str, Mapping[str, object]] | None:
-    deployment_entry: Final = deployment_model_info(litellm_logging_obj, custom_pricing, router_model_id)
+    call: Final = logged_call(litellm_logging_obj)
+    deployment_entry: Final = deployment_model_info(call, custom_pricing, router_model_id)
     deployment_key: Final = router_model_id or model
     if deployment_entry is not None and deployment_key is not None:
         return deployment_key, deployment_entry
@@ -590,11 +593,11 @@ def pricing_entry_for_cost_calc(
         custom_llm_provider=custom_llm_provider,
         router_model_id=router_model_id,
         region_name=region_name,
-        invoked_model_id=invoked_model_id_for_cost(None, litellm_logging_obj),
+        invoked_model_id=invoked_model_id_for_cost(None, call),
     )
     bedrock_model_info: Final = bedrock_pricing_info(
         model or _get_response_model(completion_response),
-        invoked_model_id_for_cost(None, litellm_logging_obj),
+        invoked_model_id_for_cost(None, call),
         get_provider_for_cost_calc(model, custom_llm_provider),
         custom_pricing is True or base_model_for_pricing(base_model) is not None,
     )
@@ -608,8 +611,8 @@ def pricing_entry_for_cost_calc(
         selected_entry: Final[Mapping[str, object]] = bedrock_model_info
         return key, MappingProxyType({name: value for name, value in selected_entry.items() if name in declared_keys})
     candidates: Final = (selected_model, _get_response_model(completion_response), model)
-    api_base: Final = request_api_base(litellm_logging_obj, response_api_base(completion_response))
-    api_key: Final = request_api_key(litellm_logging_obj)
+    api_base: Final = request_api_base(call, response_api_base(completion_response))
+    api_key: Final = request_api_key(call)
     lookups: Final = (cost_map_model_info(name, custom_llm_provider, api_base, api_key) for name in candidates if name)
     resolved: Final = next(
         (info for info in lookups if info),

@@ -166,7 +166,9 @@ class A2AStreamingIterator:
             self.logging_obj.model_call_details["stream"] = False
 
             # Calculate cost using A2ACostCalculator
-            response_cost: Final = 0.0 if self.saw_error else A2ACostCalculator.calculate_a2a_cost(self.logging_obj)
+            response_cost: Final = (
+                0.0 if self.saw_error else A2ACostCalculator.calculate_a2a_cost(self.logging_obj.model_call_details)
+            )
             self.logging_obj.model_call_details["response_cost"] = response_cost
 
             # Build result for logging

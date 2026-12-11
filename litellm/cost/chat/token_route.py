@@ -57,7 +57,7 @@ def token_cost(
     )
     response_time_ms: Final = response_time_ms_for_cost(
         completion_response=request.completion_response,
-        litellm_logging_obj=request.litellm_logging_obj,
+        call=request.logged_call,
         total_time=request.total_time,
     )
     model_for_discount: Final = request.custom_priced_request_model or (
@@ -74,7 +74,7 @@ def token_cost(
             pricing_provider=candidate_provider,
             model=model_for_discount,
             region_name=region_name,
-            litellm_logging_obj=request.litellm_logging_obj,
+            breakdown=request.breakdown,
             usage=request.usage,
             call_type=request.call_type,
             service_tier=request.service_tier,
@@ -89,8 +89,8 @@ def token_cost(
         else model
     )
     is_vertex: Final = custom_llm_provider == "vertex_ai"
-    api_base: Final = request_api_base(request.litellm_logging_obj, request.response_api_base)
-    api_key: Final = request_api_key(request.litellm_logging_obj)
+    api_base: Final = request_api_base(request.logged_call, request.response_api_base)
+    api_key: Final = request_api_key(request.logged_call)
     request_rates: Final = partial(
         cost_per_token,
         model=pricing_model,
@@ -111,7 +111,7 @@ def token_cost(
         data_residency=request.data_residency,
         vertex_location=request.vertex_location,
         response=request.completion_response,
-        custom_model_info=ocr_model_info(request.litellm_logging_obj, request.custom_pricing, request.router_model_id),
+        custom_model_info=ocr_model_info(request.logged_call, request.custom_pricing, request.router_model_id),
         bedrock_model_info=request.bedrock_model_info,
         api_base=api_base,
         api_key=api_key,
@@ -149,7 +149,7 @@ def token_cost(
         model=pricing_model,
         custom_llm_provider=custom_llm_provider,
         completion_response=request.completion_response,
-        request_model=request.litellm_logging_obj.model if request.litellm_logging_obj is not None else None,
+        request_model=request.logged_call.model if request.logged_call is not None else None,
         prompt_tokens=prompt_tokens,
         completion_tokens=billed_completion_tokens,
     )
@@ -183,7 +183,7 @@ def token_cost(
         model=pricing_model,
         discount_model=model_for_discount,
         region_name=region_name,
-        litellm_logging_obj=request.litellm_logging_obj,
+        breakdown=request.breakdown,
         usage=request.usage,
         service_tier=request.service_tier,
         data_residency=request.data_residency,

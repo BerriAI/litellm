@@ -22,7 +22,7 @@ from litellm.utils import get_model_info
 
 if TYPE_CHECKING:
     from litellm.cost.shared.cost_request import CostRequest
-    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
+    from litellm.cost.shared.receipt import BreakdownRecorder
 
 PROVIDER_USAGE_ADAPTER: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = TypeAdapter(
     tuple[Mapping[str, object], ...]
@@ -194,7 +194,7 @@ def _priced_search_cost(
     configured_cost_per_query: float | None,
     service_tier: str | None,
     data_residency: str | None,
-    litellm_logging_obj: LitellmLoggingObject | None,
+    breakdown: BreakdownRecorder | None,
 ) -> float:
     number_of_queries: Final = _number_of_queries(optional_params)
     search_model: Final = f"{custom_llm_provider}/search" if custom_llm_provider and "/" not in model else model
@@ -220,7 +220,7 @@ def _priced_search_cost(
         model=model,
         discount_model=model,
         region_name=region_name,
-        litellm_logging_obj=litellm_logging_obj,
+        breakdown=breakdown,
         usage=None,
         service_tier=service_tier,
         data_residency=data_residency,
@@ -239,7 +239,7 @@ def search_cost(request: CostRequest) -> float:
     inferred from one candidate's model name carries over to the candidates after it.
     """
     configured_cost_per_query: Final = (
-        configured_search_cost_per_query(request.litellm_logging_obj) if request.custom_pricing else None
+        configured_search_cost_per_query(request.logged_call) if request.custom_pricing else None
     )
     completion_response: Final = request.completion_response
     hidden_params: Final[object] = (
@@ -253,7 +253,7 @@ def search_cost(request: CostRequest) -> float:
                     hidden_params, SupportsGetWithDefault, "get"
                 ).get("custom_llm_provider", provider or None)
             if candidate.model is None:
-                raise model_is_none_error(f"{completion_response}", request.litellm_logging_obj)
+                raise model_is_none_error(f"{completion_response}", request.logged_call)
             model, provider = (
                 _inferred_model_and_provider(candidate.model) if provider is None else (candidate.model, provider)
             )
@@ -270,7 +270,7 @@ def search_cost(request: CostRequest) -> float:
                 configured_cost_per_query=configured_cost_per_query,
                 service_tier=request.service_tier,
                 data_residency=request.data_residency,
-                litellm_logging_obj=request.litellm_logging_obj,
+                breakdown=request.breakdown,
             )
         except Exception as e:
             verbose_logger.debug("search_cost() - Error calculating cost for model=%s - %s", candidate.model, e)

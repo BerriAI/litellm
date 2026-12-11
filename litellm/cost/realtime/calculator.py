@@ -15,10 +15,11 @@ from litellm.constants import (
     REALTIME_METERED_USAGE_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
+from litellm.cost.shared.logged_call import logged_call, storing_breakdown
 from litellm.cost.shared.model_info import lookup_model_info_or_none as _lookup_model_info_or_none
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
 from litellm.cost.shared.model_resolution import cost_map_entry_prices_anything
-from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
+from litellm.cost.shared.receipt import Breakdown, BreakdownRecorder, record_breakdown
 from litellm.cost.shared.response_usage import attribute_value as _attribute_value
 from litellm.cost.shared.response_usage import get_usage_object
 from litellm.cost.shared.token_cost import generic_cost_per_token
@@ -378,10 +379,9 @@ def _last_live_usage_seconds(results: Sequence[Mapping[str, object]], event_type
     )
 
 
-def _live_session_wall_clock_seconds(litellm_logging_obj: LitellmLoggingObject | None) -> float:
-    if litellm_logging_obj is None:
+def _live_session_wall_clock_seconds(model_call_details: Mapping[str, object] | None) -> float:
+    if model_call_details is None:
         return 0.0
-    model_call_details: Final = litellm_logging_obj.model_call_details
     start_time: Final = model_call_details.get("start_time")
     end_time: Final = model_call_details.get("end_time")
     if isinstance(start_time, datetime) and isinstance(end_time, datetime):
@@ -419,21 +419,21 @@ def _first_live_model_rate(
     )
 
 
-def _transcription_addon_pricing_models(litellm_logging_obj: LitellmLoggingObject | None) -> tuple[str, ...]:
-    if litellm_logging_obj is None:
+def _transcription_addon_pricing_models(model_call_details: Mapping[str, object] | None) -> tuple[str, ...]:
+    if model_call_details is None:
         return ()
     try:
         return _ADDON_PRICING_MODELS.validate_python(
-            litellm_logging_obj.model_call_details.get(REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY, ())
+            model_call_details.get(REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY, ())
         )
     except ValidationError:
         return ()
 
 
-def _xai_metered_usage(litellm_logging_obj: LitellmLoggingObject | None) -> RealtimeMeteredUsage | None:
-    if litellm_logging_obj is None:
+def _xai_metered_usage(model_call_details: Mapping[str, object] | None) -> RealtimeMeteredUsage | None:
+    if model_call_details is None:
         return None
-    usage: Final = litellm_logging_obj.model_call_details.get(REALTIME_METERED_USAGE_KEY)
+    usage: Final = model_call_details.get(REALTIME_METERED_USAGE_KEY)
     return usage if isinstance(usage, RealtimeMeteredUsage) else None
 
 
@@ -561,6 +561,37 @@ def handle_realtime_stream_cost_calculation(
         token_model_info: the deployment's own prices, used for the token costs in place of a
             lookup when the deployment names a provider other than the call's
     """
+    call: Final = logged_call(litellm_logging_obj)
+    with storing_breakdown(litellm_logging_obj) as breakdown:
+        return realtime_stream_cost(
+            results=results,
+            combined_usage_object=combined_usage_object,
+            custom_llm_provider=custom_llm_provider,
+            litellm_model_name=litellm_model_name,
+            data_residency=data_residency,
+            model_call_details=None if call is None else call.model_call_details,
+            breakdown=breakdown,
+            custom_pricing_model=custom_pricing_model,
+            base_pricing_model=base_pricing_model,
+            deployment_models=deployment_models,
+            token_model_info=token_model_info,
+        )
+
+
+def realtime_stream_cost(
+    *,
+    results: OpenAIRealtimeStreamList,
+    combined_usage_object: Usage,
+    custom_llm_provider: str,
+    litellm_model_name: str,
+    data_residency: str | None,
+    model_call_details: Mapping[str, object] | None,
+    breakdown: BreakdownRecorder | None,
+    custom_pricing_model: str | None,
+    base_pricing_model: str | None,
+    deployment_models: Sequence[str | None],
+    token_model_info: ModelInfo | None,
+) -> float:
     received_model: Final = next(
         (
             model_name
@@ -598,7 +629,7 @@ def handle_realtime_stream_cost_calculation(
             custom_llm_provider=custom_llm_provider,
             litellm_model_name=litellm_model_name,
             custom_pricing_model=custom_pricing_model,
-            addon_pricing_models=_transcription_addon_pricing_models(litellm_logging_obj),
+            addon_pricing_models=_transcription_addon_pricing_models(model_call_details),
             deployment_model_info=token_model_info,
         )
         if any(r.get("type") == _TRANSCRIPTION_COMPLETED_EVENT_TYPE for r in results)
@@ -623,7 +654,7 @@ def handle_realtime_stream_cost_calculation(
         if closed_seconds is not None
         else max(
             latest_reported_seconds,
-            _live_session_wall_clock_seconds(litellm_logging_obj),
+            _live_session_wall_clock_seconds(model_call_details),
         )
         if live_session_started and not live_session_closed
         else latest_reported_seconds
@@ -637,12 +668,12 @@ def handle_realtime_stream_cost_calculation(
         "input_cost_per_second",
     )
     xai_metered: Final = (
-        _xai_metered_usage(litellm_logging_obj) if custom_llm_provider == LlmProviders.XAI.value else None
+        _xai_metered_usage(model_call_details) if custom_llm_provider == LlmProviders.XAI.value else None
     )
     xai_audio_seconds: Final = (
         xai_metered.audio_seconds_sent + xai_metered.audio_seconds_received
         if xai_metered is not None and xai_metered.push_to_talk
-        else _live_session_wall_clock_seconds(litellm_logging_obj)
+        else _live_session_wall_clock_seconds(model_call_details)
         if custom_llm_provider == LlmProviders.XAI.value
         else 0.0
     )
@@ -687,14 +718,16 @@ def handle_realtime_stream_cost_calculation(
         if cost > 0
     )
 
-    _store_cost_breakdown_in_logging_obj(
-        litellm_logging_obj=litellm_logging_obj,
-        prompt_tokens_cost_usd_dollar=input_cost,
-        completion_tokens_cost_usd_dollar=output_cost,
-        cost_for_built_in_tools_cost_usd_dollar=0.0,
-        total_cost_usd_dollar=total_cost,
-        additional_costs=dict(additional_costs) if additional_costs else None,
-        data_residency=data_residency,
+    record_breakdown(
+        breakdown,
+        Breakdown(
+            prompt_tokens_cost_usd_dollar=input_cost,
+            completion_tokens_cost_usd_dollar=output_cost,
+            cost_for_built_in_tools_cost_usd_dollar=0.0,
+            total_cost_usd_dollar=total_cost,
+            additional_costs=dict(additional_costs) if additional_costs else None,
+            data_residency=data_residency,
+        ),
     )
 
     return total_cost

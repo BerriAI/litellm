@@ -6,16 +6,9 @@ to define custom costs per agent query or per token.
 """
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, SupportsFloat, SupportsIndex
+from typing import Any, Final, SupportsFloat, SupportsIndex
 
 from typing_extensions import Buffer
-
-if TYPE_CHECKING:
-    from litellm.litellm_core_utils.litellm_logging import (
-        Logging as LitellmLoggingObject,
-    )
-else:
-    LitellmLoggingObject = Any
 
 
 def _custom_response_cost(model_call_details: Mapping[str, object]) -> float | None:
@@ -30,7 +23,7 @@ def _custom_response_cost(model_call_details: Mapping[str, object]) -> float | N
 class A2ACostCalculator:
     @staticmethod
     def calculate_a2a_cost(
-        litellm_logging_obj: LitellmLoggingObject | None,
+        model_call_details: Mapping[str, Any] | None,
     ) -> float:
         """
         Calculate the cost of an A2A send_message call.
@@ -46,15 +39,13 @@ class A2ACostCalculator:
         4. Default to 0.0
 
         Args:
-            litellm_logging_obj: The LiteLLM logging object containing call details
+            model_call_details: The call details its logging object recorded
 
         Returns:
             float: The cost of the A2A call
         """
-        if litellm_logging_obj is None:
+        if model_call_details is None:
             return 0.0
-
-        model_call_details: Final = litellm_logging_obj.model_call_details
 
         # Check if user set a custom response cost (backward compatibility)
         custom_response_cost: Final = _custom_response_cost(model_call_details)

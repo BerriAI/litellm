@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, Literal
+from typing import Final, Literal
 
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm import verbose_logger
+from litellm.cost.shared.logged_call import LoggedCall
 from litellm.cost.shared.model_info import first_price, lookup_model_info_or_none, model_info_for_cost
 from litellm.cost.shared.model_resolution import deployment_model_info as _deployment_model_info
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
@@ -139,19 +140,13 @@ def ocr_batch_cost(
     return (page_rate or 0.0) * pages_processed + (effective_annotation_rate or 0.0) * annotation_pages, 0.0
 
 
-if TYPE_CHECKING:
-    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
-
-
 def ocr_model_info(
-    litellm_logging_obj: LitellmLoggingObject | None,
+    call: LoggedCall | None,
     custom_pricing: bool | None,
     router_model_id: str | None,
 ) -> OCRPricing | None:
-    deployment_info: Final = _deployment_model_info(litellm_logging_obj, custom_pricing, router_model_id)
-    litellm_params: Final = (
-        litellm_logging_obj.litellm_params if custom_pricing and litellm_logging_obj is not None else None
-    )
+    deployment_info: Final = _deployment_model_info(call, custom_pricing, router_model_id)
+    litellm_params: Final = call.litellm_params if custom_pricing and call is not None else None
     if litellm_params is None:
         return deployment_info
     return layered_ocr_pricing(litellm_params, deployment_info)

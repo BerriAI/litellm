@@ -9,10 +9,11 @@ Read [README.md](README.md) first. It traces a call from `completion_cost` to th
 
 ## Routing
 
-- `cost_route` in `routes.py` is the only place a call type is mapped to a route, and the `match` at the end of `completion_cost` is the only place a route is dispatched. A new kind of call gets a route type, a line in `cost_route`, and a `case` in that `match`
+- `cost_route` in `routes.py` is the only place a call type is mapped to a route, and the `match` at the end of `_priced_cost` in `entry.py`, which `completion_cost` reaches through `price_call`, is the only place a route is dispatched. A new kind of call gets a route type, a line in `cost_route`, and a `case` in that `match`
 - `TokenRoute` is the fallthrough. A call type no other route claims, including one LiteLLM has never seen, still reaches token pricing at runtime. `assert_never` in the `match` is a type check on the `CostRoute` union and is never a reason to raise on an unknown call type
 - `cost_per_token` in `dispatch.py` keeps its call type branches and its provider branches. `litellm.cost_per_token` is public and callers reach those branches without `completion_cost`
 - A route function that prices a candidate takes `(CostRequest, ResolvedCandidate)` and returns a float. Resolve inputs once in `_cost_request` in `entry.py` and read them from `CostRequest`, which is frozen
+- Cost code never takes the logging object. The public functions that accept one (`completion_cost`, `handle_realtime_stream_cost_calculation`, `rust_priced_cost`, `billed_flat_cost`, `pricing_entry_for_cost_calc`) turn it into a `LoggedCall` with `logged_call` in `shared/logged_call.py`, and store the breakdown pricing recorded with `store_breakdown`. Everything below them reads `CostRequest.logged_call` and records its breakdown on `CostRequest.breakdown`
 - The candidate loop lives in `first_priced_candidate_cost` in `shared/candidates.py`. Do not write a second loop over model names in a route
 
 ## One code path per pricing rule
