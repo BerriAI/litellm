@@ -16,8 +16,11 @@ from litellm.integrations.custom_logger_v2.enums import (
     Field,
     FieldTier,
     Hook,
+    HookValue,
     LifecycleKind,
     OptOutBy,
+    Record,
+    Surface,
 )
 from litellm.integrations.custom_logger_v2.hooks import (
     HOOK_SPECS,
@@ -26,6 +29,13 @@ from litellm.integrations.custom_logger_v2.hooks import (
     OutcomeType,
     allowed_outcomes,
     allowed_writes,
+)
+from litellm.integrations.custom_logger_v2.keys import (
+    FIELD_HOMES,
+    HOOK_VALUES,
+    KEY_FIELDS,
+    READ_ONLY_SURFACES,
+    WRITABLE_RECORDS,
 )
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2, on
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
@@ -361,12 +371,47 @@ def _hook_row(bit: int, hook: Hook) -> Mapping[str, object]:
     }
 
 
+def _home(field: Field) -> Mapping[str, str]:
+    match FIELD_HOMES[field]:
+        case None:
+            return {"kind": "private"}
+        case Surface() as surface:
+            return {"kind": "surface", "name": surface.value}
+        case Record() as record:
+            return {"kind": "record", "name": record.value}
+        case HookValue() as value:
+            return {"kind": "hook_value", "name": value.value}
+
+
 def contract_table() -> Mapping[str, object]:
     return {
         "hooks": [_hook_row(bit, hook) for bit, hook in enumerate(Hook)],
         "call_outcomes": [outcome.value for outcome in CallOutcome],
         "lifecycle_kinds": [kind.value for kind in LifecycleKind],
-        "fields": [{"name": field.value, "bit": field.bit, "tier": field.tier.name} for field in Field],
+        "fields": [
+            {"name": field.value, "bit": field.bit, "tier": field.tier.name, "home": _home(field)} for field in Field
+        ],
+        "surfaces": [
+            {
+                "name": surface.value,
+                "writable": surface not in READ_ONLY_SURFACES,
+                "fields": _names(KEY_FIELDS[surface]),
+            }
+            for surface in Surface
+        ],
+        "records": [
+            {"name": record.value, "writable": record in WRITABLE_RECORDS, "fields": _names(KEY_FIELDS[record])}
+            for record in Record
+        ],
+        "hook_values": [
+            {
+                "name": value.value,
+                "hook": spec.hook.value,
+                "writable": spec.writable,
+                "fields": _names(KEY_FIELDS[value]),
+            }
+            for value, spec in HOOK_VALUES.items()
+        ],
         "tiers": [{"name": tier.name, "rank": tier.value} for tier in FieldTier],
         "derived_only": sorted(field.value for field in DERIVED_ONLY),
         "by_reference": sorted(field.value for field in BY_REFERENCE),

@@ -4,6 +4,7 @@ mod field;
 mod hook;
 mod host;
 mod input;
+mod key;
 mod manifest;
 mod payload;
 mod record;
@@ -21,6 +22,7 @@ pub use input::{
     CallFacts, CallIds, CallKind, CallTarget, CallTiming, FieldError, FieldValues, HookInput,
     RequestState,
 };
+pub use key::{Home, HookValue, Record, Surface};
 pub use manifest::{
     Activation, Manifest, ManifestError, OptOutBy, Selection, Subscription, SubscriptionProblem,
     Violation,
