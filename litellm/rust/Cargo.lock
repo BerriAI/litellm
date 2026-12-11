@@ -4622,6 +4622,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-inference-live"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "litellm-http",
+ "litellm-inference",
+ "litellm-llms",
+ "litellm-llms-types",
+ "litellm-secret-value",
+ "litellm-ws-relay",
+ "parking_lot",
+ "rstest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "litellm-inference-messages"
 version = "0.1.0"
 dependencies = [
