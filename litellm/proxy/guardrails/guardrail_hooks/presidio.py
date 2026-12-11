@@ -430,22 +430,25 @@ def _detections_in_parts(
 _Detections: TypeAlias = Sequence[PresidioAnalyzeResponseItem] | _PresidioAnonymizeResponse
 
 
-def _stopped_quietly(scan: asyncio.Future[_ScanT]) -> None:
-    scan.cancel()
-    scan.add_done_callback(lambda done: done.cancelled() or done.exception())
+def _error_retrieved(scan: asyncio.Future[_ScanT]) -> None:
+    scan.cancelled() or scan.exception()
 
 
 async def _scanned_together(scans: Iterable[Awaitable[_ScanT]]) -> tuple[_ScanT, ...]:
     """Every scan's result in the order given, all running at once.
 
-    Raises the error of the earliest failed scan as soon as the scans before it have finished, and stops the rest.
+    Raises the error of the earliest failed scan as soon as the scans before it have finished.
     """
     running: Final = tuple(map(asyncio.ensure_future, scans))
     try:
         return tuple([await scan for scan in running])
+    except asyncio.CancelledError:
+        for scan in running:
+            scan.cancel()
+        raise
     finally:
         for scan in running:
-            _stopped_quietly(scan)
+            scan.add_done_callback(_error_retrieved)
 
 
 async def _with_cut_keys_detected(
