@@ -565,7 +565,7 @@ def _echo_request_parts(request: httpx.Request) -> httpx.Response:
 
 
 def _echo_every_request_part(request: httpx.Request) -> httpx.Response:
-    parts: Final = [part for content in json.loads(request.content)["contents"] for part in content["parts"]]
+    parts: Final = list(chain.from_iterable(content["parts"] for content in json.loads(request.content)["contents"]))
     return httpx.Response(
         200,
         json={
