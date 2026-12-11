@@ -1172,6 +1172,10 @@ class LiteLLMPromptInjectionParams(LiteLLMPydanticObjectBase):
         default=False,
         description="Return rejected request error message as a string to the user. Default behaviour is to raise an exception.",
     )
+    fail_closed: bool = Field(
+        default=False,
+        description="Raise an HTTP 500 error if an unexpected error occurs during prompt injection detection instead of allowing the request through.",
+    )
 
     @model_validator(mode="before")
     @classmethod

@@ -85,6 +85,11 @@ _H3_MAX_PROFILE: Final[_ModelProfile] = _ModelProfile(
     reference_key="image_url",
     reference_as_list=False,
 )
+_H3_MAX_TURBO_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
+    _H3_MAX_PROFILE,
+    reference_key="reference_image_urls",
+    reference_as_list=True,
+)
 _LUMA_RAY_PROFILE: Final[_ModelProfile] = _ModelProfile(
     resolutions=frozenset({"540p", "720p", "1080p"}),
     resolution_tiers=((540, "540p"), (720, "720p"), (sys.maxsize, "1080p")),
@@ -137,6 +142,8 @@ def _profile_for_model(model: str) -> _ModelProfile:
         return _PIXVERSE_PROFILE
     if model.startswith("minimax/h3/"):
         return _H3_PROFILE
+    if model == "minimax/h3-max-turbo/reference-to-video":
+        return _H3_MAX_TURBO_REFERENCE_PROFILE
     if model.startswith("minimax/h3-max"):
         return _H3_MAX_PROFILE
     if model.startswith("luma/agent/ray/"):

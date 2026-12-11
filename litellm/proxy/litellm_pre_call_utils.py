@@ -646,6 +646,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "client_side_timeout",
     # Recomputed from the TTFT request field so clients cannot forge a cooldown exemption.
     "client_side_stream_ttft_timeout",
+    "keepalive_timeout",
 )
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
