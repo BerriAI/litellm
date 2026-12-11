@@ -1293,7 +1293,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self.passthrough_model_parameters: Mapping[str, object] | None = None
         self.recovered_provider_errors: Sequence[StandardLoggingRecoveredProviderError] | None = None
         self._in_retry_request: bool = False
-        self._retry_original_additional_args: Mapping[str, object] | None = None
+        self._retry_original_complete_input_dict: object = None
+        self._has_retry_original_complete_input_dict: bool = False
+        self._pending_retried_request_body: Mapping[str, object] | None = None
         self.passthrough_stream: bool | None = None
         self.applied_timeout: float | Timeout | None = None
         self.start_time = start_time  # log the call start time
@@ -1741,35 +1743,37 @@ class Logging(LiteLLMLoggingBaseClass):
         retried_request_body: Mapping[str, object] | None = None,
     ) -> None:
         recorded: Final = list(errors)
+        effective_retried_body: Final = (
+            self._pending_retried_request_body if retried_request_body is None else retried_request_body
+        )
+        self._pending_retried_request_body = None
         self.recovered_provider_errors = recorded
         self.model_call_details.update(
             {"recovered_provider_errors": recorded}
-            if retried_request_body is None
+            if effective_retried_body is None
             else {
                 "recovered_provider_errors": recorded,
-                "retried_request_body": copy.deepcopy(retried_request_body),
+                "retried_request_body": copy.deepcopy(effective_retried_body),
             }
         )
 
     def _record_retry_pre_call(self, additional_args: Mapping[str, object]) -> None:
         parsed_body: Final = _parse_retry_request_body(additional_args.get("complete_input_dict"))
         if parsed_body is not None:
-            if self.recovered_provider_errors is not None:
-                self.record_recovered_provider_errors(
-                    self.recovered_provider_errors,
-                    retried_request_body=parsed_body,
-                )
-            else:
-                self.model_call_details["retried_request_body"] = copy.deepcopy(parsed_body)
+            self._pending_retried_request_body = copy.deepcopy(parsed_body)
 
     def _enter_retry_request(self) -> bool:
-        if self._retry_original_additional_args is None:
+        if not self._has_retry_original_complete_input_dict:
             existing: Final[object] = self.model_call_details.get("additional_args")
             if isinstance(existing, Mapping):
                 try:
-                    self._retry_original_additional_args = copy.deepcopy(_REQUEST_MAPPING.validate_python(existing))
+                    existing_map: Final = _REQUEST_MAPPING.validate_python(existing)
                 except ValidationError:
                     pass
+                else:
+                    if "complete_input_dict" in existing_map:
+                        self._retry_original_complete_input_dict = copy.deepcopy(existing_map["complete_input_dict"])
+                        self._has_retry_original_complete_input_dict = True
         previous: Final = self._in_retry_request
         self._in_retry_request = True
         return previous
@@ -2589,10 +2593,12 @@ class Logging(LiteLLMLoggingBaseClass):
             self.model_call_details["input"] = input
             self.model_call_details["api_key"] = api_key
             self.model_call_details["original_response"] = original_response
-            if self._retry_original_additional_args is not None:
-                preserved: Final = copy.deepcopy(self._retry_original_additional_args)
+            if self._has_retry_original_complete_input_dict:
+                preserved_input: Final = copy.deepcopy(self._retry_original_complete_input_dict)
                 self.model_call_details["additional_args"] = (
-                    {**additional_args, **preserved} if isinstance(additional_args, Mapping) else dict(preserved)
+                    {**additional_args, "complete_input_dict": preserved_input}
+                    if isinstance(additional_args, Mapping)
+                    else {"complete_input_dict": preserved_input}
                 )
             else:
                 self.model_call_details["additional_args"] = additional_args

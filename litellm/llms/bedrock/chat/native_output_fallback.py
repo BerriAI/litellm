@@ -1,10 +1,10 @@
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Final, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm._logging import redact_string
 from litellm.llms.anthropic.common_utils import is_claude_strict_tools_rejection
@@ -56,26 +56,45 @@ def _parse_recovered_provider_error_payload(raw_text: str) -> _BedrockRecoveredE
         return _BedrockRecoveredErrorPayload()
 
 
+_HEADERS_MAPPING: Final = TypeAdapter(Mapping[str, object])
+
+
+def _header_error_type(error: BaseLLMException) -> str | None:
+    raw_headers: Final[object] = getattr(error, "headers", None)
+    if not isinstance(raw_headers, Mapping):
+        return None
+    try:
+        headers: Final = _HEADERS_MAPPING.validate_python(raw_headers)
+    except ValidationError:
+        return None
+    for key, value in headers.items():
+        if key.lower() == "x-amzn-errortype" and isinstance(value, str):
+            error_type = value.split(":", 1)[0].strip()
+            return error_type or None
+    return None
+
+
 def _build_recovered_provider_error(
     *,
     attempt: int,
-    status_code: int,
-    raw_text: str,
+    error: BaseLLMException,
     trigger: str,
 ) -> StandardLoggingRecoveredProviderError:
+    raw_text: Final = error.message
     payload: Final = _parse_recovered_provider_error_payload(raw_text)
     nested: Final = payload.error
-    error_type: Final[str | None] = (
+    body_error_type: Final[str | None] = (
         (nested.type or None)
         if nested is not None
         else (payload.aws_type or (payload.type if payload.type and payload.type != "error" else None))
     )
+    error_type: Final[str | None] = body_error_type or _header_error_type(error)
     error_message: Final[str] = (
         (nested.message or raw_text) if nested is not None else (payload.message or payload.aws_message or raw_text)
     )
     return StandardLoggingRecoveredProviderError(
         attempt=attempt,
-        status_code=status_code,
+        status_code=error.status_code,
         trigger=trigger,
         error_type=error_type,
         error_message=redact_string(error_message)[:1000],
@@ -147,8 +166,7 @@ def _native_output_retry(
                 native_output_retry=True,
                 recovered_error=_build_recovered_provider_error(
                     attempt=failed_attempt,
-                    status_code=error.status_code,
-                    raw_text=error.message,
+                    error=error,
                     trigger=_TRIGGER_NATIVE_OUTPUT_FALLBACK,
                 ),
             )
@@ -163,8 +181,7 @@ def _native_output_retry(
                 native_output_retry=True,
                 recovered_error=_build_recovered_provider_error(
                     attempt=failed_attempt,
-                    status_code=error.status_code,
-                    raw_text=error.message,
+                    error=error,
                     trigger=_TRIGGER_BUFFERED_STREAM_FALLBACK,
                 ),
                 buffered_native_output=True,
@@ -209,8 +226,7 @@ def _fallback_for(
         native_output_retry=False,
         recovered_error=_build_recovered_provider_error(
             attempt=1,
-            status_code=error.status_code,
-            raw_text=error.message,
+            error=error,
             trigger=_TRIGGER_STRICT_TOOLS_DROP,
         ),
     )
@@ -264,8 +280,7 @@ def _next_retry(
                 native_output_retry=True,
                 recovered_error=_build_recovered_provider_error(
                     attempt=failed_attempt,
-                    status_code=error.status_code,
-                    raw_text=error.message,
+                    error=error,
                     trigger=_TRIGGER_NATIVE_OUTPUT_FALLBACK,
                 ),
             )
@@ -281,8 +296,7 @@ def _next_retry(
             native_output_retry=False,
             recovered_error=_build_recovered_provider_error(
                 attempt=failed_attempt,
-                status_code=error.status_code,
-                raw_text=error.message,
+                error=error,
                 trigger=_TRIGGER_STRICT_TOOLS_DROP,
             ),
         )
@@ -309,15 +323,16 @@ def _attempt_or_next_retry(
     recovered_errors: tuple[StandardLoggingRecoveredProviderError, ...],
     logging_obj: "LiteLLMLoggingObj | None",
 ) -> NativeOutputAttemptResult | _SelectedFallback:
-    _record_recovered(logging_obj, recovered_errors)
     try:
         with _retry_logging_context(logging_obj):
-            return attempt(retry.fallback)
+            response: Final = attempt(retry.fallback)
     except BaseLLMException as error:
         next_retry: Final = next_retry_for(error, retry, failed_attempt)
         if next_retry is None:
             raise
         return next_retry
+    _record_recovered(logging_obj, recovered_errors)
+    return response
 
 
 def _attempt_retries(
@@ -336,9 +351,10 @@ def _attempt_retries(
     )
     if not isinstance(after_second_retry, _SelectedFallback):
         return after_second_retry
-    _record_recovered(logging_obj, (*second_recovered, after_second_retry.recovered_error))
     with _retry_logging_context(logging_obj):
-        return attempt(after_second_retry.fallback)
+        response: Final = attempt(after_second_retry.fallback)
+    _record_recovered(logging_obj, (*second_recovered, after_second_retry.recovered_error))
+    return response
 
 
 async def _await_or_next_retry(
@@ -349,16 +365,17 @@ async def _await_or_next_retry(
     recovered_errors: tuple[StandardLoggingRecoveredProviderError, ...],
     logging_obj: "LiteLLMLoggingObj | None",
 ) -> NativeOutputResponse | _SelectedFallback:
-    _record_recovered(logging_obj, recovered_errors)
     try:
         with _retry_logging_context(logging_obj):
             result: Final = attempt(retry.fallback)
-            return await result if isinstance(result, Coroutine) else result
+            response: Final = await result if isinstance(result, Coroutine) else result
     except BaseLLMException as error:
         next_retry: Final = next_retry_for(error, retry, failed_attempt)
         if next_retry is None:
             raise
         return next_retry
+    _record_recovered(logging_obj, recovered_errors)
+    return response
 
 
 async def _await_retries(
@@ -379,10 +396,11 @@ async def _await_retries(
     )
     if not isinstance(after_second_retry, _SelectedFallback):
         return after_second_retry
-    _record_recovered(logging_obj, (*second_recovered, after_second_retry.recovered_error))
     with _retry_logging_context(logging_obj):
         last_attempt: Final = attempt(after_second_retry.fallback)
-        return await last_attempt if isinstance(last_attempt, Coroutine) else last_attempt
+        response: Final = await last_attempt if isinstance(last_attempt, Coroutine) else last_attempt
+    _record_recovered(logging_obj, (*second_recovered, after_second_retry.recovered_error))
+    return response
 
 
 async def _await_with_native_output_fallback(

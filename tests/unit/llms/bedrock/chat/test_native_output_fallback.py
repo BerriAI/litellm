@@ -290,7 +290,7 @@ def test_a_rejection_logs_the_retry_and_advises_opting_out_only_when_native_outp
 _STRICT_FALLBACK: Final = NativeOutputFallback(optional_params={"tools": "without_strict"}, litellm_params={})
 # Bedrock's 400s for strict tools, seen live on us.anthropic.claude-sonnet-4-6 from 2026-10-20 to 2026-10-28 and quoted
 # in issue #34388, each answered 200 once the request dropped strict
-_STRICT_TOOLS_REJECTIONS: Final = tuple(
+_GRAMMAR_REJECTIONS: Final = tuple(
     BedrockError(status_code=400, message=f'{{"message":"The model returned the following errors: {text}"}}')
     for text in (
         "Too many strict tools (21). The maximum number of strict tools supported is 20.",
@@ -305,7 +305,7 @@ _STRICT_TOOLS_REJECTIONS: Final = tuple(
         "Grammar compilation timed out.",
     )
 )
-_TOO_MANY_STRICT_TOOLS: Final = _STRICT_TOOLS_REJECTIONS[0]
+_TOO_MANY_STRICT_TOOLS: Final = _GRAMMAR_REJECTIONS[0]
 # Bedrock's 400s for requests with a strict tool that fail for other reasons, seen live on
 # us.anthropic.claude-sonnet-4-6 on 2026-10-21, which echo tool names and tool call ids
 _OTHER_400S_WITH_A_STRICT_TOOL: Final = tuple(
@@ -335,7 +335,7 @@ def _call_with_strict_tools_fallback(
 
 
 @_MODES
-@pytest.mark.parametrize("rejection", _STRICT_TOOLS_REJECTIONS, ids=lambda error: error.message[60:100])
+@pytest.mark.parametrize("rejection", _GRAMMAR_REJECTIONS, ids=lambda error: error.message[60:100])
 def test_a_strict_tools_rejection_is_sent_again_once_with_the_strict_tools_fallback(
     asynchronous: bool, rejection: BedrockError
 ) -> None:
@@ -640,3 +640,135 @@ def test_no_recovered_errors_or_header_when_first_attempt_succeeds(asynchronous:
     )
     assert "x-litellm-recovered-provider-errors" not in headers
 
+
+@_MODES
+def test_retry_preserves_original_request_without_copying_pre_call_headers_into_post_call(
+    asynchronous: bool,
+) -> None:
+    logging_obj: Final = _new_logging_obj()
+    original_body: Final[dict[str, object]] = {"messages": [{"role": "user", "content": "hello"}], "strict": True}
+    retried_body: Final[dict[str, object]] = {"messages": [{"role": "user", "content": "hello"}], "strict": False}
+    pre_call_headers: Final[dict[str, str]] = {
+        "Authorization": "sigv4-placeholder",
+        "X-Amz-Security-Token": "session-placeholder",
+    }
+    calls = 0
+
+    def _run(fallback: NativeOutputFallback | None) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            logging_obj.pre_call(
+                input=[{"role": "user", "content": "hello"}],
+                api_key="",
+                additional_args={"complete_input_dict": original_body, "headers": pre_call_headers},
+            )
+            raise _GRAMMAR_REJECTION
+        logging_obj.pre_call(
+            input=[{"role": "user", "content": "hello"}],
+            api_key="",
+            additional_args={"complete_input_dict": retried_body, "headers": pre_call_headers},
+        )
+        response = ModelResponse(id="answer-2")
+        logging_obj.post_call(
+            input=[{"role": "user", "content": "hello"}],
+            api_key="",
+            original_response=response,
+            additional_args={"complete_input_dict": retried_body},
+        )
+        return response
+
+    def _attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
+        if not asynchronous:
+            return _run(fallback)
+
+        async def _coro() -> ModelResponse:
+            return _run(fallback)
+
+        return _coro()
+
+    response: Final = _resolve(
+        call_with_native_output_fallback(
+            _attempt,
+            None,
+            _MODEL,
+            strict_tools_fallback=lambda: _STRICT_FALLBACK,
+            logging_obj=logging_obj,
+        )
+    )
+    assert isinstance(response, ModelResponse) and response.id == "answer-2"
+    post_additional_args: Final = logging_obj.model_call_details["additional_args"]
+    assert post_additional_args["complete_input_dict"] == original_body
+    assert "headers" not in post_additional_args
+    assert logging_obj.model_call_details["retried_request_body"] == retried_body
+
+
+@_MODES
+def test_failed_retry_does_not_record_recovered_provider_errors_or_emit_header(asynchronous: bool) -> None:
+    logging_obj: Final = _new_logging_obj()
+    unrecoverable: Final = BedrockError(status_code=400, message='{"message": "Invalid model parameter"}')
+    bedrock: Final = _LoggingScriptedBedrock(
+        errors=(_GRAMMAR_REJECTION, unrecoverable),
+        asynchronous=asynchronous,
+        logging_obj=logging_obj,
+        serialize_body=True,
+        bodies=(
+            {"messages": [{"role": "user", "content": "hello"}], "strict": True},
+            {"messages": [{"role": "user", "content": "hello"}], "strict": False},
+        ),
+    )
+
+    with pytest.raises(BedrockError) as exc_info:
+        _resolve(
+            call_with_native_output_fallback(
+                bedrock,
+                None,
+                _MODEL,
+                strict_tools_fallback=lambda: _STRICT_FALLBACK,
+                logging_obj=logging_obj,
+            )
+        )
+
+    assert exc_info.value is unrecoverable
+    assert logging_obj.recovered_provider_errors is None
+    assert "recovered_provider_errors" not in logging_obj.model_call_details
+    assert "retried_request_body" not in logging_obj.model_call_details
+
+    headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=UserAPIKeyAuth(api_key="test"),
+        call_id="bedrock-fallback-test",
+        litellm_logging_obj=logging_obj,
+    )
+    assert "x-litellm-recovered-provider-errors" not in headers
+
+
+def test_bedrock_amzn_errortype_header_populates_recovered_error_type() -> None:
+    logging_obj: Final = _new_logging_obj()
+    header_error: Final = BedrockError(
+        status_code=400,
+        message='{"message": "The compiled grammar is too large."}',
+        headers={"x-amzn-errortype": "ValidationException:http://internal.amazon.com/coral/com.amazon.coral.validate/"},
+    )
+    bedrock: Final = _LoggingScriptedBedrock(
+        errors=(header_error, None),
+        asynchronous=False,
+        logging_obj=logging_obj,
+        serialize_body=False,
+        bodies=(
+            {"outputConfig": {"textFormat": {"type": "json_schema"}}},
+            {"messages": [{"role": "user", "content": "hello"}]},
+        ),
+    )
+
+    response: Final = _resolve(
+        call_with_native_output_fallback(
+            bedrock,
+            lambda: _FALLBACK,
+            _MODEL,
+            logging_obj=logging_obj,
+        )
+    )
+    assert isinstance(response, ModelResponse) and response.id == "answer-2"
+    recorded: Final = logging_obj.recovered_provider_errors
+    assert recorded is not None and len(recorded) == 1
+    assert recorded[0]["error_type"] == "ValidationException"
