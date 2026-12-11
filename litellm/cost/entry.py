@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -326,6 +327,94 @@ def _candidate_cost(request: CostRequest, price: Callable[[CostRequest, Resolved
     return first_priced_candidate_cost(request, price)
 
 
+@dataclass(frozen=True, slots=True)
+class _CostCall:
+    """One call to price: everything ``_price_call`` reads, with no logging object in it. ``logged_call`` is
+    what the call's logging object recorded, and a breakdown is built only when it is given."""
+
+    completion_response: object | None = None
+    model: str | None = None
+    prompt: str = ""
+    messages: Sequence[object] = ()
+    completion: str | list[str] | None = ""  # mutable-ok: the type completion_cost accepts and token_counter reads
+    total_time: float | None = 0.0
+    call_type: CallTypesLiteral | None = None
+    custom_llm_provider: str | None = None
+    region_name: str | None = None
+    size: str | None = None
+    quality: str | None = None
+    n: int | None = None
+    custom_cost_per_token: CostPerToken | None = None
+    custom_cost_per_second: float | None = None
+    requested_model_info_override: ModelInfo | None = None
+    optional_params: dict[str, object] | None = None  # mutable-ok: the type completion_cost accepts
+    custom_pricing: bool | None = None
+    base_model: str | None = None
+    standard_built_in_tools_params: StandardBuiltInToolsParams | None = None
+    router_model_id: str | None = None
+    pricing_provider: str | None = None
+    service_tier: str | None = None
+    data_residency: str | None = None
+    vertex_location: str | None = None
+    logged_call: LoggedCall | None = None
+    cache_hit: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PricedCall:
+    cost: float
+    breakdown: Breakdown | None
+
+
+@dataclass(frozen=True, slots=True)
+class _UnpricedCall:
+    """``breakdown`` is the one recorded before pricing raised ``error``, if any."""
+
+    error: Exception
+    breakdown: Breakdown | None
+
+
+def _price_call(call: _CostCall) -> _PricedCall | _UnpricedCall:
+    """The USD cost of a call and how it splits up. Private to cost code and takes no logging object:
+    ``completion_cost``, the public entry, builds a ``_CostCall``, prices it here, and stores the breakdown on
+    its logging object."""
+    if call.cache_hit is True:
+        return _PricedCall(cost=0.0, breakdown=None)
+    recorder: Final = None if call.logged_call is None else BreakdownRecorder()
+    try:
+        cost: Final = _priced_cost(
+            completion_response=call.completion_response,
+            model=call.model,
+            prompt=call.prompt,
+            messages=call.messages,
+            completion=call.completion,
+            total_time=call.total_time,
+            call_type=call.call_type,
+            custom_llm_provider=call.custom_llm_provider,
+            region_name=call.region_name,
+            size=call.size,
+            quality=call.quality,
+            n=call.n,
+            custom_cost_per_token=call.custom_cost_per_token,
+            custom_cost_per_second=call.custom_cost_per_second,
+            requested_model_info_override=call.requested_model_info_override,
+            optional_params=call.optional_params,
+            custom_pricing=call.custom_pricing,
+            base_model=call.base_model,
+            standard_built_in_tools_params=call.standard_built_in_tools_params,
+            router_model_id=call.router_model_id,
+            pricing_provider=call.pricing_provider,
+            service_tier=call.service_tier,
+            data_residency=call.data_residency,
+            vertex_location=call.vertex_location,
+            call=call.logged_call,
+            breakdown=recorder,
+        )
+    except Exception as error:  # noqa: BLE001  # returned with the breakdown recorded so far, for the caller to raise
+        return _UnpricedCall(error=error, breakdown=None if recorder is None else recorder.latest)
+    return _PricedCall(cost=cost, breakdown=None if recorder is None else recorder.latest)
+
+
 def completion_cost(
     completion_response: object | None = None,
     model: str | None = None,
@@ -374,12 +463,8 @@ def completion_cost(
     Raises if no candidate model name resolves to pricing. Register the model via `litellm.register_model`
     or add it to model_prices_and_context_window.json.
     """
-    call: Final = logged_call(litellm_logging_obj)
-    if cache_hit is True:
-        return 0.0
-    recorder: Final = None if call is None else BreakdownRecorder()
-    try:
-        cost: Final = _priced_cost(
+    priced: Final = _price_call(
+        _CostCall(
             completion_response=completion_response,
             model=model,
             prompt=prompt,
@@ -404,14 +489,14 @@ def completion_cost(
             service_tier=service_tier,
             data_residency=data_residency,
             vertex_location=vertex_location,
-            call=call,
-            breakdown=recorder,
+            logged_call=logged_call(litellm_logging_obj),
+            cache_hit=cache_hit,
         )
-    except Exception:
-        store_breakdown(litellm_logging_obj, None if recorder is None else recorder.latest)
-        raise
-    store_breakdown(litellm_logging_obj, None if recorder is None else recorder.latest)
-    return cost
+    )
+    store_breakdown(litellm_logging_obj, priced.breakdown)
+    if isinstance(priced, _UnpricedCall):
+        raise priced.error
+    return priced.cost
 
 
 def _priced_cost(
