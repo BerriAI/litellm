@@ -5027,6 +5027,7 @@ class LlmProviders(str, Enum):
     SAIL = "sail"
     REKA = "reka"
     STREAMLAKE = "streamlake"
+    ITERACOMPUTE = "iteracompute"
     WALLY = "wally"
     HUAWEI_MAAS = "huawei_maas"
     LYCEUM = "lyceum"
