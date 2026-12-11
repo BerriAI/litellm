@@ -1,6 +1,6 @@
 import asyncio
 import gc
-from collections.abc import Awaitable, Generator
+from collections.abc import Awaitable, Generator, Mapping
 from contextvars import ContextVar
 from typing import Final
 
@@ -9,8 +9,9 @@ import pytest
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import (
+    CallbackManifest,
     CallContext,
-    ContractViolation,
+    CallOutcome,
     CustomLoggerV2,
     Field,
     Hook,
@@ -18,6 +19,8 @@ from litellm.integrations.custom_logger_v2 import (
     Patch,
     on,
 )
+from litellm.integrations.custom_logger_v2.enums import LifecycleKind
+from litellm.integrations.custom_logger_v2.hooks import Filter, Subscription
 from litellm.integrations.custom_logger_v2.host import reset_host_for_tests
 from litellm.integrations.custom_logger_v2.legacy import (
     PROXY_REQUEST_KEYS,
@@ -96,7 +99,7 @@ class Observer(CustomLoggerV2):
     def __init__(self, journal: list[object]) -> None:
         self.journal = journal
 
-    @on(Hook.attempt_ended, reads={F.deprecated_kwargs})
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.attempt_ended,), reads={F.deprecated_kwargs})
     async def ended(self, view: object, ctx: CallContext[object]) -> None:
         self.journal.append("observer")
 
@@ -107,32 +110,41 @@ class BlockingAttemptEnded(CustomLoggerV2):
         return None
 
 
-def test_manifest_subscribes_only_the_hooks_the_class_overrides_through_its_mro() -> None:
-    direct: Final = adapter_for(PreCallOnly()).manifest.subscriptions
-    inherited: Final = adapter_for(InheritsPreCall()).manifest.subscriptions
+def _keyed(manifest: CallbackManifest) -> Mapping[tuple[Hook, Filter | None], Subscription]:
+    return {subscription.key: subscription for subscription in manifest.subscriptions}
 
-    assert set(direct) == {Hook.pre_call}
-    assert set(inherited) == {Hook.pre_call}
-    assert direct[Hook.pre_call].reads == {F.deprecated_kwargs, F.deprecated_response_obj}
-    assert direct[Hook.pre_call].writes == {F.deprecated_kwargs}
-    assert (direct[Hook.pre_call].may_abort, direct[Hook.pre_call].parallel) == (True, False)
+
+def test_manifest_subscribes_only_the_hooks_the_class_overrides_through_its_mro() -> None:
+    direct: Final = _keyed(adapter_for(PreCallOnly()).manifest)
+    inherited: Final = _keyed(adapter_for(InheritsPreCall()).manifest)
+
+    assert set(direct) == {(Hook.pre_call, None)}
+    assert set(inherited) == {(Hook.pre_call, None)}
+    assert direct[(Hook.pre_call, None)].reads == {F.deprecated_kwargs, F.deprecated_response_obj}
+    assert direct[(Hook.pre_call, None)].writes == {F.deprecated_kwargs}
+    assert (direct[(Hook.pre_call, None)].may_abort, direct[(Hook.pre_call, None)].parallel) == (True, False)
 
 
 def test_during_call_and_parallel_guardrails_gather_and_write_nothing() -> None:
-    moderation: Final = adapter_for(Moderator()).manifest.subscriptions[Hook.during_call]
-    guardrail: Final = adapter_for(
-        CustomGuardrail(guardrail_name="g", event_hook=GuardrailEventHooks.pre_call, run_in_parallel=True)
-    ).manifest.subscriptions
+    moderation: Final = _keyed(adapter_for(Moderator()).manifest)[(Hook.during_call, None)]
+    guardrail: Final = _keyed(
+        adapter_for(
+            CustomGuardrail(guardrail_name="g", event_hook=GuardrailEventHooks.pre_call, run_in_parallel=True)
+        ).manifest
+    )
 
     assert (moderation.writes, moderation.may_abort, moderation.parallel) == (frozenset(), True, True)
-    assert (guardrail[Hook.pre_call].writes, guardrail[Hook.pre_call].parallel) == (frozenset(), True)
-    assert guardrail[Hook.during_call].parallel
-    assert guardrail[Hook.mcp_tool_result].writes == {F.deprecated_kwargs}
+    assert (guardrail[(Hook.pre_call, None)].writes, guardrail[(Hook.pre_call, None)].parallel) == (frozenset(), True)
+    assert guardrail[(Hook.post_call, CallOutcome.success)].parallel
+    assert guardrail[(Hook.during_call, None)].parallel
+    assert guardrail[(Hook.mcp_tool_result, None)].writes == {F.deprecated_kwargs}
 
 
 def test_log_hooks_neither_write_nor_abort_but_log_prepare_keeps_its_kwargs_rewrite() -> None:
-    attempt: Final = adapter_for(Exporter()).manifest.subscriptions[Hook.attempt_ended]
-    prepare: Final = adapter_for(Masking()).manifest.subscriptions[Hook.log_prepare]
+    attempt: Final = _keyed(adapter_for(Exporter()).manifest)[
+        (Hook.lifecycle_event, frozenset({LifecycleKind.attempt_ended}))
+    ]
+    prepare: Final = _keyed(adapter_for(Masking()).manifest)[(Hook.log_prepare, None)]
 
     assert (attempt.writes, attempt.may_abort) == (frozenset(), False)
     assert (prepare.writes, prepare.may_abort) == ({F.deprecated_kwargs}, False)
@@ -332,7 +344,9 @@ def test_sync_subscribers_run_legacy_inline_in_order_and_hand_v2_callbacks_to_th
     journal: Final[list[object]] = []
     first: Final = Exporter()
     second: Final = Exporter()
-    subscribers: Final = hook_subscribers(Hook.attempt_ended, [first, Observer(journal), second])
+    subscribers: Final = hook_subscribers(
+        Hook.lifecycle_event, [first, Observer(journal), second], event=LifecycleKind.attempt_ended
+    )
 
     def start(logger: object, data: object) -> None:
         journal.append("first" if logger is first else "second")
@@ -369,13 +383,17 @@ class AwaitedEnd(CustomLoggerV2):
     def __init__(self, journal: list[object]) -> None:
         self.journal = journal
 
-    @on(Hook.attempt_ended, awaited=True)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.attempt_ended,), awaited=True)
     async def ended(self, view: object, ctx: CallContext[object]) -> None:
         self.journal.append("awaited")
 
 
-@pytest.mark.parametrize("hook", [Hook.log_prepare, Hook.attempt_ended])
-def test_a_sync_line_that_runs_v2_callbacks_inline_keeps_the_threads_event_loop(hook: Hook) -> None:
+@pytest.mark.parametrize(
+    ("hook", "event"), [(Hook.log_prepare, None), (Hook.lifecycle_event, LifecycleKind.attempt_ended)]
+)
+def test_a_sync_line_that_runs_v2_callbacks_inline_keeps_the_threads_event_loop(
+    hook: Hook, event: LifecycleKind | None
+) -> None:
     journal: Final[list[object]] = []
     details: Final[dict[str, object]] = {"standard_logging_object": {}}
     callbacks: Final = [SyncStamp(), SyncStamp(), AwaitedEnd(journal), AwaitedEnd(journal)]
@@ -383,7 +401,7 @@ def test_a_sync_line_that_runs_v2_callbacks_inline_keeps_the_threads_event_loop(
     asyncio.set_event_loop(loop)
     try:
         run_subscribers_sync(
-            hook_subscribers(hook, callbacks),
+            hook_subscribers(hook, callbacks, event=event),
             KwargsFields(details, {F.standard_logging_payload: "standard_logging_object"}),
             lambda logger, data: None,
         )
@@ -394,7 +412,7 @@ def test_a_sync_line_that_runs_v2_callbacks_inline_keeps_the_threads_event_loop(
 
     assert current is loop
     assert (journal, details["standard_logging_object"]) == (
-        (["awaited", "awaited"], {}) if hook is Hook.attempt_ended else ([], {"stamped": True})
+        (["awaited", "awaited"], {}) if hook is Hook.lifecycle_event else ([], {"stamped": True})
     )
 
 
@@ -411,8 +429,10 @@ def test_every_entry_keeps_string_and_callable_callbacks_in_list_order() -> None
         journal.append(logger)
 
     run_subscribers_sync(
-        hook_subscribers(Hook.attempt_ended, callbacks, admit=Admit.every_entry), KwargsFields({}, {}), start
+        hook_subscribers(Hook.lifecycle_event, callbacks, event=LifecycleKind.attempt_ended, admit=Admit.every_entry),
+        KwargsFields({}, {}),
+        start,
     )
 
     assert journal == ["langfuse", plain_callback, exporter]
-    assert hook_subscribers(Hook.attempt_ended, callbacks).legacy == (exporter,)
+    assert hook_subscribers(Hook.lifecycle_event, callbacks, event=LifecycleKind.attempt_ended).legacy == (exporter,)

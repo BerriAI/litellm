@@ -19,8 +19,15 @@ from litellm.integrations.custom_logger_v2.dispatcher import (
     run_legacy_plan,
     run_legacy_plan_sync,
 )
-from litellm.integrations.custom_logger_v2.enums import Activation, Field, Hook
-from litellm.integrations.custom_logger_v2.hooks import HOOK_SPECS, Subscription
+from litellm.integrations.custom_logger_v2.enums import Activation, CallOutcome, Field, Hook
+from litellm.integrations.custom_logger_v2.hooks import (
+    HOOK_SPECS,
+    POINTS,
+    HookEvent,
+    Point,
+    Subscription,
+    filter_of,
+)
 from litellm.integrations.custom_logger_v2.host import V2Outcome, current_scope, get_dispatcher
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.manifest import CallbackManifest, LegacyBinding, build_manifest
@@ -33,7 +40,7 @@ ResultT = TypeVar("ResultT")
 
 SyncLegacyBinding: TypeAlias = Callable[[object, object], object]
 
-PARALLEL_GUARDRAIL_HOOKS: Final = frozenset({Hook.pre_call, Hook.post_call_success})
+PARALLEL_GUARDRAIL_POINTS: Final = frozenset({Point(Hook.pre_call), Point(Hook.post_call, CallOutcome.success)})
 LEGACY_READS: Final = frozenset({Field.deprecated_kwargs, Field.deprecated_response_obj})
 PROXY_REQUEST_KEYS: Final[Mapping[Field, str]] = MappingProxyType(
     {
@@ -60,13 +67,14 @@ _NO_SELECTION: Final = RequestSelection()
 
 
 @lru_cache(maxsize=None)
-def legacy_subscription(hook: Hook, parallel: bool) -> Subscription:
-    spec: Final = HOOK_SPECS[hook]
+def legacy_subscription(hook: Hook, event: HookEvent | None, parallel: bool) -> Subscription:
+    spec: Final = Point(hook, event).spec
     may_abort: Final = bool(spec.outcomes)
     gathered: Final = may_abort and (parallel or hook is Hook.during_call)
     return Subscription(
         hook=hook,
         handler="call",
+        filter=filter_of(event),
         reads=LEGACY_READS,
         writes=frozenset({Field.deprecated_kwargs})
         if spec.writes and spec.legacy_rewrites and not gathered
@@ -77,23 +85,25 @@ def legacy_subscription(hook: Hook, parallel: bool) -> Subscription:
     )
 
 
-def _subscribes(cls: type, guardrail: bool, hook: Hook) -> bool:
-    spec: Final = HOOK_SPECS[hook]
-    if not spec.subscribable:
+def _gathered(parallel: bool, hook: Hook, event: HookEvent | None) -> bool:
+    return parallel and Point(hook, event) in PARALLEL_GUARDRAIL_POINTS
+
+
+def _subscribes(cls: type, guardrail: bool, hook: Hook, event: HookEvent | None) -> bool:
+    if not HOOK_SPECS[hook].subscribable:
         return False
+    spec: Final = Point(hook, event).spec
     if guardrail and spec.legacy_guardrail_events:
         return True
     return any(subclass_overrides_hook(cls, method) for method in spec.legacy_methods)
 
 
 @lru_cache(maxsize=512)
-def _derived_subscriptions(cls: type, guardrail: bool, parallel: bool) -> Mapping[Hook, Subscription]:
-    return MappingProxyType(
-        {
-            hook: legacy_subscription(hook, parallel and hook in PARALLEL_GUARDRAIL_HOOKS)
-            for hook in Hook
-            if _subscribes(cls, guardrail, hook)
-        }
+def _derived_subscriptions(cls: type, guardrail: bool, parallel: bool) -> tuple[Subscription, ...]:
+    return tuple(
+        legacy_subscription(hook, event, _gathered(parallel, hook, event))
+        for hook, event in POINTS
+        if _subscribes(cls, guardrail, hook, event)
     )
 
 
@@ -115,11 +125,11 @@ class LegacyLogger(CustomLoggerV2):
     def inner(self) -> CustomLogger | None:
         return self._inner()
 
-    def subscription(self, hook: Hook, admit: Admit) -> Subscription | None:
-        derived: Final = self.manifest.subscriptions.get(hook)
+    def subscription(self, hook: Hook, event: HookEvent | None, admit: Admit) -> Subscription | None:
+        derived: Final = self.manifest.subscription(hook, event)
         if derived is not None or admit is Admit.overriders or not HOOK_SPECS[hook].subscribable:
             return derived
-        return legacy_subscription(hook, self.parallel and hook in PARALLEL_GUARDRAIL_HOOKS)
+        return legacy_subscription(hook, event, _gathered(self.parallel, hook, event))
 
     def call(self, binding: Callable[[object, object], ResultT], fields: Mapping[Field, object]) -> ResultT | None:
         inner: Final = self._inner()
@@ -153,15 +163,15 @@ def _writable(
 class OpaqueLegacy(CustomLoggerV2):
     """Holds a callback list entry that is not a CustomLogger (a string name or a plain function) at its list
     position, for hook points that admit every entry. There is no class to derive subscriptions from, so it
-    subscribes to the one hook it was built for and runs serially."""
+    subscribes to the one hook event it was built for and runs serially."""
 
-    def __init__(self, inner: object, hook: Hook) -> None:
+    def __init__(self, inner: object, hook: Hook, event: HookEvent | None) -> None:
         self.inner: Final = inner
         self.serial: Final = next(_SERIALS)
         self.manifest: Final = CallbackManifest(
             logger=self,
             selection=Selection(name=type(inner).__name__, activation=Activation.required),
-            subscriptions=MappingProxyType({hook: legacy_subscription(hook, False)}),
+            subscriptions=(legacy_subscription(hook, event, False),),
             request_state=None,
             legacy_call=self.call,
         )
@@ -265,6 +275,7 @@ def kwargs_patch(before: object, after: object) -> Patch | None:
 @dataclass(frozen=True, slots=True, eq=False)
 class HookSubscribers:
     hook: Hook
+    event: HookEvent | None
     entries: tuple[Entry, ...]
     plan: HookPlan
     has_v2: bool
@@ -287,46 +298,46 @@ def _wrapped(logger: CustomLoggerV2) -> object:
     return None
 
 
-def _v2_entry(v2_callback: CustomLoggerV2, hook: Hook) -> tuple[CallbackManifest, Subscription] | None:
+def _v2_entry(v2_callback: CustomLoggerV2, point: Point) -> tuple[CallbackManifest, Subscription] | None:
     manifest: Final = build_manifest(v2_callback)
-    subscription: Final = manifest.subscriptions.get(hook)
+    subscription: Final = manifest.subscription(point.hook, point.event)
     return None if subscription is None else (manifest, subscription)
 
 
 def _legacy_entry(
-    inner: CustomLogger, hook: Hook, admit: Admit, parallel: bool
+    inner: CustomLogger, point: Point, admit: Admit, parallel: bool
 ) -> tuple[CallbackManifest, Subscription] | None:
     adapter: Final = adapter_for(inner)
-    subscription: Final = adapter.subscription(hook, admit)
+    subscription: Final = adapter.subscription(point.hook, point.event, admit)
     if subscription is None:
         return None
     if subscription.parallel and not parallel:
-        return adapter.manifest, legacy_subscription(hook, False)
+        return adapter.manifest, legacy_subscription(point.hook, point.event, False)
     return adapter.manifest, subscription
 
 
-def _opaque_entry(item: object, hook: Hook) -> tuple[CallbackManifest, Subscription] | None:
-    if not HOOK_SPECS[hook].subscribable:
+def _opaque_entry(item: object, point: Point) -> tuple[CallbackManifest, Subscription] | None:
+    if not HOOK_SPECS[point.hook].subscribable:
         return None
-    opaque: Final = OpaqueLegacy(item, hook)
-    return opaque.manifest, opaque.manifest.subscriptions[hook]
+    opaque: Final = OpaqueLegacy(item, point.hook, point.event)
+    return opaque.manifest, opaque.manifest.subscriptions[0]
 
 
 def _subscriber(
-    item: object, hook: Hook, admit: Admit, include_v2: bool, parallel: bool
+    item: object, point: Point, admit: Admit, include_v2: bool, parallel: bool
 ) -> tuple[CallbackManifest, Subscription] | None:
     if isinstance(item, CustomLoggerV2):
-        return _v2_entry(item, hook) if include_v2 else None
+        return _v2_entry(item, point) if include_v2 else None
     if isinstance(item, CustomLogger):
-        return _legacy_entry(item, hook, admit, parallel)
-    return _opaque_entry(item, hook) if admit is Admit.every_entry else None
+        return _legacy_entry(item, point, admit, parallel)
+    return _opaque_entry(item, point) if admit is Admit.every_entry else None
 
 
 def _build_subscribers(
-    hook: Hook, callbacks: Sequence[object], admit: Admit, include_v2: bool, parallel: bool
+    point: Point, callbacks: Sequence[object], admit: Admit, include_v2: bool, parallel: bool
 ) -> HookSubscribers:
     members: Final = tuple(
-        member for item in callbacks if (member := _subscriber(item, hook, admit, include_v2, parallel)) is not None
+        member for item in callbacks if (member := _subscriber(item, point, admit, include_v2, parallel)) is not None
     )
     entries: Final = tuple(
         Entry(position, manifest, subscription) for position, (manifest, subscription) in enumerate(members)
@@ -336,7 +347,8 @@ def _build_subscribers(
         return plan_hook(tuple(entries[index] for index in selected))
 
     return HookSubscribers(
-        hook=hook,
+        hook=point.hook,
+        event=point.event,
         entries=entries,
         plan=plan_hook(entries),
         has_v2=any(not entry.subscription.legacy for entry in entries),
@@ -372,15 +384,16 @@ def hook_subscribers(
     hook: Hook,
     callbacks: Sequence[object],
     *,
+    event: HookEvent | None = None,
     admit: Admit = Admit.overriders,
     include_v2: bool = True,
     parallel: bool = True,
 ) -> HookSubscribers:
-    key: Final = (hook, admit, include_v2, parallel, *map(id, callbacks))
+    key: Final = (hook, event, admit, include_v2, parallel, *map(id, callbacks))
     cached: Final = _SUBSCRIBERS.get(key)
     if cached is not None:
         return cached.subscribers
-    subscribers: Final = _build_subscribers(hook, callbacks, admit, include_v2, parallel)
+    subscribers: Final = _build_subscribers(Point(hook, event), callbacks, admit, include_v2, parallel)
     _cache_subscribers(key, subscribers, callbacks)
     return subscribers
 
@@ -402,10 +415,12 @@ async def run_subscribers(
         return HookResult(fields=await run_legacy_plan(subscribers.hook, subscribers.plan, fields, binding, between))
     bound: Final = scope or current_scope()
     if bound is not None:
-        return await bound.run_plan(subscribers.hook, subscribers.plan_for(bound), fields, call, binding, between)
+        return await bound.run_plan(
+            subscribers.hook, subscribers.plan_for(bound), fields, call, binding, between, event=subscribers.event
+        )
     with get_dispatcher().open_scope(_NO_SELECTION) as transient:
         return await transient.run_plan(
-            subscribers.hook, subscribers.plan_for(transient), fields, call, binding, between
+            subscribers.hook, subscribers.plan_for(transient), fields, call, binding, between, event=subscribers.event
         )
 
 
@@ -421,9 +436,13 @@ def run_subscribers_sync(
         return run_legacy_plan_sync(subscribers.plan, fields, binding)
     bound: Final = scope or current_scope()
     if bound is not None:
-        return bound.run_plan_sync(subscribers.hook, subscribers.plan_for(bound), fields, call, binding)
+        return bound.run_plan_sync(
+            subscribers.hook, subscribers.plan_for(bound), fields, call, binding, event=subscribers.event
+        )
     with get_dispatcher().open_scope(_NO_SELECTION) as transient:
-        return transient.run_plan_sync(subscribers.hook, subscribers.plan_for(transient), fields, call, binding)
+        return transient.run_plan_sync(
+            subscribers.hook, subscribers.plan_for(transient), fields, call, binding, event=subscribers.event
+        )
 
 
 def kwargs_after(result: HookResult) -> object:

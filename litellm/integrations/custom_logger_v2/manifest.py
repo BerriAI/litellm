@@ -1,10 +1,14 @@
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
-from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias, TypeVar
 
 from litellm.integrations.custom_logger_v2.enums import Activation, Field, Hook, OptOutBy
-from litellm.integrations.custom_logger_v2.hooks import InvalidDeclarationError, Subscription
+from litellm.integrations.custom_logger_v2.hooks import (
+    HookEvent,
+    InvalidDeclarationError,
+    Subscription,
+    subscription_for,
+)
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import Selection
 
@@ -23,9 +27,12 @@ class LegacyCall(Protocol):
 class CallbackManifest:
     logger: CustomLoggerV2
     selection: Selection
-    subscriptions: Mapping[Hook, Subscription]
+    subscriptions: tuple[Subscription, ...]
     request_state: type | None
     legacy_call: LegacyCall | None = None
+
+    def subscription(self, hook: Hook, event: HookEvent | None) -> Subscription | None:
+        return subscription_for(self.subscriptions, hook, event)
 
 
 def _instance_subscription(subscription: Subscription, parallel: bool, activation: Activation | None) -> Subscription:
@@ -43,8 +50,9 @@ def _caller_can_remove(selection: Selection) -> bool:
 def build_manifest(logger: CustomLoggerV2) -> CallbackManifest:
     name: Final = type(logger).__name__
     declared: Final = type(logger).subscriptions
-    enabled: Final = frozenset(declared) if logger.enabled_hooks is None else logger.enabled_hooks
-    not_implemented: Final = enabled - declared.keys()
+    declared_hooks: Final = frozenset(subscription.hook for subscription in declared)
+    enabled: Final = declared_hooks if logger.enabled_hooks is None else logger.enabled_hooks
+    not_implemented: Final = enabled - declared_hooks
     if not_implemented:
         hooks: Final = ", ".join(sorted(hook.value for hook in not_implemented))
         raise InvalidDeclarationError(f"{name} enables {hooks}, which it does not implement")
@@ -52,15 +60,13 @@ def build_manifest(logger: CustomLoggerV2) -> CallbackManifest:
     if stray_overrides:
         overridden: Final = ", ".join(sorted(hook.value for hook in stray_overrides))
         raise InvalidDeclarationError(f"{name} overrides activation for {overridden}, which it does not enable")
-    subscriptions: Final = MappingProxyType(
-        {
-            hook: _instance_subscription(declared[hook], logger.parallel, logger.activation_overrides.get(hook))
-            for hook in Hook
-            if hook in enabled
-        }
+    subscriptions: Final = tuple(
+        _instance_subscription(subscription, logger.parallel, logger.activation_overrides.get(subscription.hook))
+        for subscription in declared
+        if subscription.hook in enabled
     )
     selection: Final = logger.selection or Selection(name=name)
-    blocking: Final = any(subscription.writes or subscription.may_abort for subscription in subscriptions.values())
+    blocking: Final = any(subscription.writes or subscription.may_abort for subscription in subscriptions)
     if blocking and _caller_can_remove(selection):
         raise InvalidDeclarationError(
             f"{selection.name} writes or may abort, so neither no-log nor a caller opt-out may remove it"

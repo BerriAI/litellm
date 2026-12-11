@@ -9,8 +9,8 @@ import pytest
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
-from litellm.integrations.custom_logger_v2 import derivations
+from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, derivations, on
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, LifecycleKind
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -148,7 +148,12 @@ class _SpendReader(CustomLoggerV2):
         self.seen: list[tuple[object, object]] = []  # mutable-ok: what attempt_ended hands the port
         self.done = threading.Event()
 
-    @on(Hook.attempt_ended, reads={Field.spend_log_id, Field.budget_reservation}, awaited=True)
+    @on(
+        Hook.lifecycle_event,
+        kinds=(LifecycleKind.attempt_ended,),
+        reads={Field.spend_log_id, Field.budget_reservation},
+        awaited=True,
+    )
     async def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
         self.seen.append((getattr(view, "spend_log_id", None), getattr(view, "budget_reservation", None)))
         self.done.set()
@@ -172,12 +177,18 @@ class _Settler(CustomLoggerV2):
             Field.budget_reservation, reservation.model_copy(update={"finalized": True, "entries": entries})
         )
 
-    @on(Hook.attempt_ended, reads={Field.budget_reservation}, writes={Field.budget_reservation})
+    @on(
+        Hook.lifecycle_event,
+        kinds=(LifecycleKind.attempt_ended,),
+        reads={Field.budget_reservation},
+        writes={Field.budget_reservation},
+    )
     async def attempt_ended(self, view: object, ctx: CallContext[object]) -> Patch | None:
         return self._settle(view)
 
     @on(
-        Hook.post_call_failure,
+        Hook.post_call,
+        on=CallOutcome.failure,
         reads={Field.budget_reservation, Field.spend_log_id, Field.cost},
         writes={Field.budget_reservation},
     )

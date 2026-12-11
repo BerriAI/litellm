@@ -3,27 +3,44 @@ from typing import Final
 
 
 class Hook(str, Enum):
-    prompt_resolve = "prompt_resolve"
+    pre_call = "pre_call"
     pre_route = "pre_route"
     filter_deployments = "filter_deployments"
-    pre_call = "pre_call"
-    during_call = "during_call"
+    prompt_resolve = "prompt_resolve"
     pre_deployment_call = "pre_deployment_call"
-    post_deployment_success = "post_deployment_success"
-    post_deployment_failure = "post_deployment_failure"
-    post_call_success = "post_call_success"
-    post_call_failure = "post_call_failure"
-    response_headers = "response_headers"
+    during_call = "during_call"
+    post_deployment_call = "post_deployment_call"
+    post_call = "post_call"
     stream_chunk = "stream_chunk"
+    response_headers = "response_headers"
+    log_prepare = "log_prepare"
+    lifecycle_event = "lifecycle_event"
     list_models = "list_models"
     mcp_tool_result = "mcp_tool_result"
-    log_prepare = "log_prepare"
+
+
+class CallOutcome(str, Enum):
+    success = "success"
+    failure = "failure"
+
+
+class LifecycleKind(str, Enum):
     provider_request_sent = "provider_request_sent"
     provider_response_received = "provider_response_received"
     attempt_ended = "attempt_ended"
     call_ended = "call_ended"
     router_event = "router_event"
     audit_event = "audit_event"
+    success_fallback = "success_fallback"
+    failure_fallback = "failure_fallback"
+    customer_budget = "customer_budget"
+    batch_line_items = "batch_line_items"
+    model_group_rate_limit_error = "model_group_rate_limit_error"
+
+
+class FilterKind(str, Enum):
+    on = "on"
+    kinds = "kinds"
 
 
 class FieldTier(IntEnum):

@@ -2516,6 +2516,7 @@ class RustSpendLog:
     def start(
         self,
         hook: str,
+        event: str | None,
         fields: Mapping[str, object],
         call: Mapping[str, object] | None,
         host: object,
@@ -2622,6 +2623,7 @@ class ModelCapacity:
     def handle(
         self,
         hook: str,
+        event: str | None,
         fields: Mapping[str, object],
         call: Mapping[str, object] | None,
         state: ModelCapacityState | None,
@@ -3581,6 +3583,7 @@ class ParallelRequestLimiter:
     def handle(
         self,
         hook: str,
+        event: str | None,
         fields: Mapping[str, object],
         call: Mapping[str, object] | None,
         state: ParallelRequestLimiterState | None,
@@ -3591,6 +3594,7 @@ class ParallelRequestLimiter:
     def start(
         self,
         hook: str,
+        event: str | None,
         fields: Mapping[str, object],
         call: Mapping[str, object] | None,
         state: ParallelRequestLimiterState,

@@ -15,9 +15,9 @@ from typing_extensions import Self
 
 from litellm.integrations.custom_logger_v2.call import CallContext, CallFacts
 from litellm.integrations.custom_logger_v2.enforcement import ContractViolation, Enforced, Policy, Unchecked
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, Field, Hook
 from litellm.integrations.custom_logger_v2.field_sources import settle_reads
-from litellm.integrations.custom_logger_v2.hooks import HOOK_SPECS
+from litellm.integrations.custom_logger_v2.hooks import HOOK_SPECS, HookEvent, Point
 from litellm.integrations.custom_logger_v2.manifest import LegacyBinding
 from litellm.integrations.custom_logger_v2.offpath import InProcessSink, OffPathSink
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Outcome, Patch, Reroute, Respond
@@ -31,7 +31,13 @@ LegacyT = TypeVar("LegacyT")
 Between: TypeAlias = Callable[[Mapping[Field, object]], Awaitable[Mapping[Field, object]]]
 SyncBinding: TypeAlias = Callable[[object, object], object]
 
-SWALLOWING_HOOKS: Final = frozenset({Hook.response_headers, Hook.post_call_failure, Hook.post_deployment_failure})
+SWALLOWING_POINTS: Final = frozenset(
+    {
+        Point(Hook.response_headers),
+        Point(Hook.post_call, CallOutcome.failure),
+        Point(Hook.post_deployment_call, CallOutcome.failure),
+    }
+)
 
 _LOGGER: Final = logging.getLogger("LiteLLM")
 
@@ -70,8 +76,8 @@ async def _awaited(returned: object) -> object:
     return await returned if inspect.isawaitable(returned) else returned
 
 
-def _contained(hook: Hook, entry: Entry, result: object) -> bool:
-    if entry.subscription.legacy or HOOK_SPECS[hook].request_path:
+def _contained(point: Point, entry: Entry, result: object) -> bool:
+    if entry.subscription.legacy or HOOK_SPECS[point.hook].request_path:
         return False
     match result:
         case Abort() | Respond():
@@ -84,8 +90,8 @@ def _contained(hook: Hook, entry: Entry, result: object) -> bool:
             return False
 
 
-def _decides(hook: Hook, entry: Entry, result: object) -> bool:
-    if _contained(hook, entry, result):
+def _decides(point: Point, entry: Entry, result: object) -> bool:
+    if _contained(point, entry, result):
         return False
     match result:
         case Abort() | Respond():
@@ -93,7 +99,7 @@ def _decides(hook: Hook, entry: Entry, result: object) -> bool:
         case ContractViolation():
             return True
         case Exception():
-            return hook not in SWALLOWING_HOOKS
+            return point not in SWALLOWING_POINTS
         case BaseException():
             return True
         case _:
@@ -261,31 +267,36 @@ class RequestScope:
     def selects(self, entry: Entry) -> bool:
         return is_selected(entry.manifest.selection, entry.activation, self._selection)
 
-    def plan(self, hook: Hook) -> HookPlan:
-        entries: Final = self._snapshot.entries[hook]
+    def plan(self, hook: Hook, event: HookEvent | None = None) -> HookPlan:
+        point: Final = Point(hook, event)
+        entries: Final = self._snapshot.entries[point.hook]
         if not entries:
             return EMPTY_PLAN
-        selected: Final = tuple(index for index, entry in enumerate(entries) if self.selects(entry))
+        selected: Final = tuple(
+            index for index, entry in enumerate(entries) if entry.subscription.matches(event) and self.selects(entry)
+        )
         return self._snapshot.plan(hook, selected) if selected else EMPTY_PLAN
 
-    def reads(self, hook: Hook) -> frozenset[Field]:
-        return self.plan(hook).reads
+    def reads(self, hook: Hook, event: HookEvent | None = None) -> frozenset[Field]:
+        return self.plan(hook, event).reads
 
     async def run_hook(
         self,
         hook: Hook,
         fields: Mapping[Field, object],
         call: CallFacts | None,
+        event: HookEvent | None = None,
     ) -> HookResult:
-        plan: Final = self.plan(hook)
+        point: Final = Point(hook, event)
+        plan: Final = self.plan(hook, event)
         if plan is EMPTY_PLAN:
             return HookResult(fields=fields)
-        chain: Final = await self._run_stages(hook, plan.stages, _Chain(fields=fields), call, None)
+        chain: Final = await self._run_stages(point, plan.stages, _Chain(fields=fields), call, None)
         patches: Final = chain.ordered_patches
         if chain.terminal is not None:
             return HookResult(fields=chain.fields, patches=patches, outcome=chain.terminal)
-        await self._run_awaited(hook, plan.awaited, chain.fields, call)
-        self._submit_off_path(hook, plan.off_path, chain.fields, call)
+        await self._run_awaited(point, plan.awaited, chain.fields, call)
+        self._submit_off_path(point, plan.off_path, chain.fields, call)
         if chain.reroute is not None:
             self.reroute = chain.reroute
         return HookResult(fields=chain.fields, patches=patches, outcome=chain.reroute)
@@ -298,9 +309,11 @@ class RequestScope:
         call: CallFacts | None,
         binding: LegacyBinding,
         between: Between | None = None,
+        event: HookEvent | None = None,
     ) -> HookResult:
+        point: Final = Point(hook, event)
         serial, parallel = _split(plan.stages)
-        chain: Final = await self._run_stages(hook, serial, _Chain(fields=fields), call, binding)
+        chain: Final = await self._run_stages(point, serial, _Chain(fields=fields), call, binding)
         if chain.terminal is not None:
             return HookResult(fields=chain.fields, patches=chain.ordered_patches, outcome=chain.terminal)
         joined: Final = (
@@ -308,13 +321,13 @@ class RequestScope:
             if between is None
             else _Chain(fields=await between(chain.fields), patches=chain.patches, reroute=chain.reroute)
         )
-        done: Final = await self._run_stages(hook, parallel, joined, call, binding)
+        done: Final = await self._run_stages(point, parallel, joined, call, binding)
         if done.terminal is not None:
             return HookResult(fields=done.fields, patches=done.ordered_patches, outcome=done.terminal)
         for entry in plan.inline:
             _ = await _run_legacy(entry, binding, done.fields)
-        await self._run_awaited(hook, plan.awaited, done.fields, call)
-        self._submit_off_path(hook, plan.off_path, done.fields, call)
+        await self._run_awaited(point, plan.awaited, done.fields, call)
+        self._submit_off_path(point, plan.off_path, done.fields, call)
         if done.reroute is not None:
             self.reroute = done.reroute
         return HookResult(fields=done.fields, patches=done.ordered_patches, outcome=done.reroute)
@@ -326,35 +339,37 @@ class RequestScope:
         fields: Mapping[Field, object],
         call: CallFacts | None,
         binding: SyncBinding,
+        event: HookEvent | None = None,
     ) -> Mapping[Field, object]:
+        point: Final = Point(hook, event)
         staged: Final = tuple(chain.from_iterable(plan.stages))
         if not plan.awaited and all(entry.subscription.legacy for entry in staged):
             result: Final = run_legacy_plan_sync(plan, fields, binding)
-            self._submit_off_path(hook, plan.off_path, result, call)
+            self._submit_off_path(point, plan.off_path, result, call)
             return result
         if any(entry.subscription.parallel for entry in staged):
             raise ContractViolation("a synchronous hook cannot run parallel legacy entries")
         blocking: Final = not _loop_running()
         with _private_loop() if blocking else nullcontext() as loop:
             ran: Final = reduce(
-                lambda done, entry: self._run_sync_entry(hook, entry, done, call, binding, loop),
+                lambda done, entry: self._run_sync_entry(point, entry, done, call, binding, loop),
                 (*staged, *plan.inline),
                 _Chain(fields=fields),
             )
             if loop is not None and plan.awaited:
                 awaited: Final = plan.awaited
                 self._swallow(
-                    hook,
+                    point,
                     awaited,
-                    loop.run_until_complete(self._gather(hook, awaited, ran.fields, call, self._states_of(awaited))),
+                    loop.run_until_complete(self._gather(point, awaited, ran.fields, call, self._states_of(awaited))),
                 )
         deferred: Final = tuple(entry for entry in staged if not (blocking or entry.subscription.legacy))
-        self._submit_off_path(hook, (*deferred, *(() if blocking else plan.awaited), *plan.off_path), ran.fields, call)
+        self._submit_off_path(point, (*deferred, *(() if blocking else plan.awaited), *plan.off_path), ran.fields, call)
         return ran.fields
 
     def _run_sync_entry(
         self,
-        hook: Hook,
+        point: Point,
         entry: Entry,
         done: _Chain,
         call: CallFacts | None,
@@ -362,15 +377,15 @@ class RequestScope:
         loop: asyncio.AbstractEventLoop | None,
     ) -> _Chain:
         if entry.subscription.legacy:
-            return self._fold(hook, (entry,), (_legacy_start(entry, binding, done.fields),), done)
+            return self._fold(point, (entry,), (_legacy_start(entry, binding, done.fields),), done)
         if loop is None:
             return done
         settled: Final = loop.run_until_complete(
-            _gather_started((self._invoke(hook, entry, done.fields, call, self._state(entry)),), False)
+            _gather_started((self._invoke(point, entry, done.fields, call, self._state(entry)),), False)
         )
-        folded: Final = self._fold(hook, (entry,), settled, done)
+        folded: Final = self._fold(point, (entry,), settled, done)
         if folded.terminal is not None:
-            raise ContractViolation(f"{hook.value} runs synchronously here, so it cannot end the hook")
+            raise ContractViolation(f"{point.hook.value} runs synchronously here, so it cannot end the hook")
         return folded
 
     def _state(self, entry: Entry) -> object:
@@ -386,11 +401,11 @@ class RequestScope:
         return tuple(self._state(entry) for entry in entries)
 
     async def _invoke(
-        self, hook: Hook, entry: Entry, fields: Mapping[Field, object], call: CallFacts | None, state: object
+        self, point: Point, entry: Entry, fields: Mapping[Field, object], call: CallFacts | None, state: object
     ) -> object:
         policy: Final = self._dispatcher.policy
         handler: Final = _handler(entry.manifest.logger, entry.subscription.handler)
-        context: Final = CallContext(hook=hook, call=call, state=state)
+        context: Final = CallContext(hook=point.hook, call=call, state=state, event=point.event)
         view: Final = policy.view(entry.subscription, fields)
         result: Final = (
             await _awaited(handler(view, context))
@@ -402,7 +417,7 @@ class RequestScope:
 
     def _start(
         self,
-        hook: Hook,
+        point: Point,
         entry: Entry,
         fields: Mapping[Field, object],
         call: CallFacts | None,
@@ -411,11 +426,11 @@ class RequestScope:
     ) -> Awaitable[object] | None:
         if entry.subscription.legacy:
             return _legacy_start(entry, binding, fields)
-        return self._invoke(hook, entry, fields, call, state)
+        return self._invoke(point, entry, fields, call, state)
 
     async def _gather(
         self,
-        hook: Hook,
+        point: Point,
         entries: Sequence[Entry],
         fields: Mapping[Field, object],
         call: CallFacts | None,
@@ -425,13 +440,14 @@ class RequestScope:
         if len(entries) == 1 and entries[0].subscription.legacy:
             return (await _run_legacy(entries[0], binding, fields),)
         started: Final = tuple(
-            self._start(hook, entry, fields, call, state, binding) for entry, state in zip(entries, states, strict=True)
+            self._start(point, entry, fields, call, state, binding)
+            for entry, state in zip(entries, states, strict=True)
         )
-        return await _gather_started(started, _fail_fast(hook, tuple(entries)))
+        return await _gather_started(started, _fail_fast(point.hook, tuple(entries)))
 
     async def _run_stage(
         self,
-        hook: Hook,
+        point: Point,
         stage: tuple[Entry, ...],
         fields: Mapping[Field, object],
         call: CallFacts | None,
@@ -440,14 +456,16 @@ class RequestScope:
         match stage:
             case (only,) if not only.subscription.legacy:
                 return (
-                    await _settle(self._invoke(hook, only, fields, call, self._state(only)), _fail_fast(hook, stage)),
+                    await _settle(
+                        self._invoke(point, only, fields, call, self._state(only)), _fail_fast(point.hook, stage)
+                    ),
                 )
             case _:
-                return await self._gather(hook, stage, fields, call, self._states_of(stage), binding)
+                return await self._gather(point, stage, fields, call, self._states_of(stage), binding)
 
     async def _run_stages(
         self,
-        hook: Hook,
+        point: Point,
         stages: tuple[tuple[Entry, ...], ...],
         chain: _Chain,
         call: CallFacts | None,
@@ -456,16 +474,16 @@ class RequestScope:
         if not stages:
             return chain
         stage: Final = stages[0]
-        results: Final = await self._run_stage(hook, stage, chain.fields, call, binding)
-        folded: Final = self._fold(hook, stage, results, chain)
+        results: Final = await self._run_stage(point, stage, chain.fields, call, binding)
+        folded: Final = self._fold(point, stage, results, chain)
         if folded.terminal is not None:
             return folded
-        return await self._run_stages(hook, stages[1:], folded, call, binding)
+        return await self._run_stages(point, stages[1:], folded, call, binding)
 
-    def _fold(self, hook: Hook, stage: tuple[Entry, ...], results: tuple[object, ...], chain: _Chain) -> _Chain:
+    def _fold(self, point: Point, stage: tuple[Entry, ...], results: tuple[object, ...], chain: _Chain) -> _Chain:
         pairs: Final = tuple(zip(stage, results, strict=True))
-        decisive: Final = next((pair for pair in pairs if _decides(hook, pair[0], pair[1])), None)
-        self._count_failures(hook, tuple(pair for pair in pairs if pair is not decisive))
+        decisive: Final = next((pair for pair in pairs if _decides(point, pair[0], pair[1])), None)
+        self._count_failures(point, tuple(pair for pair in pairs if pair is not decisive))
         match decisive:
             case (_, BaseException() as error):
                 raise error
@@ -483,45 +501,45 @@ class RequestScope:
             reroute=chain.reroute or next(iter(reroutes), None),
         )
 
-    def _count_failures(self, hook: Hook, pairs: Sequence[tuple[Entry, object]]) -> None:
+    def _count_failures(self, point: Point, pairs: Sequence[tuple[Entry, object]]) -> None:
         for entry, result in pairs:
             match result:
                 case BaseException() if not entry.subscription.legacy:
-                    self._dispatcher.record_failure(entry, hook, result)
-                case Abort() | Respond() if _contained(hook, entry, result):
-                    self._dispatcher.record_failure(entry, hook, result)
+                    self._dispatcher.record_failure(entry, point.hook, result)
+                case Abort() | Respond() if _contained(point, entry, result):
+                    self._dispatcher.record_failure(entry, point.hook, result)
                 case _:
                     pass
 
-    def _swallow(self, hook: Hook, entries: Sequence[Entry], results: tuple[object, ...]) -> None:
+    def _swallow(self, point: Point, entries: Sequence[Entry], results: tuple[object, ...]) -> None:
         pairs: Final = tuple(zip(entries, results, strict=True))
         fatal: Final = next(
             (result for _, result in pairs if isinstance(result, BaseException) and _fatal(result)),
             None,
         )
-        self._count_failures(hook, tuple(pair for pair in pairs if pair[1] is not fatal))
+        self._count_failures(point, tuple(pair for pair in pairs if pair[1] is not fatal))
         if fatal is not None:
             raise fatal
 
     async def _run_awaited(
-        self, hook: Hook, entries: tuple[Entry, ...], fields: Mapping[Field, object], call: CallFacts | None
+        self, point: Point, entries: tuple[Entry, ...], fields: Mapping[Field, object], call: CallFacts | None
     ) -> None:
         if entries:
-            self._swallow(hook, entries, await self._gather(hook, entries, fields, call, self._states_of(entries)))
+            self._swallow(point, entries, await self._gather(point, entries, fields, call, self._states_of(entries)))
 
     def _submit_off_path(
-        self, hook: Hook, entries: tuple[Entry, ...], fields: Mapping[Field, object], call: CallFacts | None
+        self, point: Point, entries: tuple[Entry, ...], fields: Mapping[Field, object], call: CallFacts | None
     ) -> None:
         if entries:
             settle_reads(fields, chain.from_iterable(entry.subscription.reads for entry in entries))
-            self._dispatcher.sink.submit(self._deliver_off_path(hook, entries, fields, call, self._states_of(entries)))
+            self._dispatcher.sink.submit(self._deliver_off_path(point, entries, fields, call, self._states_of(entries)))
 
     async def _deliver_off_path(
         self,
-        hook: Hook,
+        point: Point,
         entries: tuple[Entry, ...],
         fields: Mapping[Field, object],
         call: CallFacts | None,
         states: tuple[object, ...],
     ) -> None:
-        self._swallow(hook, entries, await self._gather(hook, entries, fields, call, states))
+        self._swallow(point, entries, await self._gather(point, entries, fields, call, states))

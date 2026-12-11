@@ -12,12 +12,21 @@ from litellm.integrations.custom_logger_v2.enums import (
     BY_REFERENCE,
     DERIVED_ONLY,
     Activation,
+    CallOutcome,
     Field,
     FieldTier,
     Hook,
+    LifecycleKind,
     OptOutBy,
 )
-from litellm.integrations.custom_logger_v2.hooks import HOOK_SPECS
+from litellm.integrations.custom_logger_v2.hooks import (
+    HOOK_SPECS,
+    EventSpec,
+    HookEvent,
+    OutcomeType,
+    allowed_outcomes,
+    allowed_writes,
+)
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2, on
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.selection import Selection
@@ -31,14 +40,27 @@ class RustHandle(Protocol):
     def request_state(self) -> object: ...
 
     def handle(
-        self, hook: str, fields: Mapping[str, object], call: Mapping[str, object] | None, state: object, /
+        self,
+        hook: str,
+        event: str | None,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        state: object,
+        /,
     ) -> Awaitable[object]: ...
 
 
 @runtime_checkable
 class HostedRust(Protocol):
     def start(
-        self, hook: str, fields: Mapping[str, object], call: Mapping[str, object] | None, state: object, host: object, /
+        self,
+        hook: str,
+        event: str | None,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        state: object,
+        host: object,
+        /,
     ) -> Execution: ...
 
 
@@ -55,8 +77,17 @@ class _Wire(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class WireOnFilter(_Wire):
+    on: CallOutcome
+
+
+class WireKindsFilter(_Wire):
+    kinds: frozenset[LifecycleKind]
+
+
 class WireSubscription(_Wire):
     hook: Hook
+    filter: WireOnFilter | WireKindsFilter | None
     reads: frozenset[Field]
     writes: frozenset[Field]
     may_abort: bool
@@ -202,20 +233,26 @@ class RustLogger(CustomLoggerV2):
         }
         call: Final = None if ctx.call is None else asdict(ctx.call)
         state: Final = ctx.state.handle if isinstance(ctx.state, RustState) else None
-        return verdict(await self._handled(hook, fields, call, state))
+        return verdict(await self._handled(hook, ctx.event, fields, call, state))
 
     async def flush_rust(self) -> None:
         if isinstance(self.rust, FlushableRust):
             _ = await self.rust.flush()
 
     def _handled(
-        self, hook: Hook, fields: Mapping[str, object], call: Mapping[str, object] | None, state: object
+        self,
+        hook: Hook,
+        event: HookEvent | None,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        state: object,
     ) -> Awaitable[object]:
+        event_name: Final = None if event is None else event.value
         if self.host is None:
-            return self.rust.handle(hook.value, fields, call, state)
+            return self.rust.handle(hook.value, event_name, fields, call, state)
         if not isinstance(self.rust, HostedRust):
             raise TypeError(f"{type(self.rust).__name__} cannot serve host calls")
-        return drive(self.rust.start(hook.value, fields, call, state, self.host), _streamless)
+        return drive(self.rust.start(hook.value, event_name, fields, call, state, self.host), _streamless)
 
 
 def _handler(
@@ -227,11 +264,23 @@ def _handler(
     return handle
 
 
+def _handler_name(subscription: WireSubscription) -> str:
+    match subscription.filter:
+        case WireOnFilter():
+            return f"on_{subscription.hook.value}_{subscription.filter.on.value}"
+        case WireKindsFilter():
+            return f"on_{subscription.hook.value}_{'_'.join(sorted(kind.value for kind in subscription.filter.kinds))}"
+        case None:
+            return f"on_{subscription.hook.value}"
+
+
 def _namespace(rust: RustHandle, manifest: WireManifest) -> dict[str, object]:  # mutable-ok: class namespace
     subscriptions: Final = manifest.subscriptions
     handlers: Final[dict[str, object]] = {  # mutable-ok: class namespace
-        f"on_{subscription.hook.value}": on(
+        _handler_name(subscription): on(
             subscription.hook,
+            on=subscription.filter.on if isinstance(subscription.filter, WireOnFilter) else None,
+            kinds=subscription.filter.kinds if isinstance(subscription.filter, WireKindsFilter) else None,
             reads=subscription.reads,
             writes=subscription.writes,
             may_abort=subscription.may_abort,
@@ -282,19 +331,41 @@ async def flush_rust_loggers(callbacks: Iterable[object]) -> None:
             _LOGGER.error("flushing rust callback %s failed: %r", type(logger).__name__, result, exc_info=result)
 
 
+def _names(fields: frozenset[Field]) -> list[str]:  # mutable-ok: a JSON row
+    return sorted(field.value for field in fields)
+
+
+def _outcome_names(outcomes: frozenset[OutcomeType]) -> list[str]:  # mutable-ok: a JSON row
+    return sorted(outcome.__name__.lower() for outcome in outcomes)
+
+
+def _event_row(event: HookEvent | None, spec: EventSpec) -> Mapping[str, object]:
+    return {
+        "name": None if event is None else event.value,
+        "writes": _names(spec.writes),
+        "outcomes": _outcome_names(spec.outcomes),
+    }
+
+
+def _hook_row(bit: int, hook: Hook) -> Mapping[str, object]:
+    spec: Final = HOOK_SPECS[hook]
+    return {
+        "name": hook.value,
+        "bit": bit,
+        "request_path": spec.request_path,
+        "subscribable": spec.subscribable,
+        "filter": None if spec.filter is None else spec.filter.value,
+        "writes": _names(allowed_writes(hook, None)),
+        "outcomes": _outcome_names(allowed_outcomes(hook, None)),
+        "events": [_event_row(event, event_spec) for event, event_spec in spec.events.items() if event is not None],
+    }
+
+
 def contract_table() -> Mapping[str, object]:
     return {
-        "hooks": [
-            {
-                "name": hook.value,
-                "bit": bit,
-                "request_path": HOOK_SPECS[hook].request_path,
-                "subscribable": HOOK_SPECS[hook].subscribable,
-                "writes": sorted(field.value for field in HOOK_SPECS[hook].writes),
-                "outcomes": sorted(outcome.__name__.lower() for outcome in HOOK_SPECS[hook].outcomes),
-            }
-            for bit, hook in enumerate(Hook)
-        ],
+        "hooks": [_hook_row(bit, hook) for bit, hook in enumerate(Hook)],
+        "call_outcomes": [outcome.value for outcome in CallOutcome],
+        "lifecycle_kinds": [kind.value for kind in LifecycleKind],
         "fields": [{"name": field.value, "bit": field.bit, "tier": field.tier.name} for field in Field],
         "tiers": [{"name": tier.name, "rank": tier.value} for tier in FieldTier],
         "derived_only": sorted(field.value for field in DERIVED_ONLY),

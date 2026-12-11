@@ -64,7 +64,13 @@ class Rust:
         return None
 
     def handle(
-        self, hook: str, fields: Mapping[str, object], call: Mapping[str, object] | None, state: object, /
+        self,
+        hook: str,
+        event: str | None,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        state: object,
+        /,
     ) -> Awaitable[object]:
         self.handled.append(hook)
         return self._unhosted()
@@ -73,7 +79,14 @@ class Rust:
         return _patched("unhosted").value
 
     def start(
-        self, hook: str, fields: Mapping[str, object], call: Mapping[str, object] | None, state: object, host: object, /
+        self,
+        hook: str,
+        event: str | None,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        state: object,
+        host: object,
+        /,
     ) -> Execution:
         assert isinstance(host, Host)
         self.started.append((hook, host))
@@ -90,7 +103,13 @@ class Unhosted:
         return None
 
     def handle(
-        self, hook: str, fields: Mapping[str, object], call: Mapping[str, object] | None, state: object, /
+        self,
+        hook: str,
+        event: str | None,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        state: object,
+        /,
     ) -> Awaitable[object]:
         return asyncio.sleep(0, result=None)
 

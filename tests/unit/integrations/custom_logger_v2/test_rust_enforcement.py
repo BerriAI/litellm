@@ -6,7 +6,6 @@ from typing import Final, cast
 from unittest.mock import patch
 
 import pytest
-from tests.unit.integrations.s3_v2_rust_support import ScriptedBucket, scripted_bucket
 
 import litellm
 from litellm.integrations import s3_v2
@@ -21,9 +20,11 @@ from litellm.integrations.custom_logger_v2 import (
     RequestSelection,
     on,
 )
+from litellm.integrations.custom_logger_v2.enums import LifecycleKind
 from litellm.integrations.custom_logger_v2.host import bind_scope
 from litellm.integrations.custom_logger_v2.rust import RustLogger, flush_rust_loggers
 from litellm.integrations.s3_v2 import S3Logger
+from tests.unit.integrations.s3_v2_rust_support import ScriptedBucket, scripted_bucket
 
 RustFactory = Callable[[ScriptedBucket], RustLogger]
 
@@ -67,7 +68,7 @@ class _UndeclaredReader(CustomLoggerV2):
         self.refused: list[str] = []  # mutable-ok: the refusals the enforced view raised
         self.done = threading.Event()
 
-    @on(Hook.attempt_ended, reads={Field.model}, awaited=True)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.attempt_ended,), reads={Field.model}, awaited=True)
     async def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
         try:
             self.refused.append(repr(cast(object, getattr(view, Field.messages.value))))
