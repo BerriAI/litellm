@@ -591,3 +591,131 @@ async def test_an_open_circuit_breaker_reads_session_spend_locally_without_a_war
     assert spend == 0.0
     assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
     assert any("circuit breaker is open" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_log_success_charges_session_from_litellm_metadata_with_native_metadata():
+    """
+    On LITELLM_METADATA_ROUTES, session_id and actor_agent_id/agent_id live in
+    litellm_metadata while metadata holds provider-native fields like user_id.
+    actor_agent_id must take precedence over agent_id.
+    """
+    handler = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
+        mock_registry.get_agent_by_id.return_value = _make_mock_agent(max_budget_per_session=5.0)
+        await handler.async_log_success_event(
+            {
+                "call_type": "acompletion",
+                "response_cost": 0.75,
+                "litellm_params": {
+                    "litellm_metadata": {
+                        "session_id": "session-litellm-meta",
+                        "agent_id": "agent-other",
+                        "actor_agent_id": "agent-budget-123",
+                    },
+                    "metadata": {"user_id": "user-123"},
+                },
+            },
+            None,
+            None,
+            None,
+        )
+
+    mock_registry.get_agent_by_id.assert_called_once_with(agent_id="agent-budget-123")
+    spend = await handler._get_current_spend(handler._make_cache_key("session-litellm-meta"))
+    assert spend == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("litellm_metadata_value", [None, {}, "non-dict"])
+async def test_log_success_falls_back_to_metadata_when_litellm_metadata_absent_or_empty(
+    litellm_metadata_value: object,
+):
+    """
+    Legacy callers with only metadata (or empty/non-dict litellm_metadata) still
+    charge session spend, and non-dict litellm_params are ignored safely.
+    """
+    handler = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
+        mock_registry.get_agent_by_id.return_value = _make_mock_agent(max_budget_per_session=5.0)
+        await handler.async_log_success_event(
+            {
+                "call_type": "acompletion",
+                "response_cost": 0.25,
+                "litellm_params": {
+                    "litellm_metadata": litellm_metadata_value,
+                    "metadata": {"session_id": "session-fallback", "agent_id": "agent-budget-123"},
+                },
+            },
+            None,
+            None,
+            None,
+        )
+        # Non-dict litellm_params should be a safe no-op
+        await handler.async_log_success_event(
+            {"call_type": "acompletion", "response_cost": 1.0, "litellm_params": "invalid"},
+            None,
+            None,
+            None,
+        )
+
+    spend = await handler._get_current_spend(handler._make_cache_key("session-fallback"))
+    assert spend == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_litellm_metadata_route_enforces_429_with_native_metadata():
+    """
+    End-to-end pre-call + log-success enforcement returns 429 once budget is
+    reached on a litellm_metadata route when provider-native metadata is present.
+    """
+    local_cache = DualCache()
+    handler = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="sk-test-key-budget",
+        agent_id="agent-budget-123",
+    )
+    request_data = {
+        "litellm_metadata": {"session_id": "session-native-429", "agent_id": "agent-budget-123"},
+        "metadata": {"user_id": "user-123"},
+    }
+
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
+        mock_registry.get_agent_by_id.return_value = _make_mock_agent(max_budget_per_session=1.0)
+
+        first = await handler.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            cache=local_cache,
+            data=request_data,
+            call_type="",
+        )
+        assert first is None
+
+        await handler.async_log_success_event(
+            {
+                "call_type": "acompletion",
+                "response_cost": 1.25,
+                "litellm_params": request_data,
+            },
+            None,
+            None,
+            None,
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await handler.async_pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                cache=local_cache,
+                data=request_data,
+                call_type="",
+            )
+
+    assert exc_info.value.status_code == 429
