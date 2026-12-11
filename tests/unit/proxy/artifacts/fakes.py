@@ -5,6 +5,7 @@ removes that user's artifacts and invites, and a read returns an artifact's page
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
@@ -320,9 +321,27 @@ class FakeTransaction:
     other request land first, two say whose exact email address or user id a name is, or whose it is part of,
     among those the inviter may invite, and the last says which of these users the inviter may invite."""
 
-    def __init__(self, artifacts: FakeArtifacts, users: dict[str, dict[str, object]]) -> None:
-        self.litellm_artifacttable = artifacts
+    def __init__(self, database: SimpleNamespace, users: dict[str, dict[str, object]]) -> None:
+        self.litellm_artifacttable = database.litellm_artifacttable
+        self.litellm_config = database.litellm_config
+        self.litellm_teamtable = database.litellm_teamtable
+        self.litellm_organizationmembership = database.litellm_organizationmembership
         self.users = users
+
+    async def execute_raw(self, statement: str) -> int:
+        if "REPEATABLE READ" not in statement:
+            raise ValueError("Unsupported transaction mode")
+        self.litellm_artifacttable, self.litellm_config, self.litellm_teamtable, self.litellm_organizationmembership = (
+            deepcopy(
+                (
+                    self.litellm_artifacttable,
+                    self.litellm_config,
+                    self.litellm_teamtable,
+                    self.litellm_organizationmembership,
+                )
+            )
+        )
+        return 0
 
     async def __aenter__(self) -> "FakeTransaction":
         return self
@@ -381,7 +400,7 @@ def fake_prisma(
         litellm_config=config,
         tx=lambda: config,
     )
-    transaction = partial(FakeTransaction, database.litellm_artifacttable, people)
+    transaction = partial(FakeTransaction, database, people)
     return SimpleNamespace(db=database, writer_db=database, tx=transaction, users=people)
 
 

@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, get_args
 
 from pydantic import BaseModel, ConfigDict
 
+from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.repositories.config_repository import ConfigRepository
+from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     ArtifactRepository,
     OrganizationMembershipRepository,
@@ -24,6 +26,9 @@ from litellm.repositories.table_repositories import (
 from litellm.repositories.user_repository import UserRepository
 
 if TYPE_CHECKING:
+    from prisma import Prisma
+    from prisma import models as prisma_models
+
     from litellm.proxy.utils import PrismaClient
 
 Audience: TypeAlias = Literal["none", "users", "team", "org", "everyone", "public"]
@@ -128,8 +133,27 @@ def _saved(value: object) -> tuple[StoredLimit, ...]:
     return () if value is None else _SavedLimits.model_validate(value).limits
 
 
-async def stored_limits(prisma_client: "PrismaClient") -> tuple[StoredLimit, ...]:
+@dataclass(frozen=True, slots=True)
+class ListingSnapshot:
+    writer_db: "Prisma"
+    rules: tuple[StoredLimit, ...]
+
+    @classmethod
+    async def start(cls, tx: "Prisma") -> "ListingSnapshot":
+        await tx.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        config: Final[TableActions[prisma_models.LiteLLM_Config]] = require_attributes(
+            tx.litellm_config, TableActions["prisma_models.LiteLLM_Config"], "find_unique"
+        )
+        row: Final = await config.find_unique(where={"param_name": _SAVED_AS})
+        value: Final = row.param_value if row is not None else None
+        rules: Final = _SavedLimits.model_validate_json(value).limits if isinstance(value, str) else _saved(value)
+        return cls(tx, rules)
+
+
+async def stored_limits(prisma_client: "PrismaClient | ListingSnapshot") -> tuple[StoredLimit, ...]:
     """Every limit an admin set, the gateway's included, in one read."""
+    if isinstance(prisma_client, ListingSnapshot):
+        return prisma_client.rules
     row: Final = await ConfigRepository(prisma_client, use_writer=True).get_param(_SAVED_AS)
     return _saved(None if row is None else row.param_value)
 
@@ -234,7 +258,7 @@ def list_grant(grant: Mapping[str, object], audience: Audience, stored: Sequence
 
 
 async def organizations_of(
-    prisma_client: "PrismaClient", owners_and_teams: Sequence[tuple[str, str | None]]
+    prisma_client: "PrismaClient | ListingSnapshot", owners_and_teams: Sequence[tuple[str, str | None]]
 ) -> Mapping[tuple[str, str | None], str | None]:
     """The organization each owner's page published with each team belongs to: the team's when the team is in
     one, else the owner's when the owner belongs to exactly one."""

@@ -1935,6 +1935,35 @@ async def test_explore_rechecks_an_owned_artifact_after_selecting_the_page(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("total", "removed"), [(13, 0), (13, 12), (14, 0)])
+async def test_explore_continuation_accounts_for_an_artifact_that_leaves_during_selection(monkeypatch, total, removed):
+    prisma = fake_prisma()
+    for i in range(total):
+        await _publish(prisma, title=f"Owned page {i}", visibility="everyone")
+    original = await service.list_visible(prisma, OWNER, OPEN, scope="explore")
+    original_tail = await service.list_visible(prisma, OWNER, OPEN, scope="explore", offset=original.next_offset)
+    all_ids = [page.artifact_id for page in (*original.artifacts, *original_tail.artifacts)]
+    table = prisma.db.litellm_artifacttable
+    select = table.find_many
+
+    async def select_then_narrow(**kwargs):
+        rows = await select(**kwargs)
+        monkeypatch.setattr(table, "find_many", select)
+        await limits.set_limit(prisma, "artifact", all_ids[removed], "users", "root")
+        return rows
+
+    monkeypatch.setattr(table, "find_many", select_then_narrow)
+    first = await service.list_visible(prisma, OWNER, OPEN, scope="explore")
+    expected = [artifact_id for artifact_id in all_ids if artifact_id != all_ids[removed]]
+    assert [page.artifact_id for page in first.artifacts] == expected[:12]
+    assert (first.has_more, first.next_offset) == ((True, 12) if len(expected) > 12 else (False, None))
+    if first.has_more:
+        tail = await service.list_visible(prisma, OWNER, OPEN, scope="explore", offset=first.next_offset)
+        assert [page.artifact_id for page in tail.artifacts] == expected[12:]
+        assert (tail.has_more, tail.next_offset) == (False, None)
+
+
+@pytest.mark.asyncio
 async def test_hidden_title_matches_leave_every_visible_search_page_unchanged(monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
     prisma = fake_prisma()

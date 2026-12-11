@@ -284,7 +284,9 @@ async def sharing_for(prisma_client: "PrismaClient", settings: ArtifactSettings)
 
 
 async def _within_limits(
-    prisma_client: "PrismaClient", gateway: Sharing, pages: Sequence[tuple[str | None, str, str | None]]
+    prisma_client: "PrismaClient | limits.ListingSnapshot",
+    gateway: Sharing,
+    pages: Sequence[tuple[str | None, str, str | None]],
 ) -> tuple[Sharing, ...]:
     """What may be shared for each page, given as its artifact id (None for one not published yet), its owner
     and its team: the gateway's settings with the limit that applies to that page."""
@@ -304,7 +306,9 @@ async def _within_limits(
     )
 
 
-def _table(prisma_client: "PrismaClient") -> TableActions["prisma_models.LiteLLM_ArtifactTable"]:
+def _table(
+    prisma_client: "PrismaClient | limits.ListingSnapshot",
+) -> TableActions["prisma_models.LiteLLM_ArtifactTable"]:
     return ArtifactRepository(prisma_client, use_writer=True).table
 
 
@@ -1000,17 +1004,38 @@ def _visibility_change(
     return None if existing is not None and existing.visibility == requested.value else requested
 
 
+async def _visible_rows(
+    prisma_client: "PrismaClient | limits.ListingSnapshot",
+    rows: "Sequence[prisma_models.LiteLLM_ArtifactTable]",
+    policy: _ListPolicy,
+    viewer: Viewer,
+    gateway: Sharing | None,
+) -> tuple[Artifact, ...]:
+    if gateway is None:
+        return tuple(_as_artifact(row, viewer) for row in rows)
+    sharings: Final = await _within_limits(
+        prisma_client, gateway, tuple((row.artifact_id, row.user_id, row.team_id) for row in rows)
+    )
+
+    def listed(row: "prisma_models.LiteLLM_ArtifactTable", sharing: Sharing) -> Artifact:
+        via: Final = _shared_via(row, viewer, sharing) if row.user_id != viewer.user_id else None
+        return _as_artifact(row, viewer, sharing, shared_via=via)
+
+    return tuple(
+        listed(row, sharing) for row, sharing in zip(rows, sharings, strict=True) if policy.admits(row, viewer, sharing)
+    )
+
+
 async def _page_of(
-    prisma_client: "PrismaClient",
+    prisma_client: "PrismaClient | limits.ListingSnapshot",
     policy: _ListPolicy,
     viewer: Viewer,
     offset: int,
     gateway: Sharing | None,
-) -> ArtifactPage:
-    """The query admits every artifact the viewer was given a way to open. With ``gateway``, the ones whose
-    limit no longer allows that way are then left out, by the same check that opening one goes through."""
+) -> tuple[ArtifactPage, bool]:
+    """Return the visible page and whether its selection, including the lookahead, lost a grant."""
     if not policy.enabled:
-        return ArtifactPage(artifacts=(), has_more=False)
+        return ArtifactPage(artifacts=(), has_more=False), False
     size: Final = policy.page_size
     rows: Final = await _table(prisma_client).find_many(
         where=policy.where or None,
@@ -1019,41 +1044,22 @@ async def _page_of(
         skip=max(offset, 0),
         take=size + 1,
     )
-    read: Final = rows[:size]
-    has_more: Final = len(rows) > size
-    next_offset: Final = max(offset, 0) + len(read) if has_more else None
-    if gateway is None:
-        return ArtifactPage(
-            artifacts=tuple(_as_artifact(row, viewer) for row in read), has_more=has_more, next_offset=next_offset
-        )
-    sharings: Final = await _within_limits(
-        prisma_client, gateway, tuple((row.artifact_id, row.user_id, row.team_id) for row in read)
+    visible: Final = await _visible_rows(prisma_client, rows, policy, viewer, gateway)
+    has_more: Final = len(visible) > size
+    page: Final = ArtifactPage(
+        artifacts=visible[:size], has_more=has_more, next_offset=max(offset, 0) + size if has_more else None
     )
-
-    def listed(row: "prisma_models.LiteLLM_ArtifactTable", sharing: Sharing) -> Artifact | None:
-        if not policy.admits(row, viewer, sharing):
-            return None
-        via: Final = _shared_via(row, viewer, sharing) if row.user_id != viewer.user_id else None
-        return _as_artifact(row, viewer, sharing, shared_via=via)
-
-    return ArtifactPage(
-        artifacts=tuple(
-            artifact
-            for row, sharing in zip(read, sharings, strict=True)
-            if (artifact := listed(row, sharing)) is not None
-        ),
-        has_more=has_more,
-        next_offset=next_offset,
-    )
+    return page, len(visible) != len(rows)
 
 
 async def list_own(
     prisma_client: "PrismaClient", viewer: Viewer, sharing: Sharing | None = None, *, offset: int = 0
 ) -> ArtifactPage:
     """The viewer's own pages. With ``sharing``, each carries the limit on it."""
-    return await _page_of(
+    page, _ = await _page_of(
         prisma_client, _ListPolicy({"user_id": viewer.user_id}, include_team=False), viewer, offset, sharing
     )
+    return page
 
 
 def _containing(text: str) -> Mapping[str, str]:
@@ -1070,20 +1076,29 @@ async def list_visible(
     owner: str = "",
     scope: ArtifactListScope = "accessible",
 ) -> ArtifactPage | Refused:
-    stored: Final = await limits.stored_limits(prisma_client)
-    policy: Final = _listed_for(viewer, sharing, scope, stored)
-    if isinstance(policy, Refused):
-        return policy
-    where: Final = {
-        **policy.where,
-        **({"title": _containing(search.strip())} if search.strip() else {}),
-        **(
-            {"owner": {"is": {"OR": [{"user_id": _containing(owner)}, {"user_email": _containing(owner)}]}}}
-            if owner
-            else {}
-        ),
-    }
-    return await _page_of(prisma_client, replace(policy, where=where), viewer, offset, sharing)
+    async def read(reader: "PrismaClient | limits.ListingSnapshot") -> tuple[ArtifactPage | Refused, bool]:
+        stored: Final = await limits.stored_limits(reader)
+        policy: Final = _listed_for(viewer, sharing, scope, stored)
+        if isinstance(policy, Refused):
+            return policy, False
+        where: Final = {
+            **policy.where,
+            **({"title": _containing(search.strip())} if search.strip() else {}),
+            **(
+                {"owner": {"is": {"OR": [{"user_id": _containing(owner)}, {"user_email": _containing(owner)}]}}}
+                if owner
+                else {}
+            ),
+        }
+        return await _page_of(reader, replace(policy, where=where), viewer, offset, sharing)
+
+    page, changed = await read(prisma_client)
+    if not changed:
+        return page
+    async with prisma_client.tx() as tx:
+        snapshot: Final = await limits.ListingSnapshot.start(tx)
+        refreshed, _ = await read(snapshot)
+        return refreshed
 
 
 async def _visible_page(
