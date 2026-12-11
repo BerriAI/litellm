@@ -32,7 +32,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.responses.stored_system_prompt import awithout_stored_instructions
-from litellm.responses.streaming_iterator import _estimate_usage_safely
+from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator, _estimate_usage_safely
 from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponseAPIUsage
 
 if TYPE_CHECKING:
@@ -1597,6 +1597,47 @@ class _ThreadRecordingEstimator:
         return _estimate_usage_safely(model, request_input, request, generated_text)
 
 
+class _FallsBackTo(litellm.Router):
+    def __init__(self, fallback_response: object) -> None:
+        super().__init__(model_list=[], fallbacks=[{"primary": ["fallback"]}])
+        self._fallback_response: Final = fallback_response
+
+    async def async_function_with_fallbacks_common_utils(
+        self,
+        e: Exception,
+        disable_fallbacks: bool | None,
+        fallbacks: list | None,
+        context_window_fallbacks: list | None,
+        content_policy_fallbacks: list | None,
+        model_group: str | None,
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+        include_fallback_errors: bool = False,
+    ) -> object:
+        return self._fallback_response
+
+
+async def _served_by(
+    router: Literal["primary", "fallback"] | None,
+    responses_stream: BaseResponsesAPIStreamingIterator,
+    failed_primary: BaseResponsesAPIStreamingIterator,
+) -> object:
+    match router:
+        case None:
+            return responses_stream
+        case "primary":
+            return await litellm.Router(
+                model_list=[{"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}}]
+            )._aresponses_streaming_iterator(response=responses_stream, initial_kwargs={})
+        case "fallback":
+            return await _FallsBackTo(responses_stream)._aresponses_streaming_iterator(
+                response=failed_primary, initial_kwargs={"model": "primary"}
+            )
+
+
+@pytest.mark.parametrize(
+    "router", [None, "primary", "fallback"], ids=["direct", "router_served_primary", "router_served_fallback"]
+)
 @pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
 @pytest.mark.parametrize(
     "early_usage",
@@ -1643,6 +1684,7 @@ async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_cou
     estimates: int,
     early_usage: Mapping[str, object] | None,
     terminal_type: str,
+    router: Literal["primary", "fallback"] | None,
 ) -> None:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
@@ -1673,8 +1715,18 @@ async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_cou
         custom_llm_provider="openai",
         usage_estimator=estimator,
     )
+    failed_primary: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(
+            200, content=b'data: {"type": "error", "code": "server_error", "message": "overloaded"}\n\n'
+        ),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+    )
     bridge: Final = OpenAiResponsesToChatCompletionStreamIterator(
-        streaming_response=responses_stream, sync_stream=False
+        streaming_response=await _served_by(router, responses_stream, failed_primary), sync_stream=False
     )
 
     served_usages: Final = [chunk.usage async for chunk in bridge if getattr(chunk, "usage", None) is not None]

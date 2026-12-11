@@ -41,6 +41,7 @@ from litellm.responses.litellm_completion_transformation.tool_search import (
     tools_with_anthropic_tool_search_mapped,
     tools_without_anthropic_tool_search,
 )
+from litellm.responses.utils import responses_api_response_keeping_valid_fields
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import *
@@ -842,13 +843,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
         raw_response_headers: Final = dict(raw_response.headers)
         processed_headers: Final = process_response_headers(raw_response_headers)
-        try:
-            response = ResponsesAPIResponse.model_validate(raw_response_json)
-        except ValidationError:
-            verbose_logger.debug(
-                "Error constructing ResponsesAPIResponse: %s, using model_construct", raw_response_json
-            )
-            response = ResponsesAPIResponse.model_construct(**raw_response_json)
+        response: Final = responses_api_response_keeping_valid_fields(raw_response_json)
 
         # Store processed headers in additional_headers so they get returned to the client
         response.hidden_params["additional_headers"] = processed_headers

@@ -5053,6 +5053,33 @@ class _InjectedFallbackRouter(Router):
 
 
 @pytest.mark.asyncio
+async def test_aresponses_fallback_that_answered_without_a_stream_fills_no_missing_usage_counts() -> None:
+    from litellm.exceptions import MidStreamFallbackError
+
+    answer: Final = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_fallback",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "gpt-4o-mini",
+            "output": [],
+        }
+    )
+    primary: Final = _make_responses_iterator(
+        error=MidStreamFallbackError(
+            message="overloaded", model="primary", llm_provider="openai", is_pre_first_chunk=True, generated_content=""
+        )
+    )
+    wrapped: Final = await _InjectedFallbackRouter(answer)._aresponses_streaming_iterator(
+        response=primary, initial_kwargs={"model": "primary"}
+    )
+
+    assert [item async for item in wrapped] == [answer]
+    assert wrapped.usage_with_missing_counts_filled({"input_tokens": 30, "output_tokens": None}) is None
+
+
+@pytest.mark.asyncio
 async def test_aresponses_streaming_iterator_fallback():
     """Catches MidStreamFallbackError, re-enters the fallback chain via
     async_function_with_fallbacks_common_utils with the per-attempt helper

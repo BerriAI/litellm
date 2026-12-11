@@ -32,6 +32,7 @@ from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessin
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses import streaming_iterator as streaming_module
 from litellm.responses.streaming_iterator import (
+    BaseResponsesAPIStreamingIterator,
     CachedResponsesAPIStreamingIterator,
     MockResponsesAPIStreamingIterator,
     ResponsesAPIStreamingIterator,
@@ -540,8 +541,37 @@ def _record_native_stream_spend(monkeypatch: pytest.MonkeyPatch) -> _NativeStrea
     return recorder
 
 
+def _native_response(
+    usage: Mapping[str, object] | None,
+    terminal: str = "response.completed",
+    response_fields: Mapping[str, object] | None = None,
+    reply: str = "hi",
+) -> Mapping[str, object]:
+    return {
+        "id": "resp_guarded",
+        "object": "response",
+        "created_at": 1,
+        "status": terminal.removeprefix("response."),
+        "model": "gpt-4o-mini",
+        "output": [
+            {
+                "id": "msg_guarded",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": reply, "annotations": []}],
+            }
+        ],
+        "usage": usage,
+        **(response_fields or {}),
+    }
+
+
 def _native_stream_ending_with_usage(
-    usage: Mapping[str, object] | None, terminal: str = "response.completed"
+    usage: Mapping[str, object] | None,
+    terminal: str = "response.completed",
+    response_fields: Mapping[str, object] | None = None,
+    reply: str = "hi",
 ) -> list[bytes]:
     return [
         _sse_event(
@@ -550,31 +580,10 @@ def _native_stream_ending_with_usage(
                 "item_id": "msg_guarded",
                 "output_index": 0,
                 "content_index": 0,
-                "delta": "hi",
+                "delta": reply,
             }
         ),
-        _sse_event(
-            {
-                "type": terminal,
-                "response": {
-                    "id": "resp_guarded",
-                    "object": "response",
-                    "created_at": 1,
-                    "status": terminal.removeprefix("response."),
-                    "model": "gpt-4o-mini",
-                    "output": [
-                        {
-                            "id": "msg_guarded",
-                            "type": "message",
-                            "role": "assistant",
-                            "status": "completed",
-                            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
-                        }
-                    ],
-                    "usage": usage,
-                },
-            }
-        ),
+        _sse_event({"type": terminal, "response": _native_response(usage, terminal, response_fields, reply)}),
     ]
 
 
@@ -896,6 +905,176 @@ async def test_native_stream_estimates_missing_usage_once_and_off_the_event_loop
     assert isinstance(row, Mapping)
     estimated_output: Final = litellm.token_counter(model="gpt-4o-mini", text="hi", count_response_tokens=True)
     assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == billed_tokens(estimated_output)
+
+
+def _anthropic_messages_logging_obj() -> LiteLLMLoggingObj:
+    logging_obj: Final = _real_logging_obj(
+        call_type=CallTypes.anthropic_messages.value, litellm_params={"anthropic_messages": True}
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        user="",
+        optional_params={},
+        litellm_params={"anthropic_messages": True},
+        custom_llm_provider="openai",
+    )
+    return logging_obj
+
+
+_MAX_OUTPUT_TOKENS: Final = {"incomplete_details": {"reason": "max_output_tokens"}}
+
+
+def _messages_bridge_stream(
+    usage: Mapping[str, object], terminal: str, response_fields: Mapping[str, object], *, faked: bool
+) -> BaseResponsesAPIStreamingIterator:
+    if faked:
+        return MockResponsesAPIStreamingIterator(
+            response=httpx.Response(200, json=_native_response(usage, terminal, response_fields)),
+            model="gpt-4o-mini",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=_anthropic_messages_logging_obj(),
+            request_data={"input": "hi"},
+            custom_llm_provider="openai",
+        )
+    return _make_iterator(
+        sse_events=_native_stream_ending_with_usage(usage, terminal, response_fields),
+        logging_obj=_anthropic_messages_logging_obj(),
+        config=OpenAIResponsesAPIConfig(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("faked", [False, True], ids=["streamed", "faked_stream"])
+@pytest.mark.parametrize("output_tokens", [None, 6], ids=["null_output", "reported_output"])
+@pytest.mark.parametrize(
+    ("terminal", "response_fields", "finish_reason"),
+    [
+        ("response.completed", {}, "stop"),
+        ("response.incomplete", _MAX_OUTPUT_TOKENS, "length"),
+        ("response.incomplete", {"incomplete_details": {"reason": "content_filter"}}, "content_filter"),
+        ("response.incomplete", {**_MAX_OUTPUT_TOKENS, "truncation": "sometimes"}, "length"),
+    ],
+    ids=["completed", "max_output_tokens", "content_filter", "max_output_tokens_with_an_unknown_truncation"],
+)
+async def test_messages_bridge_stream_logs_its_reply_and_finish_reason_with_or_without_an_output_count(
+    monkeypatch: pytest.MonkeyPatch,
+    output_tokens: int | None,
+    terminal: str,
+    response_fields: Mapping[str, object],
+    finish_reason: str,
+    faked: bool,
+) -> None:
+    recorder: Final = _record_native_stream_spend(monkeypatch)
+    iterator: Final = _messages_bridge_stream(
+        {
+            "input_tokens": 12,
+            "output_tokens": output_tokens,
+            "total_tokens": None if output_tokens is None else 12 + output_tokens,
+        },
+        terminal,
+        response_fields,
+        faked=faked,
+    )
+
+    served: Final = [event async for event in iterator]
+    await _wait_until(lambda: len(recorder.successes) == 1)
+
+    row: Final = recorder.successes[0]
+    assert isinstance(row, Mapping)
+    estimated_output: Final = litellm.token_counter(model="gpt-4o-mini", text="hi", count_response_tokens=True)
+    billed_output: Final = estimated_output if output_tokens is None else output_tokens
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (
+        12,
+        billed_output,
+        12 + billed_output,
+    )
+    assert [(choice["finish_reason"], choice["message"]["content"]) for choice in row["response"]["choices"]] == [
+        (finish_reason, "hi")
+    ]
+    served_response: Final = getattr(served[-1], "response", None)
+    assert isinstance(served_response, ResponsesAPIResponse)
+    served_fields: Final = served_response.model_dump(mode="json")
+    assert {key: served_fields[key] for key in response_fields} == response_fields
+
+
+@pytest.mark.asyncio
+async def test_stream_whose_terminal_response_cannot_be_validated_still_bills_its_filled_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder: Final = _record_native_stream_spend(monkeypatch)
+    iterator: Final = _make_iterator(
+        sse_events=_native_stream_ending_with_usage(
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": None},
+            "response.incomplete",
+            {**_MAX_OUTPUT_TOKENS, "created_at": "yesterday"},
+        ),
+        logging_obj=_anthropic_messages_logging_obj(),
+        config=OpenAIResponsesAPIConfig(),
+    )
+
+    _ = [event async for event in iterator]
+    await _wait_until(lambda: len(recorder.successes) == 1)
+
+    row: Final = recorder.successes[0]
+    assert isinstance(row, Mapping)
+    estimated_output: Final = litellm.token_counter(model="gpt-4o-mini", text="hi", count_response_tokens=True)
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (
+        12,
+        estimated_output,
+        12 + estimated_output,
+    )
+
+
+def _responses_logging_obj() -> LiteLLMLoggingObj:
+    logging_obj: Final = _real_logging_obj()
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        user="",
+        optional_params={},
+        litellm_params={"aresponses": True},
+        custom_llm_provider="openai",
+    )
+    return logging_obj
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iterated", ["async", "sync"])
+async def test_faked_stream_without_an_output_count_bills_what_a_real_stream_of_the_same_reply_bills(
+    monkeypatch: pytest.MonkeyPatch, iterated: str
+) -> None:
+    reply: Final = "The capital of France is Paris."
+    usage: Final = {"input_tokens": 12, "output_tokens": None, "total_tokens": None}
+    recorder: Final = _record_native_stream_spend(monkeypatch)
+    _ = [
+        event
+        async for event in _make_iterator(
+            sse_events=_native_stream_ending_with_usage(usage, reply=reply),
+            logging_obj=_responses_logging_obj(),
+            config=OpenAIResponsesAPIConfig(),
+        )
+    ]
+    await _wait_until(lambda: len(recorder.successes) == 1)
+    faked_stream: Final = MockResponsesAPIStreamingIterator(
+        response=httpx.Response(200, json=_native_response(usage, reply=reply)),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_responses_logging_obj(),
+        custom_llm_provider="openai",
+    )
+
+    if iterated == "sync":
+        tuple(faked_stream)
+    else:
+        [event async for event in faked_stream]
+
+    await _wait_until(lambda: len(recorder.successes) == 2)
+    real_row, faked_row = recorder.successes
+    assert isinstance(real_row, Mapping) and isinstance(faked_row, Mapping)
+    estimated_output: Final = litellm.token_counter(model="gpt-4o-mini", text=reply, count_response_tokens=True)
+    assert [
+        (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["response_cost"])
+        for row in (real_row, faked_row)
+    ] == [(12, estimated_output, 12 + estimated_output, real_row["response_cost"])] * 2
 
 
 class _SyncOnlyRecordingLogger(CustomLogger):
