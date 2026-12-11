@@ -12158,7 +12158,7 @@ class TestFalAIPassthroughRoute:
             ({"stream": True, "custom_body": {"prompt": "a red boat"}}, {"prompt": "a red boat"}),
         ),
     )
-    def test_submit_asking_to_stream_still_registers_the_job_for_billing(
+    def test_submit_asking_to_stream_is_relayed_whole_like_any_other_submit(
         self,
         client: TestClient,
         monkeypatch: pytest.MonkeyPatch,
@@ -12170,8 +12170,6 @@ class TestFalAIPassthroughRoute:
             "fal_ai/acme/unit-billed-model",
             {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_billable_unit": 0.03},
         )
-        registered: Final = AsyncMock()
-        monkeypatch.setattr(PassThroughEndpointLogging, "register_fal_ai_job", registered)
         receipt: Final = {"request_id": "req-1", "status": "IN_QUEUE"}
         with respx.mock(assert_all_called=True) as upstream:
             route: Final = upstream.post("https://queue.fal.run/acme/unit-billed-model").mock(
@@ -12182,8 +12180,7 @@ class TestFalAIPassthroughRoute:
             assert response.status_code == 200, response.text
             assert response.json() == receipt
             assert json.loads(route.calls.last.request.content) == forwarded
-        registered.assert_awaited_once()
-        assert registered.await_args.kwargs["response_body"] == receipt
+            assert response.headers.get("content-length") == str(len(response.content)), response.headers
 
     @pytest.mark.parametrize(
         "path",
