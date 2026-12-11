@@ -249,7 +249,7 @@ async def _managed_counterpart_of_read(
 
 
 def _batch_cost_row_metadata(managed_counterpart_id: str | None) -> Mapping[str, object]:
-    if managed_counterpart_id is None or decode_model_from_file_id(managed_counterpart_id) is None:
+    if _deployment_of_managed_batch(managed_counterpart_id) is None:
         return MappingProxyType({})
     return MappingProxyType({BATCH_COST_SETTLED_UNDER_METADATA_KEY: managed_counterpart_id})
 
@@ -653,8 +653,6 @@ async def create_batch(
                 )
 
                 encode_batch_response_ids(response, model=model_param)
-                if disable_spend_logs:
-                    await keep_batch_create_receipt(response.id, prisma_client)
 
                 verbose_proxy_logger.debug("Created batch using model: %s", model_param)
             else:
@@ -677,6 +675,8 @@ async def create_batch(
                 )
 
         set_hidden_param(response, BATCH_CREATE_HIDDEN_PARAM, True)
+        if disable_spend_logs and decode_model_from_file_id(response.id) is not None:
+            await keep_batch_create_receipt(response.id, prisma_client)
 
         ### CALL HOOKS ### - modify outgoing data
         response = await proxy_logging_obj.post_call_success_hook(

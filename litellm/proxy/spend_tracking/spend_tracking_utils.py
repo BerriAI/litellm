@@ -50,7 +50,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_litellm_metadata_from_kwargs,
     loads_json_object,
 )
-from litellm.litellm_core_utils.file_id_codec import get_original_file_id
+from litellm.litellm_core_utils.file_id_codec import get_original_file_id, is_base64_encoded_unified_file_id
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.internal_call_metadata import (
     BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
@@ -73,6 +73,7 @@ from litellm.proxy._types import (
     SpendLogsPayload,
     SpendLogsRouterMetadata,
 )
+from litellm.proxy.openai_files_endpoints.common_utils import get_batch_id_from_unified_batch_id
 from litellm.proxy.route_llm_request import GENERATE_CONTENT_SPEND_ENDPOINTS, ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust, uses_spend_logs_ledger
 from litellm.proxy.utils import PrismaClient, hash_token, query_raw_within_statement_timeout
@@ -432,11 +433,18 @@ def _cost_row_request_id_suffix(call_type: str, metadata: Mapping[str, object], 
     return ""
 
 
+def _provider_batch_id_of(batch_id: str) -> str:
+    unified_batch_id: Final = is_base64_encoded_unified_file_id(batch_id)
+    if unified_batch_id and "llm_batch_id:" in unified_batch_id:
+        return get_batch_id_from_unified_batch_id(unified_batch_id)
+    return get_original_file_id(batch_id)
+
+
 def _batch_id_its_reads_settle_under(call_type: str, resolved_id: str, metadata: Mapping[str, object]) -> str:
     settled_under: Final = metadata.get(BATCH_COST_SETTLED_UNDER_METADATA_KEY)
     if call_type != CallTypes.aretrieve_batch.value or not isinstance(settled_under, str):
         return resolved_id
-    return settled_under if get_original_file_id(settled_under) == resolved_id else resolved_id
+    return settled_under if _provider_batch_id_of(settled_under) == resolved_id else resolved_id
 
 
 def get_spend_logs_id(

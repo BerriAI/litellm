@@ -4013,7 +4013,12 @@ def _cost_row_id_of_read(harness: RetrieveHarness) -> str | None:
             id="model_encoded_read",
         ),
         pytest.param(
-            (_managed_bedrock_job(),), (), _BEDROCK_JOB_ARN, "bedrock", _BEDROCK_JOB_ARN, id="raw_read_of_a_unified_batch"
+            (_managed_bedrock_job(),),
+            (),
+            _BEDROCK_JOB_ARN,
+            "bedrock",
+            _BEDROCK_JOB_UNIFIED_ID,
+            id="raw_read_of_a_unified_batch",
         ),
         pytest.param((), (), _BEDROCK_JOB_ARN, "bedrock", _BEDROCK_JOB_ARN, id="raw_read_of_an_outside_batch"),
     ),
@@ -4046,23 +4051,23 @@ async def test_retrieve__every_read_of_a_batch_settles_its_cost_under_one_row(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("spend_logs_disabled", "found_create"),
-    ((True, _BEDROCK_JOB_MODEL_ENCODED_ID), (False, None)),
-    ids=("spend_logs_off", "spend_logs_on"),
+    ("routing", "spend_logs_disabled", "found_create"),
+    (
+        ({"input_file_id": "file-plain", "model": "bedrock-batch"}, True, _BEDROCK_JOB_MODEL_ENCODED_ID),
+        (
+            {"input_file_id": encode_file_id_with_model("file-plain", "bedrock-batch", id_type="file")},
+            True,
+            _BEDROCK_JOB_MODEL_ENCODED_ID,
+        ),
+        ({"input_file_id": "file-plain", "model": "bedrock-batch"}, False, None),
+    ),
+    ids=("model_on_create_spend_logs_off", "model_on_upload_spend_logs_off", "spend_logs_on"),
 )
 async def test_create__model_routed_batch_keeps_a_create_record_a_raw_read_finds_while_spend_logs_are_off(
-    harness, spend_logs_disabled: bool, found_create: str | None
+    harness, routing: Mapping[str, str], spend_logs_disabled: bool, found_create: str | None
 ):
     harness.litellm_acreate.return_value = make_batch(id=_BEDROCK_JOB_ARN)
-    set_body(
-        harness,
-        {
-            "input_file_id": "file-plain",
-            "model": "bedrock-batch",
-            "endpoint": "/v1/chat/completions",
-            "completion_window": "24h",
-        },
-    )
+    set_body(harness, {**routing, "endpoint": "/v1/chat/completions", "completion_window": "24h"})
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_spendlogs.create_many = AsyncMock()
     with (
