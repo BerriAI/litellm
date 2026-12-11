@@ -29,6 +29,7 @@ from litellm_enterprise.proxy.hooks.managed_files import (
 from litellm import Router
 from litellm.caching import DualCache
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import get_format_from_file_id
+from litellm.models.managed_files import LiteLLM_ManagedObjectTable
 from litellm.proxy._types import CallTypes, LiteLLM_ManagedFileTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import (
     BATCH_CREATE_HIDDEN_PARAM,
@@ -181,7 +182,17 @@ class _InMemoryManagedFileTable:
 
 
 class _InMemoryManagedObjectTable:
-    async def find_first(self, where: Mapping[str, object]) -> None:
+    def __init__(self, *rows: LiteLLM_ManagedObjectTable) -> None:
+        self.rows: dict[str, LiteLLM_ManagedObjectTable] = {
+            row.unified_object_id: row for row in rows
+        }
+
+    async def find_first(
+        self, where: Mapping[str, object]
+    ) -> LiteLLM_ManagedObjectTable | None:
+        unified_object_id: Final = where.get("unified_object_id")
+        if isinstance(unified_object_id, str):
+            return self.rows.get(unified_object_id)
         return None
 
     async def update_many(
@@ -198,14 +209,36 @@ class _InMemoryManagedObjectTable:
 
 
 class _InMemoryManagedFilesDatabase:
-    def __init__(self, managed_file_table: _InMemoryManagedFileTable) -> None:
+    def __init__(
+        self,
+        managed_file_table: _InMemoryManagedFileTable,
+        managed_object_table: _InMemoryManagedObjectTable | None = None,
+        writer: "_InMemoryManagedFilesDatabase | None" = None,
+    ) -> None:
         self.litellm_managedfiletable: Final = managed_file_table
-        self.litellm_managedobjecttable: Final = _InMemoryManagedObjectTable()
+        self.litellm_managedobjecttable: Final = (
+            managed_object_table
+            if managed_object_table is not None
+            else _InMemoryManagedObjectTable()
+        )
+        self._writer = writer
+
+    @property
+    def writer(self) -> "_InMemoryManagedFilesDatabase":
+        return self._writer if self._writer is not None else self
 
 
 class _InMemoryManagedFilesPrismaClient:
-    def __init__(self, managed_file_table: _InMemoryManagedFileTable) -> None:
-        self.db: Final = _InMemoryManagedFilesDatabase(managed_file_table)
+    def __init__(
+        self,
+        managed_file_table: _InMemoryManagedFileTable,
+        database: _InMemoryManagedFilesDatabase | None = None,
+    ) -> None:
+        self.db: Final = (
+            database
+            if database is not None
+            else _InMemoryManagedFilesDatabase(managed_file_table)
+        )
         self.writer_db: Final = self.db
 
 
@@ -286,6 +319,63 @@ async def _resolve_batch_for_output_listing(
         batch_obj=response,
         unified_id_by_raw_id={},
         user_api_key_dict=UserAPIKeyAuth(user_id="user-123", team_id="team-123"),
+    )
+
+
+# Regression test for BerriAI/litellm#57129
+async def test_can_user_call_unified_file_id_reads_writer_when_reader_lags() -> None:
+    writer_db = _InMemoryManagedFilesDatabase(
+        _InMemoryManagedFileTable(_marked_fallback_file_row())
+    )
+    reader_db = _InMemoryManagedFilesDatabase(
+        _InMemoryManagedFileTable(), writer=writer_db
+    )
+    prisma_client = _InMemoryManagedFilesPrismaClient(
+        _InMemoryManagedFileTable(), database=reader_db
+    )
+    managed_files = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma_client)
+    assert await managed_files.can_user_call_unified_file_id(
+        "unified-output",
+        UserAPIKeyAuth(user_id="user-123", team_id="team-123"),
+    )
+
+
+# Regression test for BerriAI/litellm#57129
+async def test_can_user_call_unified_file_id_still_404s_when_writer_has_no_row() -> None:
+    prisma_client = _InMemoryManagedFilesPrismaClient(_InMemoryManagedFileTable())
+    managed_files = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma_client)
+    with pytest.raises(HTTPException) as excinfo:
+        await managed_files.can_user_call_unified_file_id(
+            "litellm_proxy/file_missing",
+            UserAPIKeyAuth(user_id="user-123", team_id="team-123"),
+        )
+    assert excinfo.value.status_code == 404
+
+
+# Regression test for BerriAI/litellm#57129
+async def test_can_user_call_unified_object_id_reads_writer_when_reader_lags() -> None:
+    row = LiteLLM_ManagedObjectTable(
+        unified_object_id="batch-123",
+        model_object_id="batch-123",
+        file_purpose="batch",
+        file_object=_batch_response_for_output_listing(),
+        created_by="user-123",
+        team_id="team-123",
+    )
+    writer_db = _InMemoryManagedFilesDatabase(
+        _InMemoryManagedFileTable(),
+        managed_object_table=_InMemoryManagedObjectTable(row),
+    )
+    reader_db = _InMemoryManagedFilesDatabase(
+        _InMemoryManagedFileTable(), writer=writer_db
+    )
+    prisma_client = _InMemoryManagedFilesPrismaClient(
+        _InMemoryManagedFileTable(), database=reader_db
+    )
+    managed_files = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma_client)
+    assert await managed_files.can_user_call_unified_object_id(
+        "batch-123",
+        UserAPIKeyAuth(user_id="user-123", team_id="team-123"),
     )
 
 
