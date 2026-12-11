@@ -1,5 +1,5 @@
 import math
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, cast
 
@@ -175,16 +175,22 @@ _CHAT_MODES: Final = frozenset({"chat"})
 
 
 def rank_chat_models_from_llm_provider(custom_llm_provider: str) -> tuple[RankedModel, ...]:
-    return rank_models_from_llm_provider(custom_llm_provider, _CHAT_MODES)
+    return _rank_models(custom_llm_provider, _CHAT_MODES, _token_price)
 
 
 def rank_models_from_llm_provider(custom_llm_provider: str, modes: frozenset[str]) -> tuple[RankedModel, ...]:
+    return _rank_models(custom_llm_provider, modes, _listed_price)
+
+
+def _rank_models(
+    custom_llm_provider: str, modes: frozenset[str], price: Callable[["ModelInfo"], float]
+) -> tuple[RankedModel, ...]:
     from litellm.utils import bundled_provider_models
 
     known_models: Final = bundled_provider_models(custom_llm_provider)
     ranked_models: Final = (
         RankedModel(model=model, route_rank=route_rank, cost=cost, is_past_deprecation_date=is_past_deprecation_date)
-        for model, cost, is_past_deprecation_date in _row_costs(known_models, custom_llm_provider, modes)
+        for model, cost, is_past_deprecation_date in _row_costs(known_models, custom_llm_provider, modes, price)
         if (route_rank := _route_rank(model, custom_llm_provider)) is not None
     )
     return tuple(sorted(ranked_models, key=lambda ranked_model: (ranked_model.route_rank, ranked_model.cost)))
@@ -210,7 +216,7 @@ def is_cost_map_model_past_deprecation_date(cost_map_key: str) -> bool:
 
 
 def _row_costs(
-    models: Iterable[str], custom_llm_provider: str, modes: frozenset[str]
+    models: Iterable[str], custom_llm_provider: str, modes: frozenset[str], price: Callable[["ModelInfo"], float]
 ) -> Iterator[tuple[str, float, bool]]:
     for model in models:
         try:
@@ -219,7 +225,7 @@ def _row_costs(
             continue
         if model_info.get("mode") not in modes:
             continue
-        yield (model, _row_price(model_info), is_cost_map_model_past_deprecation_date(model_info["key"]))
+        yield (model, price(model_info), is_cost_map_model_past_deprecation_date(model_info["key"]))
 
 
 _TOKEN_PRICE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
@@ -231,21 +237,38 @@ _UNIT_PRICE_FIELDS: Final = (
     "input_cost_per_image",
     "ocr_cost_per_page",
 )
+_PRICE_FIELDS: Final = (*_TOKEN_PRICE_FIELDS, *_UNIT_PRICE_FIELDS, "tiered_pricing")
+
+
+class _CostMapTier(TypedDict):
+    input_cost_per_token: NotRequired[ReadOnly[float]]
+    output_cost_per_token: NotRequired[ReadOnly[float]]
+
+
+class _CostMapTiers(TypedDict):
+    tiered_pricing: NotRequired[ReadOnly[tuple[_CostMapTier, ...]]]
+
+
 _COST_MAP_ROW: Final = TypeAdapter(Mapping[str, object])
+_COST_MAP_TIERS: Final = TypeAdapter(_CostMapTiers)
+_UNTIERED: Final[_CostMapTier] = {}
 
 
-def _row_price(model_info: "ModelInfo") -> float:
-    token_price: Final = sum(model_info.get(field) or 0.0 for field in _TOKEN_PRICE_FIELDS)
-    unit_price: Final = sum(model_info.get(field) or 0.0 for field in _UNIT_PRICE_FIELDS)
-    listed_price: Final = token_price or unit_price
-    return listed_price if listed_price or _cost_map_row_lists_a_price(model_info["key"]) else math.inf
+def _token_price(model_info: "ModelInfo") -> float:
+    return sum(model_info.get(field) or 0.0 for field in _TOKEN_PRICE_FIELDS)
 
 
-def _cost_map_row_lists_a_price(cost_map_key: str) -> bool:
-    row: Final = _COST_MAP_ROW.validate_python(
-        litellm.model_cost.get(cost_map_key) or {}  # pyright: ignore[reportUnknownMemberType]  # untyped cost map JSON
+def _listed_price(model_info: "ModelInfo") -> float:
+    cost_map_row: Final = _COST_MAP_ROW.validate_python(
+        litellm.model_cost.get(model_info["key"]) or {}  # pyright: ignore[reportUnknownMemberType]  # untyped cost map JSON
     )
-    return any(field in row for field in (*_TOKEN_PRICE_FIELDS, *_UNIT_PRICE_FIELDS))
+    first_tier: Final = next(iter(_COST_MAP_TIERS.validate_python(cost_map_row).get("tiered_pricing", ())), _UNTIERED)
+    price: Final = (
+        _token_price(model_info)
+        or sum(model_info.get(field) or 0.0 for field in _UNIT_PRICE_FIELDS)
+        or sum(first_tier.get(field) or 0.0 for field in _TOKEN_PRICE_FIELDS)
+    )
+    return price if price or any(field in cost_map_row for field in _PRICE_FIELDS) else math.inf
 
 
 def _route_rank(model: str, custom_llm_provider: str) -> int | None:

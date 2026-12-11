@@ -2536,6 +2536,40 @@ async def test_wildcard_without_its_own_mode_keeps_the_chat_probe_when_a_sibling
     assert not embeddings_route.called
 
 
+def _answers_only_the_tier_priced_model(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["model"] == "gpt-fixture-tiered":
+        return httpx.Response(200, json=dict(CHAT_COMPLETION_BODY))
+    return _model_not_found(request)
+
+
+@pytest.mark.asyncio
+async def test_chat_wildcard_health_check_reaches_a_tier_priced_model_when_cheaper_flat_priced_ones_are_denied(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    denied_rows: Final = {f"openai/gpt-fixture-denied-{index}": ("chat", 1e-12) for index in range(5)}
+    _register_catalog(monkeypatch, "openai", denied_rows)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/gpt-fixture-tiered",
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "tiered_pricing": [{"input_cost_per_token": 1e-9, "output_cost_per_token": 1e-9, "range": [0, 1000]}],
+        },
+    )
+    monkeypatch.setitem(litellm.models_by_provider, "openai", (*denied_rows, "openai/gpt-fixture-tiered"))
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).mock(side_effect=_answers_only_the_tier_priced_model)
+    litellm_params: Final[dict[str, object]] = {"model": "openai/*", "api_key": "fake-key"}
+
+    response: Final = await ahealth_check(
+        update_litellm_params_for_health_check({}, dict(litellm_params)),
+        mode=resolve_health_check_mode({}, litellm_params),
+    )
+
+    assert response == {}
+    assert _sent_models(chat_route) == ["gpt-fixture-tiered"]
+
+
 @pytest.mark.asyncio
 async def test_wildcard_health_check_with_no_cost_map_model_of_its_mode_or_chat_names_both_in_the_error(
     monkeypatch: pytest.MonkeyPatch,

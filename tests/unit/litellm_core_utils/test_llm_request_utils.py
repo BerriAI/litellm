@@ -11,6 +11,7 @@ from litellm.litellm_core_utils.llm_request_utils import (
     flatten_form_field_values,
     pick_cheapest_chat_models_from_llm_provider,
     rank_chat_models_from_llm_provider,
+    rank_models_from_llm_provider,
     serialize_multipart_form_fields,
 )
 
@@ -230,24 +231,36 @@ def test_pick_cheapest_chat_models_keeps_the_provider_listing_order_for_equal_pr
     assert pick_cheapest_chat_models_from_llm_provider(PICKER_PROVIDER, n=2) == list(listed_order)
 
 
-def test_pick_cheapest_chat_models_ranks_a_listed_zero_price_first_and_unpriced_rows_last(
+def test_rank_models_ranks_a_listed_zero_price_first_tiered_rows_by_their_first_tier_and_unpriced_rows_last(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rows: Final = {
-        "deepseek/fake-unpriced-chat": {},
-        "deepseek/fake-zero-priced-chat": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
-        "deepseek/fake-token-priced-chat": {"input_cost_per_token": 1e-2, "output_cost_per_token": 1e-2},
-        "deepseek/fake-query-priced-chat": {"input_cost_per_query": 1e-3},
+        "deepseek/fake-unpriced-embed": {},
+        "deepseek/fake-zero-priced-embed": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+        "deepseek/fake-token-priced-embed": {"input_cost_per_token": 1e-2, "output_cost_per_token": 1e-2},
+        "deepseek/fake-query-priced-embed": {"input_cost_per_query": 1e-3},
+        "deepseek/fake-tier-priced-embed": {
+            "tiered_pricing": [
+                {"input_cost_per_token": 1e-4, "output_cost_per_token": 1e-4, "range": [0, 1000]},
+                {"input_cost_per_token": 1.0, "output_cost_per_token": 1.0, "range": [1000, 2000]},
+            ]
+        },
     }
     for name, row in rows.items():
-        monkeypatch.setitem(litellm.model_cost, name, {**row, "mode": "chat", "litellm_provider": PICKER_PROVIDER})
+        monkeypatch.setitem(
+            litellm.model_cost, name, {**row, "mode": "embedding", "litellm_provider": PICKER_PROVIDER}
+        )
     monkeypatch.setitem(litellm.models_by_provider, PICKER_PROVIDER, tuple(rows))
 
-    assert pick_cheapest_chat_models_from_llm_provider(PICKER_PROVIDER, n=4) == [
-        "deepseek/fake-zero-priced-chat",
-        "deepseek/fake-query-priced-chat",
-        "deepseek/fake-token-priced-chat",
-        "deepseek/fake-unpriced-chat",
+    assert [
+        ranked_model.model
+        for ranked_model in rank_models_from_llm_provider(PICKER_PROVIDER, frozenset({"embedding"}))
+    ] == [
+        "deepseek/fake-zero-priced-embed",
+        "deepseek/fake-tier-priced-embed",
+        "deepseek/fake-query-priced-embed",
+        "deepseek/fake-token-priced-embed",
+        "deepseek/fake-unpriced-embed",
     ]
 
 
