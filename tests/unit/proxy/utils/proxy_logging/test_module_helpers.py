@@ -67,19 +67,23 @@ def test_print_verbose_handles_unprintable_object_raises(monkeypatch):
 
 def test_get_email_logger_class_priority_matrix(monkeypatch):
     """Truth table for ``_get_email_logger_class`` priority: SendGrid >
-    Resend > SMTP > Base."""
+    Resend > SMTP > SES > Base."""
     sg = object()
     rs = object()
     smtp = object()
+    ses = object()
     base = object()
     monkeypatch.setattr(utils_mod, "BaseEmailLogger", base)
     monkeypatch.setattr(utils_mod, "SendGridEmailLogger", sg)
     monkeypatch.setattr(utils_mod, "ResendEmailLogger", rs)
     monkeypatch.setattr(utils_mod, "SMTPEmailLogger", smtp)
-    for k in ("SENDGRID_API_KEY", "RESEND_API_KEY", "SMTP_HOST"):
+    monkeypatch.setattr(utils_mod, "SESEmailLogger", ses)
+    for k in ("SENDGRID_API_KEY", "RESEND_API_KEY", "SMTP_HOST", "AWS_SES_SENDER_EMAIL"):
         monkeypatch.delenv(k, raising=False)
 
     fallback = _get_email_logger_class() is base
+    monkeypatch.setenv("AWS_SES_SENDER_EMAIL", "ses@example.com")
+    ses_choice = _get_email_logger_class() is ses
     monkeypatch.setenv("SMTP_HOST", "smtp.example")
     smtp_choice = _get_email_logger_class() is smtp
     monkeypatch.setenv("RESEND_API_KEY", "rs-x")
@@ -88,13 +92,15 @@ def test_get_email_logger_class_priority_matrix(monkeypatch):
     sendgrid_choice = _get_email_logger_class() is sg
     snapshot = {
         "fallback_to_base": fallback,
-        "smtp_when_smtp_only": smtp_choice,
+        "ses_when_ses_only": ses_choice,
+        "smtp_beats_ses": smtp_choice,
         "resend_beats_smtp": resend_choice,
         "sendgrid_wins": sendgrid_choice,
     }
     assert snapshot == {
         "fallback_to_base": True,
-        "smtp_when_smtp_only": True,
+        "ses_when_ses_only": True,
+        "smtp_beats_ses": True,
         "resend_beats_smtp": True,
         "sendgrid_wins": True,
     }
@@ -102,6 +108,7 @@ def test_get_email_logger_class_priority_matrix(monkeypatch):
 
 def test_get_email_logger_class_error_when_no_enterprise_module(monkeypatch):
     monkeypatch.setattr(utils_mod, "BaseEmailLogger", None)
+    monkeypatch.setattr(utils_mod, "SESEmailLogger", None)
     # Returns ``None`` rather than raising; this is the documented failure
     # mode when the optional enterprise package is missing.
     assert _get_email_logger_class() is None
