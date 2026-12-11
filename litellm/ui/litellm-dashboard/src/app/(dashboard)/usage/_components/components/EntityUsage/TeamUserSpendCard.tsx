@@ -82,16 +82,13 @@ const columns: ColumnDef<TeamUserSpendRow>[] = [
 const TeamUserSpendCard: React.FC<TeamUserSpendCardProps> = ({ accessToken, startTime, endTime, teamIds }) => {
   const { t } = useTranslation();
   const hasTeams = teamIds.length > 0;
-  const spendByUserQuery = {
+  const { data, isLoading, error } = useQuery({
     queryKey: ["teamSpendByUser", startTime?.toISOString(), endTime?.toISOString(), teamIds],
     queryFn: () =>
       accessToken && startTime && endTime ? teamSpendByUserCall(accessToken, startTime, endTime, teamIds) : null,
     enabled: Boolean(accessToken && startTime && endTime) && hasTeams,
-    retry: false,
-  };
-  const { data, isLoading, isFetching, error, refetch } = useQuery(spendByUserQuery);
+  });
   const rows = useMemo(() => sortBySpendDesc(data?.results ?? []), [data]);
-  const isRefetchingFailedRead = isFetching && error !== null && rows.length === 0;
 
   return (
     <Panel
@@ -114,10 +111,9 @@ const TeamUserSpendCard: React.FC<TeamUserSpendCardProps> = ({ accessToken, star
         columns={columns}
         data={rows}
         getRowId={teamUserSpendRowId}
-        isLoading={isLoading || isRefetchingFailedRead}
+        isLoading={isLoading}
         isError={error !== null}
         errorMessage={error instanceof Error ? error.message : t("usage.teamUserSpend.loadFailed")}
-        onRetry={() => void refetch({ cancelRefetch: false })}
         maxBodyHeight={320}
         noDataMessage={
           teamIds.length === 0 ? t("usage.teamUserSpend.selectTeam") : t("usage.teamUserSpend.noUserSpend")

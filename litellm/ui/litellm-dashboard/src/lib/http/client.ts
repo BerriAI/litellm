@@ -35,13 +35,15 @@ export class ApiError extends Error {
   readonly body: unknown;
   /** The server's `Retry-After` delay, when it sent one. */
   readonly retryAfterMs: number | null;
+  readonly dbReadTimedOut: boolean;
 
-  constructor(message: string, status: number, body: unknown, retryAfterMs: number | null = null) {
+  constructor(message: string, status: number, body: unknown, headers?: Headers) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.body = body;
-    this.retryAfterMs = retryAfterMs;
+    this.retryAfterMs = retryAfterMs(headers);
+    this.dbReadTimedOut = headers?.has("x-litellm-db-read-timeout") ?? false;
   }
 }
 
@@ -189,7 +191,7 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
         message = raw || `HTTP ${response.status}`;
       }
       onError?.(message);
-      throw new ApiError(message, response.status, errorBody, retryAfterMs(response.headers));
+      throw new ApiError(message, response.status, errorBody, response.headers);
     }
 
     return response;

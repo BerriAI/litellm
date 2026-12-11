@@ -1,7 +1,7 @@
 import createFetchClient, { type Middleware } from "openapi-fetch";
 import createQueryClient from "openapi-react-query";
 import type { paths } from "./schema";
-import { ApiError, deriveErrorMessage, retryAfterMs } from "./client";
+import { ApiError, deriveErrorMessage } from "./client";
 import { getAuthHeaderName, getAuthToken, getRequestBaseUrl, reportError } from "./runtime";
 import { resolveRequestUrl } from "./resolveApiBase";
 
@@ -56,7 +56,7 @@ const jsonMiddleware = (report: (message: string) => void): Middleware => ({
       message = raw || `HTTP ${response.status}`;
     }
     report(message);
-    throw new ApiError(message, response.status, body, retryAfterMs(response.headers));
+    throw new ApiError(message, response.status, body, response.headers);
   },
 });
 
