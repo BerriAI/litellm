@@ -2,6 +2,7 @@
 SQS is offered each one once and stripped, a second callback keeps every image, and delivery resumes
 once the queue is back."""
 
+import json
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +11,7 @@ from typing import Final
 
 import pytest
 from _sqs_strip_support import ACCEPTED, ORDERS, SURFACES, Rig, attachments, image_request, sqs_rig
-from integration._support.client import eventually
+from integration._support.client import JsonValue, eventually
 
 pytestmark: Final = pytest.mark.timeout(420)
 
@@ -52,6 +53,13 @@ def _relays(rig: Rig, markers: tuple[str, ...]) -> list[int]:
     return [len(rig.handed(marker)) for marker in markers]
 
 
+def _held_since(rig: Rig, settled: int, markers: tuple[str, ...]) -> list[dict[str, JsonValue]]:
+    """Burst payloads the probe's workers still hold, read only at relays made after SQS was offered every one."""
+    assert rig.send("chat", image_request("chat", ACCEPTED)).status_code == 200
+    held: Final = chain.from_iterable(relay["held"] for relay in rig.relays()[settled:])
+    return [payload for payload in held if any(map(json.dumps(payload).__contains__, markers))]
+
+
 def test_sqs_outage_burst_keeps_every_image_for_the_other_callback(rig: Rig) -> None:
     rig.outage.down.set()
     try:
@@ -70,6 +78,6 @@ def test_sqs_outage_burst_keeps_every_image_for_the_other_callback(rig: Rig) -> 
     assert [attachments(rig.handed(marker)[0]["current"]) for marker in every] == [1] * len(every)
     assert _offers(rig, refused) == [1] * len(refused)
 
-    held: Final = list(chain.from_iterable(rig.held(marker) for marker in every))
-    assert len(held) >= len(every)
+    settled: Final = len(rig.relays())
+    held: Final = eventually(lambda: _held_since(rig, settled, every), bool, seconds=120)
     assert [attachments(payload) for payload in held] == [1] * len(held)
