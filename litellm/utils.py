@@ -55,6 +55,7 @@ import litellm
 
 # audio_utils.utils is lazy-loaded - only imported when needed for transcription calls
 import litellm.litellm_core_utils.json_validation_rule
+from litellm._lazy_exports import is_loaded_instance
 from litellm._internal_context import is_internal_call, is_resent_failure
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
@@ -1437,9 +1438,10 @@ def _replayed_when_run_unstreamed(result: object, runs_unstreamed: bool) -> obje
 
 def _is_converted_stream_result(result: object) -> bool:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-    from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 
-    return isinstance(result, (CustomStreamWrapper, BaseResponsesAPIStreamingIterator))
+    return isinstance(result, CustomStreamWrapper) or is_loaded_instance(
+        result, "litellm.responses.streaming_iterator", "BaseResponsesAPIStreamingIterator"
+    )
 
 
 async def _run_success_deployment_hook_on_converted_chat_stream(

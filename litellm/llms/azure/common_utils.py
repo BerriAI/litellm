@@ -24,6 +24,7 @@ from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_MAX_RETRIES
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_str_mapping, str_param
 from litellm.litellm_core_utils.single_flight import SingleFlight, single_flight_lru_cache
+from litellm.llms.azure.entra_params import has_explicit_azure_entra_credentials as has_explicit_azure_entra_credentials
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError, normalize_keepalive_timeout
 from litellm.llms.openai.common_utils import BaseOpenAILLM, OpenAIAsyncHTTPClient, OpenAIHTTPClient
@@ -343,13 +344,6 @@ def uses_azure_entra_id_auth(
             and _param_or_env_set(litellm_params, environ, "azure_password", "AZURE_PASSWORD")
         )
         or token_refresh_enabled
-    )
-
-
-def has_explicit_azure_entra_credentials(params: SupportsGet | None) -> bool:
-    return params is not None and (
-        bool(str_param(params, "azure_ad_token"))
-        or all(str_param(params, field) for field in ("tenant_id", "client_id", "client_secret"))
     )
 
 

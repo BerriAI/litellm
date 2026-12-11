@@ -363,7 +363,7 @@ PROVIDER_ATTRIBUTES: dict[str, tuple[str, str, str]] = {'AI21ChatConfig': ('attr
                              'GoogleBatchEmbeddings'),
  'groq_chat_completions': ('instance', 'litellm.llms.groq.chat.handler', 'GroqChatCompletion'),
  'has_explicit_azure_entra_credentials': ('attr',
-                                          'litellm.llms.azure.common_utils',
+                                          'litellm.llms.azure.entra_params',
                                           'has_explicit_azure_entra_credentials'),
  'heroku_transformation': ('instance', 'litellm.llms.heroku.chat.transformation', 'HerokuChatConfig'),
  'hook_subscribers': ('attr', 'litellm.integrations.custom_logger_v2.legacy', 'hook_subscribers'),

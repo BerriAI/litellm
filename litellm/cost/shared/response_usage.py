@@ -7,6 +7,7 @@ from typing_extensions import TypedDict, assert_never
 
 import litellm
 from litellm import verbose_logger
+from litellm._lazy_exports import is_loaded_instance
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE as _ATTRIBUTE_VALUE
 from litellm.cost.shared.constants import SupportsGet as _SupportsGet
 from litellm.cost.shared.constants import SupportsGetWithDefault as _SupportsGetWithDefault
@@ -158,8 +159,9 @@ def get_usage_object(
         else getattr(completion_response, "get", _no_usage)("usage")
     )
 
-    if isinstance(completion_response, (DecisionsResponse, OpenAIDecisionResponse)):
-        return None if completion_response.usage is None else decisions_usage(completion_response.usage)
+    if _is_decisions_response(completion_response):
+        decision_usage: Final = getattr(completion_response, "usage", None)
+        return None if decision_usage is None else decisions_usage(decision_usage)
     if isinstance(completion_response, ExtractionResponse):
         return extraction_usage(completion_response.usage)
     if isinstance(completion_response, HttpxBinaryResponseContent):
@@ -227,6 +229,12 @@ def _decisions_prompt_tokens_details(usage: DecisionsUsage | OpenAIDecisionUsage
             )
         case _:
             assert_never(usage)
+
+
+def _is_decisions_response(response: object) -> bool:
+    return is_loaded_instance(response, "litellm.types.decisions", "DecisionsResponse") or is_loaded_instance(
+        response, "litellm.types.decisions", "OpenAIDecisionResponse"
+    )
 
 
 def decisions_usage(usage: DecisionsUsage | OpenAIDecisionUsage) -> Usage:
@@ -352,9 +360,9 @@ def infer_call_type(call_type: CallTypesLiteral | None, completion_response: obj
         return "image_generation"
     elif isinstance(completion_response, TextCompletionResponse):
         return "text_completion"
-    elif isinstance(completion_response, LiteLLMSendMessageResponse):
+    elif is_loaded_instance(completion_response, "litellm.types.agents", "LiteLLMSendMessageResponse"):
         return "send_message"
-    elif isinstance(completion_response, (DecisionsResponse, OpenAIDecisionResponse)):
+    elif _is_decisions_response(completion_response):
         return "adecisions"
     elif isinstance(completion_response, ExtractionResponse):
         return "aextraction"

@@ -8,8 +8,10 @@ of its body, signature annotations that mention one become strings, and a module
 
 import ast
 import importlib
+import importlib.util
 import marshal
 import os
+import symtable
 import sys
 from collections.abc import Callable
 from importlib.abc import MetaPathFinder
@@ -18,7 +20,7 @@ from types import CodeType
 from typing import Final
 
 _PREFIXES: Final = ("litellm",)
-_EAGER_DECORATOR_MARKERS: Final = ("validat", "serializer", "router.", "app.", "tool", "typer", "overload", "dataclass")
+_EAGER_DECORATOR_MARKERS: Final = ("validat", "serializer", "router.", "app.", "tool", "typer", "dataclass")
 _BIND: Final = "__lazy_bind__"
 _FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
@@ -31,20 +33,26 @@ def _absolute(module: str | None, level: int, package: str) -> str:
     return f"{base}.{module}" if module else base
 
 
+_SCOPES: Final = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
+def _module_scope_nodes(node: ast.AST):
+    for child in ast.iter_child_nodes(node):
+        yield child
+        if not isinstance(child, _SCOPES):
+            yield from _module_scope_nodes(child)
+
+
 def _bound_names(
     tree: ast.Module, top_level_imports: frozenset[int], origin: dict[str, tuple[str, str | None]], package: str
 ) -> set[str]:
-    """Names bound to something other than what the candidate imports bind them to, so a deferred name is never shadowed."""
-    bound: set[str] = set()
-    for node in ast.walk(tree):
+    """Names the module scope binds to something other than what the candidate imports bind them to."""
+    bound: set[str] = {name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names}
+    for node in _module_scope_nodes(tree):
         if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
             bound.add(node.id)
-        elif isinstance(node, ast.arg):
-            bound.add(node.arg)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name != "__getattr__":
             bound.add(node.name)
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            bound.update(node.names)
         elif isinstance(node, ast.ExceptHandler) and node.name:
             bound.add(node.name)
         elif isinstance(node, ast.Import) and id(node) not in top_level_imports:
@@ -57,6 +65,16 @@ def _bound_names(
         elif isinstance(node, ast.MatchMapping) and node.rest:
             bound.add(node.rest)
     return bound
+
+
+def _global_reads(table: symtable.SymbolTable, found: dict[tuple[str, int], set[str]]) -> set[str]:
+    """Maps each function to the names it or a scope nested in it looks up in the module namespace."""
+    reads: Final = {s.get_name() for s in table.get_symbols() if s.is_global() and s.is_referenced()}
+    for child in table.get_children():
+        reads.update(_global_reads(child, found))
+    if table.get_type() == "function":
+        found.setdefault((table.get_name(), table.get_lineno()), set()).update(reads)
+    return reads
 
 
 def _reads_annotations_at_import(function: _FunctionNode) -> bool:
@@ -189,7 +207,7 @@ def _materialize_star_sources(tree: ast.Module, package: str) -> None:
     ast.fix_missing_locations(tree)
 
 
-def transform(tree: ast.Module, package: str) -> ast.Module:
+def transform(tree: ast.Module, package: str, source: str | None = None) -> ast.Module:
     _materialize_star_sources(tree, package)
     has_getattr: Final = any(
         (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "__getattr__")
@@ -227,10 +245,14 @@ def transform(tree: ast.Module, package: str) -> ast.Module:
     for node in imports:
         node.names = [a for a in node.names if (a.asname or a.name) not in deferred]
     tree.body = [n for n in tree.body if not (isinstance(n, (ast.ImportFrom, ast.Import)) and not n.names)]
-    deferrer: Final = _Deferrer(deferred, origin)
+    global_reads: dict[tuple[str, int], set[str]] = {}
+    if source is not None:
+        _global_reads(symtable.symtable(source, "<lazy>", "exec"), global_reads)
     for function in _top_level_functions(tree.body):
         if not _reads_annotations_at_import(function):
             _stringify_annotations(function, deferred)
+        looked_up = global_reads.get((function.name, function.lineno))
+        deferrer = _Deferrer(deferred if looked_up is None else deferred & looked_up, origin)
         function.body = deferrer.block(function.body, frozenset())
     table: Final = {name: origin[name] for name in sorted(deferred)}
     children: Final = sorted(
@@ -326,7 +348,8 @@ class _LazyFromLoader(SourceFileLoader):
         except (OSError, ValueError, EOFError, TypeError):
             pass
         package: Final = fullname if self.is_package(fullname) else fullname.rpartition(".")[0]
-        tree: Final = transform(ast.parse(self.get_data(source_path), source_path), package)
+        source: Final = self.get_data(source_path)
+        tree: Final = transform(ast.parse(source, source_path), package, importlib.util.decode_source(source))
         code = compile(tree, source_path, "exec", dont_inherit=True, optimize=-1)
         try:
             os.makedirs(os.path.dirname(cache_path), exist_ok=True)

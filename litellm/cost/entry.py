@@ -9,6 +9,7 @@ from httpx import Response
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import assert_never
 
+from litellm._lazy_exports import is_loaded_instance
 from litellm.cost.chat.providers.anthropic_refusal import (
     is_unbilled_anthropic_refusal,
 )
@@ -396,7 +397,10 @@ def completion_cost(
 
     response_api_base: Final = _response_api_base(completion_response)
     call_type = infer_call_type(call_type, completion_response) or "completion"
-    if isinstance(completion_response, DecisionsResponse) and completion_response.usage is None:
+    if (
+        is_loaded_instance(completion_response, "litellm.types.decisions", "DecisionsResponse")
+        and getattr(completion_response, "usage", None) is None
+    ):
         raise ValueError("Cannot calculate Decisions cost: provider did not report usage")
     routed_provider: Final = custom_llm_provider
     if pricing_provider is not None:
