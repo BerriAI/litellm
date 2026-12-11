@@ -52,6 +52,12 @@ class BudgetPolicy:
         return context
 
 
+class KeepWildcards:
+    async def run(self, context: RoutingContext) -> RoutingContext:
+        context.candidate_models = [m for m in context.candidate_models if "*" in m]
+        return context
+
+
 class BlockEverything:
     async def run(self, context: RoutingContext) -> RoutingContext:
         context.candidate_models = []
@@ -137,6 +143,29 @@ async def test_routing_plugin_narrowing_to_zero_candidates_raises():
             model="smart-router",
             messages=[{"role": "user", "content": "hi"}],
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"model_group_alias": {"gpt-5.4-mini": "openai/*"}},
+        {"routing_groups": [{"group_name": "gpt-5.4-mini", "models": ["openai/*"], "routing_strategy": "simple-shuffle"}]},
+    ],
+)
+async def test_a_plugin_keeping_a_wildcards_configured_model_serves_it_filled(routing):
+    router = Router(
+        model_list=[
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*", "mock_response": "wildcard"}},
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/gpt-5.4-nano", "mock_response": "plain"}},
+        ],
+        plugins=[KeepWildcards()],
+        **routing,
+    )
+
+    response = await router.acompletion(model="gpt-5.4-mini", messages=[{"role": "user", "content": "hi"}])
+
+    assert (response.choices[0].message.content, response.model) == ("wildcard", "gpt-5.4-mini")
 
 
 def test_sync_get_available_deployment_rejects_configured_plugins():
