@@ -691,7 +691,7 @@ def _function_response_part(part: VertexPartType, *, include_file_inspection: bo
 
 def convert_to_gemini_tool_call_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
-    last_message_with_tool_calls: dict | None,
+    last_message_with_tool_calls: dict[str, object] | None,
     forward_function_call_id: bool = False,
     supports_multimodal_function_responses: bool = True,
     *,
@@ -768,8 +768,11 @@ def convert_to_gemini_tool_call_result(
                     media_parts.append(media_part)
     # Recover name from last message with tool calls
     msg_tool_call_id: Final = message.get("tool_call_id", None)
+    prior_tool_calls: Final = cast(  # cast-ok: an assistant message's tool_calls is a list of tool call dicts
+        "Sequence[Mapping[str, object]]", (last_message_with_tool_calls or {}).get("tool_calls") or ()
+    )
     called_tool_name: Final = (
-        _called_tool_name(msg_tool_call_id, last_message_with_tool_calls.get("tool_calls") or ())
+        _called_tool_name(msg_tool_call_id, prior_tool_calls)
         if last_message_with_tool_calls and isinstance(msg_tool_call_id, str) and msg_tool_call_id
         else None
     )
