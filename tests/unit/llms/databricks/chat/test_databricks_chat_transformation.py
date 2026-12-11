@@ -3355,7 +3355,7 @@ def test_completion_forwards_logprobs_and_returns_the_reported_log_probabilities
         model="databricks/databricks-meta-llama-3-3-70b-instruct",
         messages=[{"role": "user", "content": "Say hi"}],
         api_base="https://example.databricks.test/serving-endpoints",
-        api_key="fake-databricks-api-key",
+        api_key="<DATABRICKS_API_KEY>",
         num_retries=0,
         logprobs=True,
         top_logprobs=2,
@@ -3366,18 +3366,59 @@ def test_completion_forwards_logprobs_and_returns_the_reported_log_probabilities
     assert response.choices[0].logprobs.model_dump(exclude_none=True) == reported_logprobs
 
 
-def test_claude_on_databricks_still_rejects_logprobs(respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("databricks-claude-sonnet-4-5", id="listed-without-the-logprobs-flag"),
+        pytest.param("my-claude-serving-endpoint", id="unlisted-claude-endpoint"),
+    ],
+)
+def test_models_that_do_not_report_log_probabilities_still_reject_logprobs(
+    respx_mock: respx.MockRouter, model: str
+) -> None:
     upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions")
 
     with pytest.raises(litellm.UnsupportedParamsError, match="logprobs"):
         litellm.completion(
-            model="databricks/databricks-claude-sonnet-4-5",
+            model=f"databricks/{model}",
             messages=[{"role": "user", "content": "Say hi"}],
             api_base="https://example.databricks.test/serving-endpoints",
-            api_key="fake-databricks-api-key",
+            api_key="<DATABRICKS_API_KEY>",
             num_retries=0,
             logprobs=True,
             top_logprobs=2,
         )
 
     assert upstream.call_count == 0
+
+
+def test_custom_serving_endpoint_missing_from_the_cost_map_forwards_logprobs(respx_mock: respx.MockRouter) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "my-fine-tuned-endpoint",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    litellm.completion(
+        model="databricks/my-fine-tuned-endpoint",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="<DATABRICKS_API_KEY>",
+        num_retries=0,
+        logprobs=True,
+        top_logprobs=2,
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert {key: request_body.get(key) for key in ("logprobs", "top_logprobs")} == {
+        "logprobs": True,
+        "top_logprobs": 2,
+    }

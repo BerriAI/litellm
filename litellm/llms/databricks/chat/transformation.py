@@ -11,10 +11,11 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
+import litellm
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     handle_invalid_parallel_tool_calls,
@@ -79,6 +80,12 @@ _RESPONSE_FORMAT_ADAPTER: (  # mutable-ok: mirrors the dict return contract of g
     Final[TypeAdapter[dict[str, object] | None]]
 ) = TypeAdapter(dict[str, object] | None)
 _TOOLS_ADAPTER: Final = TypeAdapter(list[object])
+
+
+def _serves_logprobs(model: str) -> bool:
+    catalog: Final = cast(Mapping[str, object], litellm.model_cost)  # cast-ok: validating the map per call is slow
+    row: Final = as_str_mapping(catalog.get(f"databricks/{model.removeprefix('databricks/')}"))
+    return "claude" not in model if row is None else row.get("supports_logprobs") is True
 
 
 def _is_bare_assistant_message(message_dict: Mapping[str, object]) -> bool:
@@ -503,7 +510,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             "reasoning_effort",
             "thinking",
             "service_tier",
-            *(() if model is not None and "claude" in model else ("logprobs", "top_logprobs")),
+            *(("logprobs", "top_logprobs") if model is None or _serves_logprobs(model) else ()),
         ]
 
     @staticmethod

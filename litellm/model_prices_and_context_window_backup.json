@@ -26027,7 +26027,8 @@
         "output_cost_per_token": 5.0001e-07,
         "output_cost_per_token_priority": 8.75e-07,
         "output_dbu_cost_per_token": 7.143e-06,
-        "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
+        "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
+        "supports_logprobs": true
     },
     "databricks/databricks-glm-5-2": {
         "cache_creation_input_token_cost": 1.4e-06,
@@ -26586,7 +26587,8 @@
         "output_cost_per_token": 5.9997e-07,
         "output_cost_per_token_priority": 1.05e-06,
         "output_dbu_cost_per_token": 8.571e-06,
-        "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
+        "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
+        "supports_logprobs": true
     },
     "databricks/databricks-gpt-oss-20b": {
         "cache_creation_input_token_cost": 7e-08,
@@ -26606,7 +26608,8 @@
         "output_cost_per_token": 3.0002e-07,
         "output_cost_per_token_priority": 5.25e-07,
         "output_dbu_cost_per_token": 4.285999999999999e-06,
-        "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
+        "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
+        "supports_logprobs": true
     },
     "databricks/databricks-grok-4-6": {
         "cache_creation_input_token_cost": 1.99998e-06,
@@ -26781,6 +26784,7 @@
         "output_cost_per_token_priority": 2.625e-06,
         "output_dbu_cost_per_token": 2.1429e-05,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
+        "supports_logprobs": true,
         "supports_tool_choice": true
     },
     "databricks/databricks-meta-llama-3-1-8b-instruct": {
@@ -26801,7 +26805,8 @@
         "output_cost_per_token": 4.5003e-07,
         "output_cost_per_token_priority": 7.875e-07,
         "output_dbu_cost_per_token": 6.429000000000001e-06,
-        "source": "https://www.databricks.com/product/pricing/foundation-model-serving"
+        "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
+        "supports_logprobs": true
     },
     "databricks/databricks-meta-llama-3-3-70b-instruct": {
         "cache_creation_input_token_cost": 5.0001e-07,
@@ -26822,6 +26827,7 @@
         "output_cost_per_token_priority": 2.625e-06,
         "output_dbu_cost_per_token": 2.1429e-05,
         "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
+        "supports_logprobs": true,
         "supports_tool_choice": true
     },
     "databricks/databricks-qwen35-122b-a10b": {
@@ -26846,6 +26852,7 @@
             "text"
         ],
         "supports_function_calling": true,
+        "supports_logprobs": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": false,
@@ -26879,6 +26886,7 @@
             "text"
         ],
         "supports_function_calling": true,
+        "supports_logprobs": true,
         "supports_tool_choice": true,
         "supports_vision": false
     },
