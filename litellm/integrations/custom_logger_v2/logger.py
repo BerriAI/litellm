@@ -9,7 +9,6 @@ from litellm.integrations.custom_logger_v2.enums import (
     RETIRED_HOOKS,
     Activation,
     CallOutcome,
-    Field,
     Hook,
     LifecycleKind,
     RetiredHook,
@@ -20,6 +19,7 @@ from litellm.integrations.custom_logger_v2.hooks import (
     Subscription,
     overlapping_hooks,
 )
+from litellm.integrations.custom_logger_v2.keys import Key, KeyProblem, resolve_keys
 from litellm.integrations.custom_logger_v2.selection import Selection
 
 HandlerT = TypeVar("HandlerT", bound=Callable[..., object])
@@ -50,8 +50,8 @@ def on(
     *,
     on: CallOutcome | None = None,
     kinds: Iterable[LifecycleKind] | None = None,
-    reads: Set[Field] = frozenset(),
-    writes: Set[Field] = frozenset(),
+    reads: Set[Key] = frozenset(),
+    writes: Set[Key] = frozenset(),
     may_abort: bool = False,
     parallel: bool | None = None,
     awaited: bool = False,
@@ -59,12 +59,15 @@ def on(
     resolved_hook, subscription_filter = _resolved_hook(hook, on, kinds)
 
     def decorate(handler: HandlerT) -> HandlerT:
+        declared: Final = resolve_keys(resolved_hook, subscription_filter, reads, writes)
+        if isinstance(declared, KeyProblem):
+            raise InvalidDeclarationError(f"{handler.__name__} on {resolved_hook.value}: {declared.message}")
         subscription: Final = Subscription(
             hook=resolved_hook,
             handler=handler.__name__,
             filter=subscription_filter,
-            reads=frozenset(reads),
-            writes=frozenset(writes),
+            reads=declared.reads,
+            writes=declared.writes,
             may_abort=may_abort,
             parallel=(resolved_hook is Hook.during_call and may_abort) if parallel is None else parallel,
             awaited=awaited,
