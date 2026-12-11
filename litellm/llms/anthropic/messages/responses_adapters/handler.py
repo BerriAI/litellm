@@ -73,6 +73,7 @@ from ..utils import (
     REASONING_EFFORT_OFF,
     ClientEffort,
     ThinkingOffSwitch,
+    current_messages_key_hash_stamp,
     litellm_logging_obj_from_kwargs,
     local_model_name,
     maps_bare_output_effort,
@@ -752,7 +753,12 @@ def _build_responses_kwargs(
     # Forward litellm-specific kwargs (api_key, api_base, logging obj, etc.)
     excluded: Final = (
         CONVERTED_STREAM_KEYS
-        | {"anthropic_messages", "mcp_servers", "cache_control", "inference_geo"}
+        | {
+            "anthropic_messages",
+            "mcp_servers",
+            "cache_control",
+            "inference_geo",
+        }
         | (frozenset({"reasoning_effort"}) if client_effort_dropped or withholds_deployment_effort else frozenset())
     )
     for key, value in forwarded_kwargs.items():
@@ -772,8 +778,12 @@ def _build_responses_kwargs(
             responses_kwargs[key] = value
 
     explicit_prompt_cache_key: Final = forwarded_kwargs.get("prompt_cache_key")
+    stamp: Final = current_messages_key_hash_stamp()
+    cache_key_hint: Final = None if stamp is None else stamp.cache_key_hint
     if explicit_prompt_cache_key is not None:
         responses_kwargs["prompt_cache_key"] = explicit_prompt_cache_key
+    elif "prompt_cache_key" not in responses_kwargs and cache_key_hint is not None:
+        responses_kwargs["prompt_cache_key"] = cache_key_hint
 
     explicit_service_tier: Final = forwarded_kwargs.get("service_tier")
     if explicit_service_tier not in (None, "auto"):

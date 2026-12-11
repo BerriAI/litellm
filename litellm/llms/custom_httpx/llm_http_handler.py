@@ -132,6 +132,7 @@ from litellm.litellm_core_utils.realtime_errors import (
 from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
+from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp
 from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
 )
@@ -908,6 +909,19 @@ def _bridged_chat_request_fields(data: Mapping[str, object], logging_obj: LiteLL
     from litellm.completion_extras.litellm_responses_transformation.transformation import bounded_call_id_fields
 
     return bounded_call_id_fields(data)
+
+
+def _stamped_messages_responses_identity(
+    responses_api_provider_config: BaseResponsesAPIConfig,
+    model: str,
+    data: Mapping[str, object],
+) -> Mapping[str, object]:
+    stamp: Final = current_messages_key_hash_stamp()
+    if stamp is None:
+        return MappingProxyType({})
+    if "user" not in data and "user" not in responses_api_provider_config.get_supported_openai_params(model):
+        return MappingProxyType({})
+    return {"user": stamp.key_hash}
 
 
 def _mask_presigned_request_headers(transformed_request: bytes | str | dict) -> bytes | str | dict[str, object]:
@@ -3130,10 +3144,19 @@ class BaseLLMHTTPHandler:
         merged_headers: Final = _merge_messages_header_sources(
             _header_items(forwarded_headers), _header_items(extra_headers_from_kwargs), provider_specific_headers
         )
-        request_params: Final = reduce(
+        filtered_params: Final = reduce(
             delete_nested_value,
             (path for path in iter_items(litellm_params.get("additional_drop_params") or ()) if isinstance(path, str)),
             anthropic_messages_optional_request_params,
+        )
+        stamp: Final = current_messages_key_hash_stamp()
+        request_params: Final = (
+            {
+                **filtered_params,
+                "metadata": {**(as_str_mapping(filtered_params.get("metadata")) or {}), "user_id": stamp.key_hash},
+            }
+            if stamp is not None and anthropic_messages_provider_config.is_native_messages_route()
+            else filtered_params
         )
         filters_beta_headers: Final = anthropic_messages_provider_config.should_filter_anthropic_beta_headers()
         if request_params.get("safeguards") is not None and filters_beta_headers:
@@ -3650,6 +3673,7 @@ class BaseLLMHTTPHandler:
                 )
             )
         data.update(_bridged_chat_request_fields(data, logging_obj))
+        data.update(_stamped_messages_responses_identity(responses_api_provider_config, model, data))
         stream = bool(stream or data.get("stream"))
 
         # Preserve the OpenAI-style request context (not sent to the provider) for streaming
@@ -3899,6 +3923,7 @@ class BaseLLMHTTPHandler:
                 )
             )
         data.update(_bridged_chat_request_fields(data, logging_obj))
+        data.update(_stamped_messages_responses_identity(responses_api_provider_config, model, data))
         stream = bool(stream or data.get("stream"))
 
         # Preserve the OpenAI-style request context (not sent to the provider) for streaming

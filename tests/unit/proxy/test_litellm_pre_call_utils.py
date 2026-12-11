@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import jwt
 import pytest
+import respx
 from botocore.credentials import Credentials
 from fastapi import Request
 from fastapi.routing import APIRoute
@@ -7924,6 +7925,235 @@ async def test_overwrite_user_with_key_hash_sets_user_when_absent(monkeypatch):
     )
 
     assert updated_data["user"] == hash_token(raw_key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ("/v1/messages", "/claude_code_gateway/v1/messages"))
+@pytest.mark.parametrize(
+    ("stamp", "metadata"),
+    (
+        (True, {}),
+        (True, {"metadata": {"user_id": "caller-id"}}),
+        (False, {"metadata": {"user_id": "caller-id"}}),
+    ),
+)
+async def test_overwrite_user_with_key_hash_on_messages(
+    monkeypatch: pytest.MonkeyPatch, path: str, stamp: bool, metadata: Mapping[str, object]
+) -> None:
+    from litellm.proxy._types import hash_token
+
+    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", stamp)
+    key_hash: Final = hash_token("proxy-key")
+    auth: Final = UserAPIKeyAuth(api_key=key_hash).model_copy(update={"via_virtual_key": True})
+    updated_data: Final = await add_litellm_data_to_request(
+        data={"model": "messages-model", **metadata},
+        request=_make_request_mock(path, {"Content-Type": "application/json"}),
+        user_api_key_dict=auth,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+        route_type="anthropic_messages",
+    )
+
+    assert updated_data["metadata"] == {"user_id": key_hash if stamp else "caller-id"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", ("chat", "responses"))
+@pytest.mark.parametrize("explicit_cache_key", (None, "explicit-cache"))
+async def test_messages_key_hash_preserves_bridge_cache_hint(
+    monkeypatch: pytest.MonkeyPatch, bridge: str, explicit_cache_key: str | None
+) -> None:
+    from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
+    from litellm.llms.anthropic.messages.responses_adapters.handler import _build_responses_kwargs
+    from litellm.llms.anthropic.messages.utils import messages_key_hash_stamp
+    from litellm.proxy._types import hash_token
+
+    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", True)
+    key_hash: Final = hash_token("proxy-key")
+    auth: Final = UserAPIKeyAuth(api_key=key_hash).model_copy(update={"via_virtual_key": True})
+    model: Final = "openai/gpt-5.5"
+    messages: Final = [{"role": "user", "content": "Hello"}]
+    data: Final = {
+        "model": model,
+        "metadata": {"user_id": json.dumps({"user_id": "caller", "session_id": "caller-session"})},
+        **({"prompt_cache_key": explicit_cache_key} if explicit_cache_key is not None else {}),
+    }
+    request: Final = _make_request_mock("/v1/messages", {"Content-Type": "application/json"})
+    updated: Final = await add_litellm_data_to_request(
+        data=data,
+        request=request,
+        user_api_key_dict=auth,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+        route_type="anthropic_messages",
+    )
+    kwargs: Final = {
+        **{key: value for key, value in updated.items() if key not in {"model", "metadata"}},
+        "custom_llm_provider": "openai",
+    }
+    with messages_key_hash_stamp(request.state.litellm_messages_key_hash_stamp):
+        if bridge == "chat":
+            outbound, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+                model=model, messages=messages, max_tokens=128, metadata=updated["metadata"], extra_kwargs=kwargs
+            )
+        else:
+            outbound = _build_responses_kwargs(
+                model=model, messages=messages, max_tokens=128, metadata=updated["metadata"], extra_kwargs=kwargs
+            )
+    assert (outbound["user"], outbound.get("prompt_cache_key")) == (key_hash, explicit_cache_key or "caller-session")
+
+
+def test_chat_bridge_extra_body_user_cannot_replace_the_key_hash() -> None:
+    from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
+    from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+
+    with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
+        outbound, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+            model="openai/gpt-5.5",
+            messages=[{"role": "user", "content": "Hello"}],
+            max_tokens=128,
+            metadata={"user_id": "authenticated-id"},
+            extra_kwargs={
+                "custom_llm_provider": "openai",
+                "extra_body": {"user": "caller-id", "top_k": 3},
+                "additional_drop_params": ["user", "top_p"],
+            },
+        )
+
+    assert (outbound["user"], outbound["extra_body"], outbound["additional_drop_params"]) == (
+        "authenticated-id",
+        {"user": "authenticated-id", "top_k": 3},
+        ["top_p"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_stamped_messages_keep_private_fields_out_of_proxy_request_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import hash_token
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", True)
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("proxy-key")).model_copy(update={"via_virtual_key": True})
+    data: Final = await add_litellm_data_to_request(
+        data={
+            "model": "openai/gpt-5.5",
+            "metadata": {"user_id": json.dumps({"session_id": "caller-session"})},
+        },
+        request=_make_request_mock("/v1/messages", {"Content-Type": "application/json"}),
+        user_api_key_dict=auth,
+        proxy_config=MagicMock(),
+        general_settings={},
+        route_type="anthropic_messages",
+    )
+    refresh_proxy_server_request_body_snapshot(data, guardrails_applied=True)
+
+    private_fields: Final = {"_litellm_messages_prompt_cache_key_hint", "_litellm_messages_key_hash_stamp"}
+    assert private_fields.isdisjoint(data)
+    assert private_fields.isdisjoint(data["proxy_server_request"]["body"])
+
+
+@pytest.mark.parametrize(
+    "dropped", ("metadata", "extra_body", "metadata.user_id", "extra_body.metadata", "extra_body.metadata.user_id")
+)
+def test_converse_claude_stamp_survives_additional_drop_params(dropped: str) -> None:
+    from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
+    from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+
+    with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
+        outbound, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+            model="bedrock/converse/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            messages=[{"role": "user", "content": "Hello"}],
+            max_tokens=128,
+            metadata={"user_id": "authenticated-id"},
+            extra_kwargs={
+                "custom_llm_provider": "bedrock",
+                "extra_body": {"metadata": {"user_id": "caller-id", "trace": "caller"}, "top_k": 3},
+                "additional_drop_params": [dropped, "top_p"],
+            },
+        )
+
+    assert (outbound["extra_body"], outbound["additional_drop_params"]) == (
+        {
+            "metadata": {
+                "user_id": "authenticated-id",
+                **({"trace": "caller"} if dropped.endswith(".user_id") else {}),
+            },
+            **({} if dropped == "extra_body" else {"top_k": 3}),
+        },
+        ["top_p"],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "stamp", "expected_user"),
+    (
+        ("/v1/messages", True, "hash"),
+        ("/claude_code_gateway/v1/messages", True, "hash"),
+        ("/v1/messages", False, "extra-body-caller"),
+        ("/v1/chat/completions", True, "extra-body-caller"),
+    ),
+)
+@pytest.mark.parametrize("opaque_profile", (False, True))
+async def test_converse_claude_stamps_only_authenticated_messages(
+    monkeypatch: pytest.MonkeyPatch, path: str, stamp: bool, expected_user: str, opaque_profile: bool
+) -> None:
+    from litellm.llms.anthropic.messages.utils import messages_key_hash_stamp
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy._types import hash_token
+
+    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", stamp)
+    key_hash: Final = hash_token("proxy-key")
+    auth: Final = UserAPIKeyAuth(api_key=key_hash).model_copy(update={"via_virtual_key": True})
+    chat: Final = path == "/v1/chat/completions"
+    proxy_request: Final = _make_request_mock(path, {"Content-Type": "application/json"})
+    proxy_request.state.litellm_messages_key_hash_stamp = None
+    base_model: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+    model: Final = (
+        "arn:aws:bedrock:us-west-2:000000000000:application-inference-profile/example" if opaque_profile else base_model
+    )
+    data: Final = await add_litellm_data_to_request(
+        data={
+            "model": f"bedrock/converse/{model}",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 128,
+            "drop_params": True,
+            "aws_access_key_id": "qa-access",
+            "aws_secret_access_key": "qa-secret",
+            "aws_region_name": "us-west-2",
+            "metadata": {"user_id": "messages-caller"},
+            "extra_body": {"metadata": {"user_id": "extra-body-caller"}, "top_k": 3},
+            **({"model_info": {"base_model": f"bedrock/{base_model}"}} if opaque_profile else {}),
+        },
+        request=proxy_request,
+        user_api_key_dict=auth,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+        route_type="acompletion" if chat else "anthropic_messages",
+    )
+    async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport()) as client, respx.mock as aws:
+        converse: Final = aws.post(url__regex=r"/converse$").respond(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+        request: Final = litellm.acompletion if chat else litellm.anthropic_messages
+        with messages_key_hash_stamp(getattr(proxy_request.state, "litellm_messages_key_hash_stamp", None)):
+            await request(**data, client=AsyncHTTPHandler(client=client))
+
+    body: Final = json.loads(converse.calls.last.request.content)
+    assert body["additionalModelRequestFields"] == {
+        "metadata": {"user_id": key_hash if expected_user == "hash" else expected_user},
+        "top_k": 3,
+    }
 
 
 @pytest.mark.asyncio

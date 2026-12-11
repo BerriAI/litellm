@@ -94,6 +94,10 @@ from litellm.litellm_core_utils.url_utils import (
     provider_url_destination_candidates,
 )
 from litellm.llms.anthropic.common_utils import ANTHROPIC_OAUTH_FORWARD_PROVIDERS
+from litellm.llms.anthropic.messages.utils import (
+    MessagesKeyHashStamp,
+    prompt_cache_key_from_user_id,
+)
 from litellm.proxy._types import (
     AddTeamCallback,
     CommonProxyErrors,
@@ -598,6 +602,8 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "_excluded_deployment_ids",
     "_retry_skipped_deployment_ids",
     "proxy_server_request",
+    "_litellm_messages_prompt_cache_key_hint",
+    "_litellm_messages_key_hash_stamp",
     "standard_logging_object",
     "secret_fields",
     "github_copilot_user_session",
@@ -3386,6 +3392,8 @@ async def add_litellm_data_to_request(
     general_settings: dict[str, object] | None = None,
     version: str | None = None,
     pricing_rates: ReferenceRateLookup = reference_rates,
+    *,
+    route_type: str | None = None,
 ):
     """
     Adds LiteLLM-specific data to the request.
@@ -3396,6 +3404,7 @@ async def add_litellm_data_to_request(
         user_api_key_dict (UserAPIKeyAuth): The user API key dictionary.
         general_settings (Optional[Dict[str, Any]], optional): General settings. Defaults to None.
         version (Optional[str], optional): Version. Defaults to None.
+        route_type: The dispatch type supplied by the proxy handler.
 
     Returns:
         dict: The modified data dictionary.
@@ -3560,10 +3569,11 @@ async def add_litellm_data_to_request(
         if "user" not in data:
             data["user"] = user
 
-    if litellm.overwrite_user_with_key_hash is True:
-        stampable_hash: Final = _stampable_key_hash(user_api_key_dict)
-        if stampable_hash is not None:
-            data["user"] = stampable_hash
+    stampable_hash: Final = (
+        _stampable_key_hash(user_api_key_dict) if litellm.overwrite_user_with_key_hash is True else None
+    )
+    if stampable_hash is not None:
+        data["user"] = stampable_hash  # rebind-ok: data is an out-param
 
     data["secret_fields"] = SecretFields(raw_headers=_raw_headers)
 
@@ -3965,6 +3975,16 @@ async def add_litellm_data_to_request(
         user_api_key_dict=user_api_key_dict,
         premium_user=premium_user,
     )
+
+    if stampable_hash is not None and route_type == "anthropic_messages":
+        request_fields: Final = cast("Mapping[str, object]", data)  # cast-ok: normalized request has string keys
+        provider_metadata: Final = as_str_mapping(request_fields.get("metadata"))
+        cache_key_hint: Final = (
+            prompt_cache_key_from_user_id(provider_metadata.get("user_id")) if provider_metadata is not None else None
+        )
+        data["metadata"] = {**(provider_metadata or {}), "user_id": stampable_hash}  # rebind-ok: data is an out-param
+        messages_stamp: Final = MessagesKeyHashStamp(stampable_hash, cache_key_hint)
+        request.state.litellm_messages_key_hash_stamp = messages_stamp  # rebind-ok: per-request proxy state
 
     end_time: Final = time.time()
     asyncio.create_task(
