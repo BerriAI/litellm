@@ -890,6 +890,28 @@ async def test_openai_format_count_leaves_out_deployment_instructions_when_chat_
 
 
 @pytest.mark.asyncio
+async def test_openai_format_count_keeps_chat_shape_when_a_drop_setting_removes_the_reasoning_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context: Final = {"reasoning_effort": {"effort": "low", "context": "current_turn"}}
+    drops_context: Final = {"additional_drop_params": ["reasoning_effort.context"]}
+    mini: Final = {"model": "openai/gpt-5.4-mini"}
+    bridged: Final = await _openai_format_count_body(
+        monkeypatch, _chat_deployment({**mini, "instructions": DEPLOYMENT_RULES}, {}), chat_params=context
+    )
+    on_chat: Final = await _openai_format_count_body(
+        monkeypatch,
+        _chat_deployment({**mini, "instructions": DEPLOYMENT_RULES, **drops_context}, {}),
+        chat_params=context,
+    )
+    without_rules: Final = await _openai_format_count_body(
+        monkeypatch, _chat_deployment({**mini, **drops_context}, {}), chat_params=context
+    )
+
+    assert (bridged.get("instructions"), on_chat) == (DEPLOYMENT_RULES, without_rules)
+
+
+@pytest.mark.asyncio
 async def test_openai_format_count_answers_an_error_for_a_responses_deployment_with_a_malformed_api_base() -> None:
     deployment: Final = _chat_deployment(
         {"api_base": "http://[bad", "instructions": DEPLOYMENT_RULES}, {"mode": "responses"}

@@ -852,6 +852,8 @@ def chat_completion_ends_in_responses_api(
     reasoning_summary: object | None = None,
     api_base: str | None = None,
     base_model: str | None = None,
+    drop_params: bool = False,
+    additional_drop_params: object = None,
 ) -> bool:
     """Whether chat completion for this model is served by a Responses API.
 
@@ -877,6 +879,8 @@ def chat_completion_ends_in_responses_api(
         api_base=api_base,
         deployment_model_info=deployment_model_info,
         base_model=base_model or (declared_base_model if isinstance(declared_base_model, str) else None),
+        drop_params=drop_params,
+        additional_drop_params=additional_drop_params,
     )
     return model_info.get("mode") == "responses"
 
@@ -907,9 +911,18 @@ def chat_request_ends_in_responses_api(chat_kwargs: Mapping[str, object]) -> boo
     model_info: Final = str_keyed_mapping(chat_kwargs.get("model_info"))
     api_base: Final = _optional_str(chat_kwargs.get("api_base"))
     base_model: Final = _optional_str(chat_kwargs.get("base_model"))
+    drop_params: Final = drops_unsupported_params(chat_kwargs.get("drop_params"))
+    additional_drop_params: Final = chat_kwargs.get("additional_drop_params")
     if model is None:
         return False
-    if chat_completion_ends_in_responses_api(model, custom_llm_provider, model_info, api_base=api_base):
+    if chat_completion_ends_in_responses_api(
+        model,
+        custom_llm_provider,
+        model_info,
+        api_base=api_base,
+        drop_params=drop_params,
+        additional_drop_params=additional_drop_params,
+    ):
         return True
     try:
         bare_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
@@ -924,7 +937,7 @@ def chat_request_ends_in_responses_api(chat_kwargs: Mapping[str, object]) -> boo
         custom_llm_provider=provider,
         deployment_model_info=model_info,
         model_group=model_group_from_metadata(chat_kwargs.get("metadata"), chat_kwargs.get("litellm_metadata")),
-        drop_params=drops_unsupported_params(chat_kwargs.get("drop_params")),
+        drop_params=drop_params,
     ).effort.value
     return chat_completion_ends_in_responses_api(
         model,
@@ -937,6 +950,8 @@ def chat_request_ends_in_responses_api(chat_kwargs: Mapping[str, object]) -> boo
         reasoning_summary=peek_reasoning_summary_aliases(chat_kwargs),
         api_base=api_base,
         base_model=base_model,
+        drop_params=drop_params,
+        additional_drop_params=additional_drop_params,
     )
 
 
