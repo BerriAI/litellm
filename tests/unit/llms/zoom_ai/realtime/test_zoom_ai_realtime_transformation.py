@@ -487,6 +487,35 @@ async def test_when_zoom_refuses_the_default_session_too_waiting_events_reach_zo
 
 
 @pytest.mark.asyncio
+async def test_a_session_zoom_never_accepts_still_passes_later_updates_and_events_to_zoom() -> None:
+    bad_byol_key: Final = json.dumps({"type": "error", "error": {"message": "bad BYOL key"}})
+    zoom: Final = _FakeZoomSocket(
+        _REFUSED_VOICE,
+        bad_byol_key,
+        json.dumps({"type": "error", "error": {"message": "first event must be a session.update"}}),
+        bad_byol_key,
+    )
+    backend: Final = ZoomAIVoiceAgentBackend(zoom, think_provider=_BYOL)
+
+    await _send_all(backend, {"type": "session.update", "session": {"audio": {"output": {"voice": "bob"}}}}, _ITEM)
+    await backend.recv()
+    await backend.recv()
+    await _send_all(
+        backend, {"type": "session.update", "session": {"instructions": "Be brief."}}, {"type": "response.create"}
+    )
+    await backend.recv()
+    await backend.recv()
+
+    assert [event["type"] for event in zoom.sent_events()] == [
+        "session.update",
+        "session.update",
+        "conversation.item.create",
+        "session.update",
+        "response.create",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_an_update_zoom_refuses_leaves_the_audio_rate_and_output_as_zoom_last_accepted_them() -> None:
     zoom: Final = _FakeZoomSocket(_SESSION_UPDATED, _REFUSED_VOICE, _SESSION_UPDATED)
 

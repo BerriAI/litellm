@@ -360,6 +360,7 @@ class ZoomAIVoiceAgentBackend:
     Zoom answers an update without naming it, so a later update waits for that answer to know what it builds on.
     Zoom's errors name no event either, so when other events went before an update, an error is settled by
     deleting an item that cannot exist: Zoom answers in order, so that delete's error comes after the update's answer.
+    Until Zoom accepts a session its errors name no item, so an error then is read as the update's answer.
     """
 
     def __init__(
@@ -516,7 +517,7 @@ class ZoomAIVoiceAgentBackend:
                 await self._forward_held()
                 return None
             case {"type": "error"} if self._awaiting_answer and self._fence is None:
-                if self._answer_may_follow_other_errors:
+                if self._session_accepted and self._answer_may_follow_other_errors:
                     await self._send_fence()
                 else:
                     self._zoom_refused_the_update()
