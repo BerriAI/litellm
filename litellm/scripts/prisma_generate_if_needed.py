@@ -82,6 +82,7 @@ def main() -> int:
             f"(prisma {version}); skipping prisma generate"
         )
         return 0
+    STAMP.unlink(missing_ok=True)
     returncode = run_generate()
     if returncode != 0:
         return returncode
