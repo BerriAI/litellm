@@ -17055,6 +17055,22 @@ async def test_accounting_window_keys_cover_the_stored_key_and_the_cached_team()
 
 
 @pytest.mark.asyncio
+async def test_accounting_window_keys_read_no_key_row_for_a_jwt_session_key():
+    reset_at: Final = datetime(2026, 11, 13, tzinfo=timezone.utc)
+    row: Final = _StoredRow(
+        budget_limits=[{"budget_duration": "30d", "max_budget": 100.0, "reset_at": reset_at.isoformat()}]
+    )
+    client: Final = _prisma_with_rows(keys={"jwt-session-alice": row, "cli-session-alice": row})
+
+    with _accounting_window_env({}, client):
+        jwt_windows: Final = await proxy_server_module.accounting_window_keys("jwt-session-alice", None)
+        cli_windows: Final = await proxy_server_module.accounting_window_keys("cli-session-alice", None)
+
+    assert jwt_windows == ()
+    assert [window["entity_id"] for window in cli_windows] == ["cli-session-alice"]
+
+
+@pytest.mark.asyncio
 async def test_accounting_window_keys_remember_a_key_without_windows_but_retry_a_failed_read():
     client: Final = _prisma_with_rows(keys={"no-windows": _StoredRow(budget_limits=[])})
 

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, Optional
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
+from litellm.constants import JWT_SESSION_KEY_PREFIX, SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import Litellm_EntityType
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
@@ -263,6 +263,8 @@ class SpendCounterReseed:
                 return await CustomerMemberRepository(prisma_client).table.find_unique(
                     where={"customer_member_id": entity_id}, include=_CUSTOMER_OVERRIDE_INCLUDE
                 )
+            if counter_key.startswith(f"spend:key:{JWT_SESSION_KEY_PREFIX}-"):
+                return None
             if counter_key.startswith("spend:key:"):
                 token: Final = counter_key[len("spend:key:") :]
                 return await VerificationTokenRepository(prisma_client).table.find_unique(where={"token": token})

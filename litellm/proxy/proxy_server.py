@@ -386,6 +386,7 @@ from litellm.constants import (
     DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL,
     DEFAULT_MAX_LRU_CACHE_SIZE,
     DEFAULT_MODEL_CREATED_AT_TIME,
+    JWT_SESSION_KEY_PREFIX,
     LITELLM_PROXY_ADMIN_NAME,
     LITELLM_PROXY_BUDGET_NAME,
     MONTHLY_SPEND_REPORT_JOB_ID,
@@ -4176,6 +4177,8 @@ async def _accounting_scope_windows(
 async def _stored_budget_limits(entity_type: Litellm_EntityType, entity_id: str) -> object:
     """Read only: caching the row here could race a delete and put a just-deleted key back into the auth cache."""
     if prisma_client is None:
+        return None
+    if entity_type == Litellm_EntityType.KEY and entity_id.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
         return None
     absent_key: Final = budget_windows_absent_cache_key(entity_type.value, entity_id)
     if _budget_windows_absent_marker(absent_key) is True:

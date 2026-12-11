@@ -42,6 +42,7 @@ from litellm.constants import (
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    JWT_SESSION_KEY_PREFIX,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
@@ -2572,6 +2573,8 @@ class LiteLLMProxyRequestSetup:
     def get_logged_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
         if user_api_key_dict.is_session_token and user_api_key_dict.key_alias:
             return user_api_key_dict.key_alias
+        if user_api_key_dict.api_key is None and user_api_key_dict.jwt_claims is not None and user_api_key_dict.user_id:
+            return f"{JWT_SESSION_KEY_PREFIX}-{user_api_key_dict.user_id}"
         return user_api_key_dict.api_key
 
     @staticmethod
