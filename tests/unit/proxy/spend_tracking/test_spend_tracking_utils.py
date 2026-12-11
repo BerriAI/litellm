@@ -7753,7 +7753,9 @@ def test_get_logging_payload_keeps_a_jwt_session_key_readable_only_on_its_own_us
 def test_get_logging_payload_applies_the_jwt_session_rule_to_a_key_only_the_logging_payload_carries(
     payload_user_id: str | None, stored_key: str
 ):
-    payload_metadata: Final = _make_standard_logging_payload_with_usage_object(usage_object={})["metadata"]
+    payload_metadata: Final = _make_standard_logging_payload_with_usage_object(
+        usage_object={"prompt_tokens": 1000, "completion_tokens": 10, "total_tokens": 1010}
+    )["metadata"]
     payload = _attribution_row(
         {"user_api_key": None},
         {
