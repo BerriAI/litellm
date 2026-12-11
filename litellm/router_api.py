@@ -44,6 +44,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, overload
 
 from litellm.router_config import detached
+from litellm.router_utils.endpoint_eligibility import deployment_allows_native_endpoint
 
 if TYPE_CHECKING:
     from functools import _lru_cache_wrapper
@@ -584,6 +585,10 @@ class _RegistryHost(Protocol):
     def _core_get_credential_deployment(self, model_id: str, team_id: str | None = None) -> "Deployment | None": ...
 
     def _core_get_router_deployment_budget_limiter(self) -> "RouterBudgetLimiting | None": ...
+
+    async def _core_filter_deployment_candidates(
+        self, model: str, deployments: Sequence["DeploymentTypedDict"], request: Mapping[str, object]
+    ) -> frozenset[str]: ...
 
     def _core_decryptable_reasoning(
         self, model_group: str, request_input: Sequence[object], targets: "Sequence[Deployment]"
@@ -1406,6 +1411,12 @@ class RouterRegistry:
             return r._core_prompt_caching_pin_cache
         raise ValueError(f"unknown plugin kind {kind!r}")
 
+    async def filter_deployment_candidates(
+        self, model: str, deployments: Sequence["DeploymentTypedDict"], request: Mapping[str, object]
+    ) -> frozenset[str]:
+        """Apply the router's deployment filters to native requests that connect without a router pick."""
+        return await self._router._core_filter_deployment_candidates(model, deployments, request)
+
     def decryptable_reasoning(
         self, model_group: str, request_input: Sequence[object], targets: "Sequence[Deployment]"
     ) -> tuple[object, ...]:
@@ -2007,5 +2018,6 @@ __all__ = [
     "RouterSettings",
     "RoutingContext",
     "RoutingObservers",
+    "deployment_allows_native_endpoint",
     "deployment_id",
 ]

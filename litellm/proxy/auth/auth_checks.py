@@ -126,6 +126,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
+from litellm.proxy.common_utils.realtime_utils import is_fixed_model_websocket
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
@@ -200,6 +201,7 @@ from .auth_checks_organization import (
     organization_role_based_access_check,
 )
 from .auth_utils import (
+    get_end_user_id_from_request_body,
     get_model_from_request,
     get_request_route,
     get_request_route_template,
@@ -892,6 +894,11 @@ def _enforce_user_param_check(
     if not general_settings.get("enforce_user_param", False):
         return
 
+    if is_fixed_model_websocket(request):
+        if get_end_user_id_from_request_body({}, request.headers) is None:
+            raise HTTPException(400, "This WebSocket requires an end-user ID header")
+        return
+
     http_method: Final = request.method if hasattr(request, "method") else None
     is_post_method: Final = http_method and http_method.upper() == "POST"
     is_openai_route: Final = RouteChecks.runs_inference_checks(route=route)
@@ -1246,6 +1253,9 @@ def request_skips_budget_checks(
     request_body: Mapping[str, object] | None = None,
     http_method: str | None = None,
 ) -> bool:
+    if route == "/soniox":
+        # The native stream is billed by elapsed time, regardless of token prices.
+        return False
     if route_skips_budget_checks(route=route) or is_video_retrieval_request(route=route, http_method=http_method):
         return True
     if request_body is not None and (
@@ -1549,11 +1559,12 @@ async def common_checks(
             allowed_routes=LiteLLMRoutes.agent_inference_routes.value,
         )
         or pass_through_route
+        or (route == "/soniox" and is_fixed_model_websocket(request))
     )
     team_trace_id_gate_applies: Final = (
         team_object is not None
         and _team_metadata_requires_trace_id(team_object)
-        and request.method not in ("GET", "HEAD", "OPTIONS")
+        and (is_fixed_model_websocket(request) or request.method not in ("GET", "HEAD", "OPTIONS"))
         and (RouteChecks.runs_inference_checks(route) or pass_through_route)
         and not RouteChecks.check_route_access(
             route=route,

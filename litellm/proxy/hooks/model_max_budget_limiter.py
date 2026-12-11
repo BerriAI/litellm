@@ -1373,47 +1373,83 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         return healthy_deployments
 
     @with_service_target("model_budgets")
-    async def async_log_success_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         """
         Track spend for virtual key + model in DualCache
 
         Example: key=$LITELLM_API_KEY, model=gpt-4o, max_budget=100, time_period=1d
         """
         verbose_proxy_logger.debug("in RouterBudgetLimiting.async_log_success_event")
-        standard_logging_payload: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object", None)
+        standard_logging_payload: Final = cast(  # cast-ok: the logging worker supplies a typed internal payload
+            "StandardLoggingPayload | None",
+            kwargs.get("standard_logging_object"),
+        )
         if standard_logging_payload is None:
             verbose_proxy_logger.debug(
                 "Skipping _PROXY_VirtualKeyModelMaxBudgetLimiter.async_log_success_event: standard_logging_payload is None"
             )
             return
 
-        _litellm_params: Final[dict] = kwargs.get("litellm_params", {}) or {}
-        _metadata: Final[dict] = StandardLoggingPayloadSetup.merge_litellm_metadata(
-            _litellm_params  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+        _metadata: Final = StandardLoggingPayloadSetup.merge_litellm_metadata(
+            as_str_mapping(kwargs.get("litellm_params")) or {}
         )
         payload_metadata: Final = standard_logging_payload.get("metadata") or _metadata
 
         model: Final = _requested_model_name(
-            metadata=_metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+            metadata=_metadata,
             standard_logging_payload=standard_logging_payload,
-            kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
+            kwargs=kwargs,
             response_obj=response_obj,
         )
         if model is None:
             return
 
         response_cost: Final = cost_left_after_failed_attempts(kwargs, standard_logging_payload.get("response_cost", 0))
+        await self._record_model_spend(
+            kwargs,
+            response_obj,
+            model,
+            response_cost,
+            _metadata,
+            payload_metadata,
+            standard_logging_payload.get("end_user"),
+        )
+
+    @with_service_target("model_budgets")
+    async def record_passthrough_failure_spend(
+        self, kwargs: Mapping[str, object], *, model: str, response_cost: float
+    ) -> None:
+        """Debit a metered passthrough failure without emitting a second logging event."""
+        if response_cost <= 0:
+            return
+        metadata: Final = StandardLoggingPayloadSetup.merge_litellm_metadata(
+            as_str_mapping(kwargs.get("litellm_params")) or {}
+        )
+        await self._record_model_spend(kwargs, None, model, response_cost, metadata, metadata, None)
+
+    async def _record_model_spend(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        model: str,
+        response_cost: float,
+        _metadata: Mapping[str, object],
+        payload_metadata: Mapping[str, object],
+        end_user: str | None,
+    ) -> None:
         key_model_max_budget: Final = _metadata.get("user_api_key_model_max_budget")
         team_member_user_id: Final = _metadata_string_value(
-            payload_metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+            payload_metadata,
             "user_api_key_user_id",
         )
         team_member_team_id: Final = _metadata_string_value(
-            payload_metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+            payload_metadata,
             "user_api_key_team_id",
         )
         team_model_max_budget: Final = _metadata_value(
-            _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+            _metadata,
             "user_api_key_team_model_max_budget",
         )
         team_member_entity_id: Final = (
@@ -1425,7 +1461,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         entity_budgets: Final = (
             (
                 Litellm_EntityType.KEY,
-                payload_metadata.get("user_api_key_hash"),
+                _metadata_string_value(payload_metadata, "user_api_key_hash"),
                 key_model_max_budget,
             ),
             (
@@ -1445,19 +1481,19 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             ),
             (
                 Litellm_EntityType.USER,
-                payload_metadata.get("user_api_key_user_id"),
+                team_member_user_id,
                 _metadata.get("user_api_key_user_model_max_budget"),
             ),
             (
                 Litellm_EntityType.END_USER,
-                standard_logging_payload.get("end_user") or payload_metadata.get("user_api_key_end_user_id"),
+                end_user or _metadata_string_value(payload_metadata, "user_api_key_end_user_id"),
                 _metadata.get("user_api_key_end_user_model_max_budget"),
             ),
             (
                 Litellm_EntityType.TEAM_MEMBER,
                 team_member_entity_id,
                 _metadata_value(
-                    _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                    _metadata,
                     "user_api_key_team_member_model_max_budget",
                 ),
             ),
@@ -1465,7 +1501,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
                 _id_keyed_entity_budgets(
                     entity_type,
                     _metadata_value(
-                        _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                        _metadata,
                         metadata_key,
                     ),
                 )
@@ -1477,14 +1513,14 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             return _entity_budgets_for(
                 budget_model,
                 model,
-                entity_budgets,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                entity_budgets,
                 team_model_max_budget,
-                key_model_max_budget,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                key_model_max_budget,
             )
 
         delegated_costs: Final = _live_delegated_costs(
-            kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
-            response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
+            kwargs,
+            response_obj,
         )
         charges: Final = (
             ((model,), max(response_cost - sum(cost for _, cost in delegated_costs), 0.0)),

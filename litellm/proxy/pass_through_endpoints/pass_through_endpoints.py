@@ -2,6 +2,7 @@ import ast
 import asyncio
 import copy
 import json
+import logging
 import posixpath
 import re
 import sys
@@ -10,6 +11,7 @@ from base64 import b64encode
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Coroutine,
     Iterable,
@@ -41,7 +43,7 @@ from fastapi import (
     params,
     status,
 )
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter
 from starlette.datastructures import UploadFile as StarletteUploadFile
@@ -147,6 +149,7 @@ from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_bod
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    get_tags_from_request_body,
     is_opaque_pass_through_request,
     read_request_body,
     request_sent_body,
@@ -164,7 +167,8 @@ from litellm.proxy.common_utils.openai_error_payload import (
 from litellm.proxy.common_utils.sse_keepalive import (
     wrap_passthrough_sse_bytes_with_keepalive_pings,
 )
-from litellm.proxy.hooks.parallel_request_limiter_v3 import ResponsesWebSocketClose
+from litellm.proxy.hooks.max_budget_per_session_limiter import PROXY_MaxBudgetPerSessionHandler
+from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, ResponsesWebSocketClose
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
@@ -175,6 +179,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     configured_proxy_key_header,
     filter_iap_provider_headers,
     filter_iap_provider_query,
+    get_chain_id_from_headers,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
     matches_proxy_key_header,
     passthrough_request_headers,
@@ -182,6 +187,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     resolve_customer_request_usage,
     strip_client_guardrail_information,
 )
+from litellm.proxy.middleware.request_size_limit_middleware import websocket_message_exceeds_limit
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     PASSTHROUGH_FALLBACK_STATE,
     VectorStorePassthroughPlan,
@@ -194,6 +200,7 @@ from litellm.proxy.route_priority import (
     configured_pass_through_routes_first,
     shadowed_by_builtin_claim,
 )
+from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.proxy.utils import normalize_route_for_root_path
 from litellm.repositories.team_repository import TeamRepository
@@ -208,6 +215,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
+    ConfiguredWebSocketSession,
     DeploymentPricingResolver,
     EndpointType,
     PassthroughStandardLoggingPayload,
@@ -803,6 +811,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _parsed_body: dict[str, object] | None = None,
         litellm_call_id: str | None = None,
         customer_usage: ResolvedCustomerUsage | None = None,
+        websocket_session_id: str | None = None,
     ) -> dict:
         """
         Filter out litellm params from the request body
@@ -855,9 +864,11 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 )
 
         _metadata = _apply_key_team_project_controls(user_api_key_dict=user_api_key_dict, metadata=_metadata)
+        native_soniox: Final = request.method == "WEBSOCKET" and user_api_key_dict.request_route == "/soniox"
         _metadata = _update_metadata_with_tags_in_header(
             request=request,
             metadata=_metadata,
+            strip_system_tags=native_soniox,
         )
 
         # Set internal keys after merging client-supplied metadata so a request
@@ -872,6 +883,10 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _metadata["user_api_key_team_metadata"] = strip_callback_config(user_api_key_dict.team_metadata)
         if customer_usage is not None:
             _metadata[CUSTOMER_USAGE_METADATA_KEY] = customer_usage.attribution.model_dump_json()
+        if websocket_session_id is not None:
+            _metadata["session_id"] = websocket_session_id
+        if native_soniox:
+            _metadata["agent_id"] = user_api_key_dict.agent_id
         # The per-model budget counters are keyed off these. get_sanitized_user_information_from_key
         # returns StandardLoggingUserAPIKeyMetadata, which carries no budget field, so without this
         # the post-call increment finds nothing and every passthrough request goes untracked and
@@ -1094,8 +1109,27 @@ def _passthrough_google_model(url_route: str, google_provider: str | None) -> st
             return None
 
 
+def _websocket_failure_body(
+    model: str | None, kwargs: Mapping[str, object], *, has_configured_session: bool
+) -> Mapping[str, object] | None:
+    if not has_configured_session:
+        return None if model is None else {"model": model}
+    # The failure hook rebuilds litellm_params.metadata from the request metadata.
+    routed: Final = _json_object(_json_object(kwargs.get("litellm_params")).get("metadata"))
+    return MappingProxyType(
+        {
+            **({"model": model} if model is not None else {}),
+            "metadata": {
+                field: routed[field]
+                for field in ("model_info", "model_group", MODEL_ACCESS_GROUP_METADATA_KEY)
+                if field in routed
+            },
+        }
+    )
+
+
 def _build_passthrough_failure_request_payload(
-    parsed_body: dict[str, object] | None,
+    parsed_body: Mapping[str, object] | None,
     kwargs: Mapping[str, object] | None,
     logging_obj: LiteLLMLoggingObj | None,
     custom_llm_provider: str | None,
@@ -1103,6 +1137,7 @@ def _build_passthrough_failure_request_payload(
     url: httpx.URL | None = None,
     upstream_model: str | None = None,
     builtin_provider_route: bool = False,
+    websocket_session_id: str | None = None,
 ) -> dict[str, object]:
     """Build the ``request_data`` dict passed to ``post_call_failure_hook``.
 
@@ -1119,9 +1154,15 @@ def _build_passthrough_failure_request_payload(
     model and provider. A user-defined route never gets that, since its URL
     names an upstream model rather than a LiteLLM-managed one.
     """
-    request_payload: Final = dict(cast(Mapping[str, object], parsed_body or {}))  # cast-ok: json body
+    request_payload: Final = dict(parsed_body) if parsed_body is not None else {}
     if kwargs:
         request_payload.update(_json_object(_DECODED_JSON.validate_python(kwargs)))
+    if websocket_session_id is not None:
+        request_payload["metadata"] = {
+            **_json_object(request_payload.get("metadata")),
+            "session_id": websocket_session_id,
+        }
+        request_payload["litellm_trace_id"] = websocket_session_id
     if logging_obj is not None:
         request_payload["litellm_logging_obj"] = logging_obj
         logging_litellm_params: Final = _json_object(logging_obj.model_call_details.get("litellm_params"))
@@ -1749,7 +1790,6 @@ async def pass_through_request(
     """
     from litellm.exceptions import ModifyResponseException
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers
     from litellm.proxy.pass_through_endpoints.passthrough_guardrails import (
         PassthroughGuardrailHandler,
     )
@@ -2707,7 +2747,9 @@ _METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 
 
-def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> dict[str, object]:
+def _update_metadata_with_tags_in_header(
+    request: Request, metadata: dict, *, strip_system_tags: bool = False
+) -> dict[str, object]:
     """
     If tags are in the request headers, add them to the metadata
 
@@ -2726,10 +2768,13 @@ def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> di
         tags_to_add.extend([tag.strip() for tag in _tags.split(",")])
 
     # Only add tags key if there are tags to add
-    if tags_to_add:
+    caller_tags: Final = (
+        [tag for tag in tags_to_add if tag and not is_system_tag(tag)] if strip_system_tags else tags_to_add
+    )
+    if caller_tags:
         metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
             request_tags=metadata.get("tags"),
-            tags_to_add=tags_to_add,
+            tags_to_add=caller_tags,
         )
 
     ai_tool_tags: Final[object] = getattr(getattr(request, "state", None), "litellm_ai_tool_budget_tags", ())
@@ -3164,9 +3209,9 @@ def _client_socket_is_open(websocket: WebSocket) -> bool:
     )
 
 
-def _upstream_close_to_relay(task_results: Iterable[object]) -> Close | None:
+def _upstream_close_to_relay(task_results: Iterable[object], *, relay_normal_close: bool = False) -> Close | None:
     """
-    The upstream close worth telling the client about: anything other than a plain, reasonless normal close.
+    Skip a reasonless normal close unless the protocol needs to preserve it even on a provider error.
 
     Codes outside ``SENDABLE_CLOSE_CODES`` and the private range never travel on the wire (1006 for a socket that
     died without a close frame, 1005 for one that sent no code), so relaying them would build an invalid frame
@@ -3174,7 +3219,7 @@ def _upstream_close_to_relay(task_results: Iterable[object]) -> Close | None:
     upstream_close: Final = next((result for result in task_results if isinstance(result, Close)), None)
     if upstream_close is None:
         return None
-    if upstream_close.code == 1000 and upstream_close.reason == "":
+    if not relay_normal_close and upstream_close.code == 1000 and upstream_close.reason == "":
         return None
     if upstream_close.code not in SENDABLE_CLOSE_CODES and not 3000 <= upstream_close.code < 5000:
         return None
@@ -3182,6 +3227,8 @@ def _upstream_close_to_relay(task_results: Iterable[object]) -> Close | None:
 
 
 _WEBSOCKET_FORWARDED_HEADERS: Final = frozenset(("x-goog-user-project",))
+# Leave headroom for the PostgreSQL index on spend log session IDs.
+_WEBSOCKET_SESSION_ID_MAX_BYTES: Final = 1024
 
 
 async def _relay_request_headers(
@@ -3567,6 +3614,22 @@ def _lanes_in_flight(
     return tuple(dict.fromkeys(map(_frame_lane, started)))
 
 
+async def _reject_oversized_client_frame(
+    websocket: WebSocket, session: ConfiguredWebSocketSession | None, frame: str | bytes | None
+) -> bool:
+    if session is None or frame is None or not websocket_message_exceeds_limit(frame, session.max_client_message_bytes):
+        return False
+    await websocket.close(code=1009, reason="Message exceeds the configured request size limit")
+    return True
+
+
+async def _deny_websocket_upgrade(websocket: WebSocket, detail: str, *, status_code: int) -> None:
+    denial: Final = JSONResponse({"detail": detail}, status_code=status_code)
+    # The WebSocket handshake server supplies its own Content-Length for denials.
+    del denial.headers["content-length"]
+    await websocket.send_denial_response(denial)
+
+
 async def _relay_client_frame(
     websocket: WebSocket,
     upstream_ws: ClientConnection,
@@ -3624,6 +3687,33 @@ def _log_session_usage(logging_obj: LiteLLMLoggingObj, usage: WebSocketSessionUs
     logging_obj.model_call_details["response_cost"] = usage.response_cost  # rebind-ok: same
 
 
+async def _record_websocket_failure_usage(
+    logging_obj: LiteLLMLoggingObj, kwargs: Mapping[str, object], usage: WebSocketSessionUsage, model_group: str | None
+) -> None:
+    from litellm.proxy.proxy_server import model_max_budget_limiter, proxy_logging_obj
+
+    _log_session_usage(logging_obj, usage)
+    combined: Final = Usage(total_tokens=0)
+    logging_obj.model_call_details["combined_usage_object"] = combined  # rebind-ok: for failure spend logging
+    try:
+        await model_max_budget_limiter.record_passthrough_failure_spend(
+            kwargs, model=model_group or usage.model, response_cost=usage.response_cost or 0.0
+        )
+    except Exception:  # noqa: BLE001 - spend logging and socket cleanup must run if the model counter write fails
+        verbose_proxy_logger.exception("Failed to debit WebSocket model budgets")
+    # Passthrough failures use the proxy failure hook rather than the LLM failure callbacks.
+    session_budget: Final = proxy_logging_obj.get_proxy_hook("max_budget_per_session_limiter")
+    if isinstance(session_budget, PROXY_MaxBudgetPerSessionHandler):
+        await session_budget.async_log_failure_event({**kwargs, "response_cost": usage.response_cost}, None, None, None)
+
+
+class _DirectWebSocketConnect(connect):
+    """Open a credential-bearing upstream session only at its configured URL."""
+
+    def process_redirect(self, exc: Exception) -> Exception:
+        return exc
+
+
 async def websocket_passthrough_request(
     websocket: WebSocket,
     target: str,
@@ -3640,6 +3730,7 @@ async def websocket_passthrough_request(
     builtin_provider_route: bool = False,
     model: str | None = None,
     meter: WebSocketSessionMeter | None = None,
+    prepare_session: Callable[[], Awaitable[ConfiguredWebSocketSession | None]] | None = None,
 ):
     """
     WebSocket passthrough request handler.
@@ -3661,6 +3752,7 @@ async def websocket_passthrough_request(
         builtin_provider_route: Whether a built-in provider route serves the connection, so its URL names the provider
         model: The model the caller named before connecting, logged on a failure before the setup frame arrives
         meter: Prices the session from the client text frames delivered upstream, for an upstream that reports no usage
+        prepare_session: Accepts and configures a native provider session after admission
     """
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy.proxy_server import general_settings_view, proxy_config, proxy_logging_obj
@@ -3683,8 +3775,14 @@ async def websocket_passthrough_request(
             )
 
     litellm_call_id: Final = str(uuid.uuid4())
-
-    verbose_proxy_logger.info("WebSocket passthrough (%s): Starting WebSocket connection to %s", endpoint, target)
+    logged_target: Final = (
+        target
+        if prepare_session is None
+        else str(httpx.URL(target).copy_with(userinfo=None, path="/", query=None, fragment=None))
+    )
+    verbose_proxy_logger.info(
+        "WebSocket passthrough (%s): Starting WebSocket connection to %s", endpoint, logged_target
+    )
 
     # Only accept the WebSocket if requested (for generic usage)
     if accept_websocket:
@@ -3715,29 +3813,14 @@ async def websocket_passthrough_request(
         route_description="websocket_passthrough",
     )
 
-    def new_call_logging(call_start: datetime, call_id: str) -> LiteLLMLoggingObj:
-        return Logging(
-            model="unknown",
-            messages=[{"role": "user", "content": "WebSocket connection"}],
-            stream=True,
-            call_type="pass_through_endpoint",
-            start_time=call_start,
-            litellm_call_id=call_id,
-            function_id="websocket_passthrough",
-            dynamic_success_callbacks=team_callbacks.success_callbacks,
-            dynamic_failure_callbacks=team_callbacks.failure_callbacks,
-            kwargs=team_callbacks.logging_kwargs,
-        )
-
     def new_call_payload() -> PassthroughStandardLoggingPayload:
         return PassthroughStandardLoggingPayload(
-            url=target,
+            url=logged_target,
             request_body={},
             request_method="WEBSOCKET",
             cost_per_request=cost_per_request,
         )
 
-    logging_obj: Final = new_call_logging(start_time, litellm_call_id)
     passthrough_logging_payload: Final = new_call_payload()
 
     # Create a dummy request object for WebSocket connections to maintain compatibility
@@ -3746,6 +3829,7 @@ async def websocket_passthrough_request(
         def __init__(self, url: str, method: str = "WEBSOCKET", headers: dict[str, str] | None = None):
             self.url = httpx.URL(url)
             self.scope = websocket.scope
+            self.state = websocket.state if prepare_session is not None else None
             self.query_params = websocket.query_params
             self.method = method
             self.headers = headers or {}
@@ -3753,11 +3837,50 @@ async def websocket_passthrough_request(
         def __str__(self):
             return f"DummyRequest(url={self.url}, method={self.method})"
 
+    general_settings: Final = general_settings_view()
+    configured_key_header: Final = general_settings.get("litellm_key_header_name")
+    request_headers: Final = dict(redact_credential_headers(dict(websocket.headers)))
+    if prepare_session is not None:
+        request_headers.pop("sec-websocket-protocol", None)
+        if isinstance(configured_key_header, str):
+            request_headers.pop(configured_key_header.lower(), None)
     dummy_request: Final = DummyRequest(
-        url=target,
+        url=logged_target,
         method="WEBSOCKET",
-        headers=dict(redact_credential_headers(websocket.headers)) if hasattr(websocket, "headers") else {},
+        headers=request_headers,
     )
+    supplied_session_id: Final = (
+        get_chain_id_from_headers(dummy_request.headers) if prepare_session is not None else None
+    )
+    missing_session_policy: Final = general_settings.get("missing_session_id")
+    if prepare_session is not None and supplied_session_id is None and missing_session_policy == "reject":
+        await _deny_websocket_upgrade(websocket, "Send an x-litellm-session-id header", status_code=400)
+        return
+    if supplied_session_id is not None and websocket_message_exceeds_limit(
+        supplied_session_id, _WEBSOCKET_SESSION_ID_MAX_BYTES
+    ):
+        await websocket.close(code=1008, reason="Session ID exceeds the 1024-byte limit")
+        return
+    session_id: Final = supplied_session_id or (
+        str(uuid.uuid4()) if prepare_session is not None and missing_session_policy == "generate" else None
+    )
+
+    def new_call_logging(call_start: datetime, call_id: str) -> LiteLLMLoggingObj:
+        return Logging(
+            model="unknown",
+            messages=[{"role": "user", "content": "WebSocket connection"}],
+            stream=True,
+            call_type="pass_through_endpoint",
+            start_time=call_start,
+            litellm_call_id=call_id,
+            litellm_trace_id=session_id,
+            function_id="websocket_passthrough",
+            dynamic_success_callbacks=team_callbacks.success_callbacks,
+            dynamic_failure_callbacks=team_callbacks.failure_callbacks,
+            kwargs=team_callbacks.logging_kwargs,
+        )
+
+    logging_obj: Final = new_call_logging(start_time, litellm_call_id)
 
     # Initialize kwargs for logging using the same pattern as HTTP passthrough
     def init_call_kwargs(
@@ -3768,11 +3891,12 @@ async def websocket_passthrough_request(
     ) -> dict[str, object]:  # mutable-ok: the Vertex relay stamps the model from setup frames into these kwargs
         return HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
             user_api_key_dict=token,
-            _parsed_body={},  # WebSocket doesn't have a traditional request body
+            _parsed_body={"model": model} if prepare_session is not None and model is not None else {},
             passthrough_logging_payload=call_payload,
             litellm_call_id=call_id,
             request=dummy_request,
             logging_obj=call_logging,
+            websocket_session_id=session_id,
         )
 
     kwargs: Final = init_call_kwargs(user_api_key_dict, passthrough_logging_payload, litellm_call_id, logging_obj)
@@ -3790,7 +3914,7 @@ async def websocket_passthrough_request(
             api_key="",
             additional_args={
                 "complete_input_dict": {},
-                "api_base": target,
+                "api_base": logged_target,
                 "headers": upstream_headers,
             },
         )
@@ -3811,7 +3935,7 @@ async def websocket_passthrough_request(
 
     ledger: Final = _WebsocketTurnLedger(
         opening=_TurnAuthorization(
-            requested_model=_opening_model(target),
+            requested_model=_opening_model(logged_target),
             access_groups=tuple(user_api_key_dict.matched_model_access_groups or ()),
         ),
         started=start_time,
@@ -3848,25 +3972,25 @@ async def websocket_passthrough_request(
             key: value for key, value in call_kwargs.items() if key not in _EXPLICIT_SUCCESS_KWARGS
         }
         custom_llm_provider: Final = call_kwargs.get("custom_llm_provider")
-        GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-            async_coroutine=socket_logging.tracked(
-                pass_through_endpoint_logging.pass_through_async_success_handler(
-                    httpx_response=MockWebSocketResponse(target),
-                    response_body=frames,
-                    url_route=endpoint or "",
-                    result="websocket_connection_successful",
-                    start_time=ledger.started,
-                    end_time=end_time,
-                    logging_obj=call_logging,
-                    cache_hit=False,
-                    request_body={},
-                    passthrough_logging_payload=logged_payload,
-                    custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
-                    finalize_before_dispatch=False,
-                    **success_kwargs,
-                )
+
+        def success_event() -> Coroutine[object, object, None]:
+            return pass_through_endpoint_logging.pass_through_async_success_handler(
+                httpx_response=MockWebSocketResponse(logged_target),
+                response_body=frames,
+                url_route=endpoint or "",
+                result="websocket_connection_successful",
+                start_time=ledger.started,
+                end_time=end_time,
+                logging_obj=call_logging,
+                cache_hit=False,
+                request_body={},
+                passthrough_logging_payload=logged_payload,
+                custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+                finalize_before_dispatch=False,
+                **success_kwargs,
             )
-        )
+
+        GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=socket_logging.tracked(success_event()))
         bind_budget_reservation_to_callbacks(call_logging.litellm_params)
 
     def log_turn(lane: str | None, in_row: Callable[[Mapping[str, object]], bool]) -> None:
@@ -3890,30 +4014,79 @@ async def websocket_passthrough_request(
         ledger.close_turn(lane, end_time)
 
     ### CALL HOOKS ### - modify incoming data / reject request before calling the model
-    websocket_hook_data: Final = guardrail_request_data_with_streaming(
-        MappingProxyType({"litellm_call_id": litellm_call_id}), is_streaming=True
+    hook_data: Final = (
+        {
+            "litellm_call_id": litellm_call_id,
+            "model": model,
+            "tags": get_tags_from_request_body(_json_object(kwargs.get("litellm_params"))),
+            "metadata": {"session_id": session_id},
+        }
+        if prepare_session is not None and model is not None
+        else {"litellm_call_id": litellm_call_id}
     )
+    websocket_hook_data: Final = guardrail_request_data_with_streaming(MappingProxyType(hook_data), is_streaming=True)
     try:
-        await proxy_logging_obj.pre_call_hook(
+        updated_hook_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=websocket_hook_data,
             call_type="pass_through_endpoint",
         )
-    except Exception:
-        await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
+    except Exception as exc:
+        if prepare_session is None:
+            await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
+        elif error_status_code(exc, 500) == 429:
+            await _deny_websocket_upgrade(websocket, "WebSocket rate limit exceeded", status_code=429)
+            return
         raise
+    if (
+        prepare_session is not None
+        and model is not None
+        and (as_str_mapping(updated_hook_data) or {}).get("model") != model
+    ):
+        verbose_proxy_logger.warning("Native WebSocket admission refused: pre-call hook changed the authorized model")
+        await websocket.close(code=1008, reason="Soniox realtime cannot change the authorized model")
+        return
+    configured_session: Final = None if prepare_session is None else await prepare_session()
+    if prepare_session is not None and configured_session is None:
+        return
     if upstream_frame_kind is not None:
         proxy_logging_obj.leave_responses_websocket_reservation_to_close()
 
     unfinished_turn: Final = asyncio.Event()
+    failed_session_usage: WebSocketSessionUsage | None = None  # rebind-ok: usage recovered from an upstream failure
     try:
         verbose_proxy_logger.debug(
-            "WebSocket passthrough (%s): Establishing upstream connection to %s", endpoint, target
+            "WebSocket passthrough (%s): Establishing upstream connection to %s", endpoint, logged_target
         )
-        async with connect(
-            target,
-            additional_headers=upstream_headers,
-        ) as upstream_ws:
+        upstream_connection: Final = (
+            connect(target, additional_headers=upstream_headers)
+            if configured_session is None
+            else _DirectWebSocketConnect(
+                target,
+                additional_headers={
+                    **upstream_headers,
+                    "Authorization": configured_session.upstream_authorization.get_secret_value(),
+                },
+                proxy=None if urlparse(target).scheme == "ws" else True,
+                logger=logging.Logger("litellm.passthrough.websocket", logging.WARNING),
+            )
+        )
+        async with upstream_connection as upstream_ws:
+            deadline: Final = None if configured_session is None else configured_session.deadline
+            if configured_session is not None:
+                if deadline is not None and deadline <= asyncio.get_running_loop().time():
+                    await release_or_invalidate_budget_reservation(user_api_key_dict.budget_reservation)
+                    await upstream_ws.close()
+                    await websocket.close(code=4001, reason="Maximum session duration reached")
+                    return
+                await upstream_ws.send(configured_session.initial_message.get_secret_value())
+                configured_session.started()
+
+            async def close_upstream() -> None:
+                if configured_session is not None:
+                    configured_session.stopped()
+                await upstream_ws.close()
+
             verbose_proxy_logger.info(
                 "WebSocket passthrough (%s): Upstream connection established successfully", endpoint
             )
@@ -3924,12 +4097,12 @@ async def websocket_passthrough_request(
                 try:
                     while True:
                         message = await websocket.receive()
-                        message_type = message.get("type")
-                        if message_type == "websocket.disconnect":
-                            break
-
                         text_data: str | None = message.get("text")
                         bytes_data: bytes | None = message.get("bytes")
+                        if message.get("type") == "websocket.disconnect" or await _reject_oversized_client_frame(
+                            websocket, configured_session, text_data if text_data is not None else bytes_data
+                        ):
+                            break
 
                         if text_data is not None:
                             # Try to extract model from client setup message for Vertex AI Live
@@ -4017,14 +4190,14 @@ async def websocket_passthrough_request(
                                 break
                             observe_delivered_frame(bytes_data)
                     if not _turn_owed(upstream_frame_kind, websocket_messages, ledger):
-                        await upstream_ws.close()
+                        await close_upstream()
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     verbose_proxy_logger.exception(
                         "WebSocket passthrough (%s): error forwarding client message", endpoint
                     )
-                    await upstream_ws.close()
+                    await close_upstream()
 
             def _extract_vertex_live_model_from_setup_response(setup_response: Mapping[str, object]) -> None:
                 extracted_model: Final = _extract_model_from_vertex_ai_setup(setup_response)
@@ -4075,10 +4248,13 @@ async def websocket_passthrough_request(
                         pass
 
             async def relay_upstream_frame(upstream_message: str | bytes) -> None:
-                record_upstream_frame(upstream_message)
+                if configured_session is None:
+                    record_upstream_frame(upstream_message)
+                else:
+                    configured_session.received(upstream_message)
                 if not _client_socket_is_open(websocket):
                     if not _turn_owed(upstream_frame_kind, websocket_messages, ledger):
-                        await upstream_ws.close()
+                        await close_upstream()
                     return
                 try:
                     if isinstance(upstream_message, bytes):
@@ -4089,12 +4265,16 @@ async def websocket_passthrough_request(
                     if not _turn_owed(upstream_frame_kind, websocket_messages, ledger):
                         raise
 
+            upstream_connection_failed: Final = asyncio.Event()
+
             async def forward_upstream_to_client() -> Close | None:
                 try:
                     while True:
                         await relay_upstream_frame(await upstream_ws.recv())
                 except (ConnectionClosedOK, ConnectionClosedError) as e:
                     verbose_proxy_logger.debug("Upstream WebSocket connection closed: %s", e)
+                    if isinstance(e, ConnectionClosedError):
+                        upstream_connection_failed.set()
                     return e.rcvd
                 except WebSocketDisconnect:
                     verbose_proxy_logger.debug(
@@ -4116,7 +4296,11 @@ async def websocket_passthrough_request(
             upstream_task: Final = asyncio.create_task(forward_upstream_to_client())
             tasks: Final = (client_task, upstream_task)
 
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            remaining: Final = None if deadline is None else max(0.0, deadline - asyncio.get_running_loop().time())
+            completed, _ = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            if configured_session is not None:
+                configured_session.stopped()
+            session_expired: Final = not completed
             if client_task.done() and _turn_owed(upstream_frame_kind, websocket_messages, ledger):
                 await asyncio.wait((upstream_task,), timeout=walkout_turn_drain_seconds)
             if _turn_owed(upstream_frame_kind, websocket_messages, ledger):
@@ -4138,19 +4322,36 @@ async def websocket_passthrough_request(
                 if exception is not None:
                     raise exception
 
-            upstream_close: Final = _upstream_close_to_relay(task.result() for task in done)
-            if upstream_close is not None and _client_socket_is_open(websocket):
+            upstream_close: Final = _upstream_close_to_relay(
+                (task.result() for task in done), relay_normal_close=configured_session is not None
+            )
+            if configured_session is not None:
+                await upstream_ws.close()
+            session_usage: Final = configured_session.usage() if configured_session is not None else None
+            if session_expired and _client_socket_is_open(websocket):
+                await websocket.close(code=4001, reason="Maximum session duration reached")
+            elif upstream_close is not None and _client_socket_is_open(websocket):
                 await websocket.close(
                     code=upstream_close.code,
                     reason=truncated_close_reason(upstream_close.reason),
                 )
+
+            if configured_session is not None and session_usage is not None:
+                provider_error: Final = configured_session.provider_error or (
+                    502 if upstream_connection_failed.is_set() and not configured_session.finished else None
+                )
+                if provider_error is not None:
+                    failed_session_usage = session_usage  # rebind-ok: pass the charge to the failure hook
+                    raise HTTPException(status_code=provider_error, detail="Upstream WebSocket error")
+                _log_session_usage(logging_obj, session_usage)
+                log_turn(None, _every_frame)
 
             if meter is not None:
                 _log_session_usage(logging_obj, meter.price(metered_total))
             if is_vertex_live:
                 kwargs[FORWARDED_LIVE_AUDIO_KWARG] = forwarded_live_audio
 
-            if _session_end_needs_a_row(upstream_frame_kind, websocket_messages, ledger):
+            if configured_session is None and _session_end_needs_a_row(upstream_frame_kind, websocket_messages, ledger):
                 lanes_in_flight: Final = (
                     () if upstream_frame_kind is None else _lanes_in_flight(upstream_frame_kind, websocket_messages)
                 )
@@ -4174,12 +4375,15 @@ async def websocket_passthrough_request(
             user_api_key_dict=user_api_key_dict,
             original_exception=exc,
             request_data=_build_passthrough_failure_request_payload(
-                parsed_body=None if model is None else {"model": model},
+                parsed_body=_websocket_failure_body(
+                    model, kwargs, has_configured_session=configured_session is not None
+                ),
                 kwargs=kwargs,
                 logging_obj=logging_obj,
                 custom_llm_provider=None,
-                url=httpx.URL(target),
+                url=httpx.URL(logged_target),
                 builtin_provider_route=builtin_provider_route,
+                websocket_session_id=session_id,
             ),
             traceback_str=traceback.format_exc(
                 limit=MAXIMUM_TRACEBACK_LINES_TO_LOG,
@@ -4192,20 +4396,42 @@ async def websocket_passthrough_request(
                 reason="Upstream connection rejected",
             )
     except Exception as e:
-        verbose_proxy_logger.exception(
-            "WebSocket passthrough (%s): unexpected error while proxying WebSocket", endpoint
+        if failed_session_usage is None:
+            verbose_proxy_logger.exception(
+                "WebSocket passthrough (%s): unexpected error while proxying WebSocket", endpoint
+            )
+        if configured_session is not None and ledger.logged_turns:
+            # The queued success callback already owns this session's charge.
+            return
+        recovered_usage: Final = (
+            failed_session_usage
+            if failed_session_usage is not None
+            else configured_session.usage()
+            if configured_session is not None
+            else None
         )
+        if recovered_usage is not None:
+            await _record_websocket_failure_usage(logging_obj, kwargs, recovered_usage, model)
 
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=_build_passthrough_failure_request_payload(
-                parsed_body=None if model is None else {"model": model},
+                parsed_body=_websocket_failure_body(
+                    model, kwargs, has_configured_session=configured_session is not None
+                ),
                 kwargs=kwargs,
                 logging_obj=logging_obj,
-                custom_llm_provider=None,
-                url=httpx.URL(target),
+                custom_llm_provider=None if recovered_usage is None else recovered_usage.custom_llm_provider,
+                upstream_usage=(
+                    None
+                    if recovered_usage is None
+                    else UpstreamReportedUsage(response_cost=recovered_usage.response_cost, total_tokens=None)
+                ),
+                url=httpx.URL(logged_target),
+                upstream_model=None if recovered_usage is None else recovered_usage.model,
                 builtin_provider_route=builtin_provider_route,
+                websocket_session_id=session_id,
             ),
             traceback_str=traceback.format_exc(
                 limit=MAXIMUM_TRACEBACK_LINES_TO_LOG,
@@ -4219,14 +4445,20 @@ async def websocket_passthrough_request(
             if _client_socket_is_open(websocket):
                 await websocket.close()
         finally:
-            await proxy_logging_obj.arelease_responses_websocket_slot(
-                user_api_key_dict,
-                _passthrough_close(
-                    upstream_frame_kind,
-                    unfinished_turn.is_set() or _turn_owed(upstream_frame_kind, websocket_messages, ledger),
-                ),
-                socket_logging.finished,
+            limiter: Final = (
+                proxy_logging_obj.get_proxy_hook("parallel_request_limiter") if configured_session is not None else None
             )
+            if limiter is not None and not isinstance(limiter, ParallelRequestLimiterHook):
+                await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
+            else:
+                await proxy_logging_obj.arelease_responses_websocket_slot(
+                    user_api_key_dict,
+                    _passthrough_close(
+                        upstream_frame_kind,
+                        unfinished_turn.is_set() or _turn_owed(upstream_frame_kind, websocket_messages, ledger),
+                    ),
+                    socket_logging.finished,
+                )
 
 
 def _content_type_header(response: httpx.Response) -> str:

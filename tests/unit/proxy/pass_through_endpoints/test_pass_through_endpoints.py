@@ -12,7 +12,7 @@ import zlib
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Final, Optional, cast
@@ -8126,11 +8126,16 @@ def _patched_websocket_passthrough_environment(upstream_ws):
             "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
             return_value=FakeUpstreamConnect(upstream_ws),
         ),
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints._DirectWebSocketConnect",
+            return_value=FakeUpstreamConnect(upstream_ws),
+        ),
         patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as mock_worker,
     ):
-        mock_proxy_logging.pre_call_hook = AsyncMock(return_value={})
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
         mock_proxy_logging.post_call_success_hook = AsyncMock()
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.get_proxy_hook.return_value = None
         mock_proxy_logging.arelease_responses_websocket_slot = AsyncMock()
         mock_worker.ensure_initialized_and_enqueue = MagicMock(
             side_effect=lambda async_coroutine: async_coroutine.close()
@@ -8140,6 +8145,294 @@ def _patched_websocket_passthrough_environment(upstream_ws):
 
 async def _pending_receive():
     await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("policy_model", ["soniox-rt", "other-model"])
+async def test_soniox_refuses_pre_call_model_changes(monkeypatch: pytest.MonkeyPatch, policy_model: str) -> None:
+    from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
+
+    class ModelPolicy(CustomLoggerV2):
+        @on(Hook.pre_call, writes={Field.model})
+        async def enforce(self, view: object, context: CallContext[object]) -> Patch:
+            return Patch().set(Field.model, policy_model)
+
+    socket: Final = _client_websocket(_pending_receive)
+    prepare_session: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(litellm, "callbacks", [ModelPolicy()])
+    with _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging:
+        proxy_logging.pre_call_hook = ProxyLogging(user_api_key_cache=UserApiKeyCache()).pre_call_hook
+        await websocket_passthrough_request(
+            websocket=socket,
+            target="wss://provider.example/transcribe-websocket",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            endpoint="/soniox",
+            model="soniox-rt",
+            accept_websocket=False,
+            prepare_session=prepare_session,
+        )
+    assert prepare_session.await_count == (1 if policy_model == "soniox-rt" else 0)
+    assert socket.close.await_args == (
+        None
+        if policy_model == "soniox-rt"
+        else call(code=1008, reason="Soniox realtime cannot change the authorized model")
+    )
+
+
+@pytest.mark.parametrize(
+    ("hook_name", "rewrite_field"),
+    [
+        ("during_call", None),
+        ("pre_deployment_call", None),
+        ("pre_deployment_call", "provider_request_body"),
+        ("post_deployment_success", None),
+        ("post_deployment_success", "response"),
+        ("post_call_success", None),
+        ("post_call_success", "response"),
+    ],
+)
+async def test_soniox_refuses_active_v2_policy_hooks_but_allows_observers(
+    monkeypatch: pytest.MonkeyPatch, hook_name: str, rewrite_field: str | None
+) -> None:
+    from litellm.integrations.custom_logger_v2 import CustomLoggerV2, Hook, on
+    from litellm.integrations.custom_logger_v2.enums import Activation, Field
+    from litellm.integrations.custom_logger_v2.selection import Selection
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_has_unsupported_content_controls
+
+    hook: Final = Hook(hook_name)
+    writes: Final = frozenset({Field(rewrite_field)}) if rewrite_field is not None else frozenset()
+
+    class Policy(CustomLoggerV2):
+        @on(hook, writes=writes, may_abort=not writes)
+        async def enforce(self, _context: object) -> None:
+            return None
+
+    class Observer(CustomLoggerV2):
+        @on(hook)
+        async def observe(self, _context: object) -> None:
+            return None
+
+    class OptInPolicy(Policy):
+        selection = Selection(name="opt-in-policy", activation=Activation.opt_in)
+
+    monkeypatch.setattr(litellm, "callbacks", [Observer()])
+    request: Final = Request({"type": "http", "headers": []})
+    assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
+    monkeypatch.setattr(litellm, "callbacks", [Policy()])
+    assert await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
+    monkeypatch.setattr(litellm, "callbacks", [OptInPolicy()])
+    assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
+
+
+@pytest.mark.parametrize("model", ["first,second", " leading-space", "trailing-space "])
+async def test_soniox_requires_a_single_requested_model_group(model: str) -> None:
+    from fastapi import WebSocketException
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import soniox_user_api_key_auth
+
+    websocket: Final = _client_websocket(_pending_receive)
+    websocket.query_params = {"model": model}
+    with pytest.raises(WebSocketException, match="Specify one Soniox model group") as exc:
+        await soniox_user_api_key_auth(websocket)
+    assert exc.value.code == 1008
+
+
+@pytest.mark.parametrize("iterator", [False, True])
+async def test_soniox_refuses_legacy_streaming_filters(monkeypatch: pytest.MonkeyPatch, iterator: bool) -> None:
+    from collections.abc import AsyncGenerator, AsyncIterable
+
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_has_unsupported_content_controls
+
+    class ChunkFilter(CustomLogger):
+        async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> object:
+            return response.replace("redact", "[filtered]")
+
+    class IteratorFilter(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: dict[str, object]
+        ) -> AsyncGenerator[object, None]:
+            async for chunk in response:
+                if chunk != "redact":
+                    yield chunk
+
+    request: Final = Request({"type": "http", "headers": []})
+    monkeypatch.setattr(litellm, "callbacks", [CustomLogger()])
+    assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
+    monkeypatch.setattr(litellm, "callbacks", [IteratorFilter() if iterator else ChunkFilter()])
+    assert await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
+
+
+async def test_soniox_refuses_guardrail_only_for_the_team_that_uses_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_has_unsupported_content_controls
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    guardrail: Final = CustomGuardrail(guardrail_name="team-only", event_hook=GuardrailEventHooks.during_call)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    request: Final = Request({"type": "http", "headers": []})
+
+    assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
+    assert await _soniox_has_unsupported_content_controls(
+        UserAPIKeyAuth(team_metadata={"guardrails": ["team-only"]}), "soniox-rt", request, ""
+    )
+
+
+def test_soniox_refuses_a_deployment_with_its_own_guardrail() -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_deployment_matches_upstream
+    from litellm.types.router import DeploymentTypedDict
+
+    deployment: Final = cast(
+        DeploymentTypedDict,
+        {"model_name": "soniox-rt", "litellm_params": {"model": "soniox/stt-rt-v6", "guardrails": ["only-this-deployment"]}},
+    )
+    assert not _soniox_deployment_matches_upstream(deployment, "wss://provider.example", "test-key", None)
+
+
+@pytest.mark.parametrize(
+    ("key_expiry_seconds", "jwt_expiry_seconds", "expected_seconds"),
+    (
+        pytest.param(300, 30, 30, id="jwt-expires-first"),
+        pytest.param(30, 300, 30, id="key-expires-first"),
+        pytest.param(None, 30, 30, id="only-jwt-expires"),
+        pytest.param(30, None, 30, id="only-key-expires"),
+        pytest.param(None, None, None, id="no-expiry"),
+    ),
+)
+def test_soniox_uses_the_first_credential_expiry(
+    key_expiry_seconds: int | None, jwt_expiry_seconds: int | None, expected_seconds: int | None
+) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_auth_seconds_remaining
+
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    expires: Final = now + timedelta(seconds=key_expiry_seconds) if key_expiry_seconds is not None else None
+    jwt_claims: Final = {"exp": int(now.timestamp()) + jwt_expiry_seconds} if jwt_expiry_seconds is not None else None
+    auth: Final = UserAPIKeyAuth(api_key="mapped-key", expires=expires, jwt_claims=jwt_claims)
+
+    assert _soniox_auth_seconds_remaining(auth, now) == expected_seconds
+
+
+def test_configured_websocket_returns_the_handshake_error_without_following_redirects() -> None:
+    from websockets.datastructures import Headers as WebSocketHeaders
+    from websockets.exceptions import InvalidStatus
+    from websockets.http11 import Response as HandshakeResponse
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _DirectWebSocketConnect
+
+    connection: Final = _DirectWebSocketConnect("wss://provider.example")
+    headers: Final = WebSocketHeaders({"Location": "wss://other.example"})
+    rejection: Final = InvalidStatus(HandshakeResponse(307, "Temporary Redirect", headers))
+
+    assert connection.process_redirect(rejection) is rejection
+
+
+@pytest.mark.asyncio
+async def test_configured_websocket_admission_uses_starlette_trace_header_precedence() -> None:  # test-quality-ok: spy at the header logging boundary
+    socket: Final = _client_websocket(_pending_receive)
+    headers: Final = Headers(
+        raw=[
+            (b"x-litellm-trace-id", b"first-trace"),
+            (b"x-litellm-trace-id", b"second-trace"),
+            (b"sec-websocket-protocol", b"openai-insecure-api-key.test-virtual-key"),
+        ]
+    )
+    socket.headers = headers
+
+    async def no_session() -> None:
+        return None
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import redact_credential_headers
+
+    with (
+        _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging,
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.redact_credential_headers",
+            wraps=redact_credential_headers,
+        ) as redact,
+    ):
+        await websocket_passthrough_request(
+            websocket=socket,
+            target="wss://provider.example/transcribe-websocket",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            endpoint="/soniox",
+            model="soniox/stt-rt-v5",
+            accept_websocket=False,
+            prepare_session=no_session,
+        )
+
+    assert (
+        proxy_logging.pre_call_hook.await_args.kwargs["data"]["metadata"]["session_id"] == headers["x-litellm-trace-id"]
+    )
+    assert "sec-websocket-protocol" not in redact.call_args.args[0]
+
+
+@pytest.mark.parametrize("header", ["x-litellm-trace-id", "x-litellm-session-id"])
+@pytest.mark.asyncio
+async def test_configured_websocket_rejects_session_ids_over_the_byte_limit(header: str) -> None:
+    socket: Final = _client_websocket(_pending_receive)
+    socket.headers = {header: "é" * 513}
+    prepare_session: Final = AsyncMock(return_value=None)
+
+    with _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging:
+        await websocket_passthrough_request(
+            websocket=socket,
+            target="wss://provider.example/transcribe-websocket",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            endpoint="/soniox",
+            model="soniox/stt-rt-v5",
+            accept_websocket=False,
+            prepare_session=prepare_session,
+        )
+
+    socket.close.assert_awaited_once_with(code=1008, reason="Session ID exceeds the 1024-byte limit")
+    proxy_logging.pre_call_hook.assert_not_awaited()
+    prepare_session.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_configured_websocket_closes_before_setup_and_releases_admission(
+    monkeypatch: pytest.MonkeyPatch, native_budgets_on: None
+) -> None:
+    from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
+    from litellm.proxy import proxy_server
+    from litellm.redis.stores.connection import connect
+    from litellm.redis.stores.spend_counters import SpendCounterStore
+
+    upstream: Final = RecordingUpstreamWebSocket()
+    socket: Final = _client_websocket(_pending_receive)
+    auth: Final = UserAPIKeyAuth(api_key="deadline-test-key")
+    counter: Final = "spend:key:deadline-test-key"
+    store: Final = SpendCounterStore(connect(None).spend_counters())
+    monkeypatch.setattr(proxy_server, "spend_counter_store", store)
+    auth.budget_reservation = await native_reservation(
+        store, auth, [{"counter_key": counter, "entity_type": "Key", "entity_id": "deadline-test-key"}], 0.5
+    )
+    assert store.get_local(counter) == pytest.approx(0.5)
+
+    async def configure() -> SonioxPassthroughSession:
+        return SonioxPassthroughSession('{"model":"stt-rt-v5"}', "wire-fixture", 0.001, deadline=0.0)
+
+    with _patched_websocket_passthrough_environment(upstream) as proxy_logging:
+        async with asyncio.timeout(5):
+            await websocket_passthrough_request(
+                websocket=socket,
+                target="wss://example.invalid/transcribe-websocket",
+                custom_headers={},
+                user_api_key_dict=auth,
+                endpoint="/soniox",
+                accept_websocket=False,
+                prepare_session=configure,
+            )
+
+    upstream.send.assert_not_awaited()
+    upstream.close.assert_awaited_once()
+    socket.close.assert_awaited_once_with(code=4001, reason="Maximum session duration reached")
+    proxy_logging.arelease_responses_websocket_slot.assert_awaited_once()
+    assert store.get_local(counter) == pytest.approx(0.0)
 
 
 @pytest.mark.asyncio
@@ -10494,9 +10787,11 @@ DEEPGRAM_FINAL_FRAME = json.dumps(
 DEEPGRAM_METADATA_FRAME = json.dumps({"type": "Metadata", "request_id": "req-1", "duration": 2.5, "channels": 1})
 
 
-async def _relay_deepgram_listen(upstream_ws, client_receive):
+async def _relay_deepgram_listen(upstream_ws, client_receive, headers: Headers | None = None):
     """Runs the generic relay the way the Deepgram route does and returns (client websocket, success handler mock)"""
     websocket = _client_websocket(client_receive)
+    if headers is not None:
+        websocket.headers = headers
     with (
         _patched_websocket_passthrough_environment(upstream_ws),
         patch(  # test-quality-ok: pass_through_endpoint_logging is a module global read inside websocket_passthrough_request; there is no injection seam
@@ -10515,6 +10810,16 @@ async def _relay_deepgram_listen(upstream_ws, client_receive):
             accept_websocket=False,
         )
     return websocket, success_handler
+
+
+async def test_deepgram_websocket_passthrough_uses_first_repeated_tags_header() -> None:
+    upstream = FakeUpstreamWebSocket(DEEPGRAM_FINAL_FRAME)
+    headers = Headers(raw=[(b"tags", b"first"), (b"tags", b"second")])
+
+    _, success_handler = await _relay_deepgram_listen(upstream, _pending_receive, headers)
+
+    details = success_handler.call_args.kwargs["logging_obj"].model_call_details
+    assert details["litellm_params"]["metadata"]["tags"] == ["first"]
 
 
 @pytest.mark.asyncio
@@ -11732,6 +12037,31 @@ async def test_pass_through_request_leaves_cost_router_logger_working():
     assert not raised, f"cost router logger raised on the passthrough logging params: {raised[0].exc_info}"
 
 
+@pytest.mark.parametrize("session_id", (None, "trace"))
+def test_soniox_logging_keeps_agent_attribution(session_id: str | None) -> None:
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", agent_id="agent-fixture", request_route="/soniox")
+    request: Final = MagicMock(spec=Request)
+    request.method = "WEBSOCKET"
+    request.url = httpx.URL("http://localhost/soniox")
+    request.headers = Headers({})
+    request.scope = {}
+
+    kwargs: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=request,
+        user_api_key_dict=auth,
+        passthrough_logging_payload=MagicMock(),
+        logging_obj=MagicMock(),
+        _parsed_body={},
+        litellm_call_id="session-test",
+        websocket_session_id=session_id,
+    )
+
+    metadata: Final = kwargs["litellm_params"]["metadata"]
+    assert "user_api_key_auth" not in metadata
+    assert metadata.get("session_id") == session_id
+    assert metadata.get("agent_id") == "agent-fixture"
+
+
 @pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])
 def test_passthrough_client_cannot_forge_session_id_omission(client_metadata_key: str):
     """The omit marker is proxy-owned: only the pre-call policy may set it. A pass-through body that carries
@@ -12235,6 +12565,52 @@ async def test_websocket_passthrough_connect_failure_logs_the_model_the_caller_n
 ):
     failure: Final = await _run_websocket_connect_failure(failure_kind, _VERTEX_LIVE_TARGET, True, model=model)
     assert failure.request_data["model"] == expected_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["rejected_handshake", "unreachable_host"])
+async def test_soniox_logs_upstream_origin_and_deployment_on_connect_failure(
+    failure_kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
+
+    target: Final = "wss://fixture-user:fixture-password@provider.example:8443/fixture-path?mode=fixture-query"
+    expected_origin: Final = "wss://provider.example:8443/"
+    deployment: Final = {"id": "soniox-deployment"}
+    websocket: Final = _client_websocket(_pending_receive)
+    setattr(websocket.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY, deployment)
+
+    async def configure() -> SonioxPassthroughSession:
+        return SonioxPassthroughSession('{"model":"stt-rt-v5"}', "wire-fixture", 0.001)
+
+    with (
+        _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging,
+        patch(
+            f"{_PT_MODULE}._DirectWebSocketConnect",
+            side_effect=_websocket_connect_failure(failure_kind),
+        ) as connect_to_provider,
+        caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name),
+    ):
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target=target,
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            endpoint="/soniox",
+            accept_websocket=False,
+            model="soniox/stt-rt-v5",
+            prepare_session=configure,
+        )
+
+    assert connect_to_provider.call_args.args[0] == target
+    request_data: Final = proxy_logging.post_call_failure_hook.await_args.kwargs["request_data"]
+    assert request_data["litellm_params"]["proxy_server_request"]["url"] == expected_origin
+    assert request_data["passthrough_logging_payload"]["url"] == expected_origin
+    assert request_data["metadata"]["model_info"] == deployment
+    assert f"Establishing upstream connection to {expected_origin}" in caplog.text
+    assert all(
+        marker not in caplog.text for marker in ("fixture-user", "fixture-password", "fixture-path", "fixture-query")
+    )
 
 
 async def _run_websocket_connect_failure(

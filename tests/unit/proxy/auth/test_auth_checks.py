@@ -2853,6 +2853,25 @@ def test_chat_routes_require_the_user_param_when_enforced(route: str) -> None:
     _enforce_user_param_check({"enforce_user_param": True}, request, {"user": "u"}, route)
 
 
+def test_fixed_websocket_requires_an_end_user_header_when_enforced() -> None:
+    from fastapi import HTTPException, Request
+
+    from litellm.proxy.auth.auth_checks import _enforce_user_param_check
+
+    settings: Final = {"enforce_user_param": True}
+    scope: Final = {
+        "type": "http",
+        "method": "GET",
+        "path": "/soniox",
+        "headers": [],
+        "litellm_fixed_model_websocket": True,
+    }
+    with pytest.raises(HTTPException, match="requires an end-user ID header"):
+        _enforce_user_param_check(settings, Request(scope), {}, "/soniox")
+    with_identity: Final = Request({**scope, "headers": [(b"x-litellm-end-user-id", b"listener")]})
+    _enforce_user_param_check(settings, with_identity, {}, "/soniox")
+
+
 @pytest.mark.parametrize("route", ("/v1/chat/completions", "/queue/chat/completions"))
 def test_spent_proxy_budget_refuses_chat_routes(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
     from litellm.proxy.auth.auth_checks import _global_proxy_budget_check

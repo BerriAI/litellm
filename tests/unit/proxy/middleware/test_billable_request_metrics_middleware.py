@@ -21,6 +21,7 @@ from starlette.testclient import TestClient
 
 from litellm.constants import OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX
 from litellm.proxy._types import LiteLLMRoutes
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.db.gateway_request_tracking import GatewayRequestAccumulator
 from litellm.proxy.middleware.billable_request_metrics_middleware import (
     BillableCategory,
@@ -201,6 +202,13 @@ def test_classify_billable(path: str, expected: Tuple[BillableCategory, str]):
 )
 def test_classify_non_billable_returns_none(path: str):
     assert classify_billable_request(path) is None
+
+
+def test_native_soniox_route_does_not_classify_http_passthrough_as_inference():
+    assert RouteChecks.is_llm_api_route("/soniox") is True
+    assert RouteChecks.is_llm_api_route("/soniox/custom-passthrough") is False
+    assert classify_billable_request("/soniox") is None
+    assert classify_billable_request("/soniox/custom-passthrough") is None
 
 
 @pytest.mark.usefixtures("configured_eu_jev_route")
