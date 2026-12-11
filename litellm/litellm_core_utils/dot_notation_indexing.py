@@ -86,6 +86,7 @@ def _parse_path_segments(path: str) -> list[str]:
 
     Handles:
     - Dot notation: "a.b.c" → ["a", "b", "c"]
+    - Escaped dots: "a\\.b.c" → ["a.b", "c"] (matching get_nested_value)
     - Array wildcards: "a[*].b" → ["a", "[*]", "b"]
     - Array indices: "a[0].b" → ["a", "[0]", "b"]
 
@@ -101,10 +102,16 @@ def _parse_path_segments(path: str) -> list[str]:
     """
     import re
 
+    # Honor backslash-escaped dots ("\."), matching get_nested_value:
+    # hide them behind a placeholder so they are not treated as separators
+    placeholder: Final = "\x00"
+    path = path.replace("\\.", placeholder)
+
     # Match field names OR bracket expressions
     # Pattern: field_name (anything except . or [) | [anything_in_brackets except [ or ]]
     pattern: Final = r"[^\.\[]+|\[[^\]\[]*\]"
-    segments: Final = re.findall(pattern, path)
+    found: list[str] = re.findall(pattern, path)
+    segments: Final = [segment.replace(placeholder, ".") for segment in found]
     return segments
 
 
