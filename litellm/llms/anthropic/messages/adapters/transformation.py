@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_part
 from litellm.llms.anthropic.messages.deferred_tools import is_deferred, routed_deferred_tools_mode
@@ -41,7 +42,11 @@ from litellm.llms.anthropic.messages.utils import (
     thinking_off_switch,
     unset_reasoning_effort,
 )
-from litellm.llms.bedrock.common_utils import bedrock_capability_model, is_bedrock_application_inference_profile_arn
+from litellm.llms.bedrock.common_utils import (
+    bedrock_capability_model,
+    is_bedrock_application_inference_profile_arn,
+    strip_bedrock_routing_prefix,
+)
 from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
 from litellm.responses.utils import auto_reasoning_summary
 
@@ -539,9 +544,12 @@ _BlockT = TypeVar("_BlockT", bound=Mapping[str, object])
 
 _CLAUDE_OVER_REASONING_EFFORT_PROVIDERS: Final = frozenset({LlmProviders.KYMA.value})
 UNRESOLVED_ARN_EFFORT_WITHOUT_THINKING_WARNING: Final = (
-    "Dropping `output_config` for model=%s under drop_params: an application inference profile ARN does not name "
-    "its model, so LiteLLM cannot tell whether it takes an effort without a `thinking` block. Set `base_model` on "
-    "the deployment (for example `us.anthropic.claude-opus-4-8`) to send it."
+    "Dropping `output_config.effort` for model=%s: an application inference profile ARN does not name its model, "
+    "so LiteLLM cannot tell whether it takes an effort without a `thinking` block. Set `base_model` on the "
+    "deployment (for example `us.anthropic.claude-opus-4-8`) to send it."
+)
+EFFORT_UNSUPPORTED_WITHOUT_THINKING_WARNING: Final = (
+    "Dropping `output_config.effort` for model=%s: the model does not take an effort parameter."
 )
 
 
@@ -1547,7 +1555,6 @@ class LiteLLMAnthropicMessagesAdapter:
         anthropic_message_request: AnthropicMessagesRequest,
         new_kwargs: ChatCompletionRequest,
         custom_llm_provider: str | None,
-        drop_params: bool,
         deployment_model_info: Mapping[str, object] | None,
     ) -> None:
         """Forward the effort-bearing part of ``output_config`` to a Bedrock Claude target.
@@ -1558,6 +1565,11 @@ class LiteLLMAnthropicMessagesAdapter:
         only ``effort`` goes, since the other keys (``task_budget``) never reached Converse there and
         it rejects them, and only through the ``bedrock`` provider, since an ARN-named model on another
         (``litellm_proxy``) never got it there.
+
+        Without ``thinking`` the effort also goes only to a model known to take it. Clients like Claude
+        Code send it with ``thinking`` off, and to model names they don't recognize, and the effort was
+        always dropped there, so a model without effort support or a profile ARN that names no model
+        keeps that drop instead of turning those requests into Bedrock 400s.
         """
         if "output_config" not in anthropic_message_request or not self._is_bedrock_claude_target(new_kwargs["model"]):
             return
@@ -1575,16 +1587,27 @@ class LiteLLMAnthropicMessagesAdapter:
         if not effort_config:
             return
         model: Final = new_kwargs["model"]
-        if (
-            drop_params
-            and not has_thinking
-            and is_bedrock_application_inference_profile_arn(
-                bedrock_capability_model(model, deployment_base_model(deployment_model_info))
-            )
-        ):
-            litellm.verbose_logger.warning(UNRESOLVED_ARN_EFFORT_WITHOUT_THINKING_WARNING, model)
+        unsupported_effort_warning: Final = (
+            None if has_thinking else self._bedrock_effort_unsupported_warning(model, deployment_model_info)
+        )
+        if unsupported_effort_warning is not None:
+            litellm.verbose_logger.warning(unsupported_effort_warning, model)
             return
         new_kwargs["output_config"] = effort_config  # rebind-ok: out-param store like its sibling translators
+
+    @staticmethod
+    def _bedrock_effort_unsupported_warning(
+        model: str, deployment_model_info: Mapping[str, object] | None
+    ) -> str | None:
+        capability_model: Final = strip_bedrock_routing_prefix(
+            bedrock_capability_model(model, deployment_base_model(deployment_model_info))
+        )
+        if is_bedrock_application_inference_profile_arn(capability_model):
+            return UNRESOLVED_ARN_EFFORT_WITHOUT_THINKING_WARNING
+        takes_effort: Final = AnthropicConfig.model_supports_effort_param(
+            capability_model, "bedrock"
+        ) or AnthropicConfig.is_adaptive_thinking_model(capability_model, "bedrock")
+        return None if takes_effort else EFFORT_UNSUPPORTED_WITHOUT_THINKING_WARNING
 
     def _translate_output_format_to_openai(
         self,
@@ -1694,7 +1717,6 @@ class LiteLLMAnthropicMessagesAdapter:
             anthropic_message_request=anthropic_message_request,
             new_kwargs=new_kwargs,
             custom_llm_provider=custom_llm_provider,
-            drop_params=drop_params,
             deployment_model_info=deployment_model_info,
         )
         ## CONVERT ANTHROPIC MESSAGES TO OPENAI, after tools and thinking pick the route

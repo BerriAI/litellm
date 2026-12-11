@@ -7561,6 +7561,32 @@ def test_converse_refuses_a_reasoning_effort_tier_the_model_cannot_take(local_mo
         )
 
 
+@pytest.mark.parametrize("global_drop_params", [False, True])
+def test_converse_drops_a_reasoning_effort_tier_the_model_cannot_take_under_drop_params(
+    local_model_cost_map, monkeypatch, global_drop_params
+):
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "xhigh"},
+        optional_params={},
+        model=model,
+        drop_params=not global_drop_params,
+    )
+
+    sent: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={} if global_drop_params else {"drop_params": True},
+        headers={},
+    )["additionalModelRequestFields"]
+
+    assert "output_config" not in sent
+    assert sent["thinking"]["type"] == "adaptive"
+
+
 @pytest.mark.parametrize("effort", ["high", "xhigh", "max"])
 @pytest.mark.parametrize("litellm_params", [{}, {"drop_params": True}])
 def test_converse_keeps_the_effort_for_a_claude_id_the_cost_map_does_not_list_yet(

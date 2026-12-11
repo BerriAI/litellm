@@ -7298,30 +7298,46 @@ async def test_bedrock_converse_claude_without_a_thinking_block_gets_only_the_ef
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("drop_params_source", "forwards_effort"),
-    [("request", False), ("global", False), ("none", True)],
-)
-async def test_bedrock_converse_claude_without_effort_support_drops_the_effort_only_under_drop_params(
-    _converse_route: respx.Route, monkeypatch: pytest.MonkeyPatch, drop_params_source: str, forwards_effort: bool
+@pytest.mark.parametrize("model", [_CONVERSE_NO_EFFORT_MODEL, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"])
+@pytest.mark.parametrize("drop_params_source", ["none", "request", "global"])
+async def test_bedrock_converse_claude_without_effort_support_gets_no_effort_without_a_thinking_block(
+    _converse_route: respx.Route, monkeypatch: pytest.MonkeyPatch, model: str, drop_params_source: str
 ) -> None:
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 
-    assert not AnthropicConfig.model_supports_effort_param(_CONVERSE_NO_EFFORT_MODEL, "bedrock"), (
-        "precondition from model_prices_and_context_window.json: Claude Haiku 4.5 takes no effort (2026-10-29)"
+    assert not AnthropicConfig.model_supports_effort_param(model, "bedrock"), (
+        "precondition from model_prices_and_context_window.json: Claude Haiku 4.5 and Sonnet 4.5 take no effort "
+        "(2026-12-10)"
     )
     if drop_params_source == "global":
         monkeypatch.setattr(litellm, "drop_params", True)
 
     await litellm.anthropic.messages.acreate(
-        model=f"bedrock/converse/{_CONVERSE_NO_EFFORT_MODEL}",
+        model=f"bedrock/converse/{model}",
         max_tokens=64,
         messages=[{"role": "user", "content": "Name the capital of France."}],
+        thinking=None,
         output_config={"effort": "high"},
         **({"drop_params": True} if drop_params_source == "request" else {}),
     )
 
-    assert ("output_config" in _sent_converse_fields(_converse_route)) is forwards_effort
+    assert "output_config" not in _sent_converse_fields(_converse_route)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("requested", "sent"), [("medium", "high"), ("low", "low"), ("high", "high")])
+async def test_bedrock_converse_claude_gets_the_effort_rounded_onto_the_deployment_declared_levels(
+    _converse_route: respx.Route, requested: str, sent: str
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config={"effort": requested, "format": _CITY_FORMAT},
+        model_info={"reasoning_effort_levels": ["low", "high"]},
+    )
+
+    assert _sent_converse_fields(_converse_route)["output_config"] == {"effort": sent}
 
 
 _APPLICATION_INFERENCE_PROFILE: Final = (
@@ -7333,8 +7349,9 @@ _APPLICATION_INFERENCE_PROFILE: Final = (
 @pytest.mark.parametrize(
     ("thinking", "drop_params", "deployment_kwargs", "forwards_effort"),
     [
-        pytest.param(None, False, {}, True, id="no_thinking"),
+        pytest.param(None, False, {}, False, id="no_thinking"),
         pytest.param(None, True, {}, False, id="no_thinking_drop_params"),
+        pytest.param({"type": "enabled", "budget_tokens": 1024}, False, {}, True, id="thinking"),
         pytest.param({"type": "enabled", "budget_tokens": 1024}, True, {}, True, id="thinking_drop_params"),
         pytest.param(
             None, True, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_drop_params_base_model"
@@ -7346,9 +7363,13 @@ _APPLICATION_INFERENCE_PROFILE: Final = (
             True,
             id="no_thinking_drop_params_model_info_base_model",
         ),
+        pytest.param(None, False, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_base_model"),
+        pytest.param(
+            None, False, {"base_model": _CONVERSE_NO_EFFORT_MODEL}, False, id="no_thinking_base_model_without_effort"
+        ),
     ],
 )
-async def test_bedrock_application_inference_profile_loses_the_effort_only_when_unresolved_without_thinking(
+async def test_bedrock_application_inference_profile_gets_the_effort_without_thinking_only_when_its_base_model_takes_it(
     _converse_route: respx.Route,
     thinking: Mapping[str, object] | None,
     drop_params: bool,

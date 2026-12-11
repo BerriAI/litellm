@@ -1053,7 +1053,8 @@ class AmazonConverseConfig(BaseConfig):
                         output_config=existing_output_config,
                     )
                     mapped_effort = existing_output_config["effort"]
-                    self._validate_anthropic_adaptive_effort(model=model, effort=mapped_effort)
+                    if not (drop_params or litellm.drop_params is True):
+                        self._validate_anthropic_adaptive_effort(model=model, effort=mapped_effort)
                     optional_params["output_config"] = existing_output_config
                     optional_params[_OUTPUT_CONFIG_NORMALIZED] = True
 
