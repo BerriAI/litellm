@@ -182,6 +182,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.error_normalization import normalize_error
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.litellm_core_utils.guardrail_load_balancing import GuardrailPicks, proxy_load_balanced_callbacks
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR,
     get_hidden_params,
@@ -1419,6 +1420,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
         self.logging_only_guardrail_masked: bool = False
+        self._logging_only_guardrail_picks: GuardrailPicks = GuardrailPicks()
 
     def copy_for_new_call(self, litellm_call_id: str, start_time: datetime.datetime) -> "Logging":
         """One turn of a long-lived connection: the connection's deployment, key and metadata under its own call id,
@@ -1457,6 +1459,7 @@ class Logging(LiteLLMLoggingBaseClass):
         new_call.deferred_success_result = None
         new_call.streaming_chunks = []
         new_call.sync_streaming_chunks = []
+        new_call._logging_only_guardrail_picks = GuardrailPicks()
         return new_call
 
     def reset_caching_details(self) -> None:
@@ -4951,20 +4954,25 @@ class Logging(LiteLLMLoggingBaseClass):
                 e,
             )
 
+    def _runs_logging_only_copy(self, callback: CustomGuardrail, details: Mapping[str, object]) -> bool:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        def logs(member: CustomGuardrail) -> bool:
+            return member.should_run_guardrail(data=details, event_type=GuardrailEventHooks.logging_only) is True
+
+        return logs(callback) and any(
+            member is callback
+            for member in proxy_load_balanced_callbacks(
+                (callback,), logs, self._logging_only_guardrail_picks, eligible_only=True
+            )
+        )
+
     def _sync_logging_hook(
         self, prepared: _LogHookRun, for_async_request: bool, callback: object, _kwargs: object
     ) -> Patch | None:
         before: Final = prepared.details
         if isinstance(callback, CustomGuardrail):
-            from litellm.types.guardrails import GuardrailEventHooks
-
-            if (
-                callback.should_run_guardrail(
-                    data=before,
-                    event_type=GuardrailEventHooks.logging_only,
-                )
-                is not True
-            ):
+            if not self._runs_logging_only_copy(callback, before):
                 return None
 
             self.shadow_eval_request_snapshot = None
@@ -5636,15 +5644,7 @@ class Logging(LiteLLMLoggingBaseClass):
         before: Final = self.model_call_details
         try:
             if isinstance(callback, CustomGuardrail):
-                from litellm.types.guardrails import GuardrailEventHooks
-
-                if (
-                    callback.should_run_guardrail(
-                        data=self.model_call_details,
-                        event_type=GuardrailEventHooks.logging_only,
-                    )
-                    is not True
-                ):
+                if not self._runs_logging_only_copy(callback, self.model_call_details):
                     return None
 
                 self.shadow_eval_request_snapshot = None

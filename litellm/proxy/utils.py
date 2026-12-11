@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import Counter
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -32,7 +33,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
-from functools import partial, reduce
+from functools import lru_cache, partial, reduce
 from itertools import accumulate, chain, takewhile
 from operator import attrgetter
 from types import MappingProxyType
@@ -219,6 +220,7 @@ from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.guardrail_load_balancing import GuardrailPicks
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
     Logging,
@@ -357,6 +359,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.policy_engine.pipeline_executor import (
     PipelineExecutor,
+    pipeline_callback_eligible,
     pipeline_step_is_detect_only,
     recorded_guardrail_information,
 )
@@ -422,6 +425,7 @@ if TYPE_CHECKING:
     from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
+    from litellm.types.router import GuardrailTypedDict
 
     Span = _Span
 else:
@@ -797,6 +801,16 @@ def _pipeline_step_guardrail_names(pipelines: Sequence[tuple[str, "GuardrailPipe
     return frozenset(step.guardrail for step in _pipeline_steps(pipelines))
 
 
+def _pipeline_callback_options(guardrail_name: str) -> tuple[CustomGuardrail, ...]:
+    callback: Final = PipelineExecutor.find_guardrail_callback(guardrail_name)
+    if callback is None:
+        return ()
+    pool: Final = _guardrail_pools().get(id(callback))
+    if pool is None:
+        return (callback,)
+    return tuple(chain.from_iterable(_deployment_callbacks(entry) for entry in pool.deployments))
+
+
 def _pipeline_step_streams_live(step: "PipelineStep") -> bool:
     """A detect-only step whose guardrail set ``streaming_buffer_until_moderated: false`` takes its verdict after
     the chunks reach the client. A guardrail that masks response content keeps buffering, since the client would
@@ -804,10 +818,12 @@ def _pipeline_step_streams_live(step: "PipelineStep") -> bool:
     not-found outcome settles the stream before release"""
     if not pipeline_step_is_detect_only(step):
         return False
-    callback: Final = PipelineExecutor.find_guardrail_callback(step.guardrail)
-    if callback is None or callback.mask_response_content:
-        return False
-    return not unified_guardrail.resolve_streaming_flag(callback, "streaming_buffer_until_moderated", True)
+    callbacks: Final = _pipeline_callback_options(step.guardrail)
+    return bool(callbacks) and all(
+        not callback.mask_response_content
+        and not unified_guardrail.resolve_streaming_flag(callback, "streaming_buffer_until_moderated", True)
+        for callback in callbacks
+    )
 
 
 def _drop_stream_chunk_token_ids(chunk: object) -> None:
@@ -922,10 +938,13 @@ def _ran_or_runs_outside_pipelines(
 def _runs_only_in_pipelines(
     name: str, data: Mapping[str, object], pre_call: frozenset[str], post_call: frozenset[str]
 ) -> bool:
-    return not _ran_or_runs_outside_pipelines(
-        PipelineExecutor.find_guardrail_callback(name),
-        data,
-        frozenset(mode for mode, names in (("pre_call", pre_call), ("post_call", post_call)) if name in names),
+    return not any(
+        _ran_or_runs_outside_pipelines(
+            callback,
+            data,
+            frozenset(mode for mode, names in (("pre_call", pre_call), ("post_call", post_call)) if name in names),
+        )
+        for callback in _pipeline_callback_options(name)
     )
 
 
@@ -1017,7 +1036,213 @@ def _drop_applied_guardrails_in_place(bucket: object, names: frozenset[str]) -> 
         metadata.pop("applied_guardrails")
 
 
-def _partition_post_call_callbacks() -> tuple[tuple[CustomGuardrail, ...], tuple[CustomLogger, ...]]:
+_GUARDRAIL_ELIGIBILITY_DATA: Final = TypeAdapter(Mapping[str, object])
+
+
+def _guardrail_should_run(
+    callback: CustomGuardrail, data: Mapping[str, object], event_type: GuardrailEventHooks
+) -> bool:
+    return callback.should_run_guardrail(data=data, event_type=event_type) is True
+
+
+def _during_call_guardrail_eligible(
+    callback: CustomGuardrail, data: Mapping[str, object], call_type: CallTypesLiteral
+) -> bool:
+    moderation_check: Final[object] = getattr(callback, "moderation_check", None)
+    if callback.event_hook is None and hasattr(callback, "moderation_check"):
+        return moderation_check != "pre_call"
+    event_type: Final = (
+        GuardrailEventHooks.during_mcp_call
+        if call_type == CallTypes.call_mcp_tool.value
+        else GuardrailEventHooks.during_call
+    )
+    return _guardrail_should_run(callback, data, event_type)
+
+
+def _post_call_guardrail_eligible(
+    callback: CustomGuardrail, data: Mapping[str, object], excluded_names: frozenset[str]
+) -> bool:
+    return callback.guardrail_name not in excluded_names and _guardrail_should_run(
+        callback, data, GuardrailEventHooks.post_call
+    )
+
+
+def deferred_stream_guardrail_eligible(
+    callback: CustomGuardrail, data: Mapping[str, object], stream_gated: frozenset[str]
+) -> bool:
+    return (
+        _post_call_guardrail_eligible(callback, data, stream_gated)
+        and not routes_through_apply_guardrail(callback)
+        and not subclass_overrides_hook(type(callback), "async_post_call_streaming_iterator_hook")
+    )
+
+
+def _deployment_callbacks(deployment: "GuardrailTypedDict") -> tuple[CustomGuardrail, ...]:
+    from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
+
+    target: Final = deployment.get("callback")
+    if target is None:
+        raise ValueError(f"No callback found for guardrail: {deployment['guardrail_name']}")
+    deployment_id: Final = deployment.get("id")
+    siblings: Final = (
+        IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_sibling_callbacks.get(deployment_id, ())
+        if deployment_id is not None
+        and IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_custom_guardrail.get(deployment_id) is target
+        else ()
+    )
+    return (target, *siblings)
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardrailPool:
+    name: str
+    deployments: tuple["GuardrailTypedDict", ...]
+
+
+def _pool_members(pool: _GuardrailPool) -> Iterator[tuple[int, _GuardrailPool]]:
+    for deployment in pool.deployments:
+        yield from ((id(member), pool) for member in _deployment_callbacks(deployment))
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _SameGuardrailList:
+    entries: Sequence["GuardrailTypedDict"]
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _SameGuardrailList) and other.entries is self.entries
+
+    def __hash__(self) -> int:
+        return id(self.entries)
+
+
+_GUARDRAIL_PICKS_KEY: Final = "_litellm_guardrail_picks"
+
+
+def request_guardrail_picks(data: dict[str, object]) -> GuardrailPicks:  # mutable-ok: the live proxy request dict
+    existing: Final = data.get(_GUARDRAIL_PICKS_KEY)
+    if isinstance(existing, GuardrailPicks):
+        return existing
+    picks: Final = GuardrailPicks()
+    data[_GUARDRAIL_PICKS_KEY] = picks  # rebind-ok: hooks of one request share state only through its dict
+    return picks
+
+
+def _guardrail_pools() -> Mapping[int, _GuardrailPool]:
+    from litellm.proxy.proxy_server import llm_router
+
+    guardrail_list: Final[list[GuardrailTypedDict] | None] = (
+        None if llm_router is None else llm_router.settings().guardrail_list
+    )
+    if not guardrail_list:
+        return MappingProxyType({})
+    return _pools_of(_SameGuardrailList(guardrail_list))
+
+
+@lru_cache(maxsize=1)
+def _pools_of(same_list: _SameGuardrailList) -> Mapping[int, _GuardrailPool]:
+    guardrail_list: Final = same_list.entries
+    name_counts: Final = Counter(entry["guardrail_name"] for entry in guardrail_list)
+    pooled: Final = tuple(
+        entry
+        for entry in guardrail_list
+        if name_counts[entry["guardrail_name"]] > 1 and entry.get("callback") is not None
+    )
+    pools: Final = tuple(
+        _GuardrailPool(name, tuple(entry for entry in pooled if entry["guardrail_name"] == name))
+        for name in dict.fromkeys(entry["guardrail_name"] for entry in pooled)
+    )
+    return MappingProxyType(dict(chain.from_iterable(_pool_members(pool) for pool in pools)))
+
+
+def _remembered_deployment(pool: _GuardrailPool, picks: GuardrailPicks | None) -> "GuardrailTypedDict | None":
+    position: Final = None if picks is None else picks.positions.get(pool.name)
+    if position is None or position >= len(pool.deployments):
+        return None
+    return pool.deployments[position]
+
+
+def _pick_guardrail_deployment(
+    pool: _GuardrailPool, eligible: Callable[[CustomGuardrail], bool], picks: GuardrailPicks | None = None
+) -> tuple[CustomGuardrail, ...]:
+    from litellm.proxy.proxy_server import llm_router
+    from litellm.router_strategy.simple_shuffle import simple_shuffle
+
+    remembered: Final = _remembered_deployment(pool, picks)
+    if remembered is not None:
+        return _deployment_callbacks(remembered)
+    candidates: Final = tuple(
+        entry for entry in pool.deployments if any(eligible(member) for member in _deployment_callbacks(entry))
+    )
+    if not candidates or llm_router is None:
+        return ()
+    registry: Final = llm_router.registry()
+    deployment: Final = simple_shuffle(
+        resolve_model_alias=lambda alias: registry.resolve(alias, kind="alias"),
+        healthy_deployments=candidates,
+        model=pool.name,
+        request_kwargs=None,
+    )
+    verbose_proxy_logger.debug(
+        "Selected guardrail deployment: %s/%s (%s)",
+        deployment["litellm_params"]["guardrail"],
+        pool.name,
+        deployment.get("id"),
+    )
+    position: Final = next((index for index, entry in enumerate(pool.deployments) if entry is deployment), None)
+    if picks is not None and position is not None:
+        picks.remember(pool.name, position)
+    return _deployment_callbacks(deployment)
+
+
+@overload
+def load_balanced_callbacks(
+    callbacks: Sequence[CustomLogger],
+    eligible: Callable[[CustomGuardrail], bool],
+    *,
+    eligible_only: bool = False,
+    picks: GuardrailPicks | None = None,
+) -> tuple[CustomLogger, ...]: ...
+
+
+@overload
+def load_balanced_callbacks(
+    callbacks: Sequence[object],
+    eligible: Callable[[CustomGuardrail], bool],
+    *,
+    eligible_only: bool = False,
+    picks: GuardrailPicks | None = None,
+) -> tuple[object, ...]: ...
+
+
+def load_balanced_callbacks(
+    callbacks: Sequence[object],
+    eligible: Callable[[CustomGuardrail], bool],
+    *,
+    eligible_only: bool = False,
+    picks: GuardrailPicks | None = None,
+) -> tuple[object, ...]:
+    pools: Final = _guardrail_pools()
+    if not pools:
+        return tuple(callbacks)
+
+    def selected(index: int, callback: object) -> tuple[object, ...]:
+        pool: Final = pools.get(id(callback))
+        if pool is None:
+            return (callback,)
+        if any(pools.get(id(previous)) is pool for previous in callbacks[:index]):
+            return ()
+        return tuple(
+            member
+            for member in _pick_guardrail_deployment(pool, eligible, picks)
+            if not eligible_only or eligible(member)
+        )
+
+    return tuple(chain.from_iterable(selected(index, callback) for index, callback in enumerate(callbacks)))
+
+
+def _partition_post_call_callbacks(
+    eligible: Callable[[CustomGuardrail], bool],
+) -> tuple[tuple[CustomGuardrail, ...], tuple[CustomLogger, ...]]:
     resolved: Final = tuple(
         litellm.litellm_core_utils.litellm_logging.get_custom_logger_compatible_class(
             cast(  # cast-ok: the resolver returns None for unknown names, filtered below
@@ -1028,7 +1253,7 @@ def _partition_post_call_callbacks() -> tuple[tuple[CustomGuardrail, ...], tuple
         else callback
         for callback in litellm.callbacks
     )
-    present: Final = tuple(callback for callback in resolved if callback is not None)
+    present: Final = load_balanced_callbacks(tuple(callback for callback in resolved if callback is not None), eligible)
     guardrails: Final = tuple(callback for callback in present if isinstance(callback, CustomGuardrail))
     others: Final = cast(  # cast-ok: mirrors the legacy loop, which treated every non-guardrail entry as a CustomLogger
         "tuple[CustomLogger, ...]",
@@ -1066,16 +1291,27 @@ def _merge_pipeline_metadata_writes(data: dict[str, object], modified_data: Mapp
         _merge_pipeline_metadata_bucket(data, bucket_key, modified_data.get(bucket_key))
 
 
-def _pipeline_step_supports_streaming(guardrail_name: str, translation: "BaseTranslation | None") -> bool:
-    callback: Final = PipelineExecutor.find_guardrail_callback(guardrail_name)
-    if callback is None:
+def _pipeline_step_supports_streaming(
+    step: "PipelineStep", data: Mapping[str, object], translation: "BaseTranslation | None"
+) -> bool:
+    callbacks: Final = _pipeline_callback_options(step.guardrail)
+    if not callbacks:
         return False
-    if PipelineExecutor.supports_unified_execution(callback):
-        return True
-    return (
-        translation is not None
-        and type(translation).assembles_streamed_response
-        and PipelineExecutor.supports_streaming_execution(callback)
+    if id(callbacks[0]) not in _guardrail_pools():
+        callback: Final = callbacks[0]
+        return PipelineExecutor.supports_unified_execution(callback) or (
+            translation is not None
+            and type(translation).assembles_streamed_response
+            and PipelineExecutor.supports_streaming_execution(callback)
+        )
+    streaming_data: Final = {**data, "stream": True}
+    eligible_callbacks: Final = tuple(
+        callback
+        for callback in callbacks
+        if pipeline_callback_eligible(callback, streaming_data, "post_call", None, translation)
+    )
+    return not eligible_callbacks or any(
+        pipeline_callback_eligible(callback, data, "post_call", [], translation) for callback in eligible_callbacks
     )
 
 
@@ -1205,21 +1441,19 @@ def _body_selected_deferrals(
 
 
 def _pipeline_unsupported_streaming_guardrails(
-    pipeline: "GuardrailPipeline", translation: "BaseTranslation | None"
+    pipeline: "GuardrailPipeline", translation: "BaseTranslation | None", data: Mapping[str, object]
 ) -> tuple[str, ...]:
     return tuple(
         dict.fromkeys(
-            step.guardrail
-            for step in pipeline.steps
-            if not _pipeline_step_supports_streaming(step.guardrail, translation)
+            step.guardrail for step in pipeline.steps if not _pipeline_step_supports_streaming(step, data, translation)
         )
     )
 
 
 def _pipeline_is_streamable(
-    policy_name: str, pipeline: "GuardrailPipeline", translation: "BaseTranslation | None"
+    policy_name: str, pipeline: "GuardrailPipeline", translation: "BaseTranslation | None", data: Mapping[str, object]
 ) -> bool:
-    unsupported: Final = _pipeline_unsupported_streaming_guardrails(pipeline, translation)
+    unsupported: Final = _pipeline_unsupported_streaming_guardrails(pipeline, translation, data)
     if not unsupported:
         return True
     verbose_proxy_logger.warning(
@@ -1248,7 +1482,7 @@ def stream_gated_guardrail_names(
         tuple(
             (policy_name, pipeline)
             for policy_name, pipeline in _post_call_pipelines(request_data)
-            if not _pipeline_unsupported_streaming_guardrails(pipeline, translation)
+            if not _pipeline_unsupported_streaming_guardrails(pipeline, translation, request_data)
         )
     )
 
@@ -1284,7 +1518,7 @@ def _streamable_post_call_pipelines(
     return tuple(
         (policy_name, pipeline)
         for policy_name, pipeline in post_call_pipelines
-        if _pipeline_is_streamable(policy_name, pipeline, translation)
+        if _pipeline_is_streamable(policy_name, pipeline, translation, request_data)
     )
 
 
@@ -2519,8 +2753,27 @@ def scans_mcp_tool_results(callback: CustomGuardrail) -> bool:
     )
 
 
+def _post_mcp_call_guardrail_eligible(callback: CustomGuardrail, data: Mapping[str, object]) -> bool:
+    return scans_mcp_tool_results(callback) and _guardrail_should_run(callback, data, GuardrailEventHooks.post_mcp_call)
+
+
 def _overrides_moderation_hook(callback: CustomLogger) -> bool:
     return _overrides_hook(callback, "async_moderation_hook")
+
+
+def _iterator_callback_kind(callback: CustomLogger, cached_entries: Sequence[tuple[CustomLogger, str]]) -> str | None:
+    cached: Final = next((kind for original, kind in cached_entries if original is callback), None)
+    if cached is not None:
+        return cached
+    if _overrides_hook(callback, "async_post_call_streaming_iterator_hook"):
+        return "override"
+    if (
+        isinstance(callback, CustomGuardrail)
+        and callback.uses_apply_guardrail_interface()
+        and not callback.use_native_lifecycle_hooks
+    ):
+        return "apply_guardrail"
+    return None
 
 
 _LISTED_MODEL_NAMES: Final = TypeAdapter(tuple[str, ...])
@@ -2575,6 +2828,48 @@ class _PreCallRun:
     parallel: list[tuple[CustomGuardrail, list[object]]] = field(  # mutable-ok: parallel results in list order
         default_factory=list
     )
+    balanced_picks: dict[str, tuple[CustomGuardrail, ...]] = field(  # mutable-ok: the deployment picked per name
+        default_factory=dict
+    )
+    balanced_turns: list[CustomGuardrail] = field(  # mutable-ok: balanced copies whose turn already came
+        default_factory=list
+    )
+    guardrail_pools: Mapping[int, _GuardrailPool] = field(default_factory=_guardrail_pools)
+
+    def runs_balanced_copy(
+        self,
+        callback: CustomGuardrail,
+        data: dict[str, object] | None,  # mutable-ok: the live proxy request dict
+    ) -> bool:
+        if data is None or self.skip_guardrails:
+            return True
+        pool: Final = self.guardrail_pools.get(id(callback))
+        if pool is None:
+            return True
+        event_type: Final = (
+            GuardrailEventHooks.pre_mcp_call
+            if self.call_type in MCP_GUARDRAIL_CALL_TYPES
+            else GuardrailEventHooks.pre_call
+        )
+
+        def eligible(member: CustomGuardrail) -> bool:
+            return (
+                not any(member is passed for passed in self.balanced_turns)
+                and member.guardrail_name not in self.pipeline_managed
+                and _guardrail_should_run(
+                    member,
+                    self.raw_request_snapshot
+                    if member.scan_raw_request and self.raw_request_snapshot is not None
+                    else data,
+                    event_type,
+                )
+            )
+
+        picked: Final = self.balanced_picks.get(pool.name) or _pick_guardrail_deployment(pool, eligible)
+        if picked:
+            self.balanced_picks[pool.name] = picked
+        self.balanced_turns.append(callback)
+        return any(callback is member for member in picked)
 
     def settle_parallel(self) -> None:
         data: Final = self.latest
@@ -3419,26 +3714,6 @@ class ProxyLogging:
                 raise HTTPException(status_code=400, detail={"error": response})
         return data
 
-    def _should_use_guardrail_load_balancing(
-        self,
-        guardrail_name: str,
-    ) -> bool:
-        """
-        Check if load balancing should be used for this guardrail.
-
-        Returns True if the router has multiple deployments for this guardrail name.
-        """
-        from litellm.proxy.proxy_server import llm_router
-
-        if llm_router is None:
-            return False
-        router_settings: Final = llm_router.settings()
-        if not router_settings.is_set("guardrail_list"):
-            return False
-
-        matching: Final = [g for g in router_settings.guardrail_list if g.get("guardrail_name") == guardrail_name]
-        return len(matching) > 1
-
     async def _execute_guardrail_hook(
         self,
         callback: "CustomGuardrail",
@@ -3494,54 +3769,6 @@ class ProxyLogging:
         else:
             raise ValueError(f"Unknown hook_type: {hook_type}")
 
-    async def _execute_guardrail_with_load_balancing(
-        self,
-        guardrail_name: str,
-        hook_type: str,
-        data: dict[str, object],
-        user_api_key_dict: UserAPIKeyAuth | None,
-        call_type: CallTypesLiteral,
-        response: LLMResponseTypes | None = None,
-    ) -> object:
-        """
-        Execute a guardrail using the router's load balancing.
-
-        Args:
-            guardrail_name: Name of the guardrail
-            hook_type: One of "pre_call", "during_call", "post_call"
-            data: Request data
-            user_api_key_dict: User API key auth
-            call_type: Type of call
-            response: Response object (for post_call hooks)
-
-        Returns:
-            Result from the guardrail execution
-        """
-        from litellm.proxy.proxy_server import llm_router
-
-        if llm_router is None:
-            raise ValueError("Router not initialized")
-
-        # Select guardrail using router's load balancing
-        selected_guardrail: Final = llm_router.settings().guardrail(guardrail_name)
-
-        callback: Final[CustomGuardrail | None] = selected_guardrail.get("callback")
-        if callback is None:
-            raise ValueError(f"No callback found for guardrail: {guardrail_name}")
-
-        try:
-            return await self._execute_guardrail_hook(
-                callback=callback,
-                hook_type=hook_type,
-                data=data,
-                user_api_key_dict=user_api_key_dict,
-                call_type=call_type,
-                response=response,
-            )
-        except Exception as e:
-            enrich_http_exception_with_guardrail_context(e, callback)
-            raise
-
     async def _process_guardrail_callback(
         self,
         callback: CustomGuardrail,
@@ -3552,8 +3779,6 @@ class ProxyLogging:
     ) -> dict | None:
         """
         Process a guardrail callback during pre-call hook.
-
-        Supports load balancing when multiple guardrail deployments exist.
 
         Args:
             callback: The CustomGuardrail callback to process
@@ -3583,24 +3808,13 @@ class ProxyLogging:
         error_type = None
 
         try:
-            # Check if load balancing should be used
-            if guardrail_name and self._should_use_guardrail_load_balancing(guardrail_name):
-                response = await self._execute_guardrail_with_load_balancing(
-                    guardrail_name=guardrail_name,
-                    hook_type="pre_call",
-                    data=data,
-                    user_api_key_dict=user_api_key_dict,
-                    call_type=call_type,
-                )
-            else:
-                # Single guardrail - execute directly
-                response = await self._execute_guardrail_hook(
-                    callback=callback,
-                    hook_type="pre_call",
-                    data=data,
-                    user_api_key_dict=user_api_key_dict,
-                    call_type=call_type,
-                )
+            response = await self._execute_guardrail_hook(
+                callback=callback,
+                hook_type="pre_call",
+                data=data,
+                user_api_key_dict=user_api_key_dict,
+                call_type=call_type,
+            )
 
             # Process the response if one was returned
             if response is not None:
@@ -4213,6 +4427,8 @@ class ProxyLogging:
 
     def _pre_call_start(self, run: _PreCallRun, callback: object, request: object) -> Awaitable[Patch | None] | None:
         data: Final = _request_dict(request)
+        if isinstance(callback, CustomGuardrail) and not run.runs_balanced_copy(callback, data):
+            return None
         if isinstance(callback, CustomGuardrail) and adapter_for(callback).parallel:
             return self._pre_call_start_parallel(run, callback, data)
         return self._pre_call_sequential(run, callback, data)
@@ -4607,7 +4823,14 @@ class ProxyLogging:
         caps: Final = ProxyLogging.callback_capabilities()
         if not caps.has_guardrail and not caps.has_moderation_override and not caps.has_v2:
             return data
-        subscribers: Final = hook_subscribers(Hook.during_call, litellm.callbacks, include_v2=not guardrails_only)
+        subscribers: Final = hook_subscribers(
+            Hook.during_call,
+            load_balanced_callbacks(
+                tuple(litellm.callbacks),
+                lambda callback: _during_call_guardrail_eligible(callback, data, call_type),
+            ),
+            include_v2=not guardrails_only,
+        )
 
         def start(callback: object, request: object) -> Awaitable[object] | None:
             return self._start_during_call(callback, request, user_api_key_dict, call_type, guardrails_only)
@@ -4636,20 +4859,7 @@ class ProxyLogging:
             and user_api_key_dict is not None
         ):
             return callback.async_moderation_hook(data=data, user_api_key_dict=user_api_key_dict, call_type=call_type)
-        if not isinstance(callback, CustomGuardrail):
-            return None
-        if callback.event_hook is None and hasattr(callback, "moderation_check"):
-            if callback.moderation_check == "pre_call":
-                return None
-        elif (
-            callback.should_run_guardrail(
-                data=data,
-                event_type=GuardrailEventHooks.during_mcp_call
-                if call_type == CallTypes.call_mcp_tool.value
-                else GuardrailEventHooks.during_call,
-            )
-            is not True
-        ):
+        if not isinstance(callback, CustomGuardrail) or not _during_call_guardrail_eligible(callback, data, call_type):
             return None
         user_api_key_auth_dict: Final = (
             self._convert_user_api_key_auth_to_dict(user_api_key_dict)
@@ -5343,10 +5553,14 @@ class ProxyLogging:
 
         pipeline_managed: Final = pipeline_managed_guardrail_names(data, "post_call")
         request_view: Final = _REQUEST_FIELDS.validate_python(data)
-        guardrail_callbacks, other_callbacks = _partition_post_call_callbacks()
+        guardrail_data: Final = check_and_merge_model_level_guardrails(data=data, llm_router=llm_router)
+        eligibility_data: Final = _GUARDRAIL_ELIGIBILITY_DATA.validate_python(guardrail_data)
+        guardrail_callbacks, other_callbacks = _partition_post_call_callbacks(
+            lambda cb: _post_call_guardrail_eligible(cb, eligibility_data, pipeline_managed)
+        )
         guardrails: Final = _PostCallGuardrails(
             data=data,
-            guardrail_data=check_and_merge_model_level_guardrails(data=data, llm_router=llm_router),
+            guardrail_data=guardrail_data,
             request_view=request_view,
             pipeline_managed=pipeline_managed,
             user_api_key_dict=user_api_key_dict,
@@ -5539,7 +5753,12 @@ class ProxyLogging:
 
         run: Final[HookRun[CallToolResult]] = HookRun(response=response)
         await run_hook_subscribers(
-            hook_subscribers(Hook.mcp_tool_result, caps.hook_callbacks),
+            hook_subscribers(
+                Hook.mcp_tool_result,
+                load_balanced_callbacks(
+                    caps.hook_callbacks, lambda callback: _post_mcp_call_guardrail_eligible(callback, request_data)
+                ),
+            ),
             hook_fields(request_data, run, Field.tool_result),
             partial(self._post_mcp_call_one, run, handler_cls, request_data, user_api_key_dict),
         )
@@ -5554,11 +5773,7 @@ class ProxyLogging:
         callback: object,
         request: object,
     ) -> None:
-        if not isinstance(callback, CustomGuardrail):
-            return
-        if not scans_mcp_tool_results(callback):
-            return
-        if callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_mcp_call) is not True:
+        if not isinstance(callback, CustomGuardrail) or not _post_mcp_call_guardrail_eligible(callback, request_data):
             return
         run.hold(
             await self._run_guardrail_with_metrics(
@@ -5746,28 +5961,25 @@ class ProxyLogging:
         if response_str is not None:
             # Cache model-level guardrails check per-request to avoid repeated
             # dict lookups + llm_router.get_deployment() per callback per chunk.
-            _cached_guardrail_data: dict | None = None
-            _guardrail_data_computed = False
-            pipeline_gated: Final = (
+            _cached_guardrail_data: Final = _GUARDRAIL_ELIGIBILITY_DATA.validate_python(
+                check_and_merge_model_level_guardrails(data=data, llm_router=llm_router)
+                if caps.has_guardrail
+                else data,
+            )
+            pipeline_gated: Final[frozenset[str]] = (
                 stream_gated_guardrail_names(data, user_api_key_dict) if caps.has_guardrail else frozenset()
             )
 
-            for callback in litellm.callbacks:
+            for callback in load_balanced_callbacks(
+                tuple(litellm.callbacks),
+                lambda cb: _post_call_guardrail_eligible(cb, _cached_guardrail_data, pipeline_gated),
+                picks=request_guardrail_picks(data),
+            ):
                 try:
                     _callback: CustomLogger | None = None
                     if isinstance(callback, CustomGuardrail):
                         if callback.guardrail_name in pipeline_gated:
                             continue
-                        # Main - V2 Guardrails implementation
-                        from litellm.types.guardrails import GuardrailEventHooks
-
-                        ## CHECK FOR MODEL-LEVEL GUARDRAILS (cached per-request)
-                        if not _guardrail_data_computed:
-                            _cached_guardrail_data = check_and_merge_model_level_guardrails(
-                                data=data, llm_router=llm_router
-                            )
-                            _guardrail_data_computed = True
-
                         if (
                             callback.should_run_guardrail(
                                 data=_cached_guardrail_data,
@@ -5831,6 +6043,7 @@ class ProxyLogging:
 
         from litellm.proxy.proxy_server import llm_router
 
+        picks: Final = request_guardrail_picks(request_data)
         # Merge model-level guardrails before checking which guardrails to run
         request_data = check_and_merge_model_level_guardrails(data=request_data, llm_router=llm_router)
 
@@ -5838,9 +6051,24 @@ class ProxyLogging:
         stream_needs_translation: Final = stream_call_type in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
 
         pipeline_gated_names: Final = _pipeline_step_guardrail_names(post_call_pipelines)
+        eligibility_data: Final = _GUARDRAIL_ELIGIBILITY_DATA.validate_python(request_data)
+        selected_iterator_callbacks: Final = load_balanced_callbacks(
+            tuple(cb for cb, _ in caps.iterator_overrides),
+            lambda cb: (
+                _iterator_callback_kind(cb, caps.iterator_overrides) is not None
+                and _post_call_guardrail_eligible(cb, eligibility_data, pipeline_gated_names)
+            ),
+            picks=picks,
+        )
+
+        selected_iterator_overrides: Final = tuple(
+            (cb, kind)
+            for cb in selected_iterator_callbacks
+            if (kind := _iterator_callback_kind(cb, caps.iterator_overrides)) is not None
+        )
         running_overrides: Final = tuple(
             (callback, kind)
-            for callback, kind in caps.iterator_overrides
+            for callback, kind in selected_iterator_overrides
             if not isinstance(callback, CustomGuardrail)
             or (
                 callback.guardrail_name not in pipeline_gated_names
@@ -5979,7 +6207,17 @@ class ProxyLogging:
         )
         current_response: AsyncIterable[object] = response  # rebind-ok: each guardrail wraps the previous layer
         guarded_layers: Final[list[AsyncGenerator[object, None]]] = []  # mutable-ok: closed on disconnect
-        for guardrail, holds_until_moderated in guardrails:
+        for guardrail in load_balanced_callbacks(
+            tuple(cb for cb, _ in guardrails),
+            lambda cb: (
+                any(cb is original for original, _ in guardrails)
+                and _post_call_guardrail_eligible(cb, merged_request_data, frozenset())
+            ),
+            eligible_only=True,
+        ):
+            if not isinstance(guardrail, CustomGuardrail):
+                continue
+            holds_until_moderated = next(holds for original, holds in guardrails if original is guardrail)
             if guarded_layers:
                 current_response = ProxyLogging._released_copies(current_response)
                 guarded_layers.append(current_response)

@@ -713,17 +713,6 @@ async def test_mcp_block_behavior_preserves_failure_logging_and_propagates_only_
         )
     )
     logger: Final = ProxyLogging(user_api_key_cache=DualCache())
-    settings: Final = types.SimpleNamespace(
-        guardrail_list=[{"guardrail_name": "blocked", "callback": item} for item in (unrelated, callback)],
-        is_set=lambda name: name == "guardrail_list",
-        guardrail=lambda name: {"callback": callback},
-    )
-    monkeypatch.setattr(
-        sys.modules["litellm.proxy.proxy_server"],
-        "llm_router",
-        types.SimpleNamespace(settings=lambda: settings),
-        raising=False,
-    )
     auth: Final = UserAPIKeyAuth(api_key="test-key")
 
     async def block(**kwargs: object) -> None:
@@ -738,7 +727,7 @@ async def test_mcp_block_behavior_preserves_failure_logging_and_propagates_only_
         data: Final = {"mcp_arguments": {"query": "denied"}}
         if mode == "pre_mcp_call":
             await logger._process_guardrail_callback(
-                unrelated, data, auth, "call_mcp_tool", GuardrailEventHooks.pre_mcp_call
+                callback, data, auth, "call_mcp_tool", GuardrailEventHooks.pre_mcp_call
             )
         else:
             await logger._run_during_call_guardrail(callback, data, auth, auth, "call_mcp_tool")

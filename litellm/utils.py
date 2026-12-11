@@ -128,6 +128,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     fetch_registration_document,
     model_cost_inputs,
 )
+from litellm.litellm_core_utils.guardrail_load_balancing import GuardrailPicks, proxy_load_balanced_callbacks
 from litellm.litellm_core_utils.model_cost_table import (
     AliasedCostEntry,
     FailedLookup,
@@ -2178,7 +2179,9 @@ async def async_pre_call_deployment_hook(
             body={"type": "invalid_request_error", "param": resolved.field},
         )
     modified_kwargs = dict(resolved)
-    callbacks: Final = litellm.callbacks
+    callbacks: Final = proxy_load_balanced_callbacks(
+        litellm.callbacks, lambda member: member.runs_pre_call_deployment_hook(kwargs), GuardrailPicks()
+    )
     if (
         include_v2
         and Hook.pre_deployment_call in CustomLoggerV2.declared_hooks
@@ -2264,7 +2267,9 @@ async def _post_call_success_deployment_response(
     except ValueError:
         typed_call_type = None  # unknown call type
 
-    callbacks: Final = litellm.callbacks
+    callbacks: Final = proxy_load_balanced_callbacks(
+        litellm.callbacks, lambda member: member.runs_post_call_deployment_hook(request_data), GuardrailPicks()
+    )
     if (
         include_v2
         and Hook.post_deployment_success in CustomLoggerV2.declared_hooks

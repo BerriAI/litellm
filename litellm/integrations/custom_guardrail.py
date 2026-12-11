@@ -1153,18 +1153,20 @@ class CustomGuardrail(CustomLogger):
     def _post_call_success_hook_target(self) -> _PostCallSuccessHook:
         return self._deployment_hook_target()
 
+    def runs_pre_call_deployment_hook(self, kwargs: Mapping[str, object]) -> bool:
+        return self._checks_request_before_deployment(kwargs)
+
+    def _checks_request_before_deployment(self, kwargs: Mapping[str, object]) -> bool:
+        return (
+            isinstance(kwargs.get("guardrails"), list)
+            and not self._pre_call_hook_already_ran(kwargs)
+            and self.should_run_guardrail(data=kwargs, event_type=GuardrailEventHooks.pre_call) is True
+        )
+
     async def async_pre_call_deployment_hook(
         self, kwargs: dict[str, object], call_type: CallTypes | None
     ) -> dict[str, object] | None:
-        # should run guardrail
-        litellm_guardrails: Final = kwargs.get("guardrails")
-        if litellm_guardrails is None or not isinstance(litellm_guardrails, list):
-            return kwargs
-
-        if self._pre_call_hook_already_ran(kwargs):
-            return kwargs
-
-        if self.should_run_guardrail(data=kwargs, event_type=GuardrailEventHooks.pre_call) is not True:
+        if not self._checks_request_before_deployment(kwargs):
             return kwargs
 
         # CHECK IF GUARDRAIL REJECTS THE REQUEST
