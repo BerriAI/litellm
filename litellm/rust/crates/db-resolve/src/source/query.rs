@@ -13,6 +13,14 @@ pub(crate) enum SslModeText {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum ChannelBinding {
+    Disable,
+    Prefer,
+    Require,
+}
+
 /// Every query key the pool, quaint or libpq reads, spelled in snake case. A key is named through its variant, so an
 /// error or an ignored setting names it the way the url does.
 #[derive(
@@ -210,6 +218,14 @@ impl Query {
             .rev()
             .find(|(name, _)| name == wanted)
             .map(|(_, value)| value.as_str())
+    }
+
+    /// The last `channel_binding` the url writes that libpq knows.
+    pub(crate) fn channel_binding(&self) -> Option<ChannelBinding> {
+        self.keys()
+            .filter(|(key, _)| *key == Key::ChannelBinding)
+            .filter_map(|(_, value)| value.parse().ok())
+            .last()
     }
 
     /// The last value the url gives `key` that is not empty.

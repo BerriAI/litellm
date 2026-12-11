@@ -16,6 +16,16 @@ pub enum Error {
     Invalid { setting: String, expected: Expected },
     #[error("{variable} asks for a minted database token, which the Rust gateway cannot mint yet")]
     TokenAuth { variable: &'static str },
+    #[error(
+        "{setting} asks for channel_binding=require, which the Rust database pool cannot honor, so the url is \
+         refused. Prisma honors channel_binding and refuses a server that will not bind the channel. The Rust pool \
+         is built on sqlx, which has no channel binding yet, and earlier releases connected it without binding, \
+         silently dropping the protection the url asks for. To connect, remove channel_binding=require or set \
+         channel_binding=prefer. To still stop a server that is not your database from reading the login, use \
+         sslmode=verify-full with sslrootcert and remove any sslaccept=accept_invalid_certs, so the server's \
+         certificate is checked. That checks the server but does not bind the channel"
+    )]
+    ChannelBinding { setting: Setting },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display)]
