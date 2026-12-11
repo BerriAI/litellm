@@ -647,7 +647,27 @@ def _input_image_tokens(part: Mapping[str, object], models: Sequence[str], count
     detail: Final = image.get("detail")
     generic_tokens: Final = calculate_img_tokens(data=data, mode="low" if detail == "low" else "auto")
     model_tokens: Final = estimate_image_tokens(models, data, detail if isinstance(detail, str) else "auto")
-    return max(generic_tokens or DEFAULT_IMAGE_TOKEN_COUNT, model_tokens)
+    return max(generic_tokens or DEFAULT_IMAGE_TOKEN_COUNT, model_tokens, _gemini_image_tokens(models, detail))
+
+
+_GEMINI_MAJOR_VERSION: Final = re.compile(r"(?<![a-z0-9])gemini-(\d+)")
+
+_GEMINI_IMAGE_TOKENS: Final = 1120
+
+_GEMINI_ULTRA_HIGH_IMAGE_TOKENS: Final = 2240
+
+
+def _gemini_image_tokens(models: Sequence[str], detail: object) -> int:
+    """What Gemini 3 and later bill for one image at the media resolution `detail` asks for, the default high one
+    whatever its size, or 0 when no model in `models` is one of them."""
+    if not any(map(_bills_gemini_image_tokens, models)):
+        return 0
+    return _GEMINI_ULTRA_HIGH_IMAGE_TOKENS if detail == "ultra_high" else _GEMINI_IMAGE_TOKENS
+
+
+def _bills_gemini_image_tokens(model: str) -> bool:
+    version: Final = _GEMINI_MAJOR_VERSION.search(model.lower())
+    return version is not None and int(version.group(1)) >= 3
 
 
 _RESPONSES_PART_FIELDS: Final = ("content", "output")

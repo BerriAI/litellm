@@ -401,6 +401,36 @@ async def test_a_responses_image_is_held_at_least_at_the_serving_models_image_es
     assert image_tokens >= calculate_img_tokens(data=image_url, mode="low" if detail == "low" else "auto")
 
 
+@pytest.mark.parametrize(
+    ("model", "served_models", "image_url", "detail", "billed"),
+    [
+        ("gemini/gemini-3.1-pro-preview", (), _png_header_data_url(384, 384), "auto", 1120),
+        ("vertex_ai/gemini-3-flash-preview", (), "https://example.com/cat.png", "low", 1120),
+        ("team-vision", ("gemini/gemini-3.1-pro-preview",), _png_header_data_url(64, 64), "high", 1120),
+        ("gemini/gemini-3.1-pro-preview", (), _png_header_data_url(384, 384), "ultra_high", 2240),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_responses_image_on_gemini_is_held_at_least_at_what_gemini_bills_per_image(
+    model: str, served_models: tuple[str, ...], image_url: str, detail: str, billed: int
+) -> None:
+    text: Final = {"type": "input_text", "text": "Describe it."}
+    image: Final = {"type": "input_image", "image_url": image_url, "detail": detail}
+    with_image: Final = {"input": [{"role": "user", "content": [text, image]}]}
+    without_image: Final = {"input": [{"role": "user", "content": [text]}]}
+
+    counted: Final = await count_input_tokens(
+        request_body=with_image, raw_body=None, models=(model,), served_models=served_models
+    )
+    text_only: Final = await count_input_tokens(
+        request_body=without_image, raw_body=None, models=(model,), served_models=served_models
+    )
+
+    # Gemini 3 bills 1,120 tokens per image at its default media resolution and 2,240 at ultra_high,
+    # https://ai.google.dev/gemini-api/docs/media-resolution (read 2026-12-10)
+    assert counted[model] - text_only[model] >= billed
+
+
 @pytest.mark.asyncio
 async def test_a_responses_image_is_held_at_the_url_and_detail_the_bridge_forwards() -> None:
     model: Final = "gpt-4o-mini"
