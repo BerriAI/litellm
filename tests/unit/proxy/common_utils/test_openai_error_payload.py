@@ -13,19 +13,20 @@ from prisma.engine.utils import handle_response_errors
 
 import litellm
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
-from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     litellm_call_id_headers,
     openai_error_param,
     openai_error_type,
     proxy_exception_for,
+    public_bad_request_message,
     relayed_provider_specific_fields,
     route_failure_proxy_exception,
     status_typed_proxy_exception,
     under_caller_headers,
     with_litellm_call_id,
 )
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.types.router import RouterErrors
 
 
@@ -88,6 +89,63 @@ def test_the_type_is_never_the_string_none_after_a_json_round_trip():
     )
 
     assert payload == {"type": "invalid_request_error", "param": None}
+
+
+@pytest.mark.parametrize(
+    ("debug", "status_code", "media_type", "wrapped", "expected"),
+    (
+        (False, 400, "application/json", "Invalid max_tokens.", "Invalid max_tokens."),
+        (False, 400, "text/plain; charset=utf-8", "Error code: 400", "Invalid max_tokens."),
+        (True, 400, "application/json", "Invalid max_tokens.", None),
+        (False, 422, "application/json", "Invalid max_tokens.", None),
+        (False, 400, "text/html", "Error code: 400", None),
+        (False, 400, "application/json", "Invalid max_tokens. Try a different service.", None),
+    ),
+)
+def test_public_bad_request_keeps_the_reason_when_router_diagnostics_are_off(
+    monkeypatch: pytest.MonkeyPatch,
+    debug: bool,
+    status_code: int,
+    media_type: str,
+    wrapped: str,
+    expected: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "expose_router_debug_in_errors", debug)
+    reason: Final = "Invalid max_tokens."
+    body: Final = {"message": reason, "param": "max_tokens"} if media_type == "application/json" else None
+    response: Final = httpx.Response(
+        status_code,
+        request=httpx.Request("POST", "https://fixture.invalid/v1/chat/completions"),
+        headers={"Content-Type": media_type},
+        content=reason,
+    )
+    error: Final = litellm.BadRequestError(
+        message=f"Hosted_vllmException - {wrapped}",
+        model="fixture",
+        llm_provider="hosted_vllm",
+        response=response,
+        body=body,
+    )
+    assert public_bad_request_message(error, error.message, status_code) == (expected or error.message)
+
+
+def test_a_plain_upstream_bad_request_message_cannot_turn_the_reply_into_a_router_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "expose_router_debug_in_errors", False)
+    response: Final = httpx.Response(
+        400,
+        request=httpx.Request("POST", "https://fixture.invalid/v1/completions"),
+        headers={"Content-Type": "text/plain"},
+        content="No deployments available",
+    )
+    error: Final = litellm.BadRequestError(
+        message="OpenAIException - Error code: 400",
+        model="fixture",
+        llm_provider="openai",
+        response=response,
+    )
+    assert public_bad_request_message(error, error.message, 400) == error.message
 
 
 def test_a_carried_param_names_the_offending_field():
