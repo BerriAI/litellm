@@ -398,6 +398,11 @@ class UISettings(LiteLLMBaseModel):
         description="If true, shows the Chat page in the UI sidebar, letting users chat with an LLM and connect their own MCP server credentials via OAuth.",
     )
 
+    enable_new_chat_ui: bool = Field(
+        default=False,
+        description="Opts into the new Chat. When on, Chat in the workspace switcher opens the standalone Chat with saved conversations, served by the /v1/litellm-chat endpoints. When off, those endpoints return 404 and Chat opens the existing Chat page.",
+    )
+
     enable_moyai_ui: bool = Field(
         default=True,
         description="Enables the Moyai page and its connection link in Admin Settings.",
@@ -415,7 +420,7 @@ class UISettings(LiteLLMBaseModel):
 
     moyai_url: str | None = Field(
         default=None,
-        description="URL of a connected Moyai deployment. When set, the Moyai entry in the UI navigation opens this deployment instead of the Moyai landing page.",
+        description="URL of a connected Moyai deployment. When set, the Moyai entry in the UI navigation opens this deployment instead of the Moyai landing page, and users who sign in to this deployment with LiteLLM Gateway are returned to it without an approval prompt.",
     )
 
     @field_validator("moyai_url", mode="before")
@@ -472,6 +477,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "disable_custom_api_keys",
     "disable_key_generate_for_org_admin",
     "enable_chat_ui",
+    "enable_new_chat_ui",
     "enable_moyai_ui",
     "disable_aria",
     "aria_internal_user_access",
@@ -1880,15 +1886,32 @@ UI_SETTINGS_CACHE_TTL: Final = 600  # 10 minutes
 
 
 @with_service_target(CONFIG_PARAMS_TARGET)
-async def lens_self_opt_out_allowed(prisma_client: object) -> bool:
+async def ui_setting_from_primary(prisma_client: object, name: str) -> object:
+    """One saved UI setting, read from the primary database on every call. For a setting that decides
+    access, where a cached or replica copy must not outlive an admin's change."""
     record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
         where={"id": "ui_settings"}
     )
     if record is None:
-        return False
+        return None
     stored: Final = record.ui_settings
     parsed: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored
-    return parsed is not None and parsed.get("allow_lens_self_opt_out") is True
+    return None if parsed is None else parsed.get(name)
+
+
+async def new_chat_ui_enabled() -> bool:
+    """Whether the deployment opted into the new Chat, from config first and saved UI settings otherwise."""
+    from litellm.proxy.proxy_server import general_settings
+
+    settings: Final = cast(Mapping[str, object], general_settings)  # cast-ok: bare dict
+    configured: Final = settings.get("enable_new_chat_ui")
+    if configured is not None:
+        return configured is True
+    return (await get_ui_settings_cached()).get("enable_new_chat_ui") is True
+
+
+async def lens_self_opt_out_allowed(prisma_client: object) -> bool:
+    return await ui_setting_from_primary(prisma_client, "allow_lens_self_opt_out") is True
 
 
 @with_service_target(CONFIG_PARAMS_TARGET)
