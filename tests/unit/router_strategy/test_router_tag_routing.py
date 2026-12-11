@@ -3640,7 +3640,13 @@ async def test_without_tag_routing_prefix_unprefixed_caller_tags_still_route(tag
     assert await _pool(router, {"tags": tags}) == expected
 
 
-_PIN_GROUP: Final = (("eu", ["region:eu"]), ("us", ["region:us"]), ("both", ["region:eu", "region:us"]), ("bare", []))
+_PIN_GROUP: Final = (
+    ("eu", ["region:eu"]),
+    ("us", ["region:us"]),
+    ("both", ["region:eu", "region:us"]),
+    ("bare", []),
+    ("provisioned", ["LITELLM_AI_TOOL:cursor:team:platform"]),
+)
 
 
 async def _tag_pool_or_nothing(

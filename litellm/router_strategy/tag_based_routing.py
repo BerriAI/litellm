@@ -365,7 +365,7 @@ def _pin_meets_inherited_policy(
         return True
     pinned_tags: Final = pinned.get("litellm_params", MappingProxyType({})).get("tags") or ()
     if match_any:
-        return bool(pinned_tags)
+        return any(not tag.startswith(SYSTEM_TAG_PREFIXES) for tag in pinned_tags)
     return is_valid_deployment_tag(pinned_tags, inherited_positive, match_any)
 
 
