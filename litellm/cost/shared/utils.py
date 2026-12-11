@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from types import MappingProxyType
 from typing import Final, Literal, SupportsFloat, SupportsIndex, TypedDict, cast
 
@@ -14,7 +15,9 @@ from typing_extensions import Buffer, ReadOnly
 import litellm
 from litellm._internal_context import current_billing_time
 from litellm._logging import verbose_logger
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
 from litellm.rust_bridge._rust import RustCallContext, RustPrices, RustQuote, RustTokenUsage
 from litellm.types.llms.base import CachedTokensDetails, LiteLLMBaseModel
 from litellm.types.utils import (
@@ -968,6 +971,27 @@ def billed_quantities(usage: Usage) -> RustTokenUsage:
     return RustTokenUsage(billed_usage(usage))
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _Row:
+    row: Mapping[str, object]
+
+    def __hash__(self) -> int:
+        return id(self.row)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Row) and other.row is self.row
+
+
+@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _prices_at(_version: ModelCostVersion, row: _Row, provider: str | None) -> RustPrices:
+    return RustPrices(row.row, provider)
+
+
+def prices_for(row: Mapping[str, object], provider: str | None) -> RustPrices:
+    """``RustPrices`` for ``row``, built once per row object and cost map version."""
+    return _prices_at(model_cost_version(), _Row(row), provider)
+
+
 def call_context(
     service_tier: str | None,
     data_residency: str | None,
@@ -1021,7 +1045,7 @@ def generic_cost_per_token(
     row: Final = (
         get_model_info(model=model, custom_llm_provider=custom_llm_provider) if model_info is None else model_info
     )
-    priced: Final = RustPrices(row, custom_llm_provider).calculate(
+    priced: Final = prices_for(row, custom_llm_provider).calculate(
         billed_quantities(usage),
         call_context(service_tier, data_residency, vertex_location, current_time),
     )
@@ -1126,7 +1150,7 @@ def _cost_map_billed_rates(
     vertex_location: str | None,
     current_time: datetime | None,
 ) -> BilledTokenRates:
-    quote: Final = RustPrices(model_info, custom_llm_provider).quote(
+    quote: Final = prices_for(model_info, custom_llm_provider).quote(
         _count(usage.prompt_tokens),
         call_context(service_tier, data_residency, vertex_location, current_time),
     )
@@ -1280,7 +1304,7 @@ def calculate_prompt_caching_savings(
     ``billed_at`` is the request's completion time, so off-peak windows resolve as the
     biller saw them rather than at the later spend write.
     """
-    quote: Final = RustPrices(model_info, custom_llm_provider).quote(
+    quote: Final = prices_for(model_info, custom_llm_provider).quote(
         _count(usage.prompt_tokens),
         call_context(service_tier, data_residency, vertex_location, billed_at),
     )

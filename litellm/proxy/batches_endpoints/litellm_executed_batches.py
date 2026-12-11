@@ -18,8 +18,9 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
-from litellm.constants import LITELLM_EXECUTED_BATCH_CONCURRENCY
+from litellm.constants import EXACT_CACHE_PARTITION_METADATA_KEY, LITELLM_EXECUTED_BATCH_CONCURRENCY
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, without
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -114,6 +115,13 @@ class BatchInputLine(LiteLLMBaseModel):
     body: Mapping[str, object]
 
 
+def _without_cache_partition_claim(body: Mapping[str, object]) -> Mapping[str, object]:
+    claimed: Final = as_str_mapping(body.get("litellm_metadata"))
+    if claimed is None:
+        return body
+    return {**body, "litellm_metadata": without(claimed, EXACT_CACHE_PARTITION_METADATA_KEY)}
+
+
 @dataclass(frozen=True, slots=True)
 class InvalidBatchInput:
     line_number: int | None
@@ -146,6 +154,7 @@ class _BatchRun:
     user_api_key_dict: UserAPIKeyAuth
     request_tags: tuple[str, ...]
     deadline: float
+    cache_partition: str | None = None
 
 
 @runtime_checkable
@@ -449,6 +458,7 @@ class LiteLLMExecutedBatchRunner:
         provider: str,
         user_api_key_dict: UserAPIKeyAuth,
         request_tags: Sequence[str] | None,
+        cache_partition: str | None = None,
     ) -> LiteLLMBatch:
         endpoint: Final = _validate_endpoint(create_request.get("endpoint"))
         content: Final = await self._download_input(unified_input_file_id, user_api_key_dict)
@@ -494,6 +504,7 @@ class LiteLLMExecutedBatchRunner:
             user_api_key_dict=user_api_key_dict,
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
+            cache_partition=cache_partition,
         )
         task: Final = asyncio.create_task(self._run(run))
         _RUNNING_BATCHES.add(task)
@@ -646,7 +657,12 @@ class LiteLLMExecutedBatchRunner:
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         params: Final = MappingProxyType(
-            {**line.body, "model": run.model, "metadata": self._row_metadata(run), "disable_fallbacks": True}
+            {
+                **_without_cache_partition_claim(line.body),
+                "model": run.model,
+                "metadata": self._row_metadata(run),
+                "disable_fallbacks": True,
+            }
         )
         return _dump(await self._router_call(run.endpoint)(**params))
 
@@ -665,6 +681,7 @@ class LiteLLMExecutedBatchRunner:
             "tags": list(run.request_tags),
             "inherited_tags": LiteLLMProxyRequestSetup.get_inherited_tags(run.user_api_key_dict),
             "batch_id": run.unified_batch_id,
+            **({} if run.cache_partition is None else {EXACT_CACHE_PARTITION_METADATA_KEY: run.cache_partition}),
         }
 
     async def _upload_results(

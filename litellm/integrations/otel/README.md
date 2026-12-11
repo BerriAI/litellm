@@ -380,7 +380,15 @@ lives in [`plumbing/`](./plumbing):
   bills per request on a hosted backend and leaves a histogram that cannot be
   aggregated. So client-supplied and per-request metadata (`requester_metadata`,
   `spend_logs_metadata`, `user_api_key_end_user_id`, `requester_ip_address`) is
-  metric-ineligible and stays on the span, where cardinality is free, and the
+  metric-ineligible and stays on the span, where cardinality is free, unless the
+  operator lists a `requester_metadata.<key>` in `metric_metadata_keys`
+  (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
+  ceiling, after the filter, as `litellm.metadata.<key>`. A worker keeps the first 100
+  label sets that carry listed values, each counted with the metric's other labels;
+  later requests are recorded without the listed keys, so the setting adds at most 100
+  series per metric, 200 on token usage, which records input and output apart. Values
+  over 128 characters are dropped.
+  Header paths and identity names are refused there. The
   `hidden_params` label carries only `model_id`, the deployment identity a
   per-deployment panel joins on. `api_base` is excluded despite naming the same
   deployment, because it is a documented per-call parameter and so is caller-chosen

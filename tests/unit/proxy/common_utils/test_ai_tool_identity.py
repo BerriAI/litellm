@@ -10,6 +10,8 @@ from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, ai_
     [
         ("claude-code/1.0", "claude-code"),
         ("claude-cli/2.1.0 (external, cli)", "claude-code"),
+        ("claude-cli/2.1.0", "claude-code"),
+        ("claude-cli/2.1.0 (external, sdk-ts)", "claude-code"),
         ("claude-cli/2.1.0 (external, claude-desktop)", "claude-desktop"),
         ("claude-cli/2.1.0 (claude-desktop-3p, x)", "claude-desktop"),
         ("codex_cli_rs/1.0", "codex"),
@@ -53,7 +55,7 @@ def test_ai_tool_budget_tags_name_the_tool_team_and_member(
     ("tag", "reserved"),
     [
         ("LITELLM_AI_TOOL:cursor:team:platform", True),
-        ("LITELLM_ANYTHING", True),
+        ("LITELLM_REGION_EU", False),
         ("litellm:ai-tool:cursor", True),
         ("litellm_team", False),
         ("my-LITELLM_tag", False),

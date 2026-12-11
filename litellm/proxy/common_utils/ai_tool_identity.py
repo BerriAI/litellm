@@ -9,7 +9,7 @@ _KNOWN_TOOLS: Final = tuple(
     (tool, re.compile(pattern, re.IGNORECASE))
     for tool, pattern in (
         ("claude-desktop", r"^claude[-_ ]desktop\b|^claude-cli/\S+\s+\((?:[^)]*,\s*)?claude-desktop(?:-3p)?\s*[,)]"),
-        ("claude-code", r"^(claude[-_ ]code|claude-user)\b|^claude-cli/\S+\s+\((?:[^)]*,\s*)?cli\s*[,)]"),
+        ("claude-code", r"^(claude[-_ ]code|claude-user)\b|^claude-cli/"),
         ("codex", r"^codex(?:[ _/-]|$)"),
         ("cursor", r"^cursor\b"),
         ("copilot", r"^(github[-_ ]?copilot(?:[-_ ]?chat)?|copilot)\b"),

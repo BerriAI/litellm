@@ -4,6 +4,7 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from traceback import walk_tb
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
@@ -496,7 +497,7 @@ if MCP_AVAILABLE:
             return False
         return to_server_spec(server) is None
 
-    def _v1_resolved_oauth2_server_ids(allowed_server_ids: list[str]) -> set[str]:
+    def _v1_resolved_oauth2_server_ids(allowed_server_ids: Sequence[str]) -> set[str]:
         """Return the subset of *allowed_server_ids* whose per-user OAuth2 token is still
         resolved by v1.
 
@@ -944,7 +945,7 @@ if MCP_AVAILABLE:
 
     async def _list_tools_for_single_server(
         server_id: str,
-        allowed_server_ids: list[str],
+        allowed_server_ids: Sequence[str],
         rest_client_ip: str | None,
         mcp_server_auth_headers: dict[str, dict[str, str]],
         mcp_auth_header: str | None,
@@ -1069,6 +1070,16 @@ if MCP_AVAILABLE:
             )
         return await apply_toolset_scope(user_api_key_dict, toolset.toolset_id)
 
+    async def permitted_mcp_server_ids(request: Request, auth: UserAPIKeyAuth) -> tuple[tuple[str, ...], int]:
+        contexts: Final = await build_effective_auth_contexts(auth)
+        grants: Final = tuple(
+            [await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_auth=context) for context in contexts]
+        )
+        allowed, blocked = global_mcp_server_manager.filter_server_ids_by_ip_with_info(
+            list(dict.fromkeys(chain.from_iterable(grants))), IPAddressUtils.get_mcp_client_ip(request)
+        )
+        return tuple(allowed), blocked
+
     @router.get("/tools/list", dependencies=[Depends(user_api_key_auth)])
     @catalog_operation(global_manager)
     async def list_tool_rest_api(
@@ -1145,23 +1156,8 @@ if MCP_AVAILABLE:
                 _extract_mcp_headers_from_request(request, user_api_key_dict)
             )
 
-            auth_contexts: Final = await build_effective_auth_contexts(user_api_key_dict)
-
             _rest_client_ip: Final = IPAddressUtils.get_mcp_client_ip(request)
-
-            allowed_server_ids_set: Final[set[str]] = set()
-            for auth_context in auth_contexts:
-                servers = await global_mcp_server_manager.get_allowed_mcp_servers(
-                    user_api_key_auth=auth_context,
-                )
-                allowed_server_ids_set.update(servers)
-
-            (
-                allowed_server_ids,
-                _ip_blocked_count,
-            ) = global_mcp_server_manager.filter_server_ids_by_ip_with_info(
-                list(allowed_server_ids_set), _rest_client_ip
-            )
+            allowed_server_ids, _ip_blocked_count = await permitted_mcp_server_ids(request, user_api_key_dict)
 
             # If server_id is specified, only query that specific server
             if server_id:
@@ -1405,12 +1401,12 @@ if MCP_AVAILABLE:
         )
         return target_server, guardrail_auth
 
-    @router.post("/tools/call", dependencies=[Depends(user_api_key_auth)])
+    @router.post("/tools/call", dependencies=[Depends(user_api_key_auth)], response_model=None)
     @catalog_operation(global_manager)
     async def call_tool_rest_api(
         request: Request,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-    ):
+    ) -> "CallToolResult":
         """
         REST API to call a specific MCP tool with the provided arguments
         """
