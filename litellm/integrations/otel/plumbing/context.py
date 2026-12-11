@@ -401,8 +401,15 @@ def resolve_mcp_span_context(
     """
     source: Final = carrier if carrier is not None else _mcp_message_trace_carrier.get()
     propagated: Final = get_current_span(_PROPAGATOR.extract(dict(source or {}), context=Context()))
-    links: Final = (Link(propagated.get_span_context()),) if is_recordable_span(propagated) else ()
     transport: Final = _mcp_transport_span_context()
+
+    from litellm.integrations.otel.model.config import is_mcp_meta_traceparent_parent_enabled
+
+    if is_mcp_meta_traceparent_parent_enabled() and is_recordable_span(propagated):
+        transport_links: Final = (Link(transport),) if transport is not None else ()
+        return context_from_span(NonRecordingSpan(propagated.get_span_context()), context=Context()), transport_links
+
+    links: Final = (Link(propagated.get_span_context()),) if is_recordable_span(propagated) else ()
     if transport is None:
         return Context(), links
     return context_from_span(NonRecordingSpan(transport), context=Context()), links
