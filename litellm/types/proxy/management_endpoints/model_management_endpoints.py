@@ -4,9 +4,35 @@ from typing import Annotated, Final
 
 from pydantic import ConfigDict, Field, model_validator
 
+from litellm.litellm_core_utils.ptu_pricing import PTU_MODEL_INFO_FIELDS
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.utils import COST_MAP_LOOKUP_KEY, PRICING_OVERRIDES_KEY, is_server_derived_pricing_key
 
-from ...router import ModelGroupInfo, updateDeployment
+from ...router import SPECIAL_MODEL_INFO_PARAMS, ModelGroupInfo, updateDeployment
+
+_MODEL_INFO_FIELDS_NOT_REMOVABLE: Final = (
+    frozenset(
+        {
+            "access_groups",
+            "blocked",
+            "created_at",
+            "created_by",
+            "db_model",
+            "direct_access",
+            "id",
+            "member_auto_router",
+            "team_id",
+            "team_public_model_name",
+            "updated_at",
+            "updated_by",
+            "access_via_team_ids",
+            COST_MAP_LOOKUP_KEY,
+            PRICING_OVERRIDES_KEY,
+        }
+    )
+    | frozenset(SPECIAL_MODEL_INFO_PARAMS)
+    | frozenset(PTU_MODEL_INFO_FIELDS)
+)
 
 
 class PatchModelRequest(updateDeployment):
@@ -15,6 +41,15 @@ class PatchModelRequest(updateDeployment):
         description=(
             "Top-level litellm_params keys to delete. Omitted parameters remain unchanged. "
             "The required model key and keys also supplied in litellm_params cannot be removed. "
+            "Removing an absent key or repeating a key is a no-op."
+        ),
+    )
+    model_info_to_remove: tuple[Annotated[str, Field(min_length=1)], ...] = Field(
+        default=(),
+        description=(
+            "Top-level model_info keys to delete. Omitted fields remain unchanged. "
+            "Managed, team access, pricing, and PTU keys cannot be removed. "
+            "Keys also supplied in model_info cannot be removed. "
             "Removing an absent key or repeating a key is a no-op."
         ),
     )
@@ -31,6 +66,21 @@ class PatchModelRequest(updateDeployment):
         )
         if conflicts:
             raise ValueError(f"Cannot set and remove the same litellm_params keys: {', '.join(sorted(conflicts))}")
+        return self
+
+    @model_validator(mode="after")
+    def validate_model_info_removals(self) -> "PatchModelRequest":
+        removals: Final = frozenset(self.model_info_to_remove)
+        managed: Final = removals.intersection(_MODEL_INFO_FIELDS_NOT_REMOVABLE) | frozenset(
+            field for field in removals if is_server_derived_pricing_key(field)
+        )
+        if managed:
+            raise ValueError(f"Cannot remove managed model_info keys: {', '.join(sorted(managed))}")
+        conflicts: Final[frozenset[str]] = (
+            removals.intersection(self.model_info.model_fields_set) if self.model_info is not None else frozenset()
+        )
+        if conflicts:
+            raise ValueError(f"Cannot set and remove the same model_info keys: {', '.join(sorted(conflicts))}")
         return self
 
 

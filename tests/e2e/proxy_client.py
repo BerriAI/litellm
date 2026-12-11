@@ -77,6 +77,7 @@ from models import (
     ModelDeleteBody,
     ModelInfoBody,
     ModelInfoEntry,
+    ModelInfoPatchBody,
     ModelInfoResponse,
     ModelMode,
     ModelNewBody,
@@ -1012,6 +1013,17 @@ class ProxyClient:
                     litellm_params=litellm_params,
                     model_info=ModelInfoBody(id=model_id),
                 ),
+                response_type=NoBody,
+            )
+        )
+
+    @step("Remove model info keys {body.model_info_to_remove} from deployment {model_id}")
+    def remove_model_info_keys(self, model_id: str, body: ModelInfoPatchBody) -> None:
+        _ = unwrap(
+            self.transport.patch(
+                f"/model/{model_id}/update",
+                headers=self.management_headers(),
+                json=body,
                 response_type=NoBody,
             )
         )
