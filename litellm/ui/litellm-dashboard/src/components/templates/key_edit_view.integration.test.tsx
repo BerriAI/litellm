@@ -2335,6 +2335,76 @@ describe("KeyEditView", () => {
     });
   });
 
+  describe("budget preset", () => {
+    const renderEditView = (keyData: KeyResponse, userRole: string = "Admin") => {
+      const onSubmit = vi.fn().mockResolvedValue(undefined);
+      renderWithProviders(
+        <KeyEditView
+          keyData={keyData}
+          onCancel={() => {}}
+          onSubmit={onSubmit}
+          accessToken={"test-token"}
+          userID={"test-user"}
+          userRole={userRole}
+          premiumUser={false}
+        />,
+      );
+      return onSubmit;
+    };
+
+    const presetField = () => screen.findByRole("combobox", { name: "Budget Preset" });
+    const save = async () => userEvent.click(await screen.findByRole("button", { name: /save changes/i }));
+
+    it("shows the budget the key is attached to and leaves it off an edit that did not touch it", async () => {
+      const onSubmit = renderEditView({ ...MOCK_KEY_DATA, budget_id: "svc-a-budget" });
+
+      expect(await presetField()).toHaveValue("svc-a-budget");
+      await save();
+
+      await waitFor(() => {
+        expect(onSubmit).toHaveBeenCalled();
+      });
+      expect(onSubmit.mock.calls[0][0]).not.toHaveProperty("budget_id");
+    });
+
+    it("sends the newly chosen budget id", async () => {
+      const onSubmit = renderEditView({ ...MOCK_KEY_DATA, budget_id: "svc-a-budget" });
+      const user = userEvent.setup();
+
+      await chooseSelectOption(user, await presetField(), /svc-b-budget/);
+      await save();
+
+      await waitFor(() => {
+        expect(onSubmit).toHaveBeenCalledWith(
+          expect.objectContaining({ budget_id: "svc-b-budget" }),
+          expect.any(Array),
+        );
+      });
+    });
+
+    it("can attach a budget to a key that has none", async () => {
+      const onSubmit = renderEditView(MOCK_KEY_DATA);
+      const user = userEvent.setup();
+
+      await chooseSelectOption(user, await presetField(), /svc-a-budget/);
+      await save();
+
+      await waitFor(() => {
+        expect(onSubmit).toHaveBeenCalledWith(
+          expect.objectContaining({ budget_id: "svc-a-budget" }),
+          expect.any(Array),
+        );
+      });
+    });
+
+    it("is not offered to a non-admin", async () => {
+      renderEditView({ ...MOCK_KEY_DATA, budget_id: "svc-a-budget" }, "Internal User");
+
+      await screen.findByRole("button", { name: /save changes/i });
+      expect(screen.queryByRole("combobox", { name: "Budget Preset" })).not.toBeInTheDocument();
+    });
+  });
+
   describe("default customer budget", () => {
     const serviceAccountKey = (endUserBudgetId?: string): KeyResponse => ({
       ...MOCK_KEY_DATA,

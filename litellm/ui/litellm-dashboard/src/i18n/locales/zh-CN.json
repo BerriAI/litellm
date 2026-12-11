@@ -2702,6 +2702,7 @@
         "budget": "预算",
         "budgetReset": "预算重置",
         "budgetResetEvery": "每 {{duration}}，下次 ",
+        "budgetPreset": "预算预设",
         "budgetFallbacks": "预算回退",
         "routerSettings": "路由设置",
         "tags": "标签",
@@ -2797,6 +2798,8 @@
         "budgetFallbacks": "预算回退",
         "budgetFallbacksHint": "模型费用超过单模型预算时，请求自动切换到回退模型，而非直接失败",
         "defaultCustomerBudget": "默认客户预算",
+        "budgetPreset": "预算预设",
+        "budgetPresetHint": "为此密钥应用「预算」页面中的可复用预算。密钥自身未设置的限制将采用该预算的限制。",
         "throttleOnBudgetExceeded": "超出预算后降速",
         "throttleOnBudgetExceededHint": "此密钥超出预算上限时，将 TPM/RPM 降至全局配置的比例，而不是完全阻止访问。需要在 litellm_settings 中设置 budget_exceeded_throttle_percentage，并为密钥设置 TPM/RPM 限额。",
         "enablePromptCaching": "启用提示词缓存",
@@ -2918,6 +2921,7 @@
         "periodRange": "{{start}} 至 {{end}}，于 {{reset}} 重置",
         "resetsAt": "于 {{time}} 重置",
         "neverResets": "不会重置。",
+        "budgetPreset": "预算预设",
         "neverResetsNoBudget": "不会重置。此密钥未设置预算。",
         "lifetime": "累计",
         "since": "自 {{date}} 起",
@@ -3134,6 +3138,7 @@
         "lifetimeSpend": "历史累计费用",
         "lifetimeSpendTooltip": "跨所有预算周期累计的费用，预算重置不会影响此值。全生命周期统计始于 2026-09-19 的 LiteLLM v1.103.0，更早创建的密钥仅统计升级后的费用。",
         "budgetReset": "预算重置",
+        "budgetPreset": "预算",
         "models": "模型",
         "rateLimits": "速率限制"
       },
@@ -3609,6 +3614,11 @@
       },
       "maxSpend": "预算上限（USD）",
       "addWindow": "+ 添加预算周期"
+    },
+    "keyBudgetPresetSelect": {
+      "ariaLabel": "预算预设",
+      "placeholder": "选择预算",
+      "empty": "未找到预算，请先在“预算”页面创建。"
     },
     "endUserBudgetSelect": {
       "hint": "此密钥通过 `user` 或 x-litellm-end-user-id 创建的新客户（终端用户）都将使用该可复用预算。此设置覆盖代理全局的 max_end_user_budget_id；已有独立预算的客户保持不变。",
@@ -9832,6 +9842,13 @@
       },
       "memberAlias": "{{team}} 中的 {{member}}",
       "intro": "此密钥未单独设置预算，但其费用仍计入以下预算："
+    },
+    "budgetPreset": {
+      "maxBudget": "预算 ${{amount}}",
+      "resetsEvery": "每 {{duration}} 重置",
+      "rpm": "{{limit}} RPM",
+      "tpm": "{{limit}} TPM",
+      "noLimits": "未设置限制"
     },
     "appliedBudgets": {
       "title": "适用的预算",

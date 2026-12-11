@@ -483,3 +483,56 @@ describe("KeyInfoView budget reset visibility", () => {
     expect(screen.getByTestId("budget-reset-value")).toHaveTextContent("Never");
   });
 });
+
+describe("KeyInfoView budget preset", () => {
+  const PRESET_KEY = {
+    ...MOCK_KEY_DATA,
+    budget_id: "tier-team-a",
+    litellm_budget_table: { max_budget: 50, rpm_limit: 100, tpm_limit: 5000, budget_duration: "7d" },
+  } as unknown as KeyResponse;
+
+  beforeEach(() => {
+    vi.mocked(useTeams).mockReturnValue({ teams: [], setTeams: vi.fn() });
+    vi.mocked(useAuthorized).mockReturnValue(baseAuthorized);
+    mockOrganizations([]);
+    vi.mocked(useApplyUserBudgetToTeamKeys).mockReturnValue(false);
+  });
+
+  const renderKey = (keyData: KeyResponse) =>
+    renderWithProviders(
+      <KeyInfoView keyData={keyData} onClose={() => {}} keyId="test-key-id" onKeyDataUpdate={() => {}} teams={[]} />,
+    );
+
+  it("names the budget the key is attached to on the overview and lists its limit as an applied budget", () => {
+    renderKey(PRESET_KEY);
+
+    const overviewPreset = within(screen.getByTestId("key-spend-card")).getByTestId("key-budget-preset");
+    expect(overviewPreset).toHaveTextContent("tier-team-a");
+    expect(overviewPreset).toHaveTextContent("$50.00 budget, resets every 7d, 100 RPM, 5,000 TPM");
+    expect(appliedBudgetRows()).toHaveLength(1);
+    expect(canStillSpend()).toHaveTextContent("$50.00");
+  });
+
+  it("shows the budget's limit and name instead of Unlimited on the settings tab", async () => {
+    renderKey(PRESET_KEY);
+
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+
+    expect(await screen.findByTestId("key-settings-budget")).toHaveTextContent("$50.00");
+    expect(screen.getByTestId("key-settings-budget-preset")).toHaveTextContent("tier-team-a");
+  });
+
+  it("still reads Unlimited on the settings tab for a key with no budget", async () => {
+    renderKey(MOCK_KEY_DATA);
+
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+
+    expect(await screen.findByTestId("key-settings-budget")).toHaveTextContent("Unlimited");
+  });
+
+  it("shows no budget preset for a key without a budget id", () => {
+    renderKey(MOCK_KEY_DATA);
+
+    expect(screen.queryByTestId("key-budget-preset")).not.toBeInTheDocument();
+  });
+});

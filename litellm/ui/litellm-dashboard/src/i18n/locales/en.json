@@ -2744,6 +2744,7 @@
         "budget": "Budget",
         "budgetReset": "Budget Reset",
         "budgetResetEvery": "Every {{duration}}, next ",
+        "budgetPreset": "Budget Preset",
         "budgetFallbacks": "Budget Fallbacks",
         "routerSettings": "Router Settings",
         "tags": "Tags",
@@ -2839,6 +2840,8 @@
         "budgetFallbacks": "Budget Fallbacks",
         "budgetFallbacksHint": "When a model exceeds its per-model budget, requests automatically reroute to fallback models instead of failing",
         "defaultCustomerBudget": "Default Customer Budget",
+        "budgetPreset": "Budget Preset",
+        "budgetPresetHint": "Apply a reusable budget from the Budgets page to this key. Its limits take effect for any limit the key does not set itself.",
         "throttleOnBudgetExceeded": "Throttle on budget exceeded",
         "throttleOnBudgetExceededHint": "When this key exceeds its max budget, throttle its TPM/RPM to the globally configured percentage instead of blocking access entirely. Requires budget_exceeded_throttle_percentage in litellm_settings and a TPM/RPM limit on the key.",
         "enablePromptCaching": "Enable Prompt Caching",
@@ -2960,6 +2963,7 @@
         "periodRange": "{{start}} to {{end}}, resets {{reset}}",
         "resetsAt": "Resets {{time}}",
         "neverResets": "Never resets.",
+        "budgetPreset": "Budget preset",
         "neverResetsNoBudget": "Never resets. No budget on this key.",
         "lifetime": "Lifetime",
         "since": "Since {{date}}",
@@ -3176,6 +3180,7 @@
         "lifetimeSpend": "Lifetime Spend",
         "lifetimeSpendTooltip": "Cumulative spend across every budget period. Budget resets do not touch this value. Lifetime tracking started with LiteLLM v1.103.0 on September 19, 2026, so keys created earlier only count spend since that upgrade.",
         "budgetReset": "Budget Reset",
+        "budgetPreset": "Budget Preset",
         "models": "Models",
         "rateLimits": "Rate Limits"
       },
@@ -3652,6 +3657,11 @@
       },
       "maxSpend": "Max Budget",
       "addWindow": "+ Add Budget Window"
+    },
+    "keyBudgetPresetSelect": {
+      "ariaLabel": "Budget Preset",
+      "placeholder": "Select a budget",
+      "empty": "No budgets found. Create one under Budgets."
     },
     "endUserBudgetSelect": {
       "hint": "Reusable budget applied to every new customer (end user) this key creates via `user` or x-litellm-end-user-id. Overrides the proxy-wide max_end_user_budget_id; customers that already have their own budget keep it.",
@@ -9890,6 +9900,13 @@
       },
       "memberAlias": "{{member}} in {{team}}",
       "intro": "This key has no budget of its own, but its spend still counts toward:"
+    },
+    "budgetPreset": {
+      "maxBudget": "${{amount}} budget",
+      "resetsEvery": "resets every {{duration}}",
+      "rpm": "{{limit}} RPM",
+      "tpm": "{{limit}} TPM",
+      "noLimits": "No limits set"
     },
     "appliedBudgets": {
       "title": "Budgets that apply",

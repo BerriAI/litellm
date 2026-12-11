@@ -10,6 +10,8 @@ import { Button } from "@/components/ui/button";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Meter, MeterIndicator, MeterTrack } from "@/components/shared/Meter";
 import { budgetUsagePercent, type AppliedBudget } from "@/components/shared/appliedBudgets";
+import { BudgetPresetSummary } from "@/components/shared/BudgetPresetSummary";
+import type { KeyBudgetPreset } from "@/components/shared/keyBudgetPreset";
 import { StatusBadge } from "@/components/shared/table_cells";
 import type { BudgetAlertRow } from "@/components/key_team_helpers/budgetAlertEmails";
 import { budgetPeriodRange, formatBudgetResetTime } from "@/utils/budgetUtils";
@@ -35,6 +37,7 @@ export interface SpendCardProps {
   createdAt: string | null;
   hasOwnBudget: boolean;
   budgets: readonly AppliedBudget[];
+  budgetPreset: KeyBudgetPreset | null;
   keyThrottlesOnBudget: boolean;
   alerts: readonly BudgetAlertRow[];
   fallbacks: Readonly<Record<string, readonly string[]>>;
@@ -70,6 +73,16 @@ export function SpendCard(props: SpendCardProps) {
       </div>
       <div className="flex min-w-0 flex-col gap-2">
         <SubHead title={t("shared.appliedBudgets.title")} count={props.budgets.length} />
+        {props.budgetPreset ? (
+          <p className="m-0 text-muted-foreground" data-testid="key-budget-preset">
+            {t("keyDetail.overview.spend.budgetPreset")}
+            {": "}
+            <span className="font-medium text-foreground">{props.budgetPreset.budgetId}</span>
+            {" ("}
+            <BudgetPresetSummary preset={props.budgetPreset} />
+            {")"}
+          </p>
+        ) : null}
         {props.budgets.length > 0 ? (
           <ul className="m-0 list-none p-0" data-testid="applied-budgets">
             {props.budgets.map((budget) => (
