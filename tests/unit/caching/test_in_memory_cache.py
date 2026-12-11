@@ -449,3 +449,34 @@ async def test_counter_writes_keep_the_live_window_expiry(write: str) -> None:
     assert cache.get_cache("window") is not None
     now["t"] += 2
     assert cache.get_cache("window") is None
+
+
+@pytest.mark.asyncio
+async def test_async_set_cache_pipeline_replaces_live_expiry_with_default_ttl_when_ttl_is_omitted() -> None:
+    now: Final = {"t": 1_000.0}
+    cache: Final = InMemoryCache(default_ttl=60, clock=lambda: now["t"])
+    cache.set_cache("entry", "initial", ttl=10)
+
+    now["t"] += 5
+    await cache.async_set_cache_pipeline([("entry", "refreshed")], replace_ttl=True)
+
+    now["t"] += 10
+    assert cache.get_cache("entry") == "refreshed"
+    now["t"] += 51
+    assert cache.get_cache("entry") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttl", [None, 60])
+async def test_async_set_cache_pipeline_preserves_newer_response_when_requested(ttl: int | None) -> None:
+    now: Final = {"t": 1_000.0}
+    cache: Final = InMemoryCache(default_ttl=60, clock=lambda: now["t"])
+    cache.set_cache("entry", {"timestamp": 200.0, "body": "newer"}, ttl=60)
+
+    await cache.async_set_cache_pipeline(
+        [("entry", {"timestamp": 100.0, "body": "older"})],
+        ttl=ttl,
+        preserve_newer_response=True,
+    )
+
+    assert cache.get_cache("entry") == {"timestamp": 200.0, "body": "newer"}
