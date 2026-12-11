@@ -28,6 +28,7 @@ export interface EditServerFormValues {
   readonly command?: string;
   readonly args?: readonly string[];
   readonly allow_all_keys?: boolean;
+  readonly discoverable?: boolean;
   readonly available_on_public_internet?: boolean;
   readonly delegate_auth_to_upstream?: boolean;
   readonly oauth_passthrough?: boolean;
@@ -56,6 +57,7 @@ export interface EditServerPayload {
   readonly static_headers: Readonly<Record<string, string>>;
   readonly env_vars: readonly MCPEnvVar[];
   readonly allow_all_keys: boolean;
+  readonly discoverable?: boolean;
   readonly available_on_public_internet: boolean;
   readonly delegate_auth_to_upstream: boolean;
   readonly oauth_passthrough: boolean;
@@ -295,6 +297,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     command: rawCommand,
     args: rawArgs,
     allow_all_keys: allowAllKeysRaw,
+    discoverable,
     available_on_public_internet: availableOnPublicInternetRaw,
     delegate_auth_to_upstream: delegateAuthToUpstreamRaw,
     oauth_passthrough: oauthPassthroughRaw,
@@ -400,6 +403,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     static_headers: staticHeaders,
     env_vars: envVars,
     allow_all_keys: Boolean(allowAllKeysRaw ?? mcpServer.allow_all_keys),
+    ...(typeof discoverable === "boolean" ? { discoverable } : {}),
     available_on_public_internet: Boolean(availableOnPublicInternetRaw ?? mcpServer.available_on_public_internet),
     // ``delegate_auth_to_upstream`` is only honored server-side for ``auth_type=oauth2`` (PKCE
     // passthrough). The field unmounts on auth_type change, so force false for any other

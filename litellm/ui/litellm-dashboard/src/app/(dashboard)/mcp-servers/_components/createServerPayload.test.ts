@@ -28,6 +28,11 @@ const payloadOf = (result: BuildCreatePayloadResult): Record<string, unknown> =>
 const build = (values: Record<string, unknown>, ui: Partial<CreateServerUiState> = {}) =>
   buildCreateServerPayload(values, { ...baseUi, ...ui });
 
+it("opts a server into the catalog only when discoverability is enabled", () => {
+  expect(payloadOf(build({ discoverable: true }))).toHaveProperty("discoverable", true);
+  expect(payloadOf(build({ discoverable: false }))).toHaveProperty("discoverable", false);
+});
+
 describe("reduceStaticHeaders", () => {
   it("returns an empty map for a non-array", () => {
     expect(reduceStaticHeaders(undefined)).toEqual({});
