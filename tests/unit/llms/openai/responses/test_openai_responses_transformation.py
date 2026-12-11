@@ -20,9 +20,13 @@ from litellm.llms.azure_ai.responses.transformation import AzureAIResponsesAPICo
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.bedrock.responses.transformation import BedrockOpenAIResponsesConfig
 from litellm.llms.bedrock_mantle.responses.transformation import BedrockMantleResponsesAPIConfig
+from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
+from litellm.llms.github_copilot.responses.transformation import GithubCopilotResponsesAPIConfig
 from litellm.llms.hosted_vllm.responses.transformation import HostedVLLMResponsesAPIConfig
 from litellm.llms.litellm_proxy.responses.transformation import LiteLLMProxyResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
+from litellm.llms.openrouter.responses.transformation import OpenRouterResponsesAPIConfig
 from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -5520,3 +5524,305 @@ def test_a_system_first_openai_compatible_deployment_sends_sanitized_tools_besid
     )
 
     assert (request["instructions"], request["tools"]) == ("Answer in one word.\n\nReply in French.", [lookup_capital])
+
+
+def _additional_tools_user_item() -> dict[str, JsonValue]:
+    return {"role": "user", "content": "Run ls"}
+
+
+def _exec_tool(*, description: str = "old") -> dict[str, JsonValue]:
+    return {
+        "type": "function",
+        "name": "exec",
+        "description": description,
+        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+    }
+
+
+def _wait_tool() -> dict[str, JsonValue]:
+    return {
+        "type": "function",
+        "name": "wait",
+        "parameters": {"type": "object", "properties": {"ms": {"type": "integer"}}},
+    }
+
+
+def _existing_tool() -> dict[str, JsonValue]:
+    return {
+        "type": "function",
+        "name": "lookup_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    }
+
+
+def _additional_tools_item(*tools: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {"type": "additional_tools", "role": "developer", "tools": list(tools)}
+
+
+@pytest.mark.parametrize(
+    ("config_factory", "model", "litellm_params"),
+    [
+        pytest.param(
+            OpenAILikeResponsesConfig,
+            "my-model",
+            GenericLiteLLMParams(api_base="https://compat.example.com/v1"),
+            id="openai-like",
+        ),
+        pytest.param(
+            HostedVLLMResponsesAPIConfig,
+            "hosted_vllm/qwen3",
+            GenericLiteLLMParams(api_base="http://localhost:8000/v1"),
+            id="hosted-vllm",
+        ),
+        pytest.param(
+            OpenRouterResponsesAPIConfig,
+            "openrouter/openai/gpt-5.4",
+            GenericLiteLLMParams(),
+            id="openrouter",
+        ),
+        pytest.param(
+            XAIResponsesAPIConfig,
+            "xai/grok-4",
+            GenericLiteLLMParams(),
+            id="xai",
+        ),
+        pytest.param(
+            OpenAIResponsesAPIConfig,
+            "gpt-5.4",
+            GenericLiteLLMParams(api_base="https://custom-gateway.example.com/v1"),
+            id="openai-custom-api-base",
+        ),
+    ],
+)
+def test_non_openai_responses_configs_hoist_additional_tools_into_top_level_tools(
+    config_factory: Callable[[], OpenAIResponsesAPIConfig],
+    model: str,
+    litellm_params: GenericLiteLLMParams,
+) -> None:
+    user_item: Final = _additional_tools_user_item()
+    existing_tool: Final = _existing_tool()
+    exec_tool: Final = _exec_tool()
+    wait_tool: Final = _wait_tool()
+    request_input: Final[list[dict[str, JsonValue]]] = [
+        _additional_tools_item(exec_tool),
+        user_item,
+        _additional_tools_item(wait_tool),
+    ]
+    caller_tools: Final[list[dict[str, JsonValue]]] = [existing_tool]
+    request: Final = config_factory().transform_responses_api_request(
+        model=model,
+        input=cast(ResponseInputParam, request_input),
+        response_api_optional_request_params={"tools": caller_tools},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert request["input"] == [user_item]
+    assert isinstance(request["tools"], list)
+    assert request["tools"] == [existing_tool, exec_tool, wait_tool]
+    assert request_input == [_additional_tools_item(exec_tool), user_item, _additional_tools_item(wait_tool)]
+    assert caller_tools == [existing_tool]
+
+
+@pytest.mark.parametrize(
+    ("drop_params", "expected_tools"),
+    [
+        pytest.param(True, [_existing_tool(), _exec_tool(description="new")], id="deduped-under-drop-params"),
+        pytest.param(
+            False,
+            [_existing_tool(), _exec_tool(description="old"), _exec_tool(description="new")],
+            id="raw-order-without-drop-params",
+        ),
+    ],
+)
+def test_non_openai_responses_config_deduplicates_hoisted_additional_tools_only_under_drop_params(
+    drop_params: bool,
+    expected_tools: list[dict[str, JsonValue]],
+) -> None:
+    user_item: Final = _additional_tools_user_item()
+    request: Final = OpenAILikeResponsesConfig().transform_responses_api_request(
+        model="my-model",
+        input=cast(
+            ResponseInputParam,
+            [
+                _additional_tools_item(_exec_tool(description="old")),
+                user_item,
+                _additional_tools_item(_exec_tool(description="new")),
+            ],
+        ),
+        response_api_optional_request_params={"tools": (_existing_tool(),)},
+        litellm_params=GenericLiteLLMParams(api_base="https://compat.example.com/v1", drop_params=drop_params),
+        headers={},
+    )
+
+    assert request["input"] == [user_item]
+    assert isinstance(request["tools"], list)
+    assert request["tools"] == expected_tools
+
+
+@pytest.mark.parametrize(
+    "malformed_item",
+    [
+        pytest.param({"type": "additional_tools", "role": "developer"}, id="missing-tools"),
+        pytest.param({"type": "additional_tools", "role": "developer", "tools": "exec"}, id="non-list-tools"),
+        pytest.param({"type": "additional_tools", "role": "developer", "tools": []}, id="empty-tools"),
+    ],
+)
+def test_non_openai_responses_config_strips_empty_or_malformed_additional_tools_without_setting_tools(
+    malformed_item: dict[str, JsonValue],
+) -> None:
+    user_item: Final = _additional_tools_user_item()
+    request: Final = HostedVLLMResponsesAPIConfig().transform_responses_api_request(
+        model="hosted_vllm/qwen3",
+        input=cast(ResponseInputParam, [malformed_item, user_item]),
+        response_api_optional_request_params={},
+        litellm_params=GenericLiteLLMParams(api_base="http://localhost:8000/v1"),
+        headers={},
+    )
+
+    assert request["input"] == [user_item]
+    assert "tools" not in request
+
+
+@pytest.mark.parametrize(
+    "malformed_tools",
+    [
+        pytest.param({"type": "function", "name": "broken"}, id="dict-tools"),
+        pytest.param([None], id="list-with-none"),
+        pytest.param(["function"], id="list-with-string"),
+        pytest.param([_existing_tool(), "broken"], id="list-with-mixed-entries"),
+    ],
+)
+def test_non_openai_responses_config_leaves_additional_tools_in_input_when_top_level_tools_is_malformed(
+    malformed_tools: object,
+) -> None:
+    user_item: Final = _additional_tools_user_item()
+    additional_item: Final = _additional_tools_item(_exec_tool())
+    request: Final = OpenAILikeResponsesConfig().transform_responses_api_request(
+        model="my-model",
+        input=cast(ResponseInputParam, [additional_item, user_item]),
+        response_api_optional_request_params={"tools": malformed_tools},
+        litellm_params=GenericLiteLLMParams(api_base="https://compat.example.com/v1", drop_params=True),
+        headers={},
+    )
+
+    assert request["input"] == [additional_item, user_item]
+
+
+def test_openai_custom_api_base_runs_hoisted_additional_tools_through_schema_sanitization() -> None:
+    user_item: Final = _additional_tools_user_item()
+    combinator_tool: Final[dict[str, JsonValue]] = {
+        "type": "function",
+        "name": "query_items",
+        "parameters": {
+            "anyOf": [
+                {"type": "object", "properties": {"id": {"type": "string", "pattern": _ARTIFACT_FIELD_PATTERN}}},
+                {"type": "object", "properties": {"tag": {"type": "string"}}},
+            ]
+        },
+    }
+    request: Final = OpenAIResponsesAPIConfig().transform_responses_api_request(
+        model="gpt-4o",
+        input=cast(ResponseInputParam, [_additional_tools_item(combinator_tool), user_item]),
+        response_api_optional_request_params={},
+        litellm_params=GenericLiteLLMParams(api_base="https://custom-gateway.example.com/v1"),
+        headers={},
+    )
+
+    assert request["input"] == [user_item]
+    assert isinstance(request["tools"], list)
+    sanitized_parameters: Final = cast(Mapping[str, object], request["tools"][0]["parameters"])
+    assert "anyOf" not in sanitized_parameters
+    properties: Final = cast(Mapping[str, Mapping[str, object]], sanitized_parameters["properties"])
+    assert "pattern" not in properties["id"]
+
+
+def test_openai_custom_api_base_hoists_additional_tools_into_json_body_without_triggering_system_first() -> None:
+    exec_tool: Final = _exec_tool()
+    request: Final = _responses_request_sent(
+        _FIREWORKS_API_BASE,
+        _SYSTEM_FIRST_DEPLOYMENT,
+        [{"role": "user", "content": "first"}, _additional_tools_item(exec_tool), {"role": "user", "content": "next"}],
+    )
+
+    assert "instructions" not in request
+    assert request["input"] == [{"role": "user", "content": "first"}, {"role": "user", "content": "next"}]
+    assert request["tools"] == [exec_tool]
+
+
+@pytest.mark.parametrize(
+    ("config_factory", "model", "litellm_params"),
+    [
+        pytest.param(
+            OpenAIResponsesAPIConfig,
+            "gpt-5.4",
+            GenericLiteLLMParams(api_base="https://api.openai.com/v1"),
+            id="openai-explicit-official-base",
+        ),
+        pytest.param(
+            OpenAIResponsesAPIConfig,
+            "gpt-5.4",
+            GenericLiteLLMParams(api_base="https://API.OPENAI.COM:443/v1"),
+            id="openai-uppercase-host-and-explicit-port",
+        ),
+        pytest.param(
+            OpenAIResponsesAPIConfig,
+            "gpt-5.4",
+            GenericLiteLLMParams(),
+            id="openai-default-base",
+        ),
+        pytest.param(
+            ChatGPTResponsesAPIConfig,
+            "chatgpt/gpt-5.3-codex",
+            GenericLiteLLMParams(),
+            id="chatgpt",
+        ),
+        pytest.param(
+            LiteLLMProxyResponsesAPIConfig,
+            "litellm_proxy/gpt-5.4",
+            GenericLiteLLMParams(api_base="https://proxy.example.com"),
+            id="litellm-proxy",
+        ),
+        pytest.param(
+            AzureOpenAIResponsesAPIConfig,
+            "azure/gpt-5.4",
+            GenericLiteLLMParams(api_base="https://example.openai.azure.com"),
+            id="azure",
+        ),
+        pytest.param(
+            AzureAIResponsesAPIConfig,
+            "azure_ai/gpt-5.4",
+            GenericLiteLLMParams(api_base="https://example.services.ai.azure.com"),
+            id="azure-ai",
+        ),
+        pytest.param(
+            GithubCopilotResponsesAPIConfig,
+            "github_copilot/gpt-5.3-codex",
+            GenericLiteLLMParams(),
+            id="github-copilot",
+        ),
+        pytest.param(
+            BedrockOpenAIResponsesConfig,
+            "us.openai.gpt-5.6-sol",
+            GenericLiteLLMParams(),
+            id="bedrock-runtime",
+        ),
+    ],
+)
+def test_native_responses_configs_preserve_additional_tools_in_input(
+    config_factory: Callable[[], OpenAIResponsesAPIConfig],
+    model: str,
+    litellm_params: GenericLiteLLMParams,
+) -> None:
+    user_item: Final = _additional_tools_user_item()
+    additional_item: Final = _additional_tools_item(_exec_tool())
+    request: Final = config_factory().transform_responses_api_request(
+        model=model,
+        input=cast(ResponseInputParam, [additional_item, user_item]),
+        response_api_optional_request_params={},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert request["input"] == [additional_item, user_item]
+    assert "tools" not in request
