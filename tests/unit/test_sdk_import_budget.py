@@ -22,6 +22,7 @@ _REPORT: Final = (
     "    'integrations': sorted(name for name in sys.modules if name.startswith('litellm.integrations.')),\n"
     "    'router': 'litellm.router' in sys.modules,\n"
     "    'utils': 'litellm.utils' in sys.modules,\n"
+    "    'aiohttp': 'aiohttp' in sys.modules,\n"
     "    'proxy': sorted(name for name in sys.modules if name.startswith('litellm.proxy.')),\n"
     "}))\n"
 )
@@ -91,8 +92,22 @@ def test_first_completion_stays_within_its_module_and_provider_budget(
     unexpected: Final = sorted(set(providers) - _SHARED_PROVIDER_PACKAGES - provider_packages)
     assert unexpected == [], f"{model} loaded provider packages it does not use: {unexpected}"
     assert report["router"] is False
+    assert report["aiohttp"] is False, f"a synchronous {model} completion imported aiohttp"
     assert isinstance(report["modules"], int)
     assert report["modules"] <= module_budget, (
         f"{model} loaded {report['modules']} litellm modules, over the budget of {module_budget}."
         " Find the new import with `python -X importtime` and keep it off the completion path"
     )
+
+
+def test_async_completion_after_a_sync_one_still_gets_the_aiohttp_handler_and_closes_its_session() -> None:
+    report: Final = _loaded_by(
+        _completion("gpt-4o-mini")
+        + "import asyncio\n"
+        "async def main():\n"
+        "    session = litellm.base_llm_aiohttp_handler._get_async_client_session()\n"
+        "    await litellm.close_litellm_async_clients()\n"
+        "    assert session.closed\n"
+        "asyncio.run(main())\n"
+    )
+    assert report["aiohttp"] is True
