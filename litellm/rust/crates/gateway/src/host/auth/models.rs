@@ -10,11 +10,11 @@ use litellm_gateway_auth_core::{
 use super::RustRows;
 
 /// The model lists the Rust host read for `identity`: a key's own and its team's, and none for
-/// the master key. A key that names an owner or anything else that carries a list was declined
+/// the master key or a caller served while the database is unavailable. A key that names an owner or anything else that carries a list was declined
 /// when it was authenticated. A team the caller names with no row behind it has no list.
 pub(crate) fn layers(identity: &Authenticated<RustRows>) -> impl Iterator<Item = Layer<'_>> {
     let key = match &identity.credential {
-        Credential::MasterKey | Credential::Jwt { .. } => None,
+        Credential::MasterKey | Credential::DatabaseUnavailable | Credential::Jwt { .. } => None,
         Credential::Key { key, .. } => Some(Layer::Key(ModelList::read(key.models()))),
     };
     let team = identity
@@ -41,7 +41,7 @@ fn team_list(team: &Team<RustRows>) -> Option<ModelList<'_>> {
 /// `models` plus its `team_models` in `can_key_call_model`.
 pub(crate) fn allowed_models(identity: &Authenticated<RustRows>) -> Vec<String> {
     let key = match &identity.credential {
-        Credential::MasterKey | Credential::Jwt { .. } => &[][..],
+        Credential::MasterKey | Credential::DatabaseUnavailable | Credential::Jwt { .. } => &[][..],
         Credential::Key { key, .. } => key.models(),
     };
     let team = match identity.affiliation.holder.team() {

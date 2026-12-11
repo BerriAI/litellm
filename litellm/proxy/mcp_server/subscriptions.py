@@ -223,7 +223,11 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
         )
         if resolutions.left_out:
             raise_unusable_profile(resolutions.left_out[0][1])
-        allowed: Final = resolutions.usable
+        from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
+
+        allowed: Final = tuple(
+            server for server in resolutions.usable if not isinstance(server, BuiltinArtifactsServer)
+        )
 
         async def prepare(server: MCPServer) -> SubscriptionTarget | MCPUpstreamAuthError:
             server_auth, extra = operations._prepare_mcp_server_headers(
@@ -472,6 +476,9 @@ class GatewaySubscriptions:
         ready: Final = self._initializing.get(id(ctx.session.client_params))
         if ready is not None:
             await ready.wait()
+
+    async def has_targets(self, authorization: SubscriptionAuthorization) -> bool:
+        return bool(await self._resolve_targets(await authorization()))
 
     async def legacy_session(self, ctx: ServerRequestContext, authorization: SubscriptionAuthorization) -> None:
         key: Final = id(ctx.session.client_params)

@@ -121,6 +121,11 @@ vi.mock("@/contexts/ThemeContext", () => ({
 vi.mock("@/app/(dashboard)/hooks/healthReadiness/useHealthReadinessDetails", () => ({
   useHealthReadinessDetails: () => ({ data: health.version ? { litellm_version: health.version } : undefined }),
 }));
+const lensService = vi.hoisted(() => ({ connected: true }));
+vi.mock("@/components/lens/useLensService", () => ({
+  useLensService: () => ({ data: { connected: lensService.connected } }),
+}));
+
 vi.mock("@/app/(dashboard)/hooks/useLogout", () => ({
   useLogout: () => vi.fn(),
 }));
@@ -637,6 +642,18 @@ describe("Sidebar (leftnav)", () => {
       const admin = screen.getByRole("link", { name: "Lens Settings" });
       expect(admin).toHaveAttribute("href", "/ui/lens-settings");
       expect(admin).toHaveAttribute("data-active");
+    });
+
+    it("hides the personal Lens Settings link from an internal user while Lens is not connected", () => {
+      lensService.connected = false;
+      mockUseAuthorized.mockReturnValue(authFor("internal"));
+      try {
+        renderWithProviders(<Sidebar {...defaultProps} />);
+        expect(screen.getByRole("link", { name: "Lens Beta" })).toBeVisible();
+        expect(screen.queryByRole("link", { name: "Lens Settings" })).not.toBeInTheDocument();
+      } finally {
+        lensService.connected = true;
+      }
     });
 
     it("shows Guardrails Monitor to admins", () => {
