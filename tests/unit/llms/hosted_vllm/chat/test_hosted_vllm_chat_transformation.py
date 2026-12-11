@@ -361,6 +361,31 @@ def test_hosted_vllm_reasoning_content_kept_and_thinking_blocks_removed():
     assert assistant_msg["reasoning_content"] == "Let me reason about this..."
 
 
+def test_hosted_vllm_joins_text_after_dropping_a_signed_thinking_part() -> None:
+    transformed = HostedVLLMChatConfig().transform_request(
+        model="hosted_vllm/qwen3",
+        messages=[
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "hidden reasoning", "signature": "sigABC"},
+                    {"type": "redacted_thinking", "data": "REDACTED"},
+                    {"type": "text", "text": "answer"},
+                ],
+                "reasoning_content": "hidden reasoning",
+            }
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assistant = transformed["messages"][0]
+    assert assistant["content"] == "answer"
+    assert assistant["reasoning_content"] == "hidden reasoning"
+    assert "thinking_blocks" not in assistant
+
+
 def test_hosted_vllm_sends_empty_content_for_an_assistant_turn_with_only_signed_thinking_blocks() -> None:
     transformed = HostedVLLMChatConfig().transform_request(
         model="hosted_vllm/llama-3.1-70b-instruct",
