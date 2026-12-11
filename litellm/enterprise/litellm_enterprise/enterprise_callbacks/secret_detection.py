@@ -32,9 +32,9 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import effective_skip_tool_message_for_guardrail
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails._content_utils import (
+    content_inspection_scope,
     iter_json_keys,
     iter_tool_json_fields,
     map_tool_json_text,
@@ -771,7 +771,12 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
             data,
             self.redact_text,
             self.redact_tool_payload,
-            skip_tool_message=effective_skip_tool_message_for_guardrail(self),
+            scope=content_inspection_scope(
+                self,
+                call_type=call_type,
+                include_top_level_system=True,
+                include_tool_results=True,
+            ),
             visit_json=self.redact_json_input,
         ) + self._redact_prompt(data)
 

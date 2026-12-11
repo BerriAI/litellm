@@ -13,6 +13,9 @@ from litellm.proxy.guardrails._content_utils import (
     is_text_content_call_type,
     iter_message_text,
 )
+from litellm.proxy.guardrails.guardrail_hooks.azure.base import (
+    AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH,
+)
 
 
 class _PROXY_AzureContentSafety(
@@ -22,7 +25,14 @@ class _PROXY_AzureContentSafety(
 
     enforces_request_content: bool = True
 
-    def __init__(self, endpoint: object, api_key: str, thresholds=None):
+    def __init__(
+        self,
+        endpoint: object,
+        api_key: str,
+        thresholds=None,
+        skip_system_message_in_guardrail: bool | None = None,
+        skip_tool_message_in_guardrail: bool | None = None,
+    ):
         try:
             from azure.ai.contentsafety.aio import ContentSafetyClient
             from azure.ai.contentsafety.models import (
@@ -44,6 +54,8 @@ class _PROXY_AzureContentSafety(
         self.azure_http_error = HttpResponseError
 
         self.thresholds = self._configure_thresholds(thresholds)
+        self.skip_system_message_in_guardrail = skip_system_message_in_guardrail
+        self.skip_tool_message_in_guardrail = skip_tool_message_in_guardrail
 
         self.client = ContentSafetyClient(self.endpoint, AzureKeyCredential(self.api_key))
 
@@ -81,34 +93,34 @@ class _PROXY_AzureContentSafety(
     async def test_violation(self, content: str, source: str | None = None) -> None:
         verbose_proxy_logger.debug("Testing Azure Content-Safety for: %s", content)
 
-        # Construct a request
-        request: Final = self.analyze_text_options(
-            text=content,
-            output_type=self.analyze_text_output_type.EIGHT_SEVERITY_LEVELS,
-        )
+        for offset in range(0, max(len(content), 1), AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH):
+            chunk = content[offset : offset + AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH]
+            request = self.analyze_text_options(
+                text=chunk,
+                output_type=self.analyze_text_output_type.EIGHT_SEVERITY_LEVELS,
+            )
 
-        # Analyze text
-        try:
-            response: Final = await self.client.analyze_text(request)
-        except self.azure_http_error:
-            verbose_proxy_logger.debug("Error in Azure Content-Safety: %s", traceback.format_exc())
-            verbose_proxy_logger.debug(traceback.format_exc())
-            raise
+            try:
+                response = await self.client.analyze_text(request)
+            except self.azure_http_error:
+                verbose_proxy_logger.debug("Error in Azure Content-Safety: %s", traceback.format_exc())
+                verbose_proxy_logger.debug(traceback.format_exc())
+                raise
 
-        result: Final = self._compute_result(response)
-        verbose_proxy_logger.debug("Azure Content-Safety Result: %s", result)
+            result = self._compute_result(response)
+            verbose_proxy_logger.debug("Azure Content-Safety Result: %s", result)
 
-        for key, value in result.items():
-            if value["filtered"]:
-                raise HTTPException(
-                    status_code=400,
-                    detail={
-                        "error": "Violated content safety policy",
-                        "source": source,
-                        "category": key,
-                        "severity": value["severity"],
-                    },
-                )
+            for key, value in result.items():
+                if value["filtered"]:
+                    raise HTTPException(
+                        status_code=400,
+                        detail={
+                            "error": "Violated content safety policy",
+                            "source": source,
+                            "category": key,
+                            "severity": value["severity"],
+                        },
+                    )
 
     async def async_pre_call_hook(
         self,
@@ -120,7 +132,7 @@ class _PROXY_AzureContentSafety(
         verbose_proxy_logger.debug("Inside Azure Content-Safety Pre-Call Hook")
         try:
             if is_text_content_call_type(call_type):
-                for text in iter_message_text(data):
+                for text in iter_message_text(data, guardrail=self, call_type=call_type):
                     await self.test_violation(content=text, source="input")
 
         except HTTPException as e:

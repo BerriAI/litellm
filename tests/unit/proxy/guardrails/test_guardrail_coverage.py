@@ -97,9 +97,7 @@ async def test_aim_inspects_responses_api_input(user_api_key, monkeypatch):
             call_type="acompletion",
         )
 
-    assert sent_payload["messages"] == [
-        {"role": "user", "content": "responses-api content"}
-    ]
+    assert sent_payload["messages"] == [{"role": "user", "content": "responses-api content"}]
 
 
 @pytest.mark.asyncio
@@ -166,9 +164,7 @@ async def test_lakera_v2_inspects_responses_api_input(user_api_key, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_lakera_v2_responses_api_input_redacted_writeback(
-    user_api_key, monkeypatch
-):
+async def test_lakera_v2_responses_api_input_redacted_writeback(user_api_key, monkeypatch):
     """Greptile P1: when input arrives via Responses-API ``data["input"]``
     (string) and Lakera flags PII, the redacted content must be written
     back to ``data["input"]`` — the Responses-API backend reads from
@@ -214,11 +210,7 @@ async def test_aim_responses_api_input_anonymize_writeback(user_api_key, monkeyp
 
     aim_response_body = {
         "required_action": {"action_type": "anonymize_action"},
-        "redacted_chat": {
-            "all_redacted_messages": [
-                {"role": "user", "content": "[REDACTED] anonymised"}
-            ]
-        },
+        "redacted_chat": {"all_redacted_messages": [{"role": "user", "content": "[REDACTED] anonymised"}]},
     }
 
     async def capture(url, headers, json, **_kwargs):
@@ -391,9 +383,7 @@ async def test_lasso_inspects_responses_api_input(user_api_key, monkeypatch):
         seen_messages.append(messages)
         return data
 
-    with patch.object(
-        guard, "_handle_classification", side_effect=fake_handle_classification
-    ):
+    with patch.object(guard, "_handle_classification", side_effect=fake_handle_classification):
         await guard._run_lasso_guardrail(
             data={"input": "responses-api content"},
             cache=DualCache(),
@@ -599,9 +589,7 @@ async def test_banned_keywords_post_call_checks_all_choices(monkeypatch, user_ap
         ("aresponses", {"input": "scan me"}),
     ],
 )
-async def test_azure_content_safety_pre_call_fires_on_runtime_call_types(
-    user_api_key, call_type, data
-):
+async def test_azure_content_safety_pre_call_fires_on_runtime_call_types(user_api_key, call_type, data):
     """The proxy ingress passes ``route_type`` straight through as
     ``call_type`` — ``acompletion`` for chat completions and
     ``aresponses`` for the Responses API. The hook must inspect text
@@ -744,9 +732,7 @@ async def test_openai_moderation_inspects_multimodal_content(monkeypatch, user_a
     fake_router = MagicMock()
     fake_router.amoderation = AsyncMock(side_effect=fake_amoderation)
 
-    monkeypatch.setattr(
-        "litellm.proxy.proxy_server.llm_router", fake_router, raising=False
-    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", fake_router, raising=False)
 
     await guard.async_moderation_hook(
         data={
@@ -982,3 +968,484 @@ async def test_google_text_moderation_still_blocks_conversations(
 
     assert exc_info.value.status_code == 400
     assert guard.client.moderated_texts == ["stocks"]
+
+
+async def _text_hooks_inspected(
+    call_type: str,
+    monkeypatch: pytest.MonkeyPatch,
+    data: dict[str, object] | None = None,
+    *,
+    skip_system_message_in_guardrail: bool | None = None,
+    skip_tool_message_in_guardrail: bool | None = None,
+) -> tuple[bool, bool]:
+    from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
+    from litellm.proxy.hooks.azure_content_safety import PROXY_AzureContentSafety
+
+    monkeypatch.setattr("litellm.banned_keywords_list", ["forbidden"], raising=False)
+    payload: Final = (
+        dict(data)
+        if data is not None
+        else {"messages": [{"role": "user", "content": [{"type": "text", "text": "forbidden"}]}]}
+    )
+    banned_hook: Final = ENTERPRISE_BannedKeywords(
+        skip_system_message_in_guardrail=skip_system_message_in_guardrail,
+        skip_tool_message_in_guardrail=skip_tool_message_in_guardrail,
+    )
+    try:
+        await banned_hook.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed", user_id="u"),
+            cache=DualCache(),
+            data=payload,
+            call_type=call_type,
+        )
+    except HTTPException:
+        keyword_refused: Final = True
+    else:
+        keyword_refused: Final = False
+    azure: Final = PROXY_AzureContentSafety.__new__(PROXY_AzureContentSafety)
+    azure.skip_system_message_in_guardrail = skip_system_message_in_guardrail
+    azure.skip_tool_message_in_guardrail = skip_tool_message_in_guardrail
+    azure.test_violation = AsyncMock()
+    await azure.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed", user_id="u"),
+        cache=DualCache(),
+        data=payload,
+        call_type=call_type,
+    )
+    return keyword_refused, azure.test_violation.await_count > 0
+
+
+def test_redundant_text_guardrail_scan_scope_knob_has_no_effect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.guardrails._content_utils import is_text_content_call_type, iter_message_text
+
+    assert not hasattr(litellm, "text_guardrail_scan_scope")
+    monkeypatch.setattr(litellm, "text_guardrail_scan_scope", "messages", raising=False)
+    assert is_text_content_call_type("anthropic_messages") is True
+    assert is_text_content_call_type("responses") is True
+    assert list(
+        iter_message_text({"messages": [{"role": "user", "content": "hello"}]}, call_type="anthropic_messages")
+    ) == ["hello"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "inspected"),
+    [
+        ("completion", True),
+        ("acompletion", True),
+        ("aresponses", True),
+        ("responses", True),
+        ("acompact_responses", True),
+        ("compact_responses", True),
+        ("anthropic_messages", True),
+        ("aembedding", False),
+        ("embedding", False),
+    ],
+)
+async def test_text_guardrails_inspect_user_text_on_covered_routes(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, inspected: bool
+) -> None:
+    assert await _text_hooks_inspected(call_type, monkeypatch) == (inspected, inspected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "payload"),
+    [
+        ("anthropic_messages", {"system": "forbidden", "messages": [{"role": "user", "content": "hello"}]}),
+        ("aresponses", {"instructions": "forbidden", "input": "hello"}),
+        ("responses", {"instructions": "forbidden", "input": "hello"}),
+        ("acompact_responses", {"instructions": "forbidden", "input": "hello"}),
+        (
+            "anthropic_messages",
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "forbidden"}],
+                    }
+                ]
+            },
+        ),
+        (
+            "anthropic_messages",
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "toolu_1",
+                                "content": [{"type": "text", "text": "forbidden"}],
+                            }
+                        ],
+                    }
+                ]
+            },
+        ),
+    ],
+)
+async def test_text_guardrails_keep_top_level_system_instructions_and_tool_results_outside_default(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    payload: dict[str, object],
+) -> None:
+    from litellm.proxy.guardrails._content_utils import iter_message_text
+
+    assert list(iter_message_text(payload, call_type=call_type)) != ["forbidden"]
+    keyword_refused, _ = await _text_hooks_inspected(call_type, monkeypatch, data=payload)
+    assert keyword_refused is False
+
+
+def test_iter_message_text_opt_in_system_instructions_and_tool_results_respect_skip_flags() -> None:
+    from litellm.proxy.guardrails._content_utils import iter_message_text
+
+    anthropic_payload: Final[dict[str, object]] = {
+        "system": "top-level-sys",
+        "messages": [
+            {"role": "system", "content": "in-sequence-sys"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "user-msg"},
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "tool-res-str"},
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_2",
+                        "content": [{"type": "text", "text": "tool-res-list"}],
+                    },
+                ],
+            },
+        ],
+    }
+    responses_payload: Final[dict[str, object]] = {"instructions": "dev-instructions", "input": "user-input"}
+
+    assert list(iter_message_text(anthropic_payload, call_type="anthropic_messages")) == [
+        "in-sequence-sys",
+        "user-msg",
+    ]
+    assert list(
+        iter_message_text(
+            anthropic_payload,
+            call_type="anthropic_messages",
+            include_top_level_system=True,
+            include_tool_results=True,
+        )
+    ) == ["top-level-sys", "in-sequence-sys", "user-msg", "tool-res-str", "tool-res-list"]
+    assert list(
+        iter_message_text(
+            anthropic_payload,
+            call_type="anthropic_messages",
+            include_top_level_system=True,
+            include_tool_results=True,
+            skip_system_message=True,
+            skip_tool_message=True,
+        )
+    ) == ["in-sequence-sys", "user-msg"]
+
+    assert list(iter_message_text(responses_payload, call_type="responses")) == ["user-input"]
+    assert list(iter_message_text(responses_payload, call_type="responses", include_top_level_system=True)) == [
+        "dev-instructions",
+        "user-input",
+    ]
+    assert list(
+        iter_message_text(
+            responses_payload,
+            call_type="responses",
+            include_top_level_system=True,
+            skip_system_message=True,
+        )
+    ) == ["user-input"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("global_skip", "per_guardrail_skip", "expected_inspected"),
+    [
+        (False, None, True),
+        (True, None, False),
+        (False, True, False),
+        (True, False, True),
+    ],
+)
+async def test_native_text_hooks_honor_skip_system_and_tool_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    global_skip: bool,
+    per_guardrail_skip: bool | None,
+    expected_inspected: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "skip_system_message_in_guardrail", global_skip, raising=False)
+    monkeypatch.setattr(litellm, "skip_tool_message_in_guardrail", global_skip, raising=False)
+
+    system_result: Final = await _text_hooks_inspected(
+        "acompletion",
+        monkeypatch,
+        data={"messages": [{"role": "system", "content": "forbidden"}]},
+        skip_system_message_in_guardrail=per_guardrail_skip,
+    )
+    tool_result: Final = await _text_hooks_inspected(
+        "acompletion",
+        monkeypatch,
+        data={"messages": [{"role": "tool", "content": "forbidden"}]},
+        skip_tool_message_in_guardrail=per_guardrail_skip,
+    )
+    responses_tool_result: Final = await _text_hooks_inspected(
+        "responses",
+        monkeypatch,
+        data={"input": [{"type": "function_call_output", "call_id": "c1", "output": "forbidden"}]},
+        skip_tool_message_in_guardrail=per_guardrail_skip,
+    )
+
+    assert system_result == (expected_inspected, expected_inspected)
+    assert tool_result == (expected_inspected, expected_inspected)
+    assert responses_tool_result == (expected_inspected, expected_inspected)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_in_sequence_system_stays_inspected_when_skip_system_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "skip_system_message_in_guardrail", True, raising=False)
+
+    result: Final = await _text_hooks_inspected(
+        "anthropic_messages",
+        monkeypatch,
+        data={
+            "system": "trusted-app-prompt",
+            "messages": [{"role": "system", "content": "forbidden"}],
+        },
+        skip_system_message_in_guardrail=True,
+    )
+
+    assert result == (True, True)
+
+
+@pytest.mark.parametrize(
+    ("global_skip", "per_guardrail_skip", "expect_rewritten"),
+    [
+        (False, None, True),
+        (True, None, False),
+        (False, True, False),
+        (True, False, True),
+    ],
+)
+def test_walk_user_text_honors_skip_system_and_tool_precedence_and_anthropic_distinction(
+    monkeypatch: pytest.MonkeyPatch,
+    global_skip: bool,
+    per_guardrail_skip: bool | None,
+    expect_rewritten: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy.guardrails._content_utils import walk_user_text
+
+    monkeypatch.setattr(litellm, "skip_system_message_in_guardrail", global_skip, raising=False)
+    monkeypatch.setattr(litellm, "skip_tool_message_in_guardrail", global_skip, raising=False)
+    guard: Final = SimpleNamespace(
+        skip_system_message_in_guardrail=per_guardrail_skip,
+        skip_tool_message_in_guardrail=per_guardrail_skip,
+    )
+
+    anthropic_data: Final[dict[str, object]] = {
+        "system": "secret",
+        "messages": [
+            {"role": "system", "content": "secret"},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "secret"}]},
+        ],
+    }
+    walk_user_text(
+        anthropic_data,
+        lambda text: text.replace("secret", "[MASKED]"),
+        guardrail=guard,
+        call_type="anthropic_messages",
+    )
+    expected_value: Final = "[MASKED]" if expect_rewritten else "secret"
+    assert anthropic_data == {
+        "system": expected_value,
+        "messages": [
+            {"role": "system", "content": "[MASKED]"},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": expected_value}]},
+        ],
+    }
+
+    responses_data: Final[dict[str, object]] = {
+        "instructions": "secret",
+        "input": [
+            {"role": "system", "content": "secret"},
+            {"type": "function_call_output", "call_id": "c1", "output": "secret"},
+            {"role": "user", "content": "secret"},
+        ],
+    }
+    walk_user_text(
+        responses_data,
+        lambda text: text.replace("secret", "[MASKED]"),
+        guardrail=guard,
+        call_type="responses",
+    )
+    assert responses_data == {
+        "instructions": expected_value,
+        "input": [
+            {"role": "system", "content": expected_value},
+            {"type": "function_call_output", "call_id": "c1", "output": expected_value},
+            {"role": "user", "content": "[MASKED]"},
+        ],
+    }
+
+    scoped_out_data: Final[dict[str, object]] = {
+        "system": "secret",
+        "instructions": "secret",
+        "messages": [
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "secret"}]},
+        ],
+    }
+    walk_user_text(
+        scoped_out_data,
+        lambda text: text.replace("secret", "[MASKED]"),
+        include_top_level_system=False,
+        include_tool_results=False,
+    )
+    assert scoped_out_data == {
+        "system": "secret",
+        "instructions": "secret",
+        "messages": [
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "secret"}]},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_unified_guardrails_honor_skip_flags_and_anthropic_distinction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+    from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
+    from litellm.types.utils import GenericGuardrailAPIInputs
+
+    class _RecordingGuardrail(CustomGuardrail):
+        def __init__(
+            self,
+            *,
+            skip_system_message_in_guardrail: bool | None = None,
+            skip_tool_message_in_guardrail: bool | None = None,
+        ) -> None:
+            super().__init__(guardrail_name="rec")
+            self.skip_system_message_in_guardrail = skip_system_message_in_guardrail
+            self.skip_tool_message_in_guardrail = skip_tool_message_in_guardrail
+            self.seen_texts: list[str] = []  # mutable-ok: test recorder
+
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict,
+            input_type: str,
+            logging_obj: object = None,
+        ) -> GenericGuardrailAPIInputs:
+            self.seen_texts.extend(inputs.get("texts") or [])
+            return inputs
+
+    monkeypatch.setattr(litellm, "skip_system_message_in_guardrail", True, raising=False)
+    monkeypatch.setattr(litellm, "skip_tool_message_in_guardrail", True, raising=False)
+
+    skip_guard: Final = _RecordingGuardrail()
+    await AnthropicMessagesHandler().process_input_messages(
+        data={
+            "model": "claude-haiku-4-5",
+            "system": "trusted-top-level",
+            "messages": [
+                {"role": "system", "content": "untrusted-midturn"},
+                {"role": "user", "content": "hello-user"},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "tool-out"}]},
+            ],
+        },
+        guardrail_to_apply=skip_guard,
+    )
+    assert "trusted-top-level" not in skip_guard.seen_texts
+    assert "tool-out" not in skip_guard.seen_texts
+    assert "untrusted-midturn" in skip_guard.seen_texts
+    assert "hello-user" in skip_guard.seen_texts
+
+    override_guard: Final = _RecordingGuardrail(
+        skip_system_message_in_guardrail=False,
+        skip_tool_message_in_guardrail=False,
+    )
+    await OpenAIResponsesHandler().process_input_messages(
+        data={
+            "model": "gpt-4o",
+            "instructions": "dev-instructions",
+            "input": [
+                {"role": "user", "content": "hello-responses"},
+                {"type": "function_call_output", "call_id": "c1", "output": "fn-output"},
+            ],
+        },
+        guardrail_to_apply=override_guard,
+    )
+    assert "dev-instructions" in override_guard.seen_texts
+    assert "hello-responses" in override_guard.seen_texts
+    assert "fn-output" in override_guard.seen_texts
+
+
+@pytest.mark.asyncio
+async def test_azure_content_safety_chunks_oversized_text_and_checks_subsequent_user_input() -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy.guardrails.guardrail_hooks.azure.base import AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH
+    from litellm.proxy.hooks.azure_content_safety import _PROXY_AzureContentSafety
+
+    class _FakeAzureHttpError(Exception):
+        pass
+
+    class _FakeTextCategory:
+        HATE = "HATE"
+        SELF_HARM = "SELF_HARM"
+        SEXUAL = "SEXUAL"
+        VIOLENCE = "VIOLENCE"
+
+        def __iter__(self):
+            return iter((self.HATE, self.SELF_HARM, self.SEXUAL, self.VIOLENCE))
+
+    seen_texts: Final[list[str]] = []
+
+    class _FakeClient:
+        async def analyze_text(self, request: SimpleNamespace) -> SimpleNamespace:
+            if len(request.text) > AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH:
+                raise _FakeAzureHttpError("text exceeds 10000 characters")
+            seen_texts.append(request.text)
+            severity = 6 if "forbidden" in request.text else 0
+            return SimpleNamespace(categories_analysis=[SimpleNamespace(category="HATE", severity=severity)])
+
+    azure: Final = _PROXY_AzureContentSafety.__new__(_PROXY_AzureContentSafety)
+    azure.text_category = _FakeTextCategory()
+    azure.analyze_text_options = lambda text, output_type: SimpleNamespace(text=text, output_type=output_type)
+    azure.analyze_text_output_type = SimpleNamespace(EIGHT_SEVERITY_LEVELS="EIGHT_SEVERITY_LEVELS")
+    azure.azure_http_error = _FakeAzureHttpError
+    azure.thresholds = {"HATE": 4, "SELF_HARM": 4, "SEXUAL": 4, "VIOLENCE": 4}
+    azure.client = _FakeClient()
+
+    long_prompt: Final = "a" * (AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH + 2000)
+    with pytest.raises(HTTPException) as exc_info:
+        await azure.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            cache=DualCache(),
+            data={"input": [long_prompt, "forbidden user prompt"]},
+            call_type="responses",
+        )
+
+    assert exc_info.value.status_code == 400
+    assert all(len(chunk) <= AZURE_CONTENT_SAFETY_MAX_TEXT_LENGTH for chunk in seen_texts)
+    assert "".join(seen_texts[:2]) == long_prompt
+    assert seen_texts[2] == "forbidden user prompt"
+
+
+def test_build_inspection_messages_does_not_flatten_native_tool_result_blocks() -> None:
+    from litellm.proxy.guardrails._content_utils import build_inspection_messages, iter_message_text
+
+    tool_result_block: Final = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Alice Smith"}
+    data: Final[dict[str, object]] = {"messages": [{"role": "user", "content": [tool_result_block]}]}
+
+    assert list(iter_message_text(data)) == []
+    assert list(iter_message_text(data, include_tool_results=True)) == ["Alice Smith"]
+    assert build_inspection_messages(data) == []

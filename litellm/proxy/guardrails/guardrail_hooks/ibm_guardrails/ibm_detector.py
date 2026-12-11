@@ -441,7 +441,7 @@ class IBMGuardrailDetector(CustomGuardrail):
             return data
 
         # Covers multimodal list content + Responses-API input.
-        contents_to_check: Final[list[str]] = list(iter_message_text(data))
+        contents_to_check: Final[list[str]] = list(iter_message_text(data, guardrail=self, call_type=call_type))
         if contents_to_check:
             if self.is_detector_server:
                 # Call detector server with all contents at once
@@ -510,7 +510,7 @@ class IBMGuardrailDetector(CustomGuardrail):
             return
 
         # Covers multimodal list content + Responses-API input.
-        contents_to_check: Final[list[str]] = list(iter_message_text(data))
+        contents_to_check: Final[list[str]] = list(iter_message_text(data, guardrail=self, call_type=call_type))
         if contents_to_check:
             if self.is_detector_server:
                 # Call detector server with all contents at once
