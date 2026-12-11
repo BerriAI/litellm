@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
@@ -60,10 +61,13 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Choices,
+    Delta,
+    GenericStreamingChunk,
     Message,
     ModelResponse,
     ModelResponseStream,
     ProviderField,
+    StreamingChoices,
     Usage,
 )
 
@@ -1033,6 +1037,10 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         )
 
 
+class _DatabricksStreamOptions(TypedDict, total=False):
+    service_tier: ReadOnly[str]
+
+
 class DatabricksChatResponseIterator(BaseModelResponseIterator):
     def __init__(
         self,
@@ -1047,7 +1055,52 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
         self._called_user_tool = False
         self._held_text = ""
         self._held_tool_calls: tuple[Mapping[str, object], ...] = ()
+        self._held_chunk: tuple[str, int, str | None, int] | None = None
         self._streams_text = False
+
+    def _flush_held_response(self) -> ModelResponseStream | None:
+        held_chunk: Final = self._held_chunk
+        self._held_chunk = None
+        if held_chunk is None:
+            return None
+        chunk_id, created, model, choice_index = held_chunk
+        text, tool_calls = self._json_mode_delta(None, None, None, finishes=True)
+        return ModelResponseStream(
+            id=chunk_id,
+            created=created,
+            model=model,
+            choices=[
+                StreamingChoices(
+                    index=choice_index,
+                    delta=Delta(content=text, tool_calls=tool_calls),
+                    finish_reason="tool_calls" if self._called_user_tool else "stop",
+                )
+            ],
+        )
+
+    def _handle_string_chunk(self, str_line: str) -> GenericStreamingChunk | ModelResponseStream:
+        chunk: Final = super()._handle_string_chunk(str_line)
+        if isinstance(chunk, dict) and chunk.get("is_finished"):
+            return self._flush_held_response() or chunk
+        return chunk
+
+    def __next__(self) -> GenericStreamingChunk | ModelResponseStream:
+        try:
+            return super().__next__()
+        except StopIteration:
+            tail: Final = self._flush_held_response()
+            if tail is None:
+                raise
+            return tail
+
+    async def __anext__(self) -> GenericStreamingChunk | ModelResponseStream:
+        try:
+            return await super().__anext__()
+        except StopAsyncIteration:
+            tail: Final = self._flush_held_response()
+            if tail is None:
+                raise
+            return tail
 
     def _record_tool_call_names(self, tool_calls: Sequence[_StreamedToolCall]) -> None:
         named: Final = tuple((tool_call.index, tool_call.function_name) for tool_call in tool_calls)
@@ -1154,23 +1207,17 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
                     choice["finish_reason"] = "stop"
                 translated_choices.append(choice)
             service_tier: Final = chunk.get("service_tier")
-            if isinstance(service_tier, str) and service_tier:
-                return ModelResponseStream(
-                    id=chunk["id"],
-                    object="chat.completion.chunk",
-                    created=chunk["created"],
-                    model=chunk["model"],
-                    choices=translated_choices,
-                    usage=chunk.get("usage"),
-                    service_tier=service_tier,
-                )
-            return ModelResponseStream(
+            service_tier_fields: Final[_DatabricksStreamOptions] = (
+                {"service_tier": service_tier} if isinstance(service_tier, str) and service_tier else {}
+            )
+            response: Final = ModelResponseStream(
                 id=chunk["id"],
                 object="chat.completion.chunk",
                 created=chunk["created"],
                 model=chunk["model"],
                 choices=translated_choices,
                 usage=chunk.get("usage"),
+                **service_tier_fields,
             )
         except KeyError as e:
             raise DatabricksException(
@@ -1179,3 +1226,8 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
             )
         except Exception as e:
             raise e
+        if response.choices:
+            self._held_chunk = (
+                (response.id, response.created, response.model, response.choices[-1].index) if self._held_text else None
+            )
+        return response

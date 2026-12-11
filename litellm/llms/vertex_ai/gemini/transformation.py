@@ -419,7 +419,9 @@ def openai_messages_may_need_sync_media_fetch(
     for raw in messages:
         if (msg := _message_fields(raw)) is None:
             continue
-        if any(map(_assistant_image_may_need_sync_fetch, as_object_list(msg.get("images")) or ())):
+        if msg.get("role") == "assistant" and any(
+            map(_assistant_image_may_need_sync_fetch, as_object_list(msg.get("images")) or ())
+        ):
             return True
 
         content = msg.get("content")
