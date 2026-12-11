@@ -456,9 +456,8 @@ enum Source<'a> {
 }
 
 /// `_cached_with_stale_fallback` and `_refresh_or_serve_stale`. A copy taken more than
-/// `public_key_ttl + public_key_stale_ttl` ago is never served, whatever its cache expiry says. A usable
-/// copy is also served while another request's refresh is running, so only that one request waits on it. A
-/// refresh that fails other than as an outage ends that grace, so the next request refetches and is denied too.
+/// `public_key_ttl + public_key_stale_ttl` ago is never served, whatever its cache expiry says.
+/// It is also served while another request's refresh is running.
 async fn cached_with_stale_fallback(
     host: &impl AuthHost,
     cache_key: &str,
@@ -494,7 +493,6 @@ async fn cached_with_stale_fallback(
     })
 }
 
-/// The copy `refresh_or_record_outage` kept, while it was taken at most `ttl + stale_ttl` ago.
 async fn usable_stale_copy(
     host: &impl AuthHost,
     cache_key: &str,
