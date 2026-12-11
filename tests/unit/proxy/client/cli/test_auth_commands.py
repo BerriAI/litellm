@@ -2119,6 +2119,30 @@ class TestPkceLoginCommand:
             )
         ) == (PKCE_BASE_URL, api_key, "genai", "gemini-team")
 
+    def test_terminal_login_exits_with_the_launched_tools_exit_code(self, isolated_home, monkeypatch):
+        from litellm.proxy.client.cli.commands import antigravity_setup
+        from litellm.proxy.client.cli.presentation import inquirer
+
+        monkeypatch.setenv("SHELL", "/bin/bash")
+        models_response = requests.Response()
+        models_response.status_code = 200
+        models_response._content = b'{"data":[{"id":"gemini-team"}]}'
+        with (
+            patch("litellm.proxy.client.cli.commands.auth.interactive_terminal", return_value=True),
+            patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
+            patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=SecretStored()),
+            patch.object(inquirer, "select") as picker,
+            patch.object(antigravity_setup.requests, "get", return_value=models_response),
+            patch.object(antigravity_setup.subprocess, "run") as launch,
+        ):
+            picker.return_value.execute.side_effect = ["antigravity", "gateway", "0"]
+            launch.return_value.returncode = 3
+            result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL})
+
+        assert launch.call_args.args == (("agy",),)
+        assert result.exit_code == 3, result.output
+        assert "Authentication failed" not in result.output
+
     def test_pkce_login_failure_is_reported_and_nothing_is_saved(self):
         from litellm.proxy.client.cli.commands.pkce_login import PkceFailure
 

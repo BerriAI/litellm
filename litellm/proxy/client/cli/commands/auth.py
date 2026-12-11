@@ -1071,7 +1071,7 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
     except KeyboardInterrupt:
         click.echo("\nAuthentication cancelled by user.", err=True)
         raise click.exceptions.Exit(130)
-    except (click.ClickException, click.Abort):
+    except (click.ClickException, click.Abort, click.exceptions.Exit):
         raise
     except Exception as e:
         raise click.ClickException(f"Authentication failed: {e}") from e
