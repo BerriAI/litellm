@@ -5658,6 +5658,71 @@ class TestIsSsoProviderFullyConfigured:
         monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
         assert is_sso_provider_fully_configured() is True
 
+    def test_microsoft_ready_reads_secret_from_secret_manager_without_env(self, monkeypatch):
+        import os
+
+        import litellm
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+        class _MapSecretManager(CustomSecretManager):
+            def __init__(self, values: dict[str, str]):
+                self._values = values
+
+            def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+                return self._values.get(secret_name)
+
+            async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+                return self._values.get(secret_name)
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-client")
+        monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
+        monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+        monkeypatch.setattr(
+            litellm,
+            "secret_manager_client",
+            _MapSecretManager({"MICROSOFT_CLIENT_SECRET": "sm-ms-secret"}),
+        )
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(
+            litellm,
+            "_key_management_settings",
+            KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+        )
+
+        assert is_sso_provider_fully_configured() is True
+        assert "MICROSOFT_CLIENT_SECRET" not in os.environ
+
+    def test_microsoft_ready_falls_back_to_env_when_secret_manager_misses(self, monkeypatch):
+        import litellm
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+        class _EmptySecretManager(CustomSecretManager):
+            def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+                return None
+
+            async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+                return None
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-client")
+        monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
+        monkeypatch.setattr(litellm, "secret_manager_client", _EmptySecretManager())
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(
+            litellm,
+            "_key_management_settings",
+            KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+        )
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "env-ms-secret")
+        assert is_sso_provider_fully_configured() is True
+
+        monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+        assert is_sso_provider_fully_configured() is False
+
 
 class TestIsRequestBodySafeBlocksAwsIdentitySelectors:
     """A caller must not be able to redirect Bedrock signing to another identity

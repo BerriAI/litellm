@@ -3,7 +3,7 @@ import base64
 import os
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
@@ -165,6 +165,57 @@ def get_secret_str(
         return None
 
     return value
+
+
+def _read_secret_from_manager(secret_name: str, fallback_env: Mapping[str, str]) -> str | None:
+    key_management_system: Final = litellm._key_management_system
+    key_management_settings: Final = litellm._key_management_settings
+    try:
+        client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
+        key_manager = "local"
+        if key_management_system is not None:
+            key_manager = key_management_system.value
+
+        if key_management_settings is not None:
+            if (
+                key_management_settings.hosted_keys is not None
+                and secret_name not in key_management_settings.hosted_keys
+            ):
+                key_manager = "local"
+
+        return get_secret_from_manager(
+            client=client,
+            key_manager=key_manager,
+            secret_name=secret_name,
+            key_management_settings=key_management_settings,
+        )
+    except Exception as e:
+        verbose_logger.error(
+            "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
+            secret_name,
+            e,
+            traceback.format_exc(),
+        )
+        return fallback_env.get(secret_name)
+
+
+def get_secret_str_with_env_fallback(
+    secret_name: str,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve a string secret from the configured secret manager first, then ``env``.
+
+    A ``None`` or empty return from the secret manager (for example AWS Secrets Manager
+    returning ``None`` on a missing secret) or a manager lookup error falls back to ``env``
+    without mutating ``os.environ``.
+    """
+    env_key: Final = secret_name.removeprefix("os.environ/")
+    env_map: Final = os.environ if env is None else env
+    if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
+        secret: Final = _read_secret_from_manager(secret_name=env_key, fallback_env=env_map)
+        if isinstance(secret, str) and secret:
+            return secret
+    return env_map.get(env_key)
 
 
 LOCAL_OIDC_SECRET_PREFIXES: Final = ("oidc/file/", "oidc/env/")
@@ -360,8 +411,6 @@ def get_secret(
     secret_name: str,
     default_value: str | bool | None = None,
 ) -> str | bool | None:
-    key_management_system: Final = litellm._key_management_system
-    key_management_settings: Final = litellm._key_management_settings
     secret = None
 
     if secret_name.startswith("os.environ/"):
@@ -460,34 +509,7 @@ def get_secret(
 
     try:
         if _should_read_secret_from_secret_manager() and litellm.secret_manager_client is not None:
-            try:
-                client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
-                key_manager = "local"
-                if key_management_system is not None:
-                    key_manager = key_management_system.value
-
-                if key_management_settings is not None:
-                    if (
-                        key_management_settings.hosted_keys is not None
-                        and secret_name not in key_management_settings.hosted_keys
-                    ):  # allow user to specify which keys to check in hosted key manager
-                        key_manager = "local"
-
-                # Delegate to the secret manager handler
-                secret = get_secret_from_manager(
-                    client=client,
-                    key_manager=key_manager,
-                    secret_name=secret_name,
-                    key_management_settings=key_management_settings,
-                )
-            except Exception as e:  # check if it's in os.environ
-                verbose_logger.error(
-                    "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
-                    secret_name,
-                    e,
-                    traceback.format_exc(),
-                )
-                secret = os.getenv(secret_name)
+            secret = _read_secret_from_manager(secret_name=secret_name, fallback_env=os.environ)
             try:
                 if isinstance(secret, str):
                     secret_value_as_bool = _PARSED_LITERAL.validate_python(ast.literal_eval(secret))

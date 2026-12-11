@@ -20,6 +20,7 @@ from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.secret_managers.main import (
     _cached_azure_oidc_token_provider,
     get_secret,
+    get_secret_str_with_env_fallback,
     normalize_nonempty_secret_str,
     resolve_local_oidc_reference,
     secret_manager_would_be_consulted,
@@ -579,3 +580,54 @@ def test_an_unresolvable_reference_cannot_forge_a_server_log_line(
 
     assert "LIT_UNSET_SA_TOKEN" in caplog.text
     assert "\nFORGED" not in caplog.text
+
+
+def test_get_secret_str_with_env_fallback_prefers_secret_manager_without_mutating_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "secret_manager_client", _FixedValueSecretManager("sm-ms-value"))
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(
+        litellm,
+        "_key_management_settings",
+        KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+    )
+    monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "sm-ms-value"
+    assert get_secret_str_with_env_fallback("os.environ/MICROSOFT_CLIENT_SECRET") == "sm-ms-value"
+    assert "MICROSOFT_CLIENT_SECRET" not in os.environ
+
+    monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "env-ms-value")
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "sm-ms-value"
+
+
+@pytest.mark.parametrize(
+    ("stored", "settings"),
+    [
+        (None, KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"])),
+        ("", KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"])),
+        ("sm-ignored", KeyManagementSettings(access_mode="read_only", hosted_keys=["OTHER_KEY"])),
+        ("sm-ignored", KeyManagementSettings(access_mode="write_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"])),
+        ("sm-ignored", None),
+    ],
+)
+def test_get_secret_str_with_env_fallback_falls_back_to_env_when_manager_misses_or_skips(
+    monkeypatch: pytest.MonkeyPatch,
+    stored: str | None,
+    settings: KeyManagementSettings | None,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "secret_manager_client",
+        _FixedValueSecretManager(stored) if settings is not None else None,
+    )
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM if settings is not None else None)
+    monkeypatch.setattr(litellm, "_key_management_settings", settings)
+    monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "env-ms-value")
+
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "env-ms-value"
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env={"MICROSOFT_CLIENT_SECRET": "custom-env"}) == "custom-env"
+
+    monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") is None

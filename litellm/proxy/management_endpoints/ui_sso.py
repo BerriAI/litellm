@@ -165,7 +165,7 @@ from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import SSOConfigRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository, free_sso_user_creation
-from litellm.secret_managers.main import get_secret_bool, get_secret_str
+from litellm.secret_managers.main import get_secret_bool, get_secret_str, get_secret_str_with_env_fallback
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.ui_sso import *  # noqa: F403
 from litellm.types.proxy.management_endpoints.ui_sso import (
@@ -3390,9 +3390,9 @@ async def sso_readiness():
             missing_vars.append("GOOGLE_CLIENT_SECRET")
 
     elif configured_provider == "microsoft":
-        microsoft_client_secret: Final = os.getenv("MICROSOFT_CLIENT_SECRET", None)
+        microsoft_client_secret: Final = get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET")
         microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-        if microsoft_client_secret is None:
+        if not microsoft_client_secret:
             missing_vars.append("MICROSOFT_CLIENT_SECRET")
         if microsoft_tenant is None:
             missing_vars.append("MICROSOFT_TENANT")
@@ -3686,11 +3686,11 @@ class SSOAuthenticationHandler:
                 return await google_sso.get_login_redirect(state=state, params=google_params)
         # Microsoft SSO Auth
         elif microsoft_client_id is not None:
-            microsoft_client_secret: Final = os.getenv("MICROSOFT_CLIENT_SECRET", None)
+            microsoft_client_secret: Final = get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET")
             microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-            if microsoft_client_secret is None:
+            if not microsoft_client_secret:
                 raise ProxyException(
-                    message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file",
+                    message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file or configured secret manager",
                     type=ProxyErrorTypes.auth_error,
                     param="MICROSOFT_CLIENT_SECRET",
                     code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -5041,11 +5041,11 @@ class MicrosoftSSOHandler:
         Args:
             return_raw_sso_response: If True, return the raw SSO response
         """
-        microsoft_client_secret: Final = os.getenv("MICROSOFT_CLIENT_SECRET", None)
+        microsoft_client_secret: Final = get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET")
         microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-        if microsoft_client_secret is None:
+        if not microsoft_client_secret:
             raise ProxyException(
-                message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file",
+                message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file or configured secret manager",
                 type=ProxyErrorTypes.auth_error,
                 param="MICROSOFT_CLIENT_SECRET",
                 code=status.HTTP_500_INTERNAL_SERVER_ERROR,

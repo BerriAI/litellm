@@ -793,6 +793,50 @@ def test_a_microsoft_login_is_renewed_at_the_tenant_token_endpoint_as_the_micros
     assert config.auth_method == "client_secret_basic"
 
 
+def test_microsoft_sso_client_config_reads_secret_from_secret_manager_and_falls_back_to_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    import litellm
+    from litellm.integrations.custom_secret_manager import CustomSecretManager
+    from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+    class _MapSecretManager(CustomSecretManager):
+        def __init__(self, values: dict[str, str]) -> None:
+            self._values = values
+
+        def sync_read_secret(self, secret_name: str, optional_params=None, timeout=None) -> str | None:
+            return self._values.get(secret_name)
+
+        async def async_read_secret(self, secret_name: str, optional_params=None, timeout=None) -> str | None:
+            return self._values.get(secret_name)
+
+    store: dict[str, str] = {"MICROSOFT_CLIENT_SECRET": "sm-ms-secret"}
+    monkeypatch.setattr(litellm, "secret_manager_client", _MapSecretManager(store))
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(
+        litellm,
+        "_key_management_settings",
+        KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+    )
+    monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+
+    config = sso_client_config({"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "tenant-123"})
+    assert config is not None
+    assert config.client_secret.get_secret_value() == "sm-ms-secret"
+    assert "MICROSOFT_CLIENT_SECRET" not in os.environ
+
+    store.clear()
+    fallback = sso_client_config(
+        {"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "tenant-123", "MICROSOFT_CLIENT_SECRET": "env-ms-secret"}
+    )
+    assert fallback is not None
+    assert fallback.client_secret.get_secret_value() == "env-ms-secret"
+
+    assert sso_client_config({"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "tenant-123"}) is None
+
+
 def test_a_custom_microsoft_token_endpoint_wins_over_the_tenant_template():
     """``MICROSOFT_TOKEN_ENDPOINT`` is what the Microsoft login itself honours for sovereign
     clouds, so the renewal has to go to the same place."""

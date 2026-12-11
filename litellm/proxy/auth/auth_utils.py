@@ -53,6 +53,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     safe_get_request_parsed_body,
 )
 from litellm.proxy.pricing_currency import PRICING_CURRENCY_FIELD
+from litellm.secret_managers.main import get_secret_str_with_env_fallback
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
 )
@@ -2406,7 +2407,7 @@ def _is_google_ready() -> bool:
 def _is_microsoft_ready() -> bool:
     return (
         bool(os.getenv("MICROSOFT_CLIENT_ID"))
-        and bool(os.getenv("MICROSOFT_CLIENT_SECRET"))
+        and bool(get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"))
         and bool(os.getenv("MICROSOFT_TENANT"))
     )
 

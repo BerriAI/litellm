@@ -85,6 +85,7 @@ from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
     is_saml_assertion,
     persist_sso_identity_assertion,
 )
+from litellm.secret_managers.main import get_secret_str_with_env_fallback
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.mcp import MCPTokenEndpointAuthMethod
 
@@ -171,7 +172,7 @@ def sso_client_config(env: Mapping[str, str]) -> SSOClientConfig | None:
             env.get("MICROSOFT_TOKEN_ENDPOINT")
             or (_MICROSOFT_TOKEN_ENDPOINT_TEMPLATE.format(tenant=tenant) if tenant else None),
             env.get("MICROSOFT_CLIENT_ID"),
-            env.get("MICROSOFT_CLIENT_SECRET"),
+            get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=env),
             "client_secret_basic",
         )
     includes_client_id: Final = env.get("GENERIC_INCLUDE_CLIENT_ID", "false").lower() == "true"
