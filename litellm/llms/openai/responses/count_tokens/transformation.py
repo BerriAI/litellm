@@ -466,4 +466,6 @@ def native_count_request(request: Mapping[str, object], model: str, policy: Drop
     forwarded: Final = {
         field: _restored(field, value, model, policy) for field, value in request.items() if _forwards(field, policy)
     }
-    return {**forwarded, "model": model}
+    extra_body: Final = as_str_mapping(request.get("extra_body")) or {}
+    nested_instructions: Final = {"instructions": extra_body["instructions"]} if "instructions" in extra_body else {}
+    return {**forwarded, **nested_instructions, "model": model}

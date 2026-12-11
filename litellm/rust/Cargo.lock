@@ -3675,19 +3675,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "litellm-budget-scopes"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "percent-encoding",
- "regex",
- "rstest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "litellm-cache"
 version = "0.1.0"
 dependencies = [
@@ -4823,6 +4810,7 @@ dependencies = [
  "litellm-auth-azure",
  "litellm-auth-gcp",
  "litellm-core-utils",
+ "litellm-cost",
  "litellm-env",
  "litellm-error",
  "litellm-framer",
@@ -4835,6 +4823,7 @@ dependencies = [
  "litellm-secret-value",
  "litellm-secrets",
  "litellm-tracing",
+ "proptest",
  "reqwest",
  "rstest",
  "serde",
@@ -4935,7 +4924,6 @@ dependencies = [
  "litellm-auth-aws",
  "litellm-auth-azure",
  "litellm-auth-store",
- "litellm-budget-scopes",
  "litellm-cache",
  "litellm-cache-response",
  "litellm-call-scope",
@@ -5180,7 +5168,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "jiff",
- "litellm-budget-scopes",
  "litellm-call-scope",
  "litellm-core-utils",
  "litellm-db",

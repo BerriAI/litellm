@@ -112,7 +112,7 @@ export enum Providers {
   CORALBRICKS = "CoralBricks",
   Cursor = "Cursor",
   Dashscope = "Dashscope",
-  Databricks = "Databricks (Qwen API)",
+  Databricks = "Databricks",
   DATAROBOT = "Datarobot",
   DeepInfra = "DeepInfra",
   Deepgram = "Deepgram",

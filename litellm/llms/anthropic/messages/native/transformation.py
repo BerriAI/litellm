@@ -139,6 +139,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     def _beta_headers_provider(self) -> str:
         return self._resolved_provider
 
+    @property
+    def _deployment_thinking_capabilities(self) -> frozenset[str]:
+        return frozenset()
+
     def _drop_thinking(
         self,
         optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
@@ -834,6 +838,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             model=model,
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
+            deployment_capabilities=self._deployment_thinking_capabilities,
         )
         dropped_budget: Final = AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
             model=model,
@@ -850,7 +855,11 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
         )
-        if thinking_drop_params and disables_thinking(requested_thinking):
+        always_on_thinking_dropped: Final = (
+            "thinking_always_on" in self._deployment_thinking_capabilities
+            and "thinking" not in anthropic_messages_optional_request_params
+        )
+        if thinking_drop_params and disables_thinking(requested_thinking) and not always_on_thinking_dropped:
             self._drop_clear_thinking_edits(
                 optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
                 model=model,

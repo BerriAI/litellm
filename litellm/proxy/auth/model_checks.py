@@ -19,6 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
@@ -441,7 +442,7 @@ def _provider_base_url_is_set_in_env(provider: str) -> bool:
 def _endpoint_serves_the_provider_catalog(provider: str, litellm_params: LiteLLM_Params | None) -> bool:
     if provider in _PROVIDERS_CHECKED_AGAINST_THE_CATALOG_BEHIND_AN_API_BASE:
         return True
-    deployment_api_base: Final = litellm_params.api_base if litellm_params is not None else None
+    deployment_api_base: Final = configured_api_base(litellm_params) if litellm_params is not None else None
     return not (deployment_api_base or litellm.api_base or _provider_base_url_is_set_in_env(provider))
 
 
