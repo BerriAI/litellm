@@ -71,6 +71,7 @@ _SENT_HEADERS: Final = MappingProxyType(
         "X-LiteLLM-Call-ID": "call",
         "x-litellm-priority": "1",
         "llm_provider-retry-after": "7",
+        "llm_provider-retry-after-ms": "7000",
         "llm_provider-server": "upstream",
         "retry-after": "7",
         "x-ratelimit-remaining-requests": "9",
@@ -81,10 +82,29 @@ _SENT_HEADERS: Final = MappingProxyType(
 @pytest.mark.parametrize(
     ("include_litellm", "include_provider", "kept"),
     [
-        (("x-litellm-call-id",), True, {"x-litellm-call-id", "llm_provider-retry-after", "llm_provider-server"}),
-        (True, ("LLM_Provider-Retry-After",), {"x-litellm-call-id", "x-litellm-priority", "llm_provider-retry-after"}),
-        (("x-litellm-call-id",), ("llm_provider-retry-after",), {"x-litellm-call-id", "llm_provider-retry-after"}),
-        ((), (), set()),
+        (
+            ("x-litellm-call-id",),
+            True,
+            {"x-litellm-call-id", "llm_provider-retry-after", "llm_provider-retry-after-ms", "llm_provider-server"},
+        ),
+        (
+            True,
+            ("LLM_Provider-Server",),
+            {
+                "x-litellm-call-id",
+                "x-litellm-priority",
+                "llm_provider-server",
+                "llm_provider-retry-after",
+                "llm_provider-retry-after-ms",
+            },
+        ),
+        (
+            ("x-litellm-call-id",),
+            ("llm_provider-retry-after",),
+            {"x-litellm-call-id", "llm_provider-retry-after", "llm_provider-retry-after-ms"},
+        ),
+        ((), (), {"llm_provider-retry-after", "llm_provider-retry-after-ms"}),
+        ((), False, set()),
     ],
 )
 @pytest.mark.parametrize("status_code", [200, 429])

@@ -15,6 +15,7 @@ IncludeHeaders = TypeAliasType("IncludeHeaders", bool | tuple[str, ...])
 _LITELLM_PREFIX: Final = "x-litellm-"
 _LLM_PROVIDER_PREFIX: Final = "llm_provider-"
 _HEADER_NAME_TAIL: Final = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+_PROVIDER_RETRY_HINTS: Final = ("llm_provider-retry-after", "llm_provider-retry-after-ms")
 
 
 def _keep_list(setting: str, prefix: str) -> TypeAdapter[tuple[str, ...]]:
@@ -41,12 +42,12 @@ class _PrefixFilter:
         return lowered_name.startswith(self.prefix) and lowered_name not in self.kept
 
 
-def _prefix_filter(prefix: str, include: IncludeHeaders) -> _PrefixFilter | None:
+def _prefix_filter(prefix: str, include: IncludeHeaders, always_kept: tuple[str, ...] = ()) -> _PrefixFilter | None:
     match include:
         case False:
             return _PrefixFilter(prefix.encode(), frozenset())
         case tuple():
-            return _PrefixFilter(prefix.encode(), frozenset(name.lower().encode() for name in include))
+            return _PrefixFilter(prefix.encode(), frozenset(name.lower().encode() for name in include + always_kept))
         case _:
             return None
 
@@ -56,7 +57,7 @@ def response_header_filters(
 ) -> tuple[_PrefixFilter, ...]:
     candidates: Final = (
         _prefix_filter(_LITELLM_PREFIX, include_litellm_headers),
-        _prefix_filter(_LLM_PROVIDER_PREFIX, include_llm_provider_headers),
+        _prefix_filter(_LLM_PROVIDER_PREFIX, include_llm_provider_headers, _PROVIDER_RETRY_HINTS),
     )
     return tuple(candidate for candidate in candidates if candidate is not None)
 
