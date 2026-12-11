@@ -1,3 +1,4 @@
+import json
 from typing import Final
 
 import pytest
@@ -204,6 +205,33 @@ def test_overlay_drops_logged_token_data_only_when_it_rewrites_the_choice_text(
     assert isinstance(choices, list)
     assert (RAW_TOKEN_IDS in _choice_token_ids(choices[0])) is keeps_token_data
     assert (choices[0].get("logprobs") == RAW_LOGPROBS) is keeps_token_data
+
+
+RAW_REFUSAL: Final = "I'm sorry, but I can't assist with that request."
+MASKED_REFUSAL: Final = "I'm [KEYWORD_REDACTED], but I can't [KEYWORD_REDACTED] with that request."
+
+
+@pytest.mark.parametrize("content", ("", None))
+def test_overlay_logs_the_refusal_a_guardrail_rewrote_without_its_raw_tokens(content: str | None) -> None:
+    def refusal_response(refusal: str) -> ModelResponse:
+        return ModelResponse(
+            choices=[
+                Choices(
+                    index=0,
+                    message=Message(content=content, refusal=refusal, role="assistant"),
+                    logprobs={"refusal": [{"token": refusal, "logprob": -0.1, "bytes": None, "top_logprobs": []}]},
+                )
+            ]
+        )
+
+    logged: Final = refusal_response(RAW_REFUSAL).model_dump()
+    overlaid: Final = overlay_served_output_texts(logged, served_output_texts(refusal_response(MASKED_REFUSAL)))
+    assert isinstance(overlaid, dict)
+    choices: Final = overlaid["choices"]
+    assert isinstance(choices, list)
+    assert choices[0]["message"]["refusal"] == MASKED_REFUSAL
+    assert choices[0]["message"]["content"] == content
+    assert RAW_REFUSAL not in json.dumps(overlaid, default=str)
 
 
 def test_overlay_leaves_unreadable_inputs_untouched():

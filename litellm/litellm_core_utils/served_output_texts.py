@@ -1,24 +1,34 @@
-"""Assistant text the caller received, per choice, so the logging payload stores the response a
+"""Assistant text and refusal the caller received, per choice, so the logging payload stores the response a
 post-call guardrail rewrote rather than the provider response the proxy assembled before it ran."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from itertools import chain
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.utils import ModelResponse, ModelResponseStream, TextCompletionResponse
+from litellm.types.utils import Message, ModelResponse, ModelResponseStream, TextCompletionResponse
 
 SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_LIST: Final = TypeAdapter(list[object])
-_TEXTS: Final = TypeAdapter(tuple[str | None, ...])
 
-ServedTexts = tuple[str | None, ...]
+
+class ServedRefusal(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    content: str | None
+    refusal: str
+
+
+ServedText: TypeAlias = str | ServedRefusal | None
+ServedTexts: TypeAlias = tuple[ServedText, ...]
+
+_TEXTS: Final = TypeAdapter(ServedTexts)
 
 
 class _TextBlock(LiteLLMBaseModel):
@@ -71,10 +81,14 @@ def _joined_block_texts(blocks: Sequence[_TextBlock], *, text_type: str) -> str 
     return "".join(texts) if texts else None
 
 
+def _served_message_text(message: Message) -> ServedText:
+    content: Final = message.content if isinstance(message.content, str) else None
+    refusal: Final[object] = getattr(message, "refusal", None)
+    return ServedRefusal(content=content, refusal=refusal) if isinstance(refusal, str) else content
+
+
 def _chat_texts(response: ModelResponse) -> ServedTexts | None:
-    texts: Final = tuple(
-        choice.message.content if isinstance(choice.message.content, str) else None for choice in response.choices
-    )
+    texts: Final = tuple(_served_message_text(choice.message) for choice in response.choices)
     return texts if any(text is not None for text in texts) else None
 
 
@@ -185,7 +199,7 @@ def overlay_served_output_texts(
     return {
         **logged,
         "choices": [
-            _choice_with_text(choice, texts[index]) if index < len(texts) else choice
+            _choice_with_served(choice, texts[index]) if index < len(texts) else choice
             for index, choice in enumerate(choices)
         ],
     }
@@ -206,19 +220,27 @@ def keeps_original_output(original: object, served: object) -> bool:
     return original == served or (isinstance(original, str) and isinstance(served, str) and served.startswith(original))
 
 
-def _choice_with_text(choice: object, text: str | None) -> object:
+def _choice_with_served(choice: object, served: ServedText) -> object:
+    match served:
+        case ServedRefusal(content=content, refusal=refusal):
+            return _choice_with_text(_choice_with_text(choice, content), refusal, field="refusal")
+        case _:
+            return _choice_with_text(choice, served)
+
+
+def _choice_with_text(choice: object, text: str | None, field: Literal["content", "refusal"] = "content") -> object:
     choice_obj: Final = _as_json_object(choice)
     if choice_obj is None or text is None:
         return choice
     message: Final = _as_json_object(choice_obj.get("message"))
     if message is not None:
-        if message.get("content") == text:
+        if message.get(field) == text:
             return choice
-        served_message: Final = {**message, "content": text}
-        if keeps_original_output(message.get("content"), text):
+        served_message: Final = {**message, field: text}
+        if keeps_original_output(message.get(field), text):
             return {**choice_obj, "message": served_message}
         return _without_token_data({**choice_obj, "message": _without_token_data(served_message)})
-    if isinstance(choice_obj.get("text"), str):
+    if field == "content" and isinstance(choice_obj.get("text"), str):
         if choice_obj.get("text") == text:
             return choice
         served_choice: Final = {**choice_obj, "text": text}
