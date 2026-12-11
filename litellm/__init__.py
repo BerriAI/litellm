@@ -1053,6 +1053,7 @@ class _ProviderModelSources:
     """What put the names in the provider model sets. An install takes out only names an earlier install alone listed"""
 
     installed: Mapping[str, frozenset[str]] = MappingProxyType({})
+    sizes_at_refresh: tuple[int, ...] = ()
     added: Final[Mapping[str, set[str]]] = MappingProxyType(  # mutable-ok: grown in place, so no registration is lost
         {listing: set(models) for listing, models in _provider_model_sets().items()}
     )
@@ -1077,14 +1078,24 @@ def _install_provider_model_sets(model_cost_map: Mapping[str, Mapping[str, objec
         sets[listing].update(names & added[listing])
 
 
-def _add_provider_models(model_cost_map: Mapping[str, Mapping[str, object]]) -> None:
-    lists: Final = _provider_model_lists(model_cost_map)
+def _changes_provider_model_sets(lists: _ProviderModelLists) -> bool:
+    sets: Final = _provider_model_sets()
+    return any(not names <= sets[listing] for listing, names in lists.listed.items()) or any(
+        not names.isdisjoint(sets[listing]) for listing, names in lists.retired.items()
+    )
+
+
+def _record_added_provider_models(lists: _ProviderModelLists) -> None:
     for listing, names in lists.listed.items():
         _ProviderModelSources.added[listing].update(names)
-    _write_provider_model_sets(lists)
+
+
+def _provider_model_set_sizes() -> tuple[int, ...]:
+    return tuple(len(models) for models in _provider_model_sets().values())
 
 
 def _refresh_known_model_lists(known_before: frozenset[str], embeddings_before: frozenset[str]) -> None:
+    _ProviderModelSources.sizes_at_refresh = _provider_model_set_sizes()
     models_by_provider.update(_build_models_by_provider())
     known: Final = _known_models()
     retired: Final = known_before - known
@@ -1097,16 +1108,32 @@ def _refresh_known_model_lists(known_before: frozenset[str], embeddings_before: 
     all_embedding_models.update(embeddings)
 
 
+def _fold_into_known_models(lists: _ProviderModelLists) -> None:
+    known_before: Final = _known_models()
+    embeddings_before: Final = _known_embedding_models()
+    _record_added_provider_models(lists)
+    _write_provider_model_sets(lists)
+    _refresh_known_model_lists(known_before, embeddings_before)
+
+
 def add_known_models(model_cost_map: Optional[Mapping[str, Mapping[str, object]]] = None):
     """Fold `model_cost_map` (defaults to `litellm.model_cost`) into the per-provider model sets,
     then refresh `models_by_provider`, `model_list`, `model_list_set` and `all_embedding_models` from those
     sets so the additions and retirements reach wildcard expansion and provider inference. Each is updated in
     place, so references captured before a reload stay live. A later cost map install never retires what this adds.
     """
-    known_before: Final = _known_models()
-    embeddings_before: Final = _known_embedding_models()
-    _add_provider_models(model_cost_map if model_cost_map is not None else model_cost)
-    _refresh_known_model_lists(known_before, embeddings_before)
+    _fold_into_known_models(_provider_model_lists(model_cost_map if model_cost_map is not None else model_cost))
+
+
+def add_registered_models(model_cost_map: Mapping[str, Mapping[str, object]], *, refresh_lists: bool = False) -> None:
+    """`add_known_models` for a registration, which leaves the lists alone when every name is already in them
+    and no provider set has grown or shrunk since the lists were last refreshed."""
+    lists: Final = _provider_model_lists(model_cost_map)
+    # recorded before the sets are read, so an install on another thread that takes a name out puts it back
+    _record_added_provider_models(lists)
+    lists_lag_sets: Final = _ProviderModelSources.sizes_at_refresh != _provider_model_set_sizes()
+    if refresh_lists or lists_lag_sets or _changes_provider_model_sets(lists):
+        _fold_into_known_models(lists)
 
 
 def install_known_models(model_cost_map: Mapping[str, Mapping[str, object]]) -> None:

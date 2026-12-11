@@ -7039,6 +7039,16 @@ export const withdrawSkillSubmission = (
 export const getSkillScan = (accessToken: string, id: string): Promise<components["schemas"]["SkillScanResponse"]> =>
   apiClient.get(`/skill-hub/submissions/${encodeURIComponent(id)}/scan`, { accessToken });
 
+export const scanDraftSkill = (accessToken: string, source: File | string) => {
+  const body = new FormData();
+  if (typeof source === "string") body.append("source", source);
+  else body.append("file", source);
+  return apiClient.post<components["schemas"]["SkillScanReport"]>("/skill-hub/skills/scan", {
+    accessToken,
+    rawBody: body,
+  });
+};
+
 export const startSkillScan = (accessToken: string, id: string): Promise<components["schemas"]["SkillScanResponse"]> =>
   apiClient.post(`/skill-hub/submissions/${encodeURIComponent(id)}/scan`, { accessToken });
 

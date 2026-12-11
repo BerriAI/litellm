@@ -1523,3 +1523,228 @@ def test_a_pagination_cursor_issued_without_a_profile_stays_valid() -> None:
     assert scope == "e1a99b184ed8c6db96200ef19de63ef4378a13b1512830012c8992156862f3fb", (
         "a caller without a profile must keep the cursor scope issued before profiles existed"
     )
+
+
+def _listing_items_and_outcome_status(
+    kind: CatalogKind, result: AggregateToolListing | OptionalCatalogResult, server_key: str
+) -> tuple[list[str], str | None]:
+    if isinstance(result, AggregateToolListing):
+        outcome: Final = result.outcomes.get(server_key)
+        return [tool.name for tool in result.tools], outcome.tag if outcome is not None else None
+    field: Final = {"prompts": "prompts", "resources": "resources", "templates": "resource_templates"}[kind]
+    wire_outcomes: Final = (result.meta or {}).get(SERVER_OUTCOMES_META_KEY, {})
+    entry: Final = wire_outcomes.get(server_key)
+    return [item.name for item in getattr(result, field)], entry["status"] if isinstance(entry, dict) else None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+async def test_aggregate_continuation_isolates_one_failing_server_across_pages(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind
+) -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerOutcome, classify_list_exception
+
+    servers, context, _ = rate_limit_catalog_setup(monkeypatch, frozenset())
+    calls: Final[list[tuple[str, str | None]]] = []
+
+    async def fetch_tools(server: MCPServer, **kwargs: object) -> tuple[ListToolsResult, ServerOutcome]:
+        cursor: Final = PaginatedRequestParams.model_validate(kwargs["params"]).cursor
+        calls.append((server.server_id, cursor))
+        if server.server_id == "catalog-a":
+            if cursor is None:
+                return page("catalog-a-p1", "a2", revision="rev-a"), ServerListOk(tool_count=1)
+            return ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))
+        next_c: Final = {"None": "b2", "b2": "b3", "b3": None}[str(cursor)]
+        return page(f"catalog-b-{cursor or 'p1'}", next_c, revision="rev-b"), ServerListOk(tool_count=1)
+
+    async def fetch_optional(
+        _context: OperationContext,
+        _request: ListPromptsRequest | ListResourcesRequest | ListResourceTemplatesRequest,
+        server: MCPServer,
+        _allowed: Sequence[MCPServer],
+        cursor: str | None,
+    ) -> OptionalCatalogResult:
+        calls.append((server.server_id, cursor))
+        if server.server_id == "catalog-a":
+            if cursor is None:
+                return optional_catalog_page(kind, "catalog-a-p1", "a2").model_copy(
+                    update={"meta": {"revision": "rev-a"}}
+                )
+            raise TimeoutError("upstream secret")
+        next_c: Final = {"None": "b2", "b2": "b3", "b3": None}[str(cursor)]
+        return optional_catalog_page(kind, f"catalog-b-{cursor or 'p1'}", next_c).model_copy(
+            update={"meta": {"revision": "rev-b"}}
+        )
+
+    if kind == "tools":
+        monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch_tools)
+    else:
+        monkeypatch.setattr(catalog, "fetch_optional_catalog_page", fetch_optional)
+
+    page1: Final = await run_catalog_listing(kind, context, servers)
+    assert page1.next_cursor is not None
+    page2: Final = await run_catalog_listing(kind, context, servers, page1.next_cursor)
+    items2, status2 = _listing_items_and_outcome_status(kind, page2, "catalog-a")
+    assert items2 == [f"catalog-b-b2{'' if kind == 'tools' else '-item'}"]
+    assert status2 == "timeout"
+    assert page2.ttl_ms == 0
+    assert page2.next_cursor is not None
+
+    page3: Final = await run_catalog_listing(kind, context, servers, page2.next_cursor)
+    items3, status3 = _listing_items_and_outcome_status(kind, page3, "catalog-a")
+    assert items3 == [f"catalog-b-b3{'' if kind == 'tools' else '-item'}"]
+    assert status3 == "timeout"
+    assert page3.ttl_ms == 0
+    assert page3.next_cursor is None
+    assert calls == [
+        ("catalog-a", None),
+        ("catalog-b", None),
+        ("catalog-a", "a2"),
+        ("catalog-b", "b2"),
+        ("catalog-b", "b3"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+async def test_aggregate_continuation_completes_when_peer_finished_on_page_one(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind
+) -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerOutcome, classify_list_exception
+
+    servers, context, _ = rate_limit_catalog_setup(monkeypatch, frozenset())
+    calls: Final[list[tuple[str, str | None]]] = []
+
+    async def fetch_tools(server: MCPServer, **kwargs: object) -> tuple[ListToolsResult, ServerOutcome]:
+        cursor: Final = PaginatedRequestParams.model_validate(kwargs["params"]).cursor
+        calls.append((server.server_id, cursor))
+        if server.server_id == "catalog-a":
+            if cursor is None:
+                return page("catalog-a-p1", "a2"), ServerListOk(tool_count=1)
+            return ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))
+        return page("catalog-b-p1", None), ServerListOk(tool_count=1)
+
+    async def fetch_optional(
+        _context: OperationContext,
+        _request: ListPromptsRequest | ListResourcesRequest | ListResourceTemplatesRequest,
+        server: MCPServer,
+        _allowed: Sequence[MCPServer],
+        cursor: str | None,
+    ) -> OptionalCatalogResult:
+        calls.append((server.server_id, cursor))
+        if server.server_id == "catalog-a":
+            if cursor is None:
+                return optional_catalog_page(kind, "catalog-a-p1", "a2")
+            raise TimeoutError("upstream secret")
+        return optional_catalog_page(kind, "catalog-b-p1", None)
+
+    if kind == "tools":
+        monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch_tools)
+    else:
+        monkeypatch.setattr(catalog, "fetch_optional_catalog_page", fetch_optional)
+
+    page1: Final = await run_catalog_listing(kind, context, servers)
+    assert page1.next_cursor is not None
+    page2: Final = await run_catalog_listing(kind, context, servers, page1.next_cursor)
+    items2, status2 = _listing_items_and_outcome_status(kind, page2, "catalog-a")
+    assert items2 == []
+    assert status2 == "timeout"
+    assert page2.ttl_ms == 0
+    assert page2.next_cursor is None
+    assert calls == [("catalog-a", None), ("catalog-b", None), ("catalog-a", "a2")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+@pytest.mark.parametrize("failure_pattern", ["both-on-continuation", "one-page1-one-page2"])
+async def test_aggregate_continuation_rejects_when_every_server_fails(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind, failure_pattern: str
+) -> None:
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerOutcome, classify_list_exception
+
+    servers, context, _ = rate_limit_catalog_setup(monkeypatch, frozenset())
+
+    async def fetch_tools(server: MCPServer, **kwargs: object) -> tuple[ListToolsResult, ServerOutcome]:
+        cursor: Final = PaginatedRequestParams.model_validate(kwargs["params"]).cursor
+        if cursor is None and not (failure_pattern == "one-page1-one-page2" and server.server_id == "catalog-a"):
+            return page(f"{server.server_id}-p1", f"{server.server_id}-next"), ServerListOk(tool_count=1)
+        return ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))
+
+    async def fetch_optional(
+        _context: OperationContext,
+        _request: ListPromptsRequest | ListResourcesRequest | ListResourceTemplatesRequest,
+        server: MCPServer,
+        _allowed: Sequence[MCPServer],
+        cursor: str | None,
+    ) -> OptionalCatalogResult:
+        if cursor is None and not (failure_pattern == "one-page1-one-page2" and server.server_id == "catalog-a"):
+            return optional_catalog_page(kind, f"{server.server_id}-p1", f"{server.server_id}-next")
+        raise TimeoutError("upstream secret")
+
+    if kind == "tools":
+        monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch_tools)
+    else:
+        monkeypatch.setattr(catalog, "fetch_optional_catalog_page", fetch_optional)
+
+    page1: Final = await run_catalog_listing(kind, context, servers)
+    assert page1.next_cursor is not None
+    with pytest.raises(MCPError, match="Upstream continuation failed; start a fresh listing") as denied:
+        await run_catalog_listing(kind, context, servers, page1.next_cursor)
+    assert "upstream secret" not in str(denied.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+async def test_aggregate_continuation_isolates_failure_when_peers_share_prefix(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind
+) -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerOutcome, classify_list_exception
+
+    servers, context, _ = rate_limit_catalog_setup(monkeypatch, frozenset())
+    shared_servers: Final = [
+        servers[0].model_copy(update={"alias": "shared"}),
+        servers[1].model_copy(update={"alias": "shared"}),
+    ]
+    monkeypatch.setattr(
+        operations.global_mcp_server_manager,
+        "registry",
+        {server.server_id: server for server in shared_servers},
+    )
+
+    async def fetch_tools(server: MCPServer, **kwargs: object) -> tuple[ListToolsResult, ServerOutcome]:
+        cursor: Final = PaginatedRequestParams.model_validate(kwargs["params"]).cursor
+        if server.server_id == "catalog-a":
+            return ListToolsResult(tools=[]), classify_list_exception(TimeoutError("upstream secret"))
+        if cursor is None:
+            return page("b1", "b2"), ServerListOk(tool_count=1)
+        return page("b2"), ServerListOk(tool_count=1)
+
+    async def fetch_optional(
+        _context: OperationContext,
+        _request: ListPromptsRequest | ListResourcesRequest | ListResourceTemplatesRequest,
+        server: MCPServer,
+        _allowed: Sequence[MCPServer],
+        cursor: str | None,
+    ) -> OptionalCatalogResult:
+        if server.server_id == "catalog-a":
+            raise TimeoutError("upstream secret")
+        if cursor is None:
+            return optional_catalog_page(kind, "b1", "b2")
+        return optional_catalog_page(kind, "b2")
+
+    if kind == "tools":
+        monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch_tools)
+    else:
+        monkeypatch.setattr(catalog, "fetch_optional_catalog_page", fetch_optional)
+
+    suffix: Final = "" if kind == "tools" else "-item"
+    page1: Final = await run_catalog_listing(kind, context, shared_servers)
+    items1, _ = _listing_items_and_outcome_status(kind, page1, "shared")
+    assert items1 == [f"b1{suffix}"]
+    assert page1.next_cursor is not None
+
+    page2: Final = await run_catalog_listing(kind, context, shared_servers, page1.next_cursor)
+    items2, _ = _listing_items_and_outcome_status(kind, page2, "shared")
+    assert items2 == [f"b2{suffix}"]
+    assert page2.next_cursor is None

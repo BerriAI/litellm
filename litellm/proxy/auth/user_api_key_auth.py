@@ -207,7 +207,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     configured_proxy_auth_header,
     pre_call_served_model,
     request_served_model,
-    sanitize_for_log,
 )
 from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.proxy.spend_tracking.carried_budget_state import (
@@ -2410,6 +2409,63 @@ async def _core_outcome(
             raise ValueError(f"no credential path for auth plan {path!r}")
 
 
+_KNOWN_USER_ROLES: Final = frozenset(role.value for role in LitellmUserRoles)
+
+
+async def _oauth2_proxy_internal_user_role(
+    user_id: str,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    parent_otel_span: Span | None,
+    proxy_logging_obj: ProxyLogging,
+) -> LitellmUserRoles | None:
+    try:
+        user: Final = await get_user_object(
+            user_id=user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # not-found, plain and driver errors all leave the role unknown
+        return None
+    if user is None or user.user_id != user_id:
+        return None
+    if user.user_role is not None and user.user_role not in _KNOWN_USER_ROLES:
+        return None
+    role: Final = get_user_role(user_obj=user)
+    return role if role is not None and role.is_internal_user_role else None
+
+
+async def _authenticate_oauth2_proxy(
+    request: Request,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    parent_otel_span: Span | None,
+    proxy_logging_obj: ProxyLogging,
+) -> UserAPIKeyAuth:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    oauth2_proxy_auth: Final = await handle_oauth2_proxy_request(request=request)
+    if (
+        oauth2_proxy_auth.user_id is None
+        or prisma_client is None
+        or general_settings_view().get("oauth2_proxy_resolve_user_role") is False
+    ):
+        return oauth2_proxy_auth
+    oauth2_proxy_role: Final = await _oauth2_proxy_internal_user_role(
+        user_id=oauth2_proxy_auth.user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    if oauth2_proxy_role is None:
+        return oauth2_proxy_auth
+    return oauth2_proxy_auth.model_copy(update={"user_role": oauth2_proxy_role})
+
+
 async def user_api_key_auth_builder(
     request: Request,
     api_key: str,
@@ -2508,7 +2564,13 @@ async def user_api_key_auth_builder(
                     return await Oauth2Handler.check_oauth2_token(token=api_key)
             case RustPlan.OAuth2Proxy:
                 with refusals_fail_authentication():
-                    return await handle_oauth2_proxy_request(request=request)
+                    return await _authenticate_oauth2_proxy(
+                        request=request,
+                        prisma_client=rust_host.prisma_client,
+                        user_api_key_cache=rust_host.user_api_key_cache,
+                        parent_otel_span=parent_otel_span,
+                        proxy_logging_obj=rust_host.proxy_logging_obj,
+                    )
             case RustPlan.PassThroughOpen:
                 return UserAPIKeyAuth()
             case RustPlan() as admitted_plan:
@@ -3289,6 +3351,13 @@ async def run_centralized_common_checks(
             request_data=tag_target,
             user_api_key_dict=user_api_key_auth_obj,
         )
+    await LiteLLMProxyRequestSetup.apply_ai_tool_budget_tags_pre_auth(
+        request=request,
+        request_data=request_data,
+        user_api_key_dict=user_api_key_auth_obj,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    )
 
     bind_admission_counter_keys(user_api_key_auth_obj, end_user_id=end_user_id)
     bind_committed_admission_counters(user_api_key_auth_obj, end_user_id=end_user_id)
@@ -4316,15 +4385,8 @@ async def enforce_key_and_fallback_model_access(
     await _normalize_claude_model(request_data, valid_token, request, route)
     await _resolve_router_settings_model_group_alias(request_data, valid_token, request, route)
     _resolve_codex_native_chatgpt_model(request_data, valid_token, request, route)
-    config: Final = valid_token.config
 
-    if config != {}:
-        model_list: Final = config.get("model_list", [])
-        new_model_list: Final = model_list
-        verbose_proxy_logger.debug("new llm router model list %s", sanitize_for_log(new_model_list))
-    elif isinstance(valid_token.models, list) and "all-team-models" in valid_token.models:
-        pass
-    else:
+    if not (isinstance(valid_token.models, list) and "all-team-models" in valid_token.models):
         model: Final = get_model_from_request_context(
             request_data=request_data,
             route=route,
