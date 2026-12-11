@@ -9,7 +9,7 @@ import {
   SortingState,
 } from "@tanstack/react-table";
 import type { ParseKeys } from "i18next";
-import { Users } from "lucide-react";
+import { Info, Users } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -22,6 +22,8 @@ import {
   DataTableToolbar,
 } from "@/components/shared/DataTable";
 import { SearchSelect } from "@/components/shared/SearchSelect";
+import { MultiSelect } from "@/components/shared/MultiSelect";
+import { CellTooltip } from "@/components/shared/table_cells";
 import { Input } from "@/components/ui/input";
 
 import { getUsersTableColumns } from "./UsersTableColumns";
@@ -37,6 +39,7 @@ interface UsersTableProps {
   isLoading: boolean;
   possibleUIRoles: Record<string, Record<string, string>> | null;
   teams: UsersTableTeamOption[] | null;
+  models: string[];
   canViewUserUsage: boolean;
   sorting: SortingState;
   onSortingChange: OnChangeFn<SortingState>;
@@ -59,6 +62,7 @@ const FILTER_LABEL_KEYS: Readonly<Record<string, ParseKeys>> = {
   sso_user_id: "users.table.filters.ssoId",
   user_role: "users.table.filters.role",
   team: "users.table.filters.team",
+  models: "users.table.filters.personalModels",
 };
 
 function EmptyState() {
@@ -80,6 +84,7 @@ export function UsersTable({
   isLoading,
   possibleUIRoles,
   teams,
+  models,
   canViewUserUsage,
   sorting,
   onSortingChange,
@@ -135,6 +140,8 @@ export function UsersTable({
     [teams],
   );
 
+  const modelOptions = useMemo(() => models.map((model) => ({ label: model, value: model })), [models]);
+
   const formatFilterValue = (columnId: string, value: unknown): string => {
     const raw = String(value);
     if (columnId === "user_role") {
@@ -185,7 +192,7 @@ export function UsersTable({
             title={t("users.table.filters.title")}
             description={t("users.table.filters.description")}
           >
-            {({ get, set }: FilterDraft<"sso_user_id" | "team" | "user_id" | "user_role">) => (
+            {({ get, set }: FilterDraft<"models" | "sso_user_id" | "team" | "user_id" | "user_role">) => (
               <>
                 <DataTableFilterField label={t("users.table.filters.userId")}>
                   <Input
@@ -219,6 +226,30 @@ export function UsersTable({
                     onValueChange={(value) => set("team", value ?? undefined)}
                     placeholder={t("users.table.filters.teamPlaceholder")}
                     emptyText={t("users.table.filters.teamEmpty")}
+                  />
+                </DataTableFilterField>
+                <DataTableFilterField
+                  label={
+                    <span className="inline-flex items-center gap-1.5">
+                      {t("users.table.filters.personalModels")}
+                      <CellTooltip
+                        content={t("users.table.filters.personalModelsHint")}
+                        trigger={
+                          <Info
+                            className="size-3.5 text-muted-foreground"
+                            aria-label={t("users.table.filters.personalModelsAbout")}
+                          />
+                        }
+                      />
+                    </span>
+                  }
+                >
+                  <MultiSelect
+                    options={modelOptions}
+                    value={(get("models") as string[] | undefined) ?? []}
+                    onValueChange={(value) => set("models", value)}
+                    placeholder={t("users.table.filters.personalModelsPlaceholder")}
+                    emptyText={t("users.table.filters.personalModelsEmpty")}
                   />
                 </DataTableFilterField>
               </>
