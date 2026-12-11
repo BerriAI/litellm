@@ -110,6 +110,8 @@ def _is_blank_delta(chunk: "ModelResponseStream") -> bool:
     from litellm.llms.anthropic.common_utils import is_empty_unsigned_thinking_block
     from litellm.llms.anthropic.messages.native.utils import refusal_reply_text
 
+    if not chunk.choices:
+        return True
     choice: Final = chunk.choices[0]
     if choice.finish_reason is not None:
         return False
