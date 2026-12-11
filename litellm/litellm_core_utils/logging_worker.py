@@ -76,6 +76,7 @@ class LoggingWorker:
         self._queue: asyncio.Queue[LoggingTask] | None = None
         self._worker_task: asyncio.Task[None] | None = None
         self._running_tasks: set[asyncio.Task[None]] = set()
+        self._workers_clearing_their_queue: set[asyncio.Task[None]] = set()  # mutable-ok: workers remove themselves
         self._overflow_tasks: set[asyncio.Task[None]] = set()  # mutable-ok: done callbacks discard refs
         self._pending_enqueues: dict[int, LoggingTask] = {}  # mutable-ok: retries and shutdown share callback ownership
         self._retry_sleep = retry_sleep
@@ -194,7 +195,11 @@ class LoggingWorker:
             return
         if previous_loop is None or previous_loop.is_closed():
             return
-        previous_loop.call_soon_threadsafe(worker_task.cancel)
+        previous_loop.call_soon_threadsafe(self._cancel_worker_unless_clearing_its_queue, worker_task)
+
+    def _cancel_worker_unless_clearing_its_queue(self, worker_task: asyncio.Task[None]) -> None:
+        if worker_task not in self._workers_clearing_their_queue:
+            worker_task.cancel()
 
     def start(self) -> None:
         """Start the logging worker. Idempotent - safe to call multiple times."""
@@ -287,7 +292,13 @@ class LoggingWorker:
         except asyncio.CancelledError:
             verbose_logger.debug("LoggingWorker cancelled during shutdown")
             # Attempt to clear remaining items to prevent "never awaited" warnings
-            await self.clear_queue(queue)
+            worker_task: Final = asyncio.current_task()
+            if worker_task is not None:
+                self._workers_clearing_their_queue.add(worker_task)
+            try:
+                await self.clear_queue(queue)
+            finally:
+                self._workers_clearing_their_queue.discard(worker_task)
 
     def enqueue(self, coroutine: Coroutine[object, None, object]) -> None:
         """

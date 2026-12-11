@@ -557,6 +557,39 @@ class TestLoggingWorker:
         assert destroyed_pending == [], "the first loop's worker was dropped while still pending"
         assert ran_on == [first_loop, second_loop], "each callback must run on the loop it was logged from"
 
+    def test_loop_change_does_not_interrupt_a_stopped_worker_that_is_finishing_its_queue(self):
+        worker = LoggingWorker(timeout=5.0, max_queue_size=10)
+        finished: Final[list[str]] = []
+
+        async def slow_callback() -> None:
+            await asyncio.sleep(0.05)
+            finished.append("slow callback")
+
+        async def stop_before_the_queue_is_cleared() -> None:
+            worker.start()
+            await asyncio.sleep(0)
+            worker.enqueue(slow_callback())
+            await worker.stop(timeout=0)
+            await asyncio.sleep(0.01)
+
+        async def log_on_another_loop() -> None:
+            worker._ensure_queue()
+
+        async def settle_other_tasks() -> None:
+            await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}), return_exceptions=True)
+
+        first_loop: Final = asyncio.new_event_loop()
+        second_loop: Final = asyncio.new_event_loop()
+        try:
+            first_loop.run_until_complete(stop_before_the_queue_is_cleared())
+            second_loop.run_until_complete(log_on_another_loop())
+            first_loop.run_until_complete(asyncio.wait_for(settle_other_tasks(), timeout=5))
+        finally:
+            first_loop.close()
+            second_loop.close()
+
+        assert finished == ["slow callback"], "the callback the stopped worker was running must still finish"
+
     @pytest.mark.parametrize("stranded", ["still_queued", "dequeued_never_started"])
     def test_flush_on_new_loop_drains_tasks_stranded_on_previous_loop(self, stranded):
         """
