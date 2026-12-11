@@ -236,6 +236,37 @@ def test_lowering_a_pinned_capability_fails_with_its_evidence(bot: bool) -> None
     assert _failures(_snapshot(NO_VISION_MAP, pins=PINS), bot=bot) == (LOWERED,)
 
 
+@pytest.mark.parametrize("actual", (1, 1.0))
+def test_a_number_does_not_satisfy_a_boolean_capability_pin(actual: object) -> None:
+    head: Final = _snapshot({**BASE_MAP, "openrouter/a": _entry(supports_vision=actual)}, pins=PINS)
+    assert _failures(head) == (LOWERED,)
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "matches"),
+    (
+        ({"limits": [0]}, {"limits": [False]}, False),
+        ({"limits": [False]}, {"limits": [0]}, False),
+        ({"optional": None, "limits": [10]}, {"limits": [10.0], "optional": None}, True),
+    ),
+)
+def test_structured_pins_compare_json_values(expected: object, actual: object, matches: bool) -> None:
+    pins: Final = _serialize(
+        {"openrouter/a": {"metadata": {"value": expected, "checked": "2026-09-26", "source": PINNED_SOURCE}}}
+    )
+    head: Final = _snapshot({**BASE_MAP, "openrouter/a": _entry(supports_vision=True, metadata=actual)}, pins=pins)
+    failures: Final = _failures(head)
+    expected_failures: Final = (
+        ()
+        if matches
+        else (
+            f"{guard.COST_MAP_PATH}: openrouter/a.metadata must stay {json.dumps(expected)} "
+            f"(verified 2026-09-26: {PINNED_SOURCE}); change {guard.PINS_PATH} with new evidence first",
+        )
+    )
+    assert failures == expected_failures
+
+
 def test_dropping_a_pinned_field_or_model_is_reported() -> None:
     no_field = _snapshot({**BASE_MAP, "openrouter/a": _entry()}, pins=PINS)
     assert [failure for failure in _failures(no_field, bot=False) if "must stay true" in failure]
