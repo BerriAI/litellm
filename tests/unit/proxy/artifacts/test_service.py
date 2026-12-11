@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -1406,3 +1407,83 @@ async def test_an_email_address_that_is_also_another_users_id_picks_neither():
         "p@example.com (user ID pat@example.com), pat@example.com (user ID u-9). "
     )
     assert _invited_ids(prisma, published.artifact_id) == []
+
+
+@pytest.mark.asyncio
+async def test_removing_by_an_address_that_only_folds_to_an_invited_persons_removes_nobody():
+    prisma = fake_prisma({**USERS, "u-ss": {"user_email": "straße@example.com"}})
+    published = await _publish(prisma, share_with=["u-ss", "guest"])
+
+    another_address = await _share(prisma, published.artifact_id, remove=["strasse@example.com"])
+    still = _invited_ids(prisma, published.artifact_id)
+    in_another_case = await _share(prisma, published.artifact_id, remove=["Straße@Example.com"])
+
+    assert (_refusal(another_address), still) == (
+        "Nothing was changed. 'strasse@example.com' is not someone this page is shared with.",
+        ["guest", "u-ss"],
+    )
+    assert [person.user_id for person in in_another_case.shared_with] == ["guest"]
+
+
+@pytest.mark.asyncio
+async def test_a_sharing_change_answers_with_the_revision_it_saves_so_the_next_save_from_it_is_not_stale():
+    prisma = fake_prisma()
+    published = await _publish(prisma)
+    prepared = await service.prepare_sharing(prisma, db_settings(), OWNER, published.artifact_id, add=["mate"])
+    answered = datetime.fromisoformat(prepared.artifact.updated_at)
+
+    async def the_clock_passes_the_answered_revision() -> None:
+        while datetime.now(timezone.utc) <= answered + timedelta(milliseconds=1):
+            await asyncio.sleep(0)
+
+    prisma.db.litellm_artifacttable.before_write = the_clock_passes_the_answered_revision
+    saved = await prepared.save()
+    next_save = await service.update_sharing(
+        prisma,
+        db_settings(),
+        OWNER,
+        published.artifact_id,
+        ArtifactSharingUpdate(share_with=("guest",), expected_updated_at=answered),
+    )
+
+    assert saved.updated_at == prepared.artifact.updated_at
+    assert [person.user_id for person in next_save.shared_with] == ["guest"]
+
+
+@pytest.mark.asyncio
+async def test_a_sharing_change_that_lands_after_another_gets_a_later_revision_than_it():
+    prisma = fake_prisma()
+    published = await _publish(prisma)
+    first = await service.prepare_sharing(prisma, db_settings(), OWNER, published.artifact_id, add=["mate"])
+    landed_first: list[Artifact] = []
+
+    async def the_other_change_lands() -> None:
+        landed_first.append(await _share(prisma, published.artifact_id, add=["guest"]))
+
+    prisma.db.litellm_artifacttable.before_write = the_other_change_lands
+    saved = await first.save()
+
+    assert datetime.fromisoformat(saved.updated_at) > datetime.fromisoformat(landed_first[0].updated_at)
+
+
+@pytest.mark.asyncio
+async def test_an_audience_sent_back_unchanged_does_not_undo_a_narrowing_that_lands_first():
+    prisma = fake_prisma()
+    published = await _publish(prisma, visibility="team")
+    resending = await service.prepare_sharing(
+        prisma,
+        db_settings(),
+        OWNER,
+        published.artifact_id,
+        visibility=service.ArtifactVisibility("team"),
+        add=["mate"],
+    )
+
+    async def the_owner_makes_the_page_private() -> None:
+        await _share(prisma, published.artifact_id, visibility="private")
+
+    prisma.db.litellm_artifacttable.before_write = the_owner_makes_the_page_private
+    await resending.save()
+
+    row = prisma.db.litellm_artifacttable.rows[published.artifact_id]
+    assert (row.visibility, _invited_ids(prisma, published.artifact_id)) == ("private", ["mate"])

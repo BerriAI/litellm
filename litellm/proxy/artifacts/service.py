@@ -22,7 +22,6 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
@@ -441,28 +440,27 @@ async def _in_directory(
     or else the people it is part of. The exact lookup runs on indexes, and the user table is only searched for a
     name that is nobody's. The rule for who may be invited matches ``_invited``, so a name never reveals a user an
     invite by id would refuse."""
-    within_own_orgs: Final = None if viewer.is_admin or sharing.everyone else viewer.user_id
+    among: Final = (None if viewer.is_admin or sharing.everyone else viewer.user_id, viewer.user_id, _MATCHES_SHOWN + 1)
 
     async with prisma_client.tx() as tx:
 
-        async def named(sql: LiteralString, name: str) -> tuple[ArtifactRecipient, ...]:
-            return _INVITABLE.validate_python(
-                await tx.query_raw(sql, name, within_own_orgs, viewer.user_id, _MATCHES_SHOWN + 1)
-            )
-
         async def matching(name: str) -> tuple[_Match, ...]:
-            exactly: Final = await named(_EXACTLY_NAMED_SQL, name)
+            exactly: Final = _INVITABLE.validate_python(await tx.query_raw(_EXACTLY_NAMED_SQL, name, *among))
             if exactly:
                 return _matches(exactly, exact=True)
-            return _matches(await named(_PARTLY_NAMED_SQL, f"%{escape_like(name)}%"), exact=False)
+            pattern: Final = f"%{escape_like(name)}%"
+            partly: Final = _INVITABLE.validate_python(await tx.query_raw(_PARTLY_NAMED_SQL, pattern, *among))
+            return _matches(partly, exact=False)
 
         return tuple([await matching(name) for name in names])
 
 
 def _among(name: str, people: Sequence[ArtifactRecipient]) -> tuple[_Match, ...]:
-    wanted: Final = name.casefold()
+    """The invited people a name is or could be, by the rule ``_in_directory`` follows: ``lower`` and never
+    ``casefold``, which would take strasse@ as the address straße@."""
+    wanted: Final = name.lower()
     exactly: Final = tuple(
-        person for person in people if name == person.user_id or wanted == (person.user_email or "").casefold()
+        person for person in people if name == person.user_id or wanted == (person.user_email or "").lower()
     )
     if exactly:
         return _matches(exactly, exact=True)
@@ -470,7 +468,7 @@ def _among(name: str, people: Sequence[ArtifactRecipient]) -> tuple[_Match, ...]
         [
             person
             for person in people
-            if wanted in person.user_id.casefold() or wanted in (person.user_email or "").casefold()
+            if wanted in person.user_id.lower() or wanted in (person.user_email or "").lower()
         ],
         exact=False,
     )
@@ -611,7 +609,10 @@ async def _updated(
     write when an invited user was deleted meanwhile, which keeps a deleted user's id from keeping any access.
 
     A list of invites replaces the stored ones, so it is refused when ``expected_updated_at`` is no longer the
-    row's revision. An ``_InviteChange`` is worked out from the invites read under the lock, so it needs none."""
+    row's revision. An ``_InviteChange`` is worked out from the invites read under the lock, so it needs none.
+
+    The revision saved is the one in ``fields``, which the caller has already answered with, unless the row has
+    since reached it. Then it is the next one after the row's, so a revision never repeats or goes back."""
     from prisma.errors import ForeignKeyViolationError
 
     try:
@@ -633,9 +634,14 @@ async def _updated(
             replaced: Final[Mapping[str, object]] = (
                 {} if invites is None else {"shares": {"deleteMany": {}, "create": _share_rows(invites)}}
             )
+            answered: Final = fields.get("updated_at")
             updated: Final = await table.update(
                 where={"artifact_id": artifact_id},
-                data={"updated_at": _next_revision(revision), **fields, **replaced},
+                data={
+                    **fields,
+                    "updated_at": _next_revision(revision, answered if isinstance(answered, datetime) else None),
+                    **replaced,
+                },
                 include=_WITH_SHARES,
             )
             return NOT_FOUND if updated is None else _Updated(updated, locked[0].storage_url)
@@ -664,9 +670,9 @@ def _utc_milliseconds(value: datetime) -> datetime:
     return utc.replace(microsecond=(utc.microsecond // 1000) * 1000)
 
 
-def _next_revision(previous: datetime | None) -> datetime:
-    now: Final = _utc_milliseconds(datetime.now(timezone.utc))
-    return now if previous is None else max(now, _utc_milliseconds(previous) + timedelta(milliseconds=1))
+def _next_revision(previous: datetime | None, wanted: datetime | None = None) -> datetime:
+    at: Final = _utc_milliseconds(wanted or datetime.now(timezone.utc))
+    return at if previous is None else max(at, _utc_milliseconds(previous) + timedelta(milliseconds=1))
 
 
 @dataclass(frozen=True, slots=True)
@@ -962,12 +968,13 @@ async def prepare_sharing(
     after: Final = invites.applied_to(before.shared_with)
     if isinstance(after, Refused):
         return after
+    revision: Final = _next_revision(existing.updated_at)
 
     async def save() -> Artifact | Refused:
         saved: Final = await _updated(
             prisma_client,
             artifact_id,
-            {"visibility": visibility.value} if visibility is not None else {},
+            {"updated_at": revision, **({"visibility": change.value} if change is not None else {})},
             invites,
             expected_updated_at=None,
         )
@@ -978,7 +985,7 @@ async def prepare_sharing(
             update={
                 "visibility": visibility or before.visibility,
                 "shared_with": after,
-                "updated_at": _next_revision(existing.updated_at).isoformat(),
+                "updated_at": revision.isoformat(),
             }
         ),
         save,
