@@ -6,9 +6,11 @@ import { Bot, Info, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getAgentsList, deleteAgentCall } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
-import { isAdminRole } from "@/utils/roles";
+import { isAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
 import AgentsTable from "./AgentsTable";
+import AgentChangeQueue from "./AgentChangeQueue";
+import { useChangeRequests } from "@/app/(dashboard)/hooks/changeRequests/useChangeRequests";
 import { toast } from "@/lib/toast";
 import { Agent } from "@/components/agents/types";
 import { Team } from "@/components/key_team_helpers/key_list";
@@ -37,7 +39,8 @@ interface AgentsResponse {
 const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams }) => {
   const term = useTerminology();
   const { t } = useTranslation();
-  const [agentsList, setAgentsList] = useState<Agent[]>([]);
+  const [agentsList, setAgentsList] = useState<Agent[] | null>(null);
+  const [healthyAgents, setHealthyAgents] = useState<Agent[] | null>(null);
   const [isAddModalVisible, setIsAddModalVisible] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -47,6 +50,8 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
   const [healthCheckEnabled, setHealthCheckEnabled] = useState(false);
 
   const isAdmin = userRole ? isAdminRole(userRole) : false;
+  const isAdminTier = isProxyAdminTierRole(userRole ?? "");
+  const { proposals: queuedProposals } = useChangeRequests(accessToken, isAdminTier, "proposed");
 
   useEffect(() => {
     let cancelled = false;
@@ -65,7 +70,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
       } catch (error) {
         console.error("Error fetching agents:", error);
         if (!cancelled) {
-          setAgentsList([]);
+          setAgentsList(null);
         }
       } finally {
         if (!cancelled) {
@@ -84,8 +89,10 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
       return;
     }
     try {
-      const response: AgentsResponse = await getAgentsList(accessToken, healthCheck);
-      setAgentsList(response.agents || []);
+      const live: AgentsResponse = await getAgentsList(accessToken, false);
+      setAgentsList(live.agents || []);
+      const healthy: AgentsResponse | null = healthCheck ? await getAgentsList(accessToken, true) : null;
+      setHealthyAgents(healthy ? healthy.agents || [] : null);
     } catch (error) {
       console.error("Error fetching agents:", error);
     }
@@ -166,6 +173,8 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
         </div>
       )}
 
+      {queuedProposals && !selectedAgentId && <AgentChangeQueue proposals={queuedProposals} agents={agentsList} />}
+
       {selectedAgentId ? (
         <AgentInfoView
           agentId={selectedAgentId}
@@ -175,7 +184,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
         />
       ) : (
         <AgentsTable
-          agents={agentsList}
+          agents={healthyAgents ?? agentsList ?? []}
           isLoading={isLoading}
           isAdmin={isAdmin}
           healthCheckEnabled={healthCheckEnabled}
@@ -221,4 +230,6 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
   );
 };
 
-export default AgentsPanel;
+export default function SessionAgentsPanel(props: AgentsPanelProps) {
+  return <AgentsPanel key={props.accessToken} {...props} />;
+}
