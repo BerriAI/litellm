@@ -69,6 +69,7 @@ from litellm.integrations.custom_logger_v2.call import CallFacts
 from litellm.integrations.custom_logger_v2.host import V2Outcome, get_dispatcher
 from litellm.integrations.custom_logger_v2.offpath import InProcessSink
 from litellm.integrations.custom_logger_v2.selection import RequestSelection, Selection
+from litellm.integrations.openmeter import OpenMeterLogger
 from litellm.integrations.opentelemetry import OpenTelemetry
 from litellm.integrations.otel.logger import OpenTelemetryV2
 from litellm.integrations.prompt_cache_alerts.detector import PromptCacheAlertLogger
@@ -881,6 +882,17 @@ def test_a_request_param_named_call_type_does_not_change_the_call_type_callbacks
     )
 
     assert logging_obj.model_call_details["call_type"] == "completion"
+
+
+@pytest.mark.parametrize(
+    "params", [{"optional_params": {"stream_guardrail_refused": True}}, {"stream_guardrail_refused": True}]
+)
+def test_request_parameters_cannot_mark_a_stream_as_guardrail_refused(
+    logging_obj: LitellmLogging, params: dict
+) -> None:
+    logging_obj.update_environment_variables(**{"litellm_params": {}, "optional_params": {}, **params})
+
+    assert "stream_guardrail_refused" not in logging_obj.model_call_details
 
 
 def test_get_masked_api_base(logging_obj):
@@ -9719,6 +9731,76 @@ def test_failure_handler_records_recovered_partial_spend(logging_obj):
     assert payload["prompt_tokens"] == 17
     assert payload["completion_tokens"] == 9
     assert payload["total_tokens"] == 26
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("no_log", "disable_no_log", "expected_events"),
+    [(False, False, 1), (True, False, 0), (True, True, 1)],
+)
+async def test_billed_stream_refusal_sends_one_event_to_the_configured_openmeter(
+    logging_obj: LitellmLogging,
+    monkeypatch: pytest.MonkeyPatch,
+    no_log: bool,
+    disable_no_log: bool,
+    expected_events: int,
+) -> None:
+    monkeypatch.setenv("OPENMETER_API_KEY", "test-key")
+    monkeypatch.setenv("OPENMETER_API_ENDPOINT", "https://meter.example")
+    monkeypatch.setattr(litellm, "global_disable_no_log_param", disable_no_log)
+    success_logger: Final = OpenMeterLogger()
+    failure_logger: Final = OpenMeterLogger()
+    monkeypatch.setattr(litellm_logging, "openMeterLogger", success_logger)
+    monkeypatch.setattr(litellm, "success_callback", ["openmeter"])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [failure_logger])
+    logging_obj.update_environment_variables(
+        litellm_params={"no-log": no_log, "metadata": {"user_api_key_user_id": "metered-user"}},
+        optional_params={},
+    )
+    logging_obj.model_call_details.update(
+        stream_guardrail_refused=True,
+        response_cost=0.002,
+        combined_usage_object=Usage(prompt_tokens=12, completion_tokens=5, total_tokens=17),
+    )
+    events: Final[list[object]] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        events.append(json.loads(request.content)["data"]["cost"])
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
+        success_logger.async_http_handler = AsyncHTTPHandler(client=client)
+        failure_logger.async_http_handler = AsyncHTTPHandler(client=client)
+        await logging_obj.async_failure_handler(Exception("output refused"), "output refused")
+        await GLOBAL_LOGGING_WORKER.flush()
+
+    assert events == [0.002] * expected_events
+    assert logging_obj.model_call_details["standard_logging_object"]["response_cost"] == 0.002
+
+
+def test_billed_stream_failure_callback_keys_distinguish_custom_instances_and_ordinary_registrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CustomMeter(OpenMeterLogger):
+        pass
+
+    monkeypatch.setenv("OPENMETER_API_KEY", "test-key")
+    builtin_meter: Final = OpenMeterLogger()
+    other_builtin_meter: Final = OpenMeterLogger()
+    custom_meter: Final = CustomMeter()
+    other_custom_meter: Final = CustomMeter()
+    ordinary_logger: Final = CustomLogger()
+
+    builtin_key: Final = Logging._billed_stream_failure_callback_key(builtin_meter, 0)
+    custom_key: Final = Logging._billed_stream_failure_callback_key(custom_meter, 2)
+    other_custom_key: Final = Logging._billed_stream_failure_callback_key(other_custom_meter, 4)
+    first_ordinary_key: Final = Logging._billed_stream_failure_callback_key(ordinary_logger, 5)
+    second_ordinary_key: Final = Logging._billed_stream_failure_callback_key(ordinary_logger, 6)
+
+    assert builtin_key == Logging._billed_stream_failure_callback_key(other_builtin_meter, 1)
+    assert custom_key == Logging._billed_stream_failure_callback_key(custom_meter, 3)
+    assert len({builtin_key, custom_key, other_custom_key, first_ordinary_key, second_ordinary_key}) == 5
 
 
 def test_failure_handler_zeroes_spend_without_recovered_usage(logging_obj):

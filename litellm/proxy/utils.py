@@ -170,6 +170,7 @@ from litellm.integrations.custom_guardrail import (
     MCP_SERVER_GUARDRAILS_KEY,
     CustomGuardrail,
     ModifyResponseException,
+    is_guardrail_intervention,
     merged_guardrail_entries,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
@@ -316,7 +317,10 @@ from litellm.proxy.db.token_auth import (
     mint_database_token,
     resolve_database_token_auth,
 )
-from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
+from litellm.proxy.guardrails.exception_utils import (
+    enrich_http_exception_with_guardrail_context,
+    is_guardrail_provider_error,
+)
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
     A2A_CALL_TYPES,
     UnifiedLLMGuardrails,
@@ -2169,6 +2173,7 @@ spend logs keep that failure although the route is not an LLM API route. A senti
 
 _PROXY_ONLY_LLM_API_ERRORS: Final = (HTTPException, ProxyException, GuardrailRaisedException)
 _STREAM_REFUSAL_ERRORS: Final = (*_PROXY_ONLY_LLM_API_ERRORS, BlockedPiiEntityError)
+_STREAM_GUARDRAIL_REFUSAL_ATTR: Final = "_litellm_stream_guardrail_refusal"
 _PROXY_ONLY_ERROR_LOGGED_FIELDS: Final = frozenset(
     {"model", "messages", "input", "prompt", "user", "stream", "litellm_call_id"}
 )
@@ -3949,6 +3954,7 @@ class ProxyLogging:
             if original_exception is not None and not _exception_changes_request_flow(original_exception):
                 if callback is not None:
                     enrich_http_exception_with_guardrail_context(original_exception, callback)
+                ProxyLogging._mark_stream_guardrail_refusal(original_exception)
                 raise original_exception
 
             step_results_serializable: Final = [
@@ -3969,7 +3975,10 @@ class ProxyLogging:
                     },
                 }
             }
-            raise HTTPException(status_code=400, detail=error_detail)
+            refusal: Final = HTTPException(status_code=400, detail=error_detail)
+            if blocking_step is not None and blocking_step.outcome != "error":
+                ProxyLogging._mark_stream_guardrail_refusal(refusal)
+            raise refusal
 
         if result.terminal_action == "modify_response":
             model: Final = data.get("model")
@@ -4455,7 +4464,30 @@ class ProxyLogging:
             if e is not upstream.failure:
                 enrich_http_exception_with_guardrail_context(e, callback)
                 _record_raising_guardrail(request_data, callback)
+                ProxyLogging._mark_stream_guardrail_refusal(e, known_guardrail=isinstance(callback, CustomGuardrail))
             raise
+
+    @staticmethod
+    def _mark_stream_guardrail_refusal(error: Exception, *, known_guardrail: bool = True) -> None:
+        if is_guardrail_provider_error(error):
+            return
+        if isinstance(error, GuardrailRaisedException) and not error.blocked_content:
+            return
+        policy_error: Final = isinstance(error, ProxyException) and error.openai_code == "content_policy_violation"
+        typed_refusal: Final = isinstance(error, (BlockedPiiEntityError, GuardrailRaisedException))
+        intervention: Final = known_guardrail and is_guardrail_intervention(error)
+        if policy_error or typed_refusal or intervention:
+            setattr(error, _STREAM_GUARDRAIL_REFUSAL_ATTR, True)
+
+    @staticmethod
+    def _record_messages_metering_eligibility(
+        request_data: Mapping[str, object], error: Exception, *, messages_route: bool
+    ) -> None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if messages_route and isinstance(logging_obj, Logging):
+            logging_obj.model_call_details["stream_guardrail_refused"] = (
+                getattr(error, _STREAM_GUARDRAIL_REFUSAL_ATTR, None) is True
+            )
 
     # Cache for callback-capability detection. Keyed on a signature of
     # litellm.callbacks (length + each item's id) so we recompute when the
@@ -5931,6 +5963,7 @@ class ProxyLogging:
                 await ProxyLogging._record_served_stream_output(request_data, served_chunks)
                 ProxyLogging.fire_deferred_stream_logging(request_data)
                 raise
+            ProxyLogging._record_messages_metering_eligibility(request_data, e, messages_route=read_tap is not None)
             await ProxyLogging._bill_refused_stream(
                 request_data,
                 served_chunks,

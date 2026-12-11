@@ -3,30 +3,25 @@
 
 import json
 import os
-from collections.abc import Mapping
-from typing import Final, Literal, Protocol
+from collections.abc import Coroutine, Mapping
+from typing import Final, Literal
 
 import httpx
 
-import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
+from litellm.integrations.additional_logging_utils import (
+    billed_stream_failure_total_cost,
+    billed_stream_failure_usage,
+    billing_event_usage,
+)
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes, require_get, subscript
+from litellm.litellm_core_utils.core_helpers import require_get, subscript
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
 )
-
-
-class _SupportsGet(Protocol):
-    def get(self, key: str, default: object = None, /) -> object: ...
-
-
-class _HasUsage(Protocol):
-    @property
-    def usage(self) -> object: ...
 
 
 def get_utc_datetime():
@@ -40,6 +35,8 @@ def get_utc_datetime():
 
 
 class LagoLogger(CustomLogger):
+    billed_stream_failure_delivery = "background"
+
     def __init__(self) -> None:
         super().__init__()
         self.validate_environment()
@@ -71,22 +68,14 @@ class LagoLogger(CustomLogger):
         if len(missing_keys) > 0:
             raise Exception(f"Missing keys={missing_keys} in environment.")
 
-    def _common_logic(self, kwargs: Mapping[str, object], response_obj: object) -> Mapping[str, object]:
+    def _common_logic(
+        self, kwargs: Mapping[str, object], response_obj: object, *, refusal_cost: float | None = None
+    ) -> Mapping[str, object]:
         require_get(response_obj).get("id", kwargs.get("litellm_call_id"))
         get_utc_datetime().isoformat()
-        cost: Final = kwargs.get("response_cost", None)
+        cost: Final = refusal_cost if refusal_cost is not None else kwargs.get("response_cost")
         model: Final = kwargs.get("model")
-        usage: Mapping[str, object] = {}
-
-        if (
-            isinstance(response_obj, litellm.ModelResponse) or isinstance(response_obj, litellm.EmbeddingResponse)
-        ) and has_attributes(response_obj, _HasUsage, "usage"):
-            response_usage: Final = require_attributes(response_obj.usage, _SupportsGet, "get")
-            usage = {
-                "prompt_tokens": response_usage.get("prompt_tokens", 0),
-                "completion_tokens": response_usage.get("completion_tokens", 0),
-                "total_tokens": response_usage.get("total_tokens"),
-            }
+        usage: Final = billing_event_usage(kwargs, response_obj)
 
         litellm_params: Final = require_get(kwargs.get("litellm_params", {}) or {})
         proxy_server_request: Final = require_get(litellm_params.get("proxy_server_request") or {})
@@ -169,7 +158,26 @@ class LagoLogger(CustomLogger):
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
-    ):
+    ) -> None:
+        await self._send_event(kwargs, response_obj)
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        event: Final = self.prepare_billed_stream_failure_event(kwargs)
+        if event is not None:
+            await event
+
+    def prepare_billed_stream_failure_event(self, kwargs: Mapping[str, object]) -> Coroutine[object, None, None] | None:
+        if billed_stream_failure_usage(kwargs) is None:
+            return None
+        event: Final = self._common_logic(kwargs, {}, refusal_cost=billed_stream_failure_total_cost(kwargs))
+        return self._post_event(json.dumps(event))
+
+    async def _send_event(self, kwargs: Mapping[str, object], response_obj: object) -> None:
+        await self._post_event(json.dumps(self._common_logic(kwargs, response_obj)))
+
+    async def _post_event(self, event: str) -> None:
         try:
             verbose_logger.debug("ENTERS LAGO CALLBACK")
             _url = os.getenv("LAGO_API_BASE")
@@ -183,7 +191,6 @@ class LagoLogger(CustomLogger):
 
             api_key: Final = os.getenv("LAGO_API_KEY")
 
-            _data: Final = self._common_logic(kwargs=kwargs, response_obj=response_obj)
             _headers: Final = {
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {api_key}",
@@ -195,7 +202,7 @@ class LagoLogger(CustomLogger):
         try:
             response = await self.async_http_handler.post(
                 url=_url,
-                data=json.dumps(_data),
+                data=event,
                 headers=_headers,
             )
 

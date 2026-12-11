@@ -43,6 +43,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.proxy.guardrails.exception_utils import guardrail_provider_http_error
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
     GenericGuardrailAPIInputs,
@@ -384,7 +385,7 @@ class XecGuardGuardrail(CustomGuardrail):
             if suppress_errors:
                 return None
             if self.block_on_error:
-                raise HTTPException(
+                raise guardrail_provider_http_error(
                     status_code=400,
                     detail={
                         "error": (f"XecGuard API unreachable (block_on_error=True): {exc}"),

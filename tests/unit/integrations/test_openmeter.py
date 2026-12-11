@@ -4,17 +4,19 @@ from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 import litellm
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.integrations.openmeter import OpenMeterLogger
 from litellm.litellm_core_utils.internal_call_metadata import BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
     BackgroundResponseSettlement,
 )
-from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
+from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN, Usage
 
 BACKGROUND_COST_POLL_KWARGS: Final[Mapping[str, object]] = {
     "call_type": "aget_responses",
@@ -54,6 +56,34 @@ class TestOpenMeterIntegration:
         os.environ.pop("OPENMETER_API_KEY", None)
         with pytest.raises(Exception, match=r"Missing keys.*OPENMETER_API_KEY"):
             OpenMeterLogger()
+
+    @pytest.mark.asyncio
+    async def test_billed_refusals_with_the_same_call_id_get_distinct_event_ids(self) -> None:
+        sent: Final[list[httpx.Request]] = []
+
+        def receive(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return httpx.Response(200)
+
+        kwargs: Final = {
+            "user": "",
+            "litellm_params": {"metadata": {"user_api_key_user_id": "metered-user"}},
+            "litellm_call_id": "repeated-call-id",
+            "stream_guardrail_refused": True,
+            "response_cost": 0.002,
+            "combined_usage_object": Usage(prompt_tokens=12, completion_tokens=5, total_tokens=17),
+        }
+        logger: Final = OpenMeterLogger()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
+            logger.async_http_handler = AsyncHTTPHandler(client=client)
+            await logger.async_log_failure_event(kwargs, None, None, None)
+            await logger.async_log_failure_event(kwargs, None, None, None)
+
+        events: Final = [json.loads(request.content) for request in sent]
+        event_ids: Final = [event["id"] for event in events]
+        assert len(event_ids) == len(set(event_ids)) == 2
+        assert kwargs["litellm_call_id"] not in event_ids
+        assert [event["subject"] for event in events] == ["metered-user", "metered-user"]
 
     @pytest.mark.parametrize(
         "cost_kwargs",
@@ -393,7 +423,6 @@ class TestOpenMeterIntegration:
         with pytest.raises(Exception, match="OpenMeter: user is required"):
             logger._common_logic(kwargs, response_obj)
 
-
     def test_common_logic_integer_token_user_id(self):
         """Test that integer token user_id is converted to string"""
         logger = OpenMeterLogger()
@@ -429,9 +458,7 @@ class TestOpenMeterIntegration:
             "model": "gpt-4",
             "response_cost": 0.002,
             "litellm_call_id": "test-call-id",
-            "litellm_params": {
-                "metadata": {"user_api_key_user_id": "real-tenant-id"}
-            },
+            "litellm_params": {"metadata": {"user_api_key_user_id": "real-tenant-id"}},
         }
 
         response_obj = {
@@ -474,9 +501,7 @@ class TestOpenMeterIntegration:
             "model": "gpt-4",
             "response_cost": 0.002,
             "litellm_call_id": "test-call-id",
-            "litellm_params": {
-                "metadata": {"user_api_key_user_id": "key-user"}
-            },
+            "litellm_params": {"metadata": {"user_api_key_user_id": "key-user"}},
         }
 
         response_obj = {
