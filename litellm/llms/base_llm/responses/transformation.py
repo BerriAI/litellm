@@ -119,6 +119,17 @@ class BaseResponsesAPIConfig(ABC):
         """
         return headers, None
 
+    def sign_stored_response_request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, object],  # mutable-ok: the HTTP handler sends this dict
+        litellm_params: GenericLiteLLMParams,
+        body: bytes = b"",
+    ) -> dict[str, object]:  # mutable-ok: the HTTP handler sends this dict
+        """Sign a retrieve, delete, cancel, or list-input-items request. ``url`` carries the final query string."""
+        return headers
+
     @abstractmethod
     def get_supported_openai_params(self, model: str) -> list[str]:
         pass
@@ -131,6 +142,9 @@ class BaseResponsesAPIConfig(ABC):
         return None
 
     def deployment_names_wrap_openai_models(self) -> bool:
+        return False
+
+    def starts_background_runs(self, model: str, api_base: str | None) -> bool:
         return False
 
     def unresolved_model_reasoning_field_values(self, model: str) -> ReasoningFieldValues | None:
@@ -149,7 +163,9 @@ class BaseResponsesAPIConfig(ABC):
         pass
 
     @abstractmethod
-    def validate_environment(self, headers: dict, model: str, litellm_params: GenericLiteLLMParams | None) -> dict:
+    def validate_environment(
+        self, headers: dict[str, object], model: str, litellm_params: GenericLiteLLMParams | None
+    ) -> dict[str, str]:
         return {}
 
     @abstractmethod

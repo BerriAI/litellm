@@ -1,12 +1,17 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
-use litellm_circuit_breaker::{Breaker, Config as BreakerConfig};
+use litellm_circuit_breaker::{Breaker, Config as BreakerConfig, Phase};
 use litellm_env::Lookup;
 use litellm_redis_client::{
     Credentials, CredentialsProvider, DEFAULT_TIMEOUT, Namespace, RedisClient, RedisConfig,
     RedisEvents, Target, Timeouts,
 };
 use litellm_redis_types::{Auth, HealthCheck, Resolution, StaticAuth};
+use tokio::runtime::Handle;
+use tracing::Instrument;
 
 use crate::{
     CredentialSource, Error, RefreshingCredentials,
@@ -25,11 +30,17 @@ pub struct HostServices {
 // litellm/constants.py REDIS_CLUSTER_HEALTH_CHECK_INTERVAL, the default _redis.py sets for cluster clients only
 const CLUSTER_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(25);
 
-/// A breaker whose transitions reach `events`, for every client that talks to one Redis.
-pub(crate) fn breaker(config: BreakerConfig, events: Option<Arc<dyn RedisEvents>>) -> Breaker {
+/// A breaker whose transitions are mirrored into `phase` and then reach `events`, for every client
+/// that talks to one Redis.
+pub(crate) fn breaker(
+    config: BreakerConfig,
+    events: Option<Arc<dyn RedisEvents>>,
+    phase: Arc<Mutex<Phase>>,
+) -> Breaker {
     Breaker::new(
         config,
         Box::new(move |transition| {
+            *phase.lock().unwrap_or_else(PoisonError::into_inner) = transition.to.phase();
             if let Some(events) = &events {
                 events.breaker(transition);
             }
@@ -46,7 +57,7 @@ pub fn connect(
     let credentials = credentials(resolved.auth, &host)?;
     let events = host.events;
     let health_check = health_check(&resolved.target, resolved.health_check);
-    Ok(RedisClient::new(RedisConfig {
+    let client = RedisClient::new(RedisConfig {
         target: resolved.target,
         credentials,
         namespace: resolved.namespace.map(Namespace::new).unwrap_or_default(),
@@ -58,7 +69,32 @@ pub fn connect(
         events,
         health_check,
         keepalive: resolved.keepalive,
-    })?)
+    })?;
+    read_server_version(&client);
+    Ok(client)
+}
+
+/// Asks the server for its version as the client is built, when `RedisCache.__init__` asks. Off a
+/// runtime nothing is asked, and the first command that needs the version asks for it.
+fn read_server_version(client: &RedisClient) {
+    let Ok(runtime) = Handle::try_current() else {
+        return;
+    };
+    let client = client.clone();
+    drop(litellm_call_scope::spawn_detached_on(
+        &runtime,
+        async move {
+            match client.server_version_at_startup().await {
+                Ok(Some(version)) => tracing::info!(%version, "redis server version read"),
+                Ok(None) => {}
+                Err(error) => tracing::debug!(
+                    %error,
+                    "redis server version not read at startup, the first command that needs it asks again"
+                ),
+            }
+        }
+        .in_current_span(),
+    ));
 }
 
 fn health_check(target: &Target, configured: HealthCheck) -> Option<Duration> {

@@ -356,17 +356,15 @@ async def _sign_in(
                 request_type="key",
                 actor=None,
                 key_writer=None,
-                **{
-                    "user_role": LitellmUserRoles.PROXY_ADMIN,
-                    "duration": LITELLM_UI_SESSION_DURATION,
-                    "key_max_budget": litellm.max_ui_session_budget,
-                    "models": [],
-                    "aliases": {},
-                    "config": {},
-                    "spend": 0,
-                    "user_id": key_user_id,
-                    "team_id": "litellm-dashboard",
-                },
+                user_role=LitellmUserRoles.PROXY_ADMIN,
+                duration=LITELLM_UI_SESSION_DURATION,
+                key_max_budget=litellm.max_ui_session_budget,
+                models=[],
+                aliases={},
+                config={},
+                spend=0,
+                user_id=key_user_id,
+                team_id="litellm-dashboard",
             )
         else:
             raise ProxyException(

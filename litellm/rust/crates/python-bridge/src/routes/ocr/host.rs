@@ -136,7 +136,7 @@ impl PythonBinding for OcrPythonHost {
     }
 
     fn map_error(&self, py: Python<'_>, error: Error) -> PyResult<PyErr> {
-        route_failure(py, error, |native| Ok(self.map_failure(py, native)))
+        route_failure(py, error, |rust| Ok(self.map_failure(py, rust)))
     }
 
     fn host_error(_: &PyErr) -> Error {

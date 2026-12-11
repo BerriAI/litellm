@@ -31,7 +31,7 @@ from litellm.proxy.middleware.billable_request_metrics_middleware import (
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     InFlightRequestsMiddleware,
 )
-from litellm.rust_bridge._native import billable_route_passthrough_prefixes
+from litellm.rust_bridge._rust import billable_route_passthrough_prefixes
 from litellm.types.proxy.gateway_requests import GatewayRequestCounts, GatewayRequestKey
 
 

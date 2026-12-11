@@ -1,10 +1,10 @@
 //! What the gateway serves from its config, held so a new config can replace it while serving.
 //!
 //! [`Served`] is everything built from one config that has to agree: the [`AppState`], the
-//! [`Admit`] built over it and the native app built from both. [`Live`] holds the current one and
+//! [`Admit`] built over it and the Rust app built from both. [`Live`] holds the current one and
 //! replaces it whole, so a request is never admitted by one config and answered by another. Each
-//! admitted request carries the [`Served`] that admitted it into the native app, which answers it
-//! from that one even when a swap lands in between, and a request already in the native app keeps
+//! admitted request carries the [`Served`] that admitted it into the Rust app, which answers it
+//! from that one even when a swap lands in between, and a request already in the Rust app keeps
 //! the app it started in.
 
 use std::{convert::Infallible, sync::Arc};
@@ -15,23 +15,23 @@ use tower::{Service, ServiceExt, util::BoxCloneSyncService};
 
 use crate::{Admit, AppState, Refused};
 
-type Native = BoxCloneSyncService<Request, Response, Infallible>;
+type Rust = BoxCloneSyncService<Request, Response, Infallible>;
 
-/// Everything built from one config: the state, which requests the native app answers, and the
-/// native app itself. `admit` is `None` when the native app answers nothing, as in front of Python
+/// Everything built from one config: the state, which requests the Rust app answers, and the
+/// Rust app itself. `admit` is `None` when the Rust app answers nothing, as in front of Python
 /// when the config Python runs with cannot be loaded.
 pub struct Served {
     pub state: AppState,
     pub admit: Option<Arc<Admit>>,
-    native: Native,
+    rust: Rust,
 }
 
-/// The [`Served`] that admitted a request, which the native app answers it from.
+/// The [`Served`] that admitted a request, which the Rust app answers it from.
 #[derive(Clone)]
 struct AdmittedBy(Arc<Served>);
 
 impl Served {
-    pub fn new<S>(state: AppState, admit: Option<Arc<Admit>>, native: S) -> Self
+    pub fn new<S>(state: AppState, admit: Option<Arc<Admit>>, rust: S) -> Self
     where
         S: Service<Request, Response = Response, Error = Infallible>
             + Clone
@@ -43,7 +43,7 @@ impl Served {
         Self {
             state,
             admit,
-            native: BoxCloneSyncService::new(native),
+            rust: BoxCloneSyncService::new(rust),
         }
     }
 
@@ -98,18 +98,18 @@ impl Live {
     }
 
     /// Puts `request` to the current [`Admit`]. An admitted request carries what admitted it, so
-    /// the native app answers it from the same config. A refused one comes back as the client
+    /// the Rust app answers it from the same config. A refused one comes back as the client
     /// sent it, with why.
-    pub async fn admitted(
+    pub async fn admit(
         self: Arc<Self>,
         request: Request,
     ) -> Result<Request, (Box<Request>, Refused)> {
         self.current().admit(request).await
     }
 
-    /// The native app of whatever admitted each request, or of the current [`Served`] for a
-    /// request [`Live::admitted`] did not admit.
-    pub fn native(
+    /// The Rust app of whatever admitted each request, or of the current [`Served`] for a
+    /// request [`Live::admit`] did not admit.
+    pub fn rust(
         self: Arc<Self>,
     ) -> impl Service<Request, Response = Response, Error = Infallible, Future: Send + 'static>
     + Clone
@@ -121,7 +121,7 @@ impl Live {
                 .extensions_mut()
                 .remove::<AdmittedBy>()
                 .map_or_else(|| self.current(), |AdmittedBy(served)| served);
-            served.native.clone().oneshot(request)
+            served.rust.clone().oneshot(request)
         })
     }
 }
@@ -138,8 +138,8 @@ mod tests {
 
     use super::*;
 
-    /// A native app that answers every request with its own `name`, once `release` has a permit.
-    fn answering(
+    /// A Rust app that answers every request with its own `name`, once `release` has a permit.
+    fn serving(
         name: &'static str,
         release: Arc<Semaphore>,
     ) -> impl Service<Request, Response = Response, Error = Infallible, Future: Send + 'static>
@@ -166,7 +166,7 @@ mod tests {
         Arc::new(Semaphore::new(1))
     }
 
-    /// What `name`'s config serves: it deploys only `model`, and its native app answers with
+    /// What `name`'s config serves: it deploys only `model`, and its Rust app answers with
     /// `name` once `release` lets it.
     async fn served(name: &'static str, model: &str, release: &Arc<Semaphore>) -> Served {
         let config = Config::from_yaml(&format!(
@@ -180,14 +180,10 @@ mod tests {
             &config,
             vec![(model.to_owned(), Ok(LlmProviders::Anthropic))],
         );
-        Served::new(
-            state,
-            Some(Arc::new(admit)),
-            answering(name, release.clone()),
-        )
+        Served::new(state, Some(Arc::new(admit)), serving(name, release.clone()))
     }
 
-    fn asking_for(model: &str) -> Request {
+    fn request_for(model: &str) -> Request {
         Request::post("/v1/messages")
             .header("authorization", "Bearer gateway-key")
             .body(Body::from(format!(
@@ -196,7 +192,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn answered_by(response: Response) -> String {
+    async fn served_by(response: Response) -> String {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -211,16 +207,16 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn a_request_admitted_before_a_swap_is_answered_by_the_native_app_that_admitted_it(
+    async fn a_request_admitted_before_a_swap_is_answered_by_the_rust_app_that_admitted_it(
         released: Arc<Semaphore>,
     ) {
         let live = Arc::new(Live::new(served("before", "claude", &released).await));
-        let admitted = live.clone().admitted(asking_for("claude")).await.unwrap();
+        let admitted = live.clone().admit(request_for("claude")).await.unwrap();
 
         swapped_to(&live, served("after", "sonnet", &released).await).await;
-        let response = live.clone().native().oneshot(admitted).await.unwrap();
+        let response = live.clone().rust().oneshot(admitted).await.unwrap();
 
-        assert_eq!(answered_by(response).await, "before");
+        assert_eq!(served_by(response).await, "before");
     }
 
     #[rstest]
@@ -235,44 +231,44 @@ mod tests {
         let live = Arc::new(Live::new(served("before", "claude", &released).await));
 
         swapped_to(&live, served("after", "sonnet", &released).await).await;
-        let admitted = live.clone().admitted(asking_for(model)).await;
+        let admitted = live.clone().admit(request_for(model)).await;
 
         assert_eq!(admitted.as_ref().err().map(|(_, why)| *why), refused);
     }
 
     #[rstest]
     #[tokio::test]
-    async fn a_request_admitted_after_a_swap_is_answered_by_the_new_native_app(
+    async fn a_request_admitted_after_a_swap_is_answered_by_the_new_rust_app(
         released: Arc<Semaphore>,
     ) {
         let live = Arc::new(Live::new(served("before", "claude", &released).await));
         swapped_to(&live, served("after", "sonnet", &released).await).await;
 
-        let admitted = live.clone().admitted(asking_for("sonnet")).await.unwrap();
-        let response = live.clone().native().oneshot(admitted).await.unwrap();
+        let admitted = live.clone().admit(request_for("sonnet")).await.unwrap();
+        let response = live.clone().rust().oneshot(admitted).await.unwrap();
 
-        assert_eq!(answered_by(response).await, "after");
+        assert_eq!(served_by(response).await, "after");
     }
 
     #[rstest]
     #[tokio::test]
-    async fn a_request_in_flight_during_a_swap_finishes_on_the_native_app_it_started_in(
+    async fn a_request_in_flight_during_a_swap_finishes_on_the_rust_app_it_started_in(
         held: Arc<Semaphore>,
         released: Arc<Semaphore>,
     ) {
         let live = Arc::new(Live::new(served("before", "claude", &held).await));
-        let admitted = live.clone().admitted(asking_for("claude")).await.unwrap();
-        let in_flight = tokio::spawn(live.clone().native().oneshot(admitted));
+        let admitted = live.clone().admit(request_for("claude")).await.unwrap();
+        let in_flight = tokio::spawn(live.clone().rust().oneshot(admitted));
         tokio::time::sleep(Duration::from_millis(10)).await;
 
         swapped_to(&live, served("after", "claude", &released).await).await;
-        let after = live.clone().admitted(asking_for("claude")).await.unwrap();
-        let after = live.clone().native().oneshot(after).await.unwrap();
+        let after = live.clone().admit(request_for("claude")).await.unwrap();
+        let after = live.clone().rust().oneshot(after).await.unwrap();
         held.add_permits(1);
         let before = in_flight.await.unwrap().unwrap();
 
         assert_eq!(
-            (answered_by(before).await, answered_by(after).await),
+            (served_by(before).await, served_by(after).await),
             ("before".to_owned(), "after".to_owned())
         );
     }
@@ -287,27 +283,27 @@ mod tests {
         let failed = live
             .swap(|_| async { Err::<Served, _>("unbuildable") })
             .await;
-        let admitted = live.clone().admitted(asking_for("claude")).await.unwrap();
-        let response = live.clone().native().oneshot(admitted).await.unwrap();
+        let admitted = live.clone().admit(request_for("claude")).await.unwrap();
+        let response = live.clone().rust().oneshot(admitted).await.unwrap();
 
         assert_eq!(
-            (failed.err(), answered_by(response).await.as_str()),
+            (failed.err(), served_by(response).await.as_str()),
             (Some("unbuildable"), "before")
         );
     }
 
-    /// The name of what `served`'s native app answers with.
+    /// The name of what `served`'s Rust app answers with.
     async fn name_of(served: &Served) -> String {
         let response = served
-            .native
+            .rust
             .clone()
-            .oneshot(asking_for("claude"))
+            .oneshot(request_for("claude"))
             .await
             .unwrap();
-        answered_by(response).await
+        served_by(response).await
     }
 
-    /// A swap built from the current [`Served`], whose native app answers with the name of the
+    /// A swap built from the current [`Served`], whose Rust app answers with the name of the
     /// one it replaced and one more `+`, the first name in `names` that is.
     async fn one_more(live: &Live, names: &'static [&'static str]) {
         live.swap(|current| async move {

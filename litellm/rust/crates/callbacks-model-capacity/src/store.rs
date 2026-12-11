@@ -84,7 +84,7 @@ fn backfill(ttl: &Value) -> Result<Option<Duration>, CapacityError> {
     }
 }
 
-fn counted(text: &str) -> Result<Local, CapacityError> {
+fn parse_count(text: &str) -> Result<Local, CapacityError> {
     let number = number::float(text).ok_or_else(|| {
         CapacityError::Store(format!(
             "could not convert string to float: {}",
@@ -183,6 +183,10 @@ fn operation(operation: &ReservationOp) -> Op {
     }
 }
 
+fn queued(operation: &ReservationOp) -> bool {
+    !matches!(operation, ReservationOp::Guarded { backend, .. } if backend == "local")
+}
+
 fn guarded_failure(counter: &StoreCounter) -> String {
     let kind: &'static str = counter.kind.into();
     format!(
@@ -198,7 +202,7 @@ impl StoreLimiter {
         Self { engine, relabel }
     }
 
-    async fn batched(&self, operations: &[Op], request: &RequestRedis) {
+    async fn apply_batched(&self, operations: &[Op], request: &RequestRedis) {
         let store = self.engine.store();
         let plain: Vec<StoreIncrement> = operations
             .iter()
@@ -236,7 +240,11 @@ impl StoreLimiter {
         }
     }
 
-    async fn labelled<F: Future>(&self, call_type: &'static str, operation: F) -> F::Output {
+    async fn run_with_call_tag<F: Future>(
+        &self,
+        call_type: &'static str,
+        operation: F,
+    ) -> F::Output {
         match (self.relabel.as_ref(), current_tag()) {
             (Some(relabel), Some(tag)) => tagged(relabel(&tag, call_type), operation).await,
             _ => operation.await,
@@ -259,13 +267,13 @@ impl StoreLimiter {
                 CapacityError::Store("the rate limiter has no Redis to run its scripts on".into())
             })?;
         let reply = self
-            .labelled("batch_counter_read_script", pending)
+            .run_with_call_tag("batch_counter_read_script", pending)
             .await
             .map_err(store_error)?;
         let Some(count) = reply.get(1).cloned().flatten() else {
             return Ok(None);
         };
-        let value = counted(&count)?;
+        let value = parse_count(&count)?;
         if store.get_local(&entry).map_err(store_error)?.is_none() {
             store
                 .set_local(&entry, value.clone(), backfill(backfill_ttl)?)
@@ -340,14 +348,23 @@ impl CounterStore for StoreLimiter {
         &'a self,
         operations: &'a [ReservationOp],
         redis: Option<&'a RequestRedis>,
-    ) -> SeamFuture<'a, ()> {
+    ) -> SeamFuture<'a, Vec<ReservationOp>> {
         Box::pin(async move {
-            let operations: Vec<Op> = operations.iter().map(operation).collect();
+            let converted: Vec<Op> = operations.iter().map(operation).collect();
             match redis.filter(|_| self.engine.has_redis()) {
-                Some(request) => self.batched(&operations, request).await,
-                None => self.engine.reservation_aware(&operations).await,
+                Some(request) => {
+                    self.apply_batched(&converted, request).await;
+                    Ok(operations
+                        .iter()
+                        .filter(|operation| queued(operation))
+                        .cloned()
+                        .collect())
+                }
+                None => {
+                    self.engine.reservation_aware(&converted).await;
+                    Ok(Vec::new())
+                }
             }
-            Ok(())
         })
     }
 }

@@ -19,7 +19,11 @@ from litellm.anthropic_interface.exceptions import (
 from litellm.proxy._types import ProxyException
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.common_utils.error_body_call_id import error_body_call_id
-from litellm.proxy.common_utils.openai_error_payload import LITELLM_CALL_ID_HEADER, openai_error_type_for_status
+from litellm.proxy.common_utils.openai_error_payload import (
+    LITELLM_CALL_ID_HEADER,
+    openai_error_type_for_status,
+    sendable_headers,
+)
 
 ANTHROPIC_MESSAGES_ROUTES: Final[frozenset[str]] = frozenset(
     {
@@ -152,7 +156,7 @@ def _anthropic_json_response(
     status_code: Final = anthropic_error_status_code(exc)
     _close_dangling_otel_server_span(request, status_code, exc=exc)
     content: Final = build_content(exc, status_code, request.headers.get("x-request-id"), general_settings_view())
-    return JSONResponse(status_code=status_code, content=content, headers=exc.headers)
+    return JSONResponse(status_code=status_code, content=content, headers=sendable_headers(exc.headers))
 
 
 def anthropic_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:

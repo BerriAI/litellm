@@ -1,18 +1,17 @@
-//! The names main's `get_model_info` tries for a model and a known provider: `get_potential_model_names` and
+//! The names Python's `get_model_info` tries for a model and a known provider: `get_potential_model_names` and
 //! `_strip_model_name` in `litellm/utils.py`
 
-use litellm_auth_aws::is_bedrock_region;
-
-use super::Candidates;
-use super::bedrock::{
-    bedrock_base_model, bedrock_model_name_from_arn, split_bedrock_region_path,
+use litellm_llms_types::providers::bedrock::{
+    bedrock_base_model, bedrock_model_name_from_arn, is_bedrock_region, split_bedrock_region_path,
     strip_bedrock_routing_prefix,
 };
+
+use super::Candidates;
 
 const MANTLE: &str = "bedrock_mantle";
 
 impl Candidates {
-    /// Main's seven names for `model` called through `provider`, for a provider with no model cost key of its own
+    /// Python's seven names for `model` called through `provider`, for a provider with no model cost key of its own
     pub fn potential(model: &str, provider: &str) -> Self {
         let prefix = format!("{provider}/");
         let (split_model, combined_model_name, stripped_model_name, provider_prefixed_model_name) =
@@ -30,6 +29,12 @@ impl Candidates {
                     format!("{provider}/{model}"),
                 ),
             };
+        let bedrock_arn = match provider {
+            "bedrock" | "bedrock_converse" => {
+                Some(split_model).filter(|split| split.starts_with("arn:"))
+            }
+            _ => None,
+        };
         let split_model = match provider {
             "bedrock" | "bedrock_converse" => {
                 let region_free = split_bedrock_region_path(split_model).1;
@@ -55,7 +60,7 @@ impl Candidates {
         let region_free_combined_model_name = if is_mantle {
             format!("{MANTLE}/{region_free_split}")
         } else {
-            combined_model_name.clone()
+            bedrock_arn.map_or_else(|| combined_model_name.clone(), str::to_owned)
         };
         Self {
             combined_model_name: Some(combined_model_name),
@@ -84,7 +89,7 @@ impl Candidates {
     }
 }
 
-/// Port of main's `_strip_model_name`
+/// Port of Python's `_strip_model_name`
 pub(crate) fn strip_model_name(model: &str, provider: &str) -> String {
     match provider {
         "bedrock" | "bedrock_converse" => bedrock_base_model(model).to_owned(),
@@ -190,6 +195,22 @@ mod tests {
         &["bedrock/invoke/us.anthropic.claude-opus-5-5", "invoke/us.anthropic.claude-opus-5-5",
           "bedrock/invoke/us.anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5-5",
           "bedrock/anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5", "bedrock/invoke/us.anthropic.claude-opus-5-5"],
+    )]
+    #[case::bedrock_application_profile_arn(
+        "bedrock/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+        "bedrock",
+        &["bedrock/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+          "bedrock/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+          "arn:aws:bedrock:us-east-1:1:application-inference-profile/x", "x", "bedrock/x", "x",
+          "bedrock/bedrock/arn:aws:bedrock:us-east-1:1:application-inference-profile/x"],
+    )]
+    #[case::bedrock_routed_application_profile_arn(
+        "converse/us-east-1/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+        "bedrock",
+        &["bedrock/converse/us-east-1/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+          "converse/us-east-1/arn:aws:bedrock:us-east-1:1:application-inference-profile/x",
+          "bedrock/converse/us-east-1/arn:aws:bedrock:us-east-1:1:application-inference-profile/x", "x",
+          "bedrock/x", "x", "bedrock/converse/us-east-1/arn:aws:bedrock:us-east-1:1:application-inference-profile/x"],
     )]
     #[case::mantle_region(
         "us-gov-west-1/anthropic.claude-opus-5-5",

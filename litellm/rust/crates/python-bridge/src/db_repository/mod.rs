@@ -1,4 +1,4 @@
-//! Python handles on the Rust repositories. Each wraps one repository built over a `NativeDatabase`'s pools and
+//! Python handles on the Rust repositories. Each wraps one repository built over a `RustDatabase`'s pools and
 //! hands its answers to Python as plain values or JSON text for `model_validate_json`.
 
 mod access_group;

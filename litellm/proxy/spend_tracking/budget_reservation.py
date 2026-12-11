@@ -23,6 +23,7 @@ from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
     is_annual_budget_duration,
@@ -45,6 +46,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import get_model_from_request
+from litellm.proxy.auth.budget_refusal_alert import alert_budget_refusal
 from litellm.proxy.auth.budget_throttle import should_throttle_budget_exceeded
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.timezone_utils import (
@@ -93,7 +95,7 @@ from litellm.redis.stores.spend_counters.types import customer_window_counter
 from litellm.responses.main import will_bridge_to_chat_completions
 from litellm.router import Router
 from litellm.router_api import RoutingContext
-from litellm.rust_bridge._native import BOUND_DEFAULT_MAX_OUTPUT_TOKENS
+from litellm.rust_bridge._rust import BOUND_DEFAULT_MAX_OUTPUT_TOKENS
 from litellm.types.proxy.auth.customer_hierarchy import (
     AppDurationLimit,
     CustomerScopeKey,
@@ -289,8 +291,12 @@ async def reserve_budget_for_request(
     model: Final = get_model_from_request(request_body, route, llm_router=llm_router, path_params=path_params)
     if model is None:
         return None
-    if isinstance(model, str) and await _forwards_subscription_oauth(
-        request, model, route, llm_router, valid_token, _WINDOW_OBJECT.validate_python(request_body)
+    if (
+        not litellm.price_subscriptions_at_api_rates
+        and isinstance(model, str)
+        and await _forwards_subscription_oauth(
+            request, model, route, llm_router, valid_token, _WINDOW_OBJECT.validate_python(request_body)
+        )
     ):
         return None
 
@@ -341,6 +347,7 @@ async def reserve_budget_for_request(
             hold.input_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
         ),
         fail_closed_budget_enforcement=fail_closed_budget_enforcement,
+        proxy_logging_obj=proxy_logging_obj,
     )
 
 
@@ -424,10 +431,12 @@ async def _forwards_subscription_oauth(
 ) -> bool:
     if request is None or not request.scope.get("headers"):
         return False
+    if route.startswith("/antigravity/code-assist/v1internal:"):
+        return True
     from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
     from litellm.proxy.litellm_pre_call_utils import (
         caller_alias_target,
-        forwarded_anthropic_oauth_token,
+        forwarded_request_anthropic_oauth_token,
         pre_call_served_model,
     )
 
@@ -475,10 +484,11 @@ async def _forwards_subscription_oauth(
             for field in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
         ):
             return False
-    if forwarded_anthropic_oauth_token(request.headers) is None:
+    general_settings: Final = general_settings_view()
+    if await forwarded_request_anthropic_oauth_token(request, general_settings) is None:
         return False
     prepared_model: Final = resolve_inference_model(
-        caller_alias_target(model, valid_token, llm_router), general_settings_view(), user_model_view()
+        caller_alias_target(model, valid_token, llm_router), general_settings, user_model_view()
     )
     if not isinstance(prepared_model, str):
         return False
@@ -488,12 +498,29 @@ async def _forwards_subscription_oauth(
         hierarchical_settings.get("model_group_alias") if hierarchical_settings is not None else None,
     )
     if llm_router is not None:
+        deployments: Final = llm_router.registry().deployments(
+            served_model, source="routable", request={"metadata": {"user_api_key_team_id": valid_token.team_id}}
+        )
+        if not deployments or any(_uses_operator_oauth(deployment["litellm_params"]) for deployment in deployments):
+            return False
         upstreams: Final = llm_router.registry().resolve(served_model, kind="upstreams", team_id=valid_token.team_id)
         return bool(upstreams) and all(provider == "anthropic" for _, provider in upstreams)
     try:
         return litellm.get_llm_provider(model=served_model)[1] == "anthropic"
     except litellm.BadRequestError:
         return False
+
+
+def _uses_operator_oauth(params: Mapping[str, object]) -> bool:
+    if "oauth_client_credentials" in params:
+        return params["oauth_client_credentials"] is True
+    credential_name: Final = params.get("litellm_credential_name")
+    credential: Final = (
+        CredentialAccessor.find_credential(credential_name)
+        if isinstance(credential_name, str) and credential_name
+        else None
+    )
+    return credential is not None and credential.credential_values.get("oauth_client_credentials") is True
 
 
 async def _native_budget_plan(
@@ -503,6 +530,7 @@ async def _native_budget_plan(
     input_token_counts: Mapping[str, int | None],
     input_cost: float | None,
     fail_closed_budget_enforcement: bool,
+    proxy_logging_obj: ProxyLogging,
 ) -> dict[str, object] | None:  # mutable-ok: settlement stamps finalized on the reservation it returns
     with _counters_batch_scope(frozenset(counter.counter_key for counter in counters)):
         reservable: Final = await _initialize_reservation_counters(
@@ -537,6 +565,12 @@ async def _native_budget_plan(
         },
         valid_token,
         {counter.counter_key: counter.reset_at.isoformat() for counter in reservable if counter.reset_at is not None},
+        on_refusal=partial(
+            alert_budget_refusal,
+            counters=reservable,
+            valid_token=valid_token,
+            proxy_logging_obj=proxy_logging_obj,
+        ),
     )
 
 
@@ -972,15 +1006,23 @@ async def _get_team_member_budget_counter(
         team_member_budget = team_membership.effective_budget_with_rollover(now=now)
     else:
         default_budget_id: Final = (team_object.metadata or {}).get("team_member_budget_id")
-        if isinstance(default_budget_id, str):
-            default_budget: Final = _CACHED_VALUE.validate_python(
-                await user_api_key_cache.async_get_cache(key=AuthObject.team_member_default_budget(default_budget_id))
-            )
-            default_cap: Final = _to_float(_get_value(default_budget, "max_budget"))
-            if default_cap is not None and default_cap > 0:
-                team_member_budget = default_cap + (
-                    member_budget_row.active_temp_budget_increase(now=now) if member_budget_row is not None else 0.0
+        default_cap: Final = (
+            _to_float(
+                _get_value(
+                    _CACHED_VALUE.validate_python(
+                        await user_api_key_cache.async_get_cache(
+                            key=AuthObject.team_member_default_budget(default_budget_id)
+                        )
+                    ),
+                    "max_budget",
                 )
+            )
+            if isinstance(default_budget_id, str)
+            else None
+        )
+        team_member_budget = (default_cap if default_cap is not None and default_cap > 0 else 0.0) + (
+            member_budget_row.active_temp_budget_increase(now=now) if member_budget_row is not None else 0.0
+        )
 
     if team_member_budget is None or team_member_budget <= 0:
         return None

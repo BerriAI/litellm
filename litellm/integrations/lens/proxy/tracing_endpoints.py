@@ -15,6 +15,7 @@ from functools import partial
 from http.client import responses
 from types import MappingProxyType
 from typing import Annotated, Final, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import ConfigDict
@@ -51,6 +52,7 @@ from litellm.integrations.lens.generated.types import (
     TraceScope,
 )
 from litellm.integrations.lens.otlp_http import encode_otlp_response
+from litellm.integrations.lens.policy import lens_export_allowed, lens_policy_for_auth
 from litellm.integrations.lens.proxy.buffering import FORWARD_BUFFER_BUDGET, BodyReservation, request_body
 from litellm.integrations.lens.proxy.tracing_runtime import provide_receiver, require_receiver
 from litellm.integrations.lens.storage import LensTraceStorage
@@ -138,11 +140,16 @@ async def _forward_to_lens(
     content_type: Final = request.headers.get("content-type")
     if tracing is None:
         return _otlp_error(content_type, 501, "Agent tracing is not enabled on this gateway.")
+    if not await lens_export_allowed(lens_policy_for_auth(auth)):
+        empty_body, media_type = encode_otlp_response(content_type)
+        return Response(content=empty_body, media_type=media_type)
     owner: Final = {
         "x-litellm-api-key-hash": LiteLLMProxyRequestSetup.get_logged_api_key(auth),
         "x-litellm-team-id": auth.team_id,
         "x-litellm-org-id": auth.org_id,
         "x-litellm-user-id": auth.user_id,
+        "x-litellm-key-alias": quote(auth.key_alias, safe="") if auth.key_alias else None,
+        "x-litellm-user-email": quote(auth.user_email, safe="") if auth.user_email else None,
         "content-type": content_type or "application/x-protobuf",
         "content-encoding": request.headers.get("content-encoding"),
     }

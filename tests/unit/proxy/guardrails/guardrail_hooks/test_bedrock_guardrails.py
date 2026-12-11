@@ -26,6 +26,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.exceptions import ModifyResponseException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.constants import BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS
@@ -8364,6 +8365,61 @@ async def test_latest_message_only_still_blocks_a_flagged_responses_reasoning_te
         await OpenAIResponsesHandler().process_output_response(response, guardrail, request_data={})
 
 
+@pytest.mark.asyncio
+async def test_latest_message_only_masks_a_chat_message_that_carries_a_speech_style() -> None:
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        content: Final = json.loads(request.content)["content"]
+        return httpx.Response(
+            200,
+            json={
+                "action": "GUARDRAIL_INTERVENED",
+                "outputs": [{"text": item["text"]["text"].replace("jane@example.com", "{EMAIL}")} for item in content],
+                "assessments": [
+                    {
+                        "sensitiveInformationPolicy": {
+                            "piiEntities": [{"type": "EMAIL", "match": "jane@example.com", "action": "ANONYMIZED"}]
+                        }
+                    }
+                ],
+            },
+        )
+
+    guardrail: Final = BedrockGuardrail(
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        experimental_use_latest_role_message_only=True,
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock)),
+    )
+    first_turn: Final = {"type": "text", "text": "Say hello", "speech_metadata": {"style": "cheerful"}}
+    data: Final = {
+        "model": "gemini-tts",
+        "messages": [
+            {"role": "user", "content": [dict(first_turn)]},
+            {"role": "assistant", "content": "Hello"},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Read out jane@example.com",
+                        "speech_metadata": {"style": "Whisper to jane@example.com"},
+                    }
+                ],
+            },
+        ],
+    }
+
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail_to_apply=guardrail)
+
+    assert result["messages"][2]["content"] == [
+        {"type": "text", "text": "Read out {EMAIL}", "speech_metadata": {"style": "Whisper to {EMAIL}"}}
+    ]
+    assert result["messages"][0]["content"] == [first_turn]
+
+
 
 _SCAN_SYSTEM: Final = "You are a coding agent. Answer from the files you read."
 _SCAN_ASK: Final = "Summarise the build notes."
@@ -8713,6 +8769,16 @@ async def test_during_call_masks_the_request_messages_with_their_own_outputs_not
 @pytest.mark.asyncio
 async def test_during_call_still_scans_the_messages_of_a_request_the_translation_cannot_read() -> None:
     recorder: Final = _ApplyGuardrailRecorder()
+    data: Final = {**_anthropic_request(()), "tool_choice": "auto"}
+
+    await _moderate(_during_call_guardrail(recorder), CallTypes.anthropic_messages.value, data)
+
+    assert recorder.scans == ((_SCAN_ASK,),)
+
+
+@pytest.mark.asyncio
+async def test_during_call_scans_the_system_prompt_of_a_request_with_a_message_without_a_role() -> None:
+    recorder: Final = _ApplyGuardrailRecorder()
     data: Final = {
         **_anthropic_request(()),
         "messages": [{"role": "user", "content": _SCAN_ASK}, {"content": "a message with no role"}],
@@ -8720,7 +8786,7 @@ async def test_during_call_still_scans_the_messages_of_a_request_the_translation
 
     await _moderate(_during_call_guardrail(recorder), CallTypes.anthropic_messages.value, data)
 
-    assert recorder.scans == ((_SCAN_ASK, "a message with no role"),)
+    assert recorder.scans == ((_SCAN_ASK, "a message with no role", _SCAN_SYSTEM),)
 
 
 @pytest.mark.asyncio

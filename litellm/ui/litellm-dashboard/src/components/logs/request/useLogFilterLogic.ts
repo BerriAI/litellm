@@ -1,6 +1,7 @@
 import moment from "moment";
+import { useEffect } from "react";
 import type { ParseKeys } from "i18next";
-import { keepPreviousData, useQuery, type UseQueryOptions } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient, type UseQueryOptions } from "@tanstack/react-query";
 import type { ColumnFiltersState, PaginationState, SortingState } from "@tanstack/react-table";
 import { uiSpendLogsCall } from "../../networking";
 import { Team } from "../../key_team_helpers/key_list";
@@ -194,7 +195,7 @@ export function useLogFilterLogic({
       excludeInternalHealthChecks,
       sessionCursor,
     ],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!accessToken || !token || !userRole || !userID) {
         return {
           data: [],
@@ -205,7 +206,7 @@ export function useLogFilterLogic({
         };
       }
 
-      return await uiSpendLogsCall(getRequestOptions());
+      return await uiSpendLogsCall({ ...getRequestOptions(), signal });
     },
     enabled: !!accessToken && !!token && !!userRole && !!userID && activeTab === "request logs",
     refetchInterval: getLiveTailRefetchInterval(isLiveTail, pagination.pageIndex),
@@ -214,6 +215,11 @@ export function useLogFilterLogic({
   };
 
   const logsQuery = useQuery(logsQueryOptions);
+
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    if (activeTab !== "request logs") void queryClient.cancelQueries({ queryKey: ["logs", "table"] });
+  }, [activeTab, queryClient]);
 
   const filteredLogs: PaginatedResponse = logsQuery.data ?? {
     data: [],

@@ -1,10 +1,14 @@
-//! Python truthiness: `bool(value)` and the `a or b` operator over [`Value`].
+//! Python truthiness: `bool(value)` and the `a or b` operator.
+//!
+//! [`truthy`] reads a [`Value`], and [`json_truthy`] reads a `serde_json::Value` as
+//! `json.loads` would have returned it. Both give the same answer for the same data.
 
 use num_bigint::Sign;
 
 use crate::Value;
 
-/// `bool(value)` for plain data: `None`, `False`, zero, and empty containers are false.
+/// `bool(value)` for a [`Value`]: `None`, `False`, zero, and empty strings and containers are
+/// false.
 pub fn truthy(value: &Value) -> bool {
     match value {
         Value::None => false,
@@ -19,8 +23,8 @@ pub fn truthy(value: &Value) -> bool {
     }
 }
 
-/// `bool(json.loads(text))`: [`truthy`] of what [`crate::json::from_json`] returns, read
-/// straight off the `serde_json` value.
+/// `bool(value)` for a `serde_json::Value`: [`truthy`] of what [`crate::json::from_json`]
+/// returns, read straight off the `serde_json` value.
 pub fn json_truthy(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Null => false,

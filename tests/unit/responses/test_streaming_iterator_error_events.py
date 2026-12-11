@@ -361,6 +361,7 @@ def test_maybe_raise_for_response_failed_event_wraps_content_policy_violation():
         ("server_error", "internal_error", litellm.InternalServerError),
         ("invalid_request_error", "invalid_prompt", litellm.BadRequestError),
         ("invalid_request_error", "model_not_found", litellm.NotFoundError),
+        ("invalid_request_error", "invalid_api_key", litellm.AuthenticationError),
         ("server_error", "vector_store_timeout", litellm.Timeout),
     ],
 )

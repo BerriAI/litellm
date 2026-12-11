@@ -1,4 +1,4 @@
-# The native router takes router_settings.request_timeout as a timeout of its own, where the Python
+# The Rust router takes router_settings.request_timeout as a timeout of its own, where the Python
 # router derives that value from litellm_settings.request_timeout instead.
 config:
   model_list:

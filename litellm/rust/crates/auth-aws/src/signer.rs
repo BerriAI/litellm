@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use aws_credential_types::Credentials;
+use aws_lc_rs::digest::{SHA256, digest};
 use aws_sigv4::sign::v4;
 use chrono::{DateTime, Utc};
 use reqwest::{
     Request,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
-use sha2::{Digest, Sha256};
 
 use crate::{
     AwsAuthService, AwsCredentialSource, Error, SigningScope, SigningStage, aws_signature_headers,
@@ -45,6 +45,11 @@ impl SigV4Signer {
 
     pub fn with_clock(self, clock: fn() -> SystemTime) -> Self {
         Self { clock, ..self }
+    }
+
+    /// The AWS identity the requests are signed as.
+    pub fn access_key_id(&self) -> &str {
+        self.credentials.access_key_id()
     }
 
     pub fn with_caller_headers(self, caller_headers: CallerSigningHeaders) -> Self {
@@ -93,7 +98,8 @@ fn signable(headers: &HeaderMap, keep_security_token: bool) -> HeaderMap {
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
+    digest(&SHA256, bytes)
+        .as_ref()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -317,7 +323,7 @@ mod tests {
     use serde_json::{Value, json as json_value};
     use std::time::{Duration, UNIX_EPOCH};
 
-    use litellm_http::outbound::{json, signed};
+    use litellm_http::outbound::{json, sign_request};
 
     use super::*;
 
@@ -341,7 +347,7 @@ mod tests {
     }
 
     fn authorization(body: &Value, service: &'static str) -> String {
-        signed(
+        sign_request(
             json(URL, &[target()], body, None).unwrap(),
             &signer(service),
         )
@@ -354,7 +360,7 @@ mod tests {
 
     #[test]
     fn the_signature_verifies_against_the_bytes_that_are_sent() {
-        let sent = signed(
+        let sent = sign_request(
             json(
                 URL,
                 &[target()],
@@ -404,7 +410,7 @@ mod tests {
     }
 
     fn sent(headers: &[(&str, &str)], credentials: Credentials) -> Request {
-        signed(
+        sign_request(
             json(
                 URL,
                 &headers
@@ -519,7 +525,7 @@ mod tests {
         #[case] signed_headers: &str,
         #[case] signature: &str,
     ) {
-        let request = signed(
+        let request = sign_request(
             json(
                 url,
                 &caller
@@ -567,7 +573,7 @@ mod tests {
 
     #[test]
     fn a_forwarded_header_that_cannot_be_signed_is_the_callers_fault() {
-        let error = signed(
+        let error = sign_request(
             json(
                 URL,
                 &[("x-amz-meta-note".into(), "café".into())],
@@ -582,7 +588,7 @@ mod tests {
         let report = litellm_error::Report::new(&error).to_string();
         assert!(report.contains("x-amz-meta-note"), "{report}");
         assert!(error.is_request());
-        assert!(!error.dispatched());
+        assert!(!error.may_have_reached_provider());
     }
 
     #[test]
@@ -593,8 +599,8 @@ mod tests {
         })));
 
         assert!(matches!(
-            signed(request, &signer("textract")),
-            Err(error) if !error.dispatched() && !error.is_request()
+            sign_request(request, &signer("textract")),
+            Err(error) if !error.may_have_reached_provider() && !error.is_request()
         ));
     }
 }

@@ -66,14 +66,14 @@ pub(crate) enum SecretManagerClient {
     /// A custom manager, legacy compatible client, or manually assigned SDK client that keeps
     /// executing in Python.
     PythonCallback(Py<PyAny>),
-    Native(Box<SecretManager>),
+    Rust(Box<SecretManager>),
 }
 
 impl std::fmt::Debug for SecretManagerClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Local => "Local",
-            Self::Native(_) => "Native",
+            Self::Rust(_) => "Rust",
             Self::PythonCallback(_) => "PythonCallback",
         })
     }
@@ -84,7 +84,7 @@ impl std::fmt::Debug for SecretManagerClient {
 pub(crate) struct SecretManagerSnapshot {
     pub(crate) client: SecretManagerClient,
     pub(crate) system: Option<KeyManagementSystem>,
-    /// Typed settings that drive native routing: access mode and hosted keys.
+    /// Typed settings that drive Rust routing: access mode and hosted keys.
     pub(crate) settings: KeyManagementSettings,
     /// The original `KeyManagementSettings` object, handed back to Python callbacks unchanged.
     pub(crate) settings_object: Option<Py<PyAny>>,
@@ -93,7 +93,7 @@ pub(crate) struct SecretManagerSnapshot {
 impl SecretManagerSnapshot {
     pub(crate) fn into_state(self, context: PythonContext) -> Arc<SecretManagerState> {
         match self.client {
-            SecretManagerClient::Native(backend) => {
+            SecretManagerClient::Rust(backend) => {
                 Arc::new(SecretManagerState::new(*backend, self.settings))
             }
             SecretManagerClient::Local => Arc::new(SecretManagerState::default()),
@@ -122,10 +122,10 @@ pub(crate) fn read(py: Python<'_>) -> PyResult<SecretManagerSnapshot> {
     ) {
         return Ok(snapshot);
     }
-    let Some(native) = super::runtime::NativeSecretManager::from_client(client.bind(py))? else {
+    let Some(rust) = super::runtime::RustSecretManager::from_client(client.bind(py))? else {
         return Ok(snapshot);
     };
-    let backend = native.borrow(py).backend()?;
+    let backend = rust.borrow(py).backend()?;
     if snapshot
         .system
         .is_some_and(|system| system != backend.system())
@@ -133,7 +133,7 @@ pub(crate) fn read(py: Python<'_>) -> PyResult<SecretManagerSnapshot> {
         return Err(super::ManagerError::SystemMismatch.into());
     }
     Ok(SecretManagerSnapshot {
-        client: SecretManagerClient::Native(Box::new(backend)),
+        client: SecretManagerClient::Rust(Box::new(backend)),
         ..snapshot
     })
 }

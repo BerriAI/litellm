@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from itertools import chain
 from typing import Final, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,3 +275,10 @@ def image_part_url(part: Mapping[str, object]) -> str | None:
         source: Final = as_str_mapping(part.get("source"))
         return anthropic_image_source_to_openai_url(source) if source is not None else None
     return None
+
+
+def instruction_text(instructions: object) -> str:
+    if isinstance(instructions, str):
+        return instructions
+    texts: Final = (as_str_mapping(block) for block in as_object_list(instructions) or ())
+    return "".join(text for block in texts if block is not None and isinstance(text := block.get("text"), str))

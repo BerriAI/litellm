@@ -103,6 +103,7 @@ class Fixture:
 
     async def sweep(self) -> None:
         for _ in range(20):
+            write_rows('UPDATE "LiteLLM_PerformanceAlertState" SET next_run_at = now()', ())
             await run_performance_alerts(self.repository, interval=timedelta(0), now=lambda: NOW)
             state = read_rows(
                 'SELECT completed_at IS NOT NULL AS completed FROM "LiteLLM_PerformanceAlertState" WHERE id = 1', ()
@@ -246,6 +247,17 @@ async def test_a_resource_that_cannot_be_read_is_skipped_without_blocking_the_re
 async def test_only_one_of_many_concurrent_workers_gets_each_run(fixture: Fixture) -> None:
     claims: Final = await asyncio.gather(*(fixture.repository.claim(timedelta(minutes=5)) for _ in range(8)))
     assert sum(claim is not None for claim in claims) == 1
+
+
+@pytest.mark.asyncio
+async def test_claim_yields_when_another_worker_holds_the_state_row_lock(fixture: Fixture) -> None:
+    await fixture.repository.monitoring()
+    interval: Final = timedelta(minutes=5)
+    async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"]) as connection:
+        await connection.execute('SELECT id FROM "LiteLLM_PerformanceAlertState" WHERE id = 1 FOR UPDATE')
+        assert await fixture.repository.claim(interval) is None
+
+    assert await fixture.repository.claim(interval) is not None
 
 
 @pytest.mark.parametrize(("seconds_until_due", "claimed"), ((20, True), (60, False)))

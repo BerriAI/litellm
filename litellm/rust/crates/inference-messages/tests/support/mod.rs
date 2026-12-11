@@ -245,8 +245,8 @@ where
             .take()
             .ok_or_else(|| litellm_host::machine::MachineFault::Abandoned.into())
     }
-    pub fn runtime(&self) -> litellm_host_native::in_process::Host<'_, (), Self, Self> {
-        litellm_host_native::in_process::Host {
+    pub fn runtime(&self) -> litellm_host_rust::in_process::Host<'_, (), Self, Self> {
+        litellm_host_rust::in_process::Host {
             services: &(),
             interceptors: self,
             stream: self,
@@ -255,7 +255,7 @@ where
     }
 }
 
-impl<P> litellm_host_native::in_process::StreamConsumer<P> for RecordingCall<P>
+impl<P> litellm_host_rust::in_process::StreamConsumer<P> for RecordingCall<P>
 where
     P: litellm_host::protocol::Protocol,
     P::Error: From<litellm_host::machine::MachineFault>,
@@ -300,7 +300,7 @@ impl TraceCapture {
 }
 
 impl litellm_tracing::Sink for TraceCapture {
-    fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+    fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
         metadata.target().starts_with("litellm_inference")
     }
 

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import gzip
 import json
 import random
 import sys
-from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Final, Literal
 
+import httpx
+import jsonschema
 import pytest
 import respx
 from fastapi import FastAPI
@@ -19,9 +22,10 @@ from pydantic import TypeAdapter
 from starlette.routing import Match
 
 import litellm
+from litellm.cost.shared.decisions_pricing import apply_decisions_pricing
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.decisions_pricing import apply_decisions_pricing
+from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.proxy._lazy_features import LAZY_FEATURES, LazyFeature, attach_lazy_features
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -611,7 +615,7 @@ def test_openai_format_decisions_translate_through_systemone(
         },
     }
     body: Final = response.json()
-    assert body["model"] == _SYSTEMONE_ANSWERS_FOR_OPENAI_REQUEST["model"]
+    assert body["model"] == _OPENAI_FORMAT_REQUEST["model"]
     assert body["answers"] == _OPENAI_FORMAT_ANSWERS
     assert body["usage"] == {
         "input_tokens": _INPUT_TOKENS,
@@ -1819,6 +1823,26 @@ def test_swagger_documents_the_request_format_and_response_of_each_decisions_rou
     assert "answers" in decisions_openapi["components"]["schemas"][response_schema]["properties"]
 
 
+@pytest.mark.parametrize("path", ("/v1/systemone", "/systemone"))
+def test_swagger_documents_the_multipart_form_only_on_the_system_one_routes(
+    decisions_openapi: dict[str, object], path: str
+) -> None:
+    content: Final = decisions_openapi["paths"][path]["post"]["requestBody"]["content"]
+    form: Final = content["multipart/form-data"]
+    request_part: Final = form["schema"]["properties"]["request"]
+
+    assert form["schema"]["required"] == ["request"]
+    jsonschema.validate(_IMAGE_REQUEST, request_part)
+    jsonschema.validate(_inline_image_request(_IMAGE_REQUEST), request_part)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**_IMAGE_REQUEST, "assets": {"photo-1": {"type": "image"}}}, request_part)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(_IMAGE_REQUEST, content["application/json"]["schema"])
+    assert form["encoding"]["request"]["contentType"] == "application/json"
+    assert form["schema"]["additionalProperties"] == {"type": "string", "format": "binary"}
+    assert "multipart/form-data" not in decisions_openapi["paths"]["/v1/decisions"]["post"]["requestBody"]["content"]
+
+
 def test_the_two_decisions_routes_document_different_request_formats(decisions_openapi: dict[str, object]) -> None:
     def properties(path: str) -> set[str]:
         operation = decisions_openapi["paths"][path]["post"]
@@ -2202,6 +2226,586 @@ def test_a_compressed_body_naming_a_model_outside_the_key_is_refused_by_auth(
     assert response.status_code == 403, response.text
     assert "not-on-this-key" in response.text
     assert not upstream.called
+
+
+_PNG: Final = b"\x89PNG\r\n\x1a\n" + b"png image bytes"
+_JPEG: Final = b"\xff\xd8\xff\xe0" + b"jpeg image bytes"
+_IMAGE_REQUEST: Final[Mapping[str, object]] = {
+    "model": "jev",
+    "state": {"photo": "photo-1"},
+    "assets": {"photo-1": {"type": "image", "part": "asset-0"}},
+    "questions": {"has_red_square": {"type": "noul", "instructions": "Is there a red square in `photo`?"}},
+}
+_IMAGE_RESPONSE: Final[Mapping[str, object]] = {
+    **_RESPONSE,
+    "answers": {"has_red_square": {"type": "noul", "noul": 0.98}},
+}
+_IMAGES_HEADER: Final[Mapping[str, str]] = {"TypeSafe-Danger-Zone-Images": "true"}
+_MultipartFiles = Mapping[str, tuple[str | None, bytes, str]]
+
+
+@pytest.fixture
+def typesafe_router(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[{"model_name": "jev", "litellm_params": {"model": "typesafe/jev-1.14.0", "api_key": "k"}}]
+        ),
+    )
+
+
+def _multipart(
+    request: Mapping[str, object], *parts: tuple[str, bytes, str], request_filename: str | None = None
+) -> _MultipartFiles:
+    return {
+        "request": (request_filename, json.dumps(request).encode(), "application/json"),
+        **{name: (name, content, content_type) for name, content, content_type in parts},
+    }
+
+
+@pytest.mark.parametrize("endpoint", ("/v1/systemone", "/systemone"))
+@pytest.mark.parametrize(
+    ("image", "content_type", "image_format"),
+    ((_PNG, "image/png", "png"), (_JPEG, "application/octet-stream", "jpeg")),
+    ids=("png", "unlabeled-jpeg"),
+)
+@pytest.mark.parametrize("request_filename", (None, "request.json"), ids=("request-field", "request-file"))
+def test_a_multipart_systemone_request_reaches_typesafe_with_its_image_inline(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    endpoint: str,
+    image: bytes,
+    content_type: str,
+    image_format: str,
+    request_filename: str | None,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+
+    response: Final = client.post(
+        endpoint,
+        files=_multipart(_IMAGE_REQUEST, ("asset-0", image, content_type), request_filename=request_filename),
+        headers=_IMAGES_HEADER,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["answers"] == _IMAGE_RESPONSE["answers"]
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "jev-1.14.0",
+        "state": {"photo": "photo-1"},
+        "assets": {
+            "photo-1": {"type": "image", "format": image_format, "data_base64": base64.b64encode(image).decode()}
+        },
+        "questions": _IMAGE_REQUEST["questions"],
+    }
+
+
+@pytest.mark.parametrize(
+    "charset",
+    (None, "iso-8859-15", "cp1252", "mac-roman", "no-such-charset"),
+    ids=("default-charset", "iso-8859-15", "cp1252", "mac-roman", "unknown-charset"),
+)
+@pytest.mark.parametrize(
+    "image",
+    (_PNG, _JPEG, _PNG + bytes(range(256))),
+    ids=("png", "jpeg", "png-with-every-byte"),
+)
+def test_an_image_part_sent_without_a_filename_reaches_typesafe_byte_for_byte(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    image: bytes,
+    charset: str | None,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    declared_charset: Final = (
+        {} if charset is None else {"Content-Type": f"multipart/form-data; boundary=litellm-test; charset={charset}"}
+    )
+
+    response: Final = client.post(
+        "/v1/systemone",
+        files={**_multipart(_IMAGE_REQUEST), "asset-0": (None, image, "image/png")},
+        headers={**_IMAGES_HEADER, **declared_charset},
+    )
+
+    assert response.status_code == 200, response.text
+    sent_asset: Final = json.loads(upstream.calls[0].request.content)["assets"]["photo-1"]
+    assert base64.b64decode(sent_asset["data_base64"]) == image
+
+
+def test_a_multipart_systemone_request_with_no_asset_parts_reaches_typesafe_as_sent(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    text_request: Final = {
+        "model": "jev",
+        "state": {"caption": "a red square on white"},
+        "questions": {"has_red_square": {"type": "noul", "instructions": "Does `caption` mention a red square?"}},
+    }
+
+    response: Final = client.post("/v1/systemone", files=_multipart(text_request))
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**text_request, "model": "jev-1.14.0"}
+
+
+def test_a_multipart_request_part_holding_megabytes_of_state_reaches_typesafe_with_its_image_inline(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    long_request: Final = {**_IMAGE_REQUEST, "state": {"photo": "photo-1", "notes": "a" * (2 * 1024 * 1024)}}
+
+    response: Final = client.post(
+        "/v1/systemone", files=_multipart(long_request, ("asset-0", _PNG, "image/png")), headers=_IMAGES_HEADER
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        **_inline_image_request(long_request),
+        "model": "jev-1.14.0",
+    }
+
+
+def test_an_inline_asset_next_to_a_multipart_asset_reaches_typesafe_unchanged(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    inline_asset: Final = {"type": "image", "format": "jpeg", "data_base64": base64.b64encode(_JPEG).decode()}
+    request: Final = {
+        **_IMAGE_REQUEST,
+        "state": {"photo": "photo-1", "reference": "photo-2"},
+        "assets": {"photo-1": {"type": "image", "part": "asset-0"}, "photo-2": inline_asset},
+    }
+
+    response: Final = client.post(
+        "/v1/systemone", files=_multipart(request, ("asset-0", _PNG, "image/png")), headers=_IMAGES_HEADER
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content)["assets"] == {
+        "photo-1": {"type": "image", "format": "png", "data_base64": base64.b64encode(_PNG).decode()},
+        "photo-2": inline_asset,
+    }
+
+
+@pytest.mark.parametrize(
+    "files",
+    (
+        _multipart(_IMAGE_REQUEST),
+        _multipart(_IMAGE_REQUEST, ("asset-0", _PNG, "image/png"), ("asset-1", _PNG, "image/png")),
+        _multipart(
+            {
+                **_IMAGE_REQUEST,
+                "assets": {"a": {"type": "image", "part": "asset-0"}, "b": {"type": "image", "part": "asset-0"}},
+            },
+            ("asset-0", _PNG, "image/png"),
+        ),
+        {"asset-0": ("asset-0", _PNG, "image/png")},
+        {"request": (None, b"{not json", "application/json"), "asset-0": ("asset-0", _PNG, "image/png")},
+        _multipart({**_IMAGE_REQUEST, "assets": ["asset-0"]}, ("asset-0", _PNG, "image/png")),
+    ),
+    ids=(
+        "missing-part",
+        "unclaimed-part",
+        "part-claimed-twice",
+        "no-request-part",
+        "request-not-json",
+        "assets-not-an-object",
+    ),
+)
+def test_a_multipart_systemone_request_typesafe_would_reject_is_refused_before_calling_it(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    files: _MultipartFiles,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+
+    response: Final = client.post("/v1/systemone", files=files, headers=_IMAGES_HEADER)
+
+    assert response.status_code == 400, response.text
+    assert not upstream.called
+
+
+
+def test_two_asset_parts_sharing_a_name_are_refused_before_any_pre_call_hook_runs(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder: Final = _PreCallRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+    request: Final = {
+        **_IMAGE_REQUEST,
+        "assets": {"a": {"type": "image", "part": "asset-0"}, "b": {"type": "image", "part": "asset-0"}},
+    }
+
+    response: Final = client.post(
+        "/v1/systemone",
+        files=[
+            ("request", (None, json.dumps(request).encode(), "application/json")),
+            ("asset-0", ("a.png", _PNG, "image/png")),
+            ("asset-0", ("b.jpg", _JPEG, "image/jpeg")),
+        ],
+        headers=_IMAGES_HEADER,
+    )
+
+    assert response.status_code == 400, response.text
+    assert "asset-0" in response.text
+    assert recorder.calls == 0
+    assert not upstream.called
+
+def test_a_multipart_body_naming_a_model_outside_the_key_is_refused_by_auth(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_key: Final = "sk-decider-only"
+    user_api_key_cache: Final = UserApiKeyCache()
+    user_api_key_cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(user_key)),
+        value=UserAPIKeyAuth(token=hash_token(user_key), models=["decider"]),
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", user_api_key_cache)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", prisma_with_empty_config())
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+
+    response: Final = client.post(
+        "/v1/systemone",
+        files=_multipart(_IMAGE_REQUEST, ("asset-0", _PNG, "image/png")),
+        headers={**_IMAGES_HEADER, "authorization": f"Bearer {user_key}"},
+    )
+
+    assert response.status_code == 403, response.text
+    assert "jev" in response.text
+    assert not upstream.called
+
+
+def _serve_cached_key(monkeypatch: pytest.MonkeyPatch, user_key: str, cached_key: UserAPIKeyAuth) -> None:
+    user_api_key_cache: Final = UserApiKeyCache()
+    user_api_key_cache.set_cache(key=AuthObject.virtual_key(hash_token(user_key)), value=cached_key)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", user_api_key_cache)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", prisma_with_empty_config())
+
+
+def _inline_image_request(request: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **request,
+        "assets": {"photo-1": {"type": "image", "format": "png", "data_base64": base64.b64encode(_PNG).decode()}},
+    }
+
+
+def _post_image_request(
+    client: TestClient, request: Mapping[str, object], user_key: str, body_kind: Literal["multipart", "json"]
+) -> httpx.Response:
+    headers: Final = {**_IMAGES_HEADER, "authorization": f"Bearer {user_key}"}
+    if body_kind == "multipart":
+        return client.post("/v1/systemone", files=_multipart(request, ("asset-0", _PNG, "image/png")), headers=headers)
+    return client.post("/v1/systemone", json=_inline_image_request(request), headers=headers)
+
+
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_a_key_over_its_model_budget_reaches_typesafe_on_its_budget_fallback_model(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": "jev", "litellm_params": {"model": "typesafe/jev-1.14.0", "api_key": "k"}},
+                {"model_name": "jev-backup", "litellm_params": {"model": "typesafe/jev-1.13.0", "api_key": "k"}},
+            ]
+        ),
+    )
+    user_key: Final = "sk-jev-budget-spent"
+    _serve_cached_key(
+        monkeypatch,
+        user_key,
+        UserAPIKeyAuth(
+            token=hash_token(user_key),
+            model_max_budget={"jev": {"budget_limit": 0.0, "time_period": "1d"}},
+            budget_fallbacks={"jev": ["jev-backup"]},
+        ),
+    )
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+
+    response: Final = _post_image_request(client, _IMAGE_REQUEST, user_key, body_kind)
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        **_inline_image_request(_IMAGE_REQUEST),
+        "model": "jev-1.13.0",
+    }
+
+
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_a_key_model_group_alias_reaches_typesafe_as_the_model_it_names(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[{"model_name": "jev", "litellm_params": {"model": "typesafe/jev-1.14.0", "api_key": "k"}}]
+        ),
+    )
+    user_key: Final = "sk-jev-alias"
+    _serve_cached_key(
+        monkeypatch,
+        user_key,
+        UserAPIKeyAuth(
+            token=hash_token(user_key), models=["jev"], router_settings={"model_group_alias": {"jev-stable": "jev"}}
+        ),
+    )
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    request: Final = {**_IMAGE_REQUEST, "model": "jev-stable"}
+
+    response: Final = _post_image_request(client, request, user_key, body_kind)
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**_inline_image_request(request), "model": "jev-1.14.0"}
+
+
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_a_key_allowed_the_versioned_model_reaches_it_through_its_latest_alias(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    versioned: Final = expand_model_latest_alias("perplexity/pplx-decider-latest")[-1]
+    assert versioned != "perplexity/pplx-decider-latest"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "decider-latest",
+                    "litellm_params": {"model": "perplexity/pplx-decider-latest", "api_key": "k"},
+                },
+                {"model_name": "decider-pinned", "litellm_params": {"model": versioned, "api_key": "k"}},
+            ]
+        ),
+    )
+    user_key: Final = "sk-decider-latest"
+    _serve_cached_key(monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), models=["decider-pinned"]))
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_RESPONSE)
+    request: Final = {**_REQUEST, "model": "decider-latest"}
+    headers: Final = {"authorization": f"Bearer {user_key}"}
+
+    response: Final = (
+        client.post("/v1/systemone", files=_multipart(request), headers=headers)
+        if body_kind == "multipart"
+        else client.post("/v1/systemone", json=request, headers=headers)
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        **request,
+        "model": versioned.removeprefix("perplexity/"),
+    }
+
+
+
+class _RequesterMetadataRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requester_tags: object = None
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict, call_type: str
+    ) -> dict:
+        self.requester_tags = next(
+            metadata["requester_metadata"].get("tags")
+            for metadata in (data.get("metadata"), data.get("litellm_metadata"))
+            if isinstance(metadata, dict) and "requester_metadata" in metadata
+        )
+        return data
+
+
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_requester_metadata_keeps_only_the_tags_the_caller_sent(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    recorder: Final = _RequesterMetadataRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    user_key: Final = "sk-jev-tagged"
+    _serve_cached_key(
+        monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), metadata={"tags": ["key-tag"]})
+    )
+    respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    request: Final = {**_IMAGE_REQUEST, "metadata": {"tags": ["request-tag"]}}
+    headers: Final = {**_IMAGES_HEADER, "authorization": f"Bearer {user_key}", "x-litellm-tags": "header-tag"}
+
+    response: Final = (
+        client.post("/v1/systemone", files=_multipart(request, ("asset-0", _PNG, "image/png")), headers=headers)
+        if body_kind == "multipart"
+        else client.post("/v1/systemone", json=_inline_image_request(request), headers=headers)
+    )
+
+    assert response.status_code == 200, response.text
+    assert recorder.requester_tags == ["request-tag"]
+
+async def _status_and_whether_the_body_was_read(multipart: httpx.Request, user_key: str) -> tuple[int, bool]:
+    body_read: Final = asyncio.Event()
+    payload: Final = multipart.read()
+
+    async def body() -> AsyncIterator[bytes]:
+        body_read.set()
+        yield payload
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as proxy:
+        response: Final = await proxy.post(
+            multipart.url.path,
+            content=body(),
+            headers={
+                **_IMAGES_HEADER,
+                "content-type": multipart.headers["content-type"],
+                "authorization": f"Bearer {user_key}",
+            },
+        )
+    return response.status_code, body_read.is_set()
+
+
+def test_a_blocked_key_is_refused_before_its_multipart_body_is_read(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_key: Final = "sk-blocked"
+    _serve_cached_key(monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), blocked=True))
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    multipart: Final = httpx.Request(
+        "POST", "http://proxy/v1/systemone", files=_multipart(_IMAGE_REQUEST, ("asset-0", _PNG, "image/png"))
+    )
+
+    status_code, body_read = asyncio.run(_status_and_whether_the_body_was_read(multipart, user_key))
+
+    assert (status_code, body_read) == (401, False)
+    assert not upstream.called
+
+
+class _FailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.key_aliases: tuple[str | None, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict,
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.key_aliases = (*self.key_aliases, user_api_key_dict.key_alias)
+
+
+def test_a_malformed_multipart_body_is_refused_with_its_parse_error_and_logged_against_its_key(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_key: Final = "sk-image-uploads"
+    _serve_cached_key(monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), key_alias="image-uploads"))
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+
+    response: Final = client.post(
+        "/v1/systemone",
+        content=b"--xyz\r\nnot a header\r\n\r\n{}\r\n--xyz--\r\n",
+        headers={"content-type": "multipart/form-data; boundary=xyz", "authorization": f"Bearer {user_key}"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "invalid character" in response.json()["error"]["message"]
+    assert recorder.key_aliases == ("image-uploads",)
+    assert not upstream.called
+
+
+@pytest.mark.parametrize("authorization", ({}, {"authorization": "Bearer sk-unknown"}), ids=("no-key", "unknown-key"))
+def test_a_multipart_body_whose_parts_break_under_its_declared_charset_still_needs_a_valid_key(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    authorization: Mapping[str, str],
+) -> None:
+    _serve_cached_key(monkeypatch, "sk-image-uploads", UserAPIKeyAuth(token=hash_token("sk-image-uploads")))
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    request: Final = {**_IMAGE_REQUEST, "assets": {"photo-1": {"type": "image", "format": "png", "part": "a"}}}
+    punycode_named_parts: Final = (
+        b'--xyz\r\nContent-Disposition: form-data; name="request-"; filename="r-"\r\n'
+        + b"Content-Type: application/json\r\n\r\n"
+        + json.dumps(request).encode()
+        + b'\r\n--xyz\r\nContent-Disposition: form-data; name="a-"\r\nContent-Type: image/png\r\n\r\n'
+        + b"+2AA-\r\n--xyz--\r\n"
+    )
+
+    response: Final = client.post(
+        "/v1/systemone",
+        content=punycode_named_parts,
+        headers={"content-type": "multipart/form-data; boundary=xyz; charset=punycode", **authorization},
+    )
+
+    assert response.status_code == 401, response.text
+    assert recorder.key_aliases == (None,)
+    assert not upstream.called
+
+
+@pytest.mark.parametrize("endpoint", ("/v1/decisions", "/v1/extraction"))
+def test_a_multipart_body_on_a_json_only_route_is_a_client_error(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    endpoint: str,
+) -> None:
+    response: Final = client.post(endpoint, files=_multipart(_REQUEST))
+
+    assert response.status_code == 400, response.text
+    assert len(respx_mock.calls) == 0
+
+
+@pytest.mark.parametrize("endpoint", ("/v1/systemone", "/v1/decisions"))
+def test_json_sent_as_a_url_encoded_form_is_told_the_body_must_be_json(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    endpoint: str,
+) -> None:
+    response: Final = client.post(
+        endpoint, content=json.dumps(_REQUEST).encode(), headers={"content-type": "application/x-www-form-urlencoded"}
+    )
+
+    assert response.status_code == 400, response.text
+    assert "the body must be JSON" in response.json()["error"]["message"]
+    assert len(respx_mock.calls) == 0
 
 
 @pytest.mark.parametrize(

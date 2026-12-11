@@ -35,6 +35,11 @@ const SET_MAX: &str = concat!(
     "return cur"
 );
 
+/// `SPEND_DB_FLOOR_CACHE_TTL_SECONDS`: how long a process answers a counter's floor from the row
+/// spend it last read, so a counter that stays stale costs at most one row read per counter per
+/// window.
+pub const FLOOR_TTL: Duration = Duration::from_secs(5);
+
 /// How many locks [`SpendCounters::lock_seeds`] spreads the counters over. Two counters share one
 /// only when their keys hash to it, so a seed rarely waits on an unrelated counter, and the memory
 /// stays fixed however many counters the process sees.
@@ -50,13 +55,13 @@ pub struct SeedLocks<'a> {
 impl SeedLocks<'_> {
     /// Whether another seed held one of the locks first, so a counter may have been seeded since
     /// the caller last read it.
-    pub fn waited(&self) -> bool {
+    pub fn has_waited(&self) -> bool {
         self.waited
     }
 }
 
 /// The proxy's spend counters: Redis shared by every pod, and this pod's memory copy that answers
-/// only when Redis cannot. Like `spend_counter_cache`'s callers on `main`, most ops reach past
+/// only when Redis cannot. Like `spend_counter_cache`'s callers in Python, most ops reach past
 /// `DualCache` to its Redis and its memory.
 pub struct SpendCounters {
     cache: DualCache<Number>,
@@ -84,7 +89,7 @@ impl SpendCounters {
     }
 
     /// Locks `counters` against another seed in this process, as `SpendCounterReseed.coalesced`
-    /// does around its DB read. When [`SeedLocks::waited`], the caller reads the counters again, so
+    /// does around its DB read. When [`SeedLocks::has_waited`], the caller reads the counters again, so
     /// a counter another task seeded meanwhile is not read from the DB twice; an uncontended seed
     /// skips that read. Stripes are taken in index order, so two callers locking overlapping sets
     /// never wait on each other.
@@ -298,7 +303,7 @@ impl SpendCounters {
             .any(|(counter, _)| matches!(counter, SpendCounter::Committed(_)));
         let mirror = async move {
             for (counter, total) in declared {
-                match total.settled().await {
+                match total.await_reply().await {
                     Ok(total) => {
                         if let Err(error) =
                             store
@@ -389,7 +394,7 @@ impl SpendCounters {
             match types::decode(client.send(commands::get::<Vec<u8>>(&key)).await?)? {
                 Some(winner) => Number::Float(winner.as_f64()),
                 None => match lost {
-                    LostSeed::Answer => spend,
+                    LostSeed::ReturnSeed => spend,
                     LostSeed::Increment => {
                         let increment = commands::incr_by_float(
                             &key,
@@ -443,6 +448,25 @@ impl SpendCounters {
                 self.ttl(counter, remote.default_ttl),
             ))
             .await?)
+    }
+
+    /// The row spend this process last read for `counter`, or a spend reset announced for it, kept
+    /// in memory beside the counter for `ttl` as `spend_db_floor:{key}`.
+    pub fn floor(&self, counter: &SpendCounter) -> Result<Option<Number>, Error> {
+        Ok(self.cache.memory().get(&counter.floor_key())?)
+    }
+
+    pub fn set_floor(
+        &self,
+        counter: &SpendCounter,
+        spend: Number,
+        ttl: Option<Duration>,
+    ) -> Result<(), Error> {
+        Ok(self.cache.memory().set(&counter.floor_key(), spend, ttl)?)
+    }
+
+    pub fn delete_floor(&self, counter: &SpendCounter) -> Result<(), Error> {
+        Ok(self.cache.memory().delete(&counter.floor_key())?)
     }
 
     pub fn get_local(&self, counter: &SpendCounter) -> Result<Option<Number>, Error> {

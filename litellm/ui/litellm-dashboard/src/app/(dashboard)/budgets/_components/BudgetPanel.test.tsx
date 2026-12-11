@@ -89,8 +89,31 @@ describe("Budget Panel", () => {
     const { container } = renderPanel();
 
     expect(await screen.findByRole("heading", { level: 1, name: "Budgets" })).toBeInTheDocument();
-    expect(screen.getByText("Spend, TPM and RPM limits you can assign to customers.")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Create reusable budget templates with spend, TPM, and RPM limits for your keys, customers, organizations, projects, and tags. Build it once, assign it everywhere.",
+      ),
+    ).toBeInTheDocument();
     expect(container.querySelector(".lucide-wallet")).not.toBeNull();
+  });
+
+  it.each([
+    ["Keys", ["/key/update", "/key/generate"]],
+    ["Customers", ["/customer/update", "/customer/new"]],
+    ["Organizations", ["/organization/new"]],
+    ["Projects", ["/project/new"]],
+    ["Tags", ["/tag/new"]],
+  ])("shows on the %s example tab the calls that assign a budget id", async (tab, routes) => {
+    const user = userEvent.setup();
+    renderPanel();
+
+    await user.click(await screen.findByRole("tab", { name: "Examples" }));
+    await user.click(screen.getByRole("tab", { name: tab }));
+
+    const example = screen.getByRole("tabpanel", { name: tab });
+    const shownRoutes = [...(example.textContent ?? "").matchAll(/<your_proxy_base_url>(\S+)'/g)].map((m) => m[1]);
+    expect(shownRoutes).toEqual(routes);
+    expect(example).toHaveTextContent('"budget_id": "<BUDGET_ID>"');
   });
 
   it("loads the first page of budgets, newest first", async () => {

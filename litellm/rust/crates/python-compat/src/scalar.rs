@@ -3,15 +3,14 @@ use serde_json::Value;
 
 use crate::{
     Value as PythonValue,
-    json::{from_json, loads},
+    json::{from_json, loads, type_name},
     repr::to_str,
+    truthy::{json_truthy, truthy},
 };
 
 pub fn python_value(value: &Value) -> PythonValue {
     match value {
-        Value::String(text) => raw_json::decode(text)
-            .and_then(|raw| loads(raw).ok())
-            .unwrap_or_else(|| PythonValue::Str(text.clone())),
+        Value::String(text) => marked(text).unwrap_or_else(|| PythonValue::Str(text.clone())),
         Value::Array(items) => PythonValue::List(items.iter().map(python_value).collect()),
         Value::Object(entries) => PythonValue::Dict(
             entries
@@ -21,6 +20,24 @@ pub fn python_value(value: &Value) -> PythonValue {
         ),
         Value::Null | Value::Bool(_) | Value::Number(_) => from_json(value.clone()),
     }
+}
+
+pub fn value_truthy(value: &Value) -> bool {
+    match value {
+        Value::String(text) => marked(text).map_or(!text.is_empty(), |loaded| truthy(&loaded)),
+        other => json_truthy(other),
+    }
+}
+
+pub fn value_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::String(text) => marked(text).map_or("str", |loaded| loaded.type_name()),
+        other => type_name(other),
+    }
+}
+
+fn marked(text: &str) -> Option<PythonValue> {
+    raw_json::decode(text).and_then(|raw| loads(raw).ok())
 }
 
 pub fn python_number(value: &Value) -> Option<f64> {
@@ -94,6 +111,29 @@ mod tests {
     #[case::wide(1e16, "1e+16")]
     fn known_values_print_as_python_prints_them(#[case] value: f64, #[case] expected: &str) {
         assert_eq!(known_str(&value), expected);
+    }
+
+    #[rstest]
+    #[case::zero(json!(0), false)]
+    #[case::empty(json!(""), false)]
+    #[case::text(json!("0"), true)]
+    #[case::marked_zero(json!(raw_json::encode("0")), false)]
+    #[case::nan(json!(raw_json::encode("NaN")), true)]
+    #[case::wide(json!(raw_json::encode("18446744073709551616")), true)]
+    #[case::empty_list(json!([]), false)]
+    fn values_are_truthy_as_python_reads_them(#[case] value: Value, #[case] expected: bool) {
+        assert_eq!(value_truthy(&value), expected);
+    }
+
+    #[rstest]
+    #[case::text(json!("1"), "str")]
+    #[case::marked_text(json!(raw_json::encode("\"<object>\"")), "str")]
+    #[case::wide(json!(raw_json::encode("-18446744073709551616")), "int")]
+    #[case::infinity(json!(raw_json::encode("Infinity")), "float")]
+    #[case::float(json!(1.5), "float")]
+    #[case::list(json!([1]), "list")]
+    fn values_have_the_type_python_reports(#[case] value: Value, #[case] expected: &str) {
+        assert_eq!(value_type_name(&value), expected);
     }
 
     #[rstest]

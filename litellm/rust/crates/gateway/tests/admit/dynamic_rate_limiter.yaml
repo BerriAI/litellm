@@ -1,4 +1,4 @@
-# `dynamic_rate_limiter_v3` is the one callback the native app runs: it shares a model group's tpm
+# `dynamic_rate_limiter_v3` is the one callback the Rust app runs: it shares a model group's tpm
 # and rpm out by priority, and splits a priority class among its active keys when asked.
 config:
   model_list:
@@ -23,7 +23,7 @@ config:
     master_key: gateway-key
 
 keys:
-  sk-any: []
+  sk-any: {}
 
 requests:
   - name: the master key

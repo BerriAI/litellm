@@ -27,6 +27,16 @@ from litellm.types.integrations.argilla import (
     ArgillaCredentialsObject,
     ArgillaItem,
 )
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedRerankResponse,
+    LoggedTextResponse,
+    parse_logged_response,
+)
 from litellm.types.utils import StandardLoggingPayload
 
 
@@ -89,6 +99,7 @@ class ArgillaLogger(CustomBatchLogger):
             self.batch_size = int(_batch_size)
         asyncio.create_task(self.periodic_flush())
         self.flush_lock = asyncio.Lock()
+        self.log_queue: list[object]  # mutable-ok: the batch logger appends to this queue
         super().__init__(**kwargs, flush_lock=self.flush_lock)
 
     def validate_argilla_transformation_object(self, argilla_transformation_object: Mapping[str, object]):
@@ -137,7 +148,7 @@ class ArgillaLogger(CustomBatchLogger):
             ARGILLA_DATASET_NAME=_credentials_dataset_name,
         )
 
-    def get_chat_messages(self, payload: StandardLoggingPayload) -> list[dict[str, object]]:
+    def get_chat_messages(self, payload: StandardLoggingPayload) -> list[object]:
         payload_messages: Final = payload.get("messages", None)
 
         if payload_messages is None:
@@ -150,18 +161,23 @@ class ArgillaLogger(CustomBatchLogger):
         else:
             raise Exception(f"Invalid chat messages format: {payload_messages}")
 
-    def get_str_response(self, payload: StandardLoggingPayload) -> str:
+    def get_str_response(self, payload: StandardLoggingPayload) -> object:
         response: Final = payload["response"]
 
         if response is None:
             raise Exception("No response found in payload.")
 
-        if isinstance(response, str):
-            return response
-        elif isinstance(response, dict):
-            return response.get("choices", [{}])[0].get("message", {}).get("content", "")
-        else:
-            raise Exception(f"Invalid response format: {response}")
+        match parse_logged_response(response):
+            case LoggedTextResponse(text=text):
+                return text
+            case LoggedOtherResponse(extra=extra) if "choices" not in extra:
+                return ""
+            case LoggedEmbeddingResponse() | LoggedImageResponse() | LoggedRerankResponse():
+                return ""
+            case LoggedChatResponse(choices=(first_choice, *_)) if "message" not in first_choice.extra:
+                return first_choice.message.get("content", "") if first_choice.message is not None else ""
+            case LoggedChatResponse() | LoggedOtherResponse() | LoggedItemsResponse() | None:
+                raise Exception(f"Invalid response format: {response}")
 
     def _prepare_log_data(
         self, kwargs: _ArgillaLoggingKwargs, response_obj: object, start_time: object, end_time: object

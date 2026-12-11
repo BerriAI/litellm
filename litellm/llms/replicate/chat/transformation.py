@@ -7,7 +7,8 @@ from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
-from litellm.constants import REPLICATE_MODEL_NAME_WITH_ID_LENGTH
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, REPLICATE_MODEL_NAME_WITH_ID_LENGTH
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
@@ -15,6 +16,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     custom_prompt,
     prompt_factory,
 )
+from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
@@ -276,13 +278,14 @@ class ReplicateConfig(BaseConfig):
             model_response.choices[0].message.content = response_str
 
         # Calculate usage
-        prompt_tokens: Final = token_counter(model=model, messages=messages)
+        prompt_tokens: Final = token_counter(model=model, messages=without_input_audio(messages))
         completion_tokens: Final = token_counter(
             model=model,
             text=response_str,
             count_response_tokens=True,
         )
         model_response.model = "replicate/" + model
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "replicate/")
         usage: Final = Usage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,

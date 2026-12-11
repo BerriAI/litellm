@@ -85,7 +85,7 @@ where
 
 /// The STS exchange `builder` makes, then the service account `info` names impersonated: by
 /// Google's Rust SDK on its own host, else at the named URL through [`legacy::impersonated_at`].
-pub(crate) fn exchanged(
+pub(crate) fn build_sts_exchange(
     info: &ExternalAccountInfo,
     builder: ProgrammaticBuilder,
     environment: &Arc<dyn GoogleEnvironment>,

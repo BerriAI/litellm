@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::{NewUserDefaults, Side, SignIn, UserRepository};
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The user repository. A user is answered with its organization memberships, as JSON text, or `None`.
 #[pyclass(frozen)]
@@ -12,7 +12,7 @@ pub(crate) struct RustUserRepository(Arc<UserRepository>);
 #[pymethods]
 impl RustUserRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(UserRepository::new(
             database.repository_database()?,
         ))))

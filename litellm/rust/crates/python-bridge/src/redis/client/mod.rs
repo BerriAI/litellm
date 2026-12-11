@@ -108,7 +108,7 @@ fn shared_client(
                 ..resolution
             }
         }
-        Err(error) => return unresolved(py, &error),
+        Err(error) => return handle_resolve_error(py, &error),
     };
     let runtime = litellm_host_python::runtime_handle()?;
     let events: Arc<dyn RedisEvents> = Arc::new(ServiceLoggingEvents::new(py, runtime.clone())?);
@@ -133,21 +133,21 @@ fn shared_client(
     });
     match connected {
         Ok(client) => Ok(Some(client)),
-        Err(error) => Ok(unconnected(py, &error)),
+        Err(error) => Ok(handle_connect_error(py, &error)),
     }
 }
 
-/// The Rust client for one `RedisCache`, built once and handed to every native store, so a store
+/// The Rust client for one `RedisCache`, built once and handed to every Rust store, so a store
 /// never sees the redis-py kwargs or the namespace.
-#[pyclass(frozen, name = "NativeRedisClient")]
-pub(crate) struct NativeRedisClient {
+#[pyclass(frozen, name = "RedisClient")]
+pub(crate) struct PyRedisClient {
     pub(crate) client: RedisClient,
     /// `RedisCache.default_ttl`, the TTL a store's write takes when its caller gives none.
     pub(crate) default_ttl: Duration,
 }
 
 #[pymethods]
-impl NativeRedisClient {
+impl PyRedisClient {
     /// `None` when redis-py would fail only once a command connects, which leaves every store given it on memory.
     #[staticmethod]
     fn connect(py: Python<'_>, settings: StoreSettings) -> PyResult<Option<Self>> {
@@ -193,7 +193,7 @@ fn resolve_spec(spec: &RedisSpec) -> Result<Resolution, litellm_redis_resolve::E
     )
 }
 
-fn unresolved(
+fn handle_resolve_error(
     py: Python<'_>,
     error: &litellm_redis_resolve::Error,
 ) -> PyResult<Option<RedisClient>> {
@@ -210,7 +210,10 @@ fn unresolved(
 
 // redis-py reads TLS files and fetches credentials only once a command connects, so none of these fails building
 // its client
-fn unconnected(py: Python<'_>, error: &litellm_redis_connect::Error) -> Option<RedisClient> {
+fn handle_connect_error(
+    py: Python<'_>,
+    error: &litellm_redis_connect::Error,
+) -> Option<RedisClient> {
     match error {
         litellm_redis_connect::Error::Connect(_)
         | litellm_redis_connect::Error::NoHostCredentialProvider
@@ -266,7 +269,7 @@ mod tests {
         Python::attach(|py| {
             let error = litellm_redis_resolve::interpret(&kwargs(fields), None, None).unwrap_err();
 
-            let outcome = unresolved(py, &error)
+            let outcome = handle_resolve_error(py, &error)
                 .map(|client| client.is_some())
                 .map_err(|error| error.get_type(py).name().unwrap().to_string());
 

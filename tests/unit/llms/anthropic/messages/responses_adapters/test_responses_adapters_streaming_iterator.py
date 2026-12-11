@@ -10,11 +10,12 @@ import json
 import os
 import sys
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, NamedTuple
+from unittest.mock import Mock
 
 import anyio
 import httpx
@@ -37,7 +38,9 @@ from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator impor
     AnthropicResponsesStreamWrapper,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator
+from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper
 from litellm.types.llms.openai import ResponseFailedEvent, ResponsesAPIResponse
 
 
@@ -1516,6 +1519,234 @@ def test_a_disconnect_after_done_only_tool_calls_bills_the_arguments_the_client_
 
     assert billed_for_deltas
     assert billed_for_done_only == billed_for_deltas
+
+
+class _ProviderStreamThatHangsAfterAWholeReasoningItem(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        reasoning_item: Final = {
+            "type": "reasoning",
+            "id": "rs_whole",
+            "summary": [{"type": "summary_text", "text": "Weighing which fox story fits best."}],
+            "encrypted_content": None,
+        }
+        for event in (
+            _CREATED_TOOL_RESPONSE_EVENT,
+            {"type": "response.output_item.done", "sequence_number": 1, "output_index": 0, "item": reasoning_item},
+        ):
+            yield f"data: {json.dumps(event)}\n\n".encode()
+        await asyncio.Event().wait()
+
+
+async def _relayed(stream: ResponsesAPIStreamingIterator) -> AsyncGenerator[object, None]:
+    async for event in stream:
+        yield event
+
+
+@pytest.mark.parametrize("model_has_router_fallbacks", [False, True])
+@pytest.mark.asyncio
+async def test_a_disconnect_after_a_whole_reasoning_item_bills_the_thinking_the_client_received(
+    model_has_router_fallbacks: bool,
+) -> None:
+    provider_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, stream=_ProviderStreamThatHangsAfterAWholeReasoningItem()),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
+        request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    upstream: Final = (
+        FallbackResponsesStreamWrapper(
+            async_generator=_relayed(provider_stream), attempt=Mock(), source_iterator=provider_stream
+        )
+        if model_has_router_fallbacks
+        else provider_stream
+    )
+    sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+    await _read_until_blocks_close(sse, 1)
+
+    partial: Final = sse.partial_response_on_disconnect()
+    left_before_provider_output: Final = sse.relayed_no_provider_output
+    await sse.aclose()
+
+    assert left_before_provider_output is False, "relayed thinking is provider output the proxy must settle"
+    assert partial is not None, "thinking relayed from a whole reasoning item must still be billed"
+    assert partial.response.usage.output_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", text="Weighing which fox story fits best."
+    )
+
+
+class _ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(httpx.AsyncByteStream):
+    def __init__(self, delta_type: str, streamed: str, whole_item_parts: tuple[str, ...]) -> None:
+        self._delta_type: Final = delta_type
+        self._streamed: Final = streamed
+        self._whole_item_parts: Final = whole_item_parts
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        reasoning_item: Final = {
+            "type": "reasoning",
+            "id": "rs_whole",
+            "summary": [{"type": "summary_text", "text": text} for text in self._whole_item_parts],
+            "encrypted_content": None,
+        }
+        for event in (
+            _CREATED_TOOL_RESPONSE_EVENT,
+            {"type": self._delta_type, "sequence_number": 1, "delta": self._streamed},
+            {"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": reasoning_item},
+        ):
+            yield f"data: {json.dumps(event)}\n\n".encode()
+        await asyncio.Event().wait()
+
+
+async def _frames_until_blocks_close(sse: AnthropicResponsesSSEByteStream, blocks: int) -> tuple[bytes, ...]:
+    frame: Final = await sse.__anext__()
+    still_to_close: Final = blocks - (b'"content_block_stop"' in frame)
+    return (frame, *(await _frames_until_blocks_close(sse, still_to_close) if still_to_close else ()))
+
+
+class _RelayedThinking(NamedTuple):
+    blocks_opened_and_closed: tuple[str, ...]
+    thinking: tuple[str, ...]
+    billed_output_tokens: int
+
+
+async def _relay_deltas_without_an_item_id_then_their_whole_item(
+    delta_type: str, streamed: str, whole_item_parts: tuple[str, ...], blocks: int
+) -> _RelayedThinking:
+    upstream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(
+            200,
+            stream=_ProviderStreamThatSendsDeltasWithoutAnItemIdThenAWholeReasoningItem(
+                delta_type, streamed, whole_item_parts
+            ),
+        ),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
+        request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+    events: Final = [
+        json.loads(frame.split(b"data: ", 1)[1]) for frame in await _frames_until_blocks_close(sse, blocks)
+    ]
+    partial: Final = sse.partial_response_on_disconnect()
+    await sse.aclose()
+    assert partial is not None
+    return _RelayedThinking(
+        blocks_opened_and_closed=tuple(
+            f"{event['type']} {event['index']}"
+            for event in events
+            if event["type"] in ("content_block_start", "content_block_stop")
+        ),
+        thinking=tuple(
+            event["delta"]["thinking"]
+            for event in events
+            if event["type"] == "content_block_delta" and event["delta"]["type"] == "thinking_delta"
+        ),
+        billed_output_tokens=partial.response.usage.output_tokens,
+    )
+
+
+@pytest.mark.parametrize(
+    ("streamed", "whole_item_parts", "thinking_sent_once"),
+    [
+        pytest.param(
+            "Weighing which fox story fits best.",
+            ("Weighing which fox story fits best.",),
+            "Weighing which fox story fits best.",
+            id="whole_item_repeats_the_deltas",
+        ),
+        pytest.param(
+            "Weighing which fox story fits best.Picking the river one.",
+            ("Weighing which fox story fits best.", "Picking the river one."),
+            "Weighing which fox story fits best.Picking the river one.",
+            id="whole_item_repeats_the_deltas_as_two_summary_parts",
+        ),
+        pytest.param(
+            "Weighing which",
+            ("Weighing which fox story fits best.",),
+            "Weighing which fox story fits best.",
+            id="whole_item_carries_more_than_the_deltas",
+        ),
+        pytest.param(
+            "Weighing which fox story fits best.Picking",
+            ("Weighing which fox story fits best.", "Picking the river one."),
+            "Weighing which fox story fits best.Picking the river one.",
+            id="whole_item_carries_more_in_its_second_summary_part",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_thinking_streamed_without_an_item_id_is_sent_and_billed_once_when_its_whole_item_follows(
+    streamed: str, whole_item_parts: tuple[str, ...], thinking_sent_once: str
+) -> None:
+    relayed: Final = await _relay_deltas_without_an_item_id_then_their_whole_item(
+        "response.reasoning_summary_text.delta", streamed, whole_item_parts, blocks=1
+    )
+
+    assert relayed.blocks_opened_and_closed == ("content_block_start 0", "content_block_stop 0")
+    assert "".join(relayed.thinking) == thinking_sent_once
+    assert relayed.billed_output_tokens == litellm.token_counter(model="gpt-5.4-nano", text=thinking_sent_once)
+
+
+@pytest.mark.parametrize(
+    ("delta_type", "streamed", "whole_item_text"),
+    [
+        pytest.param(
+            "response.reasoning_text.delta",
+            "Foxes like rivers, so the river story fits.",
+            "Weighing which fox story fits best.",
+            id="summary_of_raw_reasoning_the_client_already_has",
+        ),
+        pytest.param(
+            "response.reasoning_summary_text.delta",
+            "Weighing which fox story fits best.",
+            "Picked the river story after all.",
+            id="summary_reworded_since_it_was_streamed",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_whole_reasoning_item_that_does_not_continue_thinking_streamed_without_an_item_id_is_sent_and_billed_whole(
+    delta_type: str, streamed: str, whole_item_text: str
+) -> None:
+    relayed: Final = await _relay_deltas_without_an_item_id_then_their_whole_item(
+        delta_type, streamed, (whole_item_text,), blocks=2
+    )
+
+    assert relayed.blocks_opened_and_closed == (
+        "content_block_start 0",
+        "content_block_stop 0",
+        "content_block_start 1",
+        "content_block_stop 1",
+    )
+    assert relayed.thinking == (streamed, whole_item_text)
+    assert relayed.billed_output_tokens == litellm.token_counter(model="gpt-5.4-nano", text=streamed + whole_item_text)
+
+
+@pytest.mark.asyncio
+async def test_a_whole_reasoning_item_from_the_mcp_tool_loop_is_relayed_as_thinking_and_billed_on_disconnect() -> None:
+    provider_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, stream=_ProviderStreamThatHangsAfterAWholeReasoningItem()),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
+        request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    upstream: Final = MCPEnhancedStreamingIterator(base_iterator=provider_stream, mcp_events=[], tool_server_map={})
+    frames: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").__aiter__()
+    thinking: Final = [await frames.__anext__() for _ in range(3)][-1]
+
+    partial: Final = provider_stream.partial_response_on_disconnect()
+    await provider_stream.aclose()
+
+    assert thinking["delta"] == {"type": "thinking_delta", "thinking": "Weighing which fox story fits best."}
+    assert partial is not None, "thinking relayed through the MCP tool loop must still be billed"
+    assert partial.response.usage.output_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", text="Weighing which fox story fits best."
+    )
 
 
 def test_an_mcp_call_streams_as_its_tool_use_and_result_blocks_before_the_answer() -> None:

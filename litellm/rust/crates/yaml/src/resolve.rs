@@ -49,7 +49,7 @@ fn is_float(text: &str) -> bool {
     if text.starts_with('.') && digit_run(&text[1..]) {
         return true;
     }
-    let unsigned = unsigned(text);
+    let unsigned = strip_sign(text);
     if matches!(unsigned, ".inf" | ".Inf" | ".INF") {
         return true;
     }
@@ -67,7 +67,7 @@ fn is_float(text: &str) -> bool {
 /// `[-+]?0b[0-1_]+`, `[-+]?0[0-7_]+`, `[-+]?(?:0|[1-9][0-9_]*)`, `[-+]?0x[0-9a-fA-F_]+` or
 /// `[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+`.
 fn is_int(text: &str) -> bool {
-    let unsigned = unsigned(text);
+    let unsigned = strip_sign(text);
     if let Some(digits) = unsigned.strip_prefix("0b") {
         return !digits.is_empty()
             && digits
@@ -94,7 +94,7 @@ fn is_int(text: &str) -> bool {
     rest.is_empty() || sexagesimal(rest).is_some_and(str::is_empty)
 }
 
-fn unsigned(text: &str) -> &str {
+fn strip_sign(text: &str) -> &str {
     text.strip_prefix(['-', '+']).unwrap_or(text)
 }
 

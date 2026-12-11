@@ -49,7 +49,7 @@ PRISM_MODELS = tuple(sorted(name for name in litellm.model_cost if name.startswi
 
 @pytest.mark.parametrize("model", PRISM_MODELS)
 def test_prism_model_cost_and_capabilities(model: str):
-    from litellm.cost_calculator import cost_per_token
+    from litellm.cost.dispatch import cost_per_token
 
     prompt_cost, completion_cost = cost_per_token(
         model=model,

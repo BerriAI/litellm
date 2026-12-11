@@ -49,7 +49,7 @@ from litellm.redis.stores.spend_counters import user_window_counter
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
 from litellm.proxy.utils import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
@@ -388,6 +388,43 @@ async def test_get_current_spend_fail_closed_rejects_when_unverifiable(monkeypat
     with pytest.raises(HTTPException) as exc:
         await ps.get_current_spend(counter_key="spend:key:abc", fallback_spend=1.0, max_budget=10.0)
     assert exc.value.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fail_closed", "fallback_authoritative", "admitted_spend"),
+    [(True, False, None), (True, True, 0.5), (False, False, 0.5)],
+)
+async def test_get_current_spend_cached_spend_above_counter_with_db_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+    fail_closed: bool,
+    fallback_authoritative: bool,
+    admitted_spend: float | None,
+) -> None:
+    """No Redis value and no DB read: a cached spend above the per-pod counter is as
+    unverified as the counter, so fail-closed rejects it unless the caller vouches for it."""
+    from fastapi import HTTPException
+
+    _spend_counters(monkeypatch, fail=True, memory={"spend:key:abc": 0.1})
+    monkeypatch.setattr(ps, "general_settings", {"fail_closed_budget_enforcement": fail_closed})
+    unreachable_db: Final = MagicMock()
+    unreachable_db.db.litellm_verificationtoken.find_unique = AsyncMock(side_effect=ConnectionError("db down"))
+    monkeypatch.setattr(ps, "prisma_client", unreachable_db)
+
+    async def read_spend() -> float:
+        return await ps.get_current_spend(
+            counter_key="spend:key:abc",
+            fallback_spend=0.5,
+            max_budget=1.0,
+            fallback_authoritative=fallback_authoritative,
+        )
+
+    if admitted_spend is None:
+        with pytest.raises(HTTPException) as exc:
+            await read_spend()
+        assert exc.value.status_code == 503, exc.value.detail
+    else:
+        assert await read_spend() == admitted_spend
 
 
 @pytest.mark.asyncio
@@ -898,7 +935,7 @@ async def test_increment_spend_counters_pipeline_failure_invalidates_all_counter
     instead of trusting a value the write may have partially applied."""
     spend = _warm_counters_behind_a_failing_pipeline(monkeypatch, failure="transport")
 
-    with pytest.raises(NativeRedisStoreError):
+    with pytest.raises(RedisStoreError):
         await _increment_every_spend_counter()
 
     _assert_every_pending_counter_invalidated(spend)
@@ -1225,7 +1262,7 @@ async def test_apply_spend_counter_increments_redis_timeout_invalidates_and_retu
 async def test_apply_spend_counter_increments_other_redis_error_invalidates_and_raises(monkeypatch):
     spend = _spend_counters(monkeypatch, memory={"spend:key:k": 1.0, "spend:team:t": 1.0}, fail_pipelines=True)
 
-    with pytest.raises(NativeRedisStoreError, match="transport"):
+    with pytest.raises(RedisStoreError, match="transport"):
         await ps._apply_spend_counter_increments(_two_pending_increments())
 
     assert spend.memory == {}
@@ -1351,7 +1388,7 @@ async def test_ensure_spend_counter_initialized_cold_seed_raises_when_redis_fail
     _cache_end_user_spend(monkeypatch, "redis-down", 6.0)
     monkeypatch.setattr(ps, "prisma_client", None)
 
-    with pytest.raises(NativeRedisStoreError, match="transport"):
+    with pytest.raises(RedisStoreError, match="transport"):
         await ps._ensure_spend_counter_initialized(
             counter_key="spend:end_user:redis-down", source_cache_key=AuthObject.end_user("redis-down")
         )
@@ -1383,7 +1420,7 @@ async def test_ensure_spend_counter_initialized_cold_seed_does_not_increment_whe
     _cache_end_user_spend(monkeypatch, "slow-redis", 6.0)
     monkeypatch.setattr(ps, "prisma_client", None)
 
-    with pytest.raises(NativeRedisStoreError, match="timeout"):
+    with pytest.raises(RedisStoreError, match="timeout"):
         await ps._ensure_spend_counter_initialized(
             counter_key="spend:end_user:slow-redis", source_cache_key=AuthObject.end_user("slow-redis")
         )
@@ -1552,7 +1589,7 @@ async def test_increment_spend_counter_cache_redis_error_raises_and_invalidates(
 ):
     spend = _spend_counters(monkeypatch, memory={"spend:key:k": 3.0}, fail=True)
 
-    with pytest.raises(NativeRedisStoreError):
+    with pytest.raises(RedisStoreError):
         await ps._increment_spend_counter_cache(counter_key="spend:key:k", increment=1.0)
 
     assert spend.memory == {}
@@ -1592,7 +1629,7 @@ async def test_invalidate_spend_counter_swallows_redis_failure_no_raise(monkeypa
 async def test_update_cache_user_cache_failure_invalid_state_is_swallowed(monkeypatch):
     """An inner _update_user_cache raising must not propagate — update_cache
     catches and logs, the public coroutine still completes normally."""
-    cache, _ = shared_cache(FakeAuthCache(fail=NativeRedisStoreError("transport", "cache down")))
+    cache, _ = shared_cache(FakeAuthCache(fail=RedisStoreError("transport", "cache down")))
     monkeypatch.setattr(litellm, "max_budget", 100.0)
 
     result = await ps.update_cache(

@@ -23,7 +23,7 @@ impl Verifier {
     }
 
     /// `client` is built only for a license the key did not sign, so a signed license never touches the network
-    pub async fn entitlements(
+    pub async fn verify(
         &self,
         license: &str,
         client: impl FnOnce() -> Result<Client, litellm_http::Error>,
@@ -83,7 +83,7 @@ mod tests {
         let server = license_server(ResponseTemplate::new(200), 0).await;
 
         let entitlements = verifier(&server)
-            .entitlements(&license("2999-01-01"), || {
+            .verify(&license("2999-01-01"), || {
                 panic!("a signed license must not reach the license server")
             })
             .await;
@@ -108,7 +108,7 @@ mod tests {
             .await;
 
         let entitlements = verifier(&server)
-            .entitlements(UNSIGNED, || Ok(Client::for_test()))
+            .verify(UNSIGNED, || Ok(Client::for_test()))
             .await;
 
         assert_eq!(entitlements, expected);
@@ -124,7 +124,7 @@ mod tests {
         .await;
 
         let entitlements = verifier(&server)
-            .entitlements(&license("2000-01-01"), || Ok(Client::for_test()))
+            .verify(&license("2000-01-01"), || Ok(Client::for_test()))
             .await;
 
         assert_eq!(entitlements, Entitlements::ServerVerified);
@@ -136,7 +136,7 @@ mod tests {
         let server = license_server(ResponseTemplate::new(503), 3).await;
 
         let entitlements = verifier(&server)
-            .entitlements(UNSIGNED, || Ok(Client::for_test()))
+            .verify(UNSIGNED, || Ok(Client::for_test()))
             .await;
 
         assert_eq!(entitlements, Entitlements::Community);

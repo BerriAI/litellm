@@ -6,8 +6,8 @@ mod python;
 use serde_json::{Map, Value};
 
 use self::python::{
-    Py, big_int_as_float, json_length, length, py, python_float_text, python_int_text, str_length,
-    text, truncated, truthy,
+    Py, big_int_as_float, float_to_int, json_length, length, py, python_float_text,
+    python_int_text, str_length, text, truthy,
 };
 use crate::{arithmetic::no_max_tokens_output_floor, limiter::CapSettings};
 
@@ -24,7 +24,7 @@ const ANTHROPIC_MESSAGES: [&str; 2] = ["anthropic_messages", "aanthropic_message
 const EMBEDDING: [&str; 2] = ["aembedding", "embedding"];
 const TEXT_COMPLETION: [&str; 2] = ["atext_completion", "text_completion"];
 const EXTRACTION: [&str; 2] = ["extraction", "aextraction"];
-const REALTIME: [&str; 1] = ["_arealtime"];
+const SOCKET_OPENS: [&str; 2] = ["_arealtime", "_aresponses_websocket"];
 const MEDIA_TYPES: [&str; 10] = [
     "file",
     "input_file",
@@ -89,14 +89,14 @@ fn is_embedding_request(request: &Map<String, Value>, call_type: &str) -> bool {
 
 fn output_cap_value(raw: &Value) -> Out<Option<i128>> {
     match py(raw)? {
-        Py::Int(int) => truncated(int as f64),
+        Py::Int(int) => float_to_int(int as f64),
         Py::BigInt(digits) => match big_int_as_float(digits) {
-            Some(float) => truncated(float),
+            Some(float) => float_to_int(float),
             None => Ok(None),
         },
-        Py::Float(float) => truncated(float),
+        Py::Float(float) => float_to_int(float),
         Py::Str(text) => match python_float_text(text)? {
-            Some(float) => truncated(float),
+            Some(float) => float_to_int(float),
             None => Ok(None),
         },
         Py::None | Py::Bool(_) | Py::List(_) | Py::Dict(_) => Ok(None),
@@ -149,7 +149,7 @@ fn candidate_value(value: &Value) -> Out<Option<i128>> {
         Py::Bool(_) => Ok(Some(1)),
         Py::Int(int) => Ok(Some(int)),
         Py::BigInt(_) => Err(PythonServed),
-        Py::Float(float) => truncated(float),
+        Py::Float(float) => float_to_int(float),
         Py::Str(text) => python_int_text(text),
         Py::None | Py::List(_) | Py::Dict(_) => Ok(None),
     }
@@ -376,7 +376,7 @@ pub fn input_and_output_tokens(
     let explicit = explicit_output_cap(request, call_type, cap)?;
     let generates_no_output = is_embedding_request(request, call_type)
         || EXTRACTION.contains(&call_type)
-        || REALTIME.contains(&call_type);
+        || SOCKET_OPENS.contains(&call_type);
     let floor = i128::from(no_max_tokens_output_floor(
         estimate.min_configured_tpm_limit,
         cap.default_max_tokens_estimate,
@@ -486,6 +486,7 @@ mod tests {
     #[case::text_completion_list(json!({"prompt": ["abcd", "efgh"]}), "text_completion", None, None, (2, 1024))]
     // 40 characters: 10 input, the Responses floor max(1024, 16).
     #[case::responses(json!({"input": "x".repeat(40)}), "aresponses", None, None, (10, 1024))]
+    #[case::responses_generate_false(json!({"input": "x".repeat(40), "generate": false}), "aresponses", None, None, (10, 1024))]
     // An explicit max_output_tokens below 16 is raised to the Responses minimum.
     #[case::responses_small_cap(json!({"input": "x".repeat(40), "max_output_tokens": 5}), "responses", None, None, (10, 16))]
     // From the newest compaction: "summ" (4) plus repr of {'role': 'user', 'content': 'hi'} (33) = 37 // 4 = 9.

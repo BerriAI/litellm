@@ -10,7 +10,7 @@ from litellm.caching.redis_batch import Batch, active_request_redis_batches
 from litellm.redis.stores._route import route
 from litellm.redis.stores.auth_cache.handle import AuthCacheHandle, TeamRoster
 from litellm.redis.stores.auth_cache.types import AUTH_CACHE_TARGET, AuthCacheSettings, WriteBack
-from litellm.rust_bridge._native import AuthObject, LocalSizes, NativeAuthCache, NativeRequestRedis
+from litellm.rust_bridge._rust import AuthCache, AuthObject, LocalSizes, RequestRedis
 
 if TYPE_CHECKING:
     from litellm.redis.stores.connection import RedisStores
@@ -24,7 +24,7 @@ __all__ = [
 ]
 
 
-def _built_request() -> NativeRequestRedis | None:
+def _built_request() -> RequestRedis | None:
     """The current request's native batches when a store op already built them; none built means none of its reads
     found a key absent yet."""
     request: Final = active_request_redis_batches()
@@ -58,10 +58,10 @@ class AuthCacheStore:
         return self._handle.has_redis
 
     @property
-    def native(self) -> NativeAuthCache:
+    def native(self) -> AuthCache:
         """The native store behind this one, which the native invalidation channel applies evictions to. Raises for
         any other handle, such as a test double, since evictions would never reach it."""
-        if not isinstance(self._handle, NativeAuthCache):
+        if not isinstance(self._handle, AuthCache):
             raise TypeError(f"the auth cache is backed by {type(self._handle).__name__}, not the native store")
         return self._handle
 
@@ -136,11 +136,14 @@ class AuthCacheStore:
         self._handle.delete_sync(keys)
 
     @with_service_target(AUTH_CACHE_TARGET)
-    async def read_missing(self, keys: Sequence[AuthObject]) -> Mapping[AuthObject, object]:
+    async def read_missing(
+        self, keys: Sequence[AuthObject], *, bool_ttl: float | None = None
+    ) -> Mapping[AuthObject, object]:
         """One read of ``keys`` (already missing in memory), on the request's pre-call batch inside a request, which
-        then notes the keys Redis lacks. Absent keys map to None; raises when Redis failed."""
+        then notes the keys Redis lacks. With bool_ttl, copy boolean hits to memory unless evicted during the read.
+        Absent keys map to None; raises when Redis failed."""
         target: Final = route(Batch.PRE_CALL)
-        pending: Final = self._handle.get_many(keys, target.send)
+        pending: Final = self._handle.get_many(keys, target.send, bool_ttl_seconds=bool_ttl)
         if pending is None:
             return MappingProxyType({})
         return MappingProxyType(dict(zip(keys, await target.result(pending), strict=True)))
@@ -167,8 +170,8 @@ class AuthCacheStore:
     def has_local_team(self, key: AuthObject) -> bool:
         return self._handle.local_team_fields(key, (), None) is not None
 
-    def add_local_team_spend(self, key: AuthObject, delta: float) -> bool:
-        return self._handle.add_local_team_spend(key, delta)
+    def add_local_spend(self, key: AuthObject, delta: float) -> bool:
+        return self._handle.add_local_spend(key, delta)
 
     def get_local_by_key(self, key: str) -> object:
         return self._handle.get_local_by_key(key)

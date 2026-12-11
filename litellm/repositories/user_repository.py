@@ -20,13 +20,44 @@ from litellm.repositories.base_repository import BaseRepository, DbRecord, recor
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
-from litellm.rust_bridge._native import RustUserRepository
+from litellm.rust_bridge._rust import RustUserRepository
 
 if TYPE_CHECKING:
     from prisma import Prisma
     from prisma import models as prisma_models
 
 _JSON_ENCODED_COLUMNS: Final = frozenset({"metadata", "model_spend", "model_max_budget", "budget_limits"})
+
+
+class LensUserPrivacy(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    opted_out: bool
+    excluded: bool
+
+
+class _PrivacyWriter(Protocol):
+    async def query_raw(self, query: str, *args: object) -> object: ...
+
+
+class _PrivacyClient(Protocol):
+    @property
+    def writer_db(self) -> _PrivacyWriter: ...
+
+
+_PRIVACY_ROWS: Final = TypeAdapter(tuple[LensUserPrivacy, ...])
+_PRIVACY_USER_IDS: Final = TypeAdapter(tuple[dict[str, str], ...])
+_GET_LENS_PRIVACY_SQL: Final = """
+SELECT lens_self_opted_out AS opted_out, lens_admin_excluded AS excluded
+FROM "LiteLLM_UserTable" WHERE user_id = $1
+"""
+_SET_LENS_PRIVACY_SQL: Final = """
+UPDATE "LiteLLM_UserTable"
+SET lens_self_opted_out = COALESCE($2::boolean, lens_self_opted_out),
+    lens_admin_excluded = COALESCE($3::boolean, lens_admin_excluded)
+WHERE user_id = $1
+RETURNING lens_self_opted_out AS opted_out, lens_admin_excluded AS excluded
+"""
 
 _SHADOWING_PLACEHOLDERS_SQL: Final = """
 SELECT p.user_id AS placeholder_user_id,
@@ -105,7 +136,7 @@ class _UserDb(Protocol):
 class _UserTransaction(_UserDb, Protocol):
     async def execute_raw(self, query: str) -> int: ...
 
-    async def query_raw(self, query: str) -> object: ...
+    async def query_raw(self, query: str, *args: object) -> object: ...
 
 
 class _PrismaClientView(Protocol):
@@ -153,6 +184,46 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
 
     async def find_by_id(self, id_value: str, id_field: str = "user_id") -> LiteLLM_UserTable | None:
         return await super().find_by_id(id_value, id_field)
+
+    @property
+    def _privacy_writer(self) -> _PrivacyWriter:
+        return require_attributes(self._connected_client(), _PrivacyClient, "writer_db").writer_db
+
+    async def list_lens_exclusions(self, cursor: str | None, limit: int) -> tuple[str, ...]:
+        rows: Final = _PRIVACY_USER_IDS.validate_python(
+            await self._privacy_writer.query_raw(
+                'SELECT user_id FROM "LiteLLM_UserTable" WHERE lens_admin_excluded '
+                "AND ($1::text IS NULL OR user_id > $1) "
+                "ORDER BY user_id LIMIT $2",
+                cursor,
+                limit,
+            )
+        )
+        return tuple(row["user_id"] for row in rows)
+
+    async def blocked_lens_owners(self, user_ids: frozenset[str]) -> frozenset[str]:
+        rows: Final = _PRIVACY_USER_IDS.validate_python(
+            await self._privacy_writer.query_raw(
+                'SELECT user_id FROM "LiteLLM_UserTable" WHERE (lens_self_opted_out OR lens_admin_excluded) '
+                "AND user_id IN (SELECT jsonb_array_elements_text($1::jsonb))",
+                json.dumps(tuple(user_ids)),
+            )
+        )
+        return frozenset(row["user_id"] for row in rows)
+
+    async def lens_privacy(self, user_id: str) -> LensUserPrivacy | None:
+        rows: Final = _PRIVACY_ROWS.validate_python(
+            await self._privacy_writer.query_raw(_GET_LENS_PRIVACY_SQL, user_id)
+        )
+        return rows[0] if rows else None
+
+    async def set_lens_privacy(
+        self, user_id: str, *, opted_out: bool | None = None, excluded: bool | None = None
+    ) -> LensUserPrivacy | None:
+        rows: Final = _PRIVACY_ROWS.validate_python(
+            await self._privacy_writer.query_raw(_SET_LENS_PRIVACY_SQL, user_id, opted_out, excluded)
+        )
+        return rows[0] if rows else None
 
     async def resolve_for_auth(
         self,

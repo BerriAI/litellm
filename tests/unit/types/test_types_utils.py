@@ -926,6 +926,24 @@ def test_image_response_keeps_background():
     assert response.model_dump()["background"] == "transparent"
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (("output_format", "png"), ("size", "1024x1024"), ("quality", "high"), ("background", "transparent")),
+)
+def test_image_response_serializes_only_known_render_settings(field: str, value: str) -> None:
+    response: Final = ImageResponse(created=1, data=[ImageObject(b64_json="aGk=")])
+
+    assert getattr(response, field) is None
+    assert field not in response.model_dump()
+    assert field not in json.loads(response.model_dump_json())
+
+    setattr(response, field, value)
+
+    assert getattr(response, field) == value
+    assert response.model_dump(include={field}) == {field: value}
+    assert json.loads(response.model_dump_json(include={field})) == {field: value}
+
+
 def test_image_response_serialization_honors_dump_options():
     response: Final = ImageResponse(
         data=[

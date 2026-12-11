@@ -17,7 +17,7 @@ from litellm.rust_bridge.bindings import NativeBinding
 from litellm.utils import huggingface_tokenizer_kind
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import Tokenizer as NativeTokenizer
+    from litellm.rust_bridge._rust import Tokenizer as NativeTokenizer
 
 RustTokenizer = Literal["anthropic", "cl100k_base", "o200k_base"]
 

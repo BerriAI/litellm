@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 /// The public call as Python bound it: `base` holds the positional arguments by name plus
 /// the signature defaults, `kwargs` the caller's keyword dict.
 #[derive(FromPyObject)]
-pub(crate) struct NativeCall<'py> {
+pub(crate) struct RustCall<'py> {
     #[pyo3(attribute)]
     args: Bound<'py, PyTuple>,
     #[pyo3(attribute, from_py_with = mapping_dict)]
@@ -35,9 +35,9 @@ pub(crate) struct NativeCall<'py> {
     base: Bound<'py, PyDict>,
 }
 
-impl<'py> NativeCall<'py> {
+impl<'py> RustCall<'py> {
     /// The call before any hook ran, for the reads that admit or decline it.
-    fn resolved(&self) -> PyResult<Bound<'py, PyDict>> {
+    fn effective_args(&self) -> PyResult<Bound<'py, PyDict>> {
         effective_py_args(&self.base, &self.kwargs)
     }
 
@@ -136,7 +136,7 @@ fn mapping_dict<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> 
 fn call_hooks(
     py: Python<'_>,
     operation: LoggingOperation,
-    call: &NativeCall<'_>,
+    call: &RustCall<'_>,
     asynchronous: bool,
 ) -> PyResult<(Py<PyDict>, LegacyLogging)> {
     let call = PublicCall::capture(&call.base, &call.args, &call.kwargs)?;
@@ -286,7 +286,7 @@ mod tests {
     fn route_arguments_that_fail_to_convert_raise_value_error(#[case] name: &str) {
         Python::initialize();
         Python::attach(|py| {
-            let module = crate::native_module(py);
+            let module = crate::rust_module(py);
 
             let locals = PyDict::new(py);
             py.run(
@@ -323,7 +323,7 @@ value = Broken()
     fn sync_and_async_routes_apply_the_same_input_validation() {
         Python::initialize();
         Python::attach(|py| {
-            let module = crate::native_module(py);
+            let module = crate::rust_module(py);
 
             let invalid_headers = PyList::empty(py);
             let kwargs = PyDict::new(py);
@@ -357,7 +357,7 @@ value = Broken()
     fn missing_and_explicit_none_optional_params_share_the_next_error() {
         Python::initialize();
         Python::attach(|py| {
-            let module = crate::native_module(py);
+            let module = crate::rust_module(py);
             let audio = PyDict::new(py);
             let transcribe = |optional_params: Option<Bound<'_, PyAny>>| {
                 let kwargs = PyDict::new(py);
@@ -387,7 +387,7 @@ value = Broken()
     fn route_input_validation_preserves_left_to_right_order() {
         Python::initialize();
         Python::attach(|py| {
-            let module = crate::native_module(py);
+            let module = crate::rust_module(py);
             let invalid = PyList::empty(py);
 
             let headers_kwargs = PyDict::new(py);

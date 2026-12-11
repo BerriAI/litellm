@@ -1,4 +1,4 @@
-"""The ledger's post-call spend counter step, run in Rust by ``NativeBudgets.charge_counters``.
+"""The ledger's post-call spend counter step, run in Rust by ``Budgets.charge_counters``.
 
 Rust settles the customer hierarchy, reconciles the reservation, warms and seeds every counter, sends the increments
 in one pipeline and stamps the reservation. The host here answers only what the proxy alone knows, a whole batch per

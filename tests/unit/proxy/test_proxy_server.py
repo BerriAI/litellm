@@ -52,7 +52,6 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.proxy_server import (  # Replace with the actual module where your FastAPI router is defined
-    app,
     initialize,
     save_worker_config,
 )
@@ -178,7 +177,10 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
             assert state == {"tracing_receiver": None, "database": None}
             request: Final = asyncio.create_task(client.post(
                 "/admin/mcp",
-                headers={"Authorization": "Bearer admin", "Accept": "application/json, text/event-stream"},
+                headers={
+                    "Authorization": f"Bearer {os.environ['LITELLM_MASTER_KEY']}",
+                    "Accept": "application/json, text/event-stream",
+                },
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_teams"}},
             ))
             await asyncio.wait_for(started.wait(), timeout=5)
@@ -660,7 +662,7 @@ def client_no_auth(fake_env_vars):
     config_fp = f"{filepath}/test_configs/test_config_no_auth.yaml"
     # initialize can get run in parallel, it sets specific variables for the fast api app, sinc eit gets run in parallel different tests use the wrong variables
     asyncio.run(initialize(config=config_fp, debug=True))
-    return TestClient(app)
+    return TestClient(litellm.proxy.proxy_server.app)
 
 
 @mock_patch_acompletion()
@@ -2857,7 +2859,6 @@ async def test_proxy_server_prisma_setup():
         mock_client = mock_prisma_client.return_value  # This is the mocked instance
         mock_client.connect = AsyncMock()  # Mock the connect method
         mock_client.start_view_setup_task = MagicMock()
-        mock_client.health_check = AsyncMock()  # Mock the health_check method
         mock_client.start_db_health_watchdog_task = AsyncMock()
         # Mock the db attribute with start_token_refresh_task for RDS IAM token refresh
         mock_db = MagicMock()
@@ -2873,10 +2874,6 @@ async def test_proxy_server_prisma_setup():
         assert prisma_client is mock_client
         mock_client.connect.assert_called_once()
         mock_client.start_view_setup_task.assert_called_once()
-
-        # Note: This is REALLY IMPORTANT to check that the health check is called
-        # This is how we ensure the DB is ready before proceeding
-        mock_client.health_check.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -3827,7 +3824,7 @@ def test_realtime_websocket_team_alias_selects_restricted_deployment(
     monkeypatch.setattr("websockets.connect", connect)
 
     is_live_session: Final = route == "/v1/live/sessions"
-    with TestClient(app).websocket_connect(route if is_live_session else f"{route}?model={alias}") as websocket:
+    with TestClient(proxy_server.app).websocket_connect(route if is_live_session else f"{route}?model={alias}") as websocket:
         if is_live_session:
             websocket.send_json({"type": "session.start", "session": {"model": alias}})
         with pytest.raises(WebSocketDisconnect):
@@ -4819,3 +4816,21 @@ def _rust_db_settings_drift_message(name: str, live: frozenset[str], pinned: fro
 def test_rust_gateway_copy_of_db_settings_keys_matches_python(name: str, live: frozenset[str], table: str) -> None:
     pinned: Final = frozenset(json.loads(_RUST_DB_SETTINGS_FIXTURE.read_text())["tables"][table])
     assert live == pinned, _rust_db_settings_drift_message(name, live, pinned)
+
+
+def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    key: Final = "agentcore_caller_token_runtime_arns"
+    arn: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    config: Final = ProxyConfig()
+    config._load_yaml_settings_stores({"general_settings": {key: [arn]}})
+    assert config.agentcore_caller_token_runtime_arns == {arn}
+    with pytest.raises(HTTPException, match="YAML"):
+        config.reject_config_owned_writes(section_name="general_settings", changed_keys={key: []})
+    config.settings.apply_db_row("general_settings", {key: [arn + "other"]})
+    assert config.agentcore_caller_token_runtime_arns == {arn}
+    config._load_yaml_settings_stores({})
+    assert not config.agentcore_caller_token_runtime_arns

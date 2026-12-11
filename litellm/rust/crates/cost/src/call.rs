@@ -3,7 +3,7 @@ use crate::price::{Channel, Prices, Residency, ServiceTier};
 /// Facts about the call, never about the row or the provider
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallContext {
-    /// Requested service tier, `"fast"` maps to `Priority` as on main
+    /// Requested service tier, `"fast"` maps to `Priority` as in Python
     pub tier: ServiceTier,
     /// Online, batch or decisions
     pub channel: Channel,
@@ -34,7 +34,7 @@ pub enum Speed {
     Fast,
 }
 
-/// Anthropic and Bedrock `inference_geo`, lowercased as on main
+/// Anthropic and Bedrock `inference_geo`, lowercased as in Python
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(from = "String"))]
 pub struct InferenceGeo(Box<str>);

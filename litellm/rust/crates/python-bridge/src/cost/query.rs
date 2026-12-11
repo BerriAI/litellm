@@ -1,18 +1,18 @@
-//! The pricing queries Python asks `NativeModelCostMap`: `price`, `bound`, `rates` and `adjust`. Each takes the raw
+//! The pricing queries Python asks `ModelCostMap`: `price`, `bound`, `rates` and `adjust`. Each takes the raw
 //! facts Python read off its own objects as a document and hands them to litellm-cost over one call's view of the
 //! live table, then answers with a Python value. A call the core does not price answers `None`, and Python prices it
 //! the old way
 
 use std::sync::Arc;
 
-use litellm_callbacks_legacy_python::NativeReceipt;
+use litellm_callbacks_legacy_python::RustReceipt;
 use litellm_cost::adjust::CostConfig;
 use litellm_cost::adjust::{AdjustmentKey, Discounts, MarginRule, Margins, adjust as adjusted};
 use litellm_cost::bound::{
     BoundModel, BoundPolicy, BoundQuery, CostShape, FlatSource, GroupRates, RequestCaps,
 };
 use litellm_cost::candidates::{
-    PricingRows, PricingTable, TokenCall, priced, priced_ref, pricing_rows,
+    PricingRows, PricingTable, TokenCall, price_token_call, priced_ref, pricing_rows,
 };
 use litellm_cost::price::{InputUnit, Meter, OutputUnit, TokenKind};
 use litellm_cost::rates::{Pricing, RatesQuery};
@@ -65,10 +65,10 @@ enum FlatFacts {
 #[pyclass(
     frozen,
     get_all,
-    name = "NativeRateCard",
-    module = "litellm.rust_bridge._native"
+    name = "RateCard",
+    module = "litellm.rust_bridge._rust"
 )]
-pub(crate) struct NativeRateCard {
+pub(crate) struct RateCard {
     /// `priced`, `explicitly_free` or `unpriced`
     pricing: &'static str,
     input_cost_per_token: Option<f64>,
@@ -80,7 +80,7 @@ pub(crate) struct NativeRateCard {
 }
 
 /// `cost_discount_config` and `cost_margin_config` read the way `_apply_cost_discount` and `_apply_cost_margin` read
-/// them. A discount main could not multiply is left out
+/// them. A discount Python could not multiply is left out
 pub(crate) fn adjustment_config(
     discount: &Bound<'_, PyAny>,
     margin: &Bound<'_, PyAny>,
@@ -123,19 +123,19 @@ pub(crate) fn price<V: CatalogView + ?Sized>(
     lookup: &CostLookup<'_, V>,
     document: &Bound<'_, PyAny>,
     row: Option<&Bound<'_, PyMapping>>,
-) -> PyResult<Option<NativeReceipt>> {
+) -> PyResult<Option<RustReceipt>> {
     let call: TokenCall = from_py_argument(document)?;
     let row = row.map(row_fields).transpose()?;
     let per_call =
         row.map(|fields| move |provider: &str| LoweredRow::lower(Arc::new(fields), provider));
-    priced(lookup, call, per_call)
-        .map(|receipt| NativeReceipt::new(py, &receipt))
+    price_token_call(lookup, call, per_call)
+        .map(|receipt| RustReceipt::new(py, &receipt))
         .transpose()
 }
 
 /// The Messages route's pricing over the snapshot taken when the call was set up. Each call reads that snapshot
 /// through one `CostLookup`, and `litellm_inference_messages::price_call` reads the call the way `completion_cost`
-/// reads a native `/v1/messages` result on main
+/// reads a Rust `/v1/messages` result in Python
 pub(crate) struct RoutePricing {
     snapshot: Arc<CostSnapshot>,
 }
@@ -155,7 +155,7 @@ impl litellm_inference_messages::Pricing for RoutePricing {
 }
 
 /// The legacy budget hold and input floor, `(None, None)` when no shape prices. `rows` are the model info mappings
-/// the shapes read, as main read them, so they are priced for this call alone
+/// the shapes read, as Python read them, so they are priced for this call alone
 pub(crate) fn bound<V: CatalogView + ?Sized>(
     lookup: &CostLookup<'_, V>,
     document: &Bound<'_, PyAny>,
@@ -204,7 +204,7 @@ pub(crate) fn bound<V: CatalogView + ?Sized>(
         request: document.request,
         policy: BoundPolicy::Legacy,
     };
-    let held = litellm_cost::bound(&source, &query);
+    let held = litellm_cost::estimate_cost_bound(&source, &query);
     Ok((held.max, held.input_floor))
 }
 
@@ -212,7 +212,7 @@ pub(crate) fn bound<V: CatalogView + ?Sized>(
 pub(crate) fn rates<V: CatalogView + ?Sized>(
     lookup: &CostLookup<'_, V>,
     key: &str,
-) -> Option<NativeRateCard> {
+) -> Option<RateCard> {
     let row = lookup.row_at(key)?;
     let at = priced_ref(&row);
     let rows: PricingRows<LoweredRow> = pricing_rows(lookup, [], [row]);
@@ -225,7 +225,7 @@ pub(crate) fn rates<V: CatalogView + ?Sized>(
     )?;
     let declared = card.declared;
     let rate = |meter: Meter| card.rate(&meter).map(|rate| rate.get());
-    Some(NativeRateCard {
+    Some(RateCard {
         pricing: match card.pricing {
             Pricing::Priced => "priced",
             Pricing::ExplicitlyFree => "explicitly_free",
@@ -240,15 +240,31 @@ pub(crate) fn rates<V: CatalogView + ?Sized>(
     })
 }
 
-/// `_apply_cost_discount` then `_apply_cost_margin`: the adjusted cost, the discount percent and amount, and the
-/// margin percent, fixed amount and total
+/// A cost after `_apply_cost_discount` then `_apply_cost_margin`
+#[pyclass(
+    frozen,
+    get_all,
+    name = "AdjustedCost",
+    module = "litellm.rust_bridge._rust"
+)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct AdjustedCost {
+    cost: f64,
+    discount_percent: f64,
+    discount_amount: f64,
+    margin_percent: f64,
+    margin_fixed_amount: f64,
+    margin_total_amount: f64,
+}
+
+/// `_apply_cost_discount` then `_apply_cost_margin`
 pub(crate) fn adjust(
     config: &CostConfig,
     cost: f64,
     provider: Option<&str>,
     model: Option<&str>,
     region: Option<&str>,
-) -> (f64, f64, f64, f64, f64, f64) {
+) -> AdjustedCost {
     let applied = adjusted(
         &config.discounts,
         &config.margins,
@@ -259,14 +275,14 @@ pub(crate) fn adjust(
             region,
         },
     );
-    (
-        applied.cost,
-        applied.discount.percent,
-        applied.discount.amount,
-        applied.margin.percent,
-        applied.margin.fixed,
-        applied.margin.total,
-    )
+    AdjustedCost {
+        cost: applied.cost,
+        discount_percent: applied.discount.percent,
+        discount_amount: applied.discount.amount,
+        margin_percent: applied.margin.percent,
+        margin_fixed_amount: applied.margin.fixed,
+        margin_total_amount: applied.margin.total,
+    }
 }
 
 #[cfg(test)]

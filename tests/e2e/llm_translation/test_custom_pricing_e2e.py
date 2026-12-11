@@ -3,107 +3,114 @@
 Each test registers the deployment(s) it needs through /model/new (deleted on
 teardown) instead of relying on a statically configured model, so the check is
 self-contained and never inherits pricing another suite or a stale config left on
-the shared proxy. custom-priced-flash sets input/output rates deliberately far
-above the canonical gemini price; the isolation sibling shares the same
-gemini/gemini-3.8-flash backend but sets no override. Three behaviors are checked
-independently:
+the shared proxy. Custom-priced deployments set input/output rates deliberately far
+above the canonical price; the isolation sibling shares the same
+gemini/gemini-3.8-flash backend but sets no override. Default prices are checked on
+the basic chat translation tests' own calls. Behaviors checked:
 
-- billing: a real call's logged cost breakdown charges input and output tokens at
-  the custom rates, each component checked separately (a base-rate bill lands
-  ~100x lower; a swapped input/output rate passes a total-only check but not this)
-- reporting: /model/info surfaces those rates for the deployment
+- billing: the expected charge is computed here from the usage the caller got back
+  and the configured rates, never by litellm's cost calculator. The logged input and
+  output costs and the persisted spend must equal it, and the logged token counts
+  must equal the returned usage (a base-rate bill lands ~100x lower than a custom
+  one; a swapped input/output rate passes a total-only check but not this)
+- reporting: /model/info surfaces the custom rates for the deployment
 - isolation: the sibling keeps its own price; an override that leaks into the
   shared backend cost map (LIT-3897) misprices it, making the sibling's rate match
   the custom one and failing the isolation check
 """
 
-import time
+from dataclasses import dataclass
+from typing import Final
 
 import pytest
-from pydantic import BaseModel, RootModel
 
 from e2e_config import unique_marker
 from e2e_metadata import Domain, Mode, Provider, Route, Subject, meta
+from exact_billing import assert_billed, poll_billed_row
 from proxy_client import ProxyClient
-from e2e_http import Success, unwrap
 from lifecycle import ResourceManager
-from models import (
-    ChatBody,
-    ChatMessage,
-    LiteLLMParamsBody,
-    ModelInfoEntry,
-    SpendLogsParams,
-)
+from models import LiteLLMParamsBody, ModelInfoEntry, Usage, uncached_token_charge
+from sdk_clients import NO_PROXY_CACHE, SdkClients
 
 pytestmark = pytest.mark.e2e
 
-BACKEND_MODEL = "gemini/gemini-3.8-flash"
-GEMINI_API_KEY = "os.environ/GEMINI_API_KEY"
-CUSTOM_INPUT_RATE = 5e-05
-CUSTOM_OUTPUT_RATE = 1e-04
+CUSTOM_INPUT_RATE: Final = 5e-05
+CUSTOM_OUTPUT_RATE: Final = 1e-04
 
 
-class _CostBreakdown(BaseModel):
-    input_cost: float | None = None
-    output_cost: float | None = None
+@dataclass(frozen=True, slots=True)
+class _PricedRoute:
+    provider: Provider
+    params: LiteLLMParamsBody
 
 
-class _RowMetadata(BaseModel):
-    cost_breakdown: _CostBreakdown | None = None
+GEMINI: Final = _PricedRoute(
+    Provider.GEMINI,
+    LiteLLMParamsBody(model="gemini/gemini-3.8-flash", api_key="os.environ/GEMINI_API_KEY"),
+)
+VERTEX: Final = _PricedRoute(
+    Provider.VERTEX_AI,
+    LiteLLMParamsBody(
+        model="vertex_ai/gemini-3.8-flash", vertex_project="os.environ/VERTEXAI_PROJECT", vertex_location="global"
+    ),
+)
+BEDROCK_CONVERSE: Final = _PricedRoute(
+    Provider.BEDROCK,
+    LiteLLMParamsBody(
+        model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        aws_access_key_id="os.environ/AWS_ACCESS_KEY_ID",
+        aws_secret_access_key="os.environ/AWS_SECRET_ACCESS_KEY",
+        aws_region_name="os.environ/AWS_REGION",
+    ),
+)
+AZURE_OPENAI: Final = _PricedRoute(
+    Provider.AZURE,
+    LiteLLMParamsBody(
+        model="azure/gpt-5.4-nano",
+        api_base="os.environ/AZURE_API_BASE",
+        api_key="os.environ/AZURE_API_KEY",
+        api_version="v1",
+    ),
+)
 
 
-class _SpendRow(BaseModel):
-    request_id: str | None = None
-    prompt_tokens: int | None = None
-    completion_tokens: int | None = None
-    metadata: _RowMetadata | None = None
-
-
-class _SpendRows(RootModel[list[_SpendRow]]):
-    pass
-
-
-def _approx_equal(actual: float, expected: float) -> bool:
-    """Within 1% or 1e-9 absolute - spend math, not exact float identity."""
-    return abs(actual - expected) <= max(1e-9, abs(expected) * 1e-2)
-
-
-def _provision(
-    proxy: ProxyClient,
-    resources: ResourceManager,
-    prefix: str,
-    *,
-    input_cost_per_token: float | None,
-    output_cost_per_token: float | None,
-) -> str:
-    """Register a fresh gemini/gemini-3.8-flash deployment (deleted on teardown) and
-    return its model name. With the cost fields set the deployment carries a custom
-    pricing override; with them None it is a plain sibling on the same backend. The
-    marker keeps the name unique so concurrent runs on the shared proxy never
-    collide."""
-    model_name = f"{prefix}-{unique_marker()}"
-    model_id = proxy.create_model(
-        model_name,
-        LiteLLMParamsBody(
-            model=BACKEND_MODEL,
-            api_key=GEMINI_API_KEY,
-            input_cost_per_token=input_cost_per_token,
-            output_cost_per_token=output_cost_per_token,
-        ),
+def _routes(*routes: _PricedRoute) -> tuple[object, ...]:
+    return tuple(
+        pytest.param(
+            route,
+            id=route.provider.value,
+            marks=meta(
+                Subject(
+                    domain=Domain.COST_MAP,
+                    route=Route.SPEND_REPORTING,
+                    providers=(route.provider,),
+                    models=(route.params.model,),
+                    mode=Mode.NONSTREAM,
+                )
+            ),
+        )
+        for route in routes
     )
+
+
+def _provision(proxy: ProxyClient, resources: ResourceManager, prefix: str, params: LiteLLMParamsBody) -> str:
+    """Register a fresh deployment (deleted on teardown) and return its model name.
+    The marker keeps the name unique so concurrent runs on the shared proxy never
+    collide."""
+    model_name: Final = f"{prefix}-{unique_marker()}"
+    model_id: Final = proxy.create_model(model_name, params)
     resources.defer(lambda: proxy.delete_model(model_id))
     return model_name
 
 
-def _provision_custom_priced(
-    proxy: ProxyClient, resources: ResourceManager
-) -> str:
+def _provision_custom_priced(proxy: ProxyClient, resources: ResourceManager, route: _PricedRoute = GEMINI) -> str:
     return _provision(
         proxy,
         resources,
-        "custom-priced-flash",
-        input_cost_per_token=CUSTOM_INPUT_RATE,
-        output_cost_per_token=CUSTOM_OUTPUT_RATE,
+        "custom-priced",
+        route.params.model_copy(
+            update={"input_cost_per_token": CUSTOM_INPUT_RATE, "output_cost_per_token": CUSTOM_OUTPUT_RATE}
+        ),
     )
 
 
@@ -114,92 +121,33 @@ def _model_info_entry(entries: list[ModelInfoEntry], model_name: str) -> ModelIn
     pytest.fail(f"{model_name} absent from /model/info; the override did not load")
 
 
-def _poll_breakdown_row(proxy: ProxyClient, key: str, response_id: str | None) -> _SpendRow:
-    """Poll /spend/logs until the call's row lands with a cost breakdown (rows
-    flush ~60s behind the call via proxy_batch_write_at)."""
-    deadline = time.monotonic() + proxy.poll_timeout
-    while time.monotonic() < deadline:
-        result = proxy.transport.get(
-            "/spend/logs",
-            headers=proxy.transport.master,
-            params=SpendLogsParams(api_key=key),
-            response_type=_SpendRows,
-        )
-        match result:
-            case Success(data=data):
-                rows = data.root
-            case _:
-                rows = []
-        priced = [
-            row
-            for row in rows
-            if row.metadata
-            and row.metadata.cost_breakdown
-            and row.metadata.cost_breakdown.input_cost is not None
-        ]
-        for row in priced:
-            if response_id and row.request_id == response_id:
-                return row
-        if priced and response_id is None:
-            return priced[0]
-        time.sleep(proxy.poll_interval)
-    pytest.fail("no spend row with a cost breakdown landed before the deadline")
+def _uncached_call(sdk: SdkClients, key: str, model: str) -> tuple[str, Usage]:
+    response: Final = sdk.openai(key).chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": f"reply with one word {unique_marker()}"}],
+        max_tokens=16,
+        extra_body=NO_PROXY_CACHE,
+    )
+    assert response.usage is not None, f"the response carried no usage to bill: {response}"
+    return response.id, Usage.model_validate_json(response.usage.model_dump_json())
 
 
 class TestCustomPricing:
-    @meta(
-        Subject(
-            domain=Domain.COST_MAP,
-            route=Route.SPEND_REPORTING,
-            providers=(Provider.GEMINI,),
-            models=(BACKEND_MODEL,),
-            mode=Mode.NONSTREAM,
-        )
-    )
+    @pytest.mark.parametrize("route", _routes(GEMINI, VERTEX, BEDROCK_CONVERSE, AZURE_OPENAI))
     def test_custom_pricing_is_billed_at_configured_rate(
         self,
         proxy: ProxyClient,
         resources: ResourceManager,
         scoped_key: str,
+        sdk: SdkClients,
+        route: _PricedRoute,
     ) -> None:
-        model = _provision_custom_priced(proxy, resources)
-
-        chat = unwrap(
-            proxy.chat(
-                scoped_key,
-                ChatBody(
-                    model=model,
-                    messages=[
-                        ChatMessage(
-                            role="user", content=f"reply with one word {unique_marker()}"
-                        )
-                    ],
-                    max_tokens=16,
-                ),
-            )
+        model: Final = _provision_custom_priced(proxy, resources, route)
+        response_id, usage = _uncached_call(sdk, scoped_key, model)
+        expected: Final = uncached_token_charge(
+            usage, input_rate=CUSTOM_INPUT_RATE, output_rate=CUSTOM_OUTPUT_RATE, reasoning_rate=CUSTOM_OUTPUT_RATE
         )
-
-        row = _poll_breakdown_row(proxy, scoped_key, chat.id)
-        assert row.metadata and row.metadata.cost_breakdown  # guaranteed by the poll
-        breakdown = row.metadata.cost_breakdown
-
-        prompt = row.prompt_tokens or 0
-        completion = row.completion_tokens or 0
-        assert prompt > 0 and completion > 0, f"call tokens not logged on the row: {row}"
-
-        input_cost = breakdown.input_cost
-        output_cost = breakdown.output_cost
-        assert input_cost is not None and output_cost is not None, (
-            f"row cost breakdown missing input/output cost: {breakdown}"
-        )
-        assert _approx_equal(input_cost, prompt * CUSTOM_INPUT_RATE), (
-            f"input_cost {input_cost} != {prompt} tokens * {CUSTOM_INPUT_RATE} "
-            f"= {prompt * CUSTOM_INPUT_RATE}"
-        )
-        assert _approx_equal(output_cost, completion * CUSTOM_OUTPUT_RATE), (
-            f"output_cost {output_cost} != {completion} tokens * {CUSTOM_OUTPUT_RATE} "
-            f"= {completion * CUSTOM_OUTPUT_RATE}"
-        )
+        assert_billed(poll_billed_row(proxy, scoped_key, response_id), usage, expected)
 
     @meta(
         Subject(
@@ -234,13 +182,7 @@ class TestCustomPricing:
         # Register the override first so its rate is in the backend cost map before
         # the sibling resolves; a leak (LIT-3897) would then poison the sibling.
         custom = _provision_custom_priced(proxy, resources)
-        sibling = _provision(
-            proxy,
-            resources,
-            "base-flash",
-            input_cost_per_token=None,
-            output_cost_per_token=None,
-        )
+        sibling = _provision(proxy, resources, "base-flash", GEMINI.params)
 
         entries = {entry.model_name: entry for entry in proxy.model_info()}
         custom_entry = entries.get(custom)
@@ -248,7 +190,7 @@ class TestCustomPricing:
         assert custom_entry is not None, f"{custom} absent from /model/info"
         assert sibling_entry is not None, f"{sibling} absent from /model/info"
 
-        # custom-priced-flash overrides pricing; the sibling shares the same
+        # The custom deployment overrides pricing; the sibling shares the same
         # gemini/gemini-3.8-flash backend but sets no override, so it must keep its
         # own price. Equal rates mean the override leaked into the shared cost map.
         assert (

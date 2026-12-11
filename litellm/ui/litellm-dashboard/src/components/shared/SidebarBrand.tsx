@@ -22,6 +22,36 @@ function bundledLogoSrc(baseUrl: string, { dark, monogram }: { dark: boolean; mo
   return `${baseUrl}/get_image${query ? `?${query}` : ""}`;
 }
 
+function SidebarLogo({
+  custom,
+  base,
+  dark,
+  collapsed,
+}: {
+  custom: (string | null | undefined)[];
+  base: string;
+  dark: boolean;
+  collapsed: boolean;
+}) {
+  const [failed, setFailed] = useState<string[]>([]);
+  const file = collapsed ? "litellm_monogram" : "litellm_logo";
+  const bundled = uiHref(`assets/logos/${file}${dark ? "_dark" : ""}.${collapsed ? "svg" : "png"}`);
+  const src = [...custom, bundledLogoSrc(base, { dark, monogram: collapsed }), bundled].find(
+    (value) => value && !failed.includes(value),
+  );
+  const visibility = dark ? "hidden dark:block" : "dark:hidden";
+  if (!src) return <span className={cn("font-semibold", visibility)}>{collapsed ? "L" : productNames.liteLLM}</span>;
+  return (
+    <img
+      src={src}
+      alt={dark ? "" : productNames.liteLLM}
+      aria-hidden={dark || undefined}
+      onError={() => setFailed((previous) => (previous.includes(src) ? previous : [...previous, src]))}
+      className={cn(LOGO_CLASS_NAME, visibility)}
+    />
+  );
+}
+
 export function SidebarBrand({
   accessToken,
   homeHref = uiHref(""),
@@ -35,13 +65,9 @@ export function SidebarBrand({
   const { state, isMobile, toggleSidebar, setOpenMobile } = useSidebar();
   const collapsed = state === "collapsed" && !isMobile;
   const { logoUrl, logoUrlDark } = useTheme();
-  const [erroredDarkLogo, setErroredDarkLogo] = useState<string | null>(null);
   const { data: healthData } = useHealthReadinessDetails(accessToken);
   const version = healthData?.litellm_version;
   const baseUrl = getProxyBaseUrl();
-  const logoSrc = logoUrl || bundledLogoSrc(baseUrl, { dark: false, monogram: collapsed });
-  const reachableDarkLogo = logoUrlDark === erroredDarkLogo ? null : logoUrlDark;
-  const darkLogoSrc = reachableDarkLogo || logoUrl || bundledLogoSrc(baseUrl, { dark: true, monogram: collapsed });
   return (
     <SidebarHeader className="h-14 flex-none border-b border-border p-3 group-data-[collapsible=icon]:h-auto group-data-[collapsible=icon]:py-2">
       <div className="flex items-center justify-between gap-2 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:gap-1">
@@ -49,25 +75,20 @@ export function SidebarBrand({
           <Link
             href={homeHref}
             onClick={() => setOpenMobile(false)}
-            className="flex min-w-0 items-center"
+            className="flex shrink-0 items-center"
             aria-label={homeLabel}
           >
-            <img src={logoSrc} alt={productNames.liteLLM} className={cn(LOGO_CLASS_NAME, "dark:hidden")} />
-            <img
-              src={darkLogoSrc}
-              alt=""
-              aria-hidden
-              onError={() => setErroredDarkLogo(logoUrlDark)}
-              className={cn(LOGO_CLASS_NAME, "hidden dark:block")}
-            />
+            <SidebarLogo custom={[logoUrl]} base={baseUrl} dark={false} collapsed={collapsed} />
+            <SidebarLogo custom={[logoUrlDark, logoUrl]} base={baseUrl} dark collapsed={collapsed} />
           </Link>
           {version && (
             <Badge
               variant="outline"
               render={<a href="https://docs.litellm.ai/release_notes" target="_blank" rel="noopener noreferrer" />}
-              className="px-1.5 py-0 font-mono text-[10px] font-medium text-muted-foreground group-data-[collapsible=icon]:hidden"
+              title={`v${version}`}
+              className="min-w-0 shrink px-1.5 py-0 font-mono text-[10px] font-medium text-muted-foreground group-data-[collapsible=icon]:hidden"
             >
-              v{version}
+              <span className="truncate">v{version}</span>
             </Badge>
           )}
         </div>

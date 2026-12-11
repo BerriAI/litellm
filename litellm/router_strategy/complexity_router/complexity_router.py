@@ -24,7 +24,6 @@ import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate, chain, islice, takewhile
 from threading import Lock
@@ -58,10 +57,24 @@ from litellm.litellm_core_utils.core_helpers import (
     keyword_arguments,
     require_attributes,
 )
-from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
-from litellm.litellm_core_utils.harness_context import OPENCODE_MARKERS as _OPENCODE_REMINDER_MARKERS
-from litellm.litellm_core_utils.harness_context import SYSTEM_REMINDER_MARKERS as _DEFAULT_REMINDER_MARKERS
-from litellm.litellm_core_utils.harness_context import strip_marked_blocks as _strip_reminder_blocks
+from litellm.litellm_core_utils.harness_context import (
+    SYSTEM_REMINDER_MARKERS as _DEFAULT_REMINDER_MARKERS,
+)
+from litellm.litellm_core_utils.harness_context import (
+    human_text as _human_text,
+)
+from litellm.litellm_core_utils.harness_context import (
+    iter_human_asks_newest_first as _iter_human_asks_newest_first,
+)
+from litellm.litellm_core_utils.harness_context import (
+    message_text as _message_text,
+)
+from litellm.litellm_core_utils.harness_context import (
+    reminder_markers_for_request,
+)
+from litellm.litellm_core_utils.harness_context import (
+    strip_marked_blocks as _strip_reminder_blocks,
+)
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import forwarded_internal_call_metadata
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -72,7 +85,6 @@ from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in
 from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
-from litellm.llms.databricks.decisions.transformation import DATABRICKS_DECISIONS_CONFIG
 from litellm.redis.stores.router_session_pins import TierModelPin, TierSessionPin
 from litellm.router_deprecated import RenamedRouterAttribute, renamed_router_param
 from litellm.router_strategy.adaptive_router.classifier import classify_prompt
@@ -82,7 +94,6 @@ from litellm.router_strategy.complexity_router.tier_predictor import (
     resolve_tier_artifact,
 )
 from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
-from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.llms.openai import (
@@ -113,6 +124,7 @@ from .capability_classifier import (
 from .classification_rubrics import BUSINESS_TIER_CRITERIA, calibration_examples_section
 from .config import (
     CALIBRATION_EXAMPLES_HEADING,
+    CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED,
     CUSTOM_PATTERN_SCAN_CHARS,
     DEFAULT_CLASSIFICATION_RUBRIC,
     DEFAULT_CODE_KEYWORDS,
@@ -130,8 +142,10 @@ from .config import (
     ComplexityTier,
     CustomDimension,
     OpenSourceClassifierConfig,
+    OpenSourceClassifierConnectionError,
     TierDefinition,
     configured_local_heuristic,
+    resolve_open_source_classifier_connection,
 )
 from .jev_classifier import (
     DEFAULT_JEV_INSTRUCTIONS,
@@ -527,8 +541,6 @@ def _log_rejected_classifier_verdict(
     verbose_router_logger.warning("ComplexityRouter: classifier verdict rejected (%s); %s", problems, reply)
 
 
-_OPENCODE_USER_AGENT_PREFIX: Final = "opencode/"
-
 _TRUNCATION_MARKER: Final = "..."
 _TRUNCATION_HEAD_FRACTION: Final = 0.3
 _MIN_QUOTED_TURN_CHARS: Final = 120
@@ -536,24 +548,6 @@ _MIN_QUOTED_TURN_CHARS: Final = 120
 _CLASSIFIER_CIRCUIT_OPEN_SIGNAL: Final = "classifier-circuit-open"
 
 _CJK_CHARACTER: Final = re.compile("[぀-ヿㇰ-ㇿ㐀-䶿一-鿿豈-﫿ｦ-ﾝ\U00020000-\U0003ffff]")
-
-
-def _is_opencode_user_agent(user_agent: str) -> bool:
-    return user_agent.lower().startswith(_OPENCODE_USER_AGENT_PREFIX)
-
-
-def _message_text(content: object) -> str:
-    """Flatten message content to plain text, joining multi-part text blocks.
-
-    Keeping only `type == "text"` parts is what drops tool-result turns with no tool-specific
-    handling: Messages-surface tool output rides a user turn as non-text `tool_result` blocks, so
-    the turn flattens to empty and callers skip it, and chat-completions puts it on a `tool` role
-    they never read.
-    """
-    if isinstance(content, list):
-        parts = tuple(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
-        return " ".join(parts).strip()
-    return content if isinstance(content, str) else ""
 
 
 def _conversation_text_lengths(content: object) -> Iterator[int]:
@@ -594,18 +588,6 @@ def _inline_image_part(part: Mapping[str, object]) -> ChatCompletionImageObject 
     return converted if url.startswith("data:") else None
 
 
-def _human_text(content: object, marker_pairs: tuple[tuple[str, str], ...] = _DEFAULT_REMINDER_MARKERS) -> str:
-    """Message content as the text a human wrote, with complete reminder blocks removed.
-
-    Harnesses inject reminders as ordinary text alongside the live ask, so the block is stripped and
-    the surrounding ask survives; rejecting the whole turn would throw the ask away. Everything
-    downstream reads only this, never the raw text: a quoted block is byte-identical to an injected
-    one, and this same string drives escalation keywords and keyword_tier_rules, which choose the
-    model and therefore the spend. An unclosed tag is not a block and is left intact.
-    """
-    return _strip_reminder_blocks(_message_text(content), marker_pairs)
-
-
 def _encrypted_classifier_task(
     request_kwargs: Mapping[str, object] | None,
     marker_pairs: tuple[tuple[str, str], ...],
@@ -640,18 +622,6 @@ def _encrypted_classifier_task(
         **current,
         "content": [part for part in parts if part.get("type") in ("input_text", "encrypted_content")],
     }
-
-
-def _iter_human_asks_newest_first(
-    messages: Sequence[Mapping[str, object]],
-    marker_pairs: tuple[tuple[str, str], ...] = _DEFAULT_REMINDER_MARKERS,
-) -> Iterator[str]:
-    """Yield user-turn texts that carry a real human ask, newest first, with harness noise removed."""
-    return (
-        text
-        for msg in reversed(messages)
-        if msg.get("role") == "user" and (text := _human_text(msg.get("content"), marker_pairs))
-    )
 
 
 def _conversation_is_continuing(messages: Sequence[Mapping[str, object]] | None) -> bool:
@@ -1430,11 +1400,6 @@ def _session_affinity_cache_value(model: str, tier: ComplexityTier | str | None)
     return {"model": model, "tier": tier_value}
 
 
-@dataclass(frozen=True, slots=True)
-class _JevConnectionError:
-    message: str
-
-
 class ComplexityRouter(CustomLogger):
     """
     Complexity router that classifies requests and routes to appropriate models.
@@ -1452,47 +1417,19 @@ class ComplexityRouter(CustomLogger):
 
     litellm_router_instance: Final = RenamedRouterAttribute()  # deprecated: the router attribute before ``ctx``
 
-    def _build_jev_client(self, config: OpenSourceClassifierConfig) -> JevClassifierClient | _JevConnectionError:
+    def _build_jev_client(
+        self, config: OpenSourceClassifierConfig
+    ) -> JevClassifierClient | OpenSourceClassifierConnectionError:
         if config.deployment_name is not None:
             return RouterJevClassifierClient(self.ctx, config.deployment_name)
-        if config.provider in ("laya", "bespoke"):
-            from litellm.llms.oss_decision import oss_connection
-
-            connection: Final = oss_connection(config.provider, config.api_base, config.api_key)
-            return HttpJevClassifierClient(
-                api_key=connection.api_key,
-                api_base=connection.api_base,
-                http_client=get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint),
-                provider=config.provider,
-            )
-        if config.provider == "databricks":
-            databricks: Final = DATABRICKS_DECISIONS_CONFIG.connection(config.api_base, config.api_key)
-            return HttpJevClassifierClient(
-                api_key=databricks.api_key,
-                api_base=databricks.api_base,
-                http_client=get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint),
-                provider="databricks",
-            )
-        api_key: Final = (
-            get_secret_str(config.api_key)
-            if config.api_key is not None and config.api_key.startswith("os.environ/")
-            else config.api_key or get_secret_str("TYPESAFE_API_KEY")
-        )
-        if not api_key or not api_key.strip():
-            return _JevConnectionError(
-                "opensource_classifier_config.api_key or TYPESAFE_API_KEY is required for classifier_type 'oss_classifier'"
-            )
-        api_base: Final = (
-            get_secret_str(config.api_base)
-            if config.api_base is not None and config.api_base.startswith("os.environ/")
-            else config.api_base or get_secret_str("TYPESAFE_API_BASE") or "https://api.typesafe.ai"
-        )
-        if not api_base or not api_base.strip():
-            return _JevConnectionError("opensource_classifier_config.api_base must resolve to a non-empty value")
+        connection: Final = resolve_open_source_classifier_connection(config)
+        if isinstance(connection, OpenSourceClassifierConnectionError):
+            return connection
         return HttpJevClassifierClient(
-            api_key=api_key,
-            api_base=api_base,
+            api_key=connection.api_key,
+            api_base=connection.api_base,
             http_client=get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint),
+            provider="typesafe" if connection.provider == "jev" else connection.provider,
         )
 
     @renamed_router_param("litellm_router_instance")
@@ -1540,7 +1477,7 @@ class ComplexityRouter(CustomLogger):
             else None
         )
         match jev_client_result:
-            case _JevConnectionError(message=message):
+            case OpenSourceClassifierConnectionError(message=message):
                 raise ValueError(message)
             case _:
                 self._jev_client: JevClassifierClient | None = jev_client_result
@@ -1554,11 +1491,7 @@ class ComplexityRouter(CustomLogger):
         # applied just above, so a validator on the model would reject a deployment that
         # does have a default model, just not in that dict.
         if self.config.classifier_fallback == "default_model" and not self.config.default_model:
-            raise ValueError(
-                "classifier_fallback='default_model' requires a default model: set "
-                "complexity_router_default_model on the deployment or default_model in "
-                "complexity_router_config"
-            )
+            raise ValueError(CLASSIFIER_FALLBACK_DEFAULT_MODEL_REQUIRED)
 
         # Build effective keyword lists (use config overrides or defaults)
         self.code_keywords = self.config.code_keywords or DEFAULT_CODE_KEYWORDS
@@ -4431,11 +4364,7 @@ class ComplexityRouter(CustomLogger):
     def _reminder_markers_for_request(self, request_kwargs: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
         if self.config.reminder_markers is not None:
             return self._reminder_markers
-        if self._is_codex_request(request_kwargs):
-            return _CODEX_REMINDER_MARKERS
-        if self._request_user_agent_matches(request_kwargs, _is_opencode_user_agent):
-            return _OPENCODE_REMINDER_MARKERS
-        return _DEFAULT_REMINDER_MARKERS
+        return reminder_markers_for_request(request_kwargs)
 
     @staticmethod
     def _is_codex_request(request_kwargs: Mapping[str, object]) -> bool:

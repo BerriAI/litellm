@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
     from litellm.router_api import RoutingContext
     from litellm.router_utils.fallback_event_handlers import AttemptedFallbackTargets
-    from litellm.rust_bridge._native import AttemptShape
+    from litellm.rust_bridge._rust import AttemptShape
 
 # `RETRY_BREADCRUMB_LIMIT`: how many failures `previous_models` keeps.
 RETRY_BREADCRUMB_LIMIT: Final = 4

@@ -1,6 +1,6 @@
 import asyncio
-import logging
 import os
+import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import nullcontext
 from contextvars import Context, ContextVar, copy_context
@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import Router
-from litellm._internal_context import service_target
+from litellm._internal_context import reporting_nested_tool_call_failure, service_target
 from litellm.caching.caching import DualCache
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.exceptions import ServiceUnavailableError
@@ -37,6 +37,13 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     response_has_hidden_params,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY
+from litellm.litellm_core_utils.socket_logging import (
+    claim_turn_reservation,
+    forget_turn_give_backs,
+    register_turn_give_back,
+    wait_for_earlier_socket_turns_settled,
+)
 from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError, map_v3_rate_limit_type
@@ -61,6 +68,8 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     rate_limit_window_size,
     request_stash_for_callback,
     resolve_rate_limited_model,
+    socket_turn_estimate,
+    socket_turn_reservation_id,
     token_rate_limit_type,
     tpm_token_reservation_enabled,
 )
@@ -78,23 +87,19 @@ from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET, RateLimitStore
 from litellm.types.integrations.custom_logger_v2 import KeyIdentity
 from litellm.types.integrations.custom_logger_v2 import Outcome as AttemptOutcome
-from litellm.types.utils import PriorityReservationSettings, Usage
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory, ResponsesWsTurnTokenReservation
+from litellm.types.utils import CallTypes, PriorityReservationSettings, Usage
 
 if TYPE_CHECKING:
     from litellm.integrations.prometheus import PrometheusLogger
-    from litellm.rust_bridge._native import NativeModelCapacity, NativeModelCapacityState, NativeRequestRedis
+    from litellm.rust_bridge._rust import ModelCapacity, ModelCapacityState, RequestRedis
 
-UNLICENSED_PRIORITY_MESSAGE: Final = (
-    "PREMIUM FEATURE: Reserving tpm/rpm by priority is a premium feature. Please add a 'LITELLM_LICENSE' to your "
-    ".env to enable this.\nGet a license: https://docs.litellm.ai/docs/enterprise."
-)
 _METADATA_BUCKETS: Final = ("metadata", "litellm_metadata")
 _TRACES: Final = frozenset({"untraced", "attempt", "key"})
 RATE_LIMIT_KIND: Final = "model_capacity_rate_limit"
 RERAISE_KIND: Final = "model_capacity_reraise"
 _TOKENS: Final = count(1)
 MediaModelResolver = Callable[[str, str | None], tuple[str, ...]]
-_LOG_LEVELS: Final = MappingProxyType({"error": logging.ERROR, "warning": logging.WARNING, "info": logging.INFO})
 _TARGETED_HOOKS: Final = frozenset({Hook.pre_call, Hook.post_call_success, Hook.post_call_failure})
 _SETTLING_HOOKS: Final = frozenset({Hook.post_call_failure.value, Hook.attempt_ended.value})
 
@@ -107,7 +112,8 @@ class LiveRequest:
     stash: RequestRateLimiterStash | None = None
     response: object = None
     kwargs: Mapping[str, object] | None = None
-    state: "NativeModelCapacityState | None" = None
+    state: "ModelCapacityState | None" = None
+    socket_turn: bool = False
     raised: dict[int, BaseException] = field(default_factory=dict)  # mutable-ok: exceptions the seam re-raises
     suspended: dict[int, "_Suspended"] = field(default_factory=dict)  # mutable-ok: host calls Rust resumes
 
@@ -288,9 +294,9 @@ _PAIRS: Final = TypeAdapter(tuple[tuple[str, object], ...])
 
 
 def _registry_unavailable(error: Exception) -> bool:
-    from litellm.rust_bridge._native import NativeRedisStoreError
+    from litellm.rust_bridge._rust import RedisStoreError
 
-    if isinstance(error, RedisCircuitBreakerOpenError | ValidationError | NativeRedisStoreError):
+    if isinstance(error, RedisCircuitBreakerOpenError | ValidationError | RedisStoreError):
         return True
     try:
         from redis.exceptions import RedisError
@@ -475,7 +481,8 @@ class CapacityHost:
             )
         if live.hook is Hook.attempt_ended and estimate.unpriced_media:
             return {"kind": "unpriced"}
-        return {"kind": "tokens", "tokens": estimate.charged(rate_limit_type)}
+        held: Final = socket_turn_estimate(estimate, data) if live.socket_turn else estimate
+        return {"kind": "tokens", "tokens": held.charged(rate_limit_type)}
 
     def cap_output(self, data: object, tpm_share: int, call_type: str | None) -> None:
         cap_output_for_limit(data, tpm_share, call_type)
@@ -540,20 +547,6 @@ class CapacityHost:
                 )
             except Exception as metrics_error:  # noqa: BLE001  # a failing metrics sink must not change the 429
                 verbose_proxy_logger.warning("Dynamic rate limiter throttle metric failed: %s", metrics_error)
-        return None
-
-    @_host_call_sync
-    def log(self, args: Mapping[str, object]) -> object:
-        from litellm._logging import verbose_proxy_logger
-
-        verbose_proxy_logger.log(_LOG_LEVELS[str(args["level"])], str(args["message"]))
-        return None
-
-    @_host_call_sync
-    def unlicensed_priority(self, _args: Mapping[str, object]) -> object:
-        from litellm._logging import verbose_proxy_logger
-
-        verbose_proxy_logger.error(UNLICENSED_PRIORITY_MESSAGE)
         return None
 
     @_host_call
@@ -637,7 +630,7 @@ def _native_answer(answer: Mapping[str, object], live: LiveRequest) -> Mapping[s
 
 @dataclass(frozen=True, slots=True)
 class _CapacityHandle:
-    capacity: "NativeModelCapacity"
+    capacity: "ModelCapacity"
     callback: RustHandle
     delegate: CapacityHost
     rate_limits: RateLimitStore
@@ -663,7 +656,7 @@ class _CapacityHandle:
             request=self._request(hook),
         )
 
-    def _request(self, hook: str) -> "NativeRequestRedis | None":
+    def _request(self, hook: str) -> "RequestRedis | None":
         if hook == Hook.pre_call.value:
             return pre_call_request()
         if hook in _SETTLING_HOOKS and self.rate_limits.has_redis:
@@ -693,7 +686,7 @@ def _targeted(hook: Hook, view: object) -> bool:
 
 class NativeDynamicRateLimiter(RustLogger):
     delegate: CapacityHost
-    capacity: "NativeModelCapacity"
+    capacity: "ModelCapacity"
     rate_limits: RateLimitStore
     window_size: int
 
@@ -705,13 +698,13 @@ class NativeDynamicRateLimiter(RustLogger):
         rate_limits: RateLimitStore | None = None,
         media_model_resolver: MediaModelResolver | None = None,
     ) -> "NativeDynamicRateLimiter":
-        from litellm.rust_bridge._native import NativeModelCapacity, NativeRateLimits
+        from litellm.rust_bridge._rust import ModelCapacity, RateLimits
 
         register_abort_error(RATE_LIMIT_KIND, _rate_limit_error)
         register_abort_error(RERAISE_KIND, _reraise)
         store: Final = rate_limits or shared_rate_limit_store(internal_usage_cache)
         handle: Final = store.handle
-        if not isinstance(handle, NativeRateLimits):
+        if not isinstance(handle, RateLimits):
             raise TypeError(f"model capacity counts on the native rate limit store, not {type(handle).__name__}")
         window_size: Final = rate_limit_window_size()
         usage_cache: Final = InternalUsageCache(dual_cache=internal_usage_cache)
@@ -725,7 +718,7 @@ class NativeDynamicRateLimiter(RustLogger):
             memory_lock=asyncio.Lock(),
         )
         delegate: Final = CapacityHost(internal_usage_cache, post_call, window_size, media_model_resolver)
-        capacity: Final = NativeModelCapacity(
+        capacity: Final = ModelCapacity(
             delegate,
             handle,
             window_size,
@@ -755,15 +748,17 @@ class NativeDynamicRateLimiter(RustLogger):
     def update_variables(self, llm_router: Router) -> None:
         self.delegate.llm_router = llm_router
 
-    def _state(self, stash: RequestRateLimiterStash) -> "NativeModelCapacityState":
+    def _state(self, stash: RequestRateLimiterStash) -> "ModelCapacityState":
         return stash.native_capacity(self.capacity.request_state)
 
-    def _state_for(self, stash: RequestRateLimiterStash | None) -> "NativeModelCapacityState | None":
+    def _state_for(self, stash: RequestRateLimiterStash | None) -> "ModelCapacityState | None":
         return None if stash is None else self._state(stash)
 
     async def run_rust(
         self, hook: Hook, reads: frozenset[Field], view: object, ctx: CallContext[object]
     ) -> Patch | Abort | None:
+        if hook is Hook.post_call_failure and reporting_nested_tool_call_failure():
+            return None
         data: Final = as_str_mapping(getattr(view, Field.deprecated_kwargs.value, None))
         stash: Final = _request_stash(hook, data)
         auth: Final = (REQUEST_AUTH.get() or auth_from_request(data)) if hook is not Hook.attempt_ended else None
@@ -801,6 +796,11 @@ class NativeDynamicRateLimiter(RustLogger):
                             "Error in dynamic rate limiter v3 post-call hook: %s", error, exc_info=error
                         )
                     return None
+                if hook is Hook.attempt_ended:
+                    try:
+                        return await super().run_rust(hook, reads, view, ctx)
+                    finally:
+                        await self._refund_turn_after_its_usage(data, live.state)
                 if hook is not Hook.pre_call:
                     return await super().run_rust(hook, reads, view, ctx)
                 return self._capped(await super().run_rust(hook, reads, view, ctx), live)
@@ -876,13 +876,64 @@ class NativeDynamicRateLimiter(RustLogger):
             )
         finally:
             _LIVE.reset(token)
-        if answer.get("unverifiable") is True:
-            raise ServiceUnavailableError(
-                message=RATE_LIMIT_UNVERIFIABLE_MESSAGE, llm_provider="litellm_proxy", model=requested_model
-            ) from RateLimitUnverifiableError()
-        refused: Final = as_str_mapping(_native_answer(answer, live).get("refused"))
-        if refused is not None:
-            raise _proxy_rate_limit_error(refused)
+        _ = _admitted_frame(answer, live, requested_model)
+
+    async def reserve_token_limits_for_turn(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        requested_model: str | None,
+        turn: Mapping[str, object],
+        history: ResponsesWsTurnHistory,
+    ) -> ResponsesWsTurnTokenReservation | None:
+        connection_stash: Final = get_request_stash()
+        if requested_model is None or connection_stash is None:
+            await self.enforce_token_limits_for_frame(user_api_key_dict, requested_model)
+            return None
+        if _borrows_tokens_on(user_api_key_dict, requested_model):
+            await wait_for_earlier_socket_turns_settled()
+        state: Final = self._state(connection_stash)
+        reservation_id: Final = uuid.uuid4().hex
+        live: Final = LiveRequest(
+            data={"model": requested_model, **turn}, auth=user_api_key_dict, state=state, socket_turn=True
+        )
+        token: Final = _LIVE.set(live)
+        try:
+            answer: Final = await self.capacity.reserve_turn(
+                state,
+                key_inputs(user_api_key_dict),
+                requested_model,
+                reservation_id,
+                0 if token_rate_limit_type() == "output" else history.uncached_tokens,
+                CallTypes.aresponses.value,
+                self.delegate.facts(requested_model),
+                request=pre_call_request(),
+            )
+        finally:
+            _LIVE.reset(token)
+        if _admitted_frame(answer, live, requested_model).get("reserved") is not True:
+            return None
+
+        async def refund() -> None:
+            forget_turn_give_backs((reservation_id,))
+            _ = _native_answer(await self.capacity.refund_turn(state, reservation_id), LiveRequest())
+
+        register_turn_give_back(reservation_id, refund)
+        return ResponsesWsTurnTokenReservation(
+            metadata=MappingProxyType({SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY: reservation_id}), refund=refund
+        )
+
+    async def _refund_turn_after_its_usage(
+        self, kwargs: Mapping[str, object] | None, state: "ModelCapacityState | None"
+    ) -> None:
+        reservation_id: Final = (
+            None if kwargs is None else socket_turn_reservation_id(kwargs, SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY)
+        )
+        if reservation_id is None or state is None or not claim_turn_reservation(reservation_id):
+            return
+        answer: Final = await self.capacity.refund_turn(
+            state, reservation_id, request=post_call_request() if self.rate_limits.has_redis else None
+        )
+        _ = _native_answer(answer, LiveRequest())
 
     async def charge_realtime_capacity_turn(
         self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None, usage: Usage
@@ -905,6 +956,23 @@ class NativeDynamicRateLimiter(RustLogger):
         finally:
             _LIVE.reset(token)
         _ = _native_answer(answer, live)
+
+
+def _admitted_frame(answer: Mapping[str, object], live: LiveRequest, requested_model: str) -> Mapping[str, object]:
+    if answer.get("unverifiable") is True:
+        raise ServiceUnavailableError(
+            message=RATE_LIMIT_UNVERIFIABLE_MESSAGE, llm_provider="litellm_proxy", model=requested_model
+        ) from RateLimitUnverifiableError()
+    admitted: Final = _native_answer(answer, live)
+    refused: Final = as_str_mapping(admitted.get("refused"))
+    if refused is not None:
+        raise _proxy_rate_limit_error(refused)
+    return admitted
+
+
+def _borrows_tokens_on(user_api_key_dict: UserAPIKeyAuth, model: str) -> bool:
+    rate_limited: Final = resolve_rate_limited_model(model) or RateLimitedModel(requested=model, group=model)
+    return any(borrower.limits.tpm is not None for borrower in model_limit_borrowers(user_api_key_dict, rate_limited))
 
 
 def build_native_dynamic_rate_limiter(

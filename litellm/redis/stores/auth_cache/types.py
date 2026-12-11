@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
-from litellm.rust_bridge._native import AuthObject
+from litellm.rust_bridge._rust import AuthObject
 
 AUTH_CACHE_TARGET: Final = "auth_cache"
 

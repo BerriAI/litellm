@@ -20,6 +20,26 @@ DEFAULT_GITHUB_COPILOT_API_BASE: Final = "https://api.githubcopilot.com"
 DEFAULT_GITHUB_CLIENT_ID: Final = "Iv1.b507a08c87ecfe98"
 VSCODE_CHAT_INTEGRATION_ID: Final = "vscode-chat"
 COPILOT_CLI_INTEGRATION_ID: Final = "copilot-developer-cli"
+# Families VS Code's Copilot client forwards to Copilot (microsoft/vscode anthropicBetas.ts and chatEndpoint.ts),
+# plus mid-conversation-output-config, which BerriAI/litellm#44174 showed Copilot accepts.
+_COPILOT_ANTHROPIC_BETA_PREFIXES: Final = tuple(
+    f"{family}-"
+    for family in (
+        "interleaved-thinking",
+        "context-management",
+        "advanced-tool-use",
+        "per-turn-control",
+        "thinking-display-updates",
+        "extended-cache-ttl",
+        "mid-conversation-output-config",
+    )
+)
+
+
+def copilot_supported_anthropic_betas(header_value: str) -> str | None:
+    """Keep the ``anthropic-beta`` values Copilot is known to accept, or None when none remain."""
+    betas: Final = (beta.strip() for beta in header_value.split(","))
+    return ",".join(beta for beta in betas if beta.startswith(_COPILOT_ANTHROPIC_BETA_PREFIXES)) or None
 
 
 def custom_github_app_hint() -> str | None:

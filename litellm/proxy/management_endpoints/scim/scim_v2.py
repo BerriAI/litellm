@@ -8,6 +8,7 @@ import re
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
+from http import HTTPStatus
 from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, NamedTuple, NoReturn, Protocol, TypeAlias, overload
@@ -64,7 +65,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.proxy.litellm_pre_call_utils import sanitize_for_log
 from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
-from litellm.proxy.management_endpoints.scim.scim_errors import ScimRoute, scim_detail_of
+from litellm.proxy.management_endpoints.scim.scim_errors import ScimError, ScimRoute, scim_detail_of
 from litellm.proxy.management_endpoints.scim.scim_transformations import (
     ScimTransformations,
 )
@@ -1776,15 +1777,30 @@ async def get_service_provider_config(request: Request):
 
 
 def _parse_scim_eq_filter(scim_filter: str) -> tuple[str, str] | None:
-    """Parse the SCIM equality filters Okta uses before user lifecycle changes."""
-    match: Final = re.match(
-        r"""\s*([\w.]+)\s+eq\s+(['"]?)(.*?)\2\s*$""",
+    match: Final = re.fullmatch(
+        r"""\s*([\w.]+)\s+eq\s+(?:"([^"]*)"|'([^']*)'|([^\s"']+))\s*""",
         scim_filter,
         flags=re.IGNORECASE,
     )
     if not match:
         return None
-    return match.group(1).lower(), match.group(3)
+    return match.group(1).lower(), next(value for value in match.group(2, 3, 4) if value is not None)
+
+
+def _user_filter_conditions(scim_filter: str | None) -> tuple[Mapping[str, object], str | None]:
+    if scim_filter is None or not scim_filter.strip():
+        return {}, None
+    match _parse_scim_eq_filter(scim_filter):
+        case ("username", value):
+            return {"OR": [{"user_email": value}, {"user_id": value}]}, value
+        case ("emails.value", value):
+            return {"user_email": value}, None
+        case _:
+            raise ScimError(
+                status_code=HTTPStatus.BAD_REQUEST.value,
+                detail="Expected a single equality filter on userName or emails.value.",
+                scim_type="invalidFilter",
+            )
 
 
 # User Endpoints
@@ -1809,24 +1825,9 @@ async def get_users(
         count,
         filter,
     )
+    where_conditions, matched_user_name = _user_filter_conditions(filter)
     try:
         prisma_client: Final = await _get_prisma_client_or_raise_exception()
-        # Parse filter if provided (basic support)
-        where_conditions: Final[dict[str, object]] = {}
-        if filter:
-            # Okta locates users by userName before deprovisioning. LiteLLM
-            # exposes SCIM userName from user_email, while older SCIM-created
-            # users may still have user_id == userName, so support both.
-            parsed_filter: Final = _parse_scim_eq_filter(filter)
-            if parsed_filter:
-                filter_attribute, filter_value = parsed_filter
-                if filter_attribute == "username":
-                    where_conditions["OR"] = [
-                        {"user_email": filter_value},
-                        {"user_id": filter_value},
-                    ]
-                elif filter_attribute == "emails.value":
-                    where_conditions["user_email"] = filter_value
 
         # Get users from database
         users: Final[Sequence[LiteLLM_UserTable]] = await _table(UserRepository(prisma_client)).find_many(
@@ -1838,12 +1839,15 @@ async def get_users(
 
         # Get total count for pagination
         total_count: Final = await _table(UserRepository(prisma_client)).count(where=where_conditions)
+        rewrite_user_name: Final = matched_user_name if total_count == 1 and len(users) == 1 else None
 
         # Convert to SCIM format
         scim_users: Final[list[SCIMUser]] = []
         for user in users:
             scim_user = await ScimTransformations.transform_litellm_user_to_scim_user(user=user)
-            scim_users.append(scim_user)
+            scim_users.append(
+                scim_user if rewrite_user_name is None else scim_user.model_copy(update={"userName": rewrite_user_name})
+            )
 
         return SCIMListResponse(
             totalResults=total_count,
@@ -3410,8 +3414,9 @@ def _roster_ids(team: LiteLLM_TeamTable) -> frozenset[str]:
 
 def _roles_to_recompute(sync: RosterSync, alias_changed: bool) -> frozenset[str]:
     """Whose global role a group write can have changed: the members it added or removed,
-    and every retained member too when a rename can flip the admin-group match."""
-    return (_roster_ids(sync.team) | sync.removed) if alias_changed else (sync.added | sync.removed)
+    the ones whose ``teams`` it restored, and every retained member too when a rename can
+    flip the admin-group match."""
+    return (_roster_ids(sync.team) | sync.removed) if alias_changed else (sync.added | sync.removed | sync.restored)
 
 
 async def _write_group_roster(group_id: str, plan: RosterPlan, prisma_client: PrismaClient) -> RosterSyncOutcome:

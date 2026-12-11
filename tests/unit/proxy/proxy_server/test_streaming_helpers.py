@@ -34,8 +34,9 @@ from pydantic import BaseModel, model_serializer
 
 import litellm
 import litellm.proxy.proxy_server as ps
-from litellm.constants import RETURN_RAW_MODEL_NAME_METADATA_KEY
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RETURN_RAW_MODEL_NAME_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import create_response
 from litellm.proxy.common_utils.responses_stream_errors import ResponsesStreamErrorState
@@ -69,6 +70,7 @@ from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     Delta,
     Function,
+    ModelResponse,
     ModelResponseStream,
     StreamingChoices,
     TextChoices,
@@ -712,6 +714,20 @@ def test_restamp_streaming_chunk_model_respects_raw_model_name_toggle(return_raw
     assert logged is (not return_raw_model_name)
 
 
+@pytest.mark.parametrize("global_opt_out", [False, True])
+def test_restamp_streaming_chunk_model_respects_global_raw_model_name(global_opt_out: bool) -> None:
+    chunk: Final = _simple_chunk(model="provider-model")
+    new_chunk, logged = _restamp_streaming_chunk_model(
+        chunk=chunk,
+        requested_model_from_client="public-alias",
+        request_data={},
+        model_mismatch_logged=False,
+        response_model_settings={"return_raw_model_name": global_opt_out},
+    )
+    assert new_chunk.model == ("provider-model" if global_opt_out else "public-alias")
+    assert logged is (not global_opt_out)
+
+
 def test_restamp_streaming_chunk_model_overrides_model_on_dict():
     chunk = {"model": "internal", "choices": []}
     new_chunk, logged = _restamp_streaming_chunk_model(
@@ -897,6 +913,39 @@ def test_restamp_streaming_chunk_model_records_the_client_model_on_the_logging_o
     assert logging_obj.client_facing_stream_model == "gpt-4"
 
 
+@pytest.mark.parametrize(
+    "upstream_model, served_model",
+    [("databricks/meta-llama-served", "meta-llama-served"), ("databricks/", "databricks/")],
+)
+def test_global_raw_stream_logs_the_model_the_client_received(upstream_model: str, served_model: str) -> None:
+    import time
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model=upstream_model,
+        messages=[],
+        stream=True,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="test-id",
+        function_id="test-id",
+    )
+    chunk: Final = _simple_chunk(model=upstream_model)
+    set_hidden_param(chunk, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "databricks/")
+
+    sent_chunk, _ = _restamp_streaming_chunk_model(
+        chunk=chunk,
+        requested_model_from_client="public-alias",
+        request_data={"litellm_logging_obj": logging_obj},
+        model_mismatch_logged=False,
+        response_model_settings={"return_raw_model_name": True},
+    )
+    logged_response: Final = logging_obj._with_client_facing_stream_model(ModelResponse(model=upstream_model))
+
+    assert (sent_chunk.model, logged_response.model) == (served_model, served_model)
+
+
 def test_format_fallback_metadata_sse_event():
     fallback_errors = [
         {
@@ -944,15 +993,123 @@ def test_serialize_streaming_chunk_simple_payload():
             {
                 "index": 0,
                 "delta": {"role": "assistant", "content": "hi"},
+                "finish_reason": None,
             }
         ],
     }
 
 
+def _stream_chunk(delta: Delta, finish_reason: str | None = None, usage: Usage | None = None) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-test",
+        choices=[StreamingChoices(finish_reason=finish_reason, index=0, delta=delta)],
+        created=0,
+        model="gpt-4",
+        object="chat.completion.chunk",
+        usage=usage,
+    )
+
+
+@pytest.mark.parametrize(
+    "delta",
+    [
+        pytest.param(Delta(content="hi", role="assistant"), id="text"),
+        pytest.param(
+            Delta(
+                tool_calls=[
+                    {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": ""}, "index": 0}
+                ]
+            ),
+            id="tool-call",
+        ),
+        pytest.param(Delta(reasoning_content="plan"), id="reasoning"),
+    ],
+)
+def test_serialize_streaming_chunk_sends_a_null_finish_reason_on_an_in_progress_chunk(delta: Delta) -> None:
+    chunk: Final = _stream_chunk(delta)
+    canonical: Final = json.loads(chunk.model_dump_json(exclude_none=True, exclude_unset=True))
+
+    assert json.loads(_serialize_streaming_chunk(chunk)) == {
+        **canonical,
+        "choices": [{**canonical["choices"][0], "finish_reason": None}],
+    }
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param(None, id="text"),
+        pytest.param(Usage(prompt_tokens=3, completion_tokens=2, total_tokens=5), id="with-usage"),
+    ],
+)
+def test_serialize_streaming_chunk_keeps_the_finish_reason_of_the_final_chunk(usage: Usage | None) -> None:
+    chunk: Final = _stream_chunk(Delta(), finish_reason="stop", usage=usage)
+
+    assert _serialize_streaming_chunk(chunk) == chunk.model_dump_json(exclude_none=True, exclude_unset=True).encode()
+    assert json.loads(_serialize_streaming_chunk(chunk))["choices"][0]["finish_reason"] == "stop"
+
+
+def test_serialize_streaming_chunk_sends_a_null_finish_reason_on_every_choice() -> None:
+    chunk: Final = ModelResponseStream(
+        id="chatcmpl-n",
+        choices=[
+            StreamingChoices(index=0, delta=Delta(content="a")),
+            StreamingChoices(index=1, delta=Delta(), finish_reason="stop"),
+        ],
+        created=0,
+        model="gpt-4",
+        object="chat.completion.chunk",
+    )
+
+    assert [choice["finish_reason"] for choice in json.loads(_serialize_streaming_chunk(chunk))["choices"]] == [
+        None,
+        "stop",
+    ]
+
+
+def _reject_json_constant(constant: str) -> None:
+    raise AssertionError(f"chunk is not strict JSON, it holds {constant}")
+
+
+@pytest.mark.parametrize("content", [pytest.param("hi", id="utf8"), pytest.param("\ud800", id="lone-surrogate")])
+@pytest.mark.parametrize("logprob", [float("-inf"), float("inf"), float("nan")], ids=["-inf", "inf", "nan"])
+def test_serialize_streaming_chunk_sends_a_non_finite_number_as_null(content: str, logprob: float) -> None:
+    chunk: Final = ModelResponseStream(
+        id="chatcmpl-logprobs",
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(content=content),
+                logprobs={"content": [{"token": "hi", "logprob": logprob, "bytes": None, "top_logprobs": []}]},
+            )
+        ],
+        created=0,
+        model="gpt-4",
+        object="chat.completion.chunk",
+    )
+
+    choice: Final = json.loads(_serialize_streaming_chunk(chunk), parse_constant=_reject_json_constant)["choices"][0]
+
+    assert (choice["logprobs"]["content"][0]["logprob"], choice["finish_reason"]) == (None, None)
+
+
+def test_serialize_streaming_chunk_sends_no_finish_reason_on_a_choiceless_usage_chunk() -> None:
+    chunk: Final = ModelResponseStream(
+        id="chatcmpl-usage",
+        choices=[],
+        created=0,
+        model="gpt-4",
+        object="chat.completion.chunk",
+        usage=Usage(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+    )
+
+    assert _serialize_streaming_chunk(chunk) == chunk.model_dump_json(exclude_none=True, exclude_unset=True).encode()
+
+
 @pytest.mark.parametrize(
     ("choice_extras", "serialized_extras"),
     [
-        ({"stop_reason": ",5", "token_ids": [20]}, {"stop_reason": ",5", "token_ids": [20]}),
+        ({"stop_reason": ",5", "token_ids": [20]}, {"stop_reason": ",5", "token_ids": [20], "finish_reason": None}),
         ({"finish_reason": "stop", "stop_reason": None}, {"finish_reason": "stop", "stop_reason": None}),
     ],
     ids=["vllm-fields", "natural-stop"],
@@ -1040,8 +1197,13 @@ def test_serialize_streaming_chunk_keeps_streaming_a_null_stop_reason_chunk_with
 
     payload: Final = json.loads(_serialize_streaming_chunk(chunk))
 
-    assert payload["choices"][0]["delta"] == {"content": "a"}
-    assert payload["choices"][0]["token_ids"] == [21]
+    assert payload["choices"][0] == {
+        "index": 0,
+        "delta": {"content": "a"},
+        "finish_reason": None,
+        "stop_reason": None,
+        "token_ids": [21],
+    }
     assert "trace_chunk" not in payload
 
 
@@ -1179,15 +1341,16 @@ async def test_async_data_generator_yields_sse_chunks_and_done(monkeypatch):
             {
                 "index": 0,
                 "delta": {"role": "assistant", "content": "hello"},
+                "finish_reason": None,
             }
         ],
     }
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("provider_chunks", "released"), [(0, True), (1, False)], ids=["before_output", "after_output"])
-async def test_async_data_generator_refunds_the_reservation_only_when_the_client_leaves_before_provider_output(
-    monkeypatch: pytest.MonkeyPatch, provider_chunks: int, released: bool
+@pytest.mark.parametrize("provider_chunks", [0, 1], ids=["before_output", "after_output"])
+async def test_async_data_generator_refunds_the_reservation_when_the_client_leaves_and_nothing_bills_the_stream(
+    monkeypatch: pytest.MonkeyPatch, provider_chunks: int
 ) -> None:
     _patch_logging_flags(monkeypatch)
     waiting_on_provider: Final = asyncio.Event()
@@ -1212,7 +1375,7 @@ async def test_async_data_generator_refunds_the_reservation_only_when_the_client
         await next_frame
 
     assert auth.budget_reservation is not None
-    assert (auth.budget_reservation.get("finalized") is True) is released
+    assert auth.budget_reservation.get("finalized") is True
 
 
 class _PartialBillingRecorder(CustomLogger):
@@ -1417,6 +1580,7 @@ def test_serialize_streaming_chunk_keeps_lone_surrogates_a_provider_split_across
         delta: Final = json.loads(_serialize_streaming_chunk(chunk))["choices"][0]["delta"]
 
     assert caplog.text == ""
+    assert json.loads(_serialize_streaming_chunk(chunk))["choices"][0]["finish_reason"] is None
     assert delta["content"] == "Hi \ud83d"
     assert delta["tool_calls"][0]["id"] == "call_1"
     assert delta["tool_calls"][0]["function"] == {"name": "get_weather", "arguments": '{"city": "Par\udc00is"}'}
@@ -1442,8 +1606,12 @@ def test_serialize_streaming_chunk_drops_only_the_nested_value_json_cannot_encod
 
     payload: Final = json.loads(_serialize_streaming_chunk(chunk))
 
-    assert payload["choices"][0]["delta"] == {"content": "a"}
-    assert payload["choices"][1]["delta"] == {"content": "b", "provider_specific_fields": {"citations": ["ok"]}}
+    assert payload["choices"][0] == {"index": 0, "delta": {"content": "a"}, "finish_reason": None}
+    assert payload["choices"][1] == {
+        "index": 1,
+        "delta": {"content": "b", "provider_specific_fields": {"citations": ["ok"]}},
+        "finish_reason": None,
+    }
     assert payload["usage"] == {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
     assert payload["trace_chunk"] == {"keep": 1}
 
@@ -1592,6 +1760,68 @@ async def test_async_data_generator_emits_fallback_error_metadata_event(monkeypa
     assert metadata_payload["object"] == "chat.completion.chunk"
     assert metadata_payload["model"] == "fallback-model"
     assert isinstance(metadata_payload["created"], int)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_raw_model_name", [False, True])
+async def test_responses_stream_keeps_the_upstream_model_on_every_event_when_the_global_opt_out_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    return_raw_model_name: bool,
+) -> None:
+    _patch_logging_flags(monkeypatch)
+    monkeypatch.setitem(ps.general_settings, "expose_fallback_errors_to_caller", True)
+    monkeypatch.setitem(ps.general_settings, "return_raw_model_name", return_raw_model_name)
+    fallback_errors: Final = [
+        {"message": "litellm.RateLimitError: upstream limited request", "type": "RateLimitError", "code": "429"}
+    ]
+    response: Final = ResponsesAPIResponse(
+        id="resp_fallback", created_at=1, model="openai/internal-fallback", output=[]
+    )
+    upstream: Final = _FakeStream(
+        [
+            ResponseCreatedEvent.model_validate(
+                {"type": "response.created", "sequence_number": 0, "response": response}
+            ),
+            ResponseCompletedEvent.model_validate(
+                {"type": "response.completed", "sequence_number": 1, "response": response}
+            ),
+        ],
+        hidden_params={
+            "additional_headers": {
+                "x-litellm-attempted-fallbacks": 1,
+                "x-litellm-model-group": "fallback-model",
+                "x-litellm-fallback-errors": json.dumps(fallback_errors),
+            }
+        },
+    )
+
+    frames: Final = tuple(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in async_data_generator(
+                response=upstream,
+                user_api_key_dict=_user_auth(),
+                request_data={"model": "primary-model", "include_fallback_errors": True},
+                responses_stream_errors=True,
+            )
+        ]
+    )
+    payloads: Final = tuple(
+        json.loads(next(line.removeprefix("data: ") for line in frame.splitlines() if line.startswith("data: ")))
+        for frame in frames
+        if frame != "data: [DONE]\n\n"
+    )
+    nested_models: Final = tuple(payload["response"]["model"] for payload in payloads if "response" in payload)
+
+    assert tuple(payload.get("type") for payload in payloads) == (
+        "response.created",
+        "litellm.fallback_metadata",
+        "response.completed",
+    )
+    assert {payload.get("model") for payload in payloads} == {None if return_raw_model_name else "fallback-model"}
+    assert nested_models == (
+        ("openai/internal-fallback",) * 2 if return_raw_model_name else ("fallback-model",) * 2
+    )
 
 
 @pytest.mark.asyncio
