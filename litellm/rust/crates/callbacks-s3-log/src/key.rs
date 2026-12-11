@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest::{SHA256, digest};
+use litellm_auth_aws::aws_partition;
 use litellm_callbacks::Moment;
 use litellm_python_compat::datetime::UtcDateTime;
 
@@ -200,20 +201,6 @@ pub fn quote(key: &str) -> String {
     litellm_python_compat::urllib::quote(key, "/")
 }
 
-pub fn dns_suffix(region: &str) -> &'static str {
-    [
-        ("cn-", "amazonaws.com.cn"),
-        ("us-gov-", "amazonaws.com"),
-        ("us-isob-", "sc2s.sgov.gov"),
-        ("us-isof-", "csp.hci.ic.gov"),
-        ("us-iso-", "c2s.ic.gov"),
-        ("eu-isoe-", "cloud.adc-e.uk"),
-    ]
-    .into_iter()
-    .find(|(prefix, _)| region.starts_with(prefix))
-    .map_or("amazonaws.com", |(_, suffix)| suffix)
-}
-
 pub fn object_url(settings: &Settings, region: &str, key: &str) -> String {
     let encoded = quote(key);
     match (&settings.endpoint_url, &settings.bucket_name) {
@@ -230,7 +217,7 @@ pub fn object_url(settings: &Settings, region: &str, key: &str) -> String {
         _ => format!(
             "https://{}.s3.{region}.{}/{encoded}",
             settings.bucket_name.as_deref().unwrap_or("None"),
-            dns_suffix(region)
+            aws_partition(region).dns_suffix
         ),
     }
 }
