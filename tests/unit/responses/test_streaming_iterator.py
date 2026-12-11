@@ -1705,6 +1705,7 @@ async def _stream_terminal_event(
     guarded: bool = False,
     terminal_type: Literal["response.completed", "response.incomplete"] = "response.completed",
     reasoning: str = "",
+    response_fields: Mapping[str, object] | None = None,
 ) -> object:
     message: Final = {
         "type": "message",
@@ -1721,6 +1722,7 @@ async def _stream_terminal_event(
         "model": "gpt-4o-mini",
         "output": [message],
         "usage": usage,
+        **(response_fields or {}),
     }
     reasoning_events: Final = (
         [
@@ -1930,6 +1932,87 @@ async def test_completed_and_incomplete_streams_estimate_only_a_missing_output_c
         15,
         billed_output(estimated_output),
         15 + billed_output(estimated_output),
+    )
+
+
+def _bridged_chat_logging_obj(callbacks: tuple[CustomLogger, ...]) -> LiteLLMLoggingObj:
+    logging_obj: Final = _real_logging_obj(
+        call_type=CallTypes.acompletion.value, litellm_params={"acompletion": True}, callbacks=callbacks
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"acompletion": True}, optional_params={}, model="gpt-4o-mini", custom_llm_provider="openai"
+    )
+    logging_obj.record_bridged_chat_request({"stream": True}, {})
+    return logging_obj
+
+
+_MAX_OUTPUT_TOKENS: Final = {"incomplete_details": {"reason": "max_output_tokens"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_tokens", [None, 6], ids=["null_output", "reported_output"])
+@pytest.mark.parametrize(
+    ("terminal_type", "response_fields", "finish_reason"),
+    [
+        ("response.completed", {}, "stop"),
+        ("response.incomplete", _MAX_OUTPUT_TOKENS, "length"),
+        ("response.incomplete", {"incomplete_details": {"reason": "content_filter"}}, "content_filter"),
+        ("response.incomplete", {**_MAX_OUTPUT_TOKENS, "truncation": "sometimes"}, "length"),
+    ],
+    ids=["completed", "max_output_tokens", "content_filter", "max_output_tokens_with_an_unknown_truncation"],
+)
+async def test_bridged_chat_stream_logs_its_billed_counts_and_finish_reason_with_or_without_an_output_count(
+    output_tokens: int | None,
+    terminal_type: Literal["response.completed", "response.incomplete"],
+    response_fields: Mapping[str, object],
+    finish_reason: str,
+) -> None:
+    billed_output: Final = _estimated_counts()[1] if output_tokens is None else output_tokens
+    recorder: Final = _SuccessRecordingLogger()
+    served: Final = await _stream_terminal_event(
+        {
+            "input_tokens": 15,
+            "output_tokens": output_tokens,
+            "total_tokens": None if output_tokens is None else 15 + output_tokens,
+        },
+        _bridged_chat_logging_obj((recorder,)),
+        terminal_type=terminal_type,
+        response_fields=response_fields,
+    )
+
+    await _wait_until(lambda: len(recorder.logged_payloads) == 1)
+    payload: Final = recorder.logged_payloads[0]
+    assert isinstance(payload, dict)
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (
+        15,
+        billed_output,
+        15 + billed_output,
+    )
+    assert payload["response"]["choices"][0]["finish_reason"] == finish_reason
+    served_response: Final = getattr(served, "response", None)
+    assert isinstance(served_response, ResponsesAPIResponse)
+    served_fields: Final = served_response.model_dump(mode="json")
+    assert {key: served_fields[key] for key in response_fields} == response_fields
+
+
+@pytest.mark.asyncio
+async def test_stream_whose_terminal_response_cannot_be_validated_still_bills_its_filled_counts() -> None:
+    estimated_output: Final = _estimated_counts()[1]
+    recorder: Final = _SuccessRecordingLogger()
+    await _stream_terminal_event(
+        {"input_tokens": 15, "output_tokens": None, "total_tokens": None},
+        _openai_logging_obj(callbacks=(recorder,)),
+        terminal_type="response.incomplete",
+        response_fields={**_MAX_OUTPUT_TOKENS, "created_at": "yesterday"},
+    )
+
+    await _wait_until(lambda: len(recorder.logged_payloads) == 1)
+    payload: Final = recorder.logged_payloads[0]
+    assert isinstance(payload, dict)
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (
+        15,
+        estimated_output,
+        15 + estimated_output,
     )
 
 

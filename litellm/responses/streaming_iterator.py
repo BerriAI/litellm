@@ -2108,12 +2108,27 @@ def _billed_terminal_response(
             if response_obj.usage is not None or estimate is None
             else response_obj.model_copy(update={"usage": estimate()})
         )
-    if not isinstance(response_obj, dict):
+    fields: Final = as_str_mapping(response_obj)
+    if fields is None:
         return None
-    usage: Final[object] = response_obj.get("usage")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # a model_constructed terminal event leaves response as an untyped dict
-    return ResponsesAPIResponse.model_construct(
-        **{**response_obj, "usage": usage if usage is not None or estimate is None else estimate()}  # pyright: ignore[reportArgumentType]  # same untyped dict spread
+    usage: Final = fields.get("usage")
+    return _validated_where_valid(fields).model_copy(
+        update={"usage": usage if usage is not None or estimate is None else estimate()}
     )
+
+
+def _validated_where_valid(fields: Mapping[str, object]) -> ResponsesAPIResponse:
+    try:
+        return ResponsesAPIResponse.model_validate(fields)
+    except ValidationError as error:
+        invalid: Final = frozenset(str(detail["loc"][0]) for detail in error.errors())
+    try:
+        valid_part: Final = ResponsesAPIResponse.model_validate(
+            {key: value for key, value in fields.items() if key not in invalid}
+        )
+    except ValidationError:
+        return ResponsesAPIResponse.model_construct(None, **fields)
+    return valid_part.model_copy(update={key: value for key, value in fields.items() if key in invalid})
 
 
 def _dump_json_safely(response: BaseModel) -> str | None:
