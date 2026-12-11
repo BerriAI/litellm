@@ -1898,7 +1898,9 @@ async def test_encrypted_content_affinity_pins_anthropic_messages_replayed_throu
 
 
 def _bridge_replayed_anthropic_messages(minted_by: str, turn_settings: str = "") -> list:
-    wrapped = turn_settings + ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("gAAAAA_turn_one", minted_by)
+    wrapped = turn_settings + ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+        "gAAAAA_turn_one", minted_by
+    )
     return [
         {"role": "user", "content": "Solve the zebra puzzle"},
         {
@@ -2024,6 +2026,137 @@ class TestStripEncryptedReasoningFromInput:
             {"type": "reasoning", "id": "keep", "encrypted_content": wrapped, "summary": "keep"},
             {"type": "reasoning", "summary": "strip"},
         ]
+
+    def test_drops_encrypted_blocks_nested_in_an_item_and_keeps_its_readable_blocks(self):
+        user_turn = {"role": "user", "content": "spawn a worker"}
+        request_input = [
+            user_turn,
+            {
+                "type": "agent_message",
+                "author": "/root/worker",
+                "recipient": "/root",
+                "content": [
+                    {"type": "input_text", "text": "the build passed"},
+                    {"type": "encrypted_content", "encrypted_content": "gAAAAA-minted-elsewhere"},
+                ],
+            },
+            {
+                "type": "agent_message",
+                "author": "/root/worker",
+                "recipient": "/root",
+                "content": [{"type": "encrypted_content", "encrypted_content": "gAAAAA-minted-elsewhere"}],
+            },
+        ]
+
+        ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(request_input)
+
+        assert request_input == [
+            {"role": "user", "content": "spawn a worker"},
+            {
+                "type": "agent_message",
+                "author": "/root/worker",
+                "recipient": "/root",
+                "content": [{"type": "input_text", "text": "the build passed"}],
+            },
+        ]
+        assert request_input[0] is user_turn
+
+    def test_keeps_nested_encrypted_blocks_the_predicate_does_not_select(self):
+        kept = ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("gAAAAA-kept", "deployment-a")
+        foreign = ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("gAAAAA-foreign", "deployment-b")
+        own_message = {
+            "type": "agent_message",
+            "content": [{"type": "encrypted_content", "encrypted_content": kept}],
+        }
+        request_input = [
+            own_message,
+            {
+                "type": "agent_message",
+                "content": [
+                    {"type": "encrypted_content", "encrypted_content": kept},
+                    {"type": "encrypted_content", "encrypted_content": foreign},
+                ],
+            },
+        ]
+
+        ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(
+            request_input, should_strip=lambda block: block.get("encrypted_content") == foreign
+        )
+
+        assert request_input == [
+            {"type": "agent_message", "content": [{"type": "encrypted_content", "encrypted_content": kept}]},
+            {"type": "agent_message", "content": [{"type": "encrypted_content", "encrypted_content": kept}]},
+        ]
+        assert request_input[0] is own_message
+
+
+def _thread_with_a_sub_agent_report(reasoning_origin: str) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "spawn a worker"},
+        {
+            "type": "reasoning",
+            "encrypted_content": ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+                "gAAAAA-reasoning", reasoning_origin
+            ),
+            "summary": [{"type": "summary_text", "text": "delegate the build"}],
+        },
+        {
+            "type": "agent_message",
+            "author": "/root/worker",
+            "recipient": "/root",
+            "content": [
+                {"type": "input_text", "text": "the build passed"},
+                {"type": "encrypted_content", "encrypted_content": "gAAAAA-sub-agent"},
+            ],
+        },
+        {"role": "user", "content": "what did the worker report?"},
+    ]
+
+
+def _router_serving_one_deployment(deployment_id: str) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-x",
+                "litellm_params": {"model": "openai/gpt-5.1-codex", "api_key": "key-openai"},
+                "model_info": {"id": deployment_id},
+            }
+        ],
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        num_retries=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_group_moved_to_another_provider_drops_the_sub_agent_ciphertext_the_removed_origin_minted():
+    request_kwargs = {"input": _thread_with_a_sub_agent_report("dep-removed"), "store": False}
+
+    await _router_serving_one_deployment("dep-new").async_get_available_deployment(
+        model="gpt-x", request_kwargs=request_kwargs, input=request_kwargs["input"]
+    )
+
+    assert request_kwargs["input"] == [
+        {"role": "user", "content": "spawn a worker"},
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "delegate the build"}]},
+        {
+            "type": "agent_message",
+            "author": "/root/worker",
+            "recipient": "/root",
+            "content": [{"type": "input_text", "text": "the build passed"}],
+        },
+        {"role": "user", "content": "what did the worker report?"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_thread_pinned_to_its_origin_keeps_the_sub_agent_ciphertext_that_origin_minted():
+    request_kwargs = {"input": _thread_with_a_sub_agent_report("dep-origin"), "store": False}
+
+    await _router_serving_one_deployment("dep-origin").async_get_available_deployment(
+        model="gpt-x", request_kwargs=request_kwargs, input=request_kwargs["input"]
+    )
+
+    assert request_kwargs["input"] == _thread_with_a_sub_agent_report("dep-origin")
 
 
 @pytest.mark.asyncio

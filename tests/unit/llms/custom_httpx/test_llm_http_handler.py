@@ -9207,6 +9207,54 @@ async def test_a_thread_switched_from_another_account_resends_once_without_the_r
     assert upstream.inputs == (tuple(_switched_thread()), _STRIPPED_SWITCHED_THREAD)
 
 
+def _sub_agent_report(*content: Mapping[str, object]) -> ResponseInputParam:
+    return [
+        {"role": "user", "content": "spawn a worker"},
+        {"type": "agent_message", "author": "/root/worker", "recipient": "/root", "content": list(content)},
+        {"role": "user", "content": "what did the worker report?"},
+    ]
+
+
+def _carries_foreign_sub_agent_content(sent_input: _SentInput) -> bool:
+    return _FOREIGN_REASONING_BLOB in json.dumps(sent_input)
+
+
+_BEDROCK_ENCRYPTED_CONTENT_REJECTION: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "error": {
+            "message": "invalid encrypted protected value",
+            "type": "invalid_request_error",
+            "param": None,
+            "code": "validation_error",
+        }
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rejection", [_ENCRYPTED_CONTENT_REJECTION, _BEDROCK_ENCRYPTED_CONTENT_REJECTION], ids=["openai", "bedrock"]
+)
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_a_switched_thread_resends_once_without_the_sub_agent_ciphertext_it_cannot_decrypt(
+    rejection: Mapping[str, object], is_async: bool
+) -> None:
+    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning(
+        rejection=rejection, refuses=_carries_foreign_sub_agent_content
+    )
+    readable: Final = {"type": "input_text", "text": "the build passed"}
+    switched: Final = _sub_agent_report(
+        readable, {"type": "encrypted_content", "encrypted_content": _FOREIGN_REASONING_BLOB}
+    )
+
+    answer: Final = await _switched_thread_answer(
+        upstream, _SwitchedThreadCall("openai", False, switched), is_async=is_async
+    )
+
+    assert answer == "hello"
+    assert upstream.inputs == (tuple(switched), tuple(_sub_agent_report(readable)))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_a_rejected_resend_is_not_retried_again(is_async: bool) -> None:

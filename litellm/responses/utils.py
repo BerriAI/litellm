@@ -824,7 +824,10 @@ class ResponsesAPIRequestUtils:
         *,
         should_strip: Callable[[Mapping[str, object]], bool] | None = None,
     ) -> None:
-        """Drop reasoning items the routed deployment cannot decrypt, keeping their readable summary.
+        """Drop the encrypted content the routed deployment cannot decrypt, keeping what stays readable.
+
+        Covers reasoning items and the ``encrypted_content`` blocks nested in another item's
+        ``content``, such as a Codex sub-agent's ``agent_message``.
 
         Mutates ``request_input`` in place: the router's fallback snapshot shares this
         list object, so a rebound list would replay the stripped items on the fallback hop.
@@ -833,13 +836,39 @@ class ResponsesAPIRequestUtils:
             return
         items: Final = cast(list[object], request_input)  # cast-ok: untyped client json
         stripped: Final = tuple(
-            ResponsesAPIRequestUtils.readable_reasoning(reasoning)
-            if (reasoning := ResponsesAPIRequestUtils._encrypted_reasoning_item(item)) is not None
-            and (should_strip is None or should_strip(reasoning))
-            else item
-            for item in items
+            ResponsesAPIRequestUtils._without_undecryptable_content(item, should_strip) for item in items
         )
         items[:] = (item for item in stripped if item is not None)
+
+    @staticmethod
+    def _without_undecryptable_content(
+        item: object, should_strip: Callable[[Mapping[str, object]], bool] | None
+    ) -> object | None:
+        reasoning: Final = ResponsesAPIRequestUtils._encrypted_reasoning_item(item)
+        if reasoning is not None:
+            if should_strip is None or should_strip(reasoning):
+                return ResponsesAPIRequestUtils.readable_reasoning(reasoning)
+            return item
+        mapping: Final = as_str_mapping(item)
+        blocks: Final = None if mapping is None else as_object_list(mapping.get("content"))
+        if mapping is None or blocks is None:
+            return item
+        kept: Final = [
+            block
+            for block in blocks
+            if (encrypted := ResponsesAPIRequestUtils._encrypted_content_block(block)) is None
+            or (should_strip is not None and not should_strip(encrypted))
+        ]
+        if len(kept) == len(blocks):
+            return item
+        return {**mapping, "content": kept} if kept else None
+
+    @staticmethod
+    def _encrypted_content_block(block: object) -> Mapping[str, object] | None:
+        mapping: Final = as_str_mapping(block)
+        if mapping is None or mapping.get("type") != "encrypted_content" or not mapping.get("encrypted_content"):
+            return None
+        return mapping
 
     @staticmethod
     def _encrypted_reasoning_item(item: object) -> Mapping[str, object] | None:

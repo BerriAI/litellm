@@ -112,7 +112,9 @@ def encrypted_content_of_block(block: Mapping[str, object]) -> str | None:
     return encrypted_content_from_signature(_encrypted_reasoning_field(block))
 
 
-_UNVERIFIED_ENCRYPTED_CONTENT: Final = re.compile(r"encrypted content \S+ could not be verified", re.IGNORECASE)
+_UNVERIFIED_ENCRYPTED_CONTENT: Final = re.compile(
+    r"encrypted content \S+ could not be verified|invalid encrypted protected value", re.IGNORECASE
+)
 
 
 def _provider_error_code(body: object) -> str | None:
