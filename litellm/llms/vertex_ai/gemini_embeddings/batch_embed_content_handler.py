@@ -2,11 +2,8 @@
 Google AI Studio /batchEmbedContents Embeddings Endpoint
 """
 
-import asyncio
-import functools
 import json
-from collections.abc import Generator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -35,10 +32,12 @@ from ..common_utils import VertexAIError
 from ..gemini.vertex_and_google_ai_studio_gemini import VertexLLM
 from .batch_embed_content_transformation import (
     audio_track_extraction_enabled,
+    batch_embed_contents_chunks,
     file_reference_name,
     flatten_media_sources,
     is_file_reference,
-    process_embed_content_responses,
+    process_batch_embed_contents_responses,
+    process_embed_content_response,
     process_response,
     transform_openai_input_gemini_content,
     transform_openai_input_gemini_embed_content_requests,
@@ -51,7 +50,6 @@ if TYPE_CHECKING:
 _DECODED_JSON: Final = TypeAdapter(object)
 _HTTPX_RESPONSE: Final = TypeAdapter(httpx.Response, config=ConfigDict(arbitrary_types_allowed=True))
 _OPTIONAL_PARAMS: Final = TypeAdapter(Mapping[str, object])
-_MAX_CONCURRENT_EMBED_CONTENT_REQUESTS: Final = 8
 
 
 class _GeminiFileResource(TypedDict, total=False):
@@ -83,8 +81,8 @@ def _embed_content_json(response: httpx.Response) -> object:
     return _DECODED_JSON.validate_python(response.json())
 
 
-def _logged_embed_content_requests(request_bodies: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
-    return request_bodies[0] if len(request_bodies) == 1 else {"requests": request_bodies}
+def _batch_embed_contents_url(embed_content_url: str) -> str:
+    return f"{embed_content_url.removesuffix(':embedContent')}:batchEmbedContents"
 
 
 def _log_request(
@@ -101,7 +99,7 @@ def _log_request(
     )
 
 
-def _post_embed_content(
+def _post_json(
     sync_handler: HTTPHandler, url: str, headers: Mapping[str, str], request_body: Mapping[str, object]
 ) -> object:
     with _raise_status_errors_as_vertex_errors():
@@ -109,51 +107,14 @@ def _post_embed_content(
     return _embed_content_json(response)
 
 
-def _post_embed_content_requests(
-    sync_handler: HTTPHandler, url: str, headers: Mapping[str, str], request_bodies: Sequence[Mapping[str, object]]
-) -> tuple[object, ...]:
-    send: Final = functools.partial(_post_embed_content, sync_handler, url, headers)
-    if len(request_bodies) == 1:
-        return (send(request_bodies[0]),)
-    pool: Final = ThreadPoolExecutor(max_workers=min(len(request_bodies), _MAX_CONCURRENT_EMBED_CONTENT_REQUESTS))
-    try:
-        return tuple(pool.map(send, request_bodies))
-    finally:
-        pool.shutdown(cancel_futures=True)
-
-
-async def _async_post_embed_content(
-    async_handler: AsyncHTTPHandler,
-    url: str,
-    headers: Mapping[str, str],
-    request_body: Mapping[str, object],
-    slots: asyncio.Semaphore,
+async def _async_post_json(
+    async_handler: AsyncHTTPHandler, url: str, headers: Mapping[str, str], request_body: Mapping[str, object]
 ) -> object:
-    async with slots:
-        with _raise_status_errors_as_vertex_errors():
-            response: Final[httpx.Response] = await async_handler.post(
-                url=url, headers=headers, data=json.dumps(request_body)
-            )
+    with _raise_status_errors_as_vertex_errors():
+        response: Final[httpx.Response] = await async_handler.post(
+            url=url, headers=headers, data=json.dumps(request_body)
+        )
     return _embed_content_json(response)
-
-
-async def _async_post_embed_content_requests(
-    async_handler: AsyncHTTPHandler,
-    url: str,
-    headers: Mapping[str, str],
-    request_bodies: Sequence[Mapping[str, object]],
-) -> tuple[object, ...]:
-    slots: Final = asyncio.Semaphore(_MAX_CONCURRENT_EMBED_CONTENT_REQUESTS)
-    tasks: Final = tuple(
-        asyncio.ensure_future(_async_post_embed_content(async_handler, url, headers, request_body, slots))
-        for request_body in request_bodies
-    )
-    try:
-        return tuple(await asyncio.gather(*tasks))
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        raise
 
 
 class GoogleBatchEmbeddings(VertexLLM):
@@ -349,13 +310,29 @@ class GoogleBatchEmbeddings(VertexLLM):
                 resolved_files=embedded_files,
                 drop_params=drop_params,
             )
-            _log_request(logging_obj, input, _logged_embed_content_requests(embed_content_requests), url, headers)
-            return process_embed_content_responses(
+            if len(embed_content_requests) == 1:
+                _log_request(logging_obj, input, embed_content_requests[0], url, headers)
+                return process_embed_content_response(
+                    input=input,
+                    model_response=model_response,
+                    model=model,
+                    response_json=_post_json(sync_handler, url, headers, embed_content_requests[0]),
+                    resolved_files=embedded_files,
+                )
+            batch_url: Final = _batch_embed_contents_url(url)
+            _log_request(logging_obj, input, {"requests": embed_content_requests}, batch_url, headers)
+            return process_batch_embed_contents_responses(
                 input=input,
                 model_response=model_response,
                 model=model,
-                response_jsons=_post_embed_content_requests(sync_handler, url, headers, embed_content_requests),
+                response_jsons=tuple(
+                    _post_json(sync_handler, batch_url, headers, {"requests": chunk})
+                    for chunk in batch_embed_contents_chunks(embed_content_requests)
+                ),
                 resolved_files=embedded_files,
+                audio_track_extraction=audio_track_extraction_enabled(
+                    _OPTIONAL_PARAMS.validate_python(optional_params)
+                ),
             )
 
         if has_file_refs and not api_key:
@@ -453,16 +430,33 @@ class GoogleBatchEmbeddings(VertexLLM):
                 resolved_files=embedded_files,
                 drop_params=drop_params,
             )
+            if len(embed_content_requests) == 1:
+                if logging_obj is not None:
+                    _log_request(logging_obj, input, embed_content_requests[0], url, headers)
+                return process_embed_content_response(
+                    input=input,
+                    model_response=model_response,
+                    model=model,
+                    response_json=await _async_post_json(async_handler, url, headers, embed_content_requests[0]),
+                    resolved_files=embedded_files,
+                )
+            batch_url: Final = _batch_embed_contents_url(url)
             if logging_obj is not None:
-                _log_request(logging_obj, input, _logged_embed_content_requests(embed_content_requests), url, headers)
-            return process_embed_content_responses(
+                _log_request(logging_obj, input, {"requests": embed_content_requests}, batch_url, headers)
+            return process_batch_embed_contents_responses(
                 input=input,
                 model_response=model_response,
                 model=model,
-                response_jsons=await _async_post_embed_content_requests(
-                    async_handler, url, headers, embed_content_requests
+                response_jsons=tuple(
+                    [
+                        await _async_post_json(async_handler, batch_url, headers, {"requests": chunk})
+                        for chunk in batch_embed_contents_chunks(embed_content_requests)
+                    ]
                 ),
                 resolved_files=embedded_files,
+                audio_track_extraction=audio_track_extraction_enabled(
+                    _OPTIONAL_PARAMS.validate_python(optional_params or {})
+                ),
             )
 
         if has_file_refs and not api_key:
