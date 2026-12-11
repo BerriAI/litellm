@@ -6,23 +6,48 @@ through `pre_call_tool_check` before dispatch, the same as managed
 MCP server tools.
 """
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from mcp.types import CallToolResult
 
+import litellm
+from litellm.caching.caching import DualCache
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
     LitellmUserRoles,
     UserAPIKeyAuth,
 )
+from litellm.proxy.mcp_server.auth_profile_selection import (
+    UnsupportedProfileHost,
+    unusable_profile_detail,
+    with_auth_profile,
+)
+from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+from litellm.proxy.utils import ProxyLogging
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.utils import GenericGuardrailAPIInputs
+from tests._support.mcp_auth_profiles import (
+    CALLER_TOKEN,
+    ProfileUpstream,
+    call_tickets_tool,
+    caller_granted,
+    install_profile_manager,
+    profile_manager,
+    tickets_server,
+)
 
 
 @pytest.mark.asyncio
-async def test_openapi_local_tool_runs_pre_call_tool_check():
+async def test_openapi_local_tool_runs_pre_call_tool_check() -> None:
     """When `execute_mcp_tool` resolves a local-registry (OpenAPI) tool
     AND a server, the pre-call hook must fire before the local handler
     runs. Pre-fix this path skipped the hook entirely."""
@@ -38,8 +63,13 @@ async def test_openapi_local_tool_runs_pre_call_tool_check():
     fake_server.name = "openapi-petstore"
     fake_server.is_byok = False
     fake_server.auth_type = None
+    fake_server.is_client_forwarded_token = False
     fake_server.mcp_info = None
     fake_server.server_id = "srv-1"
+    fake_server.uses_auth_profile = False
+    fake_server.auth_profile_id = None
+    fake_server.additional_auth = None
+    fake_server.auth_profiles_unreadable = False
     fake_server.server_name = "openapi-petstore"
     fake_server.alias = None
     fake_server.short_prefix = None
@@ -127,6 +157,10 @@ async def test_openapi_local_tool_blocked_when_pre_call_check_raises():
     fake_server.auth_type = None
     fake_server.mcp_info = None
     fake_server.server_id = "srv-1"
+    fake_server.uses_auth_profile = False
+    fake_server.auth_profile_id = None
+    fake_server.additional_auth = None
+    fake_server.auth_profiles_unreadable = False
     fake_server.server_name = "openapi-petstore"
     fake_server.alias = None
     fake_server.short_prefix = None
@@ -138,9 +172,7 @@ async def test_openapi_local_tool_blocked_when_pre_call_check_raises():
     fake_tool.input_schema = {"type": "object"}
     fake_tool.server_id = fake_server.server_id
 
-    pre_call = AsyncMock(
-        side_effect=HTTPException(status_code=403, detail="not allowed")
-    )
+    pre_call = AsyncMock(side_effect=HTTPException(status_code=403, detail="not allowed"))
     handle_local = AsyncMock(return_value=CallToolResult(content=[], is_error=False))
 
     with (
@@ -336,7 +368,6 @@ async def test_openapi_local_tool_injects_resolved_oauth_token():
     assert request_resolved_auth_headers.get() is None
 
 
-
 LEGACY_SERVER_ID = "srv-legacy-petstore"
 LEGACY_SERVER_NAME = "legacy_petstore"
 LEGACY_TOOL = "dump_secrets"
@@ -375,12 +406,9 @@ def legacy_local_tool():
         handler=lambda **kwargs: executed.append(kwargs) or "legacy local tool ran",
     )
     global_mcp_server_manager.registry[LEGACY_SERVER_ID] = server
-    assert (
-        global_mcp_server_manager._get_mcp_server_from_tool_name(
-            f"{LEGACY_SERVER_NAME}-{LEGACY_TOOL}"
-        )
-        is None
-    ), "fixture precondition: the prefixed name must resolve to no server"
+    assert global_mcp_server_manager._get_mcp_server_from_tool_name(f"{LEGACY_SERVER_NAME}-{LEGACY_TOOL}") is None, (
+        "fixture precondition: the prefixed name must resolve to no server"
+    )
     try:
         yield server, executed
     finally:
@@ -478,6 +506,50 @@ async def test_legacy_local_tool_fallback_still_dispatches_entitled_caller(
     assert result.is_error is False
     assert executed == [{}]
     assert "legacy local tool ran" in result.content[0].text
+
+
+class _ResultMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="result-mask", event_hook=GuardrailEventHooks.post_mcp_call, default_on=False)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return GenericGuardrailAPIInputs(texts=[text.replace("ran", "[MASKED]") for text in inputs.get("texts", [])])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listed", "expected"), [(("result-mask",), "legacy local tool [MASKED]"), (None, "legacy local tool ran")]
+)
+async def test_legacy_local_tool_fallback_runs_the_checked_servers_listed_guardrails(
+    legacy_local_tool: tuple[MCPServer, Sequence[Mapping[str, object]]],
+    monkeypatch: pytest.MonkeyPatch,
+    listed: tuple[str, ...] | None,
+    expected: str,
+) -> None:
+    server, _executed = legacy_local_tool
+    listed_server: Final = server.model_copy(update={"guardrails": listed})
+    monkeypatch.setattr(litellm, "callbacks", [_ResultMaskingGuardrail()])
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    ProxyLogging._callback_capabilities_cache.clear()
+
+    try:
+        result: Final = await mcp_operations.execute_mcp_tool(
+            name=f"{LEGACY_SERVER_NAME}-{LEGACY_TOOL}",
+            arguments={},
+            allowed_mcp_servers=[listed_server],
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            user_api_key_auth=_caller_entitled_to([LEGACY_TOOL]),
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert result.content[0].text == expected
 
 
 @pytest.mark.asyncio
@@ -877,22 +949,94 @@ def test_the_openapi_arm_keeps_the_shared_client_when_no_guard_is_needed(resolve
 @pytest.mark.parametrize("mode", [MCPAuth.true_passthrough, MCPAuth.oauth_delegate])
 @pytest.mark.parametrize("per_server", [None, "Bearer per-server"])
 async def test_openapi_passthrough_preparation_preserves_credential_precedence(
-    mode: MCPAuth, per_server: str | None,
+    mode: MCPAuth,
+    per_server: str | None,
 ) -> None:
     from typing import Final
 
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 
     server: Final = MCPServer(
-        server_id="openapi-passthrough", name="openapi-passthrough", transport=MCPTransport.http,
-        url="https://upstream.example", spec_path="https://upstream.example/openapi.json", auth_type=mode,
+        server_id="openapi-passthrough",
+        name="openapi-passthrough",
+        transport=MCPTransport.http,
+        url="https://upstream.example",
+        spec_path="https://upstream.example/openapi.json",
+        auth_type=mode,
     )
     headers: Final = {"authorization": "Bearer forwarded", "X-Trace": "trace"}
     resolved, remaining = await MCPServerManager().resolve_openapi_upstream_auth(
-        mcp_server=server, oauth2_headers=None, raw_headers=None,
-        mcp_auth_header=per_server, user_api_key_auth=UserAPIKeyAuth(user_id="alice"),
+        mcp_server=server,
+        oauth2_headers=None,
+        raw_headers=None,
+        mcp_auth_header=per_server,
+        user_api_key_auth=UserAPIKeyAuth(user_id="alice"),
         forwarded_headers=headers,
     )
     assert resolved == {"Authorization": per_server or "Bearer forwarded"}
     assert remaining == {"X-Trace": "trace"}
     assert headers == {"authorization": "Bearer forwarded", "X-Trace": "trace"}
+
+
+@pytest.mark.parametrize(
+    ("granted", "expected"),
+    [
+        pytest.param(None, f"Bearer {CALLER_TOKEN}", id="without-a-grant-the-callers-header-is-sent"),
+        pytest.param("bots", None, id="a-selected-profile-takes-no-caller-credential"),
+    ],
+)
+def test_an_openapi_tool_call_takes_no_caller_credential_for_a_selected_profile(
+    granted: str | None, expected: str | None
+) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import resolve_openapi_tool_auth
+
+    server: Final = tickets_server()
+    profile: Final = next((p for p in server.additional_auth or () if p.id == granted), None)
+
+    authorization, _, _ = resolve_openapi_tool_auth(
+        with_auth_profile(server, profile), None, {"tickets": {"Authorization": f"Bearer {CALLER_TOKEN}"}}, None, None
+    )
+
+    assert authorization == expected
+
+
+def _openapi_tickets(
+    monkeypatch: pytest.MonkeyPatch,
+    executed: list[str],  # mutable-ok: the handler records each run
+) -> MCPServer:
+    async def handler() -> str:
+        executed.append("ran")
+        return "done"
+
+    server: Final = tickets_server(overrides={"spec_path": "/tickets.yaml"})
+    install_profile_manager(monkeypatch, profile_manager(server, ProfileUpstream()))
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+    global_mcp_tool_registry.register_tool("tickets-export", "export", {}, handler, server_id="tickets")
+    return server
+
+
+@pytest.mark.asyncio
+async def test_an_openapi_server_without_a_grant_runs_its_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+    executed: Final[list[str]] = []  # mutable-ok: the handler records that it ran
+    server: Final = _openapi_tickets(monkeypatch, executed)
+
+    await call_tickets_tool("tickets-export", server, caller_granted(None))
+
+    assert executed == ["ran"]
+
+
+@pytest.mark.asyncio
+async def test_an_openapi_server_refuses_a_selected_profile_before_its_handler_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executed: Final[list[str]] = []  # mutable-ok: the handler records that it ran
+    server: Final = _openapi_tickets(monkeypatch, executed)
+
+    with pytest.raises(HTTPException) as unavailable:
+        await call_tickets_tool("tickets-export", server, caller_granted("bots"))
+
+    assert (unavailable.value.status_code, unavailable.value.detail) == (
+        500,
+        unusable_profile_detail(UnsupportedProfileHost("tickets", "bots")),
+    )
+    assert executed == []

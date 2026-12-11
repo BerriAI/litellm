@@ -29,6 +29,7 @@ import respx
 
 import litellm
 from litellm.llms.anthropic.common_utils import (
+    DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING,
     ToolsWithoutStrict,
     is_claude_tool_target,
     process_anthropic_headers,
@@ -1712,6 +1713,104 @@ class TestAnthropicThinkingSignatureSelfHeal:
         strip_thinking_blocks_from_anthropic_messages_request_dict(data)
         assert "thinking" not in data
         assert data["messages"] == []
+
+    @pytest.mark.parametrize("thinking", [{"type": "adaptive"}, {"type": "enabled", "budget_tokens": 1024}])
+    def test_strip_thinking_request_dict_keeps_thinking_for_a_clear_thinking_edit(
+        self, thinking: dict[str, object]
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            strip_thinking_blocks_from_anthropic_messages_request_dict,
+        )
+
+        context_management: Final = {
+            "edits": [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}]
+        }
+        data: Final[dict[str, object]] = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "unsigned"}]},
+            ],
+            "thinking": thinking,
+            "context_management": context_management,
+        }
+        strip_thinking_blocks_from_anthropic_messages_request_dict(data)
+        assert data == {
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": thinking,
+            "context_management": context_management,
+        }
+
+    def test_strip_thinking_request_dict_drops_thinking_without_a_clear_thinking_edit(self) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            strip_thinking_blocks_from_anthropic_messages_request_dict,
+        )
+
+        data: Final[dict[str, object]] = {
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "adaptive"},
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+        }
+        strip_thinking_blocks_from_anthropic_messages_request_dict(data)
+        assert data == {
+            "messages": [{"role": "user", "content": "hi"}],
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+        }
+
+    @pytest.mark.parametrize(
+        ("context_management", "expected"),
+        [
+            pytest.param(
+                {"edits": [{"type": "clear_thinking_20990101"}, {"type": "clear_tool_uses_20250919"}]},
+                {"edits": [{"type": "clear_tool_uses_20250919"}]},
+                id="any-clear-thinking-version-dropped-others-kept",
+            ),
+            pytest.param({"edits": [{"type": "clear_thinking_20251015"}]}, None, id="emptied-removed"),
+            pytest.param(
+                {"edits": [{"type": "clear_thinking_20251015"}], "extra": 1},
+                {"edits": [], "extra": 1},
+                id="other-keys-kept",
+            ),
+            pytest.param({"edits": []}, {"edits": []}, id="empty-edits-untouched"),
+            pytest.param("clear_thinking_20251015", "clear_thinking_20251015", id="non-dict-untouched"),
+            pytest.param({"edits": "clear_thinking"}, {"edits": "clear_thinking"}, id="non-list-edits-untouched"),
+            pytest.param(
+                {"edits": ["clear_thinking_20251015", {"type": "clear_thinking_20251015"}]},
+                {"edits": ["clear_thinking_20251015"]},
+                id="non-dict-edit-kept",
+            ),
+        ],
+    )
+    def test_drop_clear_thinking_edits(self, context_management: object, expected: object) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            drop_clear_thinking_edits,
+        )
+
+        params: Final[dict[str, object]] = {"context_management": context_management}
+        dropped: Final = drop_clear_thinking_edits(params)
+        assert params == ({} if expected is None else {"context_management": expected})
+        assert dropped is (expected != context_management)
+
+    @pytest.mark.usefixtures("local_model_cost_map")
+    @pytest.mark.parametrize(
+        ("model", "edits", "warned"),
+        [
+            pytest.param("claude-sonnet-4-5", [{"type": "clear_thinking_20251015"}], True, id="dropped-warns"),
+            pytest.param("claude-sonnet-5-5", [{"type": "clear_thinking_20251015"}], False, id="kept-quiet"),
+            pytest.param("claude-sonnet-4-5", [{"type": "clear_tool_uses_20250919"}], False, id="nothing-dropped"),
+        ],
+    )
+    def test_drop_clear_thinking_edits_for_model_warns_only_when_an_edit_goes(
+        self, model: str, edits: list[dict[str, str]], warned: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits_for_model
+
+        params: Final[dict[str, object]] = {"context_management": {"edits": edits}}
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            drop_clear_thinking_edits_for_model(params, model, "anthropic")
+        warnings: Final = [r.getMessage() for r in caplog.records if "clear_thinking" in r.getMessage()]
+
+        assert len(warnings) == int(warned)
+        assert all(model in w and "model_info.thinking_on_by_default" in w for w in warnings)
 
     def test_strip_empty_content_blocks_from_anthropic_messages(self):
         """Covers #22930.  The core regression scenario: an assistant message
@@ -4922,6 +5021,7 @@ def _advisor_result(tool_use_id: object) -> dict[str, object]:
 
 
 _OK_TEXT: Final = {"type": "text", "text": "ok"}
+_ADVISOR_MODEL: Final = "claude-opus-5-5"
 
 
 @pytest.mark.parametrize("replace_with_text", [False, True], ids=["strip", "replace"])
@@ -4955,7 +5055,7 @@ def test_strip_advisor_blocks_leaves_a_block_with_a_non_string_id_for_the_provid
 ) -> None:
     messages: Final = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": content}]
 
-    assert strip_advisor_blocks_from_messages(messages, replace_with_text=replace_with_text) == [
+    assert strip_advisor_blocks_from_messages(messages, replace_with_text=replace_with_text, model=_ADVISOR_MODEL) == [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": expected},
     ]
@@ -4975,7 +5075,7 @@ def test_strip_advisor_blocks_replaces_a_string_id_exchange_beside_a_list_id_one
         }
     ]
 
-    assert strip_advisor_blocks_from_messages(messages, replace_with_text=True) == [
+    assert strip_advisor_blocks_from_messages(messages, replace_with_text=True, model=_ADVISOR_MODEL) == [
         {
             "role": "assistant",
             "content": [
@@ -5010,7 +5110,7 @@ def test_strip_advisor_blocks_replaces_an_exchange_with_the_advice_its_result_co
     result: Final = {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_1", "content": result_content}
     messages: Final = [{"role": "assistant", "content": [_advisor_use("srvtoolu_1"), result, _OK_TEXT]}]
 
-    assert strip_advisor_blocks_from_messages(messages, replace_with_text=True) == [
+    assert strip_advisor_blocks_from_messages(messages, replace_with_text=True, model=_ADVISOR_MODEL) == [
         {"role": "assistant", "content": expected_content}
     ]
 
@@ -5065,9 +5165,9 @@ def test_strip_advisor_blocks_drops_every_unpaired_advisor_block_under_drop_para
 ) -> None:
     messages: Final = [{"role": "assistant", "content": content}]
 
-    assert strip_advisor_blocks_from_messages(messages, replace_with_text=replace_with_text, drop_params=True) == [
-        {"role": "assistant", "content": expected}
-    ]
+    assert strip_advisor_blocks_from_messages(
+        messages, replace_with_text=replace_with_text, drop_params=True, model=_ADVISOR_MODEL
+    ) == [{"role": "assistant", "content": expected}]
 
 
 @pytest.mark.parametrize(
@@ -5081,7 +5181,7 @@ def test_strip_advisor_blocks_drops_an_unpaired_advisor_block_for_each_drop_para
         {"role": "assistant", "content": [_advisor_use(["srvtoolu_1"]), _advisor_result(["srvtoolu_1"]), _OK_TEXT]}
     ]
 
-    assert strip_advisor_blocks_from_messages(messages, drop_params=drop_params) == [
+    assert strip_advisor_blocks_from_messages(messages, drop_params=drop_params, model=_ADVISOR_MODEL) == [
         {"role": "assistant", "content": [_OK_TEXT]}
     ]
 
@@ -5100,7 +5200,9 @@ def test_strip_advisor_blocks_replaces_a_string_id_exchange_and_drops_a_list_id_
         }
     ]
 
-    assert strip_advisor_blocks_from_messages(messages, replace_with_text=True, drop_params=True) == [
+    assert strip_advisor_blocks_from_messages(
+        messages, replace_with_text=True, drop_params=True, model=_ADVISOR_MODEL
+    ) == [
         {
             "role": "assistant",
             "content": [{"type": "text", "text": "<advisor_feedback>\nadvice\n</advisor_feedback>"}, _OK_TEXT],
@@ -5114,9 +5216,99 @@ def test_strip_advisor_blocks_under_drop_params_leaves_the_callers_messages_as_s
     ]
     sent: Final = copy.deepcopy(messages)
 
-    stripped: Final = strip_advisor_blocks_from_messages(messages, drop_params=True)
+    stripped: Final = strip_advisor_blocks_from_messages(messages, drop_params=True, model=_ADVISOR_MODEL)
 
     assert (messages, stripped) == (sent, [{"role": "assistant", "content": [_OK_TEXT]}])
+
+
+def _advisor_drop_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if "advisor block" in record.getMessage()]
+
+
+def test_strip_advisor_blocks_warns_once_with_how_many_unpaired_blocks_drop_params_dropped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    messages: Final = [
+        {"role": "assistant", "content": [_advisor_use("srvtoolu_1"), _advisor_result("srvtoolu_1"), _OK_TEXT]},
+        {"role": "assistant", "content": [_advisor_use(["srvtoolu_2"]), _advisor_result(["srvtoolu_2"]), _OK_TEXT]},
+        {"role": "assistant", "content": [_advisor_result("srvtoolu_3"), _OK_TEXT]},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        strip_advisor_blocks_from_messages(messages, drop_params=True, model=_ADVISOR_MODEL)
+
+    assert _advisor_drop_warnings(caplog) == [DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING % (3, _ADVISOR_MODEL)]
+
+
+@pytest.mark.parametrize("drop_params", [None, True], ids=["without-drop-params", "drop-params"])
+def test_strip_advisor_blocks_drops_an_unmatched_advisor_block_replayed_as_an_object_only_under_drop_params(
+    caplog: pytest.LogCaptureFixture, drop_params: object
+) -> None:
+    replayed: Final = SimpleNamespace(type="advisor_tool_result", tool_use_id="srvtoolu_2", content="advice")
+    messages: Final = [{"role": "assistant", "content": [replayed, _OK_TEXT]}]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        stripped: Final = strip_advisor_blocks_from_messages(messages, drop_params=drop_params, model=_ADVISOR_MODEL)
+
+    assert (stripped, _advisor_drop_warnings(caplog)) == (
+        ([{"role": "assistant", "content": [_OK_TEXT]}], [DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING % (1, _ADVISOR_MODEL)])
+        if drop_params
+        else (messages, [])
+    )
+
+
+@pytest.mark.parametrize(
+    ("content", "drop_params", "replace_with_text"),
+    [
+        pytest.param(
+            [_advisor_use(["srvtoolu_1"]), _advisor_result(["srvtoolu_1"]), _OK_TEXT],
+            None,
+            False,
+            id="without-drop-params",
+        ),
+        pytest.param(
+            [_advisor_use("srvtoolu_1"), _advisor_result("srvtoolu_1"), _advisor_result("srvtoolu_2"), _OK_TEXT],
+            None,
+            False,
+            id="unmatched-result-beside-a-pair-without-drop-params",
+        ),
+        pytest.param(
+            [_advisor_use("srvtoolu_1"), _advisor_result("srvtoolu_1"), _OK_TEXT],
+            True,
+            False,
+            id="only-paired-blocks",
+        ),
+        pytest.param(
+            [_advisor_use("srvtoolu_1"), _advisor_result("srvtoolu_1"), _OK_TEXT],
+            True,
+            True,
+            id="paired-blocks-replaced-with-text",
+        ),
+    ],
+)
+def test_strip_advisor_blocks_stays_quiet_when_drop_params_drops_nothing(
+    caplog: pytest.LogCaptureFixture, content: list[dict[str, object]], drop_params: object, replace_with_text: bool
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        strip_advisor_blocks_from_messages(
+            [{"role": "assistant", "content": content}],
+            replace_with_text=replace_with_text,
+            drop_params=drop_params,
+            model=_ADVISOR_MODEL,
+        )
+
+    assert _advisor_drop_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("drop_params", [None, True], ids=["without-drop-params", "drop-params"])
+@pytest.mark.parametrize("block_type", [["server_tool_use"], {"type": "advisor_tool_result"}], ids=["list", "object"])
+def test_strip_advisor_blocks_leaves_a_block_with_a_non_string_type_for_the_provider_to_judge(
+    block_type: object, drop_params: object
+) -> None:
+    messages: Final = [{"role": "assistant", "content": [{"type": block_type, "id": "srvtoolu_1"}, _OK_TEXT]}]
+    sent: Final = copy.deepcopy(messages)
+
+    assert strip_advisor_blocks_from_messages(messages, drop_params=drop_params, model=_ADVISOR_MODEL) == sent
 
 
 def test_a_stale_tool_search_is_left_out_beside_blocks_with_list_ids() -> None:

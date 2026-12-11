@@ -84,6 +84,9 @@ INPUTS_BY_BUILDER: Final[Mapping[str, BuilderInputs]] = MappingProxyType(
         "elevenlabs.text_to_speech.transformation.ElevenLabsTextToSpeechConfig": BuilderInputs(
             call={"litellm_params": {ElevenLabsTextToSpeechConfig.ELEVENLABS_VOICE_ID_KEY: "voice-id"}}
         ),
+        "litellm_proxy.search.transformation.LiteLLMProxySearchConfig": BuilderInputs(
+            call={"optional_params": {"search_tool_name": "web-search"}}
+        ),
         "meta.realtime.transformation.MetaRealtimeConfig": BuilderInputs(call={"model": MUSE_MODEL}),
         "openai.evals.transformation.OpenAIEvalsConfig": BuilderInputs(call={"endpoint": "evals"}),
         "openai_like.messages.transformation.JSONProviderAnthropicMessagesConfig": BuilderInputs(
@@ -113,9 +116,6 @@ INPUTS_BY_BUILDER: Final[Mapping[str, BuilderInputs]] = MappingProxyType(
 UNCALLABLE_BUILDERS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "base_llm.search.transformation.BaseSearchConfig": "raises-NotImplementedError-for-providers-to-override",
-        "bedrock.image_edit.amazon_nova_canvas_image_edit_transformation.BedrockAmazonNovaCanvasImageEditConfig": (
-            "raises-because-BedrockImageEdit-builds-the-url"
-        ),
         "sap.chat.transformation.GenAIHubOrchestrationConfig": "url-comes-from-a-live-SAP-deployment-lookup",
         "sap.embed.transformation.GenAIHubEmbeddingConfig": "url-comes-from-a-live-SAP-deployment-lookup",
         "triton.completion.transformation.TritonConfig": "api_base-must-be-the-full-generate-or-infer-url",

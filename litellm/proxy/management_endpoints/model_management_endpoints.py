@@ -16,7 +16,7 @@ import itertools
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from functools import partial
 from json import JSONDecodeError
@@ -110,6 +110,7 @@ from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
 from litellm.proxy.management_helpers.auto_router_permissions import (
     MemberAutoRouterWrite,
     StoredAutoRouterIdentity,
+    authorize_auto_router_dependencies,
     authorize_member_auto_router_dependencies,
     authorize_member_auto_router_team,
     authorize_member_auto_router_write,
@@ -147,8 +148,11 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
     STRATEGY_ROUTER_PARAM_FIELDS,
     GatedAutoRouterCapability,
+    StrategyRouterKind,
     capability_limit_violation,
     carries_complexity_router_settings,
+    classify_strategy_router_model,
+    complexity_router_default_model_violation,
     count_capability_routers,
     gated_capabilities_of,
     is_complexity_router_model,
@@ -219,7 +223,9 @@ class KubernetesPodsResponse(BaseModel):
     error: str | None
 
 
-CLEARABLE_LITELLM_PARAMS: Final = frozenset({"cache_control_injection_points", "litellm_credential_name"})
+CLEARABLE_LITELLM_PARAMS: Final = frozenset(
+    {"cache_control_injection_points", "keepalive_timeout", "litellm_credential_name"}
+)
 NULL_CLEARABLE_LITELLM_PARAMS: Final = frozenset((*SPECIAL_MODEL_INFO_PARAMS, *CLEARABLE_LITELLM_PARAMS))
 _STR_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
 _OBJECT_LIST: Final = TypeAdapter(list[object])
@@ -458,9 +464,13 @@ def _self_routing_violation(
     return None
 
 
+_COMPLEXITY_ROUTER_DEFAULT_SOURCES: Final = frozenset({"complexity_router_config", "complexity_router_default_model"})
+
+
 def _strategy_router_write_violation(
     incoming_params: GenericLiteLLMParams | None,
     existing_params: GenericLiteLLMParams | None,
+    removed_fields: frozenset[str] = frozenset(),
 ) -> str | None:
     """Reject writes that would corrupt a strategy router's pseudo-model.
 
@@ -482,11 +492,10 @@ def _strategy_router_write_violation(
     switchyard_violation: Final = validate_switchyard_config_write(incoming_params.switchyard_router_config)
     if switchyard_violation is not None:
         return switchyard_violation
+    carries_config: Final = incoming_params.complexity_router_config is not None
     config_violation: Final = validate_complexity_router_config_write(
         complexity_router_config=(
-            _effective_complexity_router_config(incoming_params, existing_params)
-            if incoming_params.complexity_router_config is not None
-            else None
+            _effective_complexity_router_config(incoming_params, existing_params) if carries_config else None
         )
     )
     if config_violation is not None:
@@ -505,9 +514,39 @@ def _strategy_router_write_violation(
         placement_violation: Final = validate_complexity_router_config_placement(incoming_params.model_extra)
         if placement_violation is not None:
             return placement_violation
-    return validate_strategy_router_model_write(
+    model_violation: Final = validate_strategy_router_model_write(
         model=effective_model if isinstance(effective_model, str) else "",
         present_fields=present_fields,
+    )
+    if model_violation is not None or not isinstance(effective_model, str):
+        return model_violation
+    if classify_strategy_router_model(effective_model) != "complexity":
+        return None
+    clears_default: Final = bool(removed_fields & _COMPLEXITY_ROUTER_DEFAULT_SOURCES)
+    if not carries_config and not clears_default and incoming_params.complexity_router_default_model is None:
+        return None
+    stored_default_model: Final = _decrypted_stored_default_model(existing_params)
+    default_model: Final = (
+        incoming_params.complexity_router_default_model
+        if incoming_params.complexity_router_default_model is not None
+        else stored_default_model
+    )
+    default_violation: Final = complexity_router_default_model_violation(
+        _effective_complexity_router_config(incoming_params, existing_params), default_model
+    )
+    if default_violation is None:
+        return None
+    return f"{default_violation}. The router could not load this deployment, so the write is rejected instead."
+
+
+def _decrypted_stored_default_model(existing_params: GenericLiteLLMParams | None) -> str | None:
+    if existing_params is None or existing_params.complexity_router_default_model is None:
+        return None
+    return decrypt_value_helper(
+        value=existing_params.complexity_router_default_model,
+        key="complexity_router_default_model",
+        exception_type="debug",
+        return_original_value=True,
     )
 
 
@@ -515,9 +554,12 @@ def _raise_on_strategy_router_write_violation(
     incoming_params: GenericLiteLLMParams | None,
     existing_params: GenericLiteLLMParams | None,
     model_name: str | None = None,
+    removed_fields: frozenset[str] = frozenset(),
 ) -> None:
     violation: Final = _self_routing_violation(model_name, incoming_params, existing_params) or (
-        _strategy_router_write_violation(incoming_params=incoming_params, existing_params=existing_params)
+        _strategy_router_write_violation(
+            incoming_params=incoming_params, existing_params=existing_params, removed_fields=removed_fields
+        )
     )
     if violation is None:
         return
@@ -690,6 +732,24 @@ def _effective_complexity_router_params(
     )
 
 
+def _effective_strategy_router_params(
+    incoming_params: GenericLiteLLMParams | None,
+    existing_params: GenericLiteLLMParams | None,
+    removed_fields: tuple[str, ...],
+) -> Mapping[str, object]:
+    remaining: Final = (
+        existing_params.model_copy(update=dict.fromkeys(removed_fields)) if existing_params is not None else None
+    )
+    stored: Final[Mapping[str, object]] = _decrypted_litellm_params(remaining) if remaining is not None else {}
+    incoming: Final[Mapping[str, object]] = _dump_without_none(incoming_params) if incoming_params is not None else {}
+    complexity_config: Final = (
+        {"complexity_router_config": _effective_complexity_router_config(incoming_params, remaining)}
+        if is_complexity_router_model(_effective_model(incoming_params, remaining))
+        else {}
+    )
+    return MappingProxyType({**stored, **incoming, **complexity_config})
+
+
 def _member_auto_router_marker_for_update(
     *,
     incoming_params: updateLiteLLMParams | None,
@@ -753,6 +813,106 @@ async def _claimed_capability_violation(
     return capability_limit_violation(capability=capability, held=held + 1, limit=limit)
 
 
+_UNIQUE_STRATEGY_ROUTER_LABELS: Final[Mapping[StrategyRouterKind, str]] = MappingProxyType(
+    {
+        "semantic": "Auto-router",
+        "complexity": "Complexity-router",
+        "quality": "Quality-router",
+        "switchyard": "Switchyard",
+        "adaptive": "Adaptive-router",
+    }
+)
+_ROUTER_TAGS: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
+_STRATEGY_ROUTER_IDENTITY_ROWS_SQL: Final = f"""
+SELECT model_id, model_name, {_STORED_LITELLM_PARAMS_SQL} ->> 'model' AS model,
+       ({_STORED_LITELLM_PARAMS_SQL} -> 'tags')::text AS tags
+FROM "LiteLLM_ProxyModelTable"
+WHERE model_id = $2
+   OR model_name = COALESCE($1::text, (SELECT model_name FROM "LiteLLM_ProxyModelTable" WHERE model_id = $2))
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _StrategyRouterIdentity:
+    """The key the router's pre-routing registry holds only one router under. ``model_name`` is None
+    when the write keeps the row's stored name, which is read under the lock."""
+
+    model_name: str | None
+    kind: StrategyRouterKind
+    tags: tuple[str, ...]
+
+
+class _StoredRouterIdentityRow(BaseModel):
+    model_config = ConfigDict(frozen=True, protected_namespaces=())
+
+    model_id: str
+    model_name: str
+    model: str | None
+    tags: str | None
+
+
+def _strategy_router_identity(model_name: str | None, model: object, tags: object) -> _StrategyRouterIdentity | None:
+    kind: Final = classify_strategy_router_model(model) if isinstance(model, str) else None
+    if kind is None or kind not in _UNIQUE_STRATEGY_ROUTER_LABELS:
+        return None
+    return _StrategyRouterIdentity(model_name=model_name, kind=kind, tags=_ROUTER_TAGS.validate_python(tags) or ())
+
+
+def _stored_router_identity(row: _StoredRouterIdentityRow) -> _StrategyRouterIdentity | None:
+    tags: Final = None if row.tags is None else _ROUTER_TAGS.validate_json(row.tags)
+    return _strategy_router_identity(row.model_name, _decrypted_model(row.model), tags)
+
+
+def _deployment_router_identity(deployment: Deployment) -> _StrategyRouterIdentity | None:
+    return _strategy_router_identity(
+        deployment.model_name, deployment.litellm_params.model, deployment.litellm_params.tags
+    )
+
+
+async def _raise_on_duplicate_strategy_router(
+    tables: _TxModelTables,
+    *,
+    written: _StrategyRouterIdentity,
+    model_id: str,
+    config_rows: Sequence[Mapping[str, object]],
+) -> None:
+    """Refuse a write that would leave two rows the router registers under one name and tag tuple.
+
+    The router keeps only the first and drops the other after it is saved, so the second row would
+    be hidden until the first is deleted. A row that already has this identity keeps it, so edits to
+    duplicates saved before this check still go through.
+    """
+    rows: Final = tuple(
+        _StoredRouterIdentityRow.model_validate(row)
+        for row in await tables.query_raw(_STRATEGY_ROUTER_IDENTITY_ROWS_SQL, written.model_name, model_id)
+    )
+    current: Final = next((row for row in rows if row.model_id == model_id), None)
+    model_name: Final = written.model_name or (None if current is None else current.model_name)
+    if model_name is None:
+        return
+    identity: Final = replace(written, model_name=model_name)
+    if current is not None and _stored_router_identity(current) == identity:
+        return
+    stored_identities: Final = (_stored_router_identity(row) for row in rows if row.model_id != model_id)
+    config_deployments: Final = (
+        Deployment.model_validate(row) for row in config_rows if row.get("model_name") == model_name
+    )
+    config_identities: Final = (
+        _deployment_router_identity(deployment)
+        for deployment in config_deployments
+        if deployment.model_info.id != model_id
+    )
+    if identity not in (*stored_identities, *config_identities):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            f"{_UNIQUE_STRATEGY_ROUTER_LABELS[identity.kind]} deployment {model_name} with tags "
+            f"{list(identity.tags)} already exists. Please use a different model name or set different tags."
+        ),
+    )
+
+
 @asynccontextmanager
 async def _auto_router_capability_slot(
     prisma_client: PrismaClient,
@@ -761,6 +921,7 @@ async def _auto_router_capability_slot(
     model_id: str | None,
     member_write: MemberAutoRouterWrite | None = None,
     lock_model_row: bool = False,
+    router_identity: _StrategyRouterIdentity | None = None,
 ) -> AsyncGenerator[_ProxyModelTable, None]:
     """Hand out the model table to write through while the row's claim on a licensed capability is settled.
 
@@ -780,6 +941,9 @@ async def _auto_router_capability_slot(
 
     ``lock_model_row`` runs the write in a transaction holding the row's ``FOR UPDATE`` lock,
     so a caller that re-reads the row through the yielded table writes onto its committed state.
+
+    ``router_identity`` is the strategy router the write leaves on the row. It is checked for a
+    duplicate under the same advisory lock, so two pods cannot both save the same router.
     """
     from litellm.proxy.proxy_server import (
         _license_check,  # pyright: ignore[reportPrivateUsage]  # existing capability slot reads the proxy license singleton
@@ -794,7 +958,7 @@ async def _auto_router_capability_slot(
     tuning_candidate: Final = _tuning_candidate(effective_params, model_id=model_id)
     judges_tuning: Final = baselines is not None and is_mutable_tuned_candidate(tuning_candidate, baselines)
     checks_license: Final = member_write is not None or (limit is not None and (bool(capabilities) or judges_tuning))
-    if not checks_license and not lock_model_row:
+    if not checks_license and not lock_model_row and router_identity is None:
         yield _proxy_model_table(prisma_client)
         return
     transaction_client: Final = _ModelTransactionClient.model_validate(prisma_client.db)
@@ -805,7 +969,7 @@ async def _auto_router_capability_slot(
     )
     async with transaction as tx_ctx:
         tables: Final[_TxModelTables] = tx_ctx
-        if checks_license:
+        if checks_license or router_identity is not None:
             await tx_ctx.query_raw(_CAPABILITY_LOCK_SQL, AUTO_ROUTER_CAPABILITY_SLOT_LOCK_KEY)
         locked_model_id: Final = (
             member_write.model_id if member_write is not None else (model_id if lock_model_row else None)
@@ -884,6 +1048,10 @@ async def _auto_router_capability_slot(
                 team=team,
                 prisma_client=pinned_client,
                 llm_router=llm_router,
+            )
+        if router_identity is not None:
+            await _raise_on_duplicate_strategy_router(
+                tables, written=router_identity, model_id=model_id or "", config_rows=config_rows
             )
         judged_capabilities: Final = capabilities if checks_license else ()
         for capability in judged_capabilities:
@@ -1582,6 +1750,16 @@ async def _locked_legacy_update_model_info_json(
     ).decode()
 
 
+def _defaults_for_declared_nulls(params: BaseModel) -> Mapping[str, object]:
+    sent_as_null: Final = (
+        name for name in params.model_fields_set & type(params).model_fields.keys() if getattr(params, name) is None
+    )
+    defaults: Final = (
+        (name, type(params).model_fields[name].get_default(call_default_factory=True)) for name in sent_as_null
+    )
+    return {name: value for name, value in defaults if value is not None}
+
+
 def _param_keys_to_remove(patch: updateDeployment) -> tuple[str, ...]:
     return patch.litellm_params_to_remove if isinstance(patch, PatchModelRequest) else ()
 
@@ -1858,6 +2036,7 @@ async def patch_model(
             else patch_data.litellm_params
         )
         remaining_params: Final = db_model.litellm_params.model_copy(update=dict.fromkeys(removals))
+        destination_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
         write_authorization: Final = await ModelManagementAuthChecks.can_user_make_model_call(
             model_params=db_model,
             user_api_key_dict=user_api_key_dict,
@@ -1866,6 +2045,7 @@ async def patch_model(
             incoming_params=submitted_litellm_params(incoming_params),
             member_operation="update",
             incoming_model_params=patch_data,
+            destination_team_id=destination_team_id,
         )
         member_write: Final = write_authorization if isinstance(write_authorization, MemberAutoRouterWrite) else None
         member_marker: Final = (
@@ -1928,11 +2108,10 @@ async def patch_model(
             incoming_params=incoming_params,
             existing_params=remaining_params,
             model_name=patch_data.model_name or db_model.model_name,
+            removed_fields=frozenset(removals),
         )
 
-        written_team_id: Final = (
-            patch_data.model_info.team_id if patch_data.model_info else None
-        ) or db_model.model_info.team_id
+        written_team_id: Final = destination_team_id or db_model.model_info.team_id
         written_name: Final = _get_public_model_name(effective_patch, db_model)
         _raise_if_model_update_adds_missing_rate_limits(
             existing=db_model,
@@ -1962,11 +2141,17 @@ async def patch_model(
             stored_model_name = update_data.get("model_name")
             update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
             update_data["updated_at"] = cast(str, get_utc_datetime())
+            written_litellm_params: Final = _STR_OBJECT_DICT.validate_json(update_data.get("litellm_params") or "{}")
             async with _auto_router_capability_slot(
                 prisma_client,
                 effective_params=effective_params,
                 model_id=model_id,
                 member_write=member_write,
+                router_identity=_strategy_router_identity(
+                    update_data.get("model_name") or db_model.model_name,
+                    effective_params.get("model"),
+                    written_litellm_params.get("tags"),
+                ),
             ) as table:
                 return await table.update(where={"model_id": model_id}, data=update_data)
 
@@ -1979,6 +2164,7 @@ async def patch_model(
             write_row=write_row,
             llm_router=llm_router,
             caller_aliases=await request_caller_aliases(user_api_key_dict),
+            authorized_destination=write_authorization if isinstance(write_authorization, LiteLLM_TeamTable) else None,
         )
 
         if updated_model is None:
@@ -2336,6 +2522,8 @@ async def _update_team_model_in_db(
     write_row: Callable[[PrismaCompatibleUpdateDBModel], Awaitable[_RowT]],
     llm_router: Router | None = None,
     caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY,
+    *,
+    authorized_destination: LiteLLM_TeamTable | None = None,
 ) -> _RowT:
     """
     Handle team model updates with proper alias management.
@@ -2351,12 +2539,14 @@ async def _update_team_model_in_db(
     # Validate team_id if present in patch_data
     from litellm.proxy.proxy_server import premium_user
 
-    await ModelManagementAuthChecks.allow_team_model_action(
-        model_params=patch_data,
-        user_api_key_dict=user_api_key_dict,
-        prisma_client=prisma_client,
-        premium_user=premium_user,
-    )
+    patch_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
+    if authorized_destination is None or authorized_destination.team_id != patch_team_id:
+        await ModelManagementAuthChecks.allow_team_model_action(
+            model_params=patch_data,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+            premium_user=premium_user,
+        )
 
     # Validated before the row write, beside the premium check the create path already runs here.
     #
@@ -2375,8 +2565,6 @@ async def _update_team_model_in_db(
             patch_data.litellm_params.model_dump(exclude_none=True) if patch_data.litellm_params else _EMPTY_MODEL_INFO
         ),
     )
-
-    patch_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
 
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
@@ -2757,6 +2945,30 @@ class ModelManagementAuthChecks:
     """
 
     @staticmethod
+    async def _authorize_team_model_action(
+        team_id: str,
+        user_api_key_dict: UserAPIKeyAuth,
+        prisma_client: PrismaClient,
+        premium_user: bool,
+    ) -> LiteLLM_TeamTable:
+        if premium_user is not True:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": CommonProxyErrors.not_premium_user.value},
+            )
+        row: Final = await _repo_team_table(prisma_client).find_unique(where={"team_id": team_id})
+        if row is None:
+            raise HTTPException(status_code=400, detail={"error": f"Team id={team_id} does not exist in db"})
+        team: Final = LiteLLM_TeamTable.model_validate(row.model_dump())
+        ModelManagementAuthChecks.can_user_make_team_model_call(
+            team_id=team_id,
+            user_api_key_dict=user_api_key_dict,
+            team_obj=team,
+            premium_user=premium_user,
+        )
+        return team
+
+    @staticmethod
     def can_user_make_team_model_call(
         team_id: str,
         user_api_key_dict: UserAPIKeyAuth,
@@ -2839,27 +3051,10 @@ class ModelManagementAuthChecks:
     ) -> Literal[True]:
         if model_params.model_info is None or model_params.model_info.team_id is None:
             return True
-        if model_params.model_info.team_id is not None and premium_user is not True:
-            raise HTTPException(
-                status_code=403,
-                detail={"error": CommonProxyErrors.not_premium_user.value},
-            )
-
-        _existing_team_row: Final = await _repo_team_table(prisma_client).find_unique(
-            where={"team_id": model_params.model_info.team_id}
-        )
-
-        if _existing_team_row is None:
-            raise HTTPException(
-                status_code=400,
-                detail={"error": f"Team id={model_params.model_info.team_id} does not exist in db"},
-            )
-        existing_team_row: Final = LiteLLM_TeamTable.model_validate(_existing_team_row.model_dump())
-
-        ModelManagementAuthChecks.can_user_make_team_model_call(
+        await ModelManagementAuthChecks._authorize_team_model_action(
             team_id=model_params.model_info.team_id,
             user_api_key_dict=user_api_key_dict,
-            team_obj=existing_team_row,
+            prisma_client=prisma_client,
             premium_user=premium_user,
         )
         return True
@@ -2961,7 +3156,8 @@ class ModelManagementAuthChecks:
         allow_missing_team: bool = False,
         member_operation: Literal["create", "update"] | None = None,
         incoming_model_params: updateDeployment | None = None,
-    ) -> Literal[True] | MemberAutoRouterWrite:
+        destination_team_id: str | None = None,
+    ) -> Literal[True] | MemberAutoRouterWrite | LiteLLM_TeamTable:
         if user_api_key_dict.user_role in (
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
             LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
@@ -3044,6 +3240,40 @@ class ModelManagementAuthChecks:
                     user_api_key_dict=user_api_key_dict,
                 )
             )
+            if member_operation is not None and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+                written: Final = (
+                    model_params.litellm_params
+                    if member_operation == "create"
+                    else incoming_model_params.litellm_params
+                    if incoming_model_params is not None
+                    else None
+                )
+                stored: Final = model_params.litellm_params if member_operation == "update" else None
+                if classify_strategy_router_model(_effective_model(written, stored) or "") is not None:
+                    from litellm.proxy.proxy_server import llm_router as catalog
+
+                    if catalog is None:
+                        raise HTTPException(status_code=400, detail="An auto-router model catalog is required.")
+                    destination: Final = (
+                        await ModelManagementAuthChecks._authorize_team_model_action(
+                            destination_team_id, user_api_key_dict, prisma_client, premium_user
+                        )
+                        if destination_team_id is not None and destination_team_id != team_obj.team_id
+                        else None
+                    )
+                    await authorize_auto_router_dependencies(
+                        litellm_params=_effective_strategy_router_params(
+                            written,
+                            stored,
+                            _param_keys_to_remove(incoming_model_params) if incoming_model_params else (),
+                        ),
+                        user_api_key_dict=user_api_key_dict,
+                        team=destination if destination is not None else team_obj,
+                        prisma_client=prisma_client,
+                        llm_router=catalog,
+                    )
+                    if destination is not None:
+                        return destination
             return team_write
         ## Check non-team model auth
         elif user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
@@ -3402,6 +3632,11 @@ async def add_new_model(
                         ),
                         model_id=priced_model_params.model_info.id,
                         member_write=member_write,
+                        router_identity=(
+                            None
+                            if priced_model_params.model_info.team_id is not None
+                            else _deployment_router_identity(priced_model_params)
+                        ),
                     ),
                 )
                 reload_outcome = await proxy_config.add_deployment(
@@ -3479,7 +3714,8 @@ async def update_model(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
-    Old endpoint for model update. Makes a PUT request.
+    Old endpoint for model update. A litellm_params key the request leaves out keeps its stored value.
+    Sending a key that is not a declared field as null removes it. A declared field sent as null resets to its default.
 
     Use `/model/{model_id}/update` to PATCH the stored model in db.
     """
@@ -3593,7 +3829,10 @@ async def update_model(
             if model_params.litellm_params is None:
                 raise Exception("litellm_params not provided")
 
-            _new_litellm_params_dict: Final = model_params.litellm_params.dict(exclude_none=True)
+            _new_litellm_params_dict: Final = {
+                **_defaults_for_declared_nulls(model_params.litellm_params),
+                **model_params.litellm_params.model_dump(exclude_unset=True, exclude_none=True),
+            }
 
             ### ENCRYPT PARAMS ###
             encrypted_params: Final = MappingProxyType(
@@ -3603,12 +3842,15 @@ async def update_model(
             )
 
             ### MERGE WITH EXISTING DATA ###
-            _mp: Final[dict[str, object]] = model_params.litellm_params.dict()
-            merged_dictionary: Final = {
-                key: _existing_litellm_params_dict[key] if value is None else encrypted_params[key]
-                for key, value in _mp.items()
-                if value is not None or _existing_litellm_params_dict.get(key) is not None
+            cleared_keys: Final = frozenset(
+                key for key, value in (model_params.litellm_params.model_extra or {}).items() if value is None
+            )
+            stored_params: Final = {
+                key: value
+                for key, value in _existing_litellm_params_dict.items()
+                if value is not None and key not in cleared_keys
             }
+            merged_dictionary: Final = {**stored_params, **encrypted_params}
 
             base_update: Final[PrismaCompatibleUpdateDBModel] = {
                 "litellm_params": json.dumps(merged_dictionary),
@@ -3630,6 +3872,9 @@ async def update_model(
                 model_id=_model_id,
                 member_write=member_write,
                 lock_model_row=bool(requested_model_info),
+                router_identity=_strategy_router_identity(
+                    renamed_to, effective_params.get("model"), merged_dictionary.get("tags")
+                ),
             ) as table:
                 model_info_json: Final = (
                     await _locked_legacy_update_model_info_json(

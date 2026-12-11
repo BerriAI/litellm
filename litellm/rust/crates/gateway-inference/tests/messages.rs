@@ -79,6 +79,87 @@ async fn messages_reaches_the_provider_and_preserves_json_or_sse(
     assert!(!requests[0].headers.contains_key("x-request-id"));
 }
 
+const CREDENTIAL_AND_CONTROL_HEADERS: [(&str, &str); 9] = [
+    ("x-litellm-api-key", "sk-litellm-key"),
+    ("authorization", "Bearer sk-litellm-key"),
+    ("x-api-key", "sk-caller-key"),
+    ("api-key", "caller-azure-key"),
+    ("x-goog-api-key", "AIza-caller"),
+    ("ocp-apim-subscription-key", "caller-apim-key"),
+    ("x-mcp-auth", "Bearer mcp-token"),
+    ("x-stainless-os", "Linux"),
+    ("litellm-disable-message-redaction", "true"),
+];
+const FORWARDED_HEADERS: [(&str, &str); 2] =
+    [("x-app", "cli"), ("x-claude-code-session-id", "abc")];
+
+#[rstest]
+#[case::anthropic("anthropic/claude-test-model", "/v1/messages")]
+#[case::azure_ai("azure_ai/claude-test-model", "/anthropic/v1/messages")]
+#[tokio::test]
+async fn forwarding_client_headers_sends_only_what_python_forwards_beside_the_deployments_key(
+    #[case] model: &str,
+    #[case] upstream_path: &str,
+    #[values(false, true)] forward: bool,
+    #[values(false, true)] streaming: bool,
+) {
+    let upstream = MockServer::start().await;
+    let template = if streaming {
+        ResponseTemplate::new(200).set_body_raw(MESSAGE_SSE, "text/event-stream")
+    } else {
+        message_response()
+    };
+    Mock::given(method("POST"))
+        .and(path(upstream_path))
+        .respond_with(template)
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let request = CREDENTIAL_AND_CONTROL_HEADERS
+        .iter()
+        .chain(&FORWARDED_HEADERS)
+        .fold(
+            Request::post("/v1/messages").header("content-type", "application/json"),
+            |request, (name, value)| request.header(*name, *value),
+        )
+        .body(Body::from(
+            messages_request(
+                "public/model",
+                json!({"stream": streaming, "max_tokens": 16}),
+            )
+            .to_string(),
+        ))
+        .unwrap();
+
+    let response = support::app_forwarding_client_headers(model, &upstream.uri(), forward)
+        .oneshot(request)
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), 200);
+    let sent = &upstream.received_requests().await.unwrap()[0];
+    let received = |name: &str| sent.headers.get(name).map(|value| value.to_str().unwrap());
+    assert_eq!(
+        (
+            received("x-api-key"),
+            CREDENTIAL_AND_CONTROL_HEADERS
+                .iter()
+                .filter(|(name, _)| *name != "x-api-key")
+                .filter_map(|(name, _)| received(name))
+                .collect::<Vec<_>>(),
+            FORWARDED_HEADERS
+                .iter()
+                .filter_map(|(name, _)| received(name))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            Some("test-key"),
+            vec![],
+            if forward { vec!["cli", "abc"] } else { vec![] }
+        )
+    );
+}
+
 #[rstest]
 #[case::the_defaults_fill_what_the_client_omits(
     json!({}),
@@ -123,6 +204,120 @@ async fn deployment_sampling_params_sit_under_the_client_body(
         app,
         "/v1/messages",
         messages_request("public/model", client_params),
+    )
+    .await;
+
+    assert_eq!(response.status(), 200);
+}
+
+#[rstest]
+#[case::text(false, json!("be terse"), json!("more"))]
+#[case::drop_malformed_trailing_blocks(
+    true,
+    json!([{"type":"text","text":"be terse"},{"type":"text","text":5}]),
+    json!([{"type":"text","text":"more"},{"type":"text","text":5}]),
+)]
+#[case::cache_surviving_system_text_after_malformed_first_block(
+    true,
+    json!([{"type":"text","text":7},{"type":"text","text":"be terse"}]),
+    json!("more"),
+)]
+#[tokio::test]
+async fn deployment_cache_points_reach_the_provider_as_breakpoints(
+    #[case] drop_params: bool,
+    #[case] system: Value,
+    #[case] last_user: Value,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_json(json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "system": [{"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+                {"role": "user", "content": [{"type": "text", "text": "more", "cache_control": {"type": "ephemeral", "ttl": "5m"}}]},
+            ],
+        })))
+        .respond_with(message_response())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = support::app_with_litellm_params(
+        "anthropic/test-model",
+        &upstream.uri(),
+        json!({
+            "model": "anthropic/test-model",
+            "drop_params": drop_params,
+            "cache_control_injection_points": [
+                {"location": "message", "role": "system", "control": {"type": "ephemeral", "ttl": "1h"}},
+                {"location": "message", "index": -1, "control": {"type": "ephemeral", "ttl": "5m"}},
+            ],
+        }),
+    );
+
+    let response = support::post(
+        app,
+        "/v1/messages",
+        json!({
+            "model": "public/model",
+            "max_tokens": 16,
+            "system": system,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": last_user},
+            ],
+        }),
+    )
+    .await;
+
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn a_tool_config_point_marks_the_last_tool_the_provider_caches() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_json(json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "tools": [
+                {"name": "a", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                {"name": "b", "input_schema": {"type": "object"}, "defer_loading": true},
+            ],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        })))
+        .respond_with(message_response())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = support::app_with_litellm_params(
+        "anthropic/test-model",
+        &upstream.uri(),
+        json!({
+            "model": "anthropic/test-model",
+            "cache_control_injection_points": [
+                {"location": "tool_config", "control": {"type": "ephemeral", "ttl": "1h"}},
+            ],
+        }),
+    );
+
+    let response = support::post(
+        app,
+        "/v1/messages",
+        json!({
+            "model": "public/model",
+            "max_tokens": 16,
+            "tools": [
+                {"name": "a", "input_schema": {"type": "object"}},
+                {"name": "b", "input_schema": {"type": "object"}, "defer_loading": true},
+            ],
+            "messages": [{"role": "user", "content": "hi"}],
+        }),
     )
     .await;
 
@@ -662,7 +857,7 @@ async fn reasoning_auto_summary_asks_for_summarized_thinking(#[values(false, tru
 async fn a_call_waits_for_the_first_timeout_python_reads(
     #[case] litellm_params: Value,
     #[case] settings: Value,
-    #[case] answered: bool,
+    #[case] served: bool,
 ) {
     let delay = Duration::from_secs(1);
     let upstream = MockServer::start().await;
@@ -690,7 +885,7 @@ async fn a_call_waits_for_the_first_timeout_python_reads(
     let error_type = support::json(response).await["error"]["type"].clone();
     assert_eq!(
         (status, waited, error_type),
-        if answered {
+        if served {
             (200, true, Value::Null)
         } else {
             (408, false, json!("api_error"))
@@ -1128,4 +1323,56 @@ async fn a_take_over_that_ends_on_its_own_error_names_the_timeout_of_the_deploym
         ),
         (500, Some("7.0".to_owned()), Some("streamed".to_owned()), 1)
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn azure_ai_keeps_the_inline_tools_beta_and_the_tool_it_adds_under_drop_params() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/anthropic/v1/messages"))
+        .respond_with(message_response())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let (app, gateway) = support::app_and_gateway(
+        "azure_ai/claude-test-model",
+        &upstream.uri(),
+        json!({"model": "azure_ai/claude-test-model", "drop_params": true}),
+    );
+    gateway.install(support::cost_map(json!({"claude-test-model": {
+        "litellm_provider": "azure_ai",
+        "supports_mid_conversation_system": true,
+    }})));
+    let tool_addition = json!({"role": "system", "content": [{"type": "tool_addition", "tool": {
+        "type": "tool_definition",
+        "definition": {"name": "lookup", "description": "Looks something up.", "input_schema": {"type": "object"}},
+    }}]});
+    let messages = json!([
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+        tool_addition,
+        {"role": "user", "content": "use lookup"},
+    ]);
+    let request = Request::post("/v1/messages")
+        .header("content-type", "application/json")
+        .header(
+            "anthropic-beta",
+            "unknown-beta-2020-01-01,inline-tools-2026-09-15",
+        )
+        .header("authorization", "Bearer proxy-key")
+        .body(Body::from(
+            json!({"model": "public/model", "messages": messages, "max_tokens": 16}).to_string(),
+        ))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), 200, "{}", support::json(response).await);
+    let sent = &upstream.received_requests().await.unwrap()[0];
+    assert_eq!(
+        sent.body_json::<Value>().unwrap()["messages"][2],
+        tool_addition
+    );
+    assert_eq!(sent.headers["anthropic-beta"], "inline-tools-2026-09-15");
 }

@@ -31,8 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     prompt_cache_breakpoint_with_readable_mode,
     with_prompt_cache_breakpoint,
 )
-from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_RANK
-from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_from_thinking_silently
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
 from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -81,6 +80,7 @@ from ..utils import (
     normalize_reasoning_effort_value,
     reasoning_off_level,
     thinking_off_switch,
+    unset_reasoning_effort,
 )
 from .streaming_iterator import AnthropicResponsesStreamWrapper
 from .transformation import LiteLLMAnthropicToResponsesAPIAdapter
@@ -240,6 +240,30 @@ def preserves_system_instructions(request_params: Mapping[str, object]) -> bool:
     return bool(sent["conversation"]) or sent["truncation"] == "auto"
 
 
+def caller_instructions(request_params: Mapping[str, object]) -> str | None:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) or {}
+    instructions: Final = extra_body.get("instructions", request_params.get("instructions"))
+    return instructions if isinstance(instructions, str) else None
+
+
+def joined_instructions(system_instructions: str | None, request_params: Mapping[str, object]) -> str | None:
+    caller: Final = caller_instructions(request_params)
+    if system_instructions is None:
+        return caller
+    return f"{system_instructions}\n{caller}" if caller else system_instructions
+
+
+def instructions_survive_drop(request_params: Mapping[str, object]) -> bool:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) or {}
+    return "instructions" in extra_body or "instructions" not in drop_policy(request_params).additional_drop_params
+
+
+def reached_instructions(system_instructions: str | None, request_params: Mapping[str, object]) -> str | None:
+    joined: Final = joined_instructions(system_instructions, request_params)
+    moved: Final = "instructions" not in with_long_instructions_in_input({"input": [], "instructions": joined})
+    return joined if moved or instructions_survive_drop(request_params) else None
+
+
 _PREVIOUS_RESPONSE_ID_UNSUPPORTED: Final = (
     "`previous_response_id` is not supported on the Messages API. Continue a stored response on the "
     "Responses API (`/v1/responses`), or send the earlier turns in `messages`."
@@ -338,6 +362,27 @@ def _rewritten_blocks(content: object, rewrite: BlockRewrite) -> Sequence[Mappin
         return ()
 
 
+def _rewritten_system_blocks(system: object, block_rewrite: BlockRewrite | None) -> Sequence[Mapping[str, object]]:
+    return _rewritten_blocks(system, block_rewrite) if block_rewrite else ()
+
+
+def sent_system(system: object, model: str, forwarded_kwargs: Mapping[str, object]) -> object:
+    return list(_rewritten_system_blocks(system, _prompt_cache_block_rewrite(model, forwarded_kwargs))) or system
+
+
+def sent_system_instructions(system: object, model: str, request_params: Mapping[str, object]) -> str | None:
+    rewritten: Final = sent_system(system, model, request_params)
+    translated: Final = _ADAPTER.translate_request(
+        AnthropicMessagesRequest(
+            model=model, messages=[], max_tokens=1, system=rewritten if isinstance(rewritten, (str, list)) else None
+        ),
+        include_encrypted_reasoning=False,
+        preserve_system_instructions=preserves_system_instructions(request_params),
+    )
+    instructions: Final = translated.get("instructions")
+    return instructions if isinstance(instructions, str) else None
+
+
 def _content_blocks(content: object) -> Sequence[Mapping[str, object]]:
     if isinstance(content, str):
         return ({"type": "text", "text": content},)
@@ -421,22 +466,13 @@ def _reasoning_for_target(
     return reasoning if normalized == effort else {**reasoning_params, "effort": normalized}
 
 
-def _effort_rank(reasoning: object) -> int | None:
-    reasoning_params: Final = as_str_mapping(reasoning)
-    effort: Final = reasoning_params.get("effort") if reasoning_params is not None else None
-    return REASONING_EFFORT_STRENGTH_RANK.get(effort) if isinstance(effort, str) else None
-
-
-def _falls_back_to_budget(requested_reasoning: object, thinking: object, *, drop_params: bool) -> bool:
+def _falls_back_to_budget(requested_reasoning: object, thinking: object) -> bool:
     thinking_params: Final = as_str_mapping(thinking)
-    if requested_reasoning is None or thinking_params is None or thinking_params.get("type") != "enabled":
-        return False
-    if requested_reasoning is ClientEffort.DROPPED:
-        return True
-    budget_effort: Final = reasoning_effort_from_thinking_silently(thinking, drop_params=drop_params)
-    requested_rank: Final = _effort_rank(requested_reasoning)
-    budget_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(budget_effort) if budget_effort else None
-    return requested_rank is not None and budget_rank is not None and requested_rank > budget_rank
+    return (
+        requested_reasoning is ClientEffort.DROPPED
+        and thinking_params is not None
+        and thinking_params.get("type") == "enabled"
+    )
 
 
 def _responses_api_refuses_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
@@ -528,7 +564,9 @@ def _maps_reasoning(
 ) -> bool:
     return bool(thinking) or (
         forwarded_kwargs.get("reasoning_effort") is None
-        and maps_bare_output_effort(model, provider, deployment_model_info=forwarded_kwargs.get("model_info"))
+        and maps_bare_output_effort(
+            model, provider, deployment_model_info=model_info_with_request_base_model(forwarded_kwargs)
+        )
     )
 
 
@@ -599,7 +637,7 @@ def _build_responses_kwargs(
         if block_rewrite
         else messages
     )
-    request_system: Final = (list(_rewritten_blocks(system, block_rewrite)) or system) if block_rewrite else system
+    request_system: Final = list(_rewritten_system_blocks(system, block_rewrite)) or system
 
     # Build a typed AnthropicMessagesRequest for the adapter
     request_data: Final[AnthropicMessagesRequest] = {
@@ -647,6 +685,7 @@ def _build_responses_kwargs(
     )
     drop_params: Final = drops_unsupported_params(forwarded_kwargs.get("drop_params"))
     auto_summary_level: Final = auto_reasoning_summary(model, forwarded_kwargs.get("custom_llm_provider"))
+    deployment_effort: Final = reasoning_effort_level(forwarded_kwargs.get("reasoning_effort"))
     responses_kwargs: Final = _ADAPTER.translate_request(
         anthropic_request,
         include_encrypted_reasoning=_provider_returns_encrypted_reasoning(
@@ -658,15 +697,18 @@ def _build_responses_kwargs(
         deferred_tools=usable_deferred_tools_mode(
             forwarded_kwargs.get("model_info"), optional_str(forwarded_kwargs.get("custom_llm_provider"))
         ),
+        default_effort=deployment_effort,
+        unset_effort=unset_reasoning_effort(
+            model,
+            optional_str(forwarded_kwargs.get("custom_llm_provider")),
+            deployment_model_info=model_info_with_request_base_model(forwarded_kwargs),
+        ),
     )
 
     caller_extra_body: Final = as_str_mapping(forwarded_kwargs.get("extra_body")) or {}
-    caller_instructions: Final = caller_extra_body.get("instructions", forwarded_kwargs.get("instructions"))
     system_instructions: Final = responses_kwargs.get("instructions")
-    if isinstance(system_instructions, str) and isinstance(caller_instructions, str):
-        combined_instructions: Final = (
-            f"{system_instructions}\n{caller_instructions}" if caller_instructions else system_instructions
-        )
+    if isinstance(system_instructions, str) and caller_instructions(forwarded_kwargs) is not None:
+        combined_instructions: Final = joined_instructions(system_instructions, forwarded_kwargs)
         responses_kwargs["instructions"] = combined_instructions
         if "instructions" in caller_extra_body:
             responses_kwargs["extra_body"] = {**caller_extra_body, "instructions": combined_instructions}
@@ -689,7 +731,7 @@ def _build_responses_kwargs(
         _ADAPTER.translate_thinking_to_reasoning(
             thinking, None, auto_summary_level, model=model, drop_params=drop_params
         )
-        if _falls_back_to_budget(requested_reasoning, thinking, drop_params=drop_params)
+        if _falls_back_to_budget(requested_reasoning, thinking)
         else None
     )
     target_reasoning: Final = (
@@ -698,6 +740,9 @@ def _build_responses_kwargs(
         else requested_reasoning
     )
     client_effort_dropped: Final = target_reasoning is ClientEffort.DROPPED
+    withholds_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.withholds_deployment_effort(
+        anthropic_request, deployment_effort
+    )
     if target_reasoning is not None and not client_effort_dropped:
         responses_kwargs["reasoning"] = target_reasoning
 
@@ -708,7 +753,7 @@ def _build_responses_kwargs(
     excluded: Final = (
         CONVERTED_STREAM_KEYS
         | {"anthropic_messages", "mcp_servers", "cache_control", "inference_geo"}
-        | (frozenset({"reasoning_effort"}) if client_effort_dropped else frozenset())
+        | (frozenset({"reasoning_effort"}) if client_effort_dropped or withholds_deployment_effort else frozenset())
     )
     for key, value in forwarded_kwargs.items():
         if key == "litellm_logging_obj" and value is not None:

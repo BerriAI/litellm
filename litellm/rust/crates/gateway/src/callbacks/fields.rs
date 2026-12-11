@@ -11,12 +11,12 @@ use litellm_callbacks::{
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
-    Affiliation, Caller, Credential, Named, StoredKey, Team,
+    Affiliation, Caller, Credential, DATABASE_UNAVAILABLE_USER_ID, Named, StoredKey, Team,
     record::{Budget, Label},
 };
 use litellm_gateway_inference::{
     CallType,
-    record::{CallState, Charged, Ended, HeadSent, unix},
+    record::{AttemptRecord, CallState, Charged, Ended, HeadSent, unix},
 };
 use litellm_host::interceptors::Cost as Settled;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
@@ -28,9 +28,8 @@ use super::{
     parallel_request_limiter::{MASTER_KEY_ALIAS, PROXY_ADMIN_NAME},
     payloads::Logged,
     spend_log_input::{self, Served},
-    standard_logging::deployment_provider,
 };
-use crate::host::NativeRows;
+use crate::host::RustRows;
 
 const MODEL: &str = "model";
 
@@ -61,12 +60,13 @@ pub enum Unwritable {
 
 /// Who `identity` is charged as: a key by the hash its row is stored under, its alias and its
 /// owner, the master key by Python's alias for it and the proxy admin, and a JWT by the user it
-/// names, as Python's `UserAPIKeyAuth` for a JWT holds no key, each with the team, organization,
+/// names, as Python's `UserAPIKeyAuth` for a JWT holds no key, and a caller served while the
+/// database is unavailable by the key and user the auth core names it, each with the team, organization,
 /// project and end user it names. Only a stored row gives an alias. The spend,
 /// budget and metadata are what the proxy's `get_sanitized_user_information_from_key` logs of the
 /// `UserAPIKeyAuth`: the key row's own, and for the master key the defaults of the admin identity
 /// `return_user_api_key_auth_obj` builds, no spend, no budget and empty metadata.
-pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
+pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
     let Caller {
         credential,
         affiliation:
@@ -82,6 +82,14 @@ pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
             Some(MASTER_KEY_ALIAS.to_owned()),
             None,
             Some(PROXY_ADMIN_NAME.to_owned()),
+            Some(Budget::default()),
+            None,
+            Some(Map::new()),
+        ),
+        Credential::DatabaseUnavailable => (
+            None,
+            None,
+            Some(DATABASE_UNAVAILABLE_USER_ID.to_owned()),
             Some(Budget::default()),
             None,
             Some(Map::new()),
@@ -182,13 +190,16 @@ fn outcome(ended: Ended) -> Outcome {
 }
 
 fn deployment(entries: &CallState) -> Option<&litellm_router_core::Deployment> {
-    Some(&entries.served()?.deployment)
+    Some(&entries.served_call()?.deployment)
 }
 
 /// The provider the served deployment was called through, as Python's `custom_llm_provider`
 /// names it.
 fn provider(entries: &CallState) -> Option<String> {
-    deployment(entries).and_then(deployment_provider)
+    deployment(entries)?
+        .served_model()
+        .provider
+        .map(str::to_owned)
 }
 
 fn id(label: Option<&Label>) -> Option<Scalar> {
@@ -238,6 +249,9 @@ fn logged_key_identity(entries: &CallState) -> LoggedKeyIdentity {
     }
 }
 
+/// The deployment that served the call, with the model the request named as the
+/// `original_model_group` the router stamps on the request's metadata before it routes, which a
+/// fallback keeps while it serves another group.
 fn served_deployment(entries: &CallState) -> Option<Deployment> {
     let deployment = deployment(entries)?;
     let rate = |name: &str| match deployment.raw_params.get(name)? {
@@ -258,6 +272,7 @@ fn served_deployment(entries: &CallState) -> Option<Deployment> {
         provider: provider(entries).map(Scalar::from),
         tpm: rate("tpm"),
         rpm: rate("rpm"),
+        original_model_group: entries.model().map(str::to_owned),
         params_present: Some(true),
         ..Deployment::default()
     })
@@ -266,11 +281,11 @@ fn served_deployment(entries: &CallState) -> Option<Deployment> {
 /// The id the call's spend log row is written under, as `get_spend_logs_id` picks it: the
 /// provider's id for the answer, else the call id.
 fn spend_log_id(entries: &CallState) -> SpendLogId {
-    let answered = entries
-        .served()
+    let response_id = entries
+        .served_call()
         .and_then(|served| served.response_id.as_deref());
     SpendLogId {
-        id: answered
+        id: response_id
             .into_iter()
             .chain(entries.call_id.as_deref())
             .find(|id| !id.is_empty())
@@ -283,7 +298,7 @@ fn spend_log_id(entries: &CallState) -> SpendLogId {
 /// `completion_start_time` to the end for a complete answer.
 fn completion_start(entries: &CallState) -> Option<SystemTime> {
     entries
-        .served()
+        .served_call()
         .and_then(|served| served.first_event)
         .or(entries.end())
 }
@@ -306,7 +321,7 @@ fn timing(entries: &CallState) -> AttemptTiming {
 /// What a served call is charged, as its `Charge` holds it. A cache hit cost nothing. `None` for
 /// a call the route left unpriced.
 fn cost(entries: &CallState) -> Option<Cost> {
-    let amount = match entries.served()?.charge.cost.as_ref()? {
+    let amount = match entries.served_call()?.charge.cost.as_ref()? {
         Settled::Reported { amount } => Scalar::Float(amount.as_f64()?),
         Settled::Priced(priced) => Scalar::Float(priced.receipt.total),
         Settled::CacheHit => Scalar::Float(0.0),
@@ -335,7 +350,12 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
         provider: provider.as_deref(),
         user_agent: entries.user_agent.as_deref(),
         deployment_tags: &deployment_tags,
-        call: entries.served()?,
+        call: entries.served_call()?,
+        cache_key: entries.attempt.as_ref().and_then(AttemptRecord::cache_key),
+        injected_cache: entries
+            .attempt
+            .as_ref()
+            .and_then(AttemptRecord::injected_cache),
     })
 }
 
@@ -346,7 +366,10 @@ fn read(entries: &CallState, field: Field) -> Option<Value> {
         Field::RateLimitStatuses => entries.rate_limit_statuses.clone(),
         Field::ResponseHeaders => Some(Value::Object(entries.response_headers().clone())),
         Field::Outcome => record(outcome(entries.ended()?)),
-        Field::Usage => record(usage(entries.served()?.charge.usage.as_ref()?)),
+        Field::Error => entries
+            .error_response()
+            .map(|error| serde_json::json!({ "status_code": error.status })),
+        Field::Usage => record(usage(entries.served_call()?.charge.usage.as_ref()?)),
         Field::KeyIdentity => record(key_identity(&entries.charged)),
         Field::LoggedKeyIdentity => record(logged_key_identity(entries)),
         Field::Deployment => record(served_deployment(entries)?),
@@ -355,7 +378,7 @@ fn read(entries: &CallState, field: Field) -> Option<Value> {
         Field::SpendLogInput => spend_log_input(entries),
         Field::Cost => record(cost(entries)?),
         Field::LoggedModelGroup => record(LoggedModelGroup {
-            value: Some(Scalar::Text(entries.served()?.model_group.clone())),
+            value: Some(Scalar::Text(entries.served_call()?.model_group.clone())),
             ..LoggedModelGroup::default()
         }),
         _ => None,
@@ -380,7 +403,9 @@ fn facts(entries: &CallState) -> CallFacts {
         },
         target: CallTarget {
             model: entries.model().unwrap_or_default().to_owned(),
-            model_group: entries.served().map(|served| served.model_group.clone()),
+            model_group: entries
+                .served_call()
+                .map(|served| served.model_group.clone()),
             provider: provider(entries),
             api_base: deployment.and_then(|deployment| deployment.params.api_base.clone()),
             deployment_id: deployment.map(|deployment| deployment.id.clone()),
@@ -439,7 +464,10 @@ pub fn input(
 }
 
 /// The held body for a write to `field`.
-fn held(entries: &mut CallState, field: Field) -> Result<&mut Map<String, Value>, Unwritable> {
+fn writable_body(
+    entries: &mut CallState,
+    field: Field,
+) -> Result<&mut Map<String, Value>, Unwritable> {
     entries.body_mut().ok_or(Unwritable::Routed(field))
 }
 
@@ -450,7 +478,7 @@ pub fn write(entries: &mut CallState, op: PatchOp) -> Result<(), Unwritable> {
         PatchOp::Merge {
             field: Field::OptionalParams,
             keys,
-        } => held(entries, Field::OptionalParams)?.extend(keys),
+        } => writable_body(entries, Field::OptionalParams)?.extend(keys),
         PatchOp::Merge {
             field: Field::ResponseHeaders,
             keys,
@@ -463,7 +491,7 @@ pub fn write(entries: &mut CallState, op: PatchOp) -> Result<(), Unwritable> {
             field: Field::Model,
             value: Value::String(model),
         } => {
-            held(entries, Field::Model)?.insert(MODEL.to_owned(), Value::from(model));
+            writable_body(entries, Field::Model)?.insert(MODEL.to_owned(), Value::from(model));
         }
         PatchOp::Set {
             field: Field::Model,
@@ -583,7 +611,7 @@ mod tests {
     #[rstest]
     fn the_master_key_is_charged_as_the_admin_identity_python_builds_for_it() {
         assert_eq!(
-            charged(&crate::test_support::master()),
+            to_charged(&crate::test_support::master()),
             Charged {
                 key_hash: Some("litellm_proxy_master_key".to_owned()),
                 key_alias: None,
@@ -829,7 +857,7 @@ mod tests {
         );
     }
 
-    fn member() -> Authenticated<NativeRows> {
+    fn member() -> Authenticated<RustRows> {
         crate::test_support::key(
             "stored",
             Some("ci"),
@@ -864,7 +892,7 @@ mod tests {
         )
     }
 
-    fn unstored() -> Authenticated<NativeRows> {
+    fn unstored() -> Authenticated<RustRows> {
         crate::test_support::key(
             "stored",
             None,
@@ -880,7 +908,7 @@ mod tests {
         )
     }
 
-    fn jwt(holder: Holder<NativeRows>) -> Authenticated<NativeRows> {
+    fn jwt(holder: Holder<RustRows>) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential: Credential::Jwt {
                 jwt: JwtStamp {
@@ -907,7 +935,7 @@ mod tests {
         }))
     }
 
-    fn jwt_team() -> Team<NativeRows> {
+    fn jwt_team() -> Team<RustRows> {
         Team::Row(TeamRecord {
             team_id: "t1".to_owned(),
             team_alias: Some("team one".to_owned()),
@@ -915,7 +943,7 @@ mod tests {
         })
     }
 
-    fn master_for(end_user_id: &str) -> Authenticated<NativeRows> {
+    fn master_for(end_user_id: &str) -> Authenticated<RustRows> {
         Authenticated::from(Caller::master_key(Some(EndUserRecord {
             end_user_id: Some(end_user_id.to_owned()),
             ..EndUserRecord::default()
@@ -978,6 +1006,15 @@ mod tests {
             ..Charged::default()
         }
     )]
+    #[case::a_key_unread_while_the_database_is_unavailable(
+        Authenticated::from(Caller::database_unavailable()),
+        Charged {
+            user_id: Some("__db_unavailable_fallback__".to_owned()),
+            spend: Some(0.0),
+            metadata: Some(Map::new()),
+            ..Charged::default()
+        }
+    )]
     #[case::a_jwt_that_names_a_user(
         jwt(Holder::User(jwt_user())),
         Charged {
@@ -1001,16 +1038,16 @@ mod tests {
         }
     )]
     fn a_call_is_charged_to_everything_its_caller_belongs_to(
-        #[case] identity: Authenticated<NativeRows>,
+        #[case] identity: Authenticated<RustRows>,
         #[case] expected: Charged,
     ) {
-        assert_eq!(charged(&identity), expected);
+        assert_eq!(to_charged(&identity), expected);
     }
 
     #[rstest]
     fn callbacks_read_the_team_org_project_and_end_user_a_call_is_charged_to() {
         let input = on_a_call(|entries| {
-            entries.charged = charged(&member());
+            entries.charged = to_charged(&member());
             input(
                 entries,
                 Hook::AttemptEnded,

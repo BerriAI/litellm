@@ -17,17 +17,21 @@ pub struct Counts {
 }
 
 impl Counts {
-    /// These counts over `earlier` ones, a count this event does not carry kept from them.
+    /// These counts over `earlier` ones, a count this event does not carry kept from them. A later prompt count of 0
+    /// is a gateway's placeholder for one it does not carry, where a later output count of 0 is the output.
     pub(crate) fn over(self, earlier: Self) -> Self {
+        let prompt = |later: Option<u64>, earlier| later.filter(|count| *count > 0).or(earlier);
         Self {
-            input_tokens: self.input_tokens.or(earlier.input_tokens),
+            input_tokens: prompt(self.input_tokens, earlier.input_tokens),
             output_tokens: self.output_tokens.or(earlier.output_tokens),
-            cache_creation_input_tokens: self
-                .cache_creation_input_tokens
-                .or(earlier.cache_creation_input_tokens),
-            cache_read_input_tokens: self
-                .cache_read_input_tokens
-                .or(earlier.cache_read_input_tokens),
+            cache_creation_input_tokens: prompt(
+                self.cache_creation_input_tokens,
+                earlier.cache_creation_input_tokens,
+            ),
+            cache_read_input_tokens: prompt(
+                self.cache_read_input_tokens,
+                earlier.cache_read_input_tokens,
+            ),
         }
     }
 
@@ -45,9 +49,11 @@ impl Counts {
     /// These counts with the output tokens the route priced the stream at through `cost`, in place of what the
     /// stream's blocks told: the placeholder of a stream that ended before its final usage, or the output a client
     /// that dropped the stream had not read up to yet, though its meter read it in the same chunk.
-    pub(crate) fn recounted(self, cost: Option<&Cost>) -> Self {
+    pub(crate) fn with_priced_output(self, cost: Option<&Cost>) -> Self {
         let recounted = match cost {
-            Some(Cost::Metered(meter)) => meter.settled().and_then(|priced| priced.output_tokens),
+            Some(Cost::Metered(meter)) => {
+                meter.settled_cost().and_then(|priced| priced.output_tokens)
+            }
             Some(Cost::Priced(priced)) => priced.output_tokens,
             _ => None,
         };
@@ -70,9 +76,9 @@ pub enum Kind {
     Lifecycle,
     /// Generated output: the stream is the answer from here on.
     Content,
-    /// The provider's error. `status` and `answer` are what the provider answers a request with
+    /// The provider's error. `status` and `data` are what the provider answers a request with
     /// when it fails the same way before any stream.
-    Failed { status: u16, answer: String },
+    Failed { status: u16, data: String },
 }
 
 /// What one event of a stream says.
@@ -120,6 +126,40 @@ mod tests {
     /// A stream cut short reports `message_start`'s placeholder of 2 output tokens, which the
     /// output its meter counted replaces, so the spend log and the limits count what was billed.
     #[rstest]
+    #[case::a_final_usage_zeroing_the_prompt_counts(Some(0), Some(50), Some(1_000), Some(50))]
+    #[case::a_final_usage_without_the_prompt_counts(None, Some(50), Some(1_000), Some(50))]
+    #[case::a_final_usage_restating_the_prompt_counts(Some(1_200), Some(50), Some(1_200), Some(50))]
+    #[case::a_final_usage_reporting_no_output(None, Some(0), Some(1_000), Some(0))]
+    fn a_later_usage_keeps_the_prompt_counts_it_does_not_carry(
+        #[case] later_prompt: Option<u64>,
+        #[case] later_output: Option<u64>,
+        #[case] prompt: Option<u64>,
+        #[case] output: Option<u64>,
+    ) {
+        let started = Counts {
+            input_tokens: Some(1_000),
+            output_tokens: Some(2),
+            cache_creation_input_tokens: Some(1_000),
+            cache_read_input_tokens: Some(1_000),
+        };
+        let later = Counts {
+            input_tokens: later_prompt,
+            output_tokens: later_output,
+            cache_creation_input_tokens: later_prompt,
+            cache_read_input_tokens: later_prompt,
+        };
+        assert_eq!(
+            later.over(started),
+            Counts {
+                input_tokens: prompt,
+                output_tokens: output,
+                cache_creation_input_tokens: prompt,
+                cache_read_input_tokens: prompt,
+            }
+        );
+    }
+
+    #[rstest]
     #[case::a_meter_that_counted_the_output(Some(metered(Some(11))), Some(11))]
     #[case::a_meter_that_names_no_output(Some(metered(None)), Some(2))]
     #[case::a_meter_that_never_settled(Some(Cost::Metered(StreamMeter::default())), Some(2))]
@@ -135,7 +175,7 @@ mod tests {
         };
 
         assert_eq!(
-            reported.recounted(cost.as_ref()),
+            reported.with_priced_output(cost.as_ref()),
             Counts {
                 output_tokens,
                 ..reported

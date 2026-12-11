@@ -6,20 +6,20 @@ use super::{Admit, Authentication, Reason, Refused, head::TEAM_HEADER};
 use crate::{
     callbacks::budgets,
     host::{
-        NativeRows,
-        auth::{unserved, unserved_membership, unserved_org, unserved_project, unserved_user},
+        RustRows,
+        auth::{unserved_membership, unserved_org, unserved_project, unserved_team, unserved_user},
     },
 };
 
-/// Each caller the core hands back is matched by name, with no catch-all, so a caller the native
-/// host learns to serve does not compile here until it is named native or not. A credential the
+/// Each caller the core hands back is matched by name, with no catch-all, so a caller the Rust
+/// host learns to serve does not compile here until it is named Rust or not. A credential the
 /// core did not authenticate is over the error's name. A JWT's body is read before auth so the
 /// core can decide on its model. A key that holds a team, owner, organization or project stays
 /// with Python over the first unserved column or association. This also applies to mapped keys.
 /// Python resolves a JWT customer claim after auth and applies its budgets and models. A key
 /// that sends the team header also stays with Python, which reads that header after auth.
 /// A JWT whose caller belongs to a team or names a user is served, unless its team or its user
-/// holds a column nothing native reads yet, which it goes to Python over.
+/// holds a column nothing Rust reads yet, which it goes to Python over.
 pub(super) fn caller(
     admit: &Admit,
     request: &Parts,
@@ -36,13 +36,27 @@ pub(super) fn caller(
             .then(|| Reason::new(Refused::Settings, "enforce_scope_based_access"))
     };
     match authentication {
+        Ok(caller)
+            if admit.verified_reads()
+                && !matches!(
+                    caller.credential,
+                    Credential::MasterKey
+                        | Credential::DatabaseUnavailable
+                        | Credential::Key {
+                            via: Via::OwnToken,
+                            ..
+                        }
+                ) =>
+        {
+            Some(Reason::new(Refused::Credential, "jwt"))
+        }
         Ok(caller) => {
             let key_team = || {
                 let project = caller.affiliation.project.as_ref();
-                charged(&caller.affiliation.holder)
+                unserved_key_holder(&caller.affiliation.holder)
                     .or_else(|| {
                         caller.affiliation.org.as_ref().map(|org| {
-                            org.stored()
+                            org.as_stored()
                                 .and_then(unserved_org)
                                 .unwrap_or("organization")
                         })
@@ -53,7 +67,7 @@ pub(super) fn caller(
                     .map(|over| Reason::new(Refused::Credential, over))
             };
             match &caller.credential {
-                Credential::MasterKey => team_header(),
+                Credential::MasterKey | Credential::DatabaseUnavailable => team_header(),
                 Credential::Key {
                     via: Via::OwnToken, ..
                 } => team_header().or_else(key_team),
@@ -78,16 +92,16 @@ pub(super) fn caller(
 }
 
 /// What keeps a key's holder with Python, if it holds a team or an owner.
-fn charged(holder: &Holder<NativeRows>) -> Option<&'static str> {
+fn unserved_key_holder(holder: &Holder<RustRows>) -> Option<&'static str> {
     unserved_held(holder)
         .or_else(|| holder.team().map(|_| "team"))
         .or_else(|| holder.user().map(|_| "user"))
 }
 
-/// The first column the holder's team, then its user and membership, holds that nothing native
+/// The first column the holder's team, then its user and membership, holds that nothing Rust
 /// reads yet.
-fn unserved_held(holder: &Holder<NativeRows>) -> Option<&'static str> {
-    let user = holder.user().and_then(Named::stored);
+fn unserved_held(holder: &Holder<RustRows>) -> Option<&'static str> {
+    let user = holder.user().and_then(Named::as_stored);
     holder
         .team()
         .and_then(unserved_team_column)
@@ -96,10 +110,10 @@ fn unserved_held(holder: &Holder<NativeRows>) -> Option<&'static str> {
 }
 
 /// The column of the caller's team that keeps the caller with Python. A team no row stands behind
-/// holds none. A key's own copy of its team is no row the native app reads, so it is never served.
-fn unserved_team_column(team: &Team<NativeRows>) -> Option<&'static str> {
+/// holds none. A key's own copy of its team is no row the Rust app reads, so it is never served.
+fn unserved_team_column(team: &Team<RustRows>) -> Option<&'static str> {
     match team {
-        Team::Row(record) => unserved(record),
+        Team::Row(record) => unserved_team(record),
         Team::Unstored(_) => None,
         Team::KeyCopy(_) => Some("team"),
     }
@@ -160,6 +174,10 @@ fn maps_customer_claims(general: &GeneralSettings) -> bool {
 /// nothing, so a caller with a budget goes to Python while reservation is on.
 pub(super) fn budgets(admit: &Admit, authentication: &Authentication) -> Option<Reason> {
     let caller = authentication.as_ref().ok()?;
+    if admit.verified_reads() && !budgets::counters(caller, budgets::Settings::default()).is_empty()
+    {
+        return Some(Reason::new(Refused::Credential, "budget"));
+    }
     let reserves = !admit.config.general_settings.disable_budget_reservation
         && !budgets::counters(caller, budgets::Settings::default()).is_empty();
     reserves.then(|| {
@@ -182,7 +200,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        host::{Key, NativeRows},
+        host::{Key, RustRows},
         test_support::master,
     };
 
@@ -193,10 +211,10 @@ mod tests {
         }
     }
 
-    fn budgeted_key(max: f64) -> Authenticated<NativeRows> {
+    fn budgeted_key(max: f64) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential: Credential::Key {
-                key: Key::stored("hash", None).with_budget(budget(max)),
+                key: Key::from_hash("hash", None).with_budget(budget(max)),
                 via: Via::OwnToken,
             },
             affiliation: Affiliation::nobody(),
@@ -204,7 +222,7 @@ mod tests {
         })
     }
 
-    fn master_for_a_budgeted_end_user() -> Authenticated<NativeRows> {
+    fn master_for_a_budgeted_end_user() -> Authenticated<RustRows> {
         Authenticated::from(Caller::master_key(Some(EndUserRecord {
             end_user_id: Some("e1".to_owned()),
             found: true,
@@ -228,7 +246,7 @@ mod tests {
     #[case::a_budgeted_key_once_reservation_is_off(budgeted_key(10.0), true, false)]
     #[case::a_caller_with_no_budget(master(), false, false)]
     fn a_caller_python_reserves_for_goes_to_python(
-        #[case] caller: Authenticated<NativeRows>,
+        #[case] caller: Authenticated<RustRows>,
         #[case] disabled: bool,
         #[case] to_python: bool,
     ) {
@@ -242,10 +260,10 @@ mod tests {
             ))
         );
     }
-    fn key_of(holder: Holder<NativeRows>, project: Option<&str>) -> Authenticated<NativeRows> {
+    fn key_of(holder: Holder<RustRows>, project: Option<&str>) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential: Credential::Key {
-                key: Key::stored("hash", None),
+                key: Key::from_hash("hash", None),
                 via: Via::OwnToken,
             },
             affiliation: Affiliation {
@@ -257,7 +275,7 @@ mod tests {
         })
     }
 
-    /// The standard logging payload of a native call logs a team's, owner's and project's id and
+    /// The standard logging payload of a Rust call logs a team's, owner's and project's id and
     /// alias but none of their spend, budget or email, so a key that names any of them must stay
     /// with Python until the builder logs those too.
     #[rstest]
@@ -265,7 +283,7 @@ mod tests {
     #[case::a_key_with_an_owner(key_of(Holder::User(Named::Unstored("u1".to_owned())), None), "user")]
     #[case::a_key_in_a_project(key_of(Holder::Nobody, Some("p1")), "project")]
     fn a_key_in_a_team_with_an_owner_or_in_a_project_goes_to_python(
-        #[case] caller: Authenticated<NativeRows>,
+        #[case] caller: Authenticated<RustRows>,
         #[case] over: &'static str,
     ) {
         let (parts, ()) = axum::http::Request::new(()).into_parts();

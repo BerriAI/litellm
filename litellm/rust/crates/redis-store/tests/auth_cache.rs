@@ -139,6 +139,31 @@ fn team_id(id: &str) -> AuthObject {
 }
 
 #[rstest]
+#[case::user(AuthObject::User("u".to_owned()))]
+#[case::end_user(AuthObject::EndUser("e".to_owned()))]
+#[case::tag(AuthObject::Tag("g".to_owned()))]
+#[case::team(team_id("t"))]
+fn local_spend_keeps_the_deadline_and_never_recreates_an_evicted_entry(#[case] key: AuthObject) {
+    let now = Arc::new(AtomicU64::new(0));
+    let cache = AuthCache::with_clock(None, settings(Some(60)), {
+        let now = now.clone();
+        Arc::new(move || Duration::from_secs(now.load(Ordering::Relaxed)))
+    });
+    let row = |spend| dict([("models", strings(&["gpt-5"])), ("spend", spend)]);
+    cache.set_local(&key, row(Value::None), None).unwrap();
+    now.store(59, Ordering::Relaxed);
+    assert!(cache.add_local_spend(&key, 0.5).unwrap());
+    assert_eq!(cache.get_local(&key).unwrap(), Some(row(Value::Float(0.5))));
+    now.store(60, Ordering::Relaxed);
+    assert_eq!(cache.get_local(&key).unwrap(), None);
+
+    cache.set_local(&key, row(Value::Float(1.0)), None).unwrap();
+    cache.delete_local(&key.key()).unwrap();
+    assert!(!cache.add_local_spend(&key, 0.5).unwrap());
+    assert_eq!(cache.get_local(&key).unwrap(), None);
+}
+
+#[rstest]
 #[tokio::test]
 async fn local_team_spend_preserves_the_roster_and_deadline_without_recreating_a_miss() {
     let now = Arc::new(AtomicU64::new(0));
@@ -159,18 +184,18 @@ async fn local_team_spend_preserves_the_roster_and_deadline_without_recreating_a
             ("spend", Value::Float(spend)),
         ])
     };
-    assert!(!cache.add_local_team_spend(&key, 0.5).unwrap());
+    assert!(!cache.add_local_spend(&key, 0.5).unwrap());
     cache
         .set_local(&key, row(vec![member.clone(), peer.clone()], 2.0), None)
         .unwrap();
     now.store(59, Ordering::Relaxed);
-    assert!(cache.add_local_team_spend(&key, 0.5).unwrap());
+    assert!(cache.add_local_spend(&key, 0.5).unwrap());
     assert_eq!(
         cache.get_local(&key).unwrap(),
         Some(row(vec![member.clone(), peer], 2.5))
     );
     let Some(Value::Dict(compact)) = cache
-        .team_fields(None, &key, None, Some("a"))
+        .get_team_fields(None, &key, None, Some("a"))
         .await
         .unwrap()
     else {
@@ -179,7 +204,7 @@ async fn local_team_spend_preserves_the_roster_and_deadline_without_recreating_a
     assert!(compact.contains(&(Value::from("members_with_roles"), Value::List(vec![member]))));
     assert!(compact.contains(&(Value::from("spend"), Value::Float(2.5))));
     now.store(60, Ordering::Relaxed);
-    assert!(!cache.add_local_team_spend(&key, 0.5).unwrap());
+    assert!(!cache.add_local_spend(&key, 0.5).unwrap());
     assert_eq!(
         cache
             .local_team_fields(&key, Some(&["spend".into()]), None)
@@ -211,7 +236,7 @@ async fn redis_ttl(raw: &RedisClient, key: &str) -> Duration {
     remaining
 }
 
-/// The spellings `tests/unit/redis/stores/test_auth_cache.py` checks against `main`'s f-strings.
+/// The spellings `tests/unit/redis/stores/test_auth_cache.py` checks against Python's f-strings.
 #[rstest]
 #[case(AuthObject::Key(KEY_OBJECT.to_owned()), KEY_OBJECT)]
 #[case(AuthObject::User("user-1".to_owned()), "user-1")]
@@ -260,6 +285,7 @@ async fn redis_ttl(raw: &RedisClient, key: &str) -> Duration {
     "team_member_default_budget:b-1"
 )]
 #[case(AuthObject::Tag("prod".to_owned()), "tag:prod")]
+#[case(AuthObject::LensUserPrivacy("user-1".to_owned()), "lens_user_privacy:\0c6c289e49e9c05b2145860387b73bcb18df43fb09a1e4a4a9713c76c88bb541b")]
 #[case(AuthObject::TagRegistry, "tag_registry")]
 #[case(AuthObject::ModelAccessGroup("beta".to_owned()), "model_access_group:beta")]
 #[case(AuthObject::ModelAccessGroupRegistry, "model_access_group_registry")]
@@ -292,8 +318,12 @@ async fn redis_ttl(raw: &RedisClient, key: &str) -> Duration {
     "jwt_key_mapping:https://idp:sub:a"
 )]
 #[case(
-    AuthObject::AgentIdentity { tenant_id: "t\u{e9}".to_owned(), client_id: "c\"1".to_owned() },
-    r#"agent_identity:["t\u00e9", "c\"1"]"#
+    AuthObject::AgentIdentity {
+        provider: "okta".to_owned(),
+        tenant_id: "t\u{e9}".to_owned(),
+        client_id: "c\"1".to_owned(),
+    },
+    r#"agent_identity:["okta", "t\u00e9", "c\"1"]"#
 )]
 #[case(AuthObject::GlobalProxySpend, "default_user_id:spend")]
 fn each_object_is_cached_under_mains_key(#[case] object: AuthObject, #[case] key: &str) {
@@ -529,6 +559,236 @@ async fn a_write_back_value_json_refuses_fails_after_memory_and_before_redis() {
 
 #[rstest]
 #[tokio::test]
+async fn a_redis_batch_larger_than_local_capacity_returns_every_decision(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let peer = Arc::new(AuthCache::new(
+        Some(remote(connect(&deployment))),
+        Settings {
+            memory_entries: 1,
+            ..settings(Some(60))
+        },
+    ));
+    let writer = store(Some(connect(&deployment)));
+    let allow = AuthObject::LensUserPrivacy("allow".into());
+    let deny = AuthObject::LensUserPrivacy("deny".into());
+    writer
+        .set_many(
+            None,
+            vec![
+                (allow.clone(), Value::Bool(false)),
+                (deny.clone(), Value::Bool(true)),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let decisions = peer
+        .get_many_cached_bools(RedisSend::Now, &[allow, deny], LONG_DEADLINE)
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(
+        decisions,
+        vec![Some(Value::Bool(false)), Some(Value::Bool(true))]
+    );
+    assert_eq!(peer.len_local().unwrap().0, 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn filling_the_lens_cache_preserves_auth_entries_and_uses_the_existing_eviction_key(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let peer = Arc::new(AuthCache::new(
+        Some(remote(connect(&deployment))),
+        Settings {
+            memory_entries: 1,
+            ..settings(Some(60))
+        },
+    ));
+    let writer = store(Some(connect(&deployment)));
+    let owner = AuthObject::LensUserPrivacy("owner".into());
+    let other = AuthObject::LensUserPrivacy("other".into());
+    let warm_team = team_id("warm");
+    peer.set_local(&warm_team, team("warm"), None).unwrap();
+    peer.set_local(&key_object(), Value::from("cached key"), None)
+        .unwrap();
+    writer
+        .set_many(
+            None,
+            vec![
+                (owner.clone(), Value::Bool(false)),
+                (other.clone(), Value::Bool(true)),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let decision = peer
+        .get_many_cached_bools(RedisSend::Now, &[owner, other.clone()], LONG_DEADLINE)
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(
+        decision,
+        vec![Some(Value::Bool(false)), Some(Value::Bool(true))]
+    );
+    assert_eq!(peer.get_local(&warm_team).unwrap(), Some(team("warm")));
+    assert_eq!(
+        peer.get_local(&key_object()).unwrap(),
+        Some(Value::from("cached key"))
+    );
+    assert_eq!(
+        peer.get_local_by_key(&other.key()).unwrap(),
+        Some(Value::Bool(true))
+    );
+    peer.delete_local(&other.key()).unwrap();
+    assert_eq!(peer.get_local(&other).unwrap(), None);
+}
+
+#[rstest]
+#[case::during_resolution(0)]
+#[case::between_a_split_lookup_and_write(1)]
+#[tokio::test]
+async fn an_authoritative_local_write_survives_a_concurrent_redis_fill(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+    #[case] write_at: u64,
+) {
+    use std::sync::{OnceLock, Weak};
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let owner = AuthObject::LensUserPrivacy("owner".into());
+    let writer = store(Some(connect(&deployment)));
+    writer
+        .set(None, &owner, Value::Bool(false), None)
+        .await
+        .unwrap();
+    let local_write = Arc::new(OnceLock::<Weak<AuthCache>>::new());
+    let accesses = Arc::new(AtomicU64::new(0));
+    let peer = Arc::new(AuthCache::with_clock(
+        Some(remote(connect(&deployment))),
+        settings(Some(60)),
+        {
+            let local_write = local_write.clone();
+            let accesses = accesses.clone();
+            let owner = owner.clone();
+            Arc::new(move || {
+                if accesses.fetch_add(1, Ordering::SeqCst) == write_at {
+                    local_write
+                        .get()
+                        .unwrap()
+                        .upgrade()
+                        .unwrap()
+                        .set_local(&owner, Value::Bool(true), None)
+                        .unwrap();
+                }
+                Duration::ZERO
+            })
+        },
+    ));
+    local_write.set(Arc::downgrade(&peer)).unwrap();
+    let pending = peer
+        .get_many_cached_bools(RedisSend::Now, std::slice::from_ref(&owner), LONG_DEADLINE)
+        .unwrap();
+    accesses.store(0, Ordering::SeqCst);
+    let reply = pending.await.unwrap();
+    if write_at == 0 {
+        assert_eq!(reply, vec![Some(Value::Bool(true))]);
+    }
+    assert_eq!(peer.get_local(&owner).unwrap(), Some(Value::Bool(true)));
+}
+
+#[rstest]
+#[tokio::test]
+async fn cancelling_a_privacy_read_keeps_a_cached_management_object(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let peer = Arc::new(AuthCache::new(
+        Some(remote(connect(&deployment))),
+        Settings {
+            memory_entries: 1,
+            ..settings(Some(60))
+        },
+    ));
+    let cached = team_id("warm");
+    peer.set_local(&cached, team("warm"), None).unwrap();
+    let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
+    let read = peer
+        .get_many_cached_bools(
+            RedisSend::PreCall(&request),
+            &[AuthObject::LensUserPrivacy("owner".into())],
+            LONG_DEADLINE,
+        )
+        .unwrap();
+    drop(read);
+    assert_eq!(peer.get_local(&cached).unwrap(), Some(team("warm")));
+}
+
+#[rstest]
+#[case::evicted(None)]
+#[case::reloaded(Some(Value::Bool(true)))]
+#[tokio::test]
+async fn a_late_redis_reply_respects_a_local_privacy_eviction(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+    #[case] replacement: Option<Value>,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let writer = store(Some(connect(&deployment)));
+    let peer = Arc::new(store(Some(connect(&deployment))));
+    let owner = AuthObject::LensUserPrivacy("owner".into());
+    let other = AuthObject::LensUserPrivacy("other".into());
+    writer
+        .set_many(
+            None,
+            vec![
+                (owner.clone(), Value::Bool(false)),
+                (other.clone(), Value::Bool(true)),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let request = RequestRedis::new(Handle::current(), LONG_DEADLINE);
+    let first = peer
+        .get_many_cached_bools(
+            RedisSend::PreCall(&request),
+            &[owner.clone(), other.clone()],
+            LONG_DEADLINE,
+        )
+        .unwrap();
+    request.flush_pre().await;
+    peer.delete_local(&owner.key()).unwrap();
+    writer
+        .set(None, &owner, Value::Bool(true), None)
+        .await
+        .unwrap();
+    if replacement.is_some() {
+        let newer = peer
+            .get_many_cached_bools(RedisSend::Now, std::slice::from_ref(&owner), LONG_DEADLINE)
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(newer, vec![Some(Value::Bool(true))]);
+    }
+
+    assert_eq!(
+        first.await.unwrap(),
+        vec![replacement.clone(), Some(Value::Bool(true))]
+    );
+    assert_eq!(peer.get_local(&owner).unwrap(), replacement);
+    assert_eq!(peer.get_local(&other).unwrap(), Some(Value::Bool(true)));
+    assert_eq!(
+        peer.get(None, &owner).await.unwrap(),
+        Some(Value::Bool(true))
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn pre_call_writes_and_reads_ride_one_pipeline_with_the_cooldown_read(
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
 ) {
@@ -672,7 +932,7 @@ async fn an_eviction_broadcast_drops_only_this_pods_copy_and_the_next_read_refil
         this_pod.get(None, &team_id("t1")).await.unwrap(),
         Some(team("old"))
     );
-    assert!(this_pod.add_local_team_spend(&team_id("t1"), 1.0).unwrap());
+    assert!(this_pod.add_local_spend(&team_id("t1"), 1.0).unwrap());
     assert_eq!(
         this_pod
             .local_team_fields(&team_id("t1"), Some(&["spend".into()]), None)
@@ -680,10 +940,10 @@ async fn an_eviction_broadcast_drops_only_this_pods_copy_and_the_next_read_refil
         Some(dict([("spend", Value::Float(1.0))]))
     );
     this_pod.delete_local("team_id:t1").unwrap();
-    assert!(!this_pod.add_local_team_spend(&team_id("t1"), 1.0).unwrap());
+    assert!(!this_pod.add_local_spend(&team_id("t1"), 1.0).unwrap());
     assert_eq!(
         this_pod
-            .team_fields(None, &team_id("t1"), None, None)
+            .get_team_fields(None, &team_id("t1"), None, None)
             .await
             .unwrap(),
         Some(team("new"))

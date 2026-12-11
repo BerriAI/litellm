@@ -51,7 +51,7 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python
 
   - name: the database fails the organization query
     unavailable: organization
@@ -59,4 +59,4 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python
