@@ -42,7 +42,6 @@ class TestRequestTagsFromMetadata:
                 {"tags": [], "user_api_key_auth_metadata": {"tags": ["key:b"]}},
                 ("key:b",),
             ),
-            # a reserved AI tool tag stored on the key is never charged through the fallback
             (
                 {"tags": [], "user_api_key_auth_metadata": {"tags": ["LITELLM_AI_TOOL:cursor:team:other", "key:b"]}},
                 ("key:b",),

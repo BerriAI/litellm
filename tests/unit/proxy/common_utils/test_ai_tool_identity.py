@@ -55,6 +55,9 @@ def test_ai_tool_budget_tags_name_the_tool_team_and_member(
     ("tag", "reserved"),
     [
         ("LITELLM_AI_TOOL:cursor:team:platform", True),
+        ("LITELLM_AI_\x00TOOL:cursor:team:platform", True),
+        ("\x00 LITELLM_AI_TOOL:cursor:team:platform", True),
+        ("  LITELLM_AI_TOOL:cursor:team:platform", True),
         ("LITELLM_REGION_EU", False),
         ("litellm:ai-tool:cursor", True),
         ("litellm_team", False),

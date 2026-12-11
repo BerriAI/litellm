@@ -43,4 +43,4 @@ def ai_tool_budget_tags(user_agent: str | None, team_id: str | None, user_id: st
 
 
 def is_system_tag(value: object) -> bool:
-    return isinstance(value, str) and value.startswith(SYSTEM_TAG_PREFIXES)
+    return isinstance(value, str) and value.replace("\x00", "").lstrip().startswith(SYSTEM_TAG_PREFIXES)
