@@ -287,8 +287,9 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
         self, fleet_id: str, principal: Principal
     ) -> tuple[tuple[MappedT, ...], tuple[tuple[MappedT, Observation[ObservedT]], ...]]:
         snapshot, linked = await self.read(fleet_id, principal)
-        observations: Final = await asyncio.gather(*(self.observe(snapshot, target) for target in linked))
-        return linked, tuple(zip(linked, observations, strict=True))
+        visible: Final = tuple(target for target in linked if principal.dataplanes.allows(target.dataplane_id))
+        observations: Final = await asyncio.gather(*(self.observe(snapshot, target) for target in visible))
+        return linked, tuple(zip(visible, observations, strict=True))
 
     async def observe(self, snapshot: Snapshot, target: MappedT) -> Observation[ObservedT]:
         if target.retired or target.desired is None or target.applied_revision != target.revision:

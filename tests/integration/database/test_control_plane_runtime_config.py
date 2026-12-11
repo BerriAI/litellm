@@ -734,7 +734,7 @@ async def test_fleet_model_release_keeps_the_deployment_and_delete_removes_the_r
 
 
 @pytest.mark.asyncio
-async def test_fleet_release_all_requires_access_to_a_retired_target(services: Services) -> None:
+async def test_fleet_retired_target_stays_hidden_from_principals_bound_to_other_dataplanes(services: Services) -> None:
     await asyncio.to_thread(migrate, services.url)
     settings: Final = _fleet_settings(services)
     policy: Final = build_policy({})
@@ -753,9 +753,11 @@ async def test_fleet_release_all_requires_access_to_a_retired_target(services: S
         dropped: Final = await client.put(_MODEL, json={**_MODEL_BODY, "dataplanes": ["east"]})
         assert dropped.status_code == 200, dropped.text
         await _wait_model(client, dropped.json()["revision"], ("applied", "unreachable"))
-        refused: Final = await client.post(
-            f"{_MODEL}/release", headers={"Authorization": f"Bearer {codec.mint(east_admin)}"}
-        )
+        east_only: Final = {"Authorization": f"Bearer {codec.mint(east_admin)}"}
+        status: Final = await client.get(f"{_MODEL}/status", headers=east_only)
+        assert status.status_code == 200, status.text
+        assert [target["dataplane_id"] for target in status.json()["dataplanes"]] == ["east"]
+        refused: Final = await client.post(f"{_MODEL}/release", headers=east_only)
         assert refused.status_code == 403, refused.text
         edge.offline.clear()
         await _wait_model(client, dropped.json()["revision"], ("applied", "deleted"))
