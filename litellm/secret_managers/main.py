@@ -5,7 +5,7 @@ import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final, TypeAlias
+from typing import Final, Protocol, TypeAlias, runtime_checkable
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -21,6 +21,7 @@ from litellm.secret_managers.get_azure_ad_token_provider import (
 )
 from litellm.secret_managers.secret_manager_handler import get_secret_from_manager
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 oidc_cache: Final = DualCache()
 
@@ -356,12 +357,47 @@ def get_secret_bool(
         return str_to_bool(_secret_value)
 
 
+def configured_key_management_system() -> KeyManagementSystem | None:
+    return litellm._key_management_system
+
+
+def _configured_key_management_settings() -> KeyManagementSettings | None:
+    return litellm._key_management_settings
+
+
+def read_secret_from_manager(secret_name: str) -> str | None:
+    """Read `secret_name` from the configured secret manager, raising what the manager raises instead of
+    falling back to the environment the way `get_secret` does."""
+    key_management_system: Final = configured_key_management_system()
+    key_management_settings: Final = _configured_key_management_settings()
+    is_hosted: Final = secret_manager_would_be_consulted(secret_name)
+    return get_secret_from_manager(
+        client=_SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client),
+        key_manager=key_management_system.value if key_management_system is not None and is_hosted else "local",
+        secret_name=secret_name,
+        key_management_settings=key_management_settings,
+    )
+
+
+@runtime_checkable
+class _CachesSecrets(Protocol):
+    def forget_cached_secret(self, secret_name: str) -> None: ...
+
+
+def read_fresh_secret_from_manager(secret_name: str) -> str | None:
+    """`read_secret_from_manager`, past any copy of `secret_name` the secret manager client cached."""
+    client: Final = litellm.secret_manager_client
+    if isinstance(client, _CachesSecrets):
+        client.forget_cached_secret(secret_name)
+    return read_secret_from_manager(secret_name)
+
+
 def get_secret(
     secret_name: str,
     default_value: str | bool | None = None,
 ) -> str | bool | None:
-    key_management_system: Final = litellm._key_management_system
-    key_management_settings: Final = litellm._key_management_settings
+    key_management_system: Final = configured_key_management_system()
+    key_management_settings: Final = _configured_key_management_settings()
     secret = None
 
     if secret_name.startswith("os.environ/"):
