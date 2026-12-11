@@ -100,7 +100,7 @@ _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.Cont
     "litellm_guardrail_self_recorded", default=False
 )
 
-_guardrail_being_logged: Final[contextvars.ContextVar["CustomGuardrail | None"]] = contextvars.ContextVar(
+_guardrail_being_logged: Final[contextvars.ContextVar[object]] = contextvars.ContextVar(
     "litellm_guardrail_being_logged", default=None
 )
 
@@ -2203,9 +2203,7 @@ def log_guardrail_information(func):
     @functools.wraps(func)
     async def async_wrapper(*args, **kwargs):
         start_time: Final = datetime.now()  # Move start_time inside the wrapper
-        self: Final[CustomGuardrail] = args[0]
-        if _guardrail_being_logged.get() is self:
-            return await func(*args, **kwargs)
+        self: Final = cast("CustomGuardrail", args[0])  # cast-ok: only CustomGuardrail methods are decorated
         request_data: Final[dict] = (
             kwargs["data"]
             if kwargs.get("data") is not None
@@ -2253,9 +2251,7 @@ def log_guardrail_information(func):
     @functools.wraps(func)
     def sync_wrapper(*args, **kwargs):
         start_time: Final = datetime.now()  # Move start_time inside the wrapper
-        self: Final[CustomGuardrail] = args[0]
-        if _guardrail_being_logged.get() is self:
-            return func(*args, **kwargs)
+        self: Final = cast("CustomGuardrail", args[0])  # cast-ok: only CustomGuardrail methods are decorated
         request_data: Final[dict] = (
             kwargs["data"]
             if kwargs.get("data") is not None
@@ -2298,9 +2294,8 @@ def log_guardrail_information(func):
 
     @functools.wraps(func)
     def wrapper(*args: object, **kwargs: object):
-        if inspect.iscoroutinefunction(func):
-            return async_wrapper(*args, **kwargs)
-        return sync_wrapper(*args, **kwargs)
+        logged_func: Final = async_wrapper if inspect.iscoroutinefunction(func) else sync_wrapper
+        return (func if _guardrail_being_logged.get() is args[0] else logged_func)(*args, **kwargs)
 
     vars(wrapper)[LOGS_GUARDRAIL_INFORMATION_MARKER] = True
     return wrapper
