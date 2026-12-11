@@ -226,7 +226,7 @@ def fips_seal_with_derived_key(signing_key: str, label: bytes, context: bytes, p
 
 
 def fips_open_with_derived_key(signing_key: str, label: bytes, context: bytes, sealed: bytes) -> bytes:
-    """The plaintext :func:`fips_seal_with_derived_key` sealed under the same signing_key, label and context. Raises
+    """The plaintext :func:`fips_seal_with_derived_key` sealed under the same signing_key, label, and context. Raises
     InvalidTag for anything else."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
