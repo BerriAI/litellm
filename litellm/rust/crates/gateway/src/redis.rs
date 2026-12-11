@@ -96,6 +96,11 @@ pub(crate) async fn connect(
 ) -> Result<RedisClients, Error> {
     let plan = plan(config, &resources.secrets).await?;
     let environment: &dyn Lookup = resources.environment.as_ref();
+    if asks_for_password_refresh(config, environment) {
+        tracing::warn!(
+            "password_refresh is on, but the Rust gateway's Redis clients read the Redis password once at startup, so a rotated password needs a restart while LITELLM_RUST_FIRST is on"
+        );
+    }
     let breaker = breaker_config(environment)?;
     let hosts = RedisHosts::default();
     let calls = Arc::new(RedisCalls {
@@ -200,6 +205,41 @@ pub(crate) fn response_caching(config: &Config, redis: &RedisClients) -> Option<
         ),
         max_messages: settings.max_messages,
     })
+}
+
+fn is_true(text: &str) -> bool {
+    matches!(text.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+}
+
+/// Whether the config or the environment turns on `password_refresh`, which the Python proxy reads to re-read a
+/// rotated Redis password and the gateway's own Redis clients do not support.
+fn asks_for_password_refresh(config: &Config, environment: &dyn Lookup) -> bool {
+    let block_asks = |settings: Option<&RedisSettings>| {
+        settings
+            .and_then(|settings| settings.fields().get("password_refresh"))
+            .is_some_and(|value| match value {
+                litellm_config::Value::Bool(on) => *on,
+                litellm_config::Value::String(text) => is_true(text),
+                _ => false,
+            })
+    };
+    let router_asks = config
+        .router_settings
+        .redis
+        .cache_kwargs
+        .as_ref()
+        .and_then(|kwargs| kwargs.get("password_refresh"))
+        .is_some_and(|value| match value {
+            serde_json::Value::Bool(on) => *on,
+            serde_json::Value::String(text) => is_true(text),
+            _ => false,
+        });
+    block_asks(redis_cache_params(config))
+        || block_asks(config.general_settings.coordination_redis.as_ref())
+        || router_asks
+        || environment
+            .get("REDIS_PASSWORD_REFRESH")
+            .is_some_and(|text| is_true(&text))
 }
 
 fn redis_cache_params(config: &Config) -> Option<&RedisSettings> {
@@ -326,7 +366,7 @@ mod tests {
     use litellm_router_core::{RouterCache, health::CooldownValue};
     use rstest::rstest;
 
-    use super::{Params, Plan, Target, plan, use_transaction_buffer};
+    use super::{Params, Plan, Target, asks_for_password_refresh, plan, use_transaction_buffer};
     use crate::{Error, Resources};
 
     fn resources(config: &Config, environment: &[(&str, &str)]) -> Resources {
@@ -368,6 +408,42 @@ mod tests {
             keepalive: true,
             ignored: Vec::new(),
         }
+    }
+
+    #[rstest]
+    #[case::cache_params(
+        "litellm_settings:\n  cache: true\n  cache_params:\n    type: redis\n    host: redis\n    password_refresh: true",
+        &[],
+        true
+    )]
+    #[case::coordination_redis(
+        "general_settings:\n  coordination_redis:\n    host: redis\n    password_refresh: \"True\"",
+        &[],
+        true
+    )]
+    #[case::router_cache_kwargs(
+        "router_settings:\n  redis_host: redis\n  redis_port: 6379\n  cache_kwargs:\n    password_refresh: true",
+        &[],
+        true
+    )]
+    #[case::environment("model_list: []", &[("REDIS_PASSWORD_REFRESH", "yes")], true)]
+    #[case::off(
+        "general_settings:\n  coordination_redis:\n    host: redis\n    password_refresh: false",
+        &[("REDIS_PASSWORD_REFRESH", "false")],
+        false
+    )]
+    fn password_refresh_is_noticed_wherever_the_python_proxy_reads_it(
+        #[case] yaml: &str,
+        #[case] environment: &[(&str, &str)],
+        #[case] expected: bool,
+    ) {
+        let config = Config::from_yaml(yaml).unwrap();
+        let resources = resources(&config, environment);
+
+        assert_eq!(
+            asks_for_password_refresh(&config, resources.environment.as_ref()),
+            expected
+        );
     }
 
     async fn resolved(yaml: &str, environment: &[(&str, &str)]) -> Result<Plan, Error> {

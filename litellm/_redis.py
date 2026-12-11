@@ -32,20 +32,17 @@ from litellm._redis_credential_provider import (
     generate_gcp_iam_access_token,
 )
 from litellm.constants import (
+    DEFAULT_REDIS_PASSWORD_REFRESH_SECONDS,
     REDIS_CLUSTER_HEALTH_CHECK_INTERVAL,
     REDIS_CONNECTION_POOL_TIMEOUT,
-    REDIS_PASSWORD_REFRESH_SECONDS,
     REDIS_SOCKET_TIMEOUT,
-    SECRET_MANAGER_REFRESH_INTERVAL,
 )
-from litellm.litellm_core_utils.env_utils import get_env_int
+from litellm.litellm_core_utils.env_utils import get_env_float
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.secret_managers.main import (
-    configured_key_management_system,
-    read_secret_from_manager,
+    read_fresh_secret_from_manager,
     secret_manager_would_be_consulted,
 )
-from litellm.types.secret_managers.main import KeyManagementSystem
 
 from ._logging import verbose_logger
 
@@ -573,9 +570,9 @@ def resolve_secret_references(params: Mapping[str, object], kept_reference: str 
 
 
 def _read_refreshed_password(secret_name: str) -> str | None:
-    if secret_manager_would_be_consulted(secret_name):
-        return read_secret_from_manager(secret_name)
-    return os.environ.get(secret_name)
+    if not secret_manager_would_be_consulted(secret_name):
+        return os.environ.get(secret_name)
+    return read_fresh_secret_from_manager(secret_name)
 
 
 def _read_refreshed_url_password(secret_name: str) -> str | None:
@@ -583,50 +580,11 @@ def _read_refreshed_url_password(secret_name: str) -> str | None:
     return None if url is None else _url_credentials({"url": url})[1]
 
 
-_SECRET_MANAGER_READ_CACHES: Final = MappingProxyType(
-    {
-        KeyManagementSystem.GOOGLE_SECRET_MANAGER: (
-            "GOOGLE_SECRET_MANAGER_REFRESH_INTERVAL",
-            SECRET_MANAGER_REFRESH_INTERVAL,
-        ),
-        KeyManagementSystem.HASHICORP_VAULT: ("HCP_VAULT_REFRESH_INTERVAL", SECRET_MANAGER_REFRESH_INTERVAL),
-        KeyManagementSystem.CYBERARK: ("CYBERARK_REFRESH_INTERVAL", 300),
-    }
-)
-
-
-def secret_manager_cache_warning(
-    key_management_system: KeyManagementSystem | None, refresh_seconds: float
-) -> str | None:
-    """What to tell the operator when the configured secret manager client keeps a secret longer than the password
-    refresh window, since the refresh then keeps getting the client's cached password."""
-    if key_management_system is None:
-        return None
-    cached: Final = _SECRET_MANAGER_READ_CACHES.get(key_management_system)
-    if cached is None:
-        return None
-    variable, default_seconds = cached
-    kept_seconds: Final = get_env_int(variable, default_seconds)
-    if kept_seconds <= refresh_seconds:
-        return None
-    return (
-        f"Redis password_refresh reads through {key_management_system.value}, which keeps a secret it read for "
-        f"{kept_seconds} seconds. A rotated Redis password is not seen until then. Set {variable} to at most the "
-        "time your rotation keeps the old password valid."
-    )
-
-
 @lru_cache(maxsize=None)
 def _refreshing_password_provider(
     secret_name: str, username: str | None, holds_a_url: bool = False
 ) -> RefreshingPasswordCredentialProvider:
-    cache_warning: Final = secret_manager_cache_warning(
-        configured_key_management_system(), REDIS_PASSWORD_REFRESH_SECONDS
-    )
-    reads_the_manager: Final = secret_manager_would_be_consulted(secret_name)
-    if cache_warning is not None and reads_the_manager:
-        _warn_once(cache_warning)
-    if not reads_the_manager:
+    if not secret_manager_would_be_consulted(secret_name):
         _warn_once(
             f"Redis password_refresh reads {secret_name} from the process environment, which does not change while "
             f"the proxy runs. Set key_management_system, and list {secret_name} in hosted_keys when hosted_keys is "
@@ -635,7 +593,7 @@ def _refreshing_password_provider(
     return RefreshingPasswordCredentialProvider(
         secret_name=secret_name,
         read=_read_refreshed_url_password if holds_a_url else _read_refreshed_password,
-        refresh_seconds=REDIS_PASSWORD_REFRESH_SECONDS,
+        refresh_seconds=get_env_float("REDIS_PASSWORD_REFRESH_SECONDS", DEFAULT_REDIS_PASSWORD_REFRESH_SECONDS),
         username=username,
     )
 
@@ -699,7 +657,9 @@ def _with_refreshing_password(
     password: Final = _setting_text(merged, "password")
     url_username, url_password = _url_credentials(merged)
     username: Final = _setting_text(merged, "username") or url_username
-    if password is None and url_password:
+    if _setting_text(merged, "url") is not None and not merged.get("startup_nodes"):
+        if not url_password:
+            return merged
         url_secret: Final = _refreshed_secret_name(configured_url, _DEFAULT_URL_SECRET, "Redis url with a password")
         if url_secret is None:
             return merged

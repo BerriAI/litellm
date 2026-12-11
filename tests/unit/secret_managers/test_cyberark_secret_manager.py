@@ -480,3 +480,24 @@ async def test_cyberark_rotate_secret_with_new_alias(cyberark_env):
 
             old_read = cyberark_manager.sync_read_secret(secret_name=old_alias)
             assert old_read == old_value
+
+
+def test_a_forgotten_secret_is_read_from_cyberark_again(cyberark_env):
+    sync_client = MagicMock()
+    sync_client.client.post.return_value = create_mock_response(status_code=200, text="mock-token")
+    sync_client.client.get.side_effect = [
+        create_mock_response(status_code=200, text="before-rotation"),
+        create_mock_response(status_code=200, text="after-rotation"),
+    ]
+
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.secret_managers.cyberark_secret_manager.get_httpx_client", return_value=sync_client),
+    ):
+        manager = CyberArkSecretManager()
+        first = manager.sync_read_secret("REDIS_PASSWORD")
+        cached = manager.sync_read_secret("REDIS_PASSWORD")
+        manager.forget_cached_secret("REDIS_PASSWORD")
+        reread = manager.sync_read_secret("REDIS_PASSWORD")
+
+    assert (first, cached, reread) == ("before-rotation", "before-rotation", "after-rotation")

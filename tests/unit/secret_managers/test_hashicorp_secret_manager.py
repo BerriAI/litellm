@@ -638,3 +638,22 @@ def test_configuration_matches_native_parity_fixture(
     assert manager.vault_login_namespace == case["expected_login_namespace"]
     assert manager.vault_secret_namespace == case["expected_secret_namespace"]
     assert login_url == expected_login_url
+
+
+@respx.mock
+def test_a_forgotten_secret_is_read_from_vault_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager: Final = _build_manager(monkeypatch, {"HCP_VAULT_SECRET_NAMESPACE": "teams/team-a"})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    route: Final = respx.get(f"{VAULT_ADDR}/v1/teams/team-a/secret/data/REDIS_PASSWORD").mock(
+        side_effect=[
+            httpx.Response(200, json={"data": {"data": {"key": "before-rotation"}}}),
+            httpx.Response(200, json={"data": {"data": {"key": "after-rotation"}}}),
+        ]
+    )
+
+    first: Final = manager.sync_read_secret("REDIS_PASSWORD")
+    cached: Final = manager.sync_read_secret("REDIS_PASSWORD")
+    manager.forget_cached_secret("REDIS_PASSWORD")
+    reread: Final = manager.sync_read_secret("REDIS_PASSWORD")
+
+    assert (first, cached, reread, route.call_count) == ("before-rotation", "before-rotation", "after-rotation", 2)

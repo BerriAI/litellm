@@ -427,6 +427,9 @@ class HashicorpSecretManager(BaseSecretManager):
             verbose_logger.exception("Error reading secret from Hashicorp Vault: %s", e)
             return None
 
+    def forget_cached_secret(self, secret_name: str) -> None:
+        self.cache.delete_cache(self._build_secret_target(secret_name, None)["url"])
+
     def sync_read_secret(
         self,
         secret_name: str,

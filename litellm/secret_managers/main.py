@@ -5,7 +5,7 @@ import time
 import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Final, TypeAlias
+from typing import Final, Protocol, TypeAlias, runtime_checkable
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -377,6 +377,19 @@ def read_secret_from_manager(secret_name: str) -> str | None:
         secret_name=secret_name,
         key_management_settings=key_management_settings,
     )
+
+
+@runtime_checkable
+class _CachesSecrets(Protocol):
+    def forget_cached_secret(self, secret_name: str) -> None: ...
+
+
+def read_fresh_secret_from_manager(secret_name: str) -> str | None:
+    """`read_secret_from_manager`, past any copy of `secret_name` the secret manager client cached."""
+    client: Final = litellm.secret_manager_client
+    if isinstance(client, _CachesSecrets):
+        client.forget_cached_secret(secret_name)
+    return read_secret_from_manager(secret_name)
 
 
 def get_secret(

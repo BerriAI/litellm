@@ -89,6 +89,9 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
             # by default this should be False, we want to use in memory caching for this. It's a bad idea to fetch from secret manager for all requests
             self.always_read_secret_manager = always_read_secret_manager or False
 
+    def forget_cached_secret(self, secret_name: str) -> None:
+        self.cache.delete_cache(secret_name)
+
     def get_secret_from_google_secret_manager(self, secret_name: str) -> str | None:
         """
         Retrieve a secret from Google Secret Manager or cache.

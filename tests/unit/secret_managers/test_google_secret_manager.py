@@ -566,3 +566,20 @@ def test_get_secret_returns_none_when_the_response_is_unusable_and_the_environme
     respx.get(ACCESS_URL).mock(return_value=_access_response(body))
 
     assert get_secret(SECRET_NAME) is None
+
+
+@respx.mock
+def test_a_forgotten_secret_is_read_from_google_again(manager: GoogleSecretManager) -> None:
+    route: Final = respx.get(ACCESS_URL).mock(
+        side_effect=[
+            _access_response({"payload": {"data": base64.b64encode(b"before-rotation").decode("ascii")}}),
+            _access_response({"payload": {"data": base64.b64encode(b"after-rotation").decode("ascii")}}),
+        ]
+    )
+
+    first: Final = manager.get_secret_from_google_secret_manager(SECRET_NAME)
+    cached: Final = manager.get_secret_from_google_secret_manager(SECRET_NAME)
+    manager.forget_cached_secret(SECRET_NAME)
+    reread: Final = manager.get_secret_from_google_secret_manager(SECRET_NAME)
+
+    assert (first, cached, reread, route.call_count) == ("before-rotation", "before-rotation", "after-rotation", 2)
