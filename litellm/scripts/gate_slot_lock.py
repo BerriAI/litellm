@@ -13,8 +13,10 @@ per-user cache directory shared by every worktree and session:
 A holder's lock dies with its process, so a crash leaves nothing to clean up.
 
 $LITELLM_GATE_SLOTS sets the slot count (default 2); 0 disables locking.
-Waiting is a blocking flock on a turnstile file plus a slow poll of the slots,
-so contenders queue roughly first-come-first-served without busy-spinning.
+Every caller passes a turnstile file (a blocking flock, instant when nobody
+waits) before it tries the slots, and only the caller holding the turnstile
+polls them, slowly, so a freed slot goes to the longest waiter instead of a
+newcomer, without busy-spinning.
 A process that acquired (or deliberately skipped) a slot exports
 LITELLM_GATE_SLOT_HELD, and nested acquisitions under that marker are no-ops,
 so `make check` invoking the gates internally can never deadlock against
@@ -22,7 +24,7 @@ itself. Any filesystem error fails open and the command runs unlocked: the
 lock is a courtesy to the machine, never a gate that may break a build (CI
 runs one job per machine, so there it only ever takes the instant path).
 
-CLI: python3 litellm/scripts/gate_slot_lock.py <command> [args...]
+CLI: python3 litellm/scripts/gate_slot_lock.py [--] <command> [args...]
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -44,6 +47,7 @@ SLOT_COUNT_ENV: Final = "LITELLM_GATE_SLOTS"
 SLOT_DIR_ENV: Final = "LITELLM_GATE_SLOT_DIR"
 DEFAULT_SLOT_COUNT: Final = 2
 POLL_SECONDS: Final = 2.0
+USAGE: Final = "usage: gate_slot_lock.py [--] <command> [args...]"
 
 
 def _slot_dir() -> Path:
@@ -59,8 +63,7 @@ def _slot_count() -> int:
         return int(raw)
     except ValueError:
         print(
-            f"gate_slot_lock: ignoring non-integer {SLOT_COUNT_ENV}={raw!r}; "
-            f"using {DEFAULT_SLOT_COUNT} slots",
+            f"gate_slot_lock: ignoring non-integer {SLOT_COUNT_ENV}={raw!r}; using {DEFAULT_SLOT_COUNT} slots",
             file=sys.stderr,
         )
         return DEFAULT_SLOT_COUNT
@@ -79,31 +82,45 @@ def _try_slot(directory: Path, index: int) -> IO[bytes] | None:
     return handle
 
 
-def _wait_for_slot(directory: Path, count: int) -> IO[bytes]:
+def _first_free_slot(directory: Path, count: int) -> IO[bytes] | None:
+    for index in range(count):
+        handle = _try_slot(directory, index)
+        if handle is not None:
+            return handle
+    return None
+
+
+def _announce_queueing(count: int) -> None:
     print(
-        f"gate_slot_lock: all {count} machine-wide slots are busy; queueing "
-        f"(set {SLOT_COUNT_ENV}=0 to disable)",
+        f"gate_slot_lock: all {count} machine-wide slots are busy; queueing (set {SLOT_COUNT_ENV}=0 to disable)",
         file=sys.stderr,
         flush=True,
     )
-    with (directory / "turnstile.lock").open("wb") as turnstile:
-        fcntl.flock(turnstile, fcntl.LOCK_EX)
-        while True:
-            for index in range(count):
-                held = _try_slot(directory, index)
-                if held is not None:
-                    return held
-            time.sleep(POLL_SECONDS)
+
+
+def _wait_for_slot(directory: Path, count: int) -> IO[bytes]:
+    while True:
+        handle = _first_free_slot(directory, count)
+        if handle is not None:
+            return handle
+        time.sleep(POLL_SECONDS)
 
 
 def _locked_handle(count: int) -> IO[bytes]:
     directory: Final = _slot_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    for index in range(count):
-        immediate = _try_slot(directory, index)
+    with (directory / "turnstile.lock").open("wb") as turnstile:
+        try:
+            fcntl.flock(turnstile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _announce_queueing(count)
+            fcntl.flock(turnstile, fcntl.LOCK_EX)
+            return _wait_for_slot(directory, count)
+        immediate: Final = _first_free_slot(directory, count)
         if immediate is not None:
             return immediate
-    return _wait_for_slot(directory, count)
+        _announce_queueing(count)
+        return _wait_for_slot(directory, count)
 
 
 def acquire_slot() -> IO[bytes] | None:
@@ -152,15 +169,23 @@ def _wait_ignoring_interrupts(process: subprocess.Popen[bytes]) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        print("usage: gate_slot_lock.py <command> [args...]", file=sys.stderr)
+    arguments: Final = sys.argv[1:]
+    if arguments[:1] in (["-h"], ["--help"]):
+        print(USAGE)
+        return 0
+    command: Final = arguments[1:] if arguments[:1] == ["--"] else arguments
+    if not command:
+        print(USAGE, file=sys.stderr)
         return 2
+    if shutil.which(command[0]) is None:
+        print(f"gate_slot_lock: {command[0]} is not an executable on PATH, so nothing ran", file=sys.stderr)
+        return 127
     try:
         held: Final = acquire_slot()
     except KeyboardInterrupt:
         return 130
     try:
-        code: Final = _wait_ignoring_interrupts(subprocess.Popen(sys.argv[1:]))
+        code: Final = _wait_ignoring_interrupts(subprocess.Popen(command))
     except FileNotFoundError as error:
         print(f"gate_slot_lock: {error}", file=sys.stderr)
         return 127
