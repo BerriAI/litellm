@@ -1,3 +1,4 @@
+import json
 import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -6,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache, partial, reduce
-from itertools import accumulate, chain, starmap
+from itertools import accumulate, chain, starmap, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeVar, cast, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
@@ -1597,21 +1598,65 @@ def _fields_for_anyof_branches(node: Mapping[str, object]) -> Mapping[str, objec
     }
 
 
-def _branch_of_type(type_branch: Mapping[str, object], branch: Mapping[str, object]) -> Mapping[str, object]:
-    json_type: Final = type_branch["type"]
+_ANNOTATION_FIELDS: Final = frozenset(
+    {"description", "title", "examples", "default", "$comment", "deprecated", "readOnly", "writeOnly"}
+)
+
+
+def _is_vacuous(branch: object) -> bool:
+    return isinstance(branch, dict) and _ANNOTATION_FIELDS.issuperset(
+        cast("Mapping[str, object]", branch)  # cast-ok: a JSON Schema object
+    )
+
+
+def _is_null_branch(branch: object) -> bool:
+    return (
+        isinstance(branch, dict)
+        and cast("Mapping[str, object]", branch).get("type") == "null"  # cast-ok: a JSON Schema object
+    )
+
+
+def _narrowed_schema(parent: object, branch: object, depth: int = 0) -> object:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(parent, dict) or not isinstance(branch, dict):
+        return branch
+    parent_schema: Final = cast("Mapping[str, object]", parent)  # cast-ok: a JSON Schema object
+    branch_schema: Final = cast("Mapping[str, object]", branch)  # cast-ok: a JSON Schema object
+    parent_properties: Final = _dict_field(parent_schema, "properties")
+    narrowed: Final = {
+        **parent_schema,
+        **branch_schema,
+        "properties": {
+            **parent_properties,
+            **{
+                name: _narrowed_schema(parent_properties.get(name), value, depth + 1)
+                for name, value in _dict_field(branch_schema, "properties").items()
+            },
+        },
+        "required": list(
+            dict.fromkeys((*_list_field(parent_schema, "required"), *_list_field(branch_schema, "required")))
+        ),
+        **(
+            {"items": _narrowed_schema(parent_schema.get("items"), branch_schema["items"], depth + 1)}
+            if "items" in branch_schema
+            else {}
+        ),
+    }
+    return {key: value for key, value in narrowed.items() if value or key not in ("properties", "required")}
+
+
+def _branch_of_type(
+    type_branch: Mapping[str, object], branch: Mapping[str, object], json_type: str
+) -> Mapping[str, object]:
     fields: Final = {
         key: value
         for key, value in branch.items()
         if json_type in ("object", "array") or key not in _OBJECT_AND_ARRAY_FIELDS
     }
-    properties: Final = {**_dict_field(type_branch, "properties"), **_dict_field(fields, "properties")}
-    required: Final = [
-        name
-        for name in dict.fromkeys((*_list_field(type_branch, "required"), *_list_field(fields, "required")))
-        if name in properties
-    ]
-    merged: Final = {**type_branch, **fields, "type": json_type, "properties": properties, "required": required}
-    return deepcopy({key: value for key, value in merged.items() if value or key not in ("properties", "required")})
+    narrowed: Final = cast("Mapping[str, object]", _narrowed_schema(type_branch, fields))  # cast-ok: both are dicts
+    properties: Final = _dict_field(narrowed, "properties")
+    required: Final = [name for name in _list_field(narrowed, "required") if name in properties]
+    merged: Final = {**narrowed, "type": json_type, "required": required}
+    return deepcopy({key: value for key, value in merged.items() if value or key != "required"})
 
 
 def _branch_types(branch: Mapping[str, object]) -> tuple[str, ...]:
@@ -1621,41 +1666,73 @@ def _branch_types(branch: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(item for item in _list_field(branch, "type") if isinstance(item, str))
 
 
+def _merged_type(branch_types: Sequence[str], listed_type: str) -> str | None:
+    if not branch_types or listed_type in branch_types:
+        return listed_type
+    if listed_type == "number" and "integer" in branch_types:
+        return "integer"
+    return None
+
+
 def _branches_for_types(branch: object, type_branches: Sequence[Mapping[str, object]]) -> Sequence[object]:
     if not isinstance(branch, dict):
         return (branch,)
     typed_branch: Final = cast("Mapping[str, object]", branch)  # cast-ok: a JSON Schema object
     branch_types: Final = _branch_types(typed_branch)
-    matching: Final = tuple(
-        type_branch for type_branch in type_branches if not branch_types or type_branch["type"] in branch_types
+    return tuple(
+        _branch_of_type(type_branch, typed_branch, json_type)
+        for type_branch in type_branches
+        if (json_type := _merged_type(branch_types, str(type_branch["type"]))) is not None
     )
-    return tuple(_branch_of_type(type_branch, typed_branch) for type_branch in matching) or (typed_branch,)
 
 
-_MAX_MERGED_ANYOF_NODES: Final = 10_000
+_MAX_ANYOF_MERGE_GROWTH_BYTES: Final = 100_000
+_END_OF_BRANCHES: Final = object()
 
 
-def _json_node_count(value: object) -> int:
-    return sum(1 for _ in _json_nodes(cast(JsonValue, value)))  # cast-ok: schemas are JSON request data
+def _json_bytes(value: object) -> int:
+    return len(json.dumps(value, separators=(",", ":"), skipkeys=True, default=str))
 
 
 def _type_branch(node: Mapping[str, object], json_type: str) -> dict[str, object]:
     if json_type in ("object", "array"):
         return {
             "type": json_type,
-            **{key: deepcopy(value) for key, value in node.items() if key in _OBJECT_AND_ARRAY_FIELDS},
+            **{key: value for key, value in node.items() if key in _OBJECT_AND_ARRAY_FIELDS},
         }
     if json_type == "integer" and isinstance(node.get("enum"), list):
         return {"type": json_type, "enum": [value for value in _list_field(node, "enum") if value is not None]}
     return {"type": json_type}
 
 
+def _add_branch_bytes(total: tuple[object, int], new: tuple[object, int]) -> tuple[object, int]:
+    return new[0], total[1] + new[1]
+
+
+def _within_bytes(branches: Iterable[object], max_bytes: int) -> tuple[Sequence[object], int] | None:
+    running_totals: Final = accumulate(((branch, _json_bytes(branch)) for branch in branches), _add_branch_bytes)
+    kept: Final = tuple(takewhile(lambda item: item[1] <= max_bytes, chain(running_totals, ((_END_OF_BRANCHES, 0),))))
+    if not kept or kept[-1][0] is not _END_OF_BRANCHES:
+        return None
+    built: Final = kept[:-1]
+    return tuple(branch for branch, _ in built), built[-1][1] if built else 0
+
+
 def _merged_branches(
-    node: Mapping[str, object], type_branches: Sequence[Mapping[str, object]], existing_branches: Sequence[object]
-) -> list[object]:
+    node: Mapping[str, object],
+    type_branches: Sequence[Mapping[str, object]],
+    existing_branches: Sequence[object],
+    growth_bytes_left: int,
+) -> tuple[Sequence[object], int] | None:
     parent_fields: Final = _fields_for_anyof_branches(node)
     with_parent_fields: Final = tuple({**parent_fields, **type_branch} for type_branch in type_branches)
-    return list(chain.from_iterable(_branches_for_types(branch, with_parent_fields) for branch in existing_branches))
+    branches: Final = (dict[str, object](),) if any(map(_is_vacuous, existing_branches)) else existing_branches
+    node_bytes: Final = _json_bytes(node)
+    built: Final = _within_bytes(
+        chain.from_iterable(_branches_for_types(branch, with_parent_fields) for branch in branches),
+        node_bytes + growth_bytes_left,
+    )
+    return None if built is None else (built[0], max(built[1] - node_bytes, 0))
 
 
 def _convert_schema_types(schema: object, depth: int = 0) -> None:
@@ -1665,32 +1742,44 @@ def _convert_schema_types(schema: object, depth: int = 0) -> None:
     Transforms OpenAI-style schemas to Vertex AI format by converting type arrays
     like ["string", "number"] to anyOf format and converting all types to uppercase.
     """
-    _ = _convert_schema_types_within(schema, depth, _MAX_MERGED_ANYOF_NODES)
+    _ = _convert_schema_types_within(schema, depth, _MAX_ANYOF_MERGE_GROWTH_BYTES)
 
 
-def _convert_schema_types_within(schema: object, depth: int, merged_nodes_left: int) -> int:
+def _convert_schema_types_within(schema: object, depth: int, growth_bytes_left: int) -> int:
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         raise ValueError(
             f"Max depth of {DEFAULT_MAX_RECURSE_DEPTH} exceeded while processing schema. Please check the schema for excessive nesting."
         )
 
     if not isinstance(schema, dict):
-        return merged_nodes_left
+        return growth_bytes_left
     node: Final = cast("dict[str, object]", schema)  # cast-ok: a JSON Schema object
 
     type_val: Final = node.get("type")
     type_names: Final = (type_val,) if isinstance(type_val, str) else _list_field(node, "type")
     existing_branches: Final = _list_field(node, "anyOf")
-    tries_merge: Final = bool(type_names and existing_branches) and merged_nodes_left > 0
+    tries_merge: Final = bool(type_names and existing_branches) and growth_bytes_left > 0
     type_branches: Final = (
         tuple(_type_branch(node, t) for t in type_names if isinstance(t, str))
         if tries_merge or len(type_names) > 1
         else ()
     )
-    merged: Final = _merged_branches(node, type_branches, existing_branches) if tries_merge and type_branches else []
-    merged_nodes: Final = _json_node_count(merged)
-    merges: Final = bool(merged) and merged_nodes <= merged_nodes_left
-    new_branches: Final = merged if merges else (list(type_branches) if len(type_names) > 1 else None)
+    attempt: Final = (
+        _merged_branches(node, type_branches, existing_branches, growth_bytes_left)
+        if tries_merge and type_branches
+        else ((), 0)
+    )
+    if attempt is None:
+        verbose_logger.warning(
+            "Vertex AI: left anyOf branches next to a type unmerged here and in the rest of the schema, "
+            "since merging them would add over %s bytes",
+            _MAX_ANYOF_MERGE_GROWTH_BYTES,
+        )
+    merged, growth = ((), 0) if attempt is None else attempt
+    merges: Final = not all(map(_is_null_branch, merged))
+    new_branches: Final = (
+        list(merged) if merges else (list(map(deepcopy, type_branches)) if len(type_names) > 1 else None)
+    )
     if new_branches is not None:
         if any(t in ("object", "array") for t in type_names):
             for field in _OBJECT_AND_ARRAY_FIELDS:
@@ -1708,7 +1797,7 @@ def _convert_schema_types_within(schema: object, depth: int, merged_nodes_left: 
     return reduce(
         lambda left, child: _convert_schema_types_within(child, depth + 1, left),
         children,
-        merged_nodes_left - merged_nodes,
+        0 if attempt is None else growth_bytes_left - (growth if merges else 0),
     )
 
 

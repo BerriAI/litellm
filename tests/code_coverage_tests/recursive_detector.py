@@ -45,7 +45,8 @@ IGNORE_FUNCTIONS = [
     "_value_with_masks",  # walks a tree _node_blocks already admitted within the depth bound.
     "_extract_media_nodes",  # max depth set (_MAX_DEPTH, 10).
     "remove_json_schema_refs",  # max depth set.,
-    "_convert_schema_types_within",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH) and merged anyOf nodes capped.
+    "_convert_schema_types_within",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH) and anyOf merge growth capped.
+    "_narrowed_schema",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH).
     "_fix_enum_empty_strings",  # max depth set.,
     "get_access_token",  # max depth set.,
     "_redact_base64",  # max depth set.

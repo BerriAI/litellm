@@ -3385,6 +3385,51 @@ def test_build_vertex_schema_unions_required_and_lets_a_branch_override_a_proper
     }
 
 
+def test_build_vertex_schema_narrows_a_property_and_its_items_a_branch_restates():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": ["object", "null"],
+                    "properties": {"size": {"type": "integer"}, "tags": {"type": "array", "items": {"type": "string"}}},
+                    "anyOf": [{"properties": {"size": {"minimum": 1}, "tags": {"items": {"maxLength": 5}}}}],
+                }
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "size": {"type": "integer", "minimum": 1},
+                    "tags": {"type": "array", "items": {"type": "string", "maxLength": 5}},
+                },
+                "nullable": True,
+            }
+        ]
+    }
+
+
+def test_build_vertex_schema_sends_fields_next_to_anyof_once_when_a_branch_allows_anything():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": ["string", "null"],
+                    "enum": ["a", "b"],
+                    "anyOf": [{"description": "any value"}, {"maxLength": 1}],
+                }
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {"anyOf": [{"type": "string", "enum": ["a", "b"], "nullable": True}]}
+
+
 def test_build_vertex_schema_drops_required_names_a_branch_does_not_define():
     built: Final = build_vertex_schema(
         {
@@ -3453,8 +3498,13 @@ def test_build_vertex_schema_copies_an_untyped_branch_once_per_listed_type():
             [{"type": "object", "properties": {"a": {"type": "string"}}, "nullable": True}],
         ),
         (["number", "null"], [{"type": "integer", "minimum": 1}], [{"type": "integer", "minimum": 1}]),
+        (
+            ["object", "null"],
+            [{"type": "string"}, {"properties": {"a": {"type": "string"}}}],
+            [{"type": "object", "properties": {"a": {"type": "string"}}, "nullable": True}],
+        ),
     ],
-    ids=["two_primitives", "null_branch", "branch_type_list", "narrower_branch_type"],
+    ids=["two_primitives", "null_branch", "branch_type_list", "narrower_branch_type", "type_outside_the_list"],
 )
 def test_build_vertex_schema_keeps_a_typed_branch_on_its_own_type(
     type_list: list[str], branches: list[JsonValue], expected: list[JsonValue]
@@ -3534,13 +3584,13 @@ def test_build_vertex_schema_keeps_a_boolean_anyof_branch():
 
 
 @pytest.mark.timeout(10)
-def test_build_vertex_schema_stops_merging_anyof_branches_once_they_pass_the_node_budget():
+def test_build_vertex_schema_stops_merging_nested_anyof_branches_once_they_pass_the_growth_budget():
     leaf: Final[dict[str, JsonValue]] = {"type": "string"}
     nested: Final = reduce(
         lambda inner, _: {
             "type": "object",
             "properties": {"a": inner, "b": {"type": "string"}},
-            "anyOf": [{}, {}, {}],
+            "anyOf": [{"minProperties": 1}, {"minProperties": 2}, {"minProperties": 3}],
         },
         range(20),
         leaf,
@@ -3550,6 +3600,60 @@ def test_build_vertex_schema_stops_merging_anyof_branches_once_they_pass_the_nod
 
     assert built["properties"]["field"]["anyOf"][0]["properties"]["b"] == {"type": "string"}
     assert len(repr(built)) < 1_000_000
+
+
+def test_build_vertex_schema_keeps_merging_after_large_merges_that_add_nothing():
+    large_branches: Final[JsonValue] = {
+        "type": ["object", "null"],
+        "anyOf": [
+            {"properties": {f"p{side}_{i}": {"type": "string", "description": "x" * 40} for i in range(50)}}
+            for side in ("a", "b")
+        ],
+    }
+    ticket_items: Final[JsonValue] = {
+        "type": ["object", "null"],
+        "anyOf": [_named_branch("People"), _named_branch("Email")],
+        "required": ["name"],
+    }
+
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                **{f"large_{k}": copy.deepcopy(large_branches) for k in range(30)},
+                "capabilities": ticket_items,
+            },
+        }
+    )
+
+    assert built["properties"]["capabilities"] == {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {"name": {"type": "string", "enum": [value]}},
+                "required": ["name"],
+                "nullable": True,
+            }
+            for value in ("People", "Email")
+        ]
+    }
+
+
+def test_build_vertex_schema_gives_up_on_a_wide_anyof_merge_without_building_every_branch():
+    wide: Final[JsonValue] = {
+        "type": ["string", "null"],
+        "enum": [f"v{i:04d}" for i in range(2_000)],
+        "anyOf": [{"minLength": i} for i in range(1_000)],
+    }
+    tracemalloc.start()
+    try:
+        built: Final = build_vertex_schema({"type": "object", "properties": {"field": wide}})
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert built["properties"]["field"] == {"anyOf": [{"type": "string", "nullable": True}]}
+    assert peak < 4 * 1024 * 1024
 
 
 @pytest.mark.timeout(10)
