@@ -132,7 +132,7 @@ class JinaAIEmbeddingConfig(BaseEmbeddingConfig):
             for value in input:
                 if isinstance(value, str):
                     if is_base64_encoded(value):
-                        img_data = value.split(",")[1]
+                        img_data = value.split(",", 1)[1] if "," in value else value
                         transformed_input.append({"image": img_data})
                     else:
                         transformed_input.append({"text": value})
