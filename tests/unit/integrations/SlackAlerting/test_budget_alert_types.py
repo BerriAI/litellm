@@ -21,6 +21,16 @@ def test_project_alert_id(alert: ProjectBudgetAlert | SoftBudgetAlert, project: 
 
 
 class TestSoftBudgetAlert:
+    def test_get_id_for_user_event_is_the_user_id(self) -> None:
+        alert: Final = SoftBudgetAlert()
+        first: Final = CallInfo(spend=1.0, user_id="user-a", event_group=Litellm_EntityType.USER)
+        second: Final = CallInfo(spend=1.0, user_id="user-b", event_group=Litellm_EntityType.USER)
+
+        team: Final = CallInfo(spend=1.0, team_id="user-a", event_group=Litellm_EntityType.TEAM)
+
+        assert alert.get_id(first) != alert.get_id(second)
+        assert alert.get_id(first) != alert.get_id(team)
+
     def test_get_id_with_token(self):
         """Test that get_id returns user_info.token when token is provided"""
         token_value = "test_token_123"

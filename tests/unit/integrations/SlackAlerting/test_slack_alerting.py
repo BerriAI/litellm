@@ -1705,6 +1705,24 @@ async def test_soft_budget_alerts_webhook(entity_info):
         assert logged_webhook_event.event_group == entity_info.event_group
 
 
+@pytest.mark.parametrize(
+    ("policy", "info", "emailed"),
+    [
+        ("soft_budget", CallInfo(user_id="u1", spend=6, soft_budget=5, event_group=Litellm_EntityType.USER), False),
+        ("user_budget", CallInfo(user_id="u1", spend=6, max_budget=5, event_group=Litellm_EntityType.USER), True),
+    ],
+)
+async def test_user_soft_budget_crossing_leaves_email_to_the_soft_budget_email_logger(
+    budget_io: _BudgetIO, policy: Literal["soft_budget", "user_budget"], info: CallInfo, emailed: bool
+) -> None:
+    alerts: Final = budget_io.alerts(["email"])
+    budget_io.recipients.return_value = ("u1@example.com",)
+
+    await alerts.budget_alerts(policy, info)
+
+    assert budget_io.recipients.await_count == (1 if emailed else 0)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile_row", ({"litellm_provider": "bedrock"}, None), ids=("unpriced_row", "no_row"))
 async def test_model_added_alert_shows_served_prices_for_an_unpriced_bedrock_arn_base_model(

@@ -81,6 +81,7 @@ const BulkEditUserModal: React.FC<BulkEditUserModalProps> = ({
         teams: [],
         models: [],
         max_budget: null,
+        soft_budget: null,
         spend: 0,
         metadata: {},
         created_at: null,

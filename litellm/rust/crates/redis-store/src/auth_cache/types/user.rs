@@ -24,6 +24,7 @@ record! {
         teams: Vec<String>,
         user_role: Option<String>,
         max_budget: Option<f64>,
+        soft_budget: Option<f64>,
         rollover_max_budget: ExcludedIfNone<f64>,
         rollover_credit: ExcludedIfNone<f64>,
         budget_limits: Option<Vec<BudgetLimitEntry>>,

@@ -30,6 +30,7 @@ class NewUserRequest(GenerateRequestBase):
     tpm_limit: int | None = Field(default=None, ge=0)
     rpm_limit: int | None = Field(default=None, ge=0)
     max_budget: float | None = None
+    soft_budget: float | None = None
     rollover_max_budget: BudgetRolloverCap | None = None
     user_email: str | None = None
     user_alias: str | None = None
@@ -78,6 +79,7 @@ class UpdateUserRequestNoUserIDorEmail(GenerateRequestBase):  # shared with Bulk
         | None
     ) = None
     max_budget: float | None = None
+    soft_budget: float | None = None
     rollover_max_budget: BudgetRolloverCap | None = None
 
 

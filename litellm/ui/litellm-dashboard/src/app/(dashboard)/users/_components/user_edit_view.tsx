@@ -66,6 +66,7 @@ const userEditShape = (t: TFunction) => ({
   user_alias: z.string().nullish(),
   user_role: z.string().nullish(),
   models: z.array(z.string()),
+  soft_budget: z.union([z.string(), z.number()]).nullish(),
   budget_duration: z.string().nullish(),
   rollover_max_budget: z.union([z.string(), z.number()]).nullish(),
   metadata: z.string().nullish(),
@@ -98,6 +99,13 @@ const buildPermissionFieldValues = (objectPermission: ObjectPermission | null | 
   skills: objectPermission?.skills ?? [],
 });
 
+type StoredBudgets = { max_budget?: number | null; soft_budget?: number | null } | undefined;
+
+const budgetInputs = (userInfo: StoredBudgets) => ({
+  max_budget: userInfo?.max_budget ?? "",
+  soft_budget: userInfo?.soft_budget ?? "",
+});
+
 // antd only reported the fields that were actually mounted, so the identity and
 // MCP keys have to stay out of the store entirely when their controls are not
 // rendered, or the request grows keys the previous form never sent.
@@ -107,8 +115,6 @@ const toFormValues = (
   isBulkEdit: boolean,
   canEditPermissions: boolean,
 ): UserEditFormInput => {
-  const maxBudget = userData.user_info?.max_budget;
-  const isUnlimited = maxBudget === null || maxBudget === undefined;
   return {
     ...(isBulkEdit
       ? {}
@@ -121,7 +127,7 @@ const toFormValues = (
     user_alias: userData.user_info?.user_alias,
     user_role: userData.user_info?.user_role,
     models: userData.user_info?.models || [],
-    max_budget: isUnlimited ? "" : maxBudget,
+    ...budgetInputs(userData.user_info),
     budget_duration: userData.user_info?.budget_duration,
     rollover_max_budget: userData.user_info?.rollover_max_budget,
     metadata: userData.user_info?.metadata ? JSON.stringify(userData.user_info.metadata, null, 2) : undefined,
@@ -206,8 +212,15 @@ export function UserEditView({
     const modelBudgets = modelMaxBudgetUpdate(modelMaxBudget, userData.user_info?.model_max_budget);
     const tpmLimit = changedLimit(tpmLimitInput, userData.user_info?.tpm_limit);
     const rpmLimit = changedLimit(rpmLimitInput, userData.user_info?.rpm_limit);
+    const { soft_budget: softBudgetValue, ...formValuesWithoutSoftBudget } = formValues;
+    const softBudgetInput =
+      softBudgetValue === "" || softBudgetValue === undefined || softBudgetValue === null
+        ? null
+        : Number(softBudgetValue);
+    const softBudget = changedLimit(softBudgetInput, userData.user_info?.soft_budget);
     const payload = {
-      ...formValues,
+      ...formValuesWithoutSoftBudget,
+      ...(softBudget !== undefined && { soft_budget: softBudget }),
       ...("metadata" in values ? { metadata: metadata.value } : {}),
       ...(modelBudgets !== undefined && { model_max_budget: modelBudgets }),
       ...(tpmLimit !== undefined && { tpm_limit: tpmLimit }),
@@ -323,6 +336,25 @@ export function UserEditView({
                 onWheel={(event) => event.currentTarget.blur()}
                 placeholder={t("users.editView.fields.maxBudgetPlaceholder")}
                 disabled={unlimitedBudget}
+              />
+            )}
+          </FormField>
+
+          <FormField
+            control={form.control}
+            name="soft_budget"
+            label={labelWithHint(t("users.editView.fields.softBudget"), t("users.editView.fields.softBudgetHint"))}
+          >
+            {({ ref, value, onChange, ...control }) => (
+              <Input
+                {...control}
+                ref={ref}
+                type="number"
+                step={0.01}
+                value={value ?? ""}
+                onChange={(event) => onChange(event.target.value)}
+                onWheel={(event) => event.currentTarget.blur()}
+                placeholder={t("users.editView.fields.softBudgetPlaceholder")}
               />
             )}
           </FormField>

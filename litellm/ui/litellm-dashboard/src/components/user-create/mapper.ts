@@ -1,7 +1,8 @@
 import type { CreateUserFormValues } from "./schema";
 
 export const buildCreateUserPayload = (values: CreateUserFormValues, isPersonalKeyOpen: boolean) => {
-  const { supply_user_id, user_id, ...fields } = values;
+  const { supply_user_id, user_id, soft_budget, ...formFields } = values;
+  const fields = soft_budget?.trim() ? { ...formFields, soft_budget: Number(soft_budget) } : formFields;
   if (!isPersonalKeyOpen) {
     delete fields.models;
   }

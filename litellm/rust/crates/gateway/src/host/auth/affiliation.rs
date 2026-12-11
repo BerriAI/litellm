@@ -199,6 +199,7 @@ pub(super) fn user(user: &UserEntry) -> Result<User<UserRecord>, &'static str> {
         teams,
         user_role,
         max_budget,
+        soft_budget,
         rollover_max_budget,
         rollover_credit,
         budget_limits,
@@ -225,6 +226,7 @@ pub(super) fn user(user: &UserEntry) -> Result<User<UserRecord>, &'static str> {
     let deactivated = scim_deactivated(metadata.as_ref()).ok_or("metadata")?;
     let held = carried![
         object_permission_id,
+        soft_budget,
         budget_limits,
         budget_reset_at,
         model_max_budget,
@@ -658,6 +660,7 @@ mod tests {
         r#"{"budget_limits": [{"budget_duration": "30d", "max_budget": 5.0}]}"#,
         "budget_limits"
     )]
+    #[case::soft_budget(r#"{"soft_budget": 4.0}"#, "soft_budget")]
     #[case::budget_reset_at(r#"{"budget_reset_at": "2100-01-01T00:00:00"}"#, "budget_reset_at")]
     #[case::model_max_budget(r#"{"model_max_budget": {"claude": 1.0}}"#, "model_max_budget")]
     #[case::organization_memberships(

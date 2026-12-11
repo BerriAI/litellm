@@ -40,3 +40,21 @@ def test_team_budget_emails_name_the_team_spend_and_budget_at_every_stage(event:
     subject, html = render_budget_email(WebhookEvent(**team.model_dump(), event=event, event_message="Team Budget"))
     assert subject == "LiteLLM Team Budget for Team eng"
     assert all(detail in html for detail in ("<b> eng </b>", "budget of $1.0", "<b>$0.9</b>"))
+
+
+def test_user_budget_email_keeps_the_max_budget_body_and_escapes_the_user_id() -> None:
+    subject, html = render_budget_email(
+        WebhookEvent(
+            spend=100,
+            max_budget=100,
+            user_id='<a href="https://evil.example">click</a>',
+            event="budget_crossed",
+            event_group=Litellm_EntityType.USER,
+            event_message="Budget crossed",
+        )
+    )
+
+    assert subject == "LiteLLM: Budget crossed"
+    assert "monthly budget of $100" in html
+    assert "<a href" not in html
+    assert "&lt;a href=&quot;https://evil.example&quot;&gt;click&lt;/a&gt;" in html

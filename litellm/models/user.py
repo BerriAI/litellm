@@ -36,6 +36,7 @@ class LiteLLM_UserTable(LiteLLMPydanticObjectBase):
     teams: list[str] = []
     user_role: str | None = None
     max_budget: float | None = None
+    soft_budget: float | None = None
     rollover_max_budget: float | None = Field(default=None, exclude_if=_is_none)
     rollover_credit: float | None = Field(default=None, exclude_if=_is_none)
     budget_limits: tuple[BudgetLimitEntry, ...] | None = None

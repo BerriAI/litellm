@@ -1169,6 +1169,7 @@ export interface UserInfoV2Response {
   user_role: string | null;
   spend: number;
   max_budget: number | null;
+  soft_budget?: number | null;
   rollover_max_budget?: number | null;
   rollover_credit?: number | null;
   effective_max_budget?: number | null;

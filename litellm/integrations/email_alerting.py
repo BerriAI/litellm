@@ -2,6 +2,7 @@
 Functions for sending Email Alerts
 """
 
+import html
 import os
 from collections.abc import Awaitable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final
@@ -113,7 +114,7 @@ def render_budget_email(webhook_event: WebhookEvent) -> tuple[str, str]:
         f"""
             <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
-            <p> Hi {webhook_event.user_id}, <br/>
+            <p> Hi {html.escape(webhook_event.user_id or "")}, <br/>
 
             Your LLM API usage this month has reached your account's <b> monthly budget of ${max_budget} </b> <br /> <br />
 

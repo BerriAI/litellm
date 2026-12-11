@@ -283,6 +283,18 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
     </FormField>
   );
 
+  const softBudgetField = (
+    <FormField
+      control={form.control}
+      name="soft_budget"
+      label={labelWithHint(t("users.createUser.fields.softBudget"), t("users.createUser.fields.softBudgetHint"))}
+    >
+      {({ ref, value, ...control }) => (
+        <Input {...control} ref={ref} value={value ?? ""} type="number" min={0} step="any" />
+      )}
+    </FormField>
+  );
+
   const metadataField = (
     <FormField control={form.control} name="metadata" label={t("users.createUser.fields.metadata")}>
       {({ ref, value, ...control }) => (
@@ -417,6 +429,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
                   )}
                 </FormField>
 
+                {softBudgetField}
                 {metadataField}
                 {sendInviteEmailField}
 

@@ -21253,6 +21253,7 @@ export interface paths {
          *     - send_invite_email: Optional[bool] - Specify if an invite email should be sent.
          *     - user_role: Optional[str] - Specify a user role - "proxy_admin", "proxy_admin_viewer", "internal_user", "internal_user_viewer", "team", "customer". Info about each role here: `https://github.com/BerriAI/litellm/litellm/proxy/_types.py#L20`
          *     - max_budget: Optional[float] - Specify max budget for a given user.
+         *     - soft_budget: Optional[float] - Spend threshold that fires a budget alert for the user without blocking requests. Must be lower than max_budget when both are set. Like max_budget, it applies to team keys only when general_settings.apply_user_budget_to_team_keys is true.
          *     - rollover_max_budget: Optional[float] - Cap in USD for the base budget plus unused allowance carried forward. Requires a reset period and must exceed the base budget.
          *     - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d"), months ("1mo").
          *     - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models). Set to ['no-default-models'] to block all model access. Restricting user to only team-based model access.
@@ -21393,6 +21394,7 @@ export interface paths {
          *         - send_invite_email: Optional[bool] - Specify if an invite email should be sent.
          *         - user_role: Optional[str] - Specify a user role - "proxy_admin", "proxy_admin_viewer", "internal_user", "internal_user_viewer", "team", "customer". Info about each role here: `https://github.com/BerriAI/litellm/litellm/proxy/_types.py#L20`
          *         - max_budget: Optional[float] - Specify max budget for a given user.
+         *         - soft_budget: Optional[float] - Spend threshold that fires a budget alert for the user without blocking requests. Must be lower than max_budget when both are set. Like max_budget, it applies to team keys only when general_settings.apply_user_budget_to_team_keys is true.
          *         - rollover_max_budget: Optional[float] - Cap in USD for the base budget plus carried allowance. Requires a reset period and must exceed the base budget. Set to null to disable rollover.
          *         - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d"), months ("1mo").
          *         - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models)
@@ -32103,6 +32105,8 @@ export interface components {
             rpm_limit?: number | null;
             /** Send Invite Email */
             send_invite_email?: boolean | null;
+            /** Soft Budget */
+            soft_budget?: number | null;
             /**
              * Spend
              * @default 0
@@ -41240,6 +41244,8 @@ export interface components {
             rollover_max_budget?: number | null;
             /** Rpm Limit */
             rpm_limit?: number | null;
+            /** Soft Budget */
+            soft_budget?: number | null;
             /**
              * Spend
              * @default 0
@@ -41345,6 +41351,8 @@ export interface components {
             rollover_max_budget?: number | null;
             /** Rpm Limit */
             rpm_limit?: number | null;
+            /** Soft Budget */
+            soft_budget?: number | null;
             /**
              * Spend
              * @default 0
@@ -44943,6 +44951,8 @@ export interface components {
             rpm_limit?: number | null;
             /** Send Invite Email */
             send_invite_email?: boolean | null;
+            /** Soft Budget */
+            soft_budget?: number | null;
             /**
              * Spend
              * @default 0
@@ -45124,6 +45134,8 @@ export interface components {
             rpm_limit?: number | null;
             /** Rpm Limit Type */
             rpm_limit_type?: ("guaranteed_throughput" | "best_effort_throughput" | "dynamic") | null;
+            /** Soft Budget */
+            soft_budget?: number | null;
             /**
              * Spend
              * @default 0
@@ -56359,6 +56371,8 @@ export interface components {
             rollover_max_budget?: number | null;
             /** Rpm Limit */
             rpm_limit?: number | null;
+            /** Soft Budget */
+            soft_budget?: number | null;
             /** Spend */
             spend?: number | null;
             /** Tag Rpm Limit */
@@ -56467,6 +56481,8 @@ export interface components {
             rollover_max_budget?: number | null;
             /** Rpm Limit */
             rpm_limit?: number | null;
+            /** Soft Budget */
+            soft_budget?: number | null;
             /** Spend */
             spend?: number | null;
             /** Tag Rpm Limit */
@@ -57282,6 +57298,8 @@ export interface components {
             rollover_max_budget?: number | null;
             /** Rpm Limit */
             rpm_limit?: number | null;
+            /** Soft Budget */
+            soft_budget?: number | null;
             /**
              * Spend
              * @default 0

@@ -10,6 +10,7 @@ const createUserFields = {
   metadata: z.string().optional(),
   send_invite_email: z.boolean(),
   models: z.array(z.string()).optional(),
+  soft_budget: z.string().optional(),
 };
 
 const createUserObject = z.object(createUserFields);

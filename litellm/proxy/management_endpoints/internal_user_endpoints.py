@@ -15,6 +15,7 @@ These are members of a Team on LiteLLM
 import asyncio
 import contextlib
 import json
+import math
 import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -23,7 +24,7 @@ from typing import Final, Literal, Protocol, TypeVar, cast, overload
 
 import fastapi
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -310,8 +311,37 @@ def _update_internal_new_user_params(data_json: dict, data: NewUserRequest) -> d
         if litellm.internal_user_budget_duration is not None and data_json.get("budget_duration") is None:
             data_json["budget_duration"] = litellm.internal_user_budget_duration
 
+    final_budgets: Final = _UserBudgetRow.model_validate(data_json)
+    _validate_user_soft_budget(soft_budget=final_budgets.soft_budget, max_budget=final_budgets.max_budget)
     data_json.pop("teams", None)  # handled separately
     return data_json
+
+
+class _UserBudgetRow(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore", from_attributes=True)
+
+    max_budget: float | None = None
+    soft_budget: float | None = None
+
+
+def _validate_user_soft_budget(soft_budget: float | None, max_budget: float | None) -> None:
+    if soft_budget is None:
+        return
+    if not math.isfinite(soft_budget) or soft_budget < 0:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"soft_budget must be a non-negative finite number. Received: {soft_budget}"},
+        )
+    if max_budget is not None and soft_budget >= max_budget:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"soft_budget ({soft_budget}) must be strictly lower than max_budget ({max_budget})"},
+        )
+
+
+def _validate_updated_user_soft_budget(updates: _UserBudgetRow, stored: _UserBudgetRow) -> None:
+    budgets: Final = stored.model_copy(update=updates.model_dump(exclude_unset=True))
+    _validate_user_soft_budget(soft_budget=budgets.soft_budget, max_budget=budgets.max_budget)
 
 
 async def _check_duplicate_user_field(
@@ -593,6 +623,7 @@ async def new_user(
     - send_invite_email: Optional[bool] - Specify if an invite email should be sent.
     - user_role: Optional[str] - Specify a user role - "proxy_admin", "proxy_admin_viewer", "internal_user", "internal_user_viewer", "team", "customer". Info about each role here: `https://github.com/BerriAI/litellm/litellm/proxy/_types.py#L20`
     - max_budget: Optional[float] - Specify max budget for a given user.
+    - soft_budget: Optional[float] - Spend threshold that fires a budget alert for the user without blocking requests. Must be lower than max_budget when both are set. Like max_budget, it applies to team keys only when general_settings.apply_user_budget_to_team_keys is true.
     - rollover_max_budget: Optional[float] - Cap in USD for the base budget plus unused allowance carried forward. Requires a reset period and must exceed the base budget.
     - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d"), months ("1mo").
     - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models). Set to ['no-default-models'] to block all model access. Restricting user to only team-based model access.
@@ -1390,6 +1421,7 @@ async def user_info_v2(
                 "user_role": user_data.get("user_role"),
                 "spend": user_data.get("spend", 0.0),
                 "max_budget": user_data.get("max_budget"),
+                "soft_budget": user_data.get("soft_budget"),
                 "rollover_max_budget": rollover_user.rollover_max_budget if rollover_user is not None else None,
                 "rollover_credit": rollover_credit,
                 "effective_max_budget": rollover_user.effective_max_budget()
@@ -1571,6 +1603,7 @@ def _update_internal_user_params(
     for k, v in data_json.items():
         if k in (
             "max_budget",
+            "soft_budget",
             "budget_duration",
             "tpm_limit",
             "rpm_limit",
@@ -1612,6 +1645,7 @@ def _update_internal_user_params(
             if non_default_values["budget_duration"] is not None
             else None
         )
+    _validate_user_soft_budget(soft_budget=data.soft_budget, max_budget=None)
 
     return non_default_values
 
@@ -1845,6 +1879,11 @@ async def _update_single_user_helper(
     }
 
     _check_user_update_authz(user_request, user_api_key_dict, existing_user_row)
+    if "soft_budget" in non_default_values or "max_budget" in non_default_values:
+        _validate_updated_user_soft_budget(
+            _UserBudgetRow.model_validate(non_default_values),
+            _UserBudgetRow.model_validate(existing_user_row) if existing_user_row is not None else _UserBudgetRow(),
+        )
 
     if existing_user_row is not None:
         existing_user_row = LiteLLM_UserTable.model_validate(existing_user_row.model_dump(exclude_none=True))
@@ -2089,6 +2128,7 @@ async def user_update(
         - send_invite_email: Optional[bool] - Specify if an invite email should be sent.
         - user_role: Optional[str] - Specify a user role - "proxy_admin", "proxy_admin_viewer", "internal_user", "internal_user_viewer", "team", "customer". Info about each role here: `https://github.com/BerriAI/litellm/litellm/proxy/_types.py#L20`
         - max_budget: Optional[float] - Specify max budget for a given user.
+        - soft_budget: Optional[float] - Spend threshold that fires a budget alert for the user without blocking requests. Must be lower than max_budget when both are set. Like max_budget, it applies to team keys only when general_settings.apply_user_budget_to_team_keys is true.
         - rollover_max_budget: Optional[float] - Cap in USD for the base budget plus carried allowance. Requires a reset period and must exceed the base budget. Set to null to disable rollover.
         - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d"), months ("1mo").
         - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models)
@@ -2374,6 +2414,16 @@ async def bulk_user_update(
                                 "rollover_max_budget": stored_user.rollover_max_budget,
                                 "budget_duration": stored_user.budget_duration,
                             },
+                        )
+                if (shared_values.keys() | role_defaults.keys()) & {"soft_budget", "max_budget"}:
+                    for stored_user in locked_users:
+                        _validate_updated_user_soft_budget(
+                            _UserBudgetRow.model_validate(
+                                {**shared_values, **role_defaults}
+                                if stored_user.user_id in joins_internal_role
+                                else {**shared_values}
+                            ),
+                            _UserBudgetRow.model_validate(stored_user, from_attributes=True),
                         )
                 windows_by_user: Final[Mapping[str, str]] = (
                     _windows_by_user(locked_users, data.user_updates.budget_limits)
