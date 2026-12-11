@@ -84,7 +84,7 @@ from litellm.llms.anthropic.chat.transformation import (
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.llms.base_llm.base_utils import (
     ResponseFormatSchema,
-    as_answer_object,
+    answer_object_or_encoded_object,
     decoded_answer_object,
     response_format_answer_json,
     response_format_schema,
@@ -254,10 +254,21 @@ def _response_format_schema_as_sent(tools: Sequence[Mapping[str, object]] | None
 
 def _answer_written_as_json_tool_call(text: str) -> str | None:
     envelope: Final = decoded_answer_object(text) or {}
-    arguments: Final = envelope.get("arguments")
-    written: Final = envelope.get("parameters") if arguments is None else arguments
-    payload: Final = decoded_answer_object(written) if isinstance(written, str) else as_answer_object(written)
+    answers: Final = (answer_object_or_encoded_object(envelope.get(key)) for key in ("arguments", "parameters"))
+    payload: Final = next((answer for answer in answers if answer is not None), None)
     return None if payload is None else response_format_answer_json(payload)
+
+
+def _wraps_only_properties(json_object: Mapping[str, object]) -> bool:
+    return len(json_object) == 1 and "properties" in json_object
+
+
+def _answers_with_its_properties_field(schema: ResponseFormatSchema | None, wrapped: object) -> bool:
+    if schema is None or "properties" not in schema.declared_names or not schema.required_names <= {"properties"}:
+        return False
+    inner: Final = as_json_object(wrapped)
+    wraps_again: Final = inner is not None and _wraps_only_properties(inner)
+    return not wraps_again or "properties" in schema.properties_field_names
 
 
 CLAUDE_ON_BEDROCK_INVOKE_REMEDY: Final = " This model runs tool search on Bedrock through `bedrock/invoke/<model>`."
@@ -3622,8 +3633,8 @@ class AmazonConverseConfig(BaseConfig):
         Unwrap Bedrock's response_format JSON structure.
 
         If the JSON has a single "properties" key, extract its value unless that lone key already answers the
-        response schema (it declares a "properties" field and requires nothing else). Otherwise, return the original
-        string.
+        response schema (it declares a "properties" field, requires nothing else, and the value is not a second
+        "properties" wrapper the field does not declare). Otherwise, return the original string.
 
         Args:
             json_str: JSON string to unwrap
@@ -3632,21 +3643,17 @@ class AmazonConverseConfig(BaseConfig):
         Returns:
             Unwrapped JSON string or original if unwrapping not needed
         """
-        if (
-            response_format_schema is not None
-            and "properties" in response_format_schema.declared_names
-            and response_format_schema.required_names <= {"properties"}
-        ):
-            return json_str
         try:
-            response_data: Final = _JSON_VALUE.validate_python(json.loads(json_str))
+            json_object: Final = as_json_object(_JSON_VALUE.validate_python(json.loads(json_str)))
         except json.JSONDecodeError:
             return json_str
-        if isinstance(response_data, dict):
-            json_object: Final = _JSON_OBJECT.validate_python(response_data)
-            if "properties" in json_object and len(json_object) == 1:
-                return json.dumps(json_object["properties"])
-        return json_str
+        if (
+            json_object is None
+            or not _wraps_only_properties(json_object)
+            or _answers_with_its_properties_field(response_format_schema, json_object["properties"])
+        ):
+            return json_str
+        return json.dumps(json_object["properties"])
 
     @staticmethod
     def _filter_json_mode_tools(

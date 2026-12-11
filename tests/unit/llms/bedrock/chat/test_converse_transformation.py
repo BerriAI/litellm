@@ -954,6 +954,23 @@ _PROPERTIES_FIELD_SCHEMA: Final = {
     },
 }
 _PALETTE_ANSWER: Final = {"properties": {"color": "red"}}
+_NESTED_PROPERTIES_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "nested_palette",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "properties": {
+                    "type": "object",
+                    "properties": {"properties": {"type": "object", "properties": {"color": {"type": "string"}}}},
+                }
+            },
+            "required": ["properties"],
+        },
+    },
+}
+_NESTED_PALETTE_ANSWER: Final = {"properties": _PALETTE_ANSWER}
 _NAMED_PALETTE_SCHEMA: Final = {
     "type": "json_schema",
     "json_schema": {
@@ -1015,20 +1032,28 @@ def _llama_json_schema_reply(
 
 @pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
 @pytest.mark.parametrize(
-    ("answer_key", "answer"),
+    "written",
     [
-        ("parameters", {"answer": "120"}),
-        ("parameters", {"properties": {"answer": "120"}}),
-        ("parameters", json.dumps({"answer": "120"})),
-        ("arguments", {"answer": "120"}),
-        ("arguments", json.dumps({"answer": "120"})),
+        {"parameters": {"answer": "120"}},
+        {"parameters": {"properties": {"answer": "120"}}},
+        {"parameters": json.dumps({"answer": "120"})},
+        {"arguments": {"answer": "120"}},
+        {"arguments": json.dumps({"answer": "120"})},
+        {"arguments": "oops", "parameters": {"answer": "120"}},
     ],
-    ids=["plain", "properties_wrapped", "encoded_as_a_string", "under_arguments", "under_arguments_as_a_string"],
+    ids=[
+        "plain",
+        "properties_wrapped",
+        "encoded_as_a_string",
+        "under_arguments",
+        "under_arguments_as_a_string",
+        "parameters_beside_unusable_arguments",
+    ],
 )
 def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_comes_back_as_content(
-    stream: bool, answer_key: str, answer: Mapping[str, object] | str
+    stream: bool, written: Mapping[str, object]
 ) -> None:
-    reply_text: Final = json.dumps({"type": "function", "name": "json_tool_call", answer_key: answer})
+    reply_text: Final = json.dumps({"type": "function", "name": "json_tool_call", **written})
 
     response: Final = _llama_json_schema_reply(reply_text, stream)
 
@@ -1039,15 +1064,38 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize("written_as_text", [True, False], ids=["written_as_text", "tool_use_block"])
+@pytest.mark.parametrize(
+    ("response_format", "answer"),
+    [(_PROPERTIES_FIELD_SCHEMA, _PALETTE_ANSWER), (_NESTED_PROPERTIES_FIELD_SCHEMA, _NESTED_PALETTE_ANSWER)],
+    ids=["properties_field", "properties_field_holding_a_properties_field"],
+)
+def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_schema_declares(
+    stream: bool, written_as_text: bool, response_format: Mapping[str, object], answer: Mapping[str, object]
+) -> None:
+    reply: Final = (
+        json.dumps({"type": "function", "name": "json_tool_call", "parameters": answer})
+        if written_as_text
+        else _json_tool_use_reply(answer)
+    )
+
+    response: Final = _llama_json_schema_reply(reply, stream, response_format=response_format)
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert json.loads(choice.message.content) == answer
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
 @pytest.mark.parametrize(
     "reply",
     [
-        json.dumps({"type": "function", "name": "json_tool_call", "parameters": _PALETTE_ANSWER}),
-        _json_tool_use_reply(_PALETTE_ANSWER),
+        json.dumps({"type": "function", "name": "json_tool_call", "parameters": {"properties": _PALETTE_ANSWER}}),
+        _json_tool_use_reply({"properties": _PALETTE_ANSWER}),
     ],
     ids=["written_as_text", "tool_use_block"],
 )
-def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_schema_declares(
+def test_bedrock_converse_json_schema_unwraps_a_second_properties_wrapper_around_a_properties_field(
     stream: bool, reply: str | Mapping[str, object]
 ) -> None:
     response: Final = _llama_json_schema_reply(reply, stream, response_format=_PROPERTIES_FIELD_SCHEMA)

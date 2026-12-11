@@ -213,6 +213,7 @@ class ResponseFormatSchema:
     declared_names: frozenset[str]
     required_names: frozenset[str] = frozenset()
     allows_undeclared_keys: bool = False
+    properties_field_names: frozenset[str] = frozenset()
 
     @property
     def accepts_a_lone_undeclared_key(self) -> bool:
@@ -313,7 +314,14 @@ def response_format_schema(value: object) -> ResponseFormatSchema | None:
         declared_names=frozenset(properties) | required_names,
         required_names=required_names,
         allows_undeclared_keys=_allows_undeclared_keys(document),
+        properties_field_names=_properties_field_names(properties),
     )
+
+
+def _properties_field_names(properties: Mapping[str, JsonValue]) -> frozenset[str]:
+    field_schema: Final = as_json_object(properties.get("properties")) or {}
+    field_properties: Final = as_json_object(field_schema.get("properties", {})) or {}
+    return frozenset(field_properties) | _names(field_schema.get("required", ()))
 
 
 RESPONSE_FORMAT_ENVELOPE_NAME_KEYS: Final = frozenset({"name", "tool_name"})
@@ -325,7 +333,7 @@ class _EnvelopeLayer:
     names_the_tool: bool
 
 
-def _answer_object_or_encoded_object(value: AnswerValue) -> Mapping[str, AnswerValue] | None:
+def answer_object_or_encoded_object(value: AnswerValue) -> Mapping[str, AnswerValue] | None:
     return decoded_answer_object(value) if isinstance(value, str) else as_answer_object(value)
 
 
@@ -348,7 +356,7 @@ def _envelope_layer(
     if len(wrapper_keys) != 1 or wrapper_keys[0] in schema.declared_names:
         return None
     wrapped: Final = payload_object[wrapper_keys[0]]
-    inner: Final = _answer_object_or_encoded_object(wrapped) if name_keys else as_answer_object(wrapped)
+    inner: Final = answer_object_or_encoded_object(wrapped) if name_keys else as_answer_object(wrapped)
     return None if inner is None else _EnvelopeLayer(inner=inner, names_the_tool=bool(name_keys))
 
 
