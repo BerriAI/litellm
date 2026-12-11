@@ -30,7 +30,8 @@ if TYPE_CHECKING:
 
 
 _TRANSCRIPT_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
-_ENTRY_TEXT_KEYS: Final = (("segments", "text", "\n"), ("words", "word", " "))
+_LINE_SEPARATOR: Final = "\n"
+_ENTRY_TEXT_KEYS: Final = (("segments", "text", _LINE_SEPARATOR), ("words", "word", " "))
 _SENTENCE_ENDS: Final = ".,;:!?"
 
 
@@ -212,7 +213,7 @@ def _entry_line_spans(texts: tuple[str, ...], separator: str) -> tuple[tuple[int
 
 
 def _lines_kept(texts: tuple[str, ...], joined: str, separator: str) -> bool:
-    return joined.count(separator) == separator.join(texts).count(separator)
+    return separator == _LINE_SEPARATOR and joined.count(separator) == separator.join(texts).count(separator)
 
 
 def _regrouped_entry_texts(texts: tuple[str, ...], joined: str, separator: str) -> Iterator[str]:
@@ -245,7 +246,7 @@ def _entry_replacements(texts: tuple[str, ...], joined: str, separator: str, der
     replacements: Final = _regrouped_entry_texts(texts, joined, separator)
     if not derived and _lines_kept(texts, joined, separator):
         return replacements
-    punctuated: Final = any(text.rstrip().endswith(tuple(_SENTENCE_ENDS)) for text in texts)
+    punctuated: Final = not derived or any(text.rstrip().endswith(tuple(_SENTENCE_ENDS)) for text in texts)
     return (_tidied(text, replacement, punctuated) for text, replacement in zip(texts, replacements))
 
 
