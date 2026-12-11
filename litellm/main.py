@@ -9744,22 +9744,30 @@ def speech(
         custom_llm_provider=custom_llm_provider,
     )
     response: HttpxBinaryResponseContent | Coroutine[object, object, HttpxBinaryResponseContent] | None = None
-    if custom_llm_provider in ("edenai", "dashscope", "replicate") and text_to_speech_provider_config is not None:
+    if (
+        custom_llm_provider in ("edenai", "dashscope", "replicate", "xai")
+        and text_to_speech_provider_config is not None
+    ):
         litellm_params_dict["api_base"] = caller_api_base if custom_llm_provider == "dashscope" else api_base
-        response = base_llm_http_handler.text_to_speech_handler(
-            model=model,
-            input=input,
-            voice=voice if isinstance(voice, str) else None,
-            text_to_speech_provider_config=text_to_speech_provider_config,
-            text_to_speech_optional_params=optional_params,
-            custom_llm_provider=custom_llm_provider,
-            litellm_params=litellm_params_dict,
-            logging_obj=logging_obj,
-            timeout=http_timeout,
-            extra_headers=extra_headers,
-            client=client,
-            _is_async=aspeech or False,
-        )
+        try:
+            response = base_llm_http_handler.text_to_speech_handler(  # rebind-ok: set per provider branch  # pyright: ignore[reportUnknownMemberType]  # untyped shared TTS handler, as for every provider branch
+                model=model,
+                input=input,
+                voice=voice if isinstance(voice, str) else None,
+                text_to_speech_provider_config=text_to_speech_provider_config,
+                text_to_speech_optional_params=optional_params,
+                custom_llm_provider=custom_llm_provider,
+                litellm_params=litellm_params_dict,
+                logging_obj=logging_obj,
+                timeout=http_timeout,
+                extra_headers=extra_headers,
+                client=client,
+                _is_async=aspeech or False,
+            )
+        except BaseLLMException as exc:
+            if custom_llm_provider != "xai":
+                raise
+            raise exception_type(model=model, custom_llm_provider=custom_llm_provider, original_exception=exc)
     elif custom_llm_provider == "openai" or (
         custom_llm_provider in litellm.openai_compatible_providers
         and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS

@@ -12707,6 +12707,12 @@ class ProviderConfigManager:
             )
 
             return DashScopeTextToSpeechConfig()
+        elif litellm.LlmProviders.XAI == provider:
+            from litellm.llms.xai.text_to_speech.transformation import (
+                XAITextToSpeechConfig,
+            )
+
+            return XAITextToSpeechConfig()
         return None
 
     @staticmethod
