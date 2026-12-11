@@ -1,13 +1,13 @@
-"""Gateway-native MCP tools that publish, list, find and delete artifact pages. Offered unless ``artifacts_enabled``
+"""Gateway-native MCP tools that publish, list, find, share and delete artifact pages. Offered unless ``artifacts_enabled``
 is false (or no database is connected), and always acting as the authenticated caller."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Final, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Final, TypeAlias
 from urllib.parse import quote
 
 from mcp.types import CallToolResult, TextContent, Tool
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from litellm.proxy._types import SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
@@ -33,8 +33,15 @@ PUBLISH_ARTIFACT_TOOL_NAME: Final = "litellm_publish_artifact"
 LIST_ARTIFACTS_TOOL_NAME: Final = "litellm_list_artifacts"
 DELETE_ARTIFACT_TOOL_NAME: Final = "litellm_delete_artifact"
 FIND_ARTIFACTS_TOOL_NAME: Final = "litellm_find_artifacts"
+SHARE_ARTIFACT_TOOL_NAME: Final = "litellm_share_artifact"
 ARTIFACT_TOOL_NAMES: Final = frozenset(
-    {PUBLISH_ARTIFACT_TOOL_NAME, LIST_ARTIFACTS_TOOL_NAME, DELETE_ARTIFACT_TOOL_NAME, FIND_ARTIFACTS_TOOL_NAME}
+    {
+        PUBLISH_ARTIFACT_TOOL_NAME,
+        LIST_ARTIFACTS_TOOL_NAME,
+        DELETE_ARTIFACT_TOOL_NAME,
+        FIND_ARTIFACTS_TOOL_NAME,
+        SHARE_ARTIFACT_TOOL_NAME,
+    }
 )
 
 ARTIFACT_SERVER_NAME: Final = "litellm_artifacts"
@@ -65,6 +72,35 @@ _FIND_DESCRIPTION: Final = (
     "litellm_list_artifacts for those."
 )
 
+_VISIBILITY_SCHEMA: Final = {
+    "type": "string",
+    "enum": [visibility.value for visibility in ArtifactVisibility],
+    "description": "private: only you and the people invited. team: the team of the key the page was published "
+    "with. org: signed-in members of the page's organization who have the link. everyone: every signed-in user "
+    "of this gateway. public: anyone with the link, when the gateway admin allows public links. An admin can "
+    "limit which of these a page may use.",
+}
+
+_SHARE_DESCRIPTION: Final = (
+    "Change who can open an artifact page you published, without sending the page again. The link stays the "
+    "same. Use this when the user asks to share a page with their team, with everyone, or with particular "
+    "people, or to stop sharing it. add_users and remove_users change the invited people one at a time and "
+    "leave everyone else as they are. Name each person by their exact email address or user ID. When you only "
+    "have a name, pass it: nothing is changed, and you get back the people it could be. Ask the user which "
+    "person they mean before calling again with that person's email address or user ID, and never pick one "
+    "yourself."
+)
+
+
+def _people_schema(description: str) -> Mapping[str, object]:
+    return {
+        "type": "array",
+        "items": {"type": "string"},
+        "maxItems": service.MAX_SHARE_CHANGES,
+        "description": description,
+    }
+
+
 _ARTIFACT_TOOLS: Final = (
     Tool(
         name=PUBLISH_ARTIFACT_TOOL_NAME,
@@ -76,19 +112,12 @@ _ARTIFACT_TOOLS: Final = (
                 "html": {"type": "string", "description": "The complete HTML document."},
                 "title": {"type": "string", "description": "Short, specific title."},
                 "artifact_id": {"type": "string", "description": "Update this existing artifact in place."},
-                "visibility": {
-                    "type": "string",
-                    "enum": [visibility.value for visibility in ArtifactVisibility],
-                    "description": "private: only you and the people in share_with. team: the team of the key in "
-                    "use. org: signed-in members of the page's organization who have the link. everyone: every "
-                    "signed-in user of this gateway. public: anyone with the link, when the gateway admin allows "
-                    "public links. An admin can limit which of these a page may use.",
-                },
+                "visibility": _VISIBILITY_SCHEMA,
                 "share_with": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Gateway user IDs of the people who may view the page. Replaces the current "
-                    "list. To pick people by name or email, use Share on the dashboard's Artifacts tab.",
+                    "list. To add or remove people by email address, call litellm_share_artifact.",
                 },
             },
             "required": [_TARGET, "html", "title"],
@@ -143,6 +172,23 @@ _ARTIFACT_TOOLS: Final = (
             "required": [_TARGET],
         },
     ),
+    Tool(
+        name=SHARE_ARTIFACT_TOOL_NAME,
+        description=_SHARE_DESCRIPTION,
+        input_schema={
+            "type": "object",
+            "properties": {
+                _TARGET: _TARGET_SCHEMA,
+                "artifact_id": {"type": "string", "description": "The page to change, from when it was published."},
+                "visibility": _VISIBILITY_SCHEMA,
+                "add_users": _people_schema("People to invite, each by exact email address or user ID."),
+                "remove_users": _people_schema(
+                    "Invited people who should no longer open the page, each by exact email address or user ID."
+                ),
+            },
+            "required": [_TARGET, "artifact_id"],
+        },
+    ),
 )
 
 
@@ -166,7 +212,25 @@ class _FindArguments(BaseModel):
     offset: int = Field(default=0, ge=0)
 
 
-_ToolCall: TypeAlias = PublishRequest | _ListArguments | _DeleteArguments | _FindArguments
+_PersonName: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
+
+
+class _ShareArguments(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    artifact_id: str
+    visibility: ArtifactVisibility | None = None
+    add_users: tuple[_PersonName, ...] = Field(default=(), max_length=service.MAX_SHARE_CHANGES)
+    remove_users: tuple[_PersonName, ...] = Field(default=(), max_length=service.MAX_SHARE_CHANGES)
+
+    @model_validator(mode="after")
+    def _changes_something(self) -> "_ShareArguments":
+        if self.visibility is None and not self.add_users and not self.remove_users:
+            raise ValueError("pass visibility, add_users or remove_users")
+        return self
+
+
+_ToolCall: TypeAlias = PublishRequest | _ListArguments | _DeleteArguments | _FindArguments | _ShareArguments
 
 
 class _ListedArtifact(Artifact):
@@ -357,6 +421,8 @@ def _parsed(name: str, arguments: Mapping[str, object]) -> _ToolCall:
         return _ListArguments.model_validate(arguments)
     if name == FIND_ARTIFACTS_TOOL_NAME:
         return _FindArguments.model_validate(arguments)
+    if name == SHARE_ARTIFACT_TOOL_NAME:
+        return _ShareArguments.model_validate(arguments)
     return _DeleteArguments.model_validate(arguments)
 
 
@@ -434,6 +500,24 @@ async def _run(
                     ).model_dump_json()
                 )
             )
+        case _ShareArguments():
+            sharing: Final = await service.prepare_sharing(
+                prisma_client,
+                settings,
+                viewer,
+                call.artifact_id,
+                visibility=call.visibility,
+                add=call.add_users,
+                remove=call.remove_users,
+            )
+            if isinstance(sharing, Refused):
+                return GatewayNativeToolRun(_result(sharing.reason, is_error=True))
+
+            async def share() -> CallToolResult | None:
+                shared: Final = await sharing.save()
+                return _result(shared.reason, is_error=True) if isinstance(shared, Refused) else None
+
+            return GatewayNativeToolRun(_result(_listed(sharing.artifact).model_dump_json()), share)
 
 
 async def _caller_may_use_artifact_tool(

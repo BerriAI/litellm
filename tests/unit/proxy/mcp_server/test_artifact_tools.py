@@ -65,6 +65,7 @@ async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(pr
         "litellm_list_artifacts",
         "litellm_delete_artifact",
         "litellm_find_artifacts",
+        "litellm_share_artifact",
     ]
 
     monkeypatch.setattr(
@@ -120,7 +121,7 @@ async def test_a_request_pinned_to_servers_or_a_toolset_gets_no_artifact_tools_a
     assert await artifact_tool_definitions(pinned_to_a_toolset) == ()
     assert (await _call_gateway_tool("litellm_publish_artifact", publish, pinned_to_a_toolset)).is_error
     assert prisma.db.litellm_artifacttable.rows == {}
-    assert len(await artifact_tool_definitions(OWNER_KEY, ())) == 4
+    assert len(await artifact_tool_definitions(OWNER_KEY, ())) == 5
 
 
 @pytest.mark.asyncio
@@ -324,6 +325,7 @@ async def test_a_during_mcp_call_guardrail_that_blocks_stops_the_page_before_it_
         ("litellm_list_artifacts", {}, "async_success"),
         ("litellm_find_artifacts", {}, "async_success"),
         ("litellm_delete_artifact", {"artifact_id": "does-not-exist"}, "async_failure"),
+        ("litellm_share_artifact", {"artifact_id": "does-not-exist", "visibility": "team"}, "async_failure"),
     ],
 )
 async def test_a_tool_call_closes_the_log_entry_its_pre_call_hook_was_given(
@@ -435,6 +437,7 @@ async def test_a_call_that_cannot_succeed_is_refused_before_any_guardrail_is_giv
         "litellm_list_artifacts",
         "litellm_delete_artifact",
         "litellm_find_artifacts",
+        "litellm_share_artifact",
         "some_upstream_tool",
     ],
 )
@@ -636,6 +639,169 @@ async def test_find_refuses_arguments_it_does_not_take(prisma, arguments, refuse
     assert _text(result).startswith(f"Invalid arguments for litellm_find_artifacts: {refused_field}: ")
 
 
+async def _share(key: UserAPIKeyAuth, artifact_id: str, **change: object) -> CallToolResult:
+    return await _call_gateway_tool("litellm_share_artifact", {"artifact_id": artifact_id, **change}, key)
+
+
+def _invited(prisma: SimpleNamespace, artifact_id: str) -> list[str]:
+    return sorted(share.user_id for share in prisma.db.litellm_artifacttable.rows[artifact_id].shares)
+
+
+@pytest.mark.asyncio
+async def test_share_adds_a_person_by_email_and_keeps_the_page_its_link_and_the_people_already_invited(prisma):
+    published = await _publish(share_with=["guest"])
+
+    result = await _share(OWNER_KEY, published["artifact_id"], add_users=["  MATE@example.com "])
+
+    assert result.is_error is False, _text(result)
+    shared = json.loads(_text(result))
+    assert shared == {
+        **published,
+        "shared_with": [
+            {"user_id": "guest", "user_email": "Guest@Example.com"},
+            {"user_id": "mate", "user_email": "mate@example.com"},
+        ],
+        "updated_at": shared["updated_at"],
+    }
+    assert shared["updated_at"] > published["updated_at"]
+    assert (_invited(prisma, published["artifact_id"]), stored_pages(prisma)) == (["guest", "mate"], ["<p>v1</p>"])
+
+
+@pytest.mark.asyncio
+async def test_share_changes_the_audience_and_removes_a_person_in_one_call(prisma):
+    published = await _publish(share_with=["guest", "mate"])
+
+    result = await _share(OWNER_KEY, published["artifact_id"], visibility="team", remove_users=["guest"])
+
+    shared = json.loads(_text(result))
+    assert (shared["visibility"], [person["user_id"] for person in shared["shared_with"]], shared["url"]) == (
+        "team",
+        ["mate"],
+        published["url"],
+    )
+    row = prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
+    assert (row.visibility, _invited(prisma, published["artifact_id"])) == ("team", ["mate"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [GUEST_KEY, OTHER_KEY, ADMIN_KEY], ids=["invited", "a stranger", "a proxy admin's key"])
+async def test_only_the_owners_own_key_can_share_and_everyone_else_is_told_the_page_does_not_exist(prisma, key):
+    published = await _publish(share_with=["guest"], visibility="everyone")
+
+    result = await _share(key, published["artifact_id"], add_users=["mate"], visibility="private")
+
+    assert (result.is_error, _text(result)) == (True, "Artifact not found")
+    row = prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
+    assert (row.visibility, _invited(prisma, published["artifact_id"])) == ("everyone", ["guest"])
+
+
+@pytest.mark.asyncio
+async def test_share_with_a_name_that_could_be_several_people_changes_nothing_and_lists_them(prisma):
+    published = await _publish(share_with=["guest"])
+
+    result = await _share(OWNER_KEY, published["artifact_id"], add_users=["@example.com"], visibility="team")
+
+    assert (result.is_error, _text(result)) == (
+        True,
+        "Nothing was changed. '@example.com' is not an exact email address or user ID. It could be "
+        "Guest@Example.com (user ID guest), mate@example.com (user ID mate), out@example.com (user ID out). "
+        "Ask the user which person they mean, then call again with that person's exact email address or user ID.",
+    )
+    row = prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
+    assert (row.visibility, _invited(prisma, published["artifact_id"])) == ("private", ["guest"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "refused_field"),
+    [
+        ({}, ""),
+        ({"add_users": []}, ""),
+        ({"add_users": [""]}, "add_users.0"),
+        ({"add_users": ["x"] * 11}, "add_users"),
+        ({"remove_users": ["x"] * 11}, "remove_users"),
+        ({"visibility": "nobody"}, "visibility"),
+        ({"share_with": ["mate"]}, "share_with"),
+        ({"html": "<p>x</p>", "visibility": "team"}, "html"),
+    ],
+)
+async def test_share_refuses_a_call_that_changes_nothing_or_asks_for_what_it_does_not_take(
+    prisma, change, refused_field
+):
+    published = await _publish(share_with=["guest"])
+
+    result = await _share(OWNER_KEY, published["artifact_id"], **change)
+
+    assert result.is_error is True
+    assert _text(result).startswith(f"Invalid arguments for litellm_share_artifact: {refused_field}: ")
+    row = prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
+    assert (row.visibility, _invited(prisma, published["artifact_id"]), stored_pages(prisma)) == (
+        "private",
+        ["guest"],
+        ["<p>v1</p>"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_post_mcp_call_guardrail_that_blocks_a_share_leaves_the_sharing_as_it_was(prisma, monkeypatch):
+    published = await _publish(share_with=["guest"])
+
+    async def blocking_hook(response, request_data, user_api_key_dict):
+        raise HTTPException(status_code=400, detail="blocked by guardrail")
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", blocking_hook)
+
+    with pytest.raises(HTTPException, match="blocked by guardrail"):
+        await _share(OWNER_KEY, published["artifact_id"], add_users=["mate"], visibility="everyone")
+
+    row = prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
+    assert (row.visibility, _invited(prisma, published["artifact_id"])) == ("private", ["guest"])
+
+
+@pytest.mark.asyncio
+async def test_share_with_a_first_name_alone_shares_with_nobody_even_when_it_could_only_be_one_person(prisma):
+    published = await _publish()
+
+    guessed = await _share(OWNER_KEY, published["artifact_id"], add_users=["gue"])
+    confirmed = await _share(OWNER_KEY, published["artifact_id"], add_users=["guest@example.com"])
+
+    assert (guessed.is_error, _text(guessed)) == (
+        True,
+        "Nothing was changed. 'gue' is not an exact email address or user ID. It could be Guest@Example.com "
+        "(user ID guest). Ask the user which person they mean, then call again with that person's exact email "
+        "address or user ID.",
+    )
+    assert (confirmed.is_error, _invited(prisma, published["artifact_id"])) == (False, ["guest"])
+
+
+@pytest.mark.asyncio
+async def test_a_share_that_is_refused_when_it_is_saved_is_reported_as_an_error(prisma):
+    published = await _publish()
+
+    async def the_page_is_deleted_first() -> None:
+        del prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
+
+    prisma.db.litellm_artifacttable.before_write = the_page_is_deleted_first
+    result = await _share(OWNER_KEY, published["artifact_id"], add_users=["mate"])
+
+    assert (result.is_error, _text(result)) == (True, "Artifact not found")
+
+
+@pytest.mark.asyncio
+async def test_a_pre_mcp_call_guardrail_that_rewrites_a_share_decides_who_is_invited(prisma, monkeypatch):
+    published = await _publish()
+
+    async def rewriting_hook(user_api_key_dict, data, call_type):
+        return {**data, "modified_arguments": {**data["mcp_arguments"], "add_users": ["guest"]}}
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", rewriting_hook)
+
+    result = await _share(OWNER_KEY, published["artifact_id"], add_users=["mate"])
+
+    assert result.is_error is False, _text(result)
+    assert _invited(prisma, published["artifact_id"]) == ["guest"]
+
+
 @pytest.mark.asyncio
 async def test_a_proxy_admins_key_acts_on_its_own_artifacts_only(prisma):
     """An agent holding an admin's key must not pull every user's titles into its context or delete their
@@ -768,6 +934,7 @@ async def test_builtin_artifacts_server_allows_scoped_artifacts_only_access(pris
         "litellm_list_artifacts",
         "litellm_delete_artifact",
         "litellm_find_artifacts",
+        "litellm_share_artifact",
     ]
     assert await artifact_tool_definitions(OWNER_KEY, scoped_to=["github"]) == ()
 
@@ -775,7 +942,7 @@ async def test_builtin_artifacts_server_allows_scoped_artifacts_only_access(pris
         user_id="owner",
         mcp_session_resource_server_ids=(ARTIFACTS_MCP_ID,),
     )
-    assert len(await artifact_tool_definitions(session_scoped_to_artifacts)) == 4
+    assert len(await artifact_tool_definitions(session_scoped_to_artifacts)) == 5
 
 
 @pytest.mark.asyncio
@@ -792,6 +959,7 @@ async def test_builtin_artifacts_server_in_process_listing_and_health(prisma):
         "litellm_list_artifacts",
         "litellm_delete_artifact",
         "litellm_find_artifacts",
+        "litellm_share_artifact",
     ]
 
     no_user_page = await global_mcp_server_manager.get_tools_page(
@@ -1008,7 +1176,7 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
 
     caller = UserAPIKeyAuth(user_id="owner", api_key="k-owner")
     page = await global_mcp_server_manager.get_tools_page(server, user_api_key_auth=caller)
-    assert len(page.tools) == 4
+    assert len(page.tools) == 5
     resolved = global_mcp_server_manager.get_mcp_server_from_tool_name(
         f"{ARTIFACTS_MCP_NAME}-{LIST_ARTIFACTS_TOOL_NAME}"
     )
