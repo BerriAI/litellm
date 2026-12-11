@@ -13708,6 +13708,18 @@ def test_update_metadata_with_tags_in_header_with_tags(mock_request):
     assert result == {"existing": "value", "tags": ["tag1", "tag2", "tag3"]}
 
 
+def test_pass_through_metadata_drops_reserved_tags_and_keeps_the_verified_ai_tool_tags(mock_request):
+    request = mock_request(headers={"x-litellm-tags": "LITELLM_AI_TOOL:cursor:team:other, mine"})
+    request.state.litellm_ai_tool_budget_tags = ("LITELLM_AI_TOOL:claude-code:team:platform",)
+
+    result = _update_metadata_with_tags_in_header(
+        request=request,
+        metadata={"tags": ["LITELLM_AI_TOOL:claude-code:team:other", "LITELLM_REGION_EU"]},
+    )
+
+    assert result == {"tags": ["LITELLM_REGION_EU", "mine", "LITELLM_AI_TOOL:claude-code:team:platform"]}
+
+
 def test_get_response_headers_filters_excluded_custom_headers():
     """
     Regression test:

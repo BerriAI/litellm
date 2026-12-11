@@ -14015,3 +14015,18 @@ def test_a_reserved_tag_on_a_key_never_reaches_the_tag_budget_gate() -> None:
     )
 
     assert request_data["metadata"] == {"tags": ["mine", "LITELLM_REGION_EU", "env:prod"]}
+
+
+def test_inherited_tags_never_include_a_reserved_tag_stored_on_a_key_team_or_project() -> None:
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    inherited: Final = LiteLLMProxyRequestSetup.get_inherited_tags(
+        UserAPIKeyAuth(
+            api_key="hashed",
+            metadata={"tags": ["LITELLM_AI_TOOL:cursor:team:other", "key-tag"]},
+            team_metadata={"tags": ["LITELLM_AI_TOOL:codex:team:other", "LITELLM_REGION_EU"]},
+            project_metadata={"tags": ["LITELLM_AI_TOOL:claude-code:team:other", "project-tag"]},
+        )
+    )
+
+    assert inherited == ("key-tag", "LITELLM_REGION_EU", "project-tag")
