@@ -6,10 +6,11 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias, get_args
 from urllib.parse import quote
 
+from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent, Tool
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
-from litellm.proxy._types import SpecialMCPServerNames, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.service import (
     Artifact,
@@ -462,6 +463,21 @@ def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
+def _can_suggest_recipients(key: UserAPIKeyAuth) -> bool:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    route: Final = "/user/filter/ui"
+    if not RouteChecks.is_allowed_on_proxy(route):
+        return False
+    try:
+        RouteChecks.should_call_route(route, key)
+        if key.user_role != LitellmUserRoles.PROXY_ADMIN:
+            RouteChecks.custom_admin_only_route_check(route)
+    except HTTPException:
+        return False
+    return True
+
+
 async def _run(
     call: _ToolCall, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, key: UserAPIKeyAuth
 ) -> "GatewayNativeToolRun":
@@ -531,15 +547,13 @@ async def _run(
                 )
             )
         case _ShareArguments():
-            from litellm.proxy.auth.route_checks import RouteChecks
-
             sharing: Final = await service.prepare_sharing(
                 prisma_client,
                 settings,
                 viewer,
                 call.artifact_id,
                 visibility=call.visibility,
-                suggest_recipients=RouteChecks.key_allowed_routes_grant("/user/filter/ui", key),
+                suggest_recipients=_can_suggest_recipients(key),
                 add=call.add_users,
                 remove=call.remove_users,
             )

@@ -823,10 +823,25 @@ async def test_only_the_owners_own_key_can_share_and_everyone_else_is_told_the_p
 
 
 @pytest.mark.asyncio
-async def test_share_with_a_name_that_could_be_several_people_changes_nothing_and_lists_them(prisma):
-    published = await _publish(share_with=["guest"])
+@pytest.mark.parametrize(
+    ("key", "settings"),
+    [
+        (OWNER_KEY, {}),
+        (
+            OWNER_KEY.model_copy(update={"user_role": LitellmUserRoles.PROXY_ADMIN}),
+            {"admin_only_routes": ["/user/filter/ui"]},
+        ),
+    ],
+    ids=["default", "admin-with-directory-access"],
+)
+async def test_share_with_a_name_that_could_be_several_people_changes_nothing_and_lists_them(
+    prisma, monkeypatch, key, settings
+):
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    published = await _publish(key, share_with=["guest"])
 
-    result = await _share(OWNER_KEY, published["artifact_id"], add_users=["@example.com"], visibility="team")
+    result = await _share(key, published["artifact_id"], add_users=["@example.com"], visibility="team")
 
     assert (result.is_error, _text(result)) == (
         True,
@@ -839,8 +854,20 @@ async def test_share_with_a_name_that_could_be_several_people_changes_nothing_an
 
 
 @pytest.mark.asyncio
-async def test_sharing_with_a_directory_restricted_key_requires_a_unique_exact_recipient(prisma):
-    key = UserAPIKeyAuth(user_id="owner", allowed_routes=["llm_api_routes"])
+@pytest.mark.parametrize(
+    ("key", "settings"),
+    [
+        (UserAPIKeyAuth(user_id="owner", allowed_routes=["llm_api_routes"]), {}),
+        (OWNER_KEY, {"allowed_routes": ["/mcp"]}),
+        (OWNER_KEY, {"admin_only_routes": ["/user/filter/ui"]}),
+    ],
+    ids=["key", "proxy", "admin-only"],
+)
+async def test_sharing_with_a_directory_restriction_requires_a_unique_exact_recipient(
+    prisma, monkeypatch, key, settings
+):
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
     published = await _publish(key)
     artifact_id = published["artifact_id"]
     prisma.users["other-mate"] = {"user_email": "mate@example.com"}
