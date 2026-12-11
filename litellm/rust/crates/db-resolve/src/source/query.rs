@@ -24,7 +24,6 @@ pub(crate) enum Key {
     Schema,
     Sslmode,
     Sslaccept,
-    LibpqSslmode,
     Sslcert,
     Sslrootcert,
     Sslkey,
@@ -86,7 +85,7 @@ impl Key {
             | Self::Sslpassword
             | Self::Gssencmode
             | Self::ChannelBinding => Class::Tls(TlsDialect::Libpq),
-            Self::Sslaccept | Self::LibpqSslmode | Self::Sslidentity => {
+            Self::Sslaccept | Self::Sslidentity => {
                 Class::Tls(TlsDialect::Quaint)
             }
             Self::Schema
@@ -193,10 +192,16 @@ impl Query {
     }
 
     pub(crate) fn ssl_mode(&self) -> SslModeText {
-        let text = self.get(Key::LibpqSslmode).or(self.get(Key::Sslmode));
+        let text = self.get(Key::Sslmode);
         text.map_or(SslModeText::Prefer, |text| {
             text.parse().unwrap_or(SslModeText::Unknown)
         })
+    }
+}
+
+impl FromIterator<(String, String)> for Query {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(pairs: I) -> Self {
+        Self(pairs.into_iter().collect())
     }
 }
 
@@ -240,10 +245,6 @@ mod tests {
     #[case::a_libpq_mode("?sslmode=verify-ca", SslModeText::VerifyCa)]
     #[case::a_mode_no_dialect_knows("?sslmode=allow", SslModeText::Unknown)]
     #[case::a_mode_in_another_case("?sslmode=REQUIRE", SslModeText::Unknown)]
-    #[case::the_marker_wins_over_the_mode(
-        "?sslmode=require&libpq_sslmode=verify-ca",
-        SslModeText::VerifyCa
-    )]
     fn the_ssl_mode_is_read_from_its_text(#[case] text: &str, #[case] mode: SslModeText) {
         assert_eq!(query(text).ssl_mode(), mode);
     }

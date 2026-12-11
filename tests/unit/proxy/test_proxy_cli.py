@@ -44,7 +44,7 @@ from litellm.proxy import proxy_cli
 from litellm.proxy.control_plane.main import serve as serve_control_plane
 from litellm.proxy.control_plane.settings import ControlPlaneSettings
 from litellm.proxy.db.connection_budget import RUST_READER_CONNECTIONS_ENV_VAR, RUST_WRITER_CONNECTIONS_ENV_VAR
-from litellm.proxy.db.db_url_settings import PRISMA_APPLICATION_NAME, SessionTimeouts, translate_libpq_ssl_params
+from litellm.proxy.db.db_url_settings import PRISMA_APPLICATION_NAME, SessionTimeouts, with_pool_settings
 from litellm.proxy.proxy_cli import CliDependencies, ProxyInitializationHelpers, run_server
 from litellm.proxy.rust_forward.mode import Supervised, supervised_environment
 from litellm.proxy.rust_forward.server import Listener, Server
@@ -59,7 +59,7 @@ def _prisma_url_params() -> dict[str, str]:
 
 def _options_after(existing: str, timeouts: SessionTimeouts) -> str:
     query: Final = f"?{urlparse.urlencode({'options': existing})}" if existing else ""
-    rendered: Final = translate_libpq_ssl_params(
+    rendered: Final = with_pool_settings(
         f"postgresql://u@db.example.com:5432/litellm{query}", "DATABASE_URL", session_timeouts=timeouts
     )
     return dict(urlparse.parse_qsl(urlparse.urlsplit(rendered).query)).get("options", "")
@@ -4423,9 +4423,9 @@ class TestTokenAuthCliFlags:
         assert toggle is None
 
 
-class TestLibpqSslParamTranslation:
-    """Prisma ignores ``sslrootcert`` and treats ``sslmode=verify-full`` as
-    ``prefer``, so the URL handed to it must carry Prisma's own strict dialect."""
+class TestLibpqSpelledUrlsStayAsWritten:
+    """The native pool reads these variables in the operator's spelling. Prisma gets
+    its own respelled copy where a URL is handed to it, never through the environment."""
 
     @staticmethod
     def _config(tmp_path, general_settings):
@@ -4433,7 +4433,7 @@ class TestLibpqSslParamTranslation:
         config_path.write_text(yaml.dump({"model_list": [], "general_settings": general_settings}))
         return str(config_path)
 
-    def test_libpq_url_is_translated_on_every_prisma_url(self, tmp_path):
+    def test_a_libpq_spelled_url_keeps_its_tls_params_on_every_database_url(self, tmp_path):
         libpq = "?sslmode=verify-full&sslrootcert=/certs/rds-bundle.pem"
         captured = _run_server_and_capture_urls(
             self._config(tmp_path, {}),
@@ -4444,12 +4444,14 @@ class TestLibpqSslParamTranslation:
 
         for env_var in ("DATABASE_URL", "DIRECT_URL", "DATABASE_URL_READ_REPLICA"):
             query = urlparse.parse_qs(urlparse.urlparse(captured[env_var]).query)
-            assert "sslrootcert" not in query, env_var
-            assert query["sslmode"] == ["require"], env_var
-            assert query["sslcert"] == ["/certs/rds-bundle.pem"], env_var
-            assert query["sslaccept"] == ["strict"], env_var
+            assert {key: query.get(key) for key in ("sslmode", "sslrootcert", "sslcert", "sslaccept")} == {
+                "sslmode": ["verify-full"],
+                "sslrootcert": ["/certs/rds-bundle.pem"],
+                "sslcert": None,
+                "sslaccept": None,
+            }, env_var
 
-    def test_libpq_params_from_extra_connection_params_are_translated(self, tmp_path):
+    def test_libpq_params_from_extra_connection_params_stay_as_written(self, tmp_path):
         captured = _run_server_and_capture_urls(
             self._config(
                 tmp_path,
@@ -4463,10 +4465,12 @@ class TestLibpqSslParamTranslation:
         )
 
         query = urlparse.parse_qs(urlparse.urlparse(captured["DATABASE_URL"]).query)
-        assert "sslrootcert" not in query
-        assert query["sslmode"] == ["require"]
-        assert query["sslcert"] == ["/certs/rds-bundle.pem"]
-        assert query["sslaccept"] == ["strict"]
+        assert {key: query.get(key) for key in ("sslmode", "sslrootcert", "sslcert", "sslaccept")} == {
+            "sslmode": ["verify-full"],
+            "sslrootcert": ["/certs/rds-bundle.pem"],
+            "sslcert": None,
+            "sslaccept": None,
+        }
 
 
 @pytest.mark.xdist_group("proxy_cli")

@@ -65,6 +65,7 @@ from litellm.proxy.db.token_auth import (
     token_auth_flag_enabled,
 )
 from litellm.rust_bridge._rust import quaint_url
+from litellm.rust_bridge._rust import with_pool_settings as rust_with_pool_settings
 
 IamTokenAuthFlag = Annotated[bool, BeforeValidator(partial(token_auth_flag_enabled, env_var=IAM_TOKEN_DB_AUTH_ENV_VAR))]
 AzureTokenAuthFlag = Annotated[
@@ -138,7 +139,7 @@ def add_missing_query_params(url: str, params: Mapping[str, str | int | float]) 
     return urllib.parse.urlunsplit(parsed._replace(query=query))
 
 
-PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset({"sslmode", "sslcert", "sslaccept"})
+TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset({"sslmode", "sslrootcert", "sslcert", "sslaccept"})
 PEM_CERT_HEADER: Final = b"-----BEGIN CERTIFICATE-----"
 PG_SSL_REQUEST: Final = struct.pack("!ii", 8, 80877103)
 TLS_PROBE_TIMEOUT_SECONDS: Final = 10.0
@@ -236,24 +237,27 @@ NO_PARAMS: Final[QueryParams] = MappingProxyType({})
 
 
 def translate_libpq_ssl_params(
+    url: str, setting: DatabaseUrlSetting = "DATABASE_URL", resolve_root_cert: RootCertResolver = pin_bundle_root
+) -> str:
+    """``url`` in Prisma's spelling, rendered in Rust (``litellm-db-resolve``): libpq's TLS params become Prisma's,
+    with ``sslrootcert`` turned into ``sslcert`` after ``resolve_root_cert`` narrows a multi-root bundle to the
+    server's root. Only a url handed to Prisma is respelled, so ``litellm/proxy/db/prisma_url.py`` calls this."""
+    return quaint_url(url, setting, resolve_root_cert)
+
+
+def with_pool_settings(
     url: str,
     setting: DatabaseUrlSetting,
-    resolve_root_cert: RootCertResolver = pin_bundle_root,
     *,
     over: QueryParams = NO_PARAMS,
     under: QueryParams = NO_PARAMS,
     session_timeouts: SessionTimeouts = SessionTimeouts(),
 ) -> str:
-    """The url Prisma connects with for ``url``, rendered in Rust (``litellm-db-resolve``).
-
-    ``over`` replaces what the url pins and ``under`` only fills what it leaves out. libpq's TLS params become
-    Prisma's, with ``sslrootcert`` turned into ``sslcert`` after ``resolve_root_cert`` narrows a multi-root
-    bundle to the server's root.
-    """
-    return quaint_url(
+    """``url`` with Prisma's pool settings on it, in the spelling the operator wrote it. ``over`` replaces what
+    the url pins and ``under`` only fills what it leaves out."""
+    return rust_with_pool_settings(
         url,
         setting,
-        resolve_root_cert,
         over=tuple((key, str(value)) for key, value in over.items()),
         under=tuple((key, str(value)) for key, value in under.items()),
         statement_timeout=session_timeouts.statement_timeout,
@@ -333,16 +337,14 @@ def connection_params_from_url(url: str) -> Mapping[str, str | int | float]:
 # reader allowlist it may also carry ``options``: that is where the server-side
 # timeouts (statement, lock, idle-in-transaction) live, and a refresh that
 # dropped them would leave the replacement engine's sessions unbounded.
-TOKEN_REFRESH_PARAM_KEYS: Final[frozenset[str]] = (
-    CONNECTION_PARAM_KEYS | PRISMA_TLS_PARAM_KEYS | frozenset({"libpq_sslmode", "options"})
-)
+TOKEN_REFRESH_PARAM_KEYS: Final[frozenset[str]] = CONNECTION_PARAM_KEYS | TLS_PARAM_KEYS | frozenset({"options"})
 
 
 def token_refresh_params_from_url(url: str) -> Mapping[str, str | int | float]:
     """Return the params a re-minted token URL carries over from the URL it replaces.
 
-    The pool and timeout params, Prisma's TLS params (already translated from
-    libpq spelling) and the ``options`` string, so a refreshed URL keeps verifying
+    The pool and timeout params, the TLS params in libpq's spelling and in
+    Prisma's, and the ``options`` string, so a refreshed URL keeps verifying
     the server and bounding its sessions the way the first one did.
     """
     return MappingProxyType(
@@ -676,14 +678,14 @@ class DatabaseURLSettings(BaseSettings):
         for env_var in writer_settings:
             url = os.environ.get(env_var)
             if url:
-                os.environ[env_var] = translate_libpq_ssl_params(url, env_var, under=writer_defaults)
+                os.environ[env_var] = with_pool_settings(url, env_var, under=writer_defaults)
 
         # The reader inherits the writer's connection params (pool size, timeouts,
         # pgbouncer mode). Without this the reader pool ignores the configured cap
         # and falls back to Prisma's `num_physical_cpus * 2 + 1` default.
         reader_url: Final = self.build_reader_url() or self.database_url_read_replica
         if reader_url is not None:
-            os.environ["DATABASE_URL_READ_REPLICA"] = translate_libpq_ssl_params(
+            os.environ["DATABASE_URL_READ_REPLICA"] = with_pool_settings(
                 reader_url,
                 "DATABASE_URL_READ_REPLICA",
                 under=connection_params_from_url(os.environ.get("DATABASE_URL", "")),

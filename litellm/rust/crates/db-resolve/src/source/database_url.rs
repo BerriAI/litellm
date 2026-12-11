@@ -2,11 +2,11 @@
 
 use litellm_secret_value::SecretValue;
 use percent_encoding::percent_decode_str;
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf};
 use url::{Host, Url};
 
 use crate::{
-    Error,
+    Error, render,
     source::{Key, Query, Setting},
     tls::{Requested, Server},
 };
@@ -41,7 +41,20 @@ pub struct DatabaseUrl {
     pub(crate) tls: Requested,
 }
 
+/// A url rendered from its fields in the spelling it was written in.
+pub struct AsWritten<'a>(&'a DatabaseUrl);
+
+impl fmt::Display for AsWritten<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        render::write_url(formatter, &self.0.authority, self.0.query.pairs())
+    }
+}
+
 impl DatabaseUrl {
+    pub fn as_written(&self) -> AsWritten<'_> {
+        AsWritten(self)
+    }
+
     pub fn parse(setting: Setting, text: &str) -> Result<Self, Error> {
         let url = Url::parse(text).map_err(|error| match error {
             url::ParseError::EmptyHost => Error::Incomplete { setting },

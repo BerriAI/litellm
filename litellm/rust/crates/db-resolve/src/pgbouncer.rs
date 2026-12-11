@@ -11,7 +11,7 @@ use litellm_python_compat::{pystr, repr::str_repr};
 use litellm_secret_value::SecretValue;
 
 use crate::{
-    DatabaseUrl, PgBouncerRefusal, render,
+    DatabaseUrl, PgBouncerRefusal, quaint, render,
     source::{Authority, DEFAULT_PORT, Key},
     tls::{CaFile, SslAccept},
 };
@@ -98,6 +98,18 @@ impl fmt::Display for ConnectOptions {
     }
 }
 
+/// `url` with libpq's TLS keys written the way Prisma reads them, each CA left where the url names it, since
+/// the TLS lines are read from Prisma's keys.
+fn prisma_spelling(url: &DatabaseUrl) -> DatabaseUrl {
+    let unpinned = quaint::connect_options(url);
+    let sslcerts = unpinned
+        .root_certs
+        .iter()
+        .map(|root| root.path.clone())
+        .collect();
+    unpinned.pin(sslcerts).read_as(url.setting)
+}
+
 /// The `LITELLM_PGBOUNCER_*` settings and where the supervisor keeps PgBouncer's files.
 pub struct Settings<'a> {
     pub port: u16,
@@ -139,7 +151,7 @@ impl Plan {
         if url.query.last(Key::Sslidentity).is_some() {
             return Err(PgBouncerRefusal::ClientIdentity);
         }
-        let tls = ConnectOptions::try_from(url)?;
+        let tls = ConnectOptions::try_from(&prisma_spelling(url))?;
         let ca_source = tls.ca_source().map(Path::to_path_buf);
         let tls = tls.with_runtime_ca(&settings.runtime_dir.join(CA_NAME));
         let connect_query = match url.query.last(Key::Options).unwrap_or_default() {
@@ -541,6 +553,22 @@ mod tests {
         assert!(
             refusal.as_deref().is_some_and(|text| text.contains(reason)),
             "{refusal:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::verify_full("?sslmode=verify-full&sslrootcert=/certs/ca.pem")]
+    #[case::verify_ca("?sslmode=verify-ca&sslrootcert=/certs/ca.pem")]
+    fn a_libpq_spelled_url_is_planned_like_its_prisma_spelling(#[case] query: &str) {
+        let plan = plan(query);
+
+        assert!(plan.ini.contains(
+            "server_tls_sslmode = verify-full\nserver_tls_ca_file = /run/pgb/server-ca.pem\n"
+        ));
+        assert_eq!(plan.ca_source(), Some(Path::new("/certs/ca.pem")));
+        assert!(
+            plan.pooled_url(&Login::Upstream)
+                .ends_with("@127.0.0.1:6432/x?pgbouncer=true")
         );
     }
 }

@@ -8,12 +8,12 @@ use std::fmt;
 use crate::{
     endpoint::{Rule, fold, setting},
     render,
-    source::{Authority, DEFAULT_PORT, DatabaseUrl, Key, Query, SslModeText},
+    source::{Authority, DEFAULT_PORT, DatabaseUrl, Key, Query, Setting, SslModeText},
     tls::{Requested, SslAccept, Tls},
 };
 
-/// What a host sets on the url Prisma connects with: pairs over or under what the url pins, and the server
-/// timeouts `options` carries unless the url already sets them, in milliseconds.
+/// Prisma's pool settings a host sets on a url: pairs over or under what the url pins, and the server timeouts
+/// `options` carries unless the url already sets them, in milliseconds. The url keeps its own TLS spelling.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Overlay {
     pub pairs: Vec<(String, Rule<String>)>,
@@ -21,7 +21,7 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    fn apply(&self, url: &DatabaseUrl) -> DatabaseUrl {
+    pub fn apply(&self, url: &DatabaseUrl) -> DatabaseUrl {
         let query = self
             .pairs
             .iter()
@@ -74,14 +74,12 @@ pub struct RootCert {
     pub port: u16,
 }
 
-/// What the rewrite adds after the url's own pairs: one `sslcert` per CA the host pinned, the `sslaccept`
-/// quaint verifies under, and a `libpq_sslmode=verify-ca` per chain-only mode, which quaint discards and the
-/// Rust pool reads.
+/// What the rewrite adds after the url's own pairs: one `sslcert` per CA the host pinned and the `sslaccept`
+/// quaint verifies under.
 #[derive(Debug, Default)]
 struct QuaintTls {
     sslcerts: Vec<String>,
     accept: Option<SslAccept>,
-    chain_only: usize,
 }
 
 /// What quaint connects with, rendered as its url by `Display`.
@@ -92,9 +90,8 @@ pub struct ConnectOptions {
     tls: QuaintTls,
 }
 
-impl fmt::Display for ConnectOptions {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let verify_ca: &'static str = SslModeText::VerifyCa.into();
+impl ConnectOptions {
+    fn query_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
         let added = self
             .tls
             .sslcerts
@@ -105,19 +102,26 @@ impl fmt::Display for ConnectOptions {
                     .accept
                     .map(|accept| (Key::Sslaccept, accept.into())),
             )
-            .chain(std::iter::repeat_n(
-                (Key::LibpqSslmode, verify_ca),
-                self.tls.chain_only,
-            ))
             .map(|(key, value)| (<&'static str>::from(key), value));
-        render::write_url(
-            formatter,
-            &self.authority,
-            self.pairs
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str()))
-                .chain(added),
-        )
+        self.pairs
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .chain(added)
+    }
+
+    /// The url quaint connects with, read back as a `DatabaseUrl` for a reader that knows only Prisma's keys.
+    pub(crate) fn read_as(&self, setting: Setting) -> DatabaseUrl {
+        let query = self
+            .query_pairs()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        DatabaseUrl::from_fields(setting, self.authority.clone(), query)
+    }
+}
+
+impl fmt::Display for ConnectOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        render::write_url(formatter, &self.authority, self.query_pairs())
     }
 }
 
@@ -144,11 +148,9 @@ impl Unpinned {
 
 /// A url that asks for no libpq verification keeps its pairs as written. Otherwise every `verify-*` mode
 /// becomes `require`, every `sslrootcert` becomes an `sslcert` unless the url pins one, `sslaccept=strict` is
-/// added unless the url pins an `sslaccept`, and each `sslmode=verify-ca` is kept as
-/// `libpq_sslmode=verify-ca`. Every other pair is kept as it is. `overlay` applies first, so a TLS key it adds
-/// is rewritten like one the url wrote.
-pub fn connect_options(url: &DatabaseUrl, overlay: &Overlay) -> Unpinned {
-    let url = &overlay.apply(url);
+/// added unless the url pins an `sslaccept`. A chain-only check also covers the hostname in quaint, which
+/// cannot check only the chain. Every other pair is kept as it is.
+pub fn connect_options(url: &DatabaseUrl) -> Unpinned {
     let query = &url.query;
     let names = |key: Key| query.pairs().any(|(name, _)| name.parse() == Ok(key));
     let pairs = query
@@ -198,10 +200,6 @@ pub fn connect_options(url: &DatabaseUrl, overlay: &Overlay) -> Unpinned {
             tls: QuaintTls {
                 sslcerts: Vec::new(),
                 accept: accept.filter(|_| !names(Key::Sslaccept)),
-                chain_only: query
-                    .pairs()
-                    .filter(|pair| libpq_check(*pair) == Some(SslModeText::VerifyCa))
-                    .count(),
             },
         },
         root_certs,
@@ -238,20 +236,29 @@ mod tests {
     use url::{Position, Url, form_urlencoded};
 
     use super::{Overlay, RootCert, Unpinned};
-    use crate::{DatabaseUrl, Rule, Setting, source::Query, tls::Requested};
+    use crate::{
+        DatabaseUrl, Rule, Setting,
+        source::Query,
+        tls::{Requested, Roots, Tls, Verify},
+    };
 
     fn connect_options(url: &str) -> Unpinned {
-        overlaid(url, &Overlay::default())
-    }
-
-    fn overlaid(url: &str, overlay: &Overlay) -> Unpinned {
-        super::connect_options(&DatabaseUrl::parse(Setting::DatabaseUrl, url).unwrap(), overlay)
+        super::connect_options(&DatabaseUrl::parse(Setting::DatabaseUrl, url).unwrap())
     }
 
     fn rendered(url: &str) -> String {
         let rewrite = connect_options(url);
         let sslcerts = vec!["/pinned.pem".to_owned(); rewrite.root_certs.len()];
         rewrite.pin(sslcerts).to_string()
+    }
+
+    fn quaint_checks_the_host_too(tls: Requested) -> Requested {
+        match tls {
+            Requested::Tls(Tls::Required(Some(Verify::Chain(file)))) => {
+                Requested::Tls(Tls::Required(Some(Verify::ChainAndHost(Roots::File(file)))))
+            }
+            other => other,
+        }
     }
 
     const BASE: &str = "postgresql://u@db.example.com:6543/litellm";
@@ -273,9 +280,6 @@ mod tests {
     #[case::no_query("")]
     #[case::no_tls("?connection_limit=5")]
     #[case::quaint_strict("?sslmode=require&sslcert=/ca.pem&sslaccept=strict")]
-    #[case::already_rewritten_verify_ca(
-        "?sslmode=require&sslaccept=strict&sslcert=/ca.pem&libpq_sslmode=verify-ca"
-    )]
     #[case::a_mode_spelled_in_another_case("?sslmode=VERIFY-FULL")]
     fn a_url_quaint_already_reads_keeps_its_pairs(#[case] query: &str) {
         let url = format!("{BASE}{query}");
@@ -288,9 +292,9 @@ mod tests {
         "?schema=tenant&sslmode=verify-full&sslrootcert=/bundle.pem&connection_limit=5",
         "?schema=tenant&sslmode=require&connection_limit=5&sslcert=%2Fpinned.pem&sslaccept=strict"
     )]
-    #[case::verify_ca_keeps_chain_only_for_the_native_pool(
+    #[case::verify_ca_checks_the_hostname_too(
         "?sslmode=verify-ca",
-        "?sslmode=require&sslaccept=strict&libpq_sslmode=verify-ca"
+        "?sslmode=require&sslaccept=strict"
     )]
     #[case::root_cert_alone_verifies(
         "?sslrootcert=/bundle.pem",
@@ -300,10 +304,6 @@ mod tests {
         "?sslmode=verify-full&sslrootcert=/ignored.pem&sslcert=/operator.pem&sslaccept=accept_invalid_certs",
         "?sslmode=require&sslcert=%2Foperator.pem&sslaccept=accept_invalid_certs"
     )]
-    #[case::an_operator_marker_is_kept(
-        "?sslrootcert=/bundle.pem&libpq_sslmode=verify-full",
-        "?libpq_sslmode=verify-full&sslcert=%2Fpinned.pem&sslaccept=strict"
-    )]
     #[case::a_trailing_newline_is_not_part_of_the_mode(
         "?sslmode=verify-full\n",
         "?sslmode=require&sslaccept=strict"
@@ -311,10 +311,6 @@ mod tests {
     #[case::every_repeated_mode_is_rewritten(
         "?sslmode=verify-full&sslmode=allow",
         "?sslmode=require&sslmode=allow&sslaccept=strict"
-    )]
-    #[case::every_verify_ca_gets_a_marker(
-        "?sslmode=verify-ca&sslmode=verify-ca",
-        "?sslmode=require&sslmode=require&sslaccept=strict&libpq_sslmode=verify-ca&libpq_sslmode=verify-ca"
     )]
     #[case::every_root_cert_becomes_a_cert(
         "?sslrootcert=/a.pem&sslrootcert=/b.pem",
@@ -342,7 +338,7 @@ mod tests {
     )]
     #[case::ipv6(
         "postgresql://u@[0:0:0:0:0:0:0:1]:5433/x?sslmode=verify-ca",
-        "postgresql://u@[::1]:5433/x?sslmode=require&sslaccept=strict&libpq_sslmode=verify-ca"
+        "postgresql://u@[::1]:5433/x?sslmode=require&sslaccept=strict"
     )]
     #[case::socket_host(
         "postgresql://u@localhost/x?host=/run/postgresql&sslrootcert=/ca.pem",
@@ -440,7 +436,7 @@ mod tests {
             .collect();
         let rendered = rewrite.pin(sslcerts).to_string();
 
-        assert_eq!(tls(&rendered), tls(&original));
+        assert_eq!(tls(&rendered), quaint_checks_the_host_too(tls(&original)));
         assert!(
             Url::parse(&rendered)
                 .unwrap()
@@ -468,9 +464,10 @@ mod tests {
     }
 
     fn render(url: &str, overlay: &Overlay) -> String {
-        let rewrite = overlaid(url, overlay);
-        let sslcerts = vec!["/pinned.pem".to_owned(); rewrite.root_certs.len()];
-        rewrite.pin(sslcerts).to_string()
+        overlay
+            .apply(&DatabaseUrl::parse(Setting::DatabaseUrl, url).unwrap())
+            .as_written()
+            .to_string()
     }
 
     #[rstest]
@@ -492,10 +489,10 @@ mod tests {
         &[("connection_limit", Rule::OverUrl("7")), ("connection_limit", Rule::UnderUrl("9"))],
         "?connection_limit=7"
     )]
-    #[case::an_added_tls_key_is_rewritten_for_quaint(
+    #[case::an_added_tls_key_keeps_the_urls_spelling(
         "?sslrootcert=/ca.pem",
         &[("sslmode", Rule::UnderUrl("verify-full"))],
-        "?sslmode=require&sslcert=%2Fpinned.pem&sslaccept=strict"
+        "?sslrootcert=%2Fca.pem&sslmode=verify-full"
     )]
     fn pairs_meet_the_url_by_their_rule(
         #[case] query: &str,

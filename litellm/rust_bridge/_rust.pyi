@@ -2304,10 +2304,10 @@ class DatabaseEndpoint:
         client_identity: NativeClientIdentity | None = None,
     ) -> Future[DatabaseEndpoint]: ...
 
-def quaint_url(
+def quaint_url(url: str, setting: str, resolve_root_cert: Callable[[str, str, int], str]) -> str: ...
+def with_pool_settings(
     url: str,
     setting: str,
-    resolve_root_cert: Callable[[str, str, int], str],
     *,
     over: Sequence[tuple[str, str]] = ...,
     under: Sequence[tuple[str, str]] = ...,
