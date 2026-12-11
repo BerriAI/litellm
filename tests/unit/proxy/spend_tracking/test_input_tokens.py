@@ -788,11 +788,18 @@ def _pdf_reading_a_font(font: Callable[[int], tuple[bytes, ...]], form_depth: in
     return f"{PDF_DATA_URL_PREFIX}{pdf}"
 
 
-def _least_pdf_work_reading_a_font(
-    font: Callable[[int, int], tuple[bytes, ...]], size: int, form_depth: int, draws: int
-) -> int:
-    pdf: Final = _pdf_reading_a_font(partial(font, size), form_depth, draws)
+def _least_pdf_work_reading_a_font(font: Callable[[int], tuple[bytes, ...]], form_depth: int, draws: int) -> int:
+    pdf: Final = _pdf_reading_a_font(font, form_depth, draws)
     return _least_pdf_work_that_counts(_counted_within(_chat_pdf(pdf), CL100K_MODEL))
+
+
+def _in_as_many_bytes_as(
+    font: Callable[[int], tuple[bytes, ...]], bigger: Callable[[int], tuple[bytes, ...]]
+) -> Callable[[int], tuple[bytes, ...]]:
+    def padded(object_id: int) -> tuple[bytes, ...]:
+        return tuple(small.ljust(len(big)) for small, big in zip(font(object_id), bigger(object_id), strict=True))
+
+    return padded
 
 
 @pytest.mark.parametrize(
@@ -808,9 +815,12 @@ def _least_pdf_work_reading_a_font(
 def test_a_bigger_font_needs_more_pdf_work_each_time_its_text_is_read(
     font: Callable[[int, int], tuple[bytes, ...]], form_depth: int, draws: int
 ) -> None:
+    bigger: Final = partial(font, 95)
+    smaller: Final = _in_as_many_bytes_as(partial(font, 1), bigger)
+
     def extra_work(form_depth: int, draws: int) -> int:
-        return _least_pdf_work_reading_a_font(font, 95, form_depth, draws) - _least_pdf_work_reading_a_font(
-            font, 1, form_depth, draws
+        return _least_pdf_work_reading_a_font(bigger, form_depth, draws) - _least_pdf_work_reading_a_font(
+            smaller, form_depth, draws
         )
 
     on_the_page: Final = extra_work(form_depth=0, draws=0)
@@ -943,10 +953,12 @@ def _font_with_glyph_names_of(name_chars: int, encoding_id: int) -> tuple[bytes,
 
 
 def test_longer_glyph_names_need_more_pdf_work() -> None:
-    def least_work(name_chars: int) -> int:
-        return _least_pdf_work_reading_a_font(_font_with_glyph_names_of, name_chars, form_depth=0, draws=0)
+    longer: Final = partial(_font_with_glyph_names_of, 32)
+    shorter: Final = _in_as_many_bytes_as(partial(_font_with_glyph_names_of, 4), longer)
 
-    assert least_work(32) > least_work(4)
+    assert _least_pdf_work_reading_a_font(longer, form_depth=0, draws=0) > _least_pdf_work_reading_a_font(
+        shorter, form_depth=0, draws=0
+    )
 
 
 def _counted_showing(pages: tuple[str, ...], drawing: bytes = b"") -> int | None:
