@@ -16,7 +16,7 @@ from litellm.types.videos.utils import canonical_video_id
 _OWNER_PREFIX: Final = "owner:"
 _TEAM_PREFIX: Final = "team:"
 _SIGNATURE_PREFIX: Final = "sig:"
-_ADMIN_ROLES: Final = frozenset({LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY})
+_ADMIN_ROLES: Final = frozenset({LitellmUserRoles.PROXY_ADMIN})
 
 
 class _SpendLogRow(Protocol):
@@ -107,9 +107,13 @@ def bind_video_id_to_caller(
     signing_secret: Final = secret or _signing_secret()
     if payload is None or owner is None or signing_secret is None:
         return response
-    return response.model_copy(
-        update={"id": _signed_video_id(payload, owner, user_api_key_dict.team_id, signing_secret)}
+    updated: Final = cast(
+        VideoObject,
+        response.model_copy(  # pyright: ignore[reportUnknownMemberType]  # untyped stub
+            update={"id": _signed_video_id(payload, owner, user_api_key_dict.team_id, signing_secret)}
+        ),
     )
+    return updated
 
 
 def verify_video_ownership(
@@ -152,7 +156,13 @@ def carry_video_ownership(source_video_id: str | None, response: object, secret:
     response_payload: Final = _payload(response.id)
     if response_payload is None:
         return response
-    return response.model_copy(update={"id": _signed_video_id(response_payload, owner, team, signing_secret)})
+    updated: Final = cast(
+        VideoObject,
+        response.model_copy(  # pyright: ignore[reportUnknownMemberType]  # untyped stub
+            update={"id": _signed_video_id(response_payload, owner, team, signing_secret)}
+        ),
+    )
+    return updated
 
 
 async def video_belongs_to_caller(

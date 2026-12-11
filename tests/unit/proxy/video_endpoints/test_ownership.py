@@ -144,6 +144,20 @@ def test_a_bound_id_verifies_for_a_proxy_admin():
     assert verify_video_ownership(_bound_id(), admin, secret=_SECRET) is True
 
 
+def test_a_view_only_admin_does_not_own_another_keys_video():
+    viewer: Final = _auth(token="another-key", team_id="team-b", role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+
+    assert verify_video_ownership(_bound_id(), viewer, secret=_SECRET) is False
+
+
+@pytest.mark.asyncio
+async def test_a_view_only_admin_does_not_own_another_keys_spend_row():
+    row: Final = _row(api_key="another-key", team_id="team-b")
+    viewer: Final = _auth(role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+
+    assert await video_belongs_to_caller("video_1", viewer, _PrismaClient({"video_1": row})) is False
+
+
 def test_a_tampered_owner_breaks_the_signature():
     bound: Final = _bound_id()
     payload: Final = base64.b64decode(bound.removeprefix("video_")).decode()
