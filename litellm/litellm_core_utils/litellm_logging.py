@@ -158,6 +158,7 @@ from litellm.litellm_core_utils.classifier_logging import (
     is_classifier_call,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     claude_subscription_covers_cost,
@@ -5693,13 +5694,16 @@ class Logging(LiteLLMLoggingBaseClass):
         scanned: Final = as_str_mapping(scanned_details.get("standard_logging_object"))
         if logged is None or scanned is None or scanned is logged:
             return self.model_call_details
+        earlier: Final = as_object_list(logged.get("guardrail_information")) or []
+        added: Final = (as_object_list(scanned.get("guardrail_information")) or [])[len(earlier) :]
         return {
             **self.model_call_details,
             "standard_logging_object": {
                 **logged,
-                "guardrail_information": _guardrail_information_without_prompt_text(
-                    scanned.get("guardrail_information")
-                ),
+                "guardrail_information": [
+                    *earlier,
+                    *(as_object_list(_guardrail_information_without_prompt_text(list(added))) or []),
+                ],
             },
         }
 
