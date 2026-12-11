@@ -10,6 +10,7 @@ import queue
 import threading
 import time
 import traceback
+import types
 import weakref
 from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
@@ -43,7 +44,10 @@ from litellm.exceptions import APIError, InternalServerError, MidStreamFallbackE
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.opentelemetry import UserAPIKeyAuth
-from litellm.litellm_core_utils.add_retry_fallback_headers import prepare_response_for_header_attachment
+from litellm.litellm_core_utils.add_retry_fallback_headers import (
+    HiddenParamsAsyncIteratorWrapper,
+    prepare_response_for_header_attachment,
+)
 from litellm.litellm_core_utils.bug_report import (
     DISABLE_ENV_VAR,
     ISSUE_URL_BASE,
@@ -12782,6 +12786,133 @@ class TestStreamingClientDisconnectBilling:
         assert (delivered.choices[0].delta.content, delivered.choices[0].finish_reason) == ("partial answer", None)
 
         await self._assert_disconnect_bills_length(recorder, routed.logging_obj, routed)
+
+    async def _generate_content_stream_served_from_a_completion_stream(
+        self, recorder: _RecordingSuccessLogger, texts: Sequence[str]
+    ) -> tuple[HiddenParamsAsyncIteratorWrapper, CustomStreamWrapper]:
+        from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
+
+        model: Final = "gpt-4o"
+        completion_stream: Final = CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(
+                model_responses=[
+                    ModelResponseStream(
+                        id="chatcmpl-genai",
+                        created=1741037890,
+                        model=model,
+                        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content=text))],
+                    )
+                    for text in texts
+                ]
+                + [
+                    ModelResponseStream(
+                        id="chatcmpl-genai",
+                        created=1741037890,
+                        model=model,
+                        choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")],
+                    )
+                ]
+            ),
+            model=model,
+            custom_llm_provider="openai",
+            logging_obj=self._recorded_logging_obj(
+                model, [{"role": "user", "content": "count to three"}], "genai-adapter-call", recorder
+            ),
+            stream_options=None,
+        )
+        served: Final = GoogleGenAIAdapter().translate_completion_output_params_streaming(completion_stream)
+        return HiddenParamsAsyncIteratorWrapper(served), completion_stream
+
+    @pytest.mark.parametrize("request_logs_through_the_stream", [True, False], ids=["one-shared-log", "stream-has-its-own-log"])
+    @pytest.mark.asyncio
+    async def test_generate_content_stream_served_from_a_completion_stream_bills_once_when_the_client_leaves(
+        self, request_logs_through_the_stream: bool
+    ):
+        recorder: Final = _RecordingSuccessLogger()
+        served, completion_stream = await self._generate_content_stream_served_from_a_completion_stream(
+            recorder, ["one ", "two ", "three"]
+        )
+        request_logging_obj: Final = (
+            completion_stream.logging_obj
+            if request_logs_through_the_stream
+            else self._recorded_logging_obj(
+                "gpt-4o", [], "genai-request-call", _RecordingSuccessLogger(), "agenerate_content_stream"
+            )
+        )
+        first_event: Final = await served.__anext__()
+        assert b"one " in first_event
+
+        billed: Final = await _bill_partial_streamed_spend_on_disconnect(
+            {"litellm_logging_obj": request_logging_obj}, served
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+        assert billed is True
+        assert len(recorder.success_events) == 1, recorder.success_events
+        event: Final = recorder.success_events[0]
+        assert event["response_obj"].choices[0].message.content == "one "
+        assert event["response_obj"].usage.completion_tokens > 0
+        assert event["kwargs"]["litellm_params"]["metadata"]["error_information"]["error_code"] == "499"
+
+    @pytest.mark.parametrize(
+        "request_logs_through_the_stream", [True, False], ids=["one-shared-log", "stream-has-its-own-log"]
+    )
+    @pytest.mark.asyncio
+    async def test_generate_content_stream_served_from_a_completion_stream_frees_the_parallel_slot_once_when_the_client_leaves(
+        self, request_logs_through_the_stream: bool
+    ):
+        """The limiter frees the slot from a success event only when it carries the request's own call id."""
+        recorder: Final = _RecordingSuccessLogger()
+        served, completion_stream = await self._generate_content_stream_served_from_a_completion_stream(
+            recorder, ["one ", "two ", "three"]
+        )
+        request_logging_obj: Final = (
+            completion_stream.logging_obj
+            if request_logs_through_the_stream
+            else self._recorded_logging_obj(
+                "gpt-4o", [], "genai-request-call", _RecordingSuccessLogger(), "agenerate_content_stream"
+            )
+        )
+        await served.__anext__()
+        proxy_logging_obj: Final = types.SimpleNamespace(arelease_max_parallel_requests_on_disconnect=AsyncMock())
+
+        await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": request_logging_obj},
+            response=served,
+            stream_completed=False,
+            client_disconnected=True,
+            user_api_key_dict=MagicMock(),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+        assert len(recorder.success_events) == 1, recorder.success_events
+        explicit_releases: Final = proxy_logging_obj.arelease_max_parallel_requests_on_disconnect.await_count
+        assert explicit_releases == (0 if request_logs_through_the_stream else 1)
+
+    @pytest.mark.asyncio
+    async def test_generate_content_stream_served_from_a_completion_stream_is_not_billed_twice_once_it_ended(self):
+        recorder: Final = _RecordingSuccessLogger()
+        served, completion_stream = await self._generate_content_stream_served_from_a_completion_stream(
+            recorder, ["one ", "two "]
+        )
+        events: Final = [event async for event in served]
+        assert events
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+        billed: Final = await _bill_partial_streamed_spend_on_disconnect(
+            {
+                "litellm_logging_obj": self._recorded_logging_obj(
+                    "gpt-4o", [], "genai-request-call", _RecordingSuccessLogger(), "agenerate_content_stream"
+                )
+            },
+            served,
+        )
+        await asyncio.sleep(0)
+
+        assert billed is True
+        assert len(recorder.success_events) == 1, recorder.success_events
 
     @pytest.mark.parametrize("through_response_cache", [False, True], ids=["uncached", "response-cache-writer"])
     @pytest.mark.asyncio

@@ -81,6 +81,7 @@ from litellm.cost.shared.guardrail_cost import (
     object_items,
     object_mapping,
 )
+from litellm.google_genai.adapters.transformation import GenerateContentSSEStream
 from litellm.google_genai.streaming_iterator import (
     AsyncCustomGenerateContentStreamingIterator,
     BaseGoogleGenAIGenerateContentStreamingIterator,
@@ -711,7 +712,38 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
         response, (BaseGoogleGenAIGenerateContentStreamingIterator, AsyncCustomGenerateContentStreamingIterator)
     ):
         return await _log_google_genai_stream_on_disconnect(logging_obj, response)
-    chunks: Final[object] = getattr(response, "chunks", None)
+    read_stream: Final = _stream_holding_read_chunks(response)
+    if read_stream is not response:
+        return await _bill_adapted_completion_stream_on_disconnect(request_data, read_stream)
+    return await _bill_collected_chunks_on_disconnect(request_data, logging_obj, read_stream)
+
+
+async def _bill_adapted_completion_stream_on_disconnect(request_data: Mapping[str, object], stream: object) -> bool:
+    """A completion stream served in another API's format logs through its own logging object, which the
+    disconnect was not recorded on."""
+    logging_obj: Final = getattr(stream, "logging_obj", None)
+    if not isinstance(logging_obj, LiteLLMLoggingObj) or logging_obj.stream_success_refused:
+        return False
+    if logging_obj.model_call_details.get("has_dispatched_final_stream_success"):
+        return True
+    _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details.setdefault("litellm_params", {}))
+    _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details)
+    return await _bill_collected_chunks_on_disconnect(request_data, logging_obj, stream)
+
+
+def _disconnect_billing_logs_under_another_call(request_data: Mapping[str, object], response: object) -> bool:
+    """The rate limiter releases a request's parallel slot only for a success event logged under that request's
+    call id, which an adapted completion stream with its own logging object does not carry."""
+    read_stream: Final = _stream_holding_read_chunks(response)
+    return read_stream is not response and getattr(read_stream, "logging_obj", None) is not request_data.get(
+        "litellm_logging_obj"
+    )
+
+
+async def _bill_collected_chunks_on_disconnect(
+    request_data: Mapping[str, object], logging_obj: LiteLLMLoggingObj, read_stream: object
+) -> bool:
+    chunks: Final[object] = getattr(read_stream, "chunks", None)
     chunk_source: Final[object] = chunks
     if not isinstance(chunks, list) or not chunks:
         return False
@@ -720,7 +752,7 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
         len(chunks),
         request_data.get("litellm_call_id"),
     )
-    messages: Final[object] = getattr(response, "messages", None)
+    messages: Final[object] = getattr(read_stream, "messages", None)
     try:
         partial_response: Final = await asyncio.to_thread(
             litellm.stream_chunk_builder,
@@ -733,7 +765,7 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
         return False
     if partial_response is None:
         return False
-    wrapper_model: Final = getattr(response, "model", None)
+    wrapper_model: Final = getattr(read_stream, "model", None)
     builder_recovered_the_routed_model: Final = _assembled_model_came_from_a_later_chunk(
         chunks, partial_response.model
     ) and not _assembled_model_is_the_name_the_client_asked_for(request_data, partial_response.model)
@@ -747,7 +779,7 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
             _choices_without_unobserved_finish_reasons(
                 partial_response.choices,
                 ChunkProcessor.choice_indices_with_observed_finish_reason(object_items(chunk_source)),
-                finish_evidence_of(response),
+                finish_evidence_of(read_stream),
             )
         )
     return await _dispatch_disconnect_billing_event(logging_obj, partial_response)
@@ -780,6 +812,11 @@ _DETACHED_STREAM_DRAINS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: s
 
 def _unwrapped_stream(response: object) -> object:
     return response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
+
+
+def _stream_holding_read_chunks(response: object) -> object:
+    stream: Final = _unwrapped_stream(response)
+    return stream.completion_stream if isinstance(stream, GenerateContentSSEStream) else response
 
 
 def arm_disconnect_drain(response: object) -> None:
@@ -6157,6 +6194,11 @@ class ProxyBaseLLMRequestProcessing:
                         request_data, response
                     )
                 stream_refused: Final = logging_obj is not None and logging_obj.stream_success_refused
+                slot_is_still_held: Final = success_event_owns_slot_release and (
+                    _disconnect_billing_logs_under_another_call(request_data, response)
+                )
+                if slot_is_still_held and proxy_logging_obj is not None and user_api_key_dict is not None:
+                    await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
                 if (
                     not success_event_owns_slot_release
                     and proxy_logging_obj is not None
