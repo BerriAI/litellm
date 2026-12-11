@@ -12,7 +12,7 @@ from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from difflib import SequenceMatcher
-from itertools import accumulate, chain, groupby, pairwise
+from itertools import accumulate, chain, groupby, islice, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -38,6 +38,7 @@ _UNSPACED_SCRIPTS: Final = "\u3001-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff
 _ANCHOR_WIDTHS: Final = (1, 2, 4, 8, 16, 32)
 _TOKEN: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]|[^\\s{_UNSPACED_SCRIPTS}]+")
 _UNSPACED: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]")
+_BRACKET_PAIRS: Final = ("()", "[]", "{}", "<>", "（）", "［］", "｛｝", "〈〉", "《》", "「」", "『』", "【】", "〔〕")
 
 
 def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
@@ -66,10 +67,13 @@ def _common_prefix_length(originals: tuple[str, ...], guardrailed: tuple[str, ..
     )
 
 
+def _gap(left: str, right: str) -> str:
+    symbol_pair: Final = len(left) == len(right) == 1 and not left.isalnum() and not right.isalnum()
+    return "" if symbol_pair or _UNSPACED.match(left[-1:]) or _UNSPACED.match(right) else " "
+
+
 def _joined(tokens: tuple[str, ...]) -> str:
-    gaps: Final = tuple(
-        "" if _UNSPACED.match(left[-1:]) or _UNSPACED.match(right) else " " for left, right in pairwise(tokens)
-    )
+    gaps: Final = tuple(_gap(left, right) for left, right in pairwise(tokens))
     return "".join(chain.from_iterable(zip(tokens, (*gaps, ""))))
 
 
@@ -123,6 +127,11 @@ def _middle_anchor(
     return first_index, second_index, width
 
 
+def _splits_a_bracket_pair(tokens: tuple[str, ...]) -> bool:
+    present: Final = frozenset(tokens)
+    return any(opening in present and closing in present for opening, closing in _BRACKET_PAIRS)
+
+
 def _anchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
     same_length: Final = len(guardrailed) == len(originals)
     anchor: Final = (
@@ -131,7 +140,11 @@ def _anchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], de
         else None
     )
     if anchor is None:
-        return guardrailed if same_length else _unanchored_texts(originals, guardrailed, depth)
+        return (
+            guardrailed
+            if same_length and not _splits_a_bracket_pair(guardrailed)
+            else _unanchored_texts(originals, guardrailed, depth)
+        )
     original_index, guardrailed_index, width = anchor
     return (
         *_aligned_texts(originals[:original_index], guardrailed[:guardrailed_index], depth + 1),
@@ -152,12 +165,20 @@ def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], dep
     )
 
 
+def _split_symbols(match: re.Match[str]) -> tuple[str, ...]:
+    run: Final = match.group()
+    before: Final = match.string[match.start() - 1 : match.start()]
+    after: Final = match.string[match.end() : match.end() + 1]
+    beside_unspaced: Final = _UNSPACED.match(before) or _UNSPACED.match(after)
+    return tuple(run) if beside_unspaced and not any(map(str.isalnum, run)) else (run,)
+
+
 def _tokens(text: str) -> tuple[str, ...]:
-    return tuple(_TOKEN.findall(text))
+    return tuple(chain.from_iterable(map(_split_symbols, _TOKEN.finditer(text))))
 
 
 def _with_tokens(text: str, tokens: Iterator[str]) -> str:
-    return _TOKEN.sub(lambda _: next(tokens), text)
+    return _TOKEN.sub(lambda match: "".join(islice(tokens, len(_split_symbols(match)))), text)
 
 
 def _normalized(tokens: tuple[str, ...]) -> tuple[str, ...]:
