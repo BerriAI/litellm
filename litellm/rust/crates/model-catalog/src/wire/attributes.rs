@@ -1,0 +1,492 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use litellm_cost::money::UnitPrice;
+use serde::de::{self, Deserializer};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{DateCause, Error, Repr};
+use crate::vocabulary::{
+    AudioFormat, EffortLevel, Endpoint, InputModality, Mode, OutputModality, VertexAiAudioApi,
+};
+use crate::wire::blocks::SearchContextCostPerQuery;
+use crate::wire::lax::{Count, NumericCount};
+
+macro_rules! attributes {
+    ($($(#[$doc:meta])* $name:ident: $ty:ty $(as $via:ty)?),* $(,)?) => {
+        /// The named, non-price fields of a catalog entry.
+        #[derive(Clone, Debug, Default, PartialEq)]
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+        pub struct Attributes {
+            $($(#[$doc])* pub $name: Option<$ty>,)*
+        }
+
+        impl Attributes {
+            pub(crate) fn read(
+                &mut self,
+                key: &str,
+                value: &Value,
+            ) -> Option<Result<(), serde_json::Error>> {
+                match key {
+                    $(stringify!($name) => Some(
+                        attributes!(@read value, $ty $(, $via)?).map(|read| self.$name = Some(read)),
+                    ),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+    (@read $value:ident, $ty:ty) => {
+        <$ty as Deserialize>::deserialize($value)
+    };
+    (@read $value:ident, $ty:ty, $via:ty) => {
+        serde_with::de::DeserializeAsWrap::<$ty, $via>::deserialize($value)
+            .map(serde_with::de::DeserializeAsWrap::into_inner)
+    };
+}
+
+attributes! {
+    /// Model this row is another name for; such a row carries no other key.
+    alias_of: String,
+    /// Other names this entry is served under.
+    aliases: Vec<String>,
+    audio_transcription_config: String,
+    bedrock_converse_reasoning_signer: String,
+    bedrock_converse_supports_strict_tools: bool,
+    bedrock_invoke_takes_openai_chat_body: bool,
+    /// Highest reasoning effort the Bedrock output_config accepts for this model.
+    bedrock_output_config_effort_ceiling: EffortLevel,
+    comment: String,
+    /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
+    default_reasoning_effort: EffortLevel,
+    /// Date the provider deprecates the model, YYYY-MM-DD.
+    deprecation_date: IsoDate,
+    gemini_audio_only_live: bool,
+    gemini_native_audio: bool,
+    input_cost_per_token_cache_hit: UnitPrice,
+    /// Databricks units, not USD.
+    input_dbu_cost_per_token: Dbu,
+    /// LiteLLM provider slug; one of https://docs.litellm.ai/docs/providers.
+    litellm_provider: String,
+    /// Maximum input plus output tokens of one request, when the provider counts both against one shared window.
+    max_context_tokens: u64 as Count,
+    /// Maximum prompt/context tokens the model accepts.
+    max_input_tokens: u64 as Count,
+    /// Maximum tokens the model can generate in one response.
+    max_output_tokens: u64 as Count,
+    /// Legacy field: max output tokens if the provider specifies it, else max input tokens.
+    max_tokens: u64 as Count,
+    /// Free-form notes about the entry (e.g. pricing derivation).
+    metadata: BTreeMap<String, Value>,
+    /// Input tokens billed per request even when the prompt is shorter.
+    min_billed_input_tokens: u64 as Count,
+    /// Primary API surface / task type of the model.
+    mode: Mode,
+    /// Databricks units, not USD.
+    output_dbu_cost_per_token: Dbu,
+    /// Embedding dimension for embedding models.
+    output_vector_size: u64 as Count,
+    /// Most prompt cache breakpoints a request may carry; absent means four.
+    prompt_cache_max_breakpoints: u64 as Count,
+    /// Smallest prefix the provider will actually cache; absent means the provider default applies.
+    prompt_cache_min_tokens: u64 as Count,
+    /// Provider-internal routing hints (e.g. bedrock_invocation_schema).
+    provider_specific_entry: BTreeMap<String, Value>,
+    reasoning_contexts: Vec<String>,
+    /// Exact reasoning_effort levels this deployment accepts; wins over supports_* flags.
+    reasoning_effort_levels: Vec<EffortLevel>,
+    reasoning_modes: Vec<String>,
+    /// Provider default requests-per-minute limit.
+    rpm: u64 as Count,
+    /// Grounded search requests the provider includes for free before search is billed.
+    search_free_requests: SearchFreeRequests,
+    /// URL of the provider pricing/model page this entry was taken from.
+    source: String,
+    /// Model the provider recommends migrating to before `deprecation_date`, as a catalog key when one exists.
+    successor_model: String,
+    /// Whether the provider keeps serving this name with `successor_model` after `deprecation_date` instead of shutting it down.
+    routes_to_successor: bool,
+    /// URL of the provider page or feed `deprecation_date` was read from.
+    deprecation_source: String,
+    /// Audio container formats the model can return.
+    supported_audio_formats: Vec<AudioFormat>,
+    /// OpenAI-style API routes this model can be called through, e.g. /v1/chat/completions.
+    supported_endpoints: Vec<Endpoint>,
+    /// Input modalities the model accepts.
+    supported_modalities: Vec<InputModality>,
+    /// Output modalities the model can produce.
+    supported_output_modalities: Vec<OutputModality>,
+    /// Cloud regions the model is available in ('global' or region ids).
+    supported_regions: Vec<String>,
+    thinking_always_on: bool,
+    /// Whether the model thinks when the request carries no thinking param.
+    thinking_on_by_default: bool,
+    token_count_framing: u64 as NumericCount,
+    token_count_model: TokenCountModel,
+    token_count_non_thinking_framing: u64 as NumericCount,
+    token_count_responses_framing: u64 as NumericCount,
+    /// The request fields this host reads to turn thinking on or off on a native /v1/responses request.
+    token_count_responses_thinking_switches: Vec<TokenCountThinkingSwitch>,
+    token_count_responses_tool_framing: u64 as NumericCount,
+    token_count_thinking_framing: u64 as NumericCount,
+    /// Whether a token count adds this host's thinking framing when the request does not turn thinking on or off.
+    token_count_thinking_on_by_default: bool,
+    /// The request fields this host reads to turn thinking on or off.
+    token_count_thinking_switches: Vec<TokenCountThinkingSwitch>,
+    token_count_tokenizer: TokenCountTokenizer,
+    token_count_tool_framing: u64 as NumericCount,
+    token_count_tool_template: TokenCountToolTemplate,
+    /// Provider default tokens-per-minute limit.
+    tpm: u64 as Count,
+    use_openai_responses_path: bool,
+    uses_embed_content: bool,
+    vertex_ai_audio_api: VertexAiAudioApi,
+    /// Whether web search is billed per query or per prompt.
+    web_search_billing_unit: WebSearchBillingUnit,
+    /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.
+    web_search_tool_cost_per_query: SearchContextCostPerQuery,
+}
+
+/// The model whose provider token counter counts tokens for this entry.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct TokenCountModel {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub litellm_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
+/// Free grounded search requests per period, shared across the models of one group.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct SearchFreeRequests {
+    pub count: u64,
+    pub period: FreeRequestPeriod,
+    pub shared_group: String,
+}
+
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum FreeRequestPeriod {
+    Day,
+    Month,
+}
+
+/// Local tokenizer that counts tokens for this entry.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenCountTokenizer {
+    KimiK3,
+}
+
+/// A request field a host reads to turn thinking on or off.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash, strum::VariantArray)]
+pub enum TokenCountThinkingSwitch {
+    #[serde(rename = "reasoning_effort")]
+    ReasoningEffort,
+    #[serde(rename = "thinking")]
+    Thinking,
+    #[serde(rename = "reasoning.effort")]
+    ReasoningObjectEffort,
+    #[serde(rename = "reasoning.enabled")]
+    ReasoningObjectEnabled,
+    #[serde(rename = "chat_template_kwargs.thinking")]
+    ChatTemplateThinking,
+    #[serde(rename = "chat_template_kwargs.enable_thinking")]
+    ChatTemplateEnableThinking,
+}
+
+/// Grok chat template whose tool rendering counts this entry's tools.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash, strum::VariantArray)]
+pub enum TokenCountToolTemplate {
+    #[serde(rename = "grok-4.1")]
+    Grok41,
+    #[serde(rename = "grok-4.3")]
+    Grok43,
+}
+
+/// Whether web search is billed per query or per prompt.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchBillingUnit {
+    PerQuery,
+    PerPrompt,
+}
+
+/// A non-negative amount of Databricks units.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct Dbu(f64);
+
+impl Dbu {
+    pub fn new(units: f64) -> Option<Self> {
+        (units.is_finite() && units >= 0.0).then_some(Self(units))
+    }
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Dbu {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let units = f64::deserialize(deserializer)?;
+        Self::new(units).ok_or_else(|| {
+            de::Error::invalid_value(
+                de::Unexpected::Float(units),
+                &"a non-negative number of Databricks units",
+            )
+        })
+    }
+}
+
+/// A calendar date written YYYY-MM-DD.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde_with::DeserializeFromStr,
+    serde_with::SerializeDisplay,
+)]
+pub struct IsoDate(pub time::Date);
+
+impl FromStr for IsoDate {
+    type Err = Error;
+
+    fn from_str(date: &str) -> Result<Self, Self::Err> {
+        let mut parts = date.split('-');
+        let (Some(year), Some(month), Some(day), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(Repr::InvalidDate { cause: None }.into());
+        };
+        if year.len() != 4 || month.len() != 2 || day.len() != 2 {
+            return Err(Repr::InvalidDate { cause: None }.into());
+        }
+        let number = |part: &str| part.parse::<u8>().map_err(DateCause::from);
+        let month = time::Month::try_from(number(month)?).map_err(DateCause::from)?;
+        time::Date::from_calendar_date(year.parse().map_err(DateCause::from)?, month, number(day)?)
+            .map(Self)
+            .map_err(DateCause::from)
+            .map_err(Error::from)
+    }
+}
+
+impl fmt::Display for IsoDate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:04}-{:02}-{:02}",
+            self.0.year(),
+            u8::from(self.0.month()),
+            self.0.day()
+        )
+    }
+}
+
+#[cfg(feature = "schema")]
+mod schema {
+    use std::borrow::Cow;
+
+    use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+
+    use super::{Dbu, IsoDate};
+
+    impl JsonSchema for IsoDate {
+        fn inline_schema() -> bool {
+            true
+        }
+        fn schema_name() -> Cow<'static, str> {
+            "IsoDate".into()
+        }
+        fn json_schema(_: &mut SchemaGenerator) -> Schema {
+            json_schema!({
+                "type": "string",
+                "format": "date",
+                "pattern": r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$"
+            })
+        }
+    }
+
+    impl JsonSchema for Dbu {
+        fn inline_schema() -> bool {
+            true
+        }
+        fn schema_name() -> Cow<'static, str> {
+            "Dbu".into()
+        }
+        fn json_schema(_: &mut SchemaGenerator) -> Schema {
+            json_schema!({"type": "number", "minimum": 0})
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::*;
+
+    #[rstest]
+    #[case::leap_day("2028-02-29", true)]
+    #[case::not_a_leap_year("2026-02-29", false)]
+    #[case::impossible_day("2026-02-31", false)]
+    #[case::one_digit_month("2026-2-01", false)]
+    #[case::extra_part("2026-02-01-01", false)]
+    fn iso_dates_are_real_calendar_dates(#[case] text: &str, #[case] valid: bool) {
+        assert_eq!(text.parse::<IsoDate>().is_ok(), valid);
+    }
+
+    #[rstest]
+    #[case::count_written_as_text("max_tokens", json!("8192"), true)]
+    #[case::negative_count("max_tokens", json!(-1), false)]
+    #[case::known_mode("mode", json!("chat"), true)]
+    #[case::unknown_mode("mode", json!("chatt"), false)]
+    #[case::negative_dbu("input_dbu_cost_per_token", json!(-1), false)]
+    #[case::successor_model("successor_model", json!("gpt-6-luna"), true)]
+    #[case::successor_model_not_a_name("successor_model", json!(["gpt-6-luna"]), false)]
+    #[case::routes_to_successor("routes_to_successor", json!(true), true)]
+    #[case::routes_to_successor_not_a_flag("routes_to_successor", json!("yes"), false)]
+    #[case::web_search_tool_cost_per_query("web_search_tool_cost_per_query", json!({"search_context_size_medium": 0.01}), true)]
+    #[case::web_search_tool_cost_per_query_unknown_size("web_search_tool_cost_per_query", json!({"search_context_size_huge": 0.01}), false)]
+    #[case::reasoning_signer("bedrock_converse_reasoning_signer", json!("oai"), true)]
+    #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
+    #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
+    #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
+    #[case::deprecation_source("deprecation_source", json!("https://developers.openai.com/api/docs/deprecations"), true)]
+    #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
+    #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
+    #[case::thinking_on_by_default_not_a_flag("thinking_on_by_default", json!("yes"), false)]
+    #[case::reasoning_contexts("reasoning_contexts", json!(["reasoning", "non_reasoning"]), true)]
+    #[case::reasoning_modes("reasoning_modes", json!(["none", "adaptive"]), true)]
+    #[case::reasoning_context_not_a_list("reasoning_contexts", json!("reasoning"), false)]
+    #[case::reasoning_mode_not_a_string("reasoning_modes", json!([1]), false)]
+    #[case::framing("token_count_framing", json!(12), true)]
+    #[case::framing_written_as_text("token_count_framing", json!("12"), false)]
+    #[case::framing_written_as_whole_float("token_count_framing", json!(12.0), true)]
+    #[case::fractional_tool_framing("token_count_tool_framing", json!(1.5), false)]
+    #[case::tool_framing("token_count_tool_framing", json!(214), true)]
+    #[case::tool_framing_written_as_text("token_count_tool_framing", json!("214"), false)]
+    #[case::tool_framing_as_a_flag("token_count_tool_framing", json!(true), false)]
+    #[case::negative_tool_framing("token_count_tool_framing", json!(-1), false)]
+    #[case::responses_framing("token_count_responses_framing", json!(38), true)]
+    #[case::responses_framing_as_a_flag("token_count_responses_framing", json!(false), false)]
+    #[case::responses_tool_framing("token_count_responses_tool_framing", json!(267), true)]
+    #[case::responses_tool_framing_written_as_text("token_count_responses_tool_framing", json!("267"), false)]
+    #[case::thinking_framing("token_count_thinking_framing", json!(24), true)]
+    #[case::thinking_framing_as_a_flag("token_count_thinking_framing", json!(true), false)]
+    #[case::non_thinking_framing("token_count_non_thinking_framing", json!(23), true)]
+    #[case::negative_non_thinking_framing("token_count_non_thinking_framing", json!(-3), false)]
+    #[case::non_thinking_framing_written_as_text("token_count_non_thinking_framing", json!("23"), false)]
+    #[case::count_thinking_on_by_default("token_count_thinking_on_by_default", json!(true), true)]
+    #[case::count_thinking_on_by_default_not_a_flag("token_count_thinking_on_by_default", json!("yes"), false)]
+    #[case::thinking_switches(
+        "token_count_thinking_switches",
+        json!([
+            "reasoning_effort",
+            "thinking",
+            "reasoning.effort",
+            "reasoning.enabled",
+            "chat_template_kwargs.thinking",
+            "chat_template_kwargs.enable_thinking",
+        ]),
+        true
+    )]
+    #[case::no_thinking_switches("token_count_thinking_switches", json!([]), true)]
+    #[case::unknown_thinking_switch("token_count_thinking_switches", json!(["reasoning"]), false)]
+    #[case::thinking_switches_not_a_list("token_count_thinking_switches", json!("reasoning_effort"), false)]
+    #[case::responses_thinking_switches(
+        "token_count_responses_thinking_switches",
+        json!(["reasoning.effort", "reasoning.enabled"]),
+        true
+    )]
+    #[case::unknown_responses_thinking_switch("token_count_responses_thinking_switches", json!(["enabled"]), false)]
+    #[case::grok_4_1_tool_template("token_count_tool_template", json!("grok-4.1"), true)]
+    #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
+    #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
+    fn each_attribute_reads_its_own_type(
+        #[case] key: &str,
+        #[case] value: Value,
+        #[case] valid: bool,
+    ) {
+        assert_eq!(
+            Attributes::default()
+                .read(key, &value)
+                .map(|read| read.is_ok()),
+            Some(valid)
+        );
+    }
+
+    #[rstest]
+    #[case::reasoning_effort("reasoning_effort", TokenCountThinkingSwitch::ReasoningEffort)]
+    #[case::thinking("thinking", TokenCountThinkingSwitch::Thinking)]
+    #[case::reasoning_object_effort(
+        "reasoning.effort",
+        TokenCountThinkingSwitch::ReasoningObjectEffort
+    )]
+    #[case::reasoning_object_enabled(
+        "reasoning.enabled",
+        TokenCountThinkingSwitch::ReasoningObjectEnabled
+    )]
+    #[case::chat_template_thinking(
+        "chat_template_kwargs.thinking",
+        TokenCountThinkingSwitch::ChatTemplateThinking
+    )]
+    #[case::chat_template_enable_thinking(
+        "chat_template_kwargs.enable_thinking",
+        TokenCountThinkingSwitch::ChatTemplateEnableThinking
+    )]
+    fn each_thinking_switch_reads_and_writes_its_field_name(
+        #[case] name: &str,
+        #[case] switch: TokenCountThinkingSwitch,
+    ) {
+        assert_eq!(
+            serde_json::from_value::<TokenCountThinkingSwitch>(json!(name)).unwrap(),
+            switch
+        );
+        assert_eq!(serde_json::to_value(switch).unwrap(), json!(name));
+    }
+
+    #[rstest]
+    fn keys_that_are_not_attributes_are_left_to_the_caller() {
+        assert!(
+            Attributes::default()
+                .read("input_cost_per_token", &json!(1))
+                .is_none()
+        );
+    }
+
+    #[rstest]
+    fn reasoning_metadata_is_retained() {
+        let mut attributes = Attributes::default();
+        attributes
+            .read("reasoning_contexts", &json!(["reasoning", "non_reasoning"]))
+            .unwrap()
+            .unwrap();
+        attributes
+            .read("reasoning_modes", &json!(["none", "adaptive"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            attributes.reasoning_contexts.unwrap(),
+            ["reasoning", "non_reasoning"]
+        );
+        assert_eq!(attributes.reasoning_modes.unwrap(), ["none", "adaptive"]);
+    }
+}

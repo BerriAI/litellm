@@ -3,6 +3,9 @@
 import json
 import logging
 import re
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+from typing import Final
 
 import httpx
 import pytest
@@ -158,11 +161,21 @@ def test_complete_url_appends_to_openai_v1_base():
     assert url == "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1/chat/completions"
 
 
-def test_complete_url_sends_to_the_runtime_endpoint_over_api_base_like_converse(monkeypatch):
+SIGNING_HOST_API_BASES: Final = pytest.mark.parametrize(
+    "api_base",
+    ["https://signing-host.example.com", "https://signing-host.example.com/openai/v1/chat/completions"],
+    ids=["bare", "full-chat-url"],
+)
+
+
+@SIGNING_HOST_API_BASES
+def test_complete_url_sends_to_the_runtime_endpoint_over_api_base_like_converse(
+    monkeypatch: pytest.MonkeyPatch, api_base: str
+) -> None:
     monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
-    cfg = AmazonBedrockRuntimeChatCompletionsConfig()
-    url = cfg.get_complete_url(
-        api_base="https://signing-host.example.com",
+    cfg: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+    url: Final = cfg.get_complete_url(
+        api_base=api_base,
         api_key=None,
         model="us.openai.gpt-5.6-sol",
         optional_params={"aws_region_name": "us-east-1", "aws_bedrock_runtime_endpoint": "https://egress.example.com/"},
@@ -182,6 +195,94 @@ def test_complete_url_sends_to_the_env_runtime_endpoint_over_api_base_like_conve
         litellm_params={},
     )
     assert url == "https://env-egress.example.com/openai/v1/chat/completions"
+
+
+@SIGNING_HOST_API_BASES
+def test_complete_url_skips_an_unused_malformed_region_when_api_base_is_set(
+    monkeypatch: pytest.MonkeyPatch, api_base: str
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    url: Final = AmazonBedrockRuntimeChatCompletionsConfig().get_complete_url(
+        api_base=api_base,
+        api_key=None,
+        model="us.openai.gpt-5.6-sol",
+        optional_params={
+            "aws_region_name": "Not A Region",
+            "aws_bedrock_runtime_endpoint": "https://egress.example.com",
+        },
+        litellm_params={},
+    )
+    assert url == "https://egress.example.com/openai/v1/chat/completions"
+
+
+@pytest.mark.parametrize("api_base", [None, "https://signing-host.example.com/openai/v1/chat/completions"])
+def test_complete_url_uses_a_full_chat_completions_runtime_endpoint_as_is(
+    monkeypatch: pytest.MonkeyPatch, api_base: str | None
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    url: Final = AmazonBedrockRuntimeChatCompletionsConfig().get_complete_url(
+        api_base=api_base,
+        api_key=None,
+        model="us.openai.gpt-5.6-sol",
+        optional_params={
+            "aws_region_name": "us-east-1",
+            "aws_bedrock_runtime_endpoint": "https://egress.example.com/gateway/openai/v1/chat/completions/",
+        },
+        litellm_params={},
+    )
+    assert url == "https://egress.example.com/gateway/openai/v1/chat/completions"
+
+
+@pytest.mark.parametrize(
+    "optional_params",
+    [{}, {"aws_region_name": "Not A Region"}, {"aws_region_name": "us-east-1", "aws_bedrock_runtime_endpoint": ""}],
+    ids=["no-region", "unused-malformed-region", "empty-runtime-endpoint"],
+)
+def test_complete_url_uses_a_full_chat_completions_api_base_as_is_without_a_runtime_endpoint(
+    monkeypatch: pytest.MonkeyPatch, optional_params: dict[str, str]
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    url: Final = AmazonBedrockRuntimeChatCompletionsConfig().get_complete_url(
+        api_base="https://gateway.example.com/bedrock/openai/v1/chat/completions/",
+        api_key=None,
+        model="us.openai.gpt-5.6-sol",
+        optional_params=optional_params,
+        litellm_params={},
+    )
+    assert url == "https://gateway.example.com/bedrock/openai/v1/chat/completions"
+
+
+def test_complete_url_keeps_a_full_chat_completions_api_base_over_the_env_runtime_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", "https://env-egress.example.com")
+    url: Final = AmazonBedrockRuntimeChatCompletionsConfig().get_complete_url(
+        api_base="https://gateway.example.com/bedrock/openai/v1/chat/completions",
+        api_key=None,
+        model="us.openai.gpt-5.6-sol",
+        optional_params={"aws_region_name": "us-east-1"},
+        litellm_params={},
+    )
+    assert url == "https://gateway.example.com/bedrock/openai/v1/chat/completions"
+
+
+@pytest.mark.parametrize(
+    "runtime_endpoint",
+    ["https://egress.example.com/openai/v1/responses", "https://egress.example.com/v1/responses/"],
+)
+@pytest.mark.parametrize("api_base", [None, "https://signing-host.example.com/openai/v1/chat/completions"])
+def test_complete_url_swaps_a_responses_route_on_the_runtime_endpoint_for_chat_completions(
+    monkeypatch: pytest.MonkeyPatch, api_base: str | None, runtime_endpoint: str
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    url: Final = AmazonBedrockRuntimeChatCompletionsConfig().get_complete_url(
+        api_base=api_base,
+        api_key=None,
+        model="us.openai.gpt-5.6-sol",
+        optional_params={"aws_region_name": "us-east-1", "aws_bedrock_runtime_endpoint": runtime_endpoint},
+        litellm_params={},
+    )
+    assert url == "https://egress.example.com/openai/v1/chat/completions"
 
 
 @pytest.mark.parametrize("digits", [4, 4301, 30000])
@@ -292,6 +393,232 @@ def test_completion_posts_runtime_chat_completions(local_cost_map, fake_aws_env)
     assert body["model"] == "us.xai.grok-4.6"
     assert body["messages"] == [{"role": "user", "content": "hello"}]
     assert "inferenceConfig" not in body
+
+
+EXPLICIT_BREAKPOINT: Final = {"mode": "explicit"}
+PROMPT_CACHE_OPTIONS: Final = {"mode": "explicit", "ttl": "30m"}
+
+
+def _messages_with_a_marked_prefix(breakpoint):
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "stable prefix", "prompt_cache_breakpoint": breakpoint},
+                {"type": "text", "text": "variable suffix"},
+            ],
+        }
+    ]
+
+
+async def _transformed_body(model, messages, litellm_params, is_async, optional_params=None):
+    cfg: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+    request: Final = {
+        "model": model,
+        "messages": messages,
+        "optional_params": dict(optional_params or {}),
+        "litellm_params": litellm_params,
+        "headers": {},
+    }
+    return await cfg.async_transform_request(**request) if is_async else cfg.transform_request(**request)
+
+
+@pytest.mark.parametrize("model", ["global.openai.gpt-6.1-sol", "global.openai.gpt-6.2-sol"])
+@pytest.mark.parametrize("options_via", ["top_level", "extra_body"])
+def test_native_chat_sends_a_content_part_cache_breakpoint_under_drop_params(
+    local_cost_map, fake_aws_env, model, options_via
+):
+    requests, client = _recording_client(json=_chat_completion_json("ok", model))
+    options: Final = (
+        {"prompt_cache_options": PROMPT_CACHE_OPTIONS}
+        if options_via == "top_level"
+        else {"extra_body": {"prompt_cache_options": PROMPT_CACHE_OPTIONS}}
+    )
+
+    litellm.completion(
+        model=f"bedrock/{model}",
+        messages=_messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT),
+        drop_params=True,
+        client=client,
+        **options,
+    )
+
+    (request,) = requests
+    assert request.url.path == "/openai/v1/chat/completions"
+    body: Final = json.loads(request.content)
+    assert body["prompt_cache_options"] == PROMPT_CACHE_OPTIONS
+    assert body["messages"][0]["content"] == _messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT)[0]["content"]
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["global.openai.gpt-6.2-sol", "chat_completions/openai.gpt-oss-20b-1:0", "chat_completions/us.xai.grok-4.6"],
+)
+def test_native_chat_sends_the_client_cache_breakpoint_untouched_without_drop_params(
+    local_cost_map, fake_aws_env, model
+):
+    requests, client = _recording_client(json=_chat_completion_json("ok", model.removeprefix("chat_completions/")))
+    breakpoint_with_ttl: Final = {"mode": "explicit", "ttl": "30m"}
+
+    litellm.completion(
+        model=f"bedrock/{model}",
+        messages=_messages_with_a_marked_prefix(breakpoint_with_ttl),
+        drop_params=False,
+        client=client,
+    )
+
+    (request,) = requests
+    body: Final = json.loads(request.content)
+    assert body["messages"][0]["content"][0]["prompt_cache_breakpoint"] == breakpoint_with_ttl
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "model, model_info, keeps_breakpoint",
+    [
+        ("global.openai.gpt-6.2-sol", None, True),
+        ("global.openai.gpt-7-sol", None, False),
+        ("vendor.native-model-v1:0", {"supports_openai_prompt_cache_breakpoint": True}, True),
+        ("global.openai.gpt-6.2-sol", {"supports_openai_prompt_cache_breakpoint": False}, False),
+        ("global.openai.gpt-5.5", None, False),
+        ("openai.gpt-oss-20b-1:0", None, False),
+        ("us.xai.grok-4.6", None, False),
+        ("us.xai.grok-4.6", {"supports_openai_prompt_cache_breakpoint": True}, True),
+    ],
+)
+async def test_native_chat_keeps_a_cache_breakpoint_under_drop_params_only_where_the_model_reads_it(
+    local_cost_map, model, model_info, keeps_breakpoint, is_async
+):
+    litellm_params: Final = {"drop_params": True, **({"model_info": model_info} if model_info is not None else {})}
+
+    body: Final = await _transformed_body(
+        model, _messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT), litellm_params, is_async
+    )
+
+    marker: Final = {"prompt_cache_breakpoint": EXPLICIT_BREAKPOINT} if keeps_breakpoint else {}
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": "stable prefix", **marker},
+        {"type": "text", "text": "variable suffix"},
+    ]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("supported", [True, False])
+async def test_native_chat_reads_breakpoint_support_from_the_catalog_for_any_model_name(
+    local_cost_map, supported, is_async
+):
+    model: Final = "vendor.native-model-v1:0"
+    litellm.register_model(
+        {model: {"litellm_provider": "bedrock", "supports_openai_prompt_cache_breakpoint": supported}}
+    )
+
+    body: Final = await _transformed_body(
+        model, _messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT), {"drop_params": True}, is_async
+    )
+
+    marker: Final = {"prompt_cache_breakpoint": EXPLICIT_BREAKPOINT} if supported else {}
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": "stable prefix", **marker},
+        {"type": "text", "text": "variable suffix"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "breakpoint, sent",
+    [
+        ({"mode": "explicit", "ttl": "30m"}, EXPLICIT_BREAKPOINT),
+        ({"mode": "implicit"}, None),
+    ],
+)
+async def test_native_chat_cuts_a_kept_cache_breakpoint_down_to_the_chat_completions_shape(
+    local_cost_map, breakpoint, sent
+):
+    body: Final = await _transformed_body(
+        "global.openai.gpt-6.2-sol", _messages_with_a_marked_prefix(breakpoint), {"drop_params": True}, False
+    )
+
+    assert body["messages"][0]["content"][0].get("prompt_cache_breakpoint") == sent
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_native_chat_keeping_content_part_breakpoints_still_strips_every_other_cache_mark(
+    local_cost_map, is_async
+):
+    messages: Final = [
+        {
+            "role": "user",
+            "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT,
+            "content": [
+                {"type": "text", "text": "question", "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT},
+                {"type": "text", "text": "anthropic marked", "cache_control": {"type": "ephemeral"}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"},
+                    "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT,
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [{"type": "text", "text": "result", "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT}],
+        },
+    ]
+    tools: Final = [
+        {
+            "type": "function",
+            "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT,
+            "function": {
+                "name": "lookup",
+                "parameters": {"type": "object"},
+                "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT,
+            },
+        }
+    ]
+
+    body: Final = await _transformed_body(
+        "global.openai.gpt-6.2-sol", messages, {"drop_params": True}, is_async, optional_params={"tools": tools}
+    )
+
+    user, *rest = body["messages"]
+    assert user["content"] == [
+        {"type": "text", "text": "question", "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT},
+        {"type": "text", "text": "anthropic marked"},
+    ]
+    assert "prompt_cache_breakpoint" not in user
+    assert "prompt_cache_breakpoint" not in json.dumps(rest)
+    assert "prompt_cache_breakpoint" not in json.dumps(body["tools"])
+    assert body["tools"][0]["function"]["name"] == "lookup"
+
+
+@pytest.mark.parametrize(
+    "model, extra",
+    [
+        ("bedrock/converse/global.openai.gpt-6.2-sol", {}),
+        ("bedrock/global.openai.gpt-6.2-sol", {"top_k": 5}),
+    ],
+)
+def test_converse_served_gpt_requests_still_send_no_prompt_cache_breakpoint(local_cost_map, fake_aws_env, model, extra):
+    requests, client = _recording_client(json=CONVERSE_JSON)
+
+    litellm.completion(
+        model=model,
+        messages=_messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT),
+        drop_params=True,
+        client=client,
+        **extra,
+    )
+
+    (request,) = requests
+    assert request.url.raw_path == b"/model/global.openai.gpt-6.2-sol/converse"
+    assert b"prompt_cache_breakpoint" not in request.content
 
 
 def test_completion_keeps_the_aws_request_id_as_a_provider_header(local_cost_map, fake_aws_env):
@@ -827,6 +1154,36 @@ def test_supported_params_include_reasoning_effort_for_gpt56(local_cost_map):
             ("logit_bias", "n"),
             ("frequency_penalty", "presence_penalty", "stop", "logprobs", "reasoning_effort"),
         ),
+        (
+            "bedrock/chat_completions/global.amazon.ergo-1.0",
+            ("stop", "n"),
+            ("max_tokens", "reasoning_effort", "tools", "temperature", "top_p"),
+        ),
+        (
+            "qwen.qwen3-32b-v1:0",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "mistral.mistral-large-3-675b-instruct",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "us.qwen.qwen3-coder-30b-a3b-v1:0",
+            ("logit_bias", "n"),
+            ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "qwen.qwen3-235b-a22b-2507-v1:0",
+            ("n",),
+            ("logit_bias", "frequency_penalty", "stop", "tools", "response_format"),
+        ),
+        (
+            "mistral.devstral-2-123b",
+            ("n",),
+            ("logit_bias", "frequency_penalty", "stop", "tools", "response_format"),
+        ),
     ],
 )
 def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, model, refused, kept):
@@ -836,10 +1193,50 @@ def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, mod
 
 
 @pytest.mark.parametrize(
+    "model, row_supports_sampling, sampling_kept",
+    [
+        ("us.amazon.ergo-1.0", True, True),
+        ("us.amazon.ergo-1.0", False, False),
+        ("us.example.reasoner-1", False, False),
+        ("us.anthropic.claude-opus-5-5", False, True),
+        ("us.openai.gpt-daybreak-blue-6-sol", False, True),
+    ],
+)
+def test_sampling_params_follow_the_cost_map_row(
+    local_cost_map: None, fake_aws_env: None, model: str, row_supports_sampling: bool, sampling_kept: bool
+) -> None:
+    row: Final = {
+        "litellm_provider": "bedrock_converse",
+        "mode": "chat",
+        "supports_sampling_params": row_supports_sampling,
+    }
+    litellm.register_model({model: row})
+    requests, client = _recording_client(json=_chat_completion_json("ok", model))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model}",
+        messages=[{"role": "user", "content": "hello"}],
+        temperature=0.2,
+        top_p=0.9,
+        drop_params=True,
+        client=client,
+    )
+    sent: Final = json.loads(requests[0].content)
+    assert (sent.get("temperature"), sent.get("top_p")) == ((0.2, 0.9) if sampling_kept else (None, None))
+
+
+@pytest.mark.parametrize(
     "model, param",
     [
         ("bedrock/chat_completions/us.xai.grok-4.6", {"presence_penalty": 0.5}),
         ("bedrock/chat_completions/openai.gpt-oss-20b-1:0", {"logit_bias": {"1": 1}}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"temperature": 0.2}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"top_p": 0.9}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"stop": ["7"]}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"reasoning_effort": "none"}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"reasoning_effort": "minimal"}),
+        ("bedrock/chat_completions/us.openai.gpt-6.1-sol", {"reasoning_effort": "none"}),
+        ("bedrock/chat_completions/qwen.qwen3-32b-v1:0", {"logit_bias": {"1": 1}}),
+        ("bedrock/chat_completions/mistral.mistral-large-3-675b-instruct", {"logit_bias": {"1": 1}}),
     ],
     ids=lambda value: value if isinstance(value, str) else next(iter(value)),
 )
@@ -855,6 +1252,99 @@ def test_refused_params_are_dropped_or_refused_before_reaching_aws(local_cost_ma
 
     assert str(requests[0].url).endswith("/openai/v1/chat/completions")
     assert param.keys().isdisjoint(json.loads(requests[0].content))
+
+
+@pytest.mark.parametrize(
+    "model_id, reasoning_effort",
+    [
+        ("us.openai.gpt-5.4", "minimal"),
+        ("global.openai.gpt-5.5", "minimal"),
+        ("us.openai.gpt-6-sol", "none"),
+        ("us.amazon.ergo-1.0", "low"),
+    ],
+)
+def test_effort_levels_aws_takes_reach_it_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None, model_id: str, reasoning_effort: str
+) -> None:
+    """AWS's native endpoint takes GPT 5.4's and 5.5's ``minimal`` and GPT 6 Sol's ``none`` (checked live on
+    2026-12-05), so those levels are sent as is, even without drop_params."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model_id}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=reasoning_effort,
+        client=client,
+    )
+    assert json.loads(requests[0].content)["reasoning_effort"] == reasoning_effort
+
+
+@pytest.mark.parametrize("row_takes_minimal_natively", [True, False])
+def test_chat_completions_minimal_follows_the_route_flag_on_the_row(
+    local_cost_map: None, fake_aws_env: None, row_takes_minimal_natively: bool
+) -> None:
+    """A row that turns ``minimal`` off for Converse lets it through on the native route only when it sets
+    ``supports_bedrock_chat_completions_minimal_reasoning_effort``, whatever the model is called."""
+    model_id: Final = "us.example.reasoner-2"
+    litellm.register_model(
+        {
+            model_id: {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_minimal_reasoning_effort": False,
+                "supports_bedrock_chat_completions_minimal_reasoning_effort": row_takes_minimal_natively,
+            }
+        }
+    )
+    requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model_id}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="minimal",
+        drop_params=True,
+        client=client,
+    )
+    sent: Final = json.loads(requests[0].content)
+    assert sent.get("reasoning_effort") == ("minimal" if row_takes_minimal_natively else None)
+
+
+def test_amazon_ergo_sends_its_fixed_sampling_values_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None
+) -> None:
+    """AWS's native endpoint takes Ergo's ``temperature`` only at 1 and ``top_p`` only at 0.99, so those values go
+    through while any other is refused before sending."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", "us.amazon.ergo-1.0"))
+    litellm.completion(
+        model="bedrock/chat_completions/us.amazon.ergo-1.0",
+        messages=[{"role": "user", "content": "hello"}],
+        temperature=1,
+        top_p=0.99,
+        client=client,
+    )
+    sent: Final = json.loads(requests[0].content)
+    assert (sent["temperature"], sent["top_p"]) == (1, 0.99)
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize("reasoning_effort", ["ultra", "HIGH"])
+def test_amazon_ergo_refuses_an_effort_level_that_does_not_exist_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None, reasoning_effort: str, drop_params: bool
+) -> None:
+    """The native route refuses an unknown level the way Converse does, listing the levels the row takes, with or
+    without drop_params, so the typo never reaches AWS."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", "us.amazon.ergo-1.0"))
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"reasoning_effort={reasoning_effort!r}") as refused:
+        litellm.completion(
+            model="bedrock/chat_completions/us.amazon.ergo-1.0",
+            messages=[{"role": "user", "content": "hello"}],
+            reasoning_effort=reasoning_effort,
+            drop_params=drop_params,
+            client=client,
+        )
+    assert refused.value.status_code == 400
+    assert "high" in str(refused.value)
+    assert "minimal" not in str(refused.value)
+    assert requests == []
 
 
 @pytest.mark.parametrize("reasoning_effort", [3, ["high"]], ids=["int", "list"])
@@ -940,6 +1430,7 @@ def test_split_reasoning_tag_drops_an_empty_tag():
         "<reas",
         "Hello <reasoning>later</reasoning>",
         "<reasoning></reasoning>",
+        "<reasoning>91 is 7</reasoning><reasoning> times 1</reasoning>\n<reasoning>3</reasoning>\n\nNo.",
     ],
 )
 @pytest.mark.parametrize("chunk_size", [1, 3, 7])
@@ -973,6 +1464,11 @@ def _run_splitter(chunks):
 
 def test_reasoning_tag_splitter_handles_tags_split_across_chunks():
     assert _run_splitter(["<reas", "oning>I think", " so</reas", "oning>\n\nHel", "lo"]) == ("I think so", "Hello")
+
+
+def test_reasoning_tag_splitter_joins_reasoning_wrapped_per_chunk():
+    chunks = ["<reasoning>91 is 7</reasoning>", "<reasoning> times 1</reasoning>", "<reasoning>3</reasoning>", "\n\nNo."]
+    assert _run_splitter(chunks) == ("91 is 7 times 13", "No.")
 
 
 def test_reasoning_tag_splitter_passes_plain_content_through():
@@ -1480,12 +1976,186 @@ def test_capability_flags_are_read_from_the_cost_map(monkeypatch, capability_fla
     assert (route == "chat_completions") is (not needs_converse)
 
 
+@pytest.mark.parametrize("deployment_mapping", [dict, MappingProxyType])
+@pytest.mark.parametrize("provider_kwargs", [{}, {"custom_llm_provider": "bedrock"}])
+@pytest.mark.parametrize("catalog_flag", [False, True])
+def test_deployment_tools_with_reasoning_controls_wire_route(
+    local_cost_map: None,
+    fake_aws_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_kwargs: dict[str, str],
+    catalog_flag: bool,
+    deployment_mapping: Callable[[Mapping[str, bool]], Mapping[str, bool]],
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model_id: Final = "us.moonshotai.kimi-k3.1"
+    monkeypatch.setitem(litellm.model_cost, model_id, {**litellm.model_cost[model_id], flag: catalog_flag})
+    model: Final = f"chat_completions/{model_id}" if provider_kwargs else f"bedrock/chat_completions/{model_id}"
+    openai_reply: Final = _chat_completion_json("ok", model_id)
+    reply: Final = {**CONVERSE_JSON, **openai_reply, "usage": {**CONVERSE_JSON["usage"], **openai_reply["usage"]}}
+    requests, client = _recording_client(json=reply)
+    for deployment, native in (({flag: True}, True), ({}, catalog_flag), ({flag: False}, False)):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "Weather?"}],
+            model_info=deployment_mapping(deployment),
+            reasoning_effort="high",
+            tools=[GET_WEATHER_TOOL],
+            client=client,
+            **provider_kwargs,
+        )
+        request: Final = requests[-1]
+        body: Final = json.loads(request.content)
+        assert "model_info" not in body
+        if native:
+            assert request.url.path == "/openai/v1/chat/completions"
+            assert body["reasoning_effort"] == "high"
+            assert body["tools"] == [GET_WEATHER_TOOL]
+        else:
+            assert request.url.path == f"/model/{model_id}/converse"
+            assert body["toolConfig"]["tools"][0]["toolSpec"]["name"] == "get_weather"
+
+
+@pytest.mark.parametrize(
+    "route, extra",
+    [
+        ("converse", {}),
+        ("chat_completions", {"response_format": {"type": "json_object"}}),
+        ("chat_completions", {"extra_body": {"performanceConfig": {"latency": "standard"}}}),
+    ],
+)
+def test_tools_with_reasoning_opt_in_preserves_other_converse_requirements(
+    local_cost_map: None, route: str, extra: dict[str, object]
+) -> None:
+    model: Final = f"{route}/us.moonshotai.kimi-k3.1"
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "high", **extra}
+    model_info: Final = {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
+    assert bedrock_route_for_request(model, params, None, model_info) == "converse"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"extra_body": {"performanceConfig": {"latency": "optimized"}}}, {"extra_body": {"top_k": 5}}],
+)
+@pytest.mark.parametrize("catalog_flag", [False, True])
+def test_deployment_flag_matching_the_catalog_routes_like_no_flag(
+    local_cost_map: None, monkeypatch: pytest.MonkeyPatch, catalog_flag: bool, extra: dict[str, object]
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model_id: Final = "us.moonshotai.kimi-k3.1"
+    monkeypatch.setitem(litellm.model_cost, model_id, {**litellm.model_cost[model_id], flag: catalog_flag})
+    model: Final = f"chat_completions/{model_id}"
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "high", **extra}
+    assert bedrock_route_for_request(model, params, None, {flag: catalog_flag}) == bedrock_route_for_request(
+        model, params, None, {}
+    )
+
+
+@pytest.mark.parametrize("tool_field", ["tools", "functions"])
+def test_deployment_reasoning_ignores_dropped_nested_fields_on_wire(
+    local_cost_map: None, fake_aws_env: None, monkeypatch: pytest.MonkeyPatch, tool_field: str
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model_id: Final = "us.moonshotai.kimi-k3.1"
+    monkeypatch.setitem(litellm.model_cost, model_id, {**litellm.model_cost[model_id], flag: False})
+    requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
+    tool_params: Final = {tool_field: [GET_WEATHER_TOOL if tool_field == "tools" else GET_WEATHER_TOOL["function"]]}
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model_id}",
+        messages=[{"role": "user", "content": "Weather?"}],
+        model_info={flag: True},
+        reasoning_effort="high",
+        extra_body={"performanceConfig": {"latency": "standard"}, "user": "nested-drop-control"},
+        additional_drop_params=["extra_body.performanceConfig"],
+        client=client,
+        **tool_params,
+    )
+    request: Final = requests[0]
+    body: Final = json.loads(request.content)
+    assert request.url.path == "/openai/v1/chat/completions"
+    assert "performanceConfig" not in body
+    assert body["user"] == "nested-drop-control"
+    assert body[tool_field] == tool_params[tool_field]
+    assert body["reasoning_effort"] == "high"
+
+
 def test_route_for_request_ignores_dropped_params(local_cost_map):
     params = {"response_format": RESPONSE_FORMAT_JSON_SCHEMA, "guardrailConfig": {"guardrailIdentifier": "gr-1"}}
     model = "chat_completions/openai.gpt-oss-20b-1:0"
     assert bedrock_route_for_request(model, params, None) == "converse"
     assert bedrock_route_for_request(model, params, ["guardrailConfig"]) == "converse"
     assert bedrock_route_for_request(model, params, ["guardrailConfig", "response_format"]) == "chat_completions"
+
+
+@pytest.mark.parametrize("malformed", [5, None])
+def test_route_for_request_skips_non_string_drop_entries(local_cost_map: None, malformed: object) -> None:
+    params: Final = {
+        "tools": [GET_WEATHER_TOOL],
+        "reasoning_effort": "high",
+        "extra_body": {"performanceConfig": {"latency": "standard"}},
+    }
+    model: Final = "chat_completions/us.moonshotai.kimi-k3.1"
+    model_info: Final = {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
+    drops: Final = [malformed, "extra_body.performanceConfig"]
+    assert bedrock_route_for_request(model, params, drops, model_info) == "chat_completions"
+
+
+@pytest.mark.parametrize("model_id", ["us.moonshotai.kimi-k3.1", "openai.gpt-oss-120b-1:0"])
+@pytest.mark.parametrize("written, parsed", [("true", True), ("false", False)])
+def test_deployment_flag_written_as_string_routes_like_the_boolean(
+    local_cost_map: None, model_id: str, written: str, parsed: bool
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model: Final = f"chat_completions/{model_id}"
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "high"}
+    assert bedrock_route_for_request(model, params, None, {flag: written}) == bedrock_route_for_request(
+        model, params, None, {flag: parsed}
+    )
+
+
+@pytest.mark.parametrize(
+    "reasoning_effort, deployment_levels, route",
+    [
+        ("minimal", None, "converse"),
+        ({"effort": "minimal"}, None, "converse"),
+        ("low", None, "chat_completions"),
+        ({"effort": "low"}, None, "converse"),
+        ({"effort": "none"}, None, "converse"),
+        ("minimal", ["minimal", "low"], "chat_completions"),
+        ({"effort": "low"}, ["minimal", "low"], "converse"),
+        ("minimal", [], "converse"),
+        ("minimal", ["not-a-level"], "converse"),
+    ],
+)
+def test_deployment_flag_keeps_effort_the_catalog_leaves_out_on_converse(
+    local_cost_map: None, reasoning_effort: object, deployment_levels: list[str] | None, route: str
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    levels: Final = {} if deployment_levels is None else {"reasoning_effort_levels": deployment_levels}
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": reasoning_effort}
+    model_info: Final = {flag: True, **levels}
+    assert bedrock_route_for_request("chat_completions/us.moonshotai.kimi-k3.1", params, None, model_info) == route
+
+
+def test_deployment_flag_route_ignores_effort_levels_another_deployment_lists(local_cost_map: None) -> None:
+    flagged_info: Final = {"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "kimi-flagged",
+                "litellm_params": {"model": "bedrock/chat_completions/us.moonshotai.kimi-k3.1"},
+                "model_info": flagged_info,
+            },
+            {
+                "model_name": "kimi-own-levels",
+                "litellm_params": {"model": "bedrock/us.moonshotai.kimi-k3.1"},
+                "model_info": {"reasoning_effort_levels": ["minimal", "low", "medium", "high"]},
+            },
+        ]
+    )
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "minimal"}
+    route: Final = bedrock_route_for_request("chat_completions/us.moonshotai.kimi-k3.1", params, None, flagged_info)
+    assert route == "converse"
 
 
 def test_gpt_oss_response_format_goes_to_converse_with_json_tool_call(local_cost_map, fake_aws_env):
@@ -1724,3 +2394,19 @@ def test_positional_tool_call_ids_are_minted_for_gpt_too(local_cost_map, fake_aw
     ids = [tool_call.id for tool_call in response.choices[0].message.tool_calls]
     assert len(set(ids)) == 2
     assert all(re.fullmatch(r"call_[0-9a-f]{32}", tool_call_id) for tool_call_id in ids)
+
+
+def test_native_chat_completions_keeps_default_service_tier(
+    local_cost_map: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+
+    result: Final = config.map_openai_params(
+        non_default_params={"service_tier": "default"},
+        optional_params={},
+        model="us.openai.gpt-5.6-terra",
+        drop_params=False,
+    )
+
+    assert result["service_tier"] == "default"

@@ -1,8 +1,10 @@
 import asyncio
-import json
+import dataclasses
+import gc
 from collections.abc import AsyncIterator, Iterator
 from typing import Final
 
+import httpx
 import pytest
 
 import litellm
@@ -15,6 +17,17 @@ from tests.test_litellm_rust.support.routing import assert_served_natively
 pytestmark = pytest.mark.requires_rust_extension
 
 STREAM: Final = ResponseSpec(body=None, events=MESSAGES_EVENTS)
+_STARTED: Final = {
+    **MESSAGES_RESPONSE,
+    "content": [],
+    "stop_reason": None,
+    "usage": {"input_tokens": 5, "output_tokens": 1},
+}
+_FINAL_USAGE_IN_LAST_DELTA: Final = ResponseSpec(
+    body=None,
+    events=(("message_start", {"type": "message_start", "message": _STARTED}), *MESSAGES_EVENTS[1:]),
+    chunk_delay=0.2,
+)
 
 
 @pytest.fixture
@@ -93,6 +106,87 @@ async def test_stream_cancelled_while_waiting_on_the_provider_logs_success_for_w
     assert "log_failure_event" not in recorder.names
 
 
+async def _read_through_message_stop_and_drop(server: RecordingServer, recorder: RecordingLogger) -> None:
+    stream: Final = await call(server, stream=True, callbacks=[recorder])
+    assert isinstance(stream, AsyncIterator)
+    read: Final = bytearray()
+    while b"event: message_stop" not in read:
+        read.extend(await anext(stream))
+
+
+@pytest.mark.asyncio
+async def test_stream_dropped_after_its_last_event_logs_the_usage_the_caller_received(
+    server: RecordingServer,
+) -> None:
+    server.enqueue(_FINAL_USAGE_IN_LAST_DELTA)
+    recorder: Final = RecordingLogger()
+
+    await _read_through_message_stop_and_drop(server, recorder)
+    gc.collect()
+
+    success: Final = await recorder.wait_for_async("async_log_success_event")
+    assert len(success) == 1
+    assert success[0].response.usage.completion_tokens == 4
+
+
+@pytest.mark.asyncio
+async def test_stream_read_late_still_yields_each_provider_event_as_its_own_chunk(server: RecordingServer) -> None:
+    server.enqueue(_FINAL_USAGE_IN_LAST_DELTA)
+
+    stream: Final = await call(server, stream=True)
+    assert isinstance(stream, AsyncIterator)
+    piping: Final = (await anext(stream), await anext(stream))
+    await asyncio.sleep(1)
+    rest: Final = [chunk async for chunk in stream]
+
+    assert b"".join((*piping, *rest)) == b"".join(_FINAL_USAGE_IN_LAST_DELTA.payloads())
+    assert len(rest) >= 3
+    assert {chunk.count(b"event: ") for chunk in rest} == {1}
+
+
+@pytest.mark.asyncio
+async def test_stream_closed_after_its_final_usage_logs_that_usage_once(server: RecordingServer) -> None:
+    server.enqueue(_FINAL_USAGE_IN_LAST_DELTA)
+    recorder: Final = RecordingLogger()
+
+    stream: Final = await call(server, stream=True, callbacks=[recorder])
+    assert isinstance(stream, AsyncIterator)
+    read: Final = bytearray()
+    while b"event: message_delta" not in read:
+        read.extend(await anext(stream))
+    await stream.aclose()
+
+    success: Final = await recorder.wait_for_async("async_log_success_event")
+    assert len(success) == 1
+    assert success[0].response.usage.completion_tokens == 4
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+
+
+@pytest.mark.asyncio
+async def test_stream_cut_while_piping_relays_what_arrived_then_raises_and_logs_one_failure(
+    server: RecordingServer,
+) -> None:
+    cut: Final = dataclasses.replace(_FINAL_USAGE_IN_LAST_DELTA, cut_after=5)
+    server.enqueue(cut)
+    recorder: Final = RecordingLogger()
+
+    stream: Final = await call(server, stream=True, callbacks=[recorder])
+    assert isinstance(stream, AsyncIterator)
+    read: Final = bytearray()
+    with pytest.raises(httpx.ReadError):
+        await _read_into(stream, read)
+
+    assert bytes(read) == b"".join(cut.payloads()[:5])
+    assert len(await recorder.wait_for_async("async_log_failure_event")) == 1
+    assert "async_log_success_event" not in recorder.names
+
+
+async def _read_into(stream: AsyncIterator[bytes], read: bytearray) -> None:
+    async for chunk in stream:
+        read.extend(chunk)
+
+
 async def _streamed_pre_call_input(server: RecordingServer) -> object:
     server.enqueue(STREAM)
     recorder: Final = RecordingLogger()
@@ -108,23 +202,14 @@ async def _streamed_pre_call_input(server: RecordingServer) -> object:
 
 
 @pytest.mark.asyncio
-async def test_stream_logs_the_request_body_as_input_like_python(server: RecordingServer) -> None:
+async def test_stream_logs_the_request_body_as_input_in_the_python_handler_key_order(server: RecordingServer) -> None:
     logged: Final = await _streamed_pre_call_input(server)
 
     assert_served_natively(server)
     assert logged == [
         {
             "role": "user",
-            "content": json.dumps(
-                {
-                    "messages": [{"role": "user", "content": "Hello"}],
-                    "max_tokens": 64,
-                    "model": "claude-sonnet-5",
-                    "metadata": {"user_id": "user-1"},
-                    "stop_sequences": ["END"],
-                    "stream": True,
-                    "system": "Be brief",
-                }
-            ),
+            "content": '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":64,"model":"claude-sonnet-5",'
+            '"metadata":{"user_id":"user-1"},"stop_sequences":["END"],"stream":true,"system":"Be brief"}',
         }
     ]
