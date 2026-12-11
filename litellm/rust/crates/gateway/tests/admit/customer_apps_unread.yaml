@@ -1,0 +1,22 @@
+# When the gateway cannot read whether the proxy's database defines customer apps, it cannot tell
+# whether Python would check the caller against an app, so the request goes to Python.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+keys:
+  sk-bare: {}
+
+requests:
+  - name: a key while the definition cannot be read
+    headers: {authorization: Bearer sk-bare}
+    body: {model: claude, max_tokens: 16, messages: []}
+    unavailable: config
+    expect: python
+    reason: settings
+    over: customer_app_definition

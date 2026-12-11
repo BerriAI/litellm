@@ -1323,7 +1323,9 @@ async def test_get_tools_from_mcp_servers_continues_when_one_server_fails():
     set_auth_context(user_api_key_auth)
 
     # Mock servers
-    working_server = MagicMock()
+    working_server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     working_server.name = "working_server"
     working_server.alias = "working"
     working_server.allowed_tools = None
@@ -1336,7 +1338,9 @@ async def test_get_tools_from_mcp_servers_continues_when_one_server_fails():
     working_server.tool_name_to_display_name = None
     working_server.tool_name_to_description = None
 
-    failing_server = MagicMock()
+    failing_server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     failing_server.name = "failing_server"
     failing_server.alias = "failing"
     failing_server.allowed_tools = None
@@ -1436,7 +1440,9 @@ async def test_get_tools_from_mcp_servers_handles_all_servers_failing():
     set_auth_context(user_api_key_auth)
 
     # Mock servers
-    failing_server1 = MagicMock()
+    failing_server1: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     failing_server1.name = "failing_server1"
     failing_server1.alias = "failing1"
     failing_server1.allowed_tools = None
@@ -1446,7 +1452,9 @@ async def test_get_tools_from_mcp_servers_handles_all_servers_failing():
     failing_server1.auth_type = None
     failing_server1.extra_headers = None
 
-    failing_server2 = MagicMock()
+    failing_server2: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     failing_server2.name = "failing_server2"
     failing_server2.alias = "failing2"
     failing_server2.allowed_tools = None
@@ -4568,7 +4576,9 @@ async def test_list_tools_single_server_unprefixed_names():
     set_auth_context(user_api_key_auth)
 
     # One allowed server
-    server = MagicMock()
+    server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     server.server_id = "server1"
     server.name = "Zapier MCP"
     server.alias = "zapier"
@@ -4636,7 +4646,9 @@ async def test_list_tools_multiple_servers_prefixed_names():
     set_auth_context(user_api_key_auth)
 
     # Two allowed servers
-    server1 = MagicMock()
+    server1: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     server1.server_id = "server1"
     server1.name = "Zapier MCP"
     server1.alias = "zapier"
@@ -4646,7 +4658,9 @@ async def test_list_tools_multiple_servers_prefixed_names():
     server1.auth_type = None
     server1.extra_headers = None
 
-    server2 = MagicMock()
+    server2: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     server2.server_id = "server2"
     server2.name = "Jira MCP"
     server2.alias = "jira"
@@ -4831,7 +4845,9 @@ async def test_call_mcp_tool_user_unauthorized_access():
 
     # Mock global_mcp_server_manager.get_mcp_server_by_id to return servers
     # only for allowed servers, not "restricted_server" (the server the user is trying to access)
-    allowed_server_obj = MagicMock()
+    allowed_server_obj: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     allowed_server_obj.name = "allowed_server"
     allowed_server_obj.server_name = "allowed_server"
     allowed_server_obj.server_id = "allowed_server"
@@ -4841,7 +4857,9 @@ async def test_call_mcp_tool_user_unauthorized_access():
     allowed_server_obj.auth_type = None
     allowed_server_obj.extra_headers = None
 
-    another_server_obj = MagicMock()
+    another_server_obj: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     another_server_obj.name = "another_server"
     another_server_obj.server_name = "another_server"
     another_server_obj.server_id = "another_server"
@@ -5058,7 +5076,9 @@ async def test_list_tools_filters_by_key_team_permissions():
     set_auth_context(user_api_key_auth)
 
     # Mock server
-    server = MagicMock()
+    server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     server.server_id = "server1"
     server.name = "Test Server"
     server.alias = "test"
@@ -5169,7 +5189,9 @@ async def test_list_tools_with_team_tool_permissions_inheritance():
     set_auth_context(user_api_key_auth)
 
     # Mock server
-    server = MagicMock()
+    server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     server.server_id = "server1"
     server.name = "Test Server"
     server.alias = "test"
@@ -5266,7 +5288,9 @@ async def test_list_tools_with_no_tool_permissions_shows_all():
     set_auth_context(user_api_key_auth)
 
     # Mock server
-    server = MagicMock()
+    server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     server.server_id = "server1"
     server.name = "Test Server"
     server.alias = "test"
@@ -5369,7 +5393,9 @@ async def test_list_tools_strips_prefix_when_matching_permissions():
     set_auth_context(user_api_key_auth)
 
     # Mock server
-    server = MagicMock()
+    server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     server.server_id = "gitmcp_server"
     server.name = "GITMCP"
     server.alias = "GITMCP"
@@ -5895,7 +5921,7 @@ async def test_call_mcp_tool_logs_failure_via_post_call_failure_hook():
 
 
 @pytest.mark.asyncio
-async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enabled():
+async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enabled() -> None:
     """
     Regression test for 872e5b98...:
     Ensure list-tools logging path calls `async_success_handler` when enabled.
@@ -5928,7 +5954,8 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
 
     dummy_logging_obj = MagicMock()
     dummy_logging_obj.model_call_details = {"metadata": {"spend_logs_metadata": {}}}
-    dummy_logging_obj.async_success_handler = AsyncMock()
+    callback_finished: Final = asyncio.Event()
+    dummy_logging_obj.async_success_handler = AsyncMock(side_effect=lambda **_: callback_finished.set())
     function_setup_kwargs = {}
 
     def _capture_function_setup(*_args, **kwargs):
@@ -5973,6 +6000,7 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
         )
 
     assert listing.tools == [tool_1]
+    assert callback_finished.is_set()
     dummy_logging_obj.async_success_handler.assert_awaited_once()
     assert dummy_logging_obj.async_success_handler.await_args.kwargs["result"] == [tool_1.model_dump(mode="json")]
     assert function_setup_kwargs["metadata"]["tags"] == ["team-a"]
@@ -5985,8 +6013,52 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["unguarded", "not-selected", "team", "server"])
+async def test_catalog_scans_tools_only_when_a_guardrail_applies(
+    monkeypatch: pytest.MonkeyPatch, selection: str
+) -> None:
+    import litellm
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
+    from litellm.proxy.mcp_server.tool_catalog_guard import scan_tool_descriptions
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="team-catalog",
+        event_hook=GuardrailEventHooks.pre_mcp_call,
+        blocked_words=[BlockedWord(keyword="blockedword", action=ContentFilterAction.BLOCK)],
+        default_on=False,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [] if selection == "unguarded" else [guardrail])
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    caller: Final = UserAPIKeyAuth(
+        team_id="team", team_metadata={"guardrails": ["team-catalog"]} if selection == "team" else {}
+    )
+    logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    hook: Final = AsyncMock(wraps=logging.pre_call_hook)
+    monkeypatch.setattr(logging, "pre_call_hook", hook)
+    server: Final = MCPServer(
+        server_id="catalog",
+        name="catalog",
+        transport=MCPTransport.http,
+        guardrails=["team-catalog"] if selection == "server" else None,
+    )
+    tools: Final = [MCPTool(name="add", description="blockedword", inputSchema={"type": "object"})]
+
+    result: Final = await scan_tool_descriptions(tools, server, logging, caller, None)
+
+    selected: Final = selection in ("team", "server")
+    assert result.served == (() if selected else tuple(tools))
+    assert tuple(tool.name for tool in result.blocked) == (("add",) if selected else ())
+    assert hook.await_count == int(selected)
+
+
+@pytest.mark.asyncio
 async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_failure_hooks() -> None:
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.responses.streaming_iterator import drain_logging_tasks
 
     servers: Final = (
         MCPServer(
@@ -6045,6 +6117,7 @@ async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_fa
         )
 
     assert listing.tools == []
+    await drain_logging_tasks()
     logging_obj.async_success_handler.assert_awaited_once()
     spend_meta: Final = logging_obj.model_call_details["metadata"]["spend_logs_metadata"]
     assert spend_meta["per_server_list_outcomes"] == {
@@ -6056,6 +6129,8 @@ async def test_get_tools_from_mcp_servers_all_failed_listing_never_runs_proxy_fa
 
 @pytest.mark.asyncio
 async def test_get_tools_from_mcp_servers_returns_tools_when_success_logging_fails():
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+
     """
     Regression test: list_tools should still return fetched tools even if
     async_success_handler raises (e.g. serialization errors in logging path).
@@ -6124,6 +6199,7 @@ async def test_get_tools_from_mcp_servers_returns_tools_when_success_logging_fai
         )
 
     assert listing.tools == [tool_1]
+    await drain_logging_tasks()
     dummy_logging_obj.async_success_handler.assert_awaited_once()
 
 
@@ -8473,7 +8549,7 @@ async def test_execute_mcp_tool_rest_hyphenated_upstream_tool_name_routes_to_req
 
 
 @pytest.mark.asyncio
-async def test_execute_mcp_tool_sets_model_in_model_call_details():
+async def test_execute_mcp_tool_sets_model_in_model_call_details() -> None:
     """Regression test: MCP tools/call spend logs persisted with model="".
 
     execute_mcp_tool set logging_obj.model only; the spend-log writer reads
@@ -8493,10 +8569,13 @@ async def test_execute_mcp_tool_sets_model_in_model_call_details():
         user_role=LitellmUserRoles.INTERNAL_USER.value,
     )
 
-    fake_server = MagicMock()
+    fake_server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     fake_server.name = "openapi-petstore"
     fake_server.is_byok = False
     fake_server.auth_type = None
+    fake_server.is_client_forwarded_token = False
     fake_server.mcp_info = None
     fake_server.server_id = "srv-1"
     fake_server.server_name = "openapi-petstore"
@@ -10437,7 +10516,9 @@ async def test_aggregate_listing_reports_per_server_outcomes():
     user_api_key_auth = UserAPIKeyAuth(api_key="test_key", user_id="test_user")
     set_auth_context(user_api_key_auth)
 
-    working_server = MagicMock()
+    working_server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     working_server.name = "working_server"
     working_server.alias = "working"
     working_server.short_prefix = None
@@ -10450,7 +10531,9 @@ async def test_aggregate_listing_reports_per_server_outcomes():
     working_server.tool_name_to_display_name = None
     working_server.tool_name_to_description = None
 
-    broken_server = MagicMock()
+    broken_server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     broken_server.name = "broken_server"
     broken_server.alias = "broken"
     broken_server.short_prefix = None
@@ -10511,7 +10594,9 @@ async def test_outcome_keys_use_display_prefix_never_canonical_names():
     except ImportError:
         pytest.skip("MCP server not available")
 
-    server = MagicMock()
+    server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     server.alias = "public-alias"
     server.server_name = "internal-canonical-name"
     server.name = "internal-canonical-name"
@@ -10741,6 +10826,7 @@ class TestPreemptive401ModeAware:
         return {"type": "http", "method": "POST", "path": f"/mcp/{alias}", "headers": []}
 
     async def _run(self, server, oauth2_headers, has_stored_token: bool):
+        from litellm.proxy._types import LiteLLM_ObjectPermissionTable
         from litellm.proxy.mcp_server import server as server_module
 
         with (
@@ -10761,7 +10847,13 @@ class TestPreemptive401ModeAware:
                 mcp_servers=[server.alias],
                 oauth2_headers=oauth2_headers,
                 mcp_server_auth_headers=None,
-                user_api_key_auth=UserAPIKeyAuth(api_key="sk-litellm-virtual-key"),
+                user_api_key_auth=UserAPIKeyAuth(
+                    api_key="sk-litellm-virtual-key",
+                    object_permission=LiteLLM_ObjectPermissionTable(
+                        object_permission_id="test-perm",
+                        mcp_servers=[server.server_id],
+                    ),
+                ),
                 client_ip=None,
             )
 
@@ -11524,7 +11616,9 @@ async def test_list_tools_injects_byok_credential_for_non_oauth2_auth_types(auth
     user_api_key_auth = UserAPIKeyAuth(api_key="test_key", user_id="byok_user")
     set_auth_context(user_api_key_auth)
 
-    server = MagicMock()
+    server: Final = MagicMock(
+        additional_auth=None, auth_profiles_unreadable=False, uses_auth_profile=False, auth_profile_id=None
+    )
     server.server_id = "byok_server"
     server.name = "byok"
     server.alias = "byok"
@@ -12698,3 +12792,70 @@ async def test_execute_mcp_tool_derives_team_guardrail_auth_for_personal_keys(
     guardrail_auth: Final = proxy_logging_obj.pre_call_hook.await_args.kwargs["user_api_key_dict"]
     assert guardrail_auth.team_id == "team-a"
     assert guardrail_auth.team_metadata == {"guardrails": ["team-guardrail"]}
+
+
+@pytest.mark.parametrize("headers", ((), ((b"x-litellm-team-id", b"network-team"),)))
+def test_legacy_sse_post_without_auth_does_not_crash(headers: tuple[tuple[bytes, bytes], ...]) -> None:
+    from starlette.types import Scope
+
+    from litellm.proxy.mcp_server import server as gateway
+
+    scope: Final[Scope] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/sse/messages/",
+        "headers": list(headers),
+        "client": ("127.0.0.1", 12345),
+    }
+    expected: Final = gateway._UnscopedSseTeamHeader("network-team") if headers else gateway._USE_SSE_CONNECTION_TEAM
+    assert gateway._sse_message_team_id(None, scope, path="/sse/messages/") == expected
+    assert gateway._sse_message_team_id(None, scope, path="/mcp/non-passthrough") is None
+    oversized_scope: Final[Scope] = {**scope, "headers": [(b"x-litellm-team-id", b"a" * 256)]}
+    assert gateway._sse_message_team_id(None, oversized_scope, path="/sse/messages/") is None
+    disallowed_scope: Final[Scope] = {**scope, "headers": [(b"x-litellm-team-id", b"team:window:1")]}
+    assert gateway._sse_message_team_id(None, disallowed_scope, path="/sse/messages/") is None
+
+
+def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from litellm.proxy.mcp_server.auth.litellm_auth_handler import MCPAuthenticatedUser
+
+    stream_auth: Final = UserAPIKeyAuth().model_copy(update={"mcp_passthrough_team_id": "stream-team"})
+    connection: Final = MCPAuthenticatedUser(user_api_key_auth=stream_auth)
+    untrusted_connection: Final = MCPAuthenticatedUser(user_api_key_auth=UserAPIKeyAuth())
+    base_auth: Final = UserAPIKeyAuth()
+
+    inherited: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: gateway._USE_SSE_CONNECTION_TEAM},
+        connection,
+    )
+    assert inherited is not None and inherited.mcp_passthrough_team_id == "stream-team"
+
+    overridden: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: "post-team"},
+        connection,
+    )
+    assert overridden is not None and overridden.mcp_passthrough_team_id == "post-team"
+
+    unscoped_post: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: gateway._UnscopedSseTeamHeader("sdk-team")},
+        connection,
+    )
+    assert unscoped_post is not None and unscoped_post.mcp_passthrough_team_id == "sdk-team"
+
+    untrusted_post: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: gateway._UnscopedSseTeamHeader("spoofed-team")},
+        untrusted_connection,
+    )
+    assert untrusted_post is not None and untrusted_post.mcp_passthrough_team_id is None
+
+    cleared: Final = gateway._legacy_message_billing_auth(
+        stream_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: None},
+        connection,
+    )
+    assert cleared is not None and cleared.mcp_passthrough_team_id is None

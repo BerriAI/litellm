@@ -42,7 +42,6 @@ BUDGET_COLUMNS: Final = (
 VOLATILE_INFO_FIELDS: Final = frozenset({"created_at", "updated_at", "budget_reset_at"})
 UNLOADED_RELATIONS: Final[dict[str, JsonValue]] = dict.fromkeys(
     (
-        "scopes",
         "apps",
         "app_groups",
         "app_group_org_budgets",

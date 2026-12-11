@@ -234,6 +234,14 @@ async fn credentials_become_exactly_one_auth_header(
     &[],
     &[("x-api-key", "sk-call")],
 )]
+#[case::deployment_entra_outranks_module_api_key(
+    None,
+    &[],
+    json!({"azure_ad_token": "entra-token"}),
+    Some("sk-global-module"),
+    &[],
+    &[("authorization", "Bearer entra-token")],
+)]
 #[case::no_credential_is_sent_unauthenticated(None, &[], json!({}), None, &[], &[])]
 #[tokio::test]
 async fn azure_credentials_resolve_in_pythons_order(
@@ -1055,6 +1063,8 @@ async fn unsupported_params_are_dropped_under_drop_params_and_rejected_without_i
                 api_base: Some(upstream.uri()),
                 shaping: MessagesShaping {
                     vertex: Default::default(),
+                    cache_policy: Default::default(),
+                    cache_limits: Default::default(),
                     capabilities,
                     settings: MessagesSettings {
                         drop_params,
@@ -1257,6 +1267,8 @@ async fn additional_drop_params_clear_a_param_the_model_does_not_support(call: M
         api_base: Some(upstream.uri()),
         shaping: MessagesShaping {
             vertex: Default::default(),
+            cache_policy: Default::default(),
+            cache_limits: Default::default(),
             capabilities: sampling_removed(),
             settings: MessagesSettings {
                 additional_drop_params: vec!["top_k".into()],
@@ -1291,6 +1303,8 @@ async fn reasoning_auto_summary_marks_active_thinking_on_the_wire(
             api_base: Some(upstream.uri()),
             shaping: MessagesShaping {
                 vertex: Default::default(),
+                cache_policy: Default::default(),
+                cache_limits: Default::default(),
                 settings: MessagesSettings {
                     reasoning_auto_summary: true,
                     ..MessagesSettings::default()

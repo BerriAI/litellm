@@ -1,4 +1,5 @@
-# A database alone keeps a request Rust: the master key is checked before any key is read.
+# The master key is checked before any key is read, but the gateway cannot read whether this
+# database defines customer apps, so the request goes to Python.
 config:
   model_list:
     - model_name: claude
@@ -14,4 +15,6 @@ requests:
   - name: plain
     headers: {authorization: Bearer gateway-key}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: rust
+    expect: python
+    reason: settings
+    over: customer_app_definition

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde_json::Value;
 
-use crate::model::{BorrowerKind, Descriptor, Window};
+use crate::model::{BorrowerKind, Descriptor, ReservationOp, Window};
 
 #[derive(Debug, PartialEq)]
 pub struct Hold {
@@ -57,9 +57,17 @@ pub struct Stash {
     pub turn_settled_tokens: i64,
     pub session_settled: bool,
     pub turn_model_group: Option<String>,
+    pub turn_refunds: Vec<(String, Vec<ReservationOp>)>,
 }
 
 impl Stash {
+    pub fn take_turn_refund(&mut self, turn: &str) -> Vec<ReservationOp> {
+        match self.turn_refunds.iter().position(|(held, _)| held == turn) {
+            Some(index) => self.turn_refunds.swap_remove(index).1,
+            None => Vec::new(),
+        }
+    }
+
     pub fn share(&self, kind: BorrowerKind) -> &ShareState {
         &self.borrowing[kind.index()]
     }

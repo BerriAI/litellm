@@ -662,8 +662,6 @@ def _should_cooldown_deployment(
             original_exception=original_exception,
         )
 
-    return False
-
 
 @renamed_router_param("litellm_router_instance")
 def set_cooldown_deployments(

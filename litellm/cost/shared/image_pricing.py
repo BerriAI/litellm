@@ -10,6 +10,16 @@ from litellm.types.utils import ModelInfo
 
 _IMAGE_COST_INFO: Final = TypeAdapter(Mapping[str, object])
 _IMAGE_PRICE: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
+_IMAGE_UNIT_PRICE_KEYS: Final[tuple[str, ...]] = (
+    "input_cost_per_image",
+    "output_cost_per_image",
+    "input_cost_per_pixel",
+)
+
+
+def prices_image_units(model_info: ModelInfo) -> bool:
+    """Whether the price table sets a per-image or per-pixel price for ``default_image_cost_calculator`` to bill."""
+    return any(model_info.get(key) is not None for key in _IMAGE_UNIT_PRICE_KEYS)
 
 
 def default_image_cost_calculator(

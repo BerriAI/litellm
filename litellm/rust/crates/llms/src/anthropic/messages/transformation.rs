@@ -18,7 +18,10 @@ use litellm_secret_value::SecretValue;
 use serde_json::{Map, Value, json};
 
 use super::{
-    handler::{shape_anthropic_messages_request_keeping_tool_use_ids, with_sanitized_tool_use_ids},
+    handler::{
+        shape_anthropic_messages_request_keeping_tool_use_ids, with_sanitized_tool_use_ids,
+        without_non_string_texts,
+    },
     thinking::{drop_unsupported_effort, translate_thinking, without_dropped_thinking},
 };
 use crate::anthropic::{
@@ -34,14 +37,12 @@ use crate::{
         ANTHROPIC_API_BASE_ENV, ANTHROPIC_API_KEY_ENV, ANTHROPIC_AUTH_TOKEN_ENV,
         ANTHROPIC_BASE_URL_ENV, OauthHandling, OauthToken,
         anthropic_request_errors_on_thinking_binding_mismatch, complete_anthropic_url,
-        drop_non_string_system_texts, drop_non_string_user_texts, drop_raw_non_string_user_texts,
         drop_unpaired_advisor_blocks, existing_betas, get_api_key, get_auth_header,
         has_advisor_tool, has_anthropic_credential, is_anthropic_invalid_thinking_block_error,
         is_anthropic_thinking_binding_mismatch_error, is_anthropic_tool_use_id_pattern_error,
-        is_claude_strict_tools_rejection, is_tool_search_used, map_messages,
-        map_messages_rejecting_emptied, merge_beta_headers, messages_with_renamed_tool_use_ids,
-        minted_oauth_environment, optionally_handle_anthropic_oauth,
-        requires_native_compaction_beta, strip_advisor_blocks,
+        is_claude_strict_tools_rejection, is_tool_search_used, map_messages, merge_beta_headers,
+        messages_with_renamed_tool_use_ids, minted_oauth_environment,
+        optionally_handle_anthropic_oauth, requires_native_compaction_beta, strip_advisor_blocks,
         strip_encrypted_reasoning_blocks_restoring_redacted_data, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
         strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
@@ -327,6 +328,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         .then(|| messages_with_renamed_tool_use_ids(&body))
         .flatten();
     if let (Some(renamed_messages), Value::Object(fields)) = (renamed_messages, &mut body) {
+        reasons.push(RetryReason::ToolUseIdRename);
         fields.insert("messages".to_owned(), Value::Array(renamed_messages));
     }
     let without_strict = if is_claude_strict_tools_rejection(status, error_text) {
@@ -340,7 +342,11 @@ pub fn transform_anthropic_messages_request_on_http_error(
         });
         fields.insert("tools".to_owned(), Value::Array(without_strict.tools));
     }
-    RetriedRequest { reasons, body }
+    RetriedRequest {
+        reasons,
+        body,
+        recovered_error: None,
+    }
 }
 
 pub fn retry_anthropic_messages_after_http_error(
@@ -420,25 +426,11 @@ pub(crate) fn transform_messages_request(
         .clone()
         .map(map_openai_context_management_to_anthropic);
     let request = if context.drops_unsupported_params {
-        MessagesRequest {
-            params: MessagesOptionalParams {
-                system: request.params.system.and_then(drop_non_string_system_texts),
-                ..request.params
-            },
-            ..request
-        }
+        without_non_string_texts(request)?
     } else {
         request
     };
-    let messages = if context.drops_unsupported_params {
-        map_messages_rejecting_emptied(
-            request.messages,
-            drop_non_string_user_texts,
-            drop_raw_non_string_user_texts,
-        )?
-    } else {
-        request.messages
-    };
+    let messages = request.messages;
     let messages = if has_advisor_tool(request.params.tools.as_deref())
         || continues_message_thread(&request.params)
     {
@@ -2601,11 +2593,13 @@ mod tests {
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
                         body: table["stripped_request"].clone(),
+                        recovered_error: None,
                     }
                 } else {
                     RetriedRequest {
                         reasons: Vec::new(),
                         body,
+                        recovered_error: None,
                     }
                 };
                 retried != case["retried"].as_bool().unwrap() || transformed != expected
@@ -2663,6 +2657,7 @@ mod tests {
                         != RetriedRequest {
                             reasons,
                             body: expected,
+                            recovered_error: None,
                         }
             })
             .map(|case| case["name"].as_str().unwrap())

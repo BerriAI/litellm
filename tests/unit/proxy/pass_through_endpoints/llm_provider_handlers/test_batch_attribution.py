@@ -42,6 +42,10 @@ class TestRequestTagsFromMetadata:
                 {"tags": [], "user_api_key_auth_metadata": {"tags": ["key:b"]}},
                 ("key:b",),
             ),
+            (
+                {"tags": [], "user_api_key_auth_metadata": {"tags": ["LITELLM_AI_TOOL:cursor:team:other", "key:b"]}},
+                ("key:b",),
+            ),
             # neither: no tags on the spend row
             ({}, None),
             # order is preserved, so the spend row is reproducible

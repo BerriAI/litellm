@@ -2473,6 +2473,193 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
     assert http_client.post.await_count == expected_posts
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trigger", "error_body", "request_body", "litellm_params", "use_native_output_rebuild", "expected_error_type"),
+    [
+        pytest.param(
+            "thinking_strip",
+            _BOUND_THINKING_ERROR,
+            {
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "thinking": {"type": "adaptive"},
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "...", "signature": "sig-from-another-prefix"},
+                            {"type": "text", "text": "hello"},
+                        ],
+                    },
+                    {"role": "user", "content": "continue"},
+                ],
+            },
+            GenericLiteLLMParams(),
+            False,
+            "invalid_request_error",
+            id="thinking_strip",
+        ),
+        pytest.param(
+            "strict_tools_drop",
+            '{"type":"error","error":{"type":"invalid_request_error","message":"Too many strict tools (25)"}}',
+            {
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "t", "input_schema": {"type": "object"}, "strict": True}],
+            },
+            GenericLiteLLMParams(drop_params=True),
+            False,
+            "invalid_request_error",
+            id="strict_tools_drop",
+        ),
+        pytest.param(
+            "tool_use_id_rename",
+            (
+                '{"type":"error","error":{"type":"invalid_request_error","message":'
+                "\"messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'\"}}"
+            ),
+            {
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "bad.id:1", "name": "t", "input": {}}],
+                    },
+                ],
+            },
+            GenericLiteLLMParams(),
+            False,
+            "invalid_request_error",
+            id="tool_use_id_rename",
+        ),
+        pytest.param(
+            "native_output_rebuild",
+            '{"message":"output_config.format is not supported for this model"}',
+            {
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}},
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            GenericLiteLLMParams(),
+            True,
+            None,
+            id="native_output_rebuild",
+        ),
+    ],
+)
+async def test_anthropic_post_retry_logs_warning_records_error_and_preserves_caller_request(
+    caplog: pytest.LogCaptureFixture,
+    trigger: str,
+    error_body: str,
+    request_body: dict[str, object],
+    litellm_params: GenericLiteLLMParams,
+    use_native_output_rebuild: bool,
+    expected_error_type: str | None,
+) -> None:
+    import copy as _copy
+    import logging as _logging
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+
+    original_body: Final = _copy.deepcopy(request_body)
+    working_body: Final = _copy.deepcopy(request_body)
+    logging_obj: Final = Logging(
+        model="claude-fable-5-2",
+        messages=working_body["messages"],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="retry-visibility-test",
+        function_id="retry-visibility-test",
+    )
+    logging_obj.model_call_details.update(working_body)
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": working_body}
+
+    url: Final = "https://api.anthropic.com/v1/messages"
+    req: Final = httpx.Request("POST", url)
+    http_client: Final = Mock()
+    http_client.post = AsyncMock(
+        side_effect=[
+            httpx.Response(400, request=req, text=error_body),
+            httpx.Response(200, request=req, json={"id": "msg_1", "type": "message", "content": []}),
+        ]
+    )
+
+    provider_config: Final = AnthropicMessagesConfig()
+    rebuild_fn: Callable[[], Mapping[str, object]] | None = None
+    if use_native_output_rebuild:
+        provider_config.should_retry_anthropic_messages_without_native_output = Mock(side_effect=[True, False])
+        rebuilt_body: Final[dict[str, object]] = {
+            "model": "claude-fable-5-2",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "json_tool", "input_schema": {"type": "object"}}],
+        }
+        rebuild_fn = lambda: _copy.deepcopy(rebuilt_body)  # noqa: E731
+
+    with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
+        resp: Final = await BaseLLMHTTPHandler()._async_post_anthropic_messages_with_http_error_retry(
+            async_httpx_client=http_client,
+            request_url=url,
+            headers={"x-api-key": "test-key"},
+            signed_json_body=None,
+            request_body=working_body,
+            stream=False,
+            logging_obj=logging_obj,
+            provider_config=provider_config,
+            litellm_params=litellm_params,
+            api_key="test-key",
+            model="claude-fable-5-2",
+            rebuild_without_native_output=rebuild_fn,
+        )
+
+    assert resp.status_code == 200
+    assert http_client.post.await_count == 2
+
+    warning_messages: Final = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == _logging.WARNING and "retrying after a recoverable HTTP error" in r.getMessage()
+    ]
+    assert len(warning_messages) == 1
+    assert "status=400" in warning_messages[0]
+    assert f"trigger={trigger}" in warning_messages[0]
+    assert "model=claude-fable-5-2" in warning_messages[0]
+
+    recorded: Final = logging_obj.model_call_details["recovered_provider_errors"]
+    assert len(recorded) == 1
+    assert recorded[0]["attempt"] == 1
+    assert recorded[0]["status_code"] == 400
+    assert recorded[0]["trigger"] == trigger
+    assert recorded[0]["error_type"] == expected_error_type
+    assert recorded[0]["error_message"]
+
+    assert logging_obj.model_call_details["messages"] == original_body["messages"]
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert logging_obj.model_call_details["retried_request_body"] == working_body
+    assert logging_obj.model_call_details["retried_request_body"] != original_body
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=_datetime(2026, 1, 1),
+        end_time=_datetime(2026, 1, 1),
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert payload is not None
+    assert payload["recovered_provider_errors"] == recorded
+    assert payload["messages"] == original_body["messages"]
+
+
 def test_base_responses_config_sign_request_is_noop_by_default():
     """Default responses sign_request must be a no-op: unchanged headers, no signed body.
 
@@ -8780,7 +8967,6 @@ def test_a_three_turn_bridged_conversation_maps_each_overlong_id_the_same_way_ev
     assert len({call_id for _, call_id in sent[2]}) == 3, sent
 
 
-
 _OVERLONG_HISTORY_IDS: Final = [_OVERLONG_FUNCTION_ID] * 2 + [_OVERLONG_CUSTOM_ID] * 2
 
 
@@ -8844,8 +9030,6 @@ async def test_an_async_fake_streamed_responses_dispatch_bounds_call_ids_only_fo
         await client.close()
 
     _assert_fake_streamed_call_ids(sent.body, event_types, bounded=bridged)
-
-
 
 
 _FOREIGN_REASONING_BLOB: Final = "gAAAA_minted_by_another_account"
