@@ -4708,13 +4708,14 @@ class ProxyLogging:
         exc: BaseException | None,
         user_api_key_dict: object = None,
         content_modified: bool = False,
+        extra_new_entries: Sequence[object] = (),
     ) -> None:
         prom_callback: Final = next((cb for cb in litellm.callbacks if isinstance(cb, PrometheusLogger)), None)
         if prom_callback is None:
             return
         request_mapping: Final = object_mapping(request_data)
         all_entries: Final = recorded_guardrail_information(request_mapping) if request_mapping is not None else ()
-        new_entries: Final = all_entries[recorded_before:]
+        new_entries: Final = (*all_entries[recorded_before:], *extra_new_entries)
         action, patterns = ProxyLogging._extract_guardrail_action_and_patterns(
             guardrail_name=guardrail_name,
             new_entries=new_entries,

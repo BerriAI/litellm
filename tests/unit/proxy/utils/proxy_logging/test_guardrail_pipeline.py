@@ -5378,3 +5378,159 @@ async def test_logging_only_guardrail_still_redacts_when_proxy_utils_cannot_be_i
 
     assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "[REDACTED]"}]
 
+
+@pytest.mark.asyncio
+async def test_logging_only_guardrail_verdicts_in_standard_logging_object_are_counted(monkeypatch):
+    from litellm.litellm_core_utils.litellm_logging import Logging, _LogHookRun
+
+    prom_logger = _fresh_prometheus_logger()
+
+    class LoggingOnlyScanGuardrail(CustomGuardrail):
+        async def async_logging_hook(self, kwargs, result, call_type):
+            slo = dict(kwargs["standard_logging_object"])
+            existing = list(slo.get("guardrail_information") or [])
+            existing.append(
+                {
+                    "guardrail_name": self.guardrail_name,
+                    "guardrail_status": "success",
+                    "masked_entity_count": {"company_token": 1},
+                }
+            )
+            slo["guardrail_information"] = existing
+            return {**kwargs, "standard_logging_object": slo}, result
+
+    guardrail = LoggingOnlyScanGuardrail(
+        guardrail_name="log-only-scanner",
+        event_hook=GuardrailEventHooks.logging_only,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, guardrail])
+
+    logging_obj = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "unchanged"}],
+        stream=False,
+        call_type="completion",
+        start_time=None,
+        litellm_call_id="log-only-slo-1",
+        function_id="fn-1",
+    )
+    logging_obj.model_call_details = {
+        "messages": [{"role": "user", "content": "unchanged"}],
+        "litellm_params": {"metadata": {"user_api_key_team_alias": "platform-eng"}},
+        "standard_logging_object": {
+            "guardrail_information": [
+                {
+                    "guardrail_name": "earlier-pre-call",
+                    "guardrail_status": "guardrail_intervened",
+                }
+            ]
+        },
+    }
+
+    await logging_obj._async_logging_hook(
+        prepared=_LogHookRun(details=logging_obj.model_call_details, result="ok"),
+        callback=guardrail,
+    )
+
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="log-only-scanner",
+            action="masked",
+            team_alias="platform-eng",
+            hook_type="logging_only",
+        )
+        == 1.0
+    )
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="log-only-scanner",
+            action="passed",
+            team_alias="platform-eng",
+            hook_type="logging_only",
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_mcp_tool_call_skips_metrics_for_idle_unmatched_and_cancelled_guardrails(monkeypatch):
+    import asyncio
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from litellm.litellm_core_utils.litellm_logging import Logging, _McpToolCallRun
+    from litellm.types.llms.base import HiddenParams
+
+    prom_logger = _fresh_prometheus_logger()
+
+    class IdleGuardrail(CustomGuardrail):
+        pass
+
+    class UnmatchedMcpHookGuardrail(CustomGuardrail):
+        async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
+            return None
+
+    class CancelledMcpHookGuardrail(CustomGuardrail):
+        async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
+            raise asyncio.CancelledError
+
+    idle_cb = IdleGuardrail(
+        guardrail_name="idle-pre-call-gr",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+    unmatched_cb = UnmatchedMcpHookGuardrail(
+        guardrail_name="unmatched-mcp-gr",
+        event_hook=GuardrailEventHooks.post_mcp_call,
+        default_on=False,
+    )
+    cancelled_cb = CancelledMcpHookGuardrail(
+        guardrail_name="cancelled-mcp-gr",
+        event_hook=GuardrailEventHooks.post_mcp_call,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, idle_cb, unmatched_cb, cancelled_cb])
+
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logging_obj = Logging(
+        model="gpt-4o",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="mcp-skip-1",
+        function_id="fn-1",
+    )
+
+    def _mcp_run() -> _McpToolCallRun:
+        response_obj = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="raw")],
+            structured_content=None,
+            is_error=False,
+        )
+        return _McpToolCallRun(
+            kwargs={"metadata": {"user_api_key_team_alias": "platform-eng"}},
+            response_obj=response_obj,  # type: ignore[arg-type]
+            structured_result=response_obj,  # type: ignore[arg-type]
+            start_time=now,
+            end_time=now,
+            hidden_params=HiddenParams(),
+        )
+
+    await logging_obj._post_mcp_tool_call_one(_mcp_run(), idle_cb)
+    await logging_obj._post_mcp_tool_call_one(_mcp_run(), unmatched_cb)
+    with pytest.raises(asyncio.CancelledError):
+        await logging_obj._post_mcp_tool_call_one(_mcp_run(), cancelled_cb)
+
+    for name in ("idle-pre-call-gr", "unmatched-mcp-gr", "cancelled-mcp-gr"):
+        assert (
+            _guardrail_action_sample(
+                guardrail_name=name,
+                action="passed",
+                team_alias="platform-eng",
+                hook_type="post_mcp_call",
+            )
+            is None
+        )
+

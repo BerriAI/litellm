@@ -1075,6 +1075,35 @@ class _McpToolCallRun:
     hidden_params: "HiddenParams"
 
 
+def _standard_logging_guardrail_entries(request_data: object) -> tuple[object, ...]:
+    mapping: Final = as_str_mapping(request_data)
+    if mapping is None:
+        return ()
+    slo: Final = as_str_mapping(mapping.get("standard_logging_object"))
+    recorded: Final = slo.get("guardrail_information") if slo is not None else None
+    return object_items(recorded)
+
+
+def _should_emit_post_mcp_guardrail_metrics(callback: CustomLogger, request_data: Mapping[str, object]) -> bool:
+    if not isinstance(callback, CustomGuardrail):
+        return False
+    if (
+        type(callback).async_post_mcp_tool_call_hook  # pyright: ignore[reportUnknownMemberType]  # untyped kwargs on CustomLogger hook
+        is CustomLogger.async_post_mcp_tool_call_hook  # pyright: ignore[reportUnknownMemberType]  # untyped kwargs on CustomLogger hook
+    ):
+        return False
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    return any(
+        callback.should_run_guardrail(data=request_data, event_type=event_type) is True  # pyright: ignore[reportUnknownMemberType]  # should_run_guardrail accepts bare dict
+        for event_type in (
+            GuardrailEventHooks.post_mcp_call,
+            GuardrailEventHooks.during_mcp_call,
+            GuardrailEventHooks.pre_mcp_call,
+        )
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _FailureRun:
     exception: Exception
@@ -2658,6 +2687,7 @@ class Logging(LiteLLMLoggingBaseClass):
         content_before_hook: Final = logged_content_fingerprint(before, prepared.result)
         snapshot_before_hook: Final = self._guardrail_logging_content_snapshot(before, prepared.result)
         recorded_before: Final = self._recorded_guardrail_count(before)
+        slo_before: Final = len(_standard_logging_guardrail_entries(before))
         caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for action metrics
         content_modified = False  # rebind-ok: tracks whether logging_only hook masked content
         completed = False  # rebind-ok: distinguishes normal completion from BaseException unwind
@@ -2693,6 +2723,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     status="error" if caught_exc is not None else "success",
                     exc=caught_exc,
                     content_modified=content_modified,
+                    extra_new_entries=_standard_logging_guardrail_entries(prepared.details)[slo_before:],
                 )
 
     async def _run_async_logging_guardrail(self, prepared: _LogHookRun, callback: CustomGuardrail) -> None:
@@ -2700,6 +2731,7 @@ class Logging(LiteLLMLoggingBaseClass):
         content_before_hook: Final = logged_content_fingerprint(self.model_call_details, prepared.result)
         snapshot_before_hook: Final = self._guardrail_logging_content_snapshot(self.model_call_details, prepared.result)
         recorded_before: Final = self._recorded_guardrail_count(self.model_call_details)
+        slo_before: Final = len(_standard_logging_guardrail_entries(self.model_call_details))
         caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for action metrics
         content_modified = False  # rebind-ok: tracks whether logging_only hook masked content
         completed = False  # rebind-ok: distinguishes normal completion from BaseException unwind
@@ -2735,6 +2767,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     status="error" if caught_exc is not None else "success",
                     exc=caught_exc,
                     content_modified=content_modified,
+                    extra_new_entries=_standard_logging_guardrail_entries(self.model_call_details)[slo_before:],
                 )
 
     @staticmethod
@@ -2750,6 +2783,7 @@ class Logging(LiteLLMLoggingBaseClass):
         status: str,
         exc: BaseException | None,
         content_modified: bool = False,
+        extra_new_entries: Sequence[object] = (),
     ) -> None:
         if not any(type(cb).__name__ == "PrometheusLogger" for cb in litellm.callbacks):
             return
@@ -2766,6 +2800,7 @@ class Logging(LiteLLMLoggingBaseClass):
             status=status,
             exc=exc,
             content_modified=content_modified,
+            extra_new_entries=extra_new_entries,
         )
 
     @staticmethod
@@ -2781,10 +2816,11 @@ class Logging(LiteLLMLoggingBaseClass):
     async def _post_mcp_tool_call_one(self, run: "_McpToolCallRun", callback: CustomLogger) -> None:
         response_obj: Final = run.response_obj
         structured_result: Final = run.structured_result
-        is_guardrail: Final = isinstance(callback, CustomGuardrail)
-        recorded_before: Final = self._recorded_guardrail_count(run.kwargs) if is_guardrail else 0
+        emit_metrics: Final = _should_emit_post_mcp_guardrail_metrics(callback, run.kwargs)
+        recorded_before: Final = self._recorded_guardrail_count(run.kwargs) if emit_metrics else 0
         caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for action metrics
         content_modified = False  # rebind-ok: tracks whether hook modified MCP tool call output
+        completed = False  # rebind-ok: distinguishes normal completion from BaseException unwind
         try:
             original_content: Final = copy.deepcopy(response_obj.content)
             original_structured_content: Final = copy.deepcopy(structured_result.structured_content)
@@ -2810,8 +2846,11 @@ class Logging(LiteLLMLoggingBaseClass):
         except Exception as e:
             caught_exc = e  # rebind-ok: captured across try/except for action metrics
             verbose_logger.exception("LiteLLM.LoggingError: [Non-Blocking] Exception occurred while logging %s", e)
+        else:
+            completed = True  # rebind-ok: distinguishes normal completion from BaseException unwind
         finally:
-            if isinstance(callback, CustomGuardrail):
+            finished: Final = completed or caught_exc is not None
+            if emit_metrics and finished and isinstance(callback, CustomGuardrail):
                 self._emit_guardrail_action_metrics(
                     callback=callback,
                     hook_type="post_mcp_call",
