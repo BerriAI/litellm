@@ -1062,6 +1062,13 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
             "returns the block as a tool result and lets the LLM continue."
         ),
     )
+    apply_to_mcp_calls: bool | None = Field(
+        default=None,
+        description=(
+            "For guardrail='tool_policy': when False, disables pre_mcp_call evaluation on MCP tool calls "
+            "even when mode includes pre_mcp_call. Defaults to True."
+        ),
+    )
     api_key: str | None = Field(default=None, description="API key for the guardrail service")
     api_base: str | None = Field(default=None, description="Base URL for the guardrail service API")
 

@@ -448,6 +448,8 @@ class CustomGuardrail(CustomLogger):
     use_native_lifecycle_hooks: ClassVar[bool] = False
 
     records_own_guardrail_information: ClassVar[bool] = False
+
+    reads_request_text: ClassVar[bool] = True
     logging_only_scope: LoggingOnlyScope | None
     logging_only_continue_on_input_failure: bool
     scan_tool_descriptions_as_text: bool | None = None

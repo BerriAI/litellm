@@ -15,13 +15,18 @@ the bridge (which native guardrails depend on), including on the block path.
 
 import asyncio
 import datetime
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, Final
 from unittest import mock
 
 import pytest
 
 from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.mcp_server import mcp_server_manager as MOD
+from litellm.types.mcp import MCPTransport
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+_SERVER: Final = MCPServer(server_id="server-a", name="server-a", transport=MCPTransport.http)
 
 
 class _FakeLoggingObj:
@@ -108,14 +113,16 @@ def _blocking_guardrail():
     return _effect
 
 
-async def _run_pre_call(mgr, plo, logging_obj) -> dict:
+async def _run_pre_call(
+    mgr: MOD.MCPServerManager, plo: mock.MagicMock, logging_obj: _FakeLoggingObj | None
+) -> Mapping[str, object]:
     return await mgr.pre_call_tool_check(
         name="t",
         arguments={},
         server_name="s",
         user_api_key_auth=None,
         proxy_logging_obj=plo,
-        server=mock.MagicMock(pinned_tools=None),
+        server=_SERVER,
         raw_headers={},
         litellm_logging_obj=logging_obj,
     )
@@ -177,7 +184,7 @@ async def test_pre_call_bridges_blocked_evaluation_before_reraising():
 
 
 @pytest.mark.asyncio
-async def test_pre_call_without_logging_obj_is_unchanged():
+async def test_pre_call_without_logging_obj_is_unchanged() -> None:
     """Callers that thread no logger are unaffected: the seed is an explicit
     ``None`` (which every consumer reads via ``.get``) and nothing is bridged.
     Guards against the bridge assuming a logger exists."""
@@ -191,7 +198,7 @@ async def test_pre_call_without_logging_obj_is_unchanged():
         server_name="s",
         user_api_key_auth=None,
         proxy_logging_obj=plo,
-        server=mock.MagicMock(pinned_tools=None),
+        server=_SERVER,
         raw_headers={},
     )
 
@@ -310,3 +317,33 @@ async def test_call_tool_threads_logging_obj_into_both_hooks():
         )
 
     assert seen == {"pre_call": logging_obj, "during_call": logging_obj}
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hands_guardrails_the_server_qualified_tool_names() -> None:
+    capture: Final[dict[str, object]] = {}
+    server: Final = MCPServer(
+        server_id="server-a",
+        name="server-a",
+        alias="alias-a",
+        transport=MCPTransport.http,
+        tool_name_to_display_name={"t": "Tool T"},
+    )
+
+    await _bare_manager().pre_call_tool_check(
+        name="t",
+        arguments={},
+        server_name="s",
+        user_api_key_auth=None,
+        proxy_logging_obj=_fake_proxy_logging(capture),
+        server=server,
+        raw_headers={},
+    )
+
+    data: Final = capture["data"]
+    assert isinstance(data, dict)
+    names: Final = data["mcp_tool_call_names"]
+    assert isinstance(names, tuple)
+    assert "t" not in names
+    assert "alias-a-t" in names
+    assert names[-2:] == ("server-a/t", "server-a/Tool T")
