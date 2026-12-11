@@ -718,7 +718,12 @@ async def list_visible_plugins(enabled_only: bool, user_api_key_dict: UserAPIKey
             if not visibility.allows(p):
                 continue
             # Parse manifest to get additional fields
-            manifest = json.loads(p.manifest_json) if p.manifest_json else {}
+            try:
+                manifest = json.loads(p.manifest_json) if p.manifest_json else {}
+            except json.JSONDecodeError:
+                manifest = {}
+            if not isinstance(manifest, dict):
+                manifest = {}
 
             review = read_plugin_review(MANIFEST_FIELDS.validate_python(manifest))
             plugin_list.append(
@@ -801,7 +806,11 @@ async def get_plugin(
                 detail={"error": f"Plugin '{plugin_name}' is not granted to this key"},
             )
 
-        manifest: Final[Mapping[str, object]] = json.loads(plugin.manifest_json or "{}") if plugin.manifest_json else {}
+        try:
+            _parsed_manifest = json.loads(plugin.manifest_json or "{}") if plugin.manifest_json else {}
+        except json.JSONDecodeError:
+            _parsed_manifest = {}
+        manifest: Final[Mapping[str, object]] = _parsed_manifest if isinstance(_parsed_manifest, dict) else {}
 
         return {
             "id": plugin.id,
