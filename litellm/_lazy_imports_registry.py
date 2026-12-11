@@ -1992,6 +1992,40 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "delete_run": (".evals.main", "delete_run"),
             }
         ),
+        "litellm.models": MappingProxyType(
+            {
+                "CUSTOMER_ONLY_BUDGET_FIELDS": ("litellm.models.budget", "CUSTOMER_ONLY_BUDGET_FIELDS"),
+                "CreateCredentialItem": ("litellm.models.credentials", "CreateCredentialItem"),
+                "CredentialBase": ("litellm.models.credentials", "CredentialBase"),
+                "CredentialItem": ("litellm.models.credentials", "CredentialItem"),
+                "LiteLLM_AccessGroupTable": ("litellm.models.access_group", "LiteLLM_AccessGroupTable"),
+                "LiteLLM_AutoRouterSession": ("litellm.models.autorouter_session", "LiteLLM_AutoRouterSession"),
+                "LiteLLM_BudgetTable": ("litellm.models.budget", "LiteLLM_BudgetTable"),
+                "LiteLLM_BudgetTableFull": ("litellm.models.budget", "LiteLLM_BudgetTableFull"),
+                "LiteLLM_Config": ("litellm.models.config", "LiteLLM_Config"),
+                "LiteLLM_EndUserTable": ("litellm.models.end_user", "LiteLLM_EndUserTable"),
+                "LiteLLM_ErrorLogs": ("litellm.models.spend_logs", "LiteLLM_ErrorLogs"),
+                "LiteLLM_MCPServerTable": ("litellm.models.mcp_server", "LiteLLM_MCPServerTable"),
+                "LiteLLM_ManagedFileTable": ("litellm.models.managed_files", "LiteLLM_ManagedFileTable"),
+                "LiteLLM_ManagedObjectTable": ("litellm.models.managed_files", "LiteLLM_ManagedObjectTable"),
+                "LiteLLM_ManagedVectorStoreTable": ("litellm.models.managed_files", "LiteLLM_ManagedVectorStoreTable"),
+                "LiteLLM_ManagedVectorStoresTable": ("litellm.models.managed_files", "LiteLLM_ManagedVectorStoresTable"),
+                "LiteLLM_ObjectPermissionTable": ("litellm.models.object_permission", "LiteLLM_ObjectPermissionTable"),
+                "LiteLLM_OrganizationMembershipTable": ("litellm.models.organization_membership", "LiteLLM_OrganizationMembershipTable"),
+                "LiteLLM_OrganizationTable": ("litellm.models.organization", "LiteLLM_OrganizationTable"),
+                "LiteLLM_ProjectTable": ("litellm.models.project", "LiteLLM_ProjectTable"),
+                "LiteLLM_ProxyModelTable": ("litellm.models.model", "LiteLLM_ProxyModelTable"),
+                "LiteLLM_SkillsTable": ("litellm.models.skills", "LiteLLM_SkillsTable"),
+                "LiteLLM_SpendLogs": ("litellm.models.spend_logs", "LiteLLM_SpendLogs"),
+                "LiteLLM_SubscriptionAccountTable": ("litellm.models.subscription_account", "LiteLLM_SubscriptionAccountTable"),
+                "LiteLLM_TagTable": ("litellm.models.tag", "LiteLLM_TagTable"),
+                "LiteLLM_TeamMemberTable": ("litellm.models.budget", "LiteLLM_TeamMemberTable"),
+                "LiteLLM_TeamMembership": ("litellm.models.team_membership", "LiteLLM_TeamMembership"),
+                "LiteLLM_TeamTable": ("litellm.models.team", "LiteLLM_TeamTable"),
+                "LiteLLM_UserTable": ("litellm.models.user", "LiteLLM_UserTable"),
+                "LiteLLM_VerificationToken": ("litellm.models.verification_token", "LiteLLM_VerificationToken"),
+            }
+        ),
         "litellm.utils": MappingProxyType(
             {
                 "claude_json_str": (

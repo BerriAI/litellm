@@ -45,6 +45,9 @@ if TYPE_CHECKING:
     from litellm.llms.bedrock.common_utils import BedrockError as BedrockError
     from litellm.llms.bedrock.common_utils import BedrockModelInfo as BedrockModelInfo
     from litellm.llms.bedrock.common_utils import NativeOutputFallback as NativeOutputFallback
+    from litellm.llms.bedrock.common_utils import (
+        bedrock_model_reaches_converse_by_default as bedrock_model_reaches_converse_by_default,
+    )
     from litellm.llms.bedrock.common_utils import bedrock_price_region as bedrock_price_region
     from litellm.llms.bedrock.common_utils import bedrock_route_for_request as bedrock_route_for_request
     from litellm.llms.bedrock.common_utils import bedrock_served_endpoint as bedrock_served_endpoint
@@ -59,6 +62,7 @@ if TYPE_CHECKING:
     from litellm.llms.bedrock_mantle.chat.claude_transformation import (
         bedrock_mantle_chat_config as bedrock_mantle_chat_config,
     )
+    from litellm.llms.bigmodel.common_utils import raise_bigmodel_business_error as raise_bigmodel_business_error
     from litellm.llms.bytez.chat.transformation import BytezChatConfig as BytezChatConfig
     from litellm.llms.clarifai.chat.transformation import ClarifaiConfig as ClarifaiConfig
     from litellm.llms.codestral.completion.handler import CodestralTextCompletion as CodestralTextCompletion
@@ -73,6 +77,7 @@ if TYPE_CHECKING:
     from litellm.llms.heroku.chat.transformation import HerokuChatConfig as HerokuChatConfig
     from litellm.llms.huggingface.embedding.handler import HuggingFaceEmbedding as HuggingFaceEmbedding
     from litellm.llms.lemonade.chat.transformation import LemonadeChatConfig as LemonadeChatConfig
+    from litellm.llms.minimax.common_utils import minimax_safety_error as minimax_safety_error
     from litellm.llms.nlp_cloud.chat.handler import completion as nlp_cloud_chat_completion
     from litellm.llms.nvidia_riva.audio_transcription.handler import (
         NvidiaRivaAudioTranscription as NvidiaRivaAudioTranscription,
@@ -86,6 +91,7 @@ if TYPE_CHECKING:
         DeferredReasoningDropWarnings as DeferredReasoningDropWarnings,
     )
     from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config as OpenAIGPT5Config
+    from litellm.llms.openai.common_utils import OpenAIRejectedResendError as OpenAIRejectedResendError
     from litellm.llms.openai.common_utils import get_openai_credentials as get_openai_credentials
     from litellm.llms.openai.completion.handler import OpenAITextCompletion as OpenAITextCompletion
     from litellm.llms.openai.image_variations.handler import (
@@ -231,6 +237,7 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         ),
         "OpenAILikeChatHandler": ("litellm.llms.openai_like.chat.handler", "OpenAILikeChatHandler"),
         "OpenAILikeEmbeddingHandler": ("litellm.llms.openai_like.embedding.handler", "OpenAILikeEmbeddingHandler"),
+        "OpenAIRejectedResendError": ("litellm.llms.openai.common_utils", "OpenAIRejectedResendError"),
         "OpenAITextCompletion": ("litellm.llms.openai.completion.handler", "OpenAITextCompletion"),
         "PredibaseChatCompletion": ("litellm.llms.predibase.chat.handler", "PredibaseChatCompletion"),
         "SagemakerChatHandler": ("litellm.llms.sagemaker.chat.handler", "SagemakerChatHandler"),
@@ -259,6 +266,10 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
             "litellm.llms.bedrock_mantle.chat.claude_transformation",
             "bedrock_mantle_chat_config",
         ),
+        "bedrock_model_reaches_converse_by_default": (
+            "litellm.llms.bedrock.common_utils",
+            "bedrock_model_reaches_converse_by_default",
+        ),
         "bedrock_price_region": ("litellm.llms.bedrock.common_utils", "bedrock_price_region"),
         "bedrock_route_for_request": ("litellm.llms.bedrock.common_utils", "bedrock_route_for_request"),
         "bedrock_served_endpoint": ("litellm.llms.bedrock.common_utils", "bedrock_served_endpoint"),
@@ -286,11 +297,13 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         ),
         "is_bedrock_service_tier_rejection": ("litellm.llms.bedrock.common_utils", "is_bedrock_service_tier_rejection"),
         "is_claude_tool_target": ("litellm.llms.anthropic.common_utils", "is_claude_tool_target"),
+        "minimax_safety_error": ("litellm.llms.minimax.common_utils", "minimax_safety_error"),
         "missing_json_provider_key_error": ("litellm.llms.openai_like.common_utils", "missing_json_provider_key_error"),
         "nlp_cloud_chat_completion": ("litellm.llms.nlp_cloud.chat.handler", "completion"),
         "ollama": ("litellm.llms.ollama.completion", "handler"),
         "oobabooga": ("litellm.llms.oobabooga.chat", "oobabooga"),
         "petals_handler": ("litellm.llms.petals.completion", "handler"),
+        "raise_bigmodel_business_error": ("litellm.llms.bigmodel.common_utils", "raise_bigmodel_business_error"),
         "replicate_chat_completion": ("litellm.llms.replicate.chat.handler", "completion"),
         "resolve_azure_api_key": ("litellm.llms.azure.common_utils", "resolve_azure_api_key"),
         "uses_azure_entra_id_auth": ("litellm.llms.azure.common_utils", "uses_azure_entra_id_auth"),
@@ -428,6 +441,13 @@ class BoundProviders:
         if name in self._module_attributes:
             return self._module_attributes[name]
         return getattr(sys.modules[__name__], name)
+
+
+def provider_attribute(name: str) -> object:
+    """A module's `__getattr__` that keeps the provider names it reads through here importable from it."""
+    if name in PROVIDER_ATTRIBUTES or name in PROVIDER_INSTANCES:
+        return _load(name)
+    raise AttributeError(name)
 
 
 def provider_names() -> frozenset[str]:

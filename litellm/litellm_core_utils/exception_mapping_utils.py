@@ -5,7 +5,7 @@ import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -20,6 +20,8 @@ from litellm._logging import (
     redact_string,
     verbose_logger,
 )
+from litellm._providers import BoundProviders
+from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
 from litellm.litellm_core_utils.agentic_followup_failure import carry_agentic_followup_mark
 from litellm.litellm_core_utils.bug_report import (
@@ -37,10 +39,6 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
 from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
-from litellm.llms.bedrock.common_utils import bedrock_model_reaches_converse_by_default
-from litellm.llms.bigmodel.common_utils import raise_bigmodel_business_error
-from litellm.llms.minimax.common_utils import minimax_safety_error
-from litellm.llms.openai.common_utils import OpenAIRejectedResendError
 from litellm.types.utils import LlmProviders
 
 from ..exceptions import (
@@ -62,6 +60,11 @@ from ..exceptions import (
     error_response_without_credentials,
     with_provider_reply,
 )
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)
 
 
 class ExceptionCheckers:
@@ -488,7 +491,7 @@ def _map_openai_exception(
 
     # A request the provider rejected twice is the caller's to fix, and cooling down the deployment
     # over words the caller sent would fail other callers.
-    if isinstance(original_exception, OpenAIRejectedResendError):
+    if isinstance(original_exception, _providers.OpenAIRejectedResendError):
         raise BadRequestError(
             message=f"{exception_provider} - {message}",
             model=model,
@@ -1261,7 +1264,7 @@ def _map_bedrock_exception(
         "The provided model identifier is invalid" in error_str
         and bool(model)
         and _came_from_bedrock_converse(original_exception)
-        and bedrock_model_reaches_converse_by_default(model)
+        and _providers.bedrock_model_reaches_converse_by_default(model)
     ):
         raise NotFoundError(
             message=f"BedrockException - {error_str}",
@@ -3002,7 +3005,7 @@ def exception_type(
             ################################################################################
 
             # The text of a twice-rejected request echoes the caller, so it must not pick the error class.
-            echoes_the_request: Final = isinstance(original_exception, OpenAIRejectedResendError)
+            echoes_the_request: Final = isinstance(original_exception, _providers.OpenAIRejectedResendError)
 
             if not echoes_the_request and (
                 isinstance(original_exception, httpx.TimeoutException)
@@ -3217,9 +3220,13 @@ def exception_type(
                     extra_information=extra_information,
                 )
             if custom_llm_provider == "bigmodel":
-                raise_bigmodel_business_error(model, f"{exception_provider} - {error_str}", original_exception)  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
+                _providers.raise_bigmodel_business_error(
+                    model, f"{exception_provider} - {error_str}", original_exception
+                )  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
             if custom_llm_provider == "minimax" and (
-                safety_error := minimax_safety_error(model, f"{exception_provider} - {error_str}", original_exception)  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
+                safety_error := _providers.minimax_safety_error(
+                    model, f"{exception_provider} - {error_str}", original_exception
+                )  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
             ):
                 raise safety_error
             if custom_llm_provider == "openrouter":
