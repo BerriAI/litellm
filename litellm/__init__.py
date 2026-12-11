@@ -2628,7 +2628,11 @@ def _register_async_client_cleanup_once() -> None:
         _async_client_cleanup_registered = True
 
 
-from ._lazy_imports import LitellmModule as _LitellmModule, lazy_names as _lazy_names, resolve_lazy_attribute
+from ._lazy_imports import (
+    LitellmModule as _LitellmModule,
+    lazy_names as _lazy_names,
+    resolve_lazy_attribute as _resolve_lazy_attribute,
+)
 
 _sys.modules[__name__].__class__ = _LitellmModule
 __all__ = sorted({name for name in globals() if not name.startswith("_")} | _lazy_names(__name__))  # pyright: ignore[reportUnsupportedDunderAll]  # the lazy names come from the registry
@@ -2637,7 +2641,7 @@ __all__ = sorted({name for name in globals() if not name.startswith("_")} | _laz
 def __getattr__(name: str) -> Any:
     _register_async_client_cleanup_once()
     try:
-        return resolve_lazy_attribute(__name__, name)
+        return _resolve_lazy_attribute(__name__, name)
     except AttributeError:
         return _LitellmModule.__getattr__(_sys.modules[__name__], name)
 

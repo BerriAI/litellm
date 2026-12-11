@@ -2327,6 +2327,26 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "websocket_close_reason": ("litellm.litellm_core_utils.realtime_errors", "websocket_close_reason"),
             }
         ),
+        "litellm.llms.base_llm": MappingProxyType(
+            {
+                "BaseAnthropicMessagesConfig": (
+                    "litellm.llms.base_llm.anthropic_messages.transformation",
+                    "BaseAnthropicMessagesConfig",
+                ),
+                "BaseAudioTranscriptionConfig": (
+                    "litellm.llms.base_llm.audio_transcription.transformation",
+                    "BaseAudioTranscriptionConfig",
+                ),
+                "BaseBatchesConfig": ("litellm.llms.base_llm.batches.transformation", "BaseBatchesConfig"),
+                "BaseConfig": ("litellm.llms.base_llm.chat.transformation", "BaseConfig"),
+                "BaseEmbeddingConfig": ("litellm.llms.base_llm.embedding.transformation", "BaseEmbeddingConfig"),
+                "BaseImageEditConfig": ("litellm.llms.base_llm.image_edit.transformation", "BaseImageEditConfig"),
+                "BaseImageGenerationConfig": (
+                    "litellm.llms.base_llm.image_generation.transformation",
+                    "BaseImageGenerationConfig",
+                ),
+            }
+        ),
         "litellm.types.llms.openai": _OPENAI_ASSISTANTS_SDK_TYPES,
         "litellm.assistants.utils": _OPENAI_ASSISTANTS_SDK_TYPES,
         "litellm.assistants.main": _OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
