@@ -12,6 +12,7 @@ from litellm.cost.shared.constants import ATTRIBUTE_VALUE as _ATTRIBUTE_VALUE
 from litellm.cost.shared.constants import SupportsGet as _SupportsGet
 from litellm.cost.shared.constants import SupportsGetWithDefault as _SupportsGetWithDefault
 from litellm.cost.shared.usage import InteractionsUsageObjectTransformation, TranscriptionUsageObjectTransformation
+from litellm.litellm_core_utils.anthropic_usage_shape import is_anthropic_usage_object
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
 from litellm.litellm_core_utils.loaded_types import is_instance_of_loaded
@@ -169,7 +170,7 @@ def get_usage_object(
         return None
     if isinstance(usage_obj, Usage):
         return usage_obj
-    elif isinstance(usage_obj, dict) and litellm.AnthropicConfig.is_anthropic_usage_object(usage_obj):
+    elif isinstance(usage_obj, dict) and is_anthropic_usage_object(usage_obj):
         return litellm.AnthropicConfig().calculate_usage(usage_object=usage_obj, reasoning_content=None)
     elif (
         usage_obj is not None
@@ -297,7 +298,7 @@ def _usage_as_mapping(usage_obj: object) -> Mapping[str, object]:
 
 
 def _chat_shaped_usage(usage: Mapping[str, object]) -> Mapping[str, object]:
-    if litellm.AnthropicConfig.is_anthropic_usage_object(usage):
+    if is_anthropic_usage_object(usage):
         return litellm.AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None).model_dump()
     if ResponseAPILoggingUtils.is_response_api_usage(usage):
         return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage).model_dump()

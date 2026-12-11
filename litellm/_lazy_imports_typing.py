@@ -282,6 +282,9 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
     maybe_run_chat_completion_agentic_loop,
 )
+from litellm.litellm_core_utils.claude_targets import (
+    is_claude_tool_target,
+)
 from litellm.litellm_core_utils.completion_timeout import (
     CompletionTimeout,
     StreamKind,
@@ -415,9 +418,6 @@ from litellm.llms.anthropic.batches.handler import (
 )
 from litellm.llms.anthropic.chat.handler import (
     AnthropicChatCompletion,
-)
-from litellm.llms.anthropic.common_utils import (
-    is_claude_tool_target,
 )
 from litellm.llms.azure.assistants import (
     AzureAssistantsAPI,

@@ -33,6 +33,7 @@ from litellm.constants import (
 )
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_mapping
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
+from litellm.litellm_core_utils.anthropic_usage_shape import is_anthropic_usage_object
 from litellm.litellm_core_utils.asyncify import is_event_loop_running
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -3339,20 +3340,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         reported: Final = tuple(tokens for tokens in per_iteration if tokens is not None)
         return sum(reported) if len(reported) == len(per_iteration) else None
 
-    @staticmethod
-    def is_anthropic_usage_object(usage_object: Mapping[str, object]) -> bool:
-        """Anthropic reports prompt cache tokens as top-level ``cache_read_input_tokens`` /
-        ``cache_creation_input_tokens``; no other API surface uses those keys, and the
-        Responses API mapping would silently drop them.
-
-        Requiring a cache key is deliberate: Responses API usage also carries top-level
-        ``input_tokens``, so the cache keys are the only shape discriminator between the
-        two. A cache-free Anthropic payload falls through to the Responses API mapping,
-        which is safe because both mappings agree whenever no cache tokens are present.
-        """
-        if "prompt_tokens" in usage_object or "input_tokens" not in usage_object:
-            return False
-        return any(key in usage_object for key in ("cache_read_input_tokens", "cache_creation_input_tokens"))
+    is_anthropic_usage_object = staticmethod(is_anthropic_usage_object)
 
     @staticmethod
     def _aggregate_cache_creation_token_details(

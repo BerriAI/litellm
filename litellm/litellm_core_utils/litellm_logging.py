@@ -139,6 +139,7 @@ from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.agentic_followup_failure import ServedRound
+from litellm.litellm_core_utils.anthropic_oauth_forwarding import resolve_used_client_oauth_token
 from litellm.litellm_core_utils.aws_partition import strip_to_bedrock_arn
 from litellm.litellm_core_utils.azure_model_router import is_model_router_call, model_router_selected_model
 from litellm.litellm_core_utils.batch_utils import (
@@ -8565,10 +8566,6 @@ class StandardLoggingPayloadSetup:
             - If the input metadata is None or not a dictionary, an empty StandardLoggingMetadata object is returned.
             - If 'user_api_key' is present in metadata and is a valid SHA256 hash, it's stored as 'user_api_key_hash'.
         """
-        from litellm.llms.anthropic.common_utils import (  # noqa: PLC0415  # that module imports this one transitively
-            resolve_used_client_oauth_token,
-        )
-
         prompt_management_metadata: StandardLoggingPromptManagementMetadata | None = None
         if litellm_params is not None:
             prompt_id: Final = cast(str | None, litellm_params.get("prompt_id", None))
