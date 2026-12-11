@@ -16,7 +16,10 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 from litellm.responses.litellm_completion_transformation.streaming_iterator import LiteLLMCompletionStreamingIterator
 from litellm.responses.mcp.request_context import MCPRequestContext
 from litellm.responses.mcp.stream_round_billing import StreamedRoundBilling
-from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
+from litellm.responses.streaming_iterator import (
+    BaseResponsesAPIStreamingIterator,
+    partial_responses_incomplete_event_on_disconnect,
+)
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
@@ -30,6 +33,7 @@ from litellm.types.llms.openai import (
     MCPListToolsCompletedEvent,
     MCPListToolsFailedEvent,
     MCPListToolsInProgressEvent,
+    ResponseIncompleteEvent,
     ResponseInputParam,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
@@ -493,6 +497,9 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
     def record_relayed_web_search_call(self, call: ResponseFunctionWebSearch) -> None:
         if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):
             self.base_iterator.record_relayed_web_search_call(call)
+
+    def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
+        return partial_responses_incomplete_event_on_disconnect(self.base_iterator)
 
     def _bill_rounds_on_one_row(self) -> StreamedRoundBilling | None:
         if not self.should_auto_execute:

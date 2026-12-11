@@ -1660,8 +1660,8 @@ def test_searches_from_the_mcp_tool_loop_stream_as_search_blocks_and_are_billed_
         upstream: Final = MCPEnhancedStreamingIterator(base_iterator=provider_stream, mcp_events=[], tool_server_map={})
         sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
         await _read_until_blocks_close(sse, 2 * len(searches))
-        partial: Final = provider_stream.partial_response_on_disconnect()
-        await provider_stream.aclose()
+        partial: Final = sse.partial_response_on_disconnect()
+        await sse.aclose()
         if partial is None:
             return None
         return tuple(item.id for item in partial.response.output if isinstance(item, ResponseFunctionWebSearch))
