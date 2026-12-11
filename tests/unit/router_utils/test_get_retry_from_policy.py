@@ -176,17 +176,23 @@ def _denial_body(litellm_error_type: str) -> str:
 
 
 def _relayed_by_another_proxy(body: str) -> str:
-    return json.dumps(
-        {
-            "type": "error",
-            "error": {"type": "not_found_error", "message": f"litellm.NotFoundError: AnthropicException - {body}"},
-        }
+    message: Final = (
+        f"litellm.NotFoundError: AnthropicException - {body}\n\n"
+        "LiteLLM: model group 'claude-opus-5-5' failed with the error above. No fallback was attempted."
     )
+    return json.dumps({"type": "error", "error": {"type": "not_found_error", "message": message}})
 
 
 def _messages_route_404(litellm_error_type: str, hops: int = 0) -> litellm.NotFoundError:
     body: Final = reduce(lambda inner, _: _relayed_by_another_proxy(inner), range(hops), _denial_body(litellm_error_type))
-    return litellm.NotFoundError(message=body, llm_provider="anthropic", model="claude-opus-5-5")
+    return litellm.NotFoundError(message=f"AnthropicException - {body}", llm_provider="anthropic", model="claude-opus-5-5")
+
+
+def _provider_not_found(model: str) -> str:
+    return json.dumps({"type": "error", "error": {"type": "not_found_error", "message": f"model: {model}"}})
+
+
+_MODEL_NAMING_A_DENIAL: Final = 'x","litellm_error_type":"team_model_access_denied'
 
 
 @pytest.mark.parametrize("litellm_error_type", _PROXY_MODEL_DENIAL_TYPES)
@@ -213,6 +219,24 @@ def test_a_proxy_model_denial_404_relayed_by_other_proxies_gets_the_retries_its_
         )
         == 1
     )
+
+
+@pytest.mark.parametrize(
+    "provider_message",
+    (
+        f"AnthropicException - {_provider_not_found(_MODEL_NAMING_A_DENIAL)}",
+        f"AnthropicException - {_relayed_by_another_proxy(_provider_not_found(_MODEL_NAMING_A_DENIAL))}",
+        "AnthropicException - "
+        + _provider_not_found(f"litellm.NotFoundError: AnthropicException - {_denial_body('team_model_access_denied')}"),
+        'GroqException - The model `x "litellm_error_type":"team_model_access_denied"` does not exist.',
+    ),
+    ids=("echoed", "echoed_then_relayed", "echoed_with_another_proxys_prefix", "echoed_in_plain_text"),
+)
+def test_a_404_echoing_a_model_name_that_names_a_denial_keeps_not_found_retries(provider_message: str) -> None:
+    policy: Final = RetryPolicy(NotFoundErrorRetries=4, DefaultRetries=1)
+    not_found: Final = litellm.NotFoundError(message=provider_message, llm_provider="anthropic", model="x")
+
+    assert get_num_retries_from_retry_policy(exception=not_found, retry_policy=policy) == 4
 
 
 @pytest.mark.parametrize("hops", (0, 1, 2))

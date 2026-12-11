@@ -691,38 +691,73 @@ mod tests {
         );
     }
 
+    fn raised(body: &str) -> String {
+        format!("litellm.NotFoundError: AnthropicException - {body}")
+    }
+
+    fn relayed(body: &str) -> String {
+        let message = format!(
+            "{}\n\nLiteLLM: model group 'm' failed with the error above.",
+            raised(body)
+        );
+        serde_json::json!({"type": "error", "error": {"type": "not_found_error", "message": message}}).to_string()
+    }
+
+    fn proxy_denial(proxy_type: &str) -> String {
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "not_found_error",
+                "message": "The requested model 'claude-opus-5-5' is not available for this API key.",
+                "litellm_error_type": proxy_type,
+            },
+        })
+        .to_string()
+    }
+
+    fn provider_model_not_found(model: &str) -> String {
+        let message = format!("model: {model}");
+        serde_json::json!({"type": "error", "error": {"type": "not_found_error", "message": message}}).to_string()
+    }
+
+    const MODEL_NAMING_A_DENIAL: &str = r#"x","litellm_error_type":"team_model_access_denied"#;
+
     #[rstest]
-    #[case::a_proxy_model_denial(
-        r#"AnthropicException - {"error": {"type": "not_found_error", "litellm_error_type": "team_model_access_denied"}}"#,
-        false
-    )]
+    #[case::a_proxy_model_denial(raised(&proxy_denial("team_model_access_denied")), false)]
     #[case::a_compact_proxy_model_denial(
-        r#"{"error":{"litellm_error_type":"key_model_access_denied"}}"#,
+        r#"{"error":{"litellm_error_type":"key_model_access_denied"}}"#.to_owned(),
         false
     )]
     #[case::a_proxy_model_denial_another_proxy_relayed(
-        r#"AnthropicException - {"type":"error","error":{"type":"not_found_error","message":"litellm.NotFoundError: AnthropicException - {\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"litellm_error_type\":\"customer_model_access_denied\"}}"}}"#,
+        raised(&relayed(&proxy_denial("customer_model_access_denied"))),
         false
     )]
     #[case::a_proxy_model_denial_two_proxies_relayed(
-        r#"{"error":{"message":"{\"error\":{\"message\":\"{\\\"error\\\":{\\\"litellm_error_type\\\":\\\"team_model_access_denied\\\"}}\"}}"}}"#,
+        raised(&relayed(&relayed(&proxy_denial("team_model_access_denied")))),
         false
     )]
-    #[case::another_proxy_error_relayed(
-        r#"{"error":{"message":"{\"error\":{\"litellm_error_type\":\"not_found_error\"}}"}}"#,
+    #[case::another_proxy_error_relayed(raised(&relayed(&proxy_denial("not_found_error"))), true)]
+    #[case::another_proxy_error(r#"{"error": {"litellm_error_type": "not_found_error"}}"#.to_owned(), true)]
+    #[case::a_provider_not_found(raised(&provider_model_not_found("claude-x")), true)]
+    #[case::a_model_name_the_provider_echoed(raised(&provider_model_not_found(MODEL_NAMING_A_DENIAL)), true)]
+    #[case::a_model_name_echoed_then_relayed(
+        raised(&relayed(&provider_model_not_found(MODEL_NAMING_A_DENIAL))),
         true
     )]
-    #[case::another_proxy_error(r#"{"error": {"litellm_error_type": "not_found_error"}}"#, true)]
-    #[case::a_provider_not_found(
-        r#"{"error": {"type": "not_found_error", "message": "model: claude-x"}}"#,
+    #[case::a_model_name_echoed_with_another_proxys_prefix(
+        raised(&provider_model_not_found(&raised(r#"{"error":{"litellm_error_type":"team_model_access_denied"}}"#))),
+        true
+    )]
+    #[case::a_model_name_echoed_in_plain_text(
+        r#"litellm.NotFoundError: GroqException - The model `x "litellm_error_type":"team_model_access_denied"` does not exist."#.to_owned(),
         true
     )]
     fn a_404_cools_down_unless_a_litellm_proxy_denied_the_model(
-        #[case] detail: &str,
+        #[case] detail: String,
         #[case] cools: bool,
     ) {
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
-        let failure = AttemptError::from_provider(404, detail, None);
+        let failure = AttemptError::from_provider(404, &detail, None);
         let rule = cooldown_rule(&defaults(), &deployment, AMONG_OTHERS, &failure, MINUTE);
         let expected = if cools {
             ratio(404, false)

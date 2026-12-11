@@ -254,6 +254,7 @@ mod tests {
     #[case::default(failure(FailureKind::BadGateway, Some(502), &[]), Some(7))]
     #[case::not_found_status(failure(FailureKind::Other, Some(404), &["APIError"]), Some(1))]
     #[case::a_proxy_model_denial(proxy_model_denial(), Some(7))]
+    #[case::a_model_name_a_provider_echoed(provider_404_echoing_a_denial(), Some(1))]
     #[case::unsupported_endpoint(
         failure(FailureKind::Declined, Some(400), &["UnsupportedEndpointError", "BadRequestError"]),
         Some(7)
@@ -303,6 +304,14 @@ mod tests {
         AttemptError::from_provider(
             404,
             r#"{"error":{"type":"not_found_error","litellm_error_type":"key_model_access_denied"}}"#,
+            None,
+        )
+    }
+
+    fn provider_404_echoing_a_denial() -> AttemptError {
+        AttemptError::from_provider(
+            404,
+            r#"litellm.NotFoundError: AnthropicException - {"type":"error","error":{"type":"not_found_error","message":"model: x\",\"litellm_error_type\":\"key_model_access_denied"}}"#,
             None,
         )
     }
