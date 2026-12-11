@@ -10,6 +10,7 @@ Endpoints for /project operations
 
 #### PROJECT MANAGEMENT ####
 
+import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Protocol, cast
@@ -1296,6 +1297,25 @@ async def delete_project(
         raise handle_exception_on_proxy(e)
 
 
+_MODEL_SPEND_TIMEOUT_SECONDS: Final = 5.0
+
+
+async def _model_spend_update(prisma_client: "PrismaClient", project_id: str) -> Mapping[str, Mapping[str, float]]:
+    try:
+        return {
+            "model_spend": await asyncio.wait_for(
+                project_model_spend(prisma_client.db, project_id), timeout=_MODEL_SPEND_TIMEOUT_SECONDS
+            )
+        }
+    except Exception as e:
+        verbose_proxy_logger.warning(
+            "project_info(): per-model spend unavailable for project_id=%s, returning the project without it: %r",
+            project_id,
+            e,
+        )
+        return {}
+
+
 @router.get(
     "/project/info",
     tags=["project management"],
@@ -1349,7 +1369,7 @@ async def project_info(
             )
 
         return LiteLLM_ProjectTable.model_validate(project, from_attributes=True).model_copy(
-            update={"model_spend": await project_model_spend(prisma_client.db, project_id)}
+            update=await _model_spend_update(prisma_client, project_id)
         )
     except Exception as e:
         verbose_proxy_logger.exception(

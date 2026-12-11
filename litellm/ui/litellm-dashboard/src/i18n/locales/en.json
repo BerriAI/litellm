@@ -1979,6 +1979,24 @@
     }
   },
   "artifacts": {
+    "browse": {
+      "library": "Library",
+      "explore": "Explore",
+      "manage": "Manage all artifacts",
+      "allLibrary": "My library",
+      "shared": "Shared with me",
+      "sharedDirect": "Shared with you",
+      "via": "Via {{team}}",
+      "search": "Search Explore",
+      "audience": "Shared with everyone on this gateway.",
+      "open": "Open artifact",
+      "searchExplore": "Search Explore for this title",
+      "adminOnly": "Only gateway admins can manage all artifacts.",
+      "empty": "Nothing in Explore yet",
+      "emptyHint": "Artifacts shared with everyone on this gateway appear here.",
+      "noMatches": "No matching artifacts",
+      "previewUnavailable": "Preview unavailable"
+    },
     "view": {
       "title": "Artifacts",
       "intro": "Pages your agents published through the gateway. You see your own artifacts and the ones shared with you (admins see all).",
@@ -2009,13 +2027,15 @@
     "visibility": {
       "private": "Private",
       "team": "Team",
+      "org": "Organization",
       "everyone": "Everyone on this gateway",
       "public": "Public link"
     },
     "visibilityHelp": {
       "private": "Only you and the people you invite can open it.",
       "team": "Members of the artifact's team can open it.",
-      "everyone": "Every signed-in user of this gateway can open it, in any team or organization.",
+      "org": "Signed-in members of the artifact's organization who have the link can open it.",
+      "everyone": "Everyone signed in to this gateway can find it in Explore and open it.",
       "public": "Anyone with the link can open it, without signing in."
     },
     "table": {
@@ -2042,6 +2062,14 @@
         "actions": "Actions"
       }
     },
+    "reader": {
+      "outline": "Outline",
+      "linkSelection": "Link to selection",
+      "copied": "Passage link copied",
+      "address": "Copy the passage link from the address bar.",
+      "stale": "The document has changed since this passage was linked.",
+      "author": "Published by {{owner}}"
+    },
     "viewer": {
       "loading": "Loading artifact…",
       "notice": "Published through this gateway by user {{owner}}, not by the gateway itself. Never enter a password or an API key on this page.",
@@ -2058,6 +2086,7 @@
       "invite": "Invite people",
       "invitePlaceholder": "Search by email or user ID",
       "inviteHelp": "Gateway users who can open this artifact whatever its visibility. Remove everyone to withdraw all invites.",
+      "inviteOff": "An admin has turned sharing off for this artifact. You can remove people, and nobody new can be invited.",
       "inviteEmpty": "No matching users",
       "inviteLoading": "Loading users…",
       "inviteClear": "Remove all invites",

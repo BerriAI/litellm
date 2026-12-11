@@ -40,7 +40,7 @@ from litellm.litellm_core_utils.model_cost_table import changed_in_place, publis
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
-from litellm.proxy.utils import create_model_info_response
+from litellm.proxy.utils import _estimated_input_cost, create_model_info_response
 from litellm.router_api import ChangeSet
 from litellm.types.router import (
     Deployment,
@@ -2497,6 +2497,145 @@ def test_bedrock_profile_row_keyed_by_the_bare_arn_prices_model_id_and_base_mode
     assert bill("by-base-model") == pytest.approx(100 * 0.01 + 3 * 0.02)
 
 
+@pytest.mark.parametrize("arn_deployment", ("listed first", "listed last", "absent"))
+@pytest.mark.parametrize("base_model_route", ("bedrock/", ""))
+@pytest.mark.parametrize("route", ("bedrock/", "bedrock/converse/"))
+def test_bedrock_base_model_naming_a_profile_arn_priced_by_its_bare_row_bills_and_estimates_at_the_profile_prices(
+    monkeypatch: pytest.MonkeyPatch, route: str, base_model_route: str, arn_deployment: str
+) -> None:
+    model: Final = "anthropic.prefixed-arn-row-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/prefixed-arn-row-test"
+    base_model: Final = f"{base_model_route}{profile}"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            profile: {"litellm_provider": "bedrock", "input_cost_per_token": 0.01, "output_cost_per_token": 0.02},
+        },
+    )
+    by_arn: Final = {
+        "model_name": "by-arn",
+        "litellm_params": {"model": f"bedrock/{profile}"},
+        "model_info": {"id": "prefixed-arn-row-arn"},
+    }
+    by_base_model: Final = {
+        "model_name": "by-base-model",
+        "litellm_params": {"model": f"{route}{model}"},
+        "model_info": {"id": "prefixed-arn-row-base-model", "base_model": base_model},
+    }
+    router: Final = Router(
+        model_list={
+            "listed first": [by_arn, by_base_model],
+            "listed last": [by_base_model, by_arn],
+            "absent": [by_base_model],
+        }[arn_deployment]
+    )
+
+    assert _mock_completion(router, "by-base-model", model) == pytest.approx(100 * 0.01 + 3 * 0.02)
+    assert _estimated_input_cost(
+        {"model": f"{route}{model}", "custom_llm_provider": "bedrock", "call_type": "completion"},
+        100,
+        "prefixed-arn-row-base-model",
+        base_model,
+    ) == pytest.approx(100 * 0.01)
+
+
+@pytest.mark.parametrize(
+    "profile_prices",
+    ({"input_cost_per_token": 0.01, "output_cost_per_token": 0.02}, {"cache_read_input_token_cost": 0.005}),
+    ids=("input and output prices", "cache read price only"),
+)
+@pytest.mark.parametrize("base_model_route", ("bedrock/", ""))
+@pytest.mark.parametrize("with_model_id", (True, False))
+def test_bedrock_base_model_naming_a_partly_priced_profile_bills_like_any_other_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+    profile_prices: dict[str, float],
+    base_model_route: str,
+    with_model_id: bool,
+) -> None:
+    model: Final = "anthropic.partial-profile-row-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/partial-row-test"
+    plain_base_model: Final = "partial-profile-row-plain-name"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            profile: {"litellm_provider": "bedrock", "mode": "chat", **profile_prices},
+            plain_base_model: {"litellm_provider": "bedrock", "mode": "chat", **profile_prices},
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "by-plain-base-model",
+                "litellm_params": {"model": f"bedrock/converse/{model}"},
+                "model_info": {"id": "partial-row-plain-base-model", "base_model": plain_base_model},
+            },
+            {
+                "model_name": "by-base-model",
+                "litellm_params": {
+                    "model": f"bedrock/converse/{model}",
+                    **({"model_id": profile} if with_model_id else {}),
+                },
+                "model_info": {"id": "partial-row-base-model", "base_model": f"{base_model_route}{profile}"},
+            },
+        ]
+    )
+
+    plain_bill: Final = _mock_completion(router, "by-plain-base-model", model, cached_tokens=50)
+    assert plain_bill > 0
+    assert _mock_completion(router, "by-base-model", model, cached_tokens=50) == pytest.approx(plain_bill)
+
+
+@pytest.mark.parametrize("limited_first", (True, False))
+def test_a_token_limit_on_a_bedrock_profile_arn_deployment_stays_off_its_converse_sibling(
+    monkeypatch: pytest.MonkeyPatch, limited_first: bool
+) -> None:
+    model: Final = "anthropic.arn-limit-spread-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/limit-spread-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            profile: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.01,
+                "output_cost_per_token": 0.02,
+            },
+        },
+    )
+    limited: Final = {
+        "model_name": "limited",
+        "litellm_params": {"model": f"bedrock/{profile}"},
+        "model_info": {"id": "limit-spread-limited", "max_input_tokens": 10},
+    }
+    siblings: Final = [
+        {
+            "model_name": "open",
+            "litellm_params": {"model": f"bedrock/converse/{profile}"},
+            "model_info": {"id": "limit-spread-open"},
+        },
+        {
+            "model_name": "by-base-model",
+            "litellm_params": {"model": f"bedrock/converse/{model}"},
+            "model_info": {"id": "limit-spread-base-model", "base_model": f"bedrock/{profile}"},
+        },
+    ]
+    router: Final = Router(
+        model_list=[limited, *siblings] if limited_first else [*siblings, limited], enable_pre_call_checks=True
+    )
+    long_prompt: Final = [{"role": "user", "content": " ".join(["word"] * 200)}]
+
+    with pytest.raises(litellm.ContextWindowExceededError):
+        router.completion(model="limited", messages=long_prompt, mock_response="ok")
+    assert isinstance(router.completion(model="open", messages=long_prompt, mock_response="ok"), litellm.ModelResponse)
+    assert _mock_completion(router, "by-base-model", model) == pytest.approx(100 * 0.01 + 3 * 0.02)
+
+
 def _bedrock_served_model_cost(model: str) -> dict[str, object]:
     return {
         **litellm.model_cost,
@@ -2594,6 +2733,66 @@ def test_bedrock_deployment_with_its_unpriced_profile_as_base_model_shows_served
     assert served[:4] == pytest.approx((0.03, 0.04, 0.03, 0.04))
     assert served[5] == pytest.approx(100 * 0.03)
     assert surfaces("by-base-model", "surfaces-base-model", base_model) == pytest.approx(served)
+
+
+@pytest.mark.parametrize("base_model_route", ("bedrock/", ""))
+def test_bedrock_deployment_with_a_priced_profile_as_base_model_shows_the_profile_prices_on_every_surface(
+    monkeypatch: pytest.MonkeyPatch, base_model_route: str
+) -> None:
+    from litellm.proxy.proxy_server import get_litellm_model_info
+    from litellm.proxy.spend_tracking.budget_reservation import estimate_request_max_cost
+
+    model: Final = "anthropic.priced-profile-surfaces-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/priced-surfaces-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            profile: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.01,
+                "output_cost_per_token": 0.02,
+            },
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "by-base-model",
+                "litellm_params": {"model": f"bedrock/converse/{model}"},
+                "model_info": {"id": "priced-surfaces-base-model", "base_model": f"{base_model_route}{profile}"},
+            },
+            {
+                "model_name": "by-custom-price",
+                "litellm_params": {
+                    "model": f"bedrock/converse/{model}",
+                    "input_cost_per_token": 0.01,
+                    "output_cost_per_token": 0.02,
+                },
+                "model_info": {"id": "priced-surfaces-custom-price"},
+            },
+        ]
+    )
+
+    def max_cost(model_group: str) -> float | None:
+        return estimate_request_max_cost(
+            {"model": model_group, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+            "/chat/completions",
+            router,
+        )
+
+    group: Final = router.registry().group("by-base-model")
+    deployment: Final = router.registry().deployment("priced-surfaces-base-model")
+    assert group is not None and deployment is not None
+    model_info: Final = get_litellm_model_info(deployment.to_json(exclude_none=True))
+
+    assert (group.input_cost_per_token, group.output_cost_per_token) == pytest.approx((0.01, 0.02))
+    assert (model_info.get("input_cost_per_token"), model_info.get("output_cost_per_token")) == pytest.approx(
+        (0.01, 0.02)
+    )
+    assert max_cost("by-base-model") == pytest.approx(max_cost("by-custom-price"))
 
 
 @pytest.mark.parametrize("arn_deployment", (True, False))

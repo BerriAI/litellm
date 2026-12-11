@@ -15,7 +15,9 @@ upstream token grant serialized to JSON, encrypted with the repo's symmetric
 encryption helpers (``encrypt_value``/``decrypt_value`` from
 ``encrypt_decrypt_utils`` — the same family ``encrypt_value_helper`` applies to
 persisted DCR credentials), and base64url-encoded, so the inner token never appears
-in plaintext anywhere in the envelope.
+in plaintext anywhere in the envelope. With general_settings.fips_mode on, the grant is
+instead sealed with the FIPS provider's AES-256-GCM through ``encrypt_value_helper``
+and carries its ``v2:gcm:`` prefix.
 
 Failures are values: :func:`open_envelope` returns one of the frozen
 ``EnvelopeOpenError`` variants (discriminated on ``tag``) for invalid, expired,
@@ -40,7 +42,13 @@ from typing import Final, Literal, TypeAlias
 import jwt
 from pydantic import ConfigDict, Field, SecretStr, ValidationError
 
-from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value, encrypt_value
+from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_if_encrypted_with,
+    decrypt_value,
+    encrypt_value,
+    encrypt_value_helper,
+)
+from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.types.llms.base import LiteLLMBaseModel
 
 ENVELOPE_PREFIX: Final = "llm_env_"
@@ -541,23 +549,39 @@ def _decode_claims(
 
 
 def _encrypt_grant_blob(plaintext: str, encryption_key: SecretStr) -> str:
+    """XSalsa20-Poly1305 as base64url, or with general_settings.fips_mode on, the FIPS provider's AES-256-GCM as a
+    ``v2:gcm:`` string."""
+    if fips_mode_active():
+        return encrypt_value_helper(value=plaintext, new_encryption_key=encryption_key.get_secret_value())
     ciphertext: Final = bytes(encrypt_value(value=plaintext, signing_key=encryption_key.get_secret_value()))
     return base64.urlsafe_b64encode(ciphertext).decode("ascii")
+
+
+def _decrypt_blob(blob: str, encryption_key: SecretStr) -> str | DecryptFailed:
+    """The plaintext of a blob from :func:`_encrypt_grant_blob`. With general_settings.fips_mode on, only ``v2:gcm:``
+    blobs open."""
+    if fips_mode_active():
+        opened: Final = decrypt_if_encrypted_with(value=blob, signing_key=encryption_key.get_secret_value())
+        return DecryptFailed() if opened is None else opened
+
+    from nacl.exceptions import CryptoError
+
+    try:
+        return decrypt_value(
+            value=base64.urlsafe_b64decode(blob),
+            signing_key=encryption_key.get_secret_value(),
+        )
+    except (CryptoError, ValueError):
+        return DecryptFailed()
 
 
 def _decrypt_grant(
     blob: str,
     encryption_key: SecretStr,
 ) -> UpstreamTokenGrant | DecryptFailed | MalformedPayload:
-    from nacl.exceptions import CryptoError
-
-    try:
-        plaintext: Final = decrypt_value(
-            value=base64.urlsafe_b64decode(blob),
-            signing_key=encryption_key.get_secret_value(),
-        )
-    except (CryptoError, ValueError):
-        return DecryptFailed()
+    plaintext: Final = _decrypt_blob(blob, encryption_key)
+    if isinstance(plaintext, DecryptFailed):
+        return plaintext
     try:
         return UpstreamTokenGrant.model_validate_json(plaintext)
     except ValidationError:
@@ -568,15 +592,9 @@ def _decrypt_refresh(
     blob: str,
     encryption_key: SecretStr,
 ) -> RefreshCredential | DecryptFailed | MalformedPayload:
-    from nacl.exceptions import CryptoError
-
-    try:
-        plaintext: Final = decrypt_value(
-            value=base64.urlsafe_b64decode(blob),
-            signing_key=encryption_key.get_secret_value(),
-        )
-    except (CryptoError, ValueError):
-        return DecryptFailed()
+    plaintext: Final = _decrypt_blob(blob, encryption_key)
+    if isinstance(plaintext, DecryptFailed):
+        return plaintext
     try:
         return RefreshCredential.model_validate_json(plaintext)
     except ValidationError:

@@ -4829,6 +4829,10 @@ def model_cost_registration_key(key: str) -> str:
     return registration_base(key, {}, custom_llm_provider=None).key
 
 
+def _is_prefixed_bedrock_arn_of(key: str, landed_key: str) -> bool:
+    return landed_key.startswith("arn:") and key != landed_key
+
+
 def registration_base(key: str, value: Mapping[str, object], custom_llm_provider: str | None) -> Landing:
     provider: Final = str(value.get("litellm_provider") or "")
     if _skips_builtin_registration_lookup(key, provider):
@@ -4836,7 +4840,9 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     builtin_model_info: Final = _get_builtin_model_info_for_registration(
         model=key, custom_llm_provider=custom_llm_provider
     )
-    if not isinstance(builtin_model_info, ModelInfoLookupMiss):
+    if not isinstance(builtin_model_info, ModelInfoLookupMiss) and not _is_prefixed_bedrock_arn_of(
+        key, builtin_model_info["key"]
+    ):
         return Landing(
             key=builtin_model_info["key"],
             base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),
@@ -7822,6 +7828,11 @@ def get_potential_model_names(model: str, custom_llm_provider: str | None) -> Po
         combined_stripped_model_name = f"{custom_llm_provider}/{stripped_model_name}"
         provider_prefixed_model_name = combined_model_name
 
+    bedrock_arn: Final = (
+        split_model
+        if custom_llm_provider in ("bedrock", "bedrock_converse") and split_model.startswith("arn:")
+        else None
+    )
     if custom_llm_provider in ("bedrock", "bedrock_converse"):
         from litellm.llms.bedrock.common_utils import (
             extract_model_name_from_bedrock_arn,
@@ -7861,7 +7872,7 @@ def get_potential_model_names(model: str, custom_llm_provider: str | None) -> Po
         region_free_combined_model_name=(
             f"bedrock_mantle/{region_free_split_model}"
             if custom_llm_provider == "bedrock_mantle"
-            else combined_model_name
+            else bedrock_arn or combined_model_name
         ),
         stripped_model_name=stripped_model_name,
         combined_stripped_model_name=region_free_combined_stripped_model_name,
