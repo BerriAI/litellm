@@ -49,6 +49,7 @@ from typing_extensions import (
 )
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject, LiteLLMBaseModel
 from litellm.types.llms.openai import (
     OpenAIChatCompletionLogprobsContent,
@@ -420,8 +421,6 @@ class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
             return None
         if isinstance(value, dict):
             return value
-        from litellm.litellm_core_utils.core_helpers import has_attributes
-
         if has_attributes(value, _ModelDumpable, "model_dump"):
             return value.model_dump()
         return value

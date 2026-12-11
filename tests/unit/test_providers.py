@@ -3,12 +3,11 @@ from __future__ import annotations
 import importlib
 import importlib.abc
 import importlib.util
-import sys
+import os
 from typing import Final
 
 import pytest
 
-import litellm
 from litellm import _providers
 from litellm._providers import (
     PROVIDER_ATTRIBUTES,
@@ -16,6 +15,7 @@ from litellm._providers import (
     ProviderNotInstalledError,
     import_provider_module,
 )
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 
 @pytest.mark.parametrize("name", sorted(PROVIDER_ATTRIBUTES))
@@ -63,32 +63,32 @@ def test_a_missing_module_inside_an_installed_provider_is_not_reported_as_a_miss
     assert not isinstance(raised.value, ProviderNotInstalledError)
 
 
-def test_completion_raises_the_missing_provider_error_when_the_resolved_provider_is_not_installed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    absent: Final = "litellm.llms.groq"
+_UNINSTALLED_GROQ: Final = """
+import importlib.abc, importlib.util, sys
+absent = "litellm.llms.groq"
 
-    class _Uninstalled(importlib.abc.MetaPathFinder):
-        def find_spec(self, fullname: str, path: object = None, target: object = None) -> None:
-            if fullname == absent or fullname.startswith(absent + "."):
-                raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+class Uninstalled(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == absent or fullname.startswith(absent + "."):
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
 
-    for loaded in [name for name in sys.modules if name == absent or name.startswith(absent + ".")]:
-        monkeypatch.delitem(sys.modules, loaded)
-    for cached in [name for name, (path, _) in PROVIDER_ATTRIBUTES.items() if path.startswith(absent)]:
-        monkeypatch.delitem(vars(_providers), cached, raising=False)
-    monkeypatch.setattr(sys, "meta_path", [_Uninstalled(), *sys.meta_path])
-    real_find_spec: Final = importlib.util.find_spec
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name, package=None: None if name == absent else real_find_spec(name, package),
+sys.meta_path.insert(0, Uninstalled())
+real_find_spec = importlib.util.find_spec
+importlib.util.find_spec = lambda name, package=None: None if name == absent else real_find_spec(name, package)
+
+import litellm
+from litellm._provider_install import ProviderNotInstalledError
+
+try:
+    litellm.completion(
+        model="groq/llama-3.3-70b-versatile", messages=[{"role": "user", "content": "hi"}], api_key="unused"
     )
+except ProviderNotInstalledError as error:
+    print("provider=" + error.provider)
+"""
 
-    with pytest.raises(ProviderNotInstalledError) as raised:
-        litellm.completion(
-            model="groq/llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": "hi"}],
-            api_key="unused",
-        )
-    assert raised.value.provider == "groq"
+
+def test_completion_raises_the_missing_provider_error_when_the_resolved_provider_is_not_installed() -> None:
+    result: Final = run_child_interpreter(_UNINSTALLED_GROQ, env=dict(os.environ), timeout=120.0)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == "provider=groq"
