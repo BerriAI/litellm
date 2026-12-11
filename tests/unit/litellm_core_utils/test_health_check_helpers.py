@@ -2384,11 +2384,11 @@ async def test_embedding_mode_wildcard_health_check_falls_back_to_the_next_serve
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("openai_embedding_catalog")
-async def test_embedding_mode_wildcard_health_check_that_fails_on_every_served_model_falls_back_to_the_chat_probe(
+async def test_embedding_mode_wildcard_health_check_that_fails_on_every_served_model_reports_the_embedding_error(
     respx_mock: respx.MockRouter,
 ) -> None:
     embeddings_route: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).respond(
-        401, json={"error": {"message": "fixture bad key", "type": "invalid_request_error", "code": "invalid_api_key"}}
+        403, json={"error": {"message": "fixture key lacks embedding access", "type": "invalid_request_error"}}
     )
     chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
 
@@ -2396,30 +2396,9 @@ async def test_embedding_mode_wildcard_health_check_that_fails_on_every_served_m
         {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
     )
 
-    assert "error" not in response, response
+    assert "fixture key lacks embedding access" in response["error"], response
     assert _sent_models(embeddings_route) == ["text-embedding-fixture-small", "text-embedding-fixture-large"]
-    assert _sent_models(chat_route) == ["gpt-fixture-nano"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("openai_embedding_catalog")
-async def test_embedding_mode_wildcard_health_check_reports_the_embedding_error_when_the_chat_probe_fails_too(
-    respx_mock: respx.MockRouter,
-) -> None:
-    respx_mock.post(_OPENAI_EMBEDDINGS_URL).respond(
-        401, json={"error": {"message": "fixture bad key", "type": "invalid_request_error", "code": "invalid_api_key"}}
-    )
-    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(
-        401, json={"error": {"message": "fixture chat failure", "type": "invalid_request_error"}}
-    )
-
-    response: Final = await ahealth_check(
-        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
-    )
-
-    assert "fixture bad key" in response["error"], response["error"]
-    assert "fixture chat failure" not in response["error"], response["error"]
-    assert chat_route.called
+    assert not chat_route.called
 
 
 @pytest.mark.asyncio

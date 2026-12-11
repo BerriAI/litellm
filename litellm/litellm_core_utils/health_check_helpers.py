@@ -253,15 +253,7 @@ class HealthCheckHelpers:
                 model, custom_llm_provider, model_params, litellm_logging_obj
             )
             return {}
-        try:
-            return health_check_response(await _first_answer(mode_probes))
-        except Exception:
-            with contextlib.suppress(Exception):
-                await HealthCheckHelpers._ahealth_check_wildcard_chat_models(
-                    model, custom_llm_provider, model_params, litellm_logging_obj
-                )
-                return {}
-            raise
+        return health_check_response(await _first_answer(mode_probes))
 
     @staticmethod
     async def _ahealth_check_wildcard_chat_models(
