@@ -136,11 +136,11 @@ def _with_thinking_block(message: object) -> object:
     return {**fields, "content": [_empty_thinking_block(), *blocks]}
 
 
-def _thinking_off(params: Mapping[str, object]) -> bool:
+def _thinking_off(params: Mapping[str, object], thinks_by_default: bool) -> bool:
     thinking_type: Final = _fields(params.get("thinking")).get("type")
     if thinking_type is not None:
         return thinking_type == "disabled"
-    return _fields(params.get("output_config")).get("effort") == "none"
+    return not thinks_by_default or _fields(params.get("output_config")).get("effort") == "none"
 
 
 def _open_tool_loop_start(messages: Sequence[object]) -> int:
@@ -150,19 +150,24 @@ def _open_tool_loop_start(messages: Sequence[object]) -> int:
     return next(real_turn_ends, 0)
 
 
-def with_open_tool_loop_thinking(messages: Sequence[object], params: Mapping[str, object]) -> Sequence[object]:
+def with_open_tool_loop_thinking(
+    messages: Sequence[object], params: Mapping[str, object], thinks_by_default: bool
+) -> Sequence[object]:
     loop_start: Final = _open_tool_loop_start(messages)
     open_loop: Final = messages[loop_start:]
-    if _thinking_off(params) or not any(map(_only_tool_results, open_loop)):
+    if _thinking_off(params, thinks_by_default) or not any(map(_only_tool_results, open_loop)):
         return messages
     return [*messages[:loop_start], *map(_with_thinking_block, open_loop)]
 
 
-def _with_open_tool_loop_thinking(request: Mapping[str, object]) -> Mapping[str, object]:
+def _with_open_tool_loop_thinking(request: Mapping[str, object], thinks_by_default: bool) -> Mapping[str, object]:
     messages: Final = request.get("messages")
     if not isinstance(messages, list):
         return request
-    return {**request, "messages": with_open_tool_loop_thinking(_OBJECT_LIST.validate_python(messages), request)}
+    return {
+        **request,
+        "messages": with_open_tool_loop_thinking(_OBJECT_LIST.validate_python(messages), request, thinks_by_default),
+    }
 
 
 def deepseek_anthropic_base(api_base: str | None) -> str:
@@ -310,7 +315,8 @@ class DeepSeekAnthropicMessagesConfig(AnthropicMessagesConfig):
                     anthropic_messages_optional_request_params=dict(effort_params),
                     litellm_params=litellm_params,
                     headers=headers,
-                )
+                ),
+                thinks_by_default=not is_known_non_reasoning_model(model, self._resolved_provider),
             )
         )
         tools: Final = anthropic_messages_request.get("tools")

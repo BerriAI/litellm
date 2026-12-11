@@ -15,7 +15,12 @@ from litellm.llms.deepseek.messages.transformation import (
     DeepSeekAnthropicMessagesConfig,
 )
 from litellm.types.router import GenericLiteLLMParams
-from litellm.utils import ModelInfoLookupMiss, ProviderConfigManager, lookup_catalog_model_info
+from litellm.utils import (
+    ModelInfoLookupMiss,
+    ProviderConfigManager,
+    is_known_non_reasoning_model,
+    lookup_catalog_model_info,
+)
 
 _FIELDS: Final = TypeAdapter(dict[str, object])
 
@@ -451,10 +456,12 @@ def _tool_result_turn(tool_id: str, *trailing: Mapping[str, object]) -> Mapping[
 
 
 def _outbound_messages(
-    messages: Sequence[Mapping[str, object]], params: Mapping[str, object] = MappingProxyType({})
+    messages: Sequence[Mapping[str, object]],
+    params: Mapping[str, object] = MappingProxyType({}),
+    model: str = "deepseek-v4-flash",
 ) -> object:
     return DeepSeekAnthropicMessagesConfig().transform_anthropic_messages_request(
-        model="deepseek-v4-flash",
+        model=model,
         messages=[dict(message) for message in messages],
         anthropic_messages_optional_request_params={"max_tokens": 1024, **params},
         litellm_params=GenericLiteLLMParams(),
@@ -619,6 +626,46 @@ def test_deepseek_anthropic_messages_adds_empty_thinking_unless_thinking_is_off(
     outbound: Final = _outbound_messages([_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1")], params)
 
     assert outbound == [_QUESTION, expected_tool_use_turn, _tool_result_turn("toolu_1")]
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_tool_use_turn"),
+    [
+        pytest.param({}, _tool_use_turn("toolu_1"), id="thinking_unset"),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+            _tool_use_turn("toolu_1", _EMPTY_THINKING),
+            id="enabled",
+        ),
+        pytest.param(
+            {"reasoning_effort": "high", "max_tokens": 32000},
+            _tool_use_turn("toolu_1", _EMPTY_THINKING),
+            id="reasoning_effort",
+        ),
+    ],
+)
+def test_deepseek_anthropic_messages_adds_empty_thinking_for_model_without_reasoning_only_when_it_thinks(
+    params: Mapping[str, object], expected_tool_use_turn: Mapping[str, object]
+) -> None:
+    model: Final = "deepseek-chat"
+    assert is_known_non_reasoning_model(model, "deepseek")
+
+    outbound: Final = _outbound_messages(
+        [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1")], params, model=model
+    )
+
+    assert outbound == [_QUESTION, expected_tool_use_turn, _tool_result_turn("toolu_1")]
+
+
+def test_deepseek_anthropic_messages_adds_empty_thinking_for_model_missing_from_cost_map() -> None:
+    model: Final = "deepseek-v99-not-in-cost-map"
+    assert isinstance(lookup_catalog_model_info(model, "deepseek"), ModelInfoLookupMiss)
+
+    outbound: Final = _outbound_messages(
+        [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1")], model=model
+    )
+
+    assert outbound == [_QUESTION, _tool_use_turn("toolu_1", _EMPTY_THINKING), _tool_result_turn("toolu_1")]
 
 
 def test_deepseek_anthropic_messages_replaces_stripped_foreign_reasoning_with_empty_thinking() -> None:

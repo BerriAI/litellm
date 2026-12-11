@@ -11,7 +11,11 @@ from pydantic import JsonValue, TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.llms.anthropic.common_utils import AnthropicError, with_unrendered_blocks_as_text
+from litellm.llms.anthropic.common_utils import (
+    AnthropicError,
+    strip_encrypted_reasoning_blocks_from_anthropic_messages,
+    with_unrendered_blocks_as_text,
+)
 from litellm.llms.anthropic.count_tokens.handler import AnthropicCountTokensHandler
 from litellm.llms.anthropic.count_tokens.transformation import (
     AnthropicCountFields,
@@ -34,6 +38,7 @@ from litellm.llms.deepseek.messages.transformation import (
     with_open_tool_loop_thinking,
 )
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
+from litellm.utils import is_known_non_reasoning_model
 
 DEEPSEEK_TOKENIZER_TYPE: Final = "deepseek_api"
 _CHAT_REASONING_PARAMS: Final = ("thinking", "reasoning_effort")
@@ -210,7 +215,17 @@ class DeepSeekTokenCounter(BaseTokenCounter):
                 messages=[
                     dict(message)
                     for message in with_unrendered_blocks_as_text(
-                        _MESSAGES.validate_python(with_open_tool_loop_thinking(messages, count_options))
+                        _MESSAGES.validate_python(
+                            with_open_tool_loop_thinking(
+                                strip_encrypted_reasoning_blocks_from_anthropic_messages(
+                                    [dict(message) for message in messages]
+                                ),
+                                count_options,
+                                thinks_by_default=not is_known_non_reasoning_model(
+                                    model_to_use, LlmProviders.DEEPSEEK.value
+                                ),
+                            )
+                        )
                     )
                 ],
                 auth_header=model_info.validate_environment(

@@ -9,6 +9,7 @@ import respx
 from pydantic import JsonValue
 
 import litellm
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import ENCRYPTED_REASONING_SIGNATURE_PREFIX
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.deepseek.count_tokens.token_counter import DEEPSEEK_COUNT_TIMEOUT_SECONDS, DeepSeekTokenCounter
 from litellm.llms.deepseek.messages.transformation import DeepSeekAnthropicMessagesConfig
@@ -49,6 +50,7 @@ async def _count(
     chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
     count_options: Mapping[str, JsonValue] = MappingProxyType({}),
     messages: list[dict[str, JsonValue]] = _WEATHER_IN_SF,
+    model_to_use: str = "deepseek-v4-pro",
 ) -> tuple[TokenCountResponse | None, respx.Route]:
     with respx.mock:
         route: Final = respx.post(count_route).mock(
@@ -56,7 +58,7 @@ async def _count(
             side_effect=None if isinstance(reply, httpx.Response) else reply,
         )
         result: Final = await DeepSeekTokenCounter().count_tokens(
-            model_to_use="deepseek-v4-pro",
+            model_to_use=model_to_use,
             messages=messages,
             contents=None,
             deployment={"litellm_params": dict(litellm_params)},
@@ -280,28 +282,55 @@ _TOOL_LOOP: Final[list[dict[str, JsonValue]]] = [
     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "sunny"}]},
 ]
 
+_ENCRYPTED_REASONING_TOOL_LOOP: Final[list[dict[str, JsonValue]]] = [
+    *_WEATHER_IN_SF,
+    {
+        "role": "assistant",
+        "content": [
+            {
+                "type": "thinking",
+                "thinking": "Call the tool.",
+                "signature": f"{ENCRYPTED_REASONING_SIGNATURE_PREFIX}gAAAA",
+            },
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "SF"}},
+        ],
+    },
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "sunny"}]},
+]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("options", "thinking_blocks"),
+    ("model", "options", "messages", "thinking_blocks"),
     (
-        pytest.param({}, 1, id="thinking_on_by_default"),
-        pytest.param({"thinking": {"type": "disabled"}}, 0, id="thinking_disabled"),
-        pytest.param({"output_config": {"effort": "none"}}, 0, id="effort_none"),
+        pytest.param("deepseek-v4-pro", {}, _TOOL_LOOP, 1, id="thinking_on_by_default"),
+        pytest.param("deepseek-v4-pro", {"thinking": {"type": "disabled"}}, _TOOL_LOOP, 0, id="thinking_disabled"),
+        pytest.param("deepseek-v4-pro", {"output_config": {"effort": "none"}}, _TOOL_LOOP, 0, id="effort_none"),
+        pytest.param("deepseek-v4-pro", {}, _ENCRYPTED_REASONING_TOOL_LOOP, 1, id="encrypted_reasoning"),
+        pytest.param("deepseek-chat", {}, _TOOL_LOOP, 0, id="model_without_reasoning"),
+        pytest.param(
+            "deepseek-chat",
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+            _TOOL_LOOP,
+            1,
+            id="model_without_reasoning_thinking_enabled",
+        ),
     ),
 )
 async def test_messages_count_sends_the_tool_loop_history_messages_inference_sends(
-    options: dict[str, JsonValue], thinking_blocks: int
+    model: str, options: dict[str, JsonValue], messages: list[dict[str, JsonValue]], thinking_blocks: int
 ) -> None:
     sent_by_inference: Final = DeepSeekAnthropicMessagesConfig().transform_anthropic_messages_request(
-        model="deepseek-v4-pro",
-        messages=[dict(message) for message in _TOOL_LOOP],
+        model=model,
+        messages=[dict(message) for message in messages],
         anthropic_messages_optional_request_params={**options, "max_tokens": 4096},
         litellm_params=GenericLiteLLMParams(),
         headers={},
     )
 
-    _, route = await _count(httpx.Response(200, json={"input_tokens": 354}), count_options=options, messages=_TOOL_LOOP)
+    _, route = await _count(
+        httpx.Response(200, json={"input_tokens": 354}), count_options=options, messages=messages, model_to_use=model
+    )
 
     sent: Final = json.loads(route.calls.last.request.content)
     assert sent["messages"] == sent_by_inference["messages"]
