@@ -44,9 +44,9 @@ class EndpointConfig(TypedDict):
     async_name: ReadOnly[str]
     path: ReadOnly[str]
     method: ReadOnly[str]
-    path_params: ReadOnly[Sequence[str]]
-    query_params: ReadOnly[Sequence[str]]
-    response_type: ReadOnly[str]
+    path_params: NotRequired[ReadOnly[Sequence[str]]]
+    query_params: NotRequired[ReadOnly[Sequence[str]]]
+    response_type: NotRequired[ReadOnly[str]]
     is_multipart: NotRequired[ReadOnly[bool]]
     returns_binary: NotRequired[ReadOnly[bool]]
 
@@ -416,7 +416,7 @@ class GenericContainerHandler:
             return _transform_response(
                 response=response,
                 returns_binary=returns_binary,
-                response_type_name=endpoint_config["response_type"],
+                response_type_name=endpoint_config.get("response_type", ""),
             )
 
         except Exception as e:
@@ -496,7 +496,7 @@ class GenericContainerHandler:
             return _transform_response(
                 response=response,
                 returns_binary=returns_binary,
-                response_type_name=endpoint_config["response_type"],
+                response_type_name=endpoint_config.get("response_type", ""),
             )
 
         except Exception as e:

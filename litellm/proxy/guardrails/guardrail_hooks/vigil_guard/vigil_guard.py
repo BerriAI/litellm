@@ -385,6 +385,7 @@ class VigilGuardGuardrail(CustomGuardrail):
             (
                 httpx.ConnectError,
                 httpx.ConnectTimeout,
+                httpx.ReadError,
                 httpx.ReadTimeout,
                 httpx.RemoteProtocolError,
                 LiteLLMTimeout,

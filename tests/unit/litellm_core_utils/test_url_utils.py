@@ -624,6 +624,7 @@ async def test_async_safe_get_resolves_dns_off_the_event_loop(monkeypatch):
         ("https://gw.test/p", "v1/messages", "https://gw.test/p/v1/messages"),
         ("https://gw.test/p", "/v1/messages", "https://gw.test/p/v1/messages"),
         ("https://gw.test/p/", "/v1/messages", "https://gw.test/p/v1/messages"),
+        (httpx.URL("https://gw.test/p/"), "/v1/messages", "https://gw.test/p/v1/messages"),
         ("https://gw.test/p/v1/messages", "v1/messages", "https://gw.test/p/v1/messages/v1/messages"),
         ("https://api.test/v1/evals/cancel", "cancel", "https://api.test/v1/evals/cancel/cancel"),
         ("http://embeddings", "embeddings", "http://embeddings/embeddings"),
@@ -636,6 +637,7 @@ async def test_async_safe_get_resolves_dns_off_the_event_loop(monkeypatch):
         "base-without-slash",
         "route-with-leading-slash",
         "slashes-on-both-sides",
+        "httpx-url-base",
         "base-already-ends-in-route",
         "id-equal-to-the-route",
         "host-named-like-the-route",
@@ -644,7 +646,7 @@ async def test_async_safe_get_resolves_dns_off_the_event_loop(monkeypatch):
     ),
 )
 def test_join_api_base_always_appends_the_route_after_exactly_one_slash(
-    api_base: str, route: str, expected: str
+    api_base: str | httpx.URL, route: str, expected: str
 ) -> None:
     assert join_api_base(api_base, route) == expected
 

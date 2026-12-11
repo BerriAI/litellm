@@ -2,10 +2,10 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Annotated, Any, Final, TypeAlias
 
 from httpx._models import Headers, Response
-from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
+from pydantic import BeforeValidator, ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
@@ -94,11 +94,18 @@ class _OllamaGenerateMessage(TypedDict):
     content: ReadOnly[NotRequired[str]]
 
 
+def _normalize_token_count(value: object) -> object:
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+_OllamaTokenCount: TypeAlias = Annotated[int, BeforeValidator(_normalize_token_count)]
+
+
 @with_config(ConfigDict(extra="allow", strict=True))
 class _OllamaGenerateResponse(TypedDict):
     message: ReadOnly[NotRequired[_OllamaGenerateMessage]]
-    prompt_eval_count: ReadOnly[NotRequired[int]]
-    eval_count: ReadOnly[NotRequired[int]]
+    prompt_eval_count: ReadOnly[NotRequired[_OllamaTokenCount]]
+    eval_count: ReadOnly[NotRequired[_OllamaTokenCount]]
 
 
 _OLLAMA_GENERATE_RESPONSE: Final = TypeAdapter(_OllamaGenerateResponse)
@@ -578,8 +585,15 @@ class OllamaTextCompletionResponseIterator(BaseModelResponseIterator):
             )
         return GenericStreamingChunk(text=held, is_finished=True, finish_reason="stop", usage=usage)
 
+    def _should_parse_line(self, line: str) -> bool:
+        return bool(line.strip())
+
     def _handle_string_chunk(self, str_line: str) -> GenericStreamingChunk | ModelResponseStream:
-        return self.chunk_parser(json.loads(str_line))
+        try:
+            chunk: Final = json.loads(str_line)
+        except json.JSONDecodeError:
+            raise OllamaError(status_code=502, message="Invalid JSON in Ollama response stream", headers={}) from None
+        return self.chunk_parser(chunk)
 
     def chunk_parser(self, chunk: dict) -> GenericStreamingChunk | ModelResponseStream:
         try:

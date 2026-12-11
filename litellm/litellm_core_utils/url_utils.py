@@ -168,22 +168,23 @@ def encode_url_path_segments(value: object, *, field_name: str = "path") -> str:
     return "/".join(encode_url_path_segment(segment, field_name=field_name) for segment in value_str.split("/"))
 
 
-def _strip_trailing_slashes_keeping_the_scheme(api_base: str) -> str:
-    stripped: Final = api_base.rstrip("/")
+def _strip_trailing_slashes_keeping_the_scheme(api_base: str | httpx.URL) -> str:
+    base: Final = str(api_base) if isinstance(api_base, httpx.URL) else api_base
+    stripped: Final = base.rstrip("/")
     parts: Final = urlsplit(stripped)
     if parts.scheme and not (parts.netloc or parts.path or parts.query or parts.fragment):
-        return api_base
+        return base
     if not parts.query or not parts.path.endswith("/"):
         return stripped
     url_before_query, _, query = stripped.partition("?")
     return f"{url_before_query.rstrip('/')}?{query}"
 
 
-def join_api_base(api_base: str, route: str) -> str:
+def join_api_base(api_base: str | httpx.URL, route: str) -> str:
     return f"{_strip_trailing_slashes_keeping_the_scheme(api_base)}/{route.lstrip('/')}"
 
 
-def ensure_api_route(api_base: str, route: str) -> str:
+def ensure_api_route(api_base: str | httpx.URL, route: str) -> str:
     base: Final = _strip_trailing_slashes_keeping_the_scheme(api_base)
     if urlsplit(base).path.endswith(f"/{route.lstrip('/')}"):
         return base
