@@ -1394,4 +1394,4 @@ def __getattr__(name: str) -> type["ImageEditRequestUtils"]:
         module: Final = importlib.import_module(__name__)
         module.__dict__["ImageEditRequestUtils"] = _ImageEditRequestUtils
         return _ImageEditRequestUtils
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(_lazy_providers, name)

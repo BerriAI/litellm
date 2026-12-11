@@ -1,4 +1,5 @@
 """why.py <importtime trace> <module>: prints the import chain that first loaded <module>."""
+
 import re, sys
 
 rows = []

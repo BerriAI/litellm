@@ -1,4 +1,5 @@
 """Splits the bundled cost map into one JSON file per litellm_provider and reports sizes and load times."""
+
 import collections, gzip, json, sys, time
 from pathlib import Path
 
@@ -20,8 +21,16 @@ for provider, models in shards.items():
     json.loads(data)
     rows.append((len(data), len(gzip.compress(data)), len(models), (time.perf_counter() - t) * 1e3, provider))
 rows.sort(reverse=True)
-print(f"full: {len(raw)/1e6:.2f}MB, {len(gzip.compress(raw))/1e6:.2f}MB gz, {len(table)} models, json.loads {full_ms:.0f}ms; {len(rows)} shards")
+print(
+    f"full: {len(raw) / 1e6:.2f}MB, {len(gzip.compress(raw)) / 1e6:.2f}MB gz, {len(table)} models, json.loads {full_ms:.0f}ms; {len(rows)} shards"
+)
 for size, gz, n, ms, provider in rows[:12]:
-    print(f"{size/1e3:8.0f}KB {gz/1e3:6.0f}KB gz {n:5d} models {ms:5.1f}ms  {provider}")
+    print(f"{size / 1e3:8.0f}KB {gz / 1e3:6.0f}KB gz {n:5d} models {ms:5.1f}ms  {provider}")
 core = {"openai", "anthropic", "text-completion-openai"}
-print("openai+anthropic shards:", sum(r[0] for r in rows if r[4] in core) / 1e3, "KB,", sum(r[3] for r in rows if r[4] in core), "ms")
+print(
+    "openai+anthropic shards:",
+    sum(r[0] for r in rows if r[4] in core) / 1e3,
+    "KB,",
+    sum(r[3] for r in rows if r[4] in core),
+    "ms",
+)

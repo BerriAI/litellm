@@ -13071,7 +13071,9 @@ def should_run_mock_completion(
 
 
 def _load_claude_json_str() -> str:
-    tokenizer_file: Final = resources.files("litellm.litellm_core_utils.tokenizers").joinpath("anthropic_tokenizer.json")
+    tokenizer_file: Final = resources.files("litellm.litellm_core_utils.tokenizers").joinpath(
+        "anthropic_tokenizer.json"
+    )
     return json.dumps(json.loads(tokenizer_file.read_text(encoding="utf-8")))
 
 

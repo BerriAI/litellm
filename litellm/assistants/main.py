@@ -1412,4 +1412,7 @@ def run_thread(
 def __getattr__(name: str) -> object:
     from litellm._lazy_imports import resolve_lazy_attribute
 
-    return resolve_lazy_attribute(__name__, name)
+    try:
+        return resolve_lazy_attribute(__name__, name)
+    except AttributeError:
+        return getattr(_lazy_providers, name)

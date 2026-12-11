@@ -113,6 +113,7 @@ from litellm.types.secret_references import (
     holds_api_key_secret_reference as holds_api_key_secret_reference,
 )
 
+
 class SilentExperimentFlag(TypedDict, total=False):
     is_silent_experiment: ReadOnly[bool]
 
@@ -127,10 +128,6 @@ class FallbackSkipReason(str, enum.Enum):
 class SkippedFallbackTarget:
     target: str
     reason: FallbackSkipReason
-
-
-
-
 
 
 class ModelConfig(LiteLLMBaseModel):
@@ -320,8 +317,6 @@ def _whole_float_as_int(value: object) -> object:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
-
-
 class ModelInfo(MirroredPricingParams):
     enforce_supported_endpoints: bool | None = None
     id: str | None  # Allow id to be optional on input, but it will always be present as a str in the model instance
@@ -434,8 +429,6 @@ class ModelInfo(MirroredPricingParams):
         setattr(self, key, value)
 
 
-
-
 def server_owned_wif_fields_present(fields: Mapping[str, object]) -> tuple[str, ...]:
     """Server-owned federation or OAuth token-exchange field names set in ``fields``, plus ``api_key``
     when it holds an ``oidc/`` secret reference.
@@ -474,22 +467,6 @@ def holds_secret_pointer(param_name: str) -> bool:
     """A ``*_ref`` federation field is a secret POINTER the identity source dereferences at use
     time, so a loader expanding ``os.environ/`` values must leave it as written."""
     return param_name in _WIF_POINTER_FIELDS
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 class updateLiteLLMParams(GenericLiteLLMParams):

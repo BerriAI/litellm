@@ -1392,8 +1392,6 @@ class OpenAIToolSearchToolParam(TypedDict, total=False):
     execution: ReadOnly[str]
 
 
-
-
 class PromptObject(TypedDict, total=False):
     """Reference to a stored prompt template."""
 
@@ -1431,10 +1429,6 @@ class ResponsesAPIModeration(TypedDict, total=False):
 class ResponsesAPIBackgroundOptions(TypedDict, total=False):
     completion_window: ReadOnly[Literal["soonest", "2h", "8h"]]
     continuation_id: ReadOnly[str]
-
-
-
-
 
 
 class OutputTokensDetails(BaseLiteLLMOpenAIResponseObject):
@@ -1600,8 +1594,6 @@ def replayable_responses_input(value: object, *, drops_set_created_by: bool = Fa
     ]
 
 
-
-
 class ResponsesAPIStreamEvents(str, Enum):
     """
     Enum representing all supported OpenAI stream event types for the Responses API.
@@ -1700,18 +1692,6 @@ class BaseResponsesStreamEvent(BaseLiteLLMOpenAIResponseObject):  # frozen-ok: g
 
     def _mapping_holding(self, key: str) -> Mapping[str, object]:
         return self.__dict__ if key in self.__dict__ else self._extras()
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 class ResponsePartAddedEvent(BaseResponsesStreamEvent):
@@ -2717,5 +2697,31 @@ class OpenAIVideoObject(LiteLLMBaseModel):
             return self.dict()
 
 
-_RESPONSES_NAMES: Final = frozenset(['ALL_RESPONSES_API_TOOL_PARAMS', 'IncompleteDetails', 'Reasoning', 'Response', 'ResponseCompactionItem', 'ResponseCompletedEvent', 'ResponseCreatedEvent', 'ResponseFailedEvent', 'ResponseFunctionToolCall', 'ResponseFunctionWebSearch', 'ResponseInProgressEvent', 'ResponseIncludable', 'ResponseIncompleteEvent', 'ResponseInputParam', 'ResponseOutputItem', 'ResponseText', 'ResponsesAPIOptionalRequestParams', 'ResponsesAPIRequestParams', 'ResponsesAPIResponse', 'ResponsesAPIStreamingResponse', 'ResponsesTerminalEvent', 'Tool', 'ToolChoice', 'ToolParam'])
-
+_RESPONSES_NAMES: Final = frozenset(
+    [
+        "ALL_RESPONSES_API_TOOL_PARAMS",
+        "IncompleteDetails",
+        "Reasoning",
+        "Response",
+        "ResponseCompactionItem",
+        "ResponseCompletedEvent",
+        "ResponseCreatedEvent",
+        "ResponseFailedEvent",
+        "ResponseFunctionToolCall",
+        "ResponseFunctionWebSearch",
+        "ResponseInProgressEvent",
+        "ResponseIncludable",
+        "ResponseIncompleteEvent",
+        "ResponseInputParam",
+        "ResponseOutputItem",
+        "ResponseText",
+        "ResponsesAPIOptionalRequestParams",
+        "ResponsesAPIRequestParams",
+        "ResponsesAPIResponse",
+        "ResponsesAPIStreamingResponse",
+        "ResponsesTerminalEvent",
+        "Tool",
+        "ToolChoice",
+        "ToolParam",
+    ]
+)

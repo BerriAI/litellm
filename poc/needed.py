@@ -2,6 +2,7 @@
 
 Usage: needed.py <importtime-trace of `import litellm; litellm.completion(...)`> [model]
 """
+
 import collections, re, sys, threading
 
 import litellm
@@ -51,6 +52,8 @@ for n, ms in self_ms.items():
     if n not in used and n not in instantiated:
         idle[group(n)] += ms
 print(f"{len(self_ms)} modules imported, {sum(self_ms.values()):.0f}ms self time (importtime inflates this ~15%)")
-print(f"{sum(1 for n in self_ms if n not in used and n not in instantiated)} modules ran no code and built no live object in a call: {sum(idle.values()):.0f}ms")
+print(
+    f"{sum(1 for n in self_ms if n not in used and n not in instantiated)} modules ran no code and built no live object in a call: {sum(idle.values()):.0f}ms"
+)
 for g, ms in idle.most_common(28):
     print(f"{ms:6.0f}ms idle of {tot[g]:5.0f}ms  {g}")

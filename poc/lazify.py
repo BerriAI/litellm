@@ -2,6 +2,7 @@
 
 usage: python poc/lazify.py [--pattern REGEX] [--dry] file...
 """
+
 import ast, pprint, re, sys
 from pathlib import Path
 
@@ -17,7 +18,11 @@ def load_registry():
 
 
 def save_registry(reg):
-    REG.write_text("PROVIDER_ATTRIBUTES: dict[str, tuple[str, str, str]] = " + pprint.pformat(dict(sorted(reg.items())), width=118) + "\n")
+    REG.write_text(
+        "PROVIDER_ATTRIBUTES: dict[str, tuple[str, str, str]] = "
+        + pprint.pformat(dict(sorted(reg.items())), width=118)
+        + "\n"
+    )
 
 
 def resolve(path: Path, node: ast.ImportFrom) -> str:
@@ -36,7 +41,10 @@ def lazify(path: Path, pattern: str, reg: dict, dry: bool):
     src = path.read_text()
     tree = ast.parse(src)
     lines = src.split("\n")
-    has_future = any(isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names) for n in tree.body)
+    has_future = any(
+        isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
+        for n in tree.body
+    )
     cand = {}  # local name -> (module, attr, import node)
     for node in tree.body:
         if isinstance(node, ast.ImportFrom):
@@ -54,7 +62,14 @@ def lazify(path: Path, pattern: str, reg: dict, dry: bool):
             tgt, val = node.targets[0].id, node.value
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
             tgt, val = node.target.id, node.value
-        if tgt and isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id in cand and not val.args and not val.keywords:
+        if (
+            tgt
+            and isinstance(val, ast.Call)
+            and isinstance(val.func, ast.Name)
+            and val.func.id in cand
+            and not val.args
+            and not val.keywords
+        ):
             inst[tgt] = (val.func.id, node)
     names = set(cand) | set(inst)
     eager, uses, stored = set(), [], {}
@@ -82,7 +97,13 @@ def lazify(path: Path, pattern: str, reg: dict, dry: bool):
             return
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             a = node.args
-            for arg in a.posonlyargs + a.args + a.kwonlyargs + ([a.vararg] if a.vararg else []) + ([a.kwarg] if a.kwarg else []):
+            for arg in (
+                a.posonlyargs
+                + a.args
+                + a.kwonlyargs
+                + ([a.vararg] if a.vararg else [])
+                + ([a.kwarg] if a.kwarg else [])
+            ):
                 if arg.arg in names:
                     stored[arg.arg] = stored.get(arg.arg, 0) + 2
                 if arg.annotation is not None:
@@ -168,7 +189,11 @@ def lazify(path: Path, pattern: str, reg: dict, dry: bool):
     for l0, c0, l1, c1, text in sorted(edits, reverse=True):
         # ast col offsets are utf8 byte offsets
         b0 = lines[l0 - 1].encode()[:c0].decode() if c0 else ""
-        b1 = lines[l1 - 1].encode()[c1:].decode() if isinstance(c1, int) and text is not None and not text.startswith(("from", "if TYPE")) else lines[l1 - 1][c1:]
+        b1 = (
+            lines[l1 - 1].encode()[c1:].decode()
+            if isinstance(c1, int) and text is not None and not text.startswith(("from", "if TYPE"))
+            else lines[l1 - 1][c1:]
+        )
         if text is None:
             lines[l0 - 1 : l1] = []
         else:
@@ -176,17 +201,24 @@ def lazify(path: Path, pattern: str, reg: dict, dry: bool):
     # header: after __future__ / docstring
     ins = 0
     for i, node in enumerate(tree.body):
-        if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and i == 0) or (isinstance(node, ast.ImportFrom) and node.module == "__future__"):
+        if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and i == 0) or (
+            isinstance(node, ast.ImportFrom) and node.module == "__future__"
+        ):
             ins = node.end_lineno
     header = ["from typing import TYPE_CHECKING", f"from litellm._providers import providers as {NS}"]
     lines[ins:ins] = header
     new = "\n".join(lines)
     if not any(isinstance(n, ast.FunctionDef) and n.name == "__getattr__" for n in tree.body):
-        new = new.rstrip("\n") + "\n\n\ndef __getattr__(name: str) -> object:\n    return getattr(_lazy_providers, name)\n"
+        new = (
+            new.rstrip("\n")
+            + "\n\n\ndef __getattr__(name: str) -> object:\n    return getattr(_lazy_providers, name)\n"
+        )
     ast.parse(new)
     if not dry:
         path.write_text(new)
-    print(f"{path}: lazified {len(lazy)} names, {sum(1 for e in edits if e[4] and e[4].startswith(NS))} uses; kept eager: {sorted(eager)}")
+    print(
+        f"{path}: lazified {len(lazy)} names, {sum(1 for e in edits if e[4] and e[4].startswith(NS))} uses; kept eager: {sorted(eager)}"
+    )
     return len(lazy)
 
 
@@ -195,9 +227,11 @@ if __name__ == "__main__":
     pattern, dry = DEFAULT, False
     while args and args[0].startswith("--"):
         if args[0] == "--pattern":
-            pattern = args[1]; args = args[2:]
+            pattern = args[1]
+            args = args[2:]
         elif args[0] == "--dry":
-            dry = True; args = args[1:]
+            dry = True
+            args = args[1:]
     reg = load_registry()
     for f in args:
         lazify(Path(f).resolve(), pattern, reg, dry)

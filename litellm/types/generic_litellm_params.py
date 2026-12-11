@@ -411,4 +411,3 @@ class LiteLLM_Params(GenericLiteLLMParams):
     def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
-

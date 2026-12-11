@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import math
+import sys
 import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
@@ -607,7 +608,7 @@ class Cache:
                     **kwargs,
                 )
         elif type == LiteLLMCacheType.REDIS_SEMANTIC:
-            from .redis_semantic_cache import RedisSemanticCache
+            RedisSemanticCache = getattr(sys.modules[__name__], "RedisSemanticCache")
 
             self.cache = RedisSemanticCache(
                 host=host,
@@ -638,7 +639,7 @@ class Cache:
                 **kwargs,
             )
         elif type == LiteLLMCacheType.QDRANT_SEMANTIC:
-            from .qdrant_semantic_cache import QdrantSemanticCache
+            QdrantSemanticCache = getattr(sys.modules[__name__], "QdrantSemanticCache")
 
             self.cache = QdrantSemanticCache(
                 qdrant_api_base=qdrant_api_base,

@@ -2,6 +2,7 @@
 
 usage: python poc/lazy_toplevel.py START_MARKER [KEEP_MODULE ...]
 """
+
 import ast, importlib, os, pathlib, pprint, sys
 
 INIT = pathlib.Path("litellm/__init__.py")
@@ -34,7 +35,12 @@ for node in ast.parse(src).body:
         if only is not None:
             if mod not in only:
                 continue
-        elif not mod.startswith("litellm") or mod in keep or mod.startswith("litellm.types") or mod == "litellm.exceptions":
+        elif (
+            not mod.startswith("litellm")
+            or mod in keep
+            or mod.startswith("litellm.types")
+            or mod == "litellm.exceptions"
+        ):
             continue
         for a in node.names:
             if a.name == "*":
@@ -55,6 +61,18 @@ if REG.exists():
     old = ns["TOPLEVEL"]
 old.update(registry)
 import os
-subs = sorted({f.removesuffix(".py") for f in os.listdir("litellm") if (f.endswith(".py") or os.path.isdir(f"litellm/{f}")) and not f.startswith("_")})
-REG.write_text(f"SUBMODULES: frozenset[str] = frozenset({subs!r})\n" + "TOPLEVEL: dict[str, tuple[str, str]] = " + pprint.pformat(old, width=118) + "\n")
+
+subs = sorted(
+    {
+        f.removesuffix(".py")
+        for f in os.listdir("litellm")
+        if (f.endswith(".py") or os.path.isdir(f"litellm/{f}")) and not f.startswith("_")
+    }
+)
+REG.write_text(
+    f"SUBMODULES: frozenset[str] = frozenset({subs!r})\n"
+    + "TOPLEVEL: dict[str, tuple[str, str]] = "
+    + pprint.pformat(old, width=118)
+    + "\n"
+)
 print(f"lazified {len(drop)} import statements, {len(registry)} names")

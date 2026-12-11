@@ -3,6 +3,7 @@
 Swaps pydantic.TypeAdapter for a proxy that builds on first attribute access, then times import and a first completion.
 Usage: lazy_adapter_probe.py [lazy|eager]
 """
+
 import gc, sys, time
 
 import pydantic
@@ -34,6 +35,8 @@ t = time.perf_counter()
 import litellm
 
 a = time.perf_counter()
-r = litellm.completion(model="anthropic/claude-3-haiku", messages=[{"role": "user", "content": "hi"}], mock_response="x")
+r = litellm.completion(
+    model="anthropic/claude-3-haiku", messages=[{"role": "user", "content": "hi"}], mock_response="x"
+)
 assert r.choices[0].message.content == "x"
 print(f"import {(a - t) * 1e3:.0f} first call {(time.perf_counter() - a) * 1e3:.0f} adapters built {built}")

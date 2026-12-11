@@ -334,7 +334,10 @@ _RESPONSES_CALL_TYPES: Final = frozenset(
 def _stamp_responses_usage_cost(result: object) -> None:
     """A non-streaming Responses body carries in ``usage.cost`` the bill its response-cost header reports, the way
     the streamed terminal event does."""
-    if not is_loaded_instance(result, "litellm.types.llms.openai_responses", "ResponsesAPIResponse") or UPSTREAM_USAGE_COST in result.hidden_params:
+    if (
+        not is_loaded_instance(result, "litellm.types.llms.openai_responses", "ResponsesAPIResponse")
+        or UPSTREAM_USAGE_COST in result.hidden_params
+    ):
         return
     usage: Final = result.usage
     bill: Final[object] = result.hidden_params.get("response_cost")

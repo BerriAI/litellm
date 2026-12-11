@@ -3,6 +3,7 @@
 Builds the static top-level import graph over the modules in the trace, then reports each module's dominated subtree:
 the modules reachable from the entry points only through it.
 """
+
 import ast, importlib.util, re, sys
 from collections import defaultdict
 
@@ -127,9 +128,13 @@ for n in rpo[::-1]:
     subtree[idom[n]] += subtree[n]
     count[idom[n]] += count[n]
 unreached = [n for n in self_ms if n not in index]
-print(f"{len(index) - 1} of {len(self_ms)} traced modules reached statically; unreached cost {sum(self_ms[n] for n in unreached):.0f}ms")
+print(
+    f"{len(index) - 1} of {len(self_ms)} traced modules reached statically; unreached cost {sum(self_ms[n] for n in unreached):.0f}ms"
+)
 for n in sorted(subtree, key=subtree.get, reverse=True)[:TOP]:
     if n == ROOT:
         continue
     importers = sorted(preds[n] - {ROOT})
-    print(f"{subtree[n]:6.0f}ms {count[n]:4d} mods  {n}  <- {len(importers)}: {', '.join(i.removeprefix('litellm.') for i in importers[:4])}")
+    print(
+        f"{subtree[n]:6.0f}ms {count[n]:4d} mods  {n}  <- {len(importers)}: {', '.join(i.removeprefix('litellm.') for i in importers[:4])}"
+    )

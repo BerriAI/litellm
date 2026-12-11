@@ -1,4 +1,5 @@
 """children.py <trace> <module> [min_ms]: direct imports of <module> that were first loaded by it, with cumulative ms."""
+
 import re, sys
 
 rows = []

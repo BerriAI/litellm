@@ -183,6 +183,7 @@ def resolve_lazy_attribute(module_name: str, name: str) -> object:
 def load_all() -> None:
     """Resolve every lazy attribute and factory now, for LITELLM_DISABLE_LAZY_LOADING."""
     for host, attributes in LAZY_ATTRIBUTES.items():
+        _ = importlib.import_module(host)
         for name in attributes:
             _ = resolve_lazy_attribute(host, name)
     for name in _LITELLM_FACTORIES:

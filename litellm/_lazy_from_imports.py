@@ -26,7 +26,6 @@ _LOCAL: Final = "__lazy_local_from__"
 _FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
 
-
 def _absolute(module: str | None, level: int, package: str) -> str:
     if level == 0:
         return module or ""
@@ -122,14 +121,25 @@ _BLOCKS: Final = ("body", "orelse", "finalbody")
 
 
 def _names(nodes: list[ast.AST | None], deferred: frozenset[str]) -> set[str]:
-    return {n.id for node in nodes if node is not None for n in ast.walk(node) if isinstance(n, ast.Name) and n.id in deferred}
+    return {
+        n.id
+        for node in nodes
+        if node is not None
+        for n in ast.walk(node)
+        if isinstance(n, ast.Name) and n.id in deferred
+    }
 
 
 def _header(statement: ast.stmt) -> list[ast.AST | None]:
     """The parts of a statement that run before any of its nested blocks."""
     if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
         arguments = statement.args
-        return [*statement.decorator_list, *arguments.defaults, *arguments.kw_defaults, *_signature_annotations(statement)]
+        return [
+            *statement.decorator_list,
+            *arguments.defaults,
+            *arguments.kw_defaults,
+            *_signature_annotations(statement),
+        ]
     if isinstance(statement, (ast.If, ast.While)):
         return [statement.test]
     if isinstance(statement, (ast.For, ast.AsyncFor)):
@@ -156,9 +166,7 @@ class _Deferrer:
         for statement in statements:
             needed = sorted(_names(_header(statement), self.deferred) - imported)
             if needed:
-                bind = ast.Expr(
-                    ast.Call(ast.Name(_BIND, ast.Load()), [ast.Constant(name) for name in needed], [])
-                )
+                bind = ast.Expr(ast.Call(ast.Name(_BIND, ast.Load()), [ast.Constant(name) for name in needed], []))
                 out.append(ast.copy_location(bind, statement))
             imported = imported | frozenset(needed)
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -306,7 +314,9 @@ def _deferred(tree: ast.Module, package: str, source: str | None = None) -> ast.
                 first_party.add(alias.asname or alias.name)
     shadowed: Final = _bound_names(tree, frozenset(id(n) for n in imports), origin, package)
     own_children: Final = {
-        module.removeprefix(f"{package}.").split(".")[0] for module, _ in origin.values() if module.startswith(f"{package}.")
+        module.removeprefix(f"{package}.").split(".")[0]
+        for module, _ in origin.values()
+        if module.startswith(f"{package}.")
     }
     candidates: Final = frozenset(name for name in origin if name not in shadowed and name not in own_children)
     uses: Final = _ImportTimeUses(candidates, _imports_fastapi(tree))
@@ -437,7 +447,9 @@ class _LazyFromLoader(SourceFileLoader):
         stat: Final = os.stat(source_path)
         stamp: Final = (stat.st_mtime_ns, stat.st_size)
         directory, filename = os.path.split(source_path)
-        cache_path: Final = os.path.join(directory, "__pycache__", f"{filename[:-3]}.{sys.implementation.cache_tag}.lazy")
+        cache_path: Final = os.path.join(
+            directory, "__pycache__", f"{filename[:-3]}.{sys.implementation.cache_tag}.lazy"
+        )
         try:
             with open(cache_path, "rb") as cached:
                 saved_stamp, code = marshal.loads(cached.read())
@@ -446,7 +458,8 @@ class _LazyFromLoader(SourceFileLoader):
         except (OSError, ValueError, EOFError, TypeError):
             pass
         package: Final = fullname if self.is_package(fullname) else fullname.rpartition(".")[0]
-        source: Final = self.get_data(source_path)
+        with open(source_path, "rb") as source_file:
+            source: Final = source_file.read()
         tree: Final = transform(ast.parse(source, source_path), package, importlib.util.decode_source(source))
         code = compile(tree, source_path, "exec", dont_inherit=True, optimize=-1)
         try:

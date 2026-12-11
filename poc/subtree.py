@@ -1,4 +1,5 @@
 """Usage: subtree.py <importtime-trace> <module> [min_ms]  Prints the heavy imports under <module>, with who imports them."""
+
 import re, sys
 
 rows = []
@@ -19,4 +20,6 @@ for i in range(root - 1, -1, -1):
     if rows[i][2] <= rows[root][2]:
         break
     if rows[i][1] / 1e3 >= floor:
-        print(f"{'  ' * (rows[i][2] - rows[root][2])}{rows[i][1] / 1e3:.0f}ms (self {rows[i][0] / 1e3:.0f}) {rows[i][3]}")
+        print(
+            f"{'  ' * (rows[i][2] - rows[root][2])}{rows[i][1] / 1e3:.0f}ms (self {rows[i][0] / 1e3:.0f}) {rows[i][3]}"
+        )

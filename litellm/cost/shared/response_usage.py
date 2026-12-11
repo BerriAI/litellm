@@ -293,7 +293,9 @@ class ResponseTokenCounts:
 
 
 def _usage_as_mapping(usage_obj: object) -> Mapping[str, object]:
-    if is_loaded_instance(usage_obj, "litellm.types.decisions", "DecisionsUsage") or is_loaded_instance(usage_obj, "litellm.types.decisions", "OpenAIDecisionUsage"):
+    if is_loaded_instance(usage_obj, "litellm.types.decisions", "DecisionsUsage") or is_loaded_instance(
+        usage_obj, "litellm.types.decisions", "OpenAIDecisionUsage"
+    ):
         return decisions_usage(usage_obj).model_dump()
     if is_loaded_instance(usage_obj, "litellm.types.extraction", "ExtractionUsage"):
         return extraction_usage(usage_obj).model_dump()

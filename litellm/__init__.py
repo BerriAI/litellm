@@ -2655,6 +2655,7 @@ def _shadowing_function(name: str, module_path: str) -> property:
 
     def store(module: object, value: object) -> None:
         if getattr(value, "__name__", None) == f"{__name__}.{name}" and hasattr(value, "__spec__"):
+            vars(module)[name] = value
             return
         vars(module).setdefault("_shadowing_overrides", {})[name] = value
 
@@ -2668,9 +2669,15 @@ def _keep_functions_over_their_packages() -> None:
     import sys
     import types
 
+    from ._lazy_imports_registry import LAZY_ATTRIBUTES
     from ._toplevel_registry import SUBMODULES, TOPLEVEL
 
     shadowing = {n: _shadowing_function(n, m) for n, (m, a) in TOPLEVEL.items() if n in SUBMODULES and a}
+    shadowing.update(
+        (n, _shadowing_function(n, f"{__name__}{m}" if m.startswith(".") else m))
+        for n, (m, a) in LAZY_ATTRIBUTES[__name__].items()
+        if n in SUBMODULES and a == n
+    )
     sys.modules[__name__].__class__ = type("_LitellmModule", (types.ModuleType,), shadowing)
 
 

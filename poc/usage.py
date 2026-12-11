@@ -3,13 +3,18 @@
 "import-time" uses (base classes, decorators, defaults, module-level statements) block deferring the import;
 "annotation" uses need only TYPE_CHECKING; "runtime" uses are inside function bodies.
 """
+
 import ast, sys
 
 path, prefix = sys.argv[1], sys.argv[2]
 tree = ast.parse(open(path).read())
 names = {}
 for node in tree.body:
-    if isinstance(node, ast.ImportFrom) and node.module and (("." * node.level) + node.module).lstrip(".").startswith(prefix.lstrip(".")):
+    if (
+        isinstance(node, ast.ImportFrom)
+        and node.module
+        and (("." * node.level) + node.module).lstrip(".").startswith(prefix.lstrip("."))
+    ):
         for a in node.names:
             names[a.asname or a.name] = node.module
 uses = {n: {"import-time": [], "annotation": [], "runtime": []} for n in names}
@@ -49,4 +54,6 @@ for node in tree.body:
     if not isinstance(node, (ast.Import, ast.ImportFrom)):
         visit(node, "import-time")
 for n, u in uses.items():
-    print(f"{n:45s} {names[n]:50s} import-time={u['import-time'][:4]} ann={len(u['annotation'])} runtime={u['runtime'][:6]}")
+    print(
+        f"{n:45s} {names[n]:50s} import-time={u['import-time'][:4]} ann={len(u['annotation'])} runtime={u['runtime'][:6]}"
+    )

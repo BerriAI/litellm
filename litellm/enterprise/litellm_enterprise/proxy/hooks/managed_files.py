@@ -2757,9 +2757,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 model_object_id=original_response_id,
                 file_purpose="batch",
                 user_api_key_dict=user_api_key_dict,
-                request_tags=request_tags_from_metadata(
-                    request_metadata if isinstance(request_metadata, dict) else {}
-                ),
+                request_tags=request_tags_from_metadata(request_metadata if isinstance(request_metadata, dict) else {}),
                 persist_attribution=is_batch_create,
                 create_if_missing=is_batch_create,
                 creating_model_id=model_id if is_batch_create else None,

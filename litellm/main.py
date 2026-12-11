@@ -1,8 +1,8 @@
+# LiteLLM main module: public completion, embedding, streaming, and moderation entrypoints.
 from typing import TYPE_CHECKING
 from litellm._providers import providers as _shared_providers
 
 _lazy_providers = _shared_providers.bound(globals())
-# LiteLLM main module: public completion, embedding, streaming, and moderation entrypoints.
 #
 # +-----------------------------------------------+
 # |                                               |

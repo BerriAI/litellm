@@ -1,4 +1,5 @@
 """POC: `python poc/compare.py DIR [DIR ...] ` times cold-process scenarios in each checkout, interleaved."""
+
 import os, statistics, subprocess, sys
 
 PY = os.path.expanduser("~/repos/litellm/.venv/bin/python")
@@ -10,7 +11,10 @@ SCENARIOS = {
     "import litellm": T + "import litellm" + E,
     "import + anthropic completion": T + "import litellm;" + CALL.format(m="anthropic/claude-3-haiku") + E,
     "import + openai completion": T + "import litellm;" + CALL.format(m="gpt-4o-mini") + E,
-    "import + bedrock completion": T + "import litellm;" + CALL.format(m="bedrock/anthropic.claude-3-haiku-20240307-v1:0") + E,
+    "import + bedrock completion": T
+    + "import litellm;"
+    + CALL.format(m="bedrock/anthropic.claude-3-haiku-20240307-v1:0")
+    + E,
     "from litellm import Router": T + "from litellm import Router" + E,
 }
 N = int(os.environ.get("N", 9))
@@ -31,4 +35,6 @@ for name in SCENARIOS:
             print(f"{name:32s} {os.path.basename(d):14s} FAILED {r}")
             continue
         ts = sorted(x[0] for x in r)
-        print(f"{name:32s} {os.path.basename(d):14s} min {ts[0]:.2f}s median {statistics.median(ts):.2f}s  modules {r[0][1]}  provider modules {r[0][2]}")
+        print(
+            f"{name:32s} {os.path.basename(d):14s} min {ts[0]:.2f}s median {statistics.median(ts):.2f}s  modules {r[0][1]}  provider modules {r[0][2]}"
+        )

@@ -3,6 +3,7 @@
 That keeps `openai/__init__.py` (and each `openai.types.*/__init__.py`) from running; see litellm/_deferred_packages.py.
 Usage: LITELLM_EAGER_PACKAGES=1 python poc/openai_submodule_imports.py [paths...]
 """
+
 import ast, importlib, pkgutil, sys
 from pathlib import Path
 
@@ -80,7 +81,10 @@ for root in paths:
                 skipped += len(keep)
                 continue
             fmt = lambda a: f"{a.name} as {a.asname}" if a.asname else a.name
-            new = [f"{indent if i else ''}from {m} import {', '.join(fmt(a) for a in al)}" for i, (m, al) in enumerate(sorted(out.items()))]
+            new = [
+                f"{indent if i else ''}from {m} import {', '.join(fmt(a) for a in al)}"
+                for i, (m, al) in enumerate(sorted(out.items()))
+            ]
             if keep:
                 skipped += len(keep)
                 new.append(f"{indent}from {node.module} import {', '.join(fmt(a) for a in keep)}")
