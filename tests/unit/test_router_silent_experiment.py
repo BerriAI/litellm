@@ -4,6 +4,7 @@ import json
 import threading
 import time
 from collections.abc import Awaitable, Callable, Generator, Mapping
+from functools import reduce
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,6 +17,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.router import Router
+from litellm.router_rust.invoke.endpoints import _has_mcp_config
 
 
 class _RecordingLogger(CustomLogger):
@@ -1137,6 +1139,34 @@ async def test_generic_silent_model_does_not_run_mcp(
     assert dict(router.fail_calls) == {}
 
 
+@pytest.mark.parametrize(
+    "config",
+    (
+        pytest.param({"tools": [{"type": "namespace", "tools": [{"type": "mcp"}]}]}, id="namespace"),
+        pytest.param(
+            {"tools": [{"type": "namespace", "tools": [{"type": "namespace", "tools": [{"type": "mcp"}]}]}]},
+            id="nested-namespace",
+        ),
+        pytest.param({"input": [{"type": "additional_tools", "tools": [{"type": "mcp"}]}]}, id="additional-tools"),
+        pytest.param(
+            {"input": [{"type": "tool_search_output", "tools": [{"type": "namespace", "tools": [{"type": "mcp"}]}]}]},
+            id="tool-search-output-namespace",
+        ),
+        pytest.param({"tools": [{"type": "mcp_toolset"}]}, id="anthropic-toolset"),
+    ),
+)
+def test_mcp_tool_configuration_requires_a_primary_only_call(config: Mapping[str, object]) -> None:
+    assert _has_mcp_config(config)
+
+
+def test_generic_mirroring_skips_namespaces_beyond_the_inspection_limit() -> None:
+    tools: Final = reduce(
+        lambda children, _: [{"type": "namespace", "tools": children}], range(33), [{"type": "function"}]
+    )
+
+    assert _has_mcp_config({"tools": tools})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("store_opt_out", "shadow_body"),
@@ -1402,7 +1432,7 @@ async def test_generic_silent_model_does_not_route_a_team_scoped_mcp_shadow(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stateful", "shadow_params", "shadow_calls"),
+    ("request_params", "shadow_params", "shadow_calls"),
     [
         ({"background": True}, {}, 0),
         ({"background": False}, {}, 1),
@@ -1410,6 +1440,11 @@ async def test_generic_silent_model_does_not_route_a_team_scoped_mcp_shadow(
         ({}, {"extra_body": {"background": True}}, 0),
         ({}, {"extra_body": {"conversation": "conv_1"}}, 0),
         ({}, {"conversation": "conv_1"}, 0),
+        (
+            {"tools": [{"type": "namespace", "name": "local", "tools": [{"type": "function", "name": "lookup"}]}]},
+            {},
+            1,
+        ),
     ],
     ids=[
         "background",
@@ -1418,12 +1453,13 @@ async def test_generic_silent_model_does_not_route_a_team_scoped_mcp_shadow(
         "shadow-body-background",
         "shadow-body-conversation",
         "shadow-conversation",
+        "function-namespace",
     ],
 )
-async def test_generic_silent_model_does_not_mirror_stateful_responses(
+async def test_generic_silent_model_mirrors_stateless_responses_only(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
-    stateful: dict[str, object],
+    request_params: dict[str, object],
     shadow_params: dict[str, object],
     shadow_calls: int,
 ) -> None:
@@ -1449,7 +1485,7 @@ async def test_generic_silent_model_does_not_mirror_stateful_responses(
         ],
         num_retries=0,
     )
-    _ = await router.aresponses(model="primary", input="hello", **stateful)
+    _ = await router.aresponses(model="primary", input="hello", **request_params)
     pending: Final = tuple(
         task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
     )

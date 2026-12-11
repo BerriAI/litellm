@@ -1541,16 +1541,42 @@ _GENERIC_MIRROR_BODY_OVERRIDES: Final = _GENERIC_MIRROR_UPSTREAM_OVERRIDES.union
 _GENERIC_MIRROR_SAFE_HEADERS: Final = frozenset(ANTHROPIC_API_HEADERS).union(
     ("traceparent", "tracestate", "x-request-id")
 )
+_MCP_TOOL_TYPES: Final = frozenset(("mcp", "mcp_toolset"))
+_INPUT_TOOL_CONTAINER_TYPES: Final = frozenset(("additional_tools", "tool_search_output"))
+_MCP_NAMESPACE_DEPTH_LIMIT: Final = 32
+
+
+def _tool_config_entries(value: object) -> tuple[Mapping[str, object], ...]:
+    if not isinstance(value, Sequence) or isinstance(value, str | bytes):
+        return ()
+    return tuple(as_dict(entry) for entry in _SILENT_TOOL_LIST_ADAPTER.validate_python(value))
+
+
+def _has_entry_type(entry: Mapping[str, object], types: frozenset[str]) -> bool:
+    kind: Final = entry.get("type")
+    return isinstance(kind, str) and kind in types
+
+
+def _namespace_tools(level: tuple[Mapping[str, object], ...], _depth: int) -> tuple[Mapping[str, object], ...]:
+    namespaces: Final = (tool for tool in level if tool.get("type") == "namespace")
+    return tuple(chain.from_iterable(_tool_config_entries(namespace.get("tools")) for namespace in namespaces))
 
 
 def _has_mcp_config(params: Mapping[str, object]) -> bool:
     if params.get("mcp_servers"):
         return True
-    tools: Final = params.get("tools")
-    if not isinstance(tools, Sequence) or isinstance(tools, str | bytes):
-        return False
-    validated: Final = _SILENT_TOOL_LIST_ADAPTER.validate_python(tools)
-    return any(as_dict(tool).get("type") == "mcp" for tool in validated)
+    input_containers: Final = (
+        item for item in _tool_config_entries(params.get("input")) if _has_entry_type(item, _INPUT_TOOL_CONTAINER_TYPES)
+    )
+    tools: Final = (
+        *_tool_config_entries(params.get("tools")),
+        *chain.from_iterable(_tool_config_entries(item.get("tools")) for item in input_containers),
+    )
+    levels: Final = takewhile(bool, accumulate(range(_MCP_NAMESPACE_DEPTH_LIMIT), _namespace_tools, initial=tools))
+    return any(
+        depth == _MCP_NAMESPACE_DEPTH_LIMIT or any(_has_entry_type(tool, _MCP_TOOL_TYPES) for tool in level)
+        for depth, level in enumerate(levels)
+    )
 
 
 def _configures_mcp(*configured: Mapping[str, object]) -> bool:
