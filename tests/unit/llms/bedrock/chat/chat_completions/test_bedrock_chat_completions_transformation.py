@@ -453,6 +453,31 @@ async def test_native_chat_reads_the_dedicated_breakpoint_flag_the_remote_cost_m
     ]
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "catalog_flag, registered_flag",
+    [
+        ("supports_openai_prompt_cache_breakpoint", "supports_prompt_cache_breakpoint"),
+        ("supports_prompt_cache_breakpoint", "supports_openai_prompt_cache_breakpoint"),
+    ],
+)
+async def test_native_chat_honors_a_registered_breakpoint_opt_out_under_either_flag_name(
+    monkeypatch: pytest.MonkeyPatch, catalog_flag: str, registered_flag: str, is_async: bool
+) -> None:
+    model: Final = "us.openai.gpt-5.6-sol"
+    monkeypatch.setattr(litellm, "model_cost", {model: {"litellm_provider": "bedrock_converse", catalog_flag: True}})
+    litellm.register_model({model: {"litellm_provider": "bedrock_converse", registered_flag: False}})
+
+    body: Final = await _transformed_body(
+        model, _messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT), {"drop_params": True}, is_async
+    )
+
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": "stable prefix"},
+        {"type": "text", "text": "variable suffix"},
+    ]
+
+
 @pytest.mark.parametrize(
     "breakpoint, sent",
     [
