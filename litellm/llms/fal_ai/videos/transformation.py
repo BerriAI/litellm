@@ -103,6 +103,16 @@ _SEEDANCE_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
     reference_key="image_urls",
     reference_as_list=True,
 )
+_FLUX_3_MAX_PROFILE: Final[_ModelProfile] = replace(
+    _SEEDANCE_PROFILE,
+    integer_duration=True,
+    default_duration="5",  # https://fal.ai/models/blackforestlabs/flux-3-max/text-to-video/api (2026-12-10)
+)
+_HAPPY_WAN_PROFILE: Final[_ModelProfile] = replace(
+    _FLUX_3_MAX_PROFILE,
+    reference_key="start_image_url",
+    default_duration="5",  # https://fal.ai/models/alibaba/happy-wan/us/prime/text-to-video/api (2026-12-10)
+)
 _COST_MAP_RESOLUTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({"1440p": "2k", "2160p": "4k"})
 _QUEUE_NAMESPACES: Final[frozenset[str]] = frozenset(("workflows", "comfy"))
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
@@ -148,6 +158,10 @@ def _profile_for_model(model: str) -> _ModelProfile:
         return _H3_MAX_PROFILE
     if model.startswith("luma/agent/ray/"):
         return _LUMA_RAY_PROFILE
+    if model.startswith("blackforestlabs/flux-3-max/"):
+        return _FLUX_3_MAX_PROFILE
+    if model.startswith("alibaba/happy-wan/") and model.endswith(("/text-to-video", "/image-to-video")):
+        return _HAPPY_WAN_PROFILE
     takes_reference_list: Final = model.startswith(("bytedance/seedance-", "blackforestlabs/flux-3.1/")) and (
         model.endswith("/reference-to-video")
     )
@@ -415,8 +429,14 @@ class FalAIVideoConfig(BaseVideoConfig):
         duration: Final[str | None] = _duration_value(seconds)
         if duration is None:
             raise ValueError("fal.ai seconds must be a numeric value")
+        if duration == "auto" and not profile.integer_duration:
+            return MappingProxyType({"duration": duration})
         if duration == "auto":
-            return MappingProxyType({}) if profile.integer_duration else MappingProxyType({"duration": duration})
+            return (
+                MappingProxyType({})
+                if profile.default_duration is None
+                else MappingProxyType({"duration": int(profile.default_duration)})
+            )
         return MappingProxyType({"duration": int(duration) if profile.integer_duration else duration})
 
     def validate_environment(

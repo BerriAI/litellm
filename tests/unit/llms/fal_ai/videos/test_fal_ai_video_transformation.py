@@ -157,6 +157,80 @@ async def test_pixverse_duration_reaches_request_usage_and_clip_billing(
     assert video._hidden_params["response_cost"] == pytest.approx(expected_cost)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        "alibaba/happy-wan/us/prime/text-to-video",
+        "alibaba/happy-wan/us/prime/image-to-video",
+        "blackforestlabs/flux-3-max/text-to-video",
+    ],
+)
+@pytest.mark.parametrize(
+    ("seconds", "expected_duration"),
+    # 5 is the default in each endpoint's schema, https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=<model> (2026-12-10)
+    [(None, 5), ("5", 5), ("8", 8), ("auto", 5)],
+)
+async def test_integer_duration_models_send_integer_and_bill_the_sent_duration(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    seconds: str | None,
+    expected_duration: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    rate: Final = 0.25
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "integer-duration",
+                "litellm_params": {"model": f"fal_ai/{model}", "api_key": "synthetic-fal-key"},
+                "model_info": {"output_cost_per_second": rate},
+            }
+        ]
+    )
+    with respx.mock:
+        upstream: Final = respx.post(f"https://queue.fal.run/{model}").respond(
+            200, json={"request_id": "integer-duration"}
+        )
+        video: Final = await router.avideo_generation(model="integer-duration", prompt="clip", seconds=seconds)
+    sent_duration: Final = json.loads(upstream.calls.last.request.content)["duration"]
+    assert type(sent_duration) is int
+    assert sent_duration == expected_duration
+    assert video.seconds == str(expected_duration)
+    assert video.usage == {"duration_seconds": float(expected_duration)}
+    assert video._hidden_params["response_cost"] == pytest.approx(rate * expected_duration)
+
+
+# Field names and the default of 5 are from https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=<model> (2026-12-10)
+@pytest.mark.parametrize(
+    ("model", "reference_key"),
+    [
+        ("alibaba/happy-wan/us/prime/image-to-video", "start_image_url"),
+        ("blackforestlabs/flux-3-max/image-to-video", "image_url"),
+    ],
+)
+def test_integer_duration_models_send_input_reference_in_the_field_the_endpoint_reads(
+    model: str, reference_key: str
+) -> None:
+    params: Final = FalAIVideoConfig().map_openai_params(
+        {"input_reference": "https://example.com/frame.png"}, model, drop_params=False
+    )
+    assert params == {reference_key: "https://example.com/frame.png", "duration": 5}
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "alibaba/happy-wan/edit-video",
+        "alibaba/happy-wan/us/prime/extend-video",
+        "alibaba/happy-wan/prime/reference-to-video",
+    ],
+)
+def test_happy_wan_endpoints_with_other_input_schemas_get_no_assumed_duration(model: str) -> None:
+    assert FalAIVideoConfig().map_openai_params({}, model, drop_params=False) == {}
+
+
 @pytest.mark.parametrize("drop_params", [False, True])
 def test_native_video_parameters_keep_precedence(drop_params: bool) -> None:
     params: Final = {"aspect_ratio": "1:1", "seed": 0, "duration": 6}
