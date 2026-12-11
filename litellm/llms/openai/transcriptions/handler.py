@@ -147,6 +147,17 @@ class OpenAIAudioTranscription(OpenAIChatCompletion):
             hidden_params=hidden_params,
             response_type="audio_transcription",
         )
+        if custom_llm_provider == "openrouter":
+            from litellm.llms.openrouter.audio_transcription.transformation import (
+                normalize_openrouter_transcription_response,
+            )
+
+            normalized_response: Final = normalize_openrouter_transcription_response(
+                final_response, stringified_response
+            )
+            set_provider_response_headers_in_hidden_params(normalized_response, headers)
+            return normalized_response
+
         set_provider_response_headers_in_hidden_params(final_response, headers)
         return final_response
 
@@ -218,6 +229,17 @@ class OpenAIAudioTranscription(OpenAIChatCompletion):
                 hidden_params=hidden_params,
                 response_type="audio_transcription",
             )
+            if custom_llm_provider == "openrouter":
+                from litellm.llms.openrouter.audio_transcription.transformation import (
+                    normalize_openrouter_transcription_response,
+                )
+
+                normalized_response: Final = normalize_openrouter_transcription_response(
+                    final_response, stringified_response
+                )
+                set_provider_response_headers_in_hidden_params(normalized_response, headers)
+                return normalized_response
+
             set_provider_response_headers_in_hidden_params(final_response, headers)
             return final_response
         except Exception as e:

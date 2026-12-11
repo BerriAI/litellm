@@ -9395,9 +9395,9 @@ def transcription(
         base_model=pricing_model,
     )
 
-    uses_openai_transport: Final = custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS and not (
-        provider_config is not None and provider_config.has_native_transcription_endpoint
-    )
+    uses_openai_transport: Final = (
+        custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS or custom_llm_provider == "openrouter"
+    ) and not (provider_config is not None and provider_config.has_native_transcription_endpoint)
 
     if custom_llm_provider in AZURE_OPENAI_AUDIO_PROVIDERS and provider_config is None:
         # azure configs
@@ -9429,42 +9429,73 @@ def transcription(
             custom_llm_provider=custom_llm_provider,
         )
     elif uses_openai_transport:
+        from litellm.llms.openrouter.common_utils import OpenRouterModelInfo
+
         if (
             missing_key_error := missing_json_provider_key_error(
                 custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
             )
         ) is not None:
             raise missing_key_error
-        api_base = (
-            api_base
-            or litellm.api_base
-            or get_secret("OPENAI_BASE_URL")
-            or get_secret("OPENAI_API_BASE")
-            or "https://api.openai.com/v1"
+
+        resolved_api_base: Final = (
+            OpenRouterModelInfo.get_api_base(api_base)
+            if custom_llm_provider == "openrouter"
+            else (
+                api_base
+                or litellm.api_base
+                or get_secret("OPENAI_BASE_URL")
+                or get_secret("OPENAI_API_BASE")
+                or "https://api.openai.com/v1"
+            )
         )
-        openai.organization = (
-            litellm.organization
-            or get_secret("OPENAI_ORGANIZATION")
-            or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
+
+        if custom_llm_provider != "openrouter":
+            openai.organization = litellm.organization or get_secret("OPENAI_ORGANIZATION") or None
+
+        static_api_key: Final = (
+            OpenRouterModelInfo.get_api_key(api_key)
+            if custom_llm_provider == "openrouter"
+            else api_key or litellm.api_key or litellm.openai_key or get_secret("OPENAI_API_KEY")
         )
-        static_api_key: Final = api_key or litellm.api_key or litellm.openai_key or get_secret("OPENAI_API_KEY")
-        response = openai_audio_transcriptions.audio_transcriptions(
-            model=model,
-            audio_file=file,
-            optional_params=optional_params,
-            model_response=model_response,
-            atranscription=atranscription,
-            client=client,
-            timeout=timeout,
-            logging_obj=litellm_logging_obj,
-            max_retries=resolved_max_retries,
-            api_base=api_base,
-            api_key=static_api_key,
-            provider_config=provider_config,
-            litellm_params=litellm_params_dict,
-            shared_session=shared_session,
-            custom_llm_provider=custom_llm_provider,
-        )
+
+        if (
+            custom_llm_provider == "openrouter"
+            and not static_api_key
+            and not isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+        ):
+            raise litellm.AuthenticationError(
+                message="OpenRouter API key is required.",
+                llm_provider=custom_llm_provider,
+                model=model,
+            )
+
+        try:
+            response = openai_audio_transcriptions.audio_transcriptions(
+                model=model,
+                audio_file=file,
+                optional_params=optional_params,
+                model_response=model_response,
+                atranscription=atranscription,
+                client=client,
+                timeout=timeout,
+                logging_obj=litellm_logging_obj,
+                max_retries=resolved_max_retries,
+                api_base=resolved_api_base,
+                api_key=static_api_key,
+                provider_config=provider_config,
+                litellm_params=litellm_params_dict,
+                shared_session=shared_session,
+                custom_llm_provider=custom_llm_provider,
+            )
+        except openai.APIError as exc:
+            if custom_llm_provider != "openrouter":
+                raise
+            raise exception_type(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                original_exception=exc,
+            )
     elif custom_llm_provider == "nvidia_riva":
         # NVIDIA Riva is gRPC-based, not HTTP. It has its own dedicated handler
         # rather than going through base_llm_http_handler.
