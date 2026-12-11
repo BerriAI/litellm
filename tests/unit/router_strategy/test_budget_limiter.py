@@ -551,6 +551,27 @@ async def test_redis_less_limiter_tracks_spend_without_queueing_redis_increments
 
 
 @pytest.mark.asyncio
+async def test_provider_budget_with_only_budget_duration_keeps_its_deployment(disable_budget_sync: None) -> None:
+    deployment: Final = {
+        "model_name": "chat",
+        "litellm_params": {"model": "openai/gpt-4o-mini", "custom_llm_provider": "openai"},
+        "model_info": {"id": "deployment-1"},
+    }
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(),
+        provider_budget_config={"openai": BudgetConfig(budget_duration="1d")},
+    )
+
+    kept: Final = await limiter.async_filter_deployments(
+        model="chat",
+        healthy_deployments=[deployment],
+        messages=None,
+    )
+
+    assert kept == [deployment]
+
+
+@pytest.mark.asyncio
 async def test_deployment_budget_filter_keeps_unspent_deployment(
     disable_budget_sync: None,
 ) -> None:
