@@ -954,18 +954,33 @@ _PROPERTIES_FIELD_SCHEMA: Final = {
     },
 }
 _PALETTE_ANSWER: Final = {"properties": {"color": "red"}}
+_NAMED_PALETTE_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "named_palette",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "properties": {"type": "object", "properties": {"color": {"type": "string"}}},
+            },
+            "required": ["name", "properties"],
+        },
+    },
+}
+_NAMED_PALETTE_ANSWER: Final = {"name": "warm", "properties": {"color": "red"}}
 _USER_TOOL_NAMED_JSON_TOOL_CALL: Final = {
     "type": "function",
     "function": {"name": "json_tool_call", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
 }
 
 
-def _json_tool_use_reply(tool_input: Mapping[str, object]) -> Mapping[str, object]:
+def _json_tool_use_reply(tool_input: Mapping[str, object], name: str = "json_tool_call") -> Mapping[str, object]:
     return {
         "output": {
             "message": {
                 "role": "assistant",
-                "content": [{"toolUse": {"toolUseId": "tooluse_1", "name": "json_tool_call", "input": tool_input}}],
+                "content": [{"toolUse": {"toolUseId": "tooluse_1", "name": name, "input": tool_input}}],
             }
         },
         "stopReason": "tool_use",
@@ -1000,14 +1015,20 @@ def _llama_json_schema_reply(
 
 @pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
 @pytest.mark.parametrize(
-    "parameters",
-    [{"answer": "120"}, {"properties": {"answer": "120"}}, json.dumps({"answer": "120"})],
-    ids=["plain", "properties_wrapped", "encoded_as_a_string"],
+    ("answer_key", "answer"),
+    [
+        ("parameters", {"answer": "120"}),
+        ("parameters", {"properties": {"answer": "120"}}),
+        ("parameters", json.dumps({"answer": "120"})),
+        ("arguments", {"answer": "120"}),
+        ("arguments", json.dumps({"answer": "120"})),
+    ],
+    ids=["plain", "properties_wrapped", "encoded_as_a_string", "under_arguments", "under_arguments_as_a_string"],
 )
 def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_comes_back_as_content(
-    stream: bool, parameters: Mapping[str, object] | str
+    stream: bool, answer_key: str, answer: Mapping[str, object] | str
 ) -> None:
-    reply_text: Final = json.dumps({"type": "function", "name": "json_tool_call", "parameters": parameters})
+    reply_text: Final = json.dumps({"type": "function", "name": "json_tool_call", answer_key: answer})
 
     response: Final = _llama_json_schema_reply(reply_text, stream)
 
@@ -1036,6 +1057,25 @@ def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_sch
     assert json.loads(choice.message.content) == _PALETTE_ANSWER
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        json.dumps({"type": "function", "name": "json_tool_call", "parameters": {"properties": _NAMED_PALETTE_ANSWER}}),
+        _json_tool_use_reply({"properties": _NAMED_PALETTE_ANSWER}),
+    ],
+    ids=["written_as_text", "tool_use_block"],
+)
+def test_bedrock_converse_json_schema_unwraps_properties_when_the_schema_requires_more_than_a_properties_field(
+    stream: bool, reply: str | Mapping[str, object]
+) -> None:
+    response: Final = _llama_json_schema_reply(reply, stream, response_format=_NAMED_PALETTE_SCHEMA)
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert json.loads(choice.message.content) == _NAMED_PALETTE_ANSWER
+
+
 @pytest.mark.parametrize(
     "envelope",
     [{"type": "function", "name": "json_tool_call"}, {"type": "function", "name": "json_tool_call", "parameters": "120"}],
@@ -1053,21 +1093,35 @@ def test_bedrock_converse_json_schema_keeps_the_model_text_when_json_tool_call_t
     assert choice.message.content == reply_text
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize("written_as_text", [True, False], ids=["written_as_text", "tool_use_block"])
 @pytest.mark.parametrize(
     ("tool", "tool_name", "response_format"),
-    [(_WEATHER_TOOL, "get_weather", _ANSWER_SCHEMA), (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", None)],
-    ids=["beside_a_json_schema", "named_json_tool_call_without_a_json_schema"],
+    [
+        (_WEATHER_TOOL, "get_weather", _ANSWER_SCHEMA),
+        (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", None),
+        (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", {"type": "json_object"}),
+    ],
+    ids=["beside_a_json_schema", "named_json_tool_call_without_a_json_schema", "named_json_tool_call_beside_json_object"],
 )
-def test_bedrock_converse_keeps_a_user_tool_written_as_text_as_a_tool_call(
-    tool: Mapping[str, object], tool_name: str, response_format: Mapping[str, object] | None
+def test_bedrock_converse_keeps_a_user_tool_as_a_tool_call(
+    stream: bool,
+    written_as_text: bool,
+    tool: Mapping[str, object],
+    tool_name: str,
+    response_format: Mapping[str, object] | None,
 ) -> None:
-    reply_text: Final = json.dumps({"type": "function", "name": tool_name, "parameters": {"city": "Paris"}})
+    reply: Final = (
+        json.dumps({"type": "function", "name": tool_name, "parameters": {"city": "Paris"}})
+        if written_as_text
+        else _json_tool_use_reply({"city": "Paris"}, name=tool_name)
+    )
 
-    response: Final = _llama_json_schema_reply(reply_text, False, response_format=response_format, tools=[tool])
+    response: Final = _llama_json_schema_reply(reply, stream, response_format=response_format, tools=[tool])
 
     choice: Final = response.choices[0]
     assert choice.finish_reason == "tool_calls"
-    assert choice.message.content is None
+    assert not choice.message.content
     assert [(call.function.name, json.loads(call.function.arguments)) for call in choice.message.tool_calls] == [
         (tool_name, {"city": "Paris"})
     ]
@@ -7830,7 +7884,6 @@ def test_json_object_no_schema_skips_tool_injection(monkeypatch):
         # Should NOT inject tools - empty schema causes model to return {}
         assert "tools" not in result
         assert "tool_choice" not in result
-        assert result["json_mode"] is True
     finally:
         litellm.model_cost = old_cost
         if old_env is None:

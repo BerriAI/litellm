@@ -253,9 +253,10 @@ def _response_format_schema_as_sent(tools: Sequence[Mapping[str, object]] | None
 
 
 def _answer_written_as_json_tool_call(text: str) -> str | None:
-    envelope: Final = decoded_answer_object(text)
-    parameters: Final = None if envelope is None else envelope.get("parameters")
-    payload: Final = decoded_answer_object(parameters) if isinstance(parameters, str) else as_answer_object(parameters)
+    envelope: Final = decoded_answer_object(text) or {}
+    arguments: Final = envelope.get("arguments")
+    written: Final = envelope.get("parameters") if arguments is None else arguments
+    payload: Final = decoded_answer_object(written) if isinstance(written, str) else as_answer_object(written)
     return None if payload is None else response_format_answer_json(payload)
 
 
@@ -1947,7 +1948,8 @@ class AmazonConverseConfig(BaseConfig):
         )
         if json_schema is not None and not streams_natively and non_default_params.get("stream", False) is True:
             optional_params["fake_stream"] = True
-        optional_params["json_mode"] = True
+        if json_schema is not None:
+            optional_params["json_mode"] = True
         return optional_params
 
     @staticmethod
@@ -3619,8 +3621,9 @@ class AmazonConverseConfig(BaseConfig):
         """
         Unwrap Bedrock's response_format JSON structure.
 
-        If the JSON has a single "properties" key the response schema does not declare as a field, extract its value.
-        Otherwise, return the original string.
+        If the JSON has a single "properties" key, extract its value unless that lone key already answers the
+        response schema (it declares a "properties" field and requires nothing else). Otherwise, return the original
+        string.
 
         Args:
             json_str: JSON string to unwrap
@@ -3629,7 +3632,11 @@ class AmazonConverseConfig(BaseConfig):
         Returns:
             Unwrapped JSON string or original if unwrapping not needed
         """
-        if response_format_schema is not None and "properties" in response_format_schema.declared_names:
+        if (
+            response_format_schema is not None
+            and "properties" in response_format_schema.declared_names
+            and response_format_schema.required_names <= {"properties"}
+        ):
             return json_str
         try:
             response_data: Final = _JSON_VALUE.validate_python(json.loads(json_str))
