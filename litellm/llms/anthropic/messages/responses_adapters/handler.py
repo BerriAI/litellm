@@ -20,6 +20,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
     routed_model_info,
     supports_openai_prompt_cache_breakpoint,
+    targets_openai_api,
 )
 from litellm.litellm_core_utils.asyncify import (
     run_async_function,  # pyright: ignore[reportUnknownVariableType]  # untyped helper
@@ -682,7 +683,8 @@ def _build_responses_kwargs(
         anthropic_request,
         include_encrypted_reasoning=_provider_returns_encrypted_reasoning(model, responses_provider),
         auto_summary_level=auto_summary_level,
-        include_web_search_sources=responses_provider == LlmProviders.OPENAI.value,
+        include_web_search_sources=responses_provider == LlmProviders.OPENAI.value
+        and targets_openai_api(forwarded_kwargs.get("api_base") or forwarded_kwargs.get("base_url")),
         drop_params=drop_params,
         preserve_system_instructions=preserves_system_instructions(forwarded_kwargs),
         deferred_tools=usable_deferred_tools_mode(

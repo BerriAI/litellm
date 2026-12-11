@@ -1021,30 +1021,47 @@ _CLIENT_WEB_SEARCH_FUNCTION: Final = {
 }
 
 
+_HOSTED_WEB_SEARCH: Final = {"type": "web_search_20250305", "name": "web_search"}
+
+
 @pytest.mark.parametrize(
-    "provider, tools, tool_choice, asks_for_sources",
+    "provider, tools, tool_choice, api_base, asks_for_sources",
     [
-        ("openai", [{"type": "web_search_20250305", "name": "web_search"}], None, True),
-        ("openai", [_CLIENT_WEB_SEARCH_FUNCTION], None, True),
-        ("openai", [_CLIENT_WEB_SEARCH_FUNCTION], {"type": "tool", "name": "web_search"}, False),
-        ("openai", None, None, False),
-        ("azure", [{"type": "web_search_20250305", "name": "web_search"}], None, False),
+        ("openai", [_HOSTED_WEB_SEARCH], None, None, True),
+        ("openai", [_CLIENT_WEB_SEARCH_FUNCTION], None, None, True),
+        ("openai", [_CLIENT_WEB_SEARCH_FUNCTION], {"type": "tool", "name": "web_search"}, None, False),
+        ("openai", None, None, None, False),
+        ("azure", [_HOSTED_WEB_SEARCH], None, None, False),
+        ("openai", [_HOSTED_WEB_SEARCH], None, "https://eu.api.openai.com/v1", True),
+        ("openai", [_HOSTED_WEB_SEARCH], None, "http://vllm.internal:8000/v1", False),
     ],
-    ids=["hosted_search", "client_function_sent_as_search", "forced_client_function", "no_search", "azure"],
+    ids=[
+        "hosted_search",
+        "client_function_sent_as_search",
+        "forced_client_function",
+        "no_search",
+        "azure",
+        "openai_regional_host",
+        "openai_compatible_server",
+    ],
 )
 def test_build_responses_kwargs_asks_openai_for_search_sources_only_when_it_sends_hosted_search(
     provider: str,
     tools: list[AllAnthropicToolsValues | dict[str, object]] | None,
     tool_choice: dict[str, object] | None,
+    api_base: str | None,
     asks_for_sources: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     responses_kwargs: Final = _build_responses_kwargs(
         max_tokens=1024,
         messages=MESSAGES,
         model=f"{provider}/gpt-5.6-luna",
         tools=tools,
         tool_choice=tool_choice,
-        extra_kwargs={"custom_llm_provider": provider},
+        extra_kwargs={"custom_llm_provider": provider, "api_base": api_base},
     )
     include: Final = responses_kwargs.get("include")
 
