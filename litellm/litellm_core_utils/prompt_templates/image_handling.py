@@ -256,6 +256,7 @@ _BOUNDED_ACCEPT_ENCODING: Final = "gzip"
 _GZIP_OR_ZLIB_WINDOW_BITS: Final = zlib.MAX_WBITS | 32
 _RAW_DEFLATE_WINDOW_BITS: Final = -zlib.MAX_WBITS
 _COMPRESSION_HEADER_SIZE: Final = 2
+_MAX_WIRE_BYTES_PER_LIMIT_BYTE: Final = 2
 
 
 def _with_body_prefix(response: Response, prefix: bytes) -> Response:
@@ -267,8 +268,14 @@ def _with_body_prefix(response: Response, prefix: bytes) -> Response:
     )
 
 
-def _identity_prefix(chunk: bytes, limit: int) -> bytes:
-    return chunk[:limit]
+@dataclass(frozen=True, slots=True)
+class _Decoded:
+    data: bytes
+    finished: bool
+
+
+def _identity_prefix(chunk: bytes, limit: int) -> _Decoded:
+    return _Decoded(chunk[:limit], finished=False)
 
 
 def _invalid_body(error: Exception) -> httpx.DecodingError:
@@ -282,13 +289,12 @@ class _Decompressor(Protocol):
     def decompress(self, data: bytes, /, max_length: int) -> bytes: ...
 
 
-def _decompress_within(decompressor: _Decompressor, invalid: type[Exception], chunk: bytes, limit: int) -> bytes:
-    if decompressor.eof:
-        return b""
+def _inflated_within(decompressor: _Decompressor, chunk: bytes, limit: int) -> _Decoded:
     try:
-        return decompressor.decompress(chunk, limit)
-    except invalid as e:
+        data: Final = decompressor.decompress(chunk, limit)
+    except zlib.error as e:
         raise _invalid_body(e) from e
+    return _Decoded(data, finished=decompressor.eof)
 
 
 def _deflate_window_bits(first_chunk: bytes) -> int:
@@ -299,15 +305,15 @@ def _deflate_window_bits(first_chunk: bytes) -> int:
     return _GZIP_OR_ZLIB_WINDOW_BITS
 
 
-def _inflater(window_bits: int) -> Callable[[bytes, int], bytes]:
-    return partial(_decompress_within, zlib.decompressobj(window_bits), zlib.error)
+def _inflater(window_bits: int) -> Callable[[bytes, int], _Decoded]:
+    return partial(_inflated_within, zlib.decompressobj(window_bits))
 
 
-def _gunzipper(_first_chunk: bytes) -> Callable[[bytes, int], bytes]:
+def _gunzipper(_first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:
     return _inflater(_GZIP_OR_ZLIB_WINDOW_BITS)
 
 
-def _deflater(first_chunk: bytes) -> Callable[[bytes, int], bytes]:
+def _deflater(first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:
     return _inflater(_deflate_window_bits(first_chunk))
 
 
@@ -323,20 +329,19 @@ class _Brotli(Protocol):
     def Decompressor(self) -> _BrotliDecompressor: ...
 
 
-def _unbrotli(decompressor: _BrotliDecompressor, invalid: type[Exception], chunk: bytes, limit: int) -> bytes:
-    if decompressor.is_finished():
-        return b""
+def _unbrotli(decompressor: _BrotliDecompressor, invalid: type[Exception], chunk: bytes, limit: int) -> _Decoded:
     try:
-        return decompressor.process(chunk, output_buffer_limit=limit)[:limit]
+        data: Final = decompressor.process(chunk, output_buffer_limit=limit)[:limit]
     except invalid as e:
         raise _invalid_body(e) from e
+    return _Decoded(data, finished=decompressor.is_finished())
 
 
-def _brotli_layer(brotli: _Brotli) -> Callable[[bytes], Callable[[bytes, int], bytes]]:
+def _brotli_layer(brotli: _Brotli) -> Callable[[bytes], Callable[[bytes, int], _Decoded]]:
     return lambda _first_chunk: partial(_unbrotli, brotli.Decompressor(), brotli.error)
 
 
-def _brotli_decoders() -> Callable[[bytes], Callable[[bytes, int], bytes]] | None:
+def _brotli_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | None:
     try:
         import brotli  # pyright: ignore[reportMissingTypeStubs]  # brotli ships no type hints
     except ImportError:
@@ -364,16 +369,33 @@ def _content_codings(response: Response) -> tuple[str, ...]:
     return tuple(coding for coding in codings if coding in _LAYER_DECODERS)
 
 
-def _streaming_decoder(codings: tuple[str, ...], first_chunk: bytes) -> Callable[[bytes, int], bytes]:
+@dataclass(slots=True)
+class _WireLimited:
+    decode: Callable[[bytes, int], _Decoded]
+    max_wire_bytes: int
+    wire_bytes: int = 0
+
+    def __call__(self, chunk: bytes, limit: int) -> _Decoded:
+        if self.wire_bytes > self.max_wire_bytes:
+            raise litellm.ImageFetchError(
+                f"Error: The compressed media body is larger than {self.max_wire_bytes} bytes"
+            )
+        self.wire_bytes += len(chunk)
+        return self.decode(chunk, limit)
+
+
+def _streaming_decoder(
+    codings: tuple[str, ...], first_chunk: bytes, max_bytes: int
+) -> Callable[[bytes, int], _Decoded]:
     match codings:
         case (coding,):
-            return _LAYER_DECODERS[coding](first_chunk)
+            return _WireLimited(_LAYER_DECODERS[coding](first_chunk), _MAX_WIRE_BYTES_PER_LIMIT_BYTE * max_bytes)
         case _:
             return _identity_prefix
 
 
 def _decoded_layer(data: bytes, coding: str, max_bytes: int) -> bytes:
-    return data if len(data) >= max_bytes else _LAYER_DECODERS[coding](data)(data, max_bytes)
+    return data if len(data) >= max_bytes else _LAYER_DECODERS[coding](data)(data, max_bytes).data
 
 
 def _decoded_layers(codings: tuple[str, ...], body: bytes, max_bytes: int) -> bytes:
@@ -404,11 +426,11 @@ def _body_within(response: Response, max_bytes: int, deadline: float) -> bytes:
     codings: Final = _content_codings(response)
     chunks: Final = _chunks_before(response.iter_raw(), deadline)
     first: Final = _leading_bytes(chunks)
-    decode: Final = _streaming_decoder(codings, first)
+    decode: Final = _streaming_decoder(codings, first, max_bytes)
     body: Final = bytearray()
-    for chunk in chain((first,), chunks):
-        body.extend(decode(chunk, max_bytes - len(body)))
-        if len(body) >= max_bytes:
+    for decoded in (decode(chunk, max_bytes - len(body)) for chunk in chain((first,), chunks)):
+        body.extend(decoded.data)
+        if decoded.finished or len(body) >= max_bytes:
             break
     return _decoded_layers(codings, bytes(body), max_bytes)
 
@@ -452,11 +474,11 @@ async def _async_decoded_prefix(response: Response, max_bytes: int) -> bytes:
     codings: Final = _content_codings(response)
     chunks: Final = response.aiter_raw()
     first: Final = await _async_leading_bytes(chunks)
-    decode: Final = _streaming_decoder(codings, first)
+    decode: Final = _streaming_decoder(codings, first, max_bytes)
     body: Final = bytearray()
-    async for chunk in _starting_with(first, chunks):
-        body.extend(decode(chunk, max_bytes - len(body)))
-        if len(body) >= max_bytes:
+    async for decoded in (decode(chunk, max_bytes - len(body)) async for chunk in _starting_with(first, chunks)):
+        body.extend(decoded.data)
+        if decoded.finished or len(body) >= max_bytes:
             break
     return _decoded_layers(codings, bytes(body), max_bytes)
 
