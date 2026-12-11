@@ -1135,6 +1135,26 @@ def router_pricing_provider(litellm_params: object) -> str | None:
     return next((provider for provider in providers if isinstance(provider, str) and provider), None)
 
 
+class _RetryRequestContext(AbstractContextManager[None]):
+    __slots__ = ("_on_enter", "_on_exit", "_previous")
+
+    def __init__(self, on_enter: Callable[[], bool], on_exit: Callable[[bool], None]) -> None:
+        self._on_enter = on_enter
+        self._on_exit = on_exit
+        self._previous = False
+
+    def __enter__(self) -> None:
+        self._previous = self._on_enter()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self._on_exit(self._previous)
+
+
 class Logging(LiteLLMLoggingBaseClass):
     global \
         supabaseClient, \
@@ -1258,6 +1278,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.stream = stream
         self.passthrough_model_parameters: Mapping[str, object] | None = None
         self.recovered_provider_errors: Sequence[StandardLoggingRecoveredProviderError] | None = None
+        self._in_retry_request: bool = False
+        self._retry_original_additional_args: Mapping[str, object] | None = None
         self.passthrough_stream: bool | None = None
         self.applied_timeout: float | Timeout | None = None
         self.start_time = start_time  # log the call start time
@@ -1714,6 +1736,59 @@ class Logging(LiteLLMLoggingBaseClass):
                 "retried_request_body": copy.deepcopy(retried_request_body),
             }
         )
+
+    @staticmethod
+    def _parse_retry_request_body(body: object) -> Mapping[str, object] | None:
+        if isinstance(body, Mapping):
+            try:
+                return _REQUEST_MAPPING.validate_python(body)
+            except ValidationError:
+                return None
+        if isinstance(body, str):
+            try:
+                return _REQUEST_MAPPING.validate_json(body)
+            except ValidationError:
+                return None
+        return None
+
+    def _record_retry_pre_call(self, additional_args: Mapping[str, object]) -> None:
+        parsed_body: Final = self._parse_retry_request_body(additional_args.get("complete_input_dict"))
+        if parsed_body is not None:
+            if self.recovered_provider_errors is not None:
+                self.record_recovered_provider_errors(
+                    self.recovered_provider_errors,
+                    retried_request_body=parsed_body,
+                )
+            else:
+                self.model_call_details["retried_request_body"] = copy.deepcopy(parsed_body)
+
+    def _handle_retry_pre_call(self, additional_args: object) -> bool:
+        if not self._in_retry_request:
+            return False
+        try:
+            retry_args: Final = _REQUEST_MAPPING.validate_python(additional_args)
+        except ValidationError:
+            return True
+        self._record_retry_pre_call(retry_args)
+        return True
+
+    def _enter_retry_request(self) -> bool:
+        if self._retry_original_additional_args is None:
+            existing: Final[object] = self.model_call_details.get("additional_args")
+            if isinstance(existing, Mapping):
+                try:
+                    self._retry_original_additional_args = copy.deepcopy(_REQUEST_MAPPING.validate_python(existing))
+                except ValidationError:
+                    pass
+        previous: Final = self._in_retry_request
+        self._in_retry_request = True
+        return previous
+
+    def _exit_retry_request(self, previous: bool) -> None:
+        self._in_retry_request = previous
+
+    def preserving_original_request_for_retry(self) -> AbstractContextManager[None]:
+        return _RetryRequestContext(self._enter_retry_request, self._exit_retry_request)
 
     def update_environment_variables(
         self,
@@ -2269,8 +2344,10 @@ class Logging(LiteLLMLoggingBaseClass):
             request.get("headers"),
         )
 
-    def pre_call(self, input, api_key: object, model: object = None, additional_args={}):
+    def pre_call(self, input: object, api_key: object, model: object = None, additional_args={}):
         # Log the exact input to the LLM API
+        if self._handle_retry_pre_call(additional_args):
+            return
         try:
             self._pre_call(
                 input=input,
@@ -2521,7 +2598,13 @@ class Logging(LiteLLMLoggingBaseClass):
             self.model_call_details["input"] = input
             self.model_call_details["api_key"] = api_key
             self.model_call_details["original_response"] = original_response
-            self.model_call_details["additional_args"] = additional_args
+            if self._retry_original_additional_args is not None:
+                preserved: Final = copy.deepcopy(self._retry_original_additional_args)
+                self.model_call_details["additional_args"] = (
+                    {**additional_args, **preserved} if isinstance(additional_args, Mapping) else dict(preserved)
+                )
+            else:
+                self.model_call_details["additional_args"] = additional_args
             self.model_call_details["log_event_type"] = "post_api_call"
 
             attr: Literal["warning", "debug"]
