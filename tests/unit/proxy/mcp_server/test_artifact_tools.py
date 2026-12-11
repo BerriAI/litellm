@@ -839,6 +839,25 @@ async def test_share_with_a_name_that_could_be_several_people_changes_nothing_an
 
 
 @pytest.mark.asyncio
+async def test_sharing_with_a_directory_restricted_key_requires_a_unique_exact_recipient(prisma):
+    key = UserAPIKeyAuth(user_id="owner", allowed_routes=["llm_api_routes"])
+    published = await _publish(key)
+    artifact_id = published["artifact_id"]
+    prisma.users["other-mate"] = {"user_email": "mate@example.com"}
+
+    for name in ("mat", "unknown", "mate@example.com"):
+        refused = await _share(key, artifact_id, add_users=[name])
+        assert (refused.is_error, _text(refused)) == (
+            True,
+            f"Nothing was changed. '{name}' requires an exact email address or user ID.",
+        )
+    assert _invited(prisma, artifact_id) == []
+
+    shared = await _share(key, artifact_id, add_users=["mate", "guest@example.com"])
+    assert not shared.is_error and _invited(prisma, artifact_id) == ["guest", "mate"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("change", "refused_field"),
     [

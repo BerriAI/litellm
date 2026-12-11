@@ -632,7 +632,7 @@ def _matches(people: Sequence[ArtifactRecipient], *, exact: bool) -> tuple[_Matc
 
 
 async def _in_directory(
-    prisma_client: "PrismaClient", names: Sequence[str], viewer: Viewer, sharing: Sharing
+    prisma_client: "PrismaClient", names: Sequence[str], viewer: Viewer, sharing: Sharing, *, suggest_recipients: bool
 ) -> tuple[tuple[_Match, ...], ...]:
     """For each name, the people whose exact email address or user id it is among those the viewer may invite,
     or else the people it is part of. The exact lookup runs on indexes, and the user table is only searched for a
@@ -644,6 +644,8 @@ async def _in_directory(
 
         async def matching(name: str) -> tuple[_Match, ...]:
             exactly: Final = _INVITABLE.validate_python(await tx.query_raw(_EXACTLY_NAMED_SQL, name, *among))
+            if not suggest_recipients:
+                return _matches(exactly, exact=True) if len(exactly) == 1 else ()
             if exactly:
                 return _matches(exactly, exact=True)
             pattern: Final = f"%{escape_like(name)}%"
@@ -1220,6 +1222,7 @@ async def prepare_sharing(
     artifact_id: str,
     *,
     visibility: ArtifactVisibility | None = None,
+    suggest_recipients: bool = False,
     add: Sequence[str] = (),
     remove: Sequence[str] = (),
 ) -> PreparedSharing | Refused:
@@ -1246,10 +1249,12 @@ async def prepare_sharing(
         return _over_limit(sharing.limit)
     joining: Final = _named(
         add,
-        await _in_directory(prisma_client, add, viewer, sharing)
+        await _in_directory(prisma_client, add, viewer, sharing, suggest_recipients=suggest_recipients)
         if add and invites_open
         else tuple(_among(name, before.shared_with) for name in add),
-        "matches nobody you can share with",
+        "requires an exact email address or user ID"
+        if invites_open and not suggest_recipients
+        else "matches nobody you can share with",
     )
     leaving: Final = _named(
         remove,

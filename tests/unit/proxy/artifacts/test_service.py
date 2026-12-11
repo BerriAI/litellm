@@ -1386,6 +1386,7 @@ async def _share(
         config or db_settings(),
         viewer,
         artifact_id,
+        suggest_recipients=True,
         visibility=None if visibility is None else service.ArtifactVisibility(visibility),
         **change,
     )

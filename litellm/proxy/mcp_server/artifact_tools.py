@@ -92,9 +92,8 @@ _SHARE_DESCRIPTION: Final = (
     "same. Use this when the user asks to share a page with their team, with everyone, or with particular "
     "people, or to stop sharing it. add_users and remove_users change the invited people one at a time and "
     "leave everyone else as they are. Name each person by their exact email address or user ID. When you only "
-    "have a name, pass it: nothing is changed, and you get back the people it could be. Ask the user which "
-    "person they mean before calling again with that person's email address or user ID, and never pick one "
-    "yourself."
+    "have a name, keys with directory search access can get suggestions. Ask the user to confirm the exact "
+    "email address or user ID before sharing with a suggested person."
 )
 
 
@@ -464,7 +463,7 @@ def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
 
 
 async def _run(
-    call: _ToolCall, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
+    call: _ToolCall, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, key: UserAPIKeyAuth
 ) -> "GatewayNativeToolRun":
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
 
@@ -532,12 +531,15 @@ async def _run(
                 )
             )
         case _ShareArguments():
+            from litellm.proxy.auth.route_checks import RouteChecks
+
             sharing: Final = await service.prepare_sharing(
                 prisma_client,
                 settings,
                 viewer,
                 call.artifact_id,
                 visibility=call.visibility,
+                suggest_recipients=RouteChecks.key_allowed_routes_grant("/user/filter/ui", key),
                 add=call.add_users,
                 remove=call.remove_users,
             )
@@ -622,7 +624,7 @@ async def dispatch_artifact_tool(
                 if manage_requested and isinstance(call, _FindArguments) and call.scope == "manage"
                 else replace(caller, is_admin=False)
             )
-            return await _run(call, prisma_client, settings, viewer)
+            return await _run(call, prisma_client, settings, viewer, user_api_key_auth)
         except ValidationError as error:
             return GatewayNativeToolRun(_invalid(bare_name, error))
 
