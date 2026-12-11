@@ -78,6 +78,14 @@ def _global_reads(table: symtable.SymbolTable, found: dict[tuple[str, int], set[
     return reads
 
 
+def _imports_fastapi(tree: ast.Module) -> bool:
+    return any(
+        (isinstance(n, ast.ImportFrom) and (n.module or "").split(".")[0] == "fastapi")
+        or (isinstance(n, ast.Import) and any(a.name.split(".")[0] == "fastapi" for a in n.names))
+        for n in tree.body
+    )
+
+
 def _reads_annotations_at_import(function: _FunctionNode) -> bool:
     return any(marker in ast.unparse(d).lower() for d in function.decorator_list for marker in _EAGER_DECORATOR_MARKERS)
 
@@ -85,8 +93,9 @@ def _reads_annotations_at_import(function: _FunctionNode) -> bool:
 class _ImportTimeUses(ast.NodeVisitor):
     """Collects the candidate names that something reads while the module body runs."""
 
-    def __init__(self, candidates: frozenset[str]) -> None:
+    def __init__(self, candidates: frozenset[str], every_annotation: bool = False) -> None:
         self.candidates: Final = candidates
+        self.every_annotation: Final = every_annotation
         self.found: Final[set[str]] = set()
 
     def visit_Name(self, node: ast.Name) -> None:
@@ -97,9 +106,13 @@ class _ImportTimeUses(ast.NodeVisitor):
         for expression in (*node.decorator_list, *node.args.defaults, *node.args.kw_defaults):
             if expression is not None:
                 self.visit(expression)
-        if _reads_annotations_at_import(node):
+        if self.every_annotation or _reads_annotations_at_import(node):
             for annotation in _signature_annotations(node):
                 self.visit(annotation)
+        if self.every_annotation:
+            for nested in ast.walk(node):
+                if nested is not node and isinstance(nested, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self._visit_function(nested)
 
     visit_FunctionDef = _visit_function
     visit_AsyncFunctionDef = _visit_function
@@ -292,8 +305,11 @@ def _deferred(tree: ast.Module, package: str, source: str | None = None) -> ast.
             if module.split(".")[0] in _PREFIXES:
                 first_party.add(alias.asname or alias.name)
     shadowed: Final = _bound_names(tree, frozenset(id(n) for n in imports), origin, package)
-    candidates: Final = frozenset(name for name in origin if name not in shadowed)
-    uses: Final = _ImportTimeUses(candidates)
+    own_children: Final = {
+        module.removeprefix(f"{package}.").split(".")[0] for module, _ in origin.values() if module.startswith(f"{package}.")
+    }
+    candidates: Final = frozenset(name for name in origin if name not in shadowed and name not in own_children)
+    uses: Final = _ImportTimeUses(candidates, _imports_fastapi(tree))
     for node in tree.body:
         if node not in imports:
             uses.visit(node)
