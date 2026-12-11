@@ -58,9 +58,9 @@ impl Error {
 
     /// A transformation runs on both sides of the send, so only the transport and credential
     /// resolution, which always runs before it, can tell whether the request reached the provider.
-    pub fn dispatched(&self) -> bool {
+    pub fn may_have_reached_provider(&self) -> bool {
         match self {
-            Self::Http(error) => error.dispatched(),
+            Self::Http(error) => error.may_have_reached_provider(),
             Self::Auth(_) => false,
             Self::InvalidType { .. }
             | Self::MissingField(_)
@@ -93,7 +93,7 @@ impl Error {
         }
     }
 
-    pub fn declined(&self) -> Option<&Decline> {
+    pub fn as_declined(&self) -> Option<&Decline> {
         match self {
             Self::Declined(decline) => Some(decline),
             Self::InvalidType { .. }
@@ -203,7 +203,7 @@ pub enum ErrorDetail {
         model: String,
     },
     #[error(
-        "{model} does not support {param}={value}. {hint}To drop unsupported params, set `litellm.drop_params = True`."
+        "{model} does not support {param}={value}. {hint}To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     UnsupportedParameter {
         model: String,
@@ -213,7 +213,7 @@ pub enum ErrorDetail {
     },
     /// Python's Vertex config attributes this refusal to `vertex_ai` and the model.
     #[error(
-        "{model} does not support anthropic-version={value}. To drop unsupported params, set `litellm.drop_params = True`."
+        "{model} does not support anthropic-version={value}. To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )]
     UnsupportedVertexAnthropicVersion { model: String, value: String },
     #[error(

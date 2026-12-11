@@ -249,6 +249,96 @@
       }
     ]
   },
+  "clear_thinking_retry": {
+    "status": 400,
+    "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block",
+    "thinking": {
+      "type": "adaptive"
+    },
+    "cases": [
+      {
+        "name": "clear_thinking_edit_keeps_thinking",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_thinking_20251015",
+              "keep": "all"
+            },
+            {
+              "type": "clear_tool_uses_20250919"
+            }
+          ]
+        },
+        "keeps_thinking": true,
+        "thinking_blocks": true,
+        "retried": true
+      },
+      {
+        "name": "any_clear_thinking_version_keeps_thinking",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_thinking_20990101"
+            }
+          ]
+        },
+        "keeps_thinking": true,
+        "thinking_blocks": true,
+        "retried": true
+      },
+      {
+        "name": "other_edits_drop_thinking",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_tool_uses_20250919"
+            }
+          ]
+        },
+        "keeps_thinking": false,
+        "thinking_blocks": true,
+        "retried": true
+      },
+      {
+        "name": "edits_not_a_list_drop_thinking",
+        "context_management": {
+          "edits": {
+            "type": "clear_thinking_20251015"
+          }
+        },
+        "keeps_thinking": false,
+        "thinking_blocks": true,
+        "retried": true
+      },
+      {
+        "name": "clear_thinking_edit_with_no_thinking_blocks_left",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_thinking_20251015",
+              "keep": "all"
+            }
+          ]
+        },
+        "keeps_thinking": true,
+        "thinking_blocks": false,
+        "retried": false
+      },
+      {
+        "name": "other_edits_with_no_thinking_blocks_left",
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_tool_uses_20250919"
+            }
+          ]
+        },
+        "keeps_thinking": false,
+        "thinking_blocks": false,
+        "retried": true
+      }
+    ]
+  },
   "claude_strict_tools_rejection": [
     {
       "name": "too_many_strict_tools",
@@ -617,6 +707,118 @@
         "retried": false,
         "stripped": true,
         "strict_dropped": true
+      }
+    ]
+  },
+  "tool_use_id_retry": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "run ls"
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Running it."
+          },
+          {
+            "type": "tool_use",
+            "id": "functions.Bash:0",
+            "name": "Bash",
+            "input": {
+              "command": "ls"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "functions.Bash:0",
+            "content": "README.md"
+          }
+        ]
+      }
+    ],
+    "renamed_messages": [
+      {
+        "role": "user",
+        "content": "run ls"
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Running it."
+          },
+          {
+            "type": "tool_use",
+            "id": "functions_Bash_0",
+            "name": "Bash",
+            "input": {
+              "command": "ls"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "functions_Bash_0",
+            "content": "README.md"
+          }
+        ]
+      }
+    ],
+    "cases": [
+      {
+        "name": "tool_use_id_pattern",
+        "status": 400,
+        "error_text": "messages.1.content.1.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'",
+        "renamable": true,
+        "retried": true
+      },
+      {
+        "name": "tool_result_id_pattern_in_an_error_envelope",
+        "status": 400,
+        "error_text": "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages.2.content.0.tool_result.tool_use_id: String should match pattern '^[a-zA-Z0-9_-]+$'\"},\"request_id\":\"req_011CaTool\"}",
+        "renamable": true,
+        "retried": true
+      },
+      {
+        "name": "ids_already_match_the_pattern",
+        "status": 400,
+        "error_text": "messages.1.content.1.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'",
+        "renamable": false,
+        "retried": false
+      },
+      {
+        "name": "another_field_misses_a_pattern",
+        "status": 400,
+        "error_text": "tools.0.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'",
+        "renamable": true,
+        "retried": false
+      },
+      {
+        "name": "rate_limited",
+        "status": 429,
+        "error_text": "messages.1.content.1.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'",
+        "renamable": true,
+        "retried": false
+      },
+      {
+        "name": "unrelated_400",
+        "status": 400,
+        "error_text": "messages: text content blocks must be non-empty",
+        "renamable": true,
+        "retried": false
       }
     ]
   }

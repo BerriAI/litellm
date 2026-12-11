@@ -1,8 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::digest::{SHA256, digest};
 use litellm_callbacks::Moment;
 use litellm_python_compat::datetime::UtcDateTime;
-use sha2::{Digest, Sha256};
 
 use crate::settings::{Granularity, Settings};
 
@@ -185,7 +185,7 @@ fn truncate(value: &str, max_bytes: i64) -> &str {
 }
 
 pub fn hex_sha256(value: impl AsRef<[u8]>) -> String {
-    hex(&Sha256::digest(value.as_ref()))
+    hex(digest(&SHA256, value.as_ref()).as_ref())
 }
 
 pub fn hex(bytes: &[u8]) -> String {

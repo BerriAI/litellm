@@ -1,16 +1,30 @@
+from __future__ import annotations
+
 import inspect
 import json
 import time
 import types
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Literal, Optional, cast
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 import httpx
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
+    from openai.types.beta.assistant_deleted import AssistantDeleted
 
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
+    from litellm.types.llms.openai import (
+        Assistant,
+        AssistantEventHandler,
+        AssistantStreamManager,
+        AssistantToolParam,
+        AsyncAssistantEventHandler,
+        AsyncAssistantStreamManager,
+        OpenAICreateThreadParamsMessage,
+        OpenAIMessage,
+        Run,
+    )
 
 import openai
 from openai import AsyncOpenAI, AsyncStream, Omit, OpenAI, Stream
@@ -21,7 +35,6 @@ from openai._models import construct_type
 from openai._types import RequestOptions
 from openai.pagination import SyncCursorPage
 from openai.types import CreateEmbeddingResponse
-from openai.types.beta.assistant_deleted import AssistantDeleted
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.file_deleted import FileDeleted
 from pydantic import BaseModel, InstanceOf, TypeAdapter, ValidationError
@@ -46,6 +59,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
 )
 from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.litellm_core_utils.logging_utils import (
     speech_create_params,
     speech_request_body,
@@ -53,6 +67,7 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, MockResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.custom_httpx.http_handler import normalize_keepalive_timeout
 from litellm.types.utils import (
     EmbeddingResponse,
     ImageResponse,
@@ -68,6 +83,7 @@ from litellm.utils import (
     get_base_model_from_metadata,
 )
 
+from ...types.llms import openai as openai_types
 from ...types.llms.openai import *
 from ..base import BaseLLM
 from .chat.gpt_reasoning_transformation import OpenAIGPT5Config, is_chat_latest_name
@@ -86,6 +102,7 @@ from .common_utils import (
     is_openai_backed_api_base,
     is_output_token_limit_error,
     model_dump_provider_response,
+    rejected_resend_error,
     send_create_without_duplicates,
     upstream_error_response,
 )
@@ -248,7 +265,7 @@ class OpenAIConfig(BaseConfig):
             messages, model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, model_info=model_info
         )
 
-    def config_for_openai_compatible_provider(self, model: str) -> "OpenAIConfig | OpenAIGPTConfig":
+    def config_for_openai_compatible_provider(self, model: str) -> OpenAIConfig | OpenAIGPTConfig:
         if is_chat_latest_name(model):
             return self._gpt_config_for_model(model)
         return self
@@ -334,6 +351,11 @@ class OpenAIConfig(BaseConfig):
             headers=headers,
         )
 
+    def _transform_chat_request_params(
+        self, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return optional_params
+
     def transform_request(
         self,
         model: str,
@@ -343,7 +365,8 @@ class OpenAIConfig(BaseConfig):
         headers: dict[str, object],
     ) -> dict[str, object]:
         messages = self._transform_messages(messages=messages, model=model)
-        return {"model": model, "messages": messages, **optional_params}
+        request_params: Final = self._transform_chat_request_params(optional_params, litellm_params)
+        return {"model": model, "messages": messages, **request_params}
 
     def transform_response(
         self,
@@ -355,7 +378,7 @@ class OpenAIConfig(BaseConfig):
         messages: list[AllMessageValues],
         optional_params: dict[str, object],
         litellm_params: dict[str, object],
-        encoding: "Tokenizer | None",
+        encoding: Tokenizer | None,
         api_key: str | None = None,
         json_mode: bool | None = None,
     ) -> ModelResponse:
@@ -364,7 +387,7 @@ class OpenAIConfig(BaseConfig):
         final_response_obj: Final = cast(
             ModelResponse,
             convert_to_model_response_object(
-                response_object=raw_response.json(),
+                response_object=decoded_json(raw_response),
                 model_response_object=model_response,
                 hidden_params={"headers": raw_response.headers},
                 _response_headers=dict(raw_response.headers),
@@ -393,7 +416,7 @@ class OpenAIConfig(BaseConfig):
         streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
         sync_stream: bool,
         json_mode: bool | None = False,
-    ) -> "OpenAIChatCompletionResponseIterator":
+    ) -> OpenAIChatCompletionResponseIterator:
         return OpenAIChatCompletionResponseIterator(
             streaming_response=streaming_response,
             sync_stream=sync_stream,
@@ -507,11 +530,14 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         max_retries: int | None = DEFAULT_MAX_RETRIES,
         organization: str | None = None,
         client: OpenAI | AsyncOpenAI | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> OpenAI | AsyncOpenAI | None:
         workload_identity_config: Final = resolve_openai_workload_identity_config(
             api_key=api_key, api_base=api_base, litellm_params=litellm_params
+        )
+        keepalive_timeout: Final = (
+            normalize_keepalive_timeout(litellm_params.get("keepalive_timeout")) if litellm_params is not None else None
         )
         client_initialization_params: Final[dict[str, object]] = locals()
         if client is None:
@@ -529,7 +555,10 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 if isinstance(cached_client, OpenAI) or isinstance(cached_client, AsyncOpenAI):
                     return cached_client
             if is_async:
-                async_http_client: Final = OpenAIChatCompletion._get_async_http_client(shared_session=shared_session)
+                async_http_client: Final = OpenAIChatCompletion._get_async_http_client(
+                    shared_session=shared_session,
+                    keepalive_timeout=keepalive_timeout,
+                )
                 http_client: httpx.Client | httpx.AsyncClient | None = async_http_client
                 _new_client: OpenAI | AsyncOpenAI = (
                     AsyncOpenAI(
@@ -600,7 +629,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         max_retries: int | None = DEFAULT_MAX_RETRIES,
         organization: str | None = None,
         client: OpenAI | AsyncOpenAI | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> OpenAI | AsyncOpenAI | None:
         return self._get_openai_client(
@@ -806,7 +835,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         organization: str | None = None,
         custom_llm_provider: str | None = None,
         drop_params: bool | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
     ):
         super().completion(shared_session=shared_session)
         try:
@@ -847,7 +876,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             if custom_llm_provider is not None and custom_llm_provider != "openai":
                 model_response.model = f"{custom_llm_provider}/{model}"
 
-            for _ in range(2):  # if call fails due to alternating messages, retry with reformatted message
+            for attempt in range(2):  # if call fails due to alternating messages, retry with reformatted message
                 try:
                     max_retries = inference_params.pop("max_retries", 2)
                     if acompletion is True:
@@ -981,16 +1010,19 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                         return final_response_obj
                 except openai.UnprocessableEntityError as e:
                     ## check if body contains unprocessable params - related issue https://github.com/BerriAI/litellm/issues/4800
-                    if litellm.drop_params is True or drop_params is True:
-                        inference_params = drop_params_from_unprocessable_entity_error(
-                            e, inference_params, model=model, drop_params_gated=True
-                        )
-                    else:
+                    if litellm.drop_params is not True and drop_params is not True:
                         raise e
+                    if attempt > 0:
+                        raise rejected_resend_error(e) from e
+                    inference_params = drop_params_from_unprocessable_entity_error(
+                        e, inference_params, model=model, drop_params_gated=True
+                    )
                     # e.message
                 except Exception as e:
                     if print_verbose is not None:
                         print_verbose(f"openai.py: Received openai error - {e}")
+                    if attempt > 0:
+                        raise
                     if (
                         "Conversation roles must alternate user/assistant" in str(e)
                         or "user and assistant roles should be alternating" in str(e)
@@ -1021,7 +1053,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         except Exception as e:
             status_code: Final = getattr(e, "status_code", 500)
             error_headers = getattr(e, "headers", None)
-            error_text: Final = getattr(e, "text", str(e))
+            error_text: Final = getattr(e, "text", getattr(e, "message", str(e)))
             error_response: Final[object] = getattr(e, "response", None)
             error_body: Final = getattr(e, "body", None)
             if error_headers is None and error_response:
@@ -1054,7 +1086,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         drop_params: bool | None = None,
         stream_options: Mapping[str, object] | None = None,
         fake_stream: bool = False,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
     ):
         response = None
         data = await provider_config.async_transform_request(
@@ -1064,7 +1096,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             litellm_params=litellm_params,
             headers=headers or {},
         )
-        for _ in range(2):  # if call fails due to alternating messages, retry with reformatted message
+        for attempt in range(2):  # if call fails due to alternating messages, retry with reformatted message
             try:
                 openai_aclient: AsyncOpenAI = self._get_openai_client(
                     is_async=True,
@@ -1115,10 +1147,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     _response_headers=headers,
                 )
             except openai.UnprocessableEntityError as e:
-                if litellm.drop_params is True or drop_params is True:
-                    data = drop_params_from_unprocessable_entity_error(e, data, model=model, drop_params_gated=True)
-                else:
+                if litellm.drop_params is not True and drop_params is not True:
                     raise e
+                if attempt > 0:
+                    raise rejected_resend_error(e) from e
+                data = drop_params_from_unprocessable_entity_error(e, data, model=model, drop_params_gated=True)
             except Exception as e:
                 exception_response: object = getattr(e, "response", None)
                 status_code = getattr(e, "status_code", 500)
@@ -1236,7 +1269,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         headers: dict[str, object] | None = None,
         drop_params: bool | None = None,
         stream_options: Mapping[str, object] | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
     ):
         response = None
         data = await provider_config.async_transform_request(
@@ -1248,7 +1281,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         )
         data["stream"] = True
         data.update(self.get_stream_options(stream_options=stream_options, api_base=api_base))
-        for _ in range(2):
+        for attempt in range(2):
             try:
                 openai_aclient: AsyncOpenAI = self._get_openai_client(
                     is_async=True,
@@ -1292,10 +1325,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 return streamwrapper
             except openai.UnprocessableEntityError as e:
                 ## check if body contains unprocessable params - related issue https://github.com/BerriAI/litellm/issues/4800
-                if litellm.drop_params is True or drop_params is True:
-                    data = drop_params_from_unprocessable_entity_error(e, data, model=model, drop_params_gated=True)
-                else:
+                if litellm.drop_params is not True and drop_params is not True:
                     raise e
+                if attempt > 0:
+                    raise rejected_resend_error(e) from e
+                data = drop_params_from_unprocessable_entity_error(e, data, model=model, drop_params_gated=True)
             except (
                 Exception
             ) as e:  # need to exception handle here. async exceptions don't get caught in sync functions.
@@ -1397,7 +1431,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         api_base: str | None = None,
         client: AsyncOpenAI | None = None,
         max_retries: int | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ):
         try:
@@ -1477,7 +1511,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         client=None,
         aembedding: bool | None = None,
         max_retries: int | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         litellm_params: Mapping[str, object] | None = None,
     ) -> EmbeddingResponse:
         super().embedding()
@@ -1639,7 +1673,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         model: str | None,
         prompt: str,
         timeout: float,
-        optional_params: Mapping[str, Any],
+        optional_params: Mapping[str, object],
         logging_obj: LiteLLMLoggingObj,
         api_key: str | None = None,
         api_base: str | None = None,
@@ -1766,7 +1800,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         logging_obj: LiteLLMLoggingObj,
         aspeech: bool | None = None,
         client: OpenAI | AsyncOpenAI | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         stream: bool = False,
         litellm_params: Mapping[str, object] | None = None,
     ) -> HttpxBinaryResponseContent:
@@ -1834,7 +1868,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         timeout: float | httpx.Timeout,
         logging_obj: LiteLLMLoggingObj,
         client: OpenAI | AsyncOpenAI | None = None,
-        shared_session: Optional["ClientSession"] = None,
+        shared_session: ClientSession | None = None,
         stream: bool = False,
         litellm_params: Mapping[str, object] | None = None,
     ) -> HttpxBinaryResponseContent:
@@ -2829,9 +2863,9 @@ class OpenAIAssistantsAPI(BaseLLM):
         response_obj: OpenAIMessage | None = None
         if getattr(thread_message, "status", None) is None:
             thread_message.status = "completed"
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         else:
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         return response_obj
 
     # fmt: off
@@ -2916,9 +2950,9 @@ class OpenAIAssistantsAPI(BaseLLM):
         response_obj: OpenAIMessage | None = None
         if getattr(thread_message, "status", None) is None:
             thread_message.status = "completed"
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         else:
-            response_obj = OpenAIMessage.model_validate(thread_message.dict())
+            response_obj = openai_types.OpenAIMessage.model_validate(thread_message.dict())
         return response_obj
 
     async def async_get_messages(
@@ -3530,3 +3564,9 @@ class OpenAIAssistantsAPI(BaseLLM):
         )
 
         return response
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

@@ -19,8 +19,8 @@ use serde_json::json;
 use crate::{
     GcpTokenSource,
     google::{
-        GoogleLoginFailure, PythonException, builders::exchanged, credentials::ExternalAccountInfo,
-        environment::GoogleEnvironment,
+        GoogleLoginFailure, PythonException, builders::build_sts_exchange,
+        credentials::ExternalAccountInfo, environment::GoogleEnvironment,
     },
 };
 
@@ -31,7 +31,7 @@ pub(crate) fn explicit_aws_login(
     environment: &Arc<dyn GoogleEnvironment>,
     aws: &AwsAuthService,
 ) -> Result<Arc<dyn GcpTokenSource>, GoogleLoginFailure> {
-    exchanged(
+    build_sts_exchange(
         info,
         explicit_aws_credentials(info, environment.clone(), aws.clone())?,
         environment,
