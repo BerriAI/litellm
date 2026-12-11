@@ -312,9 +312,16 @@ describe("CreateKey", () => {
   });
 
   describe("Lens tracing", () => {
+    const openLoggingSettings = async () => {
+      expect(screen.queryByRole("switch", { name: "Lens" })).not.toBeInTheDocument();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.logging);
+    };
+
     it("keeps creation available without an override when Lens status cannot be loaded", async () => {
       state.lensServiceError = true;
       await openModal();
+      await openLoggingSettings();
       expect(await screen.findByText("Unknown")).toBeInTheDocument();
       expect(screen.getByText("Lens connection status is unavailable")).toBeInTheDocument();
       expect(screen.queryByText("Off", { exact: true })).not.toBeInTheDocument();
@@ -328,7 +335,8 @@ describe("CreateKey", () => {
 
     it("starts on for a configured gateway without sending a key override", async () => {
       await openModal();
-      const toggle = screen.getByRole("switch", { name: "Lens" });
+      await openLoggingSettings();
+      const toggle = await screen.findByRole("switch", { name: "Lens" });
       await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
       expect(toggle).toBeChecked();
       expect(screen.getByText("Tracing")).toBeInTheDocument();
@@ -340,7 +348,8 @@ describe("CreateKey", () => {
 
     it("stores an explicit opt-out in a new key's metadata", async () => {
       await openModal();
-      const toggle = screen.getByRole("switch", { name: "Lens" });
+      await openLoggingSettings();
+      const toggle = await screen.findByRole("switch", { name: "Lens" });
       await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
       await userEvent.click(toggle);
       await nameTheKey();
@@ -366,7 +375,8 @@ describe("CreateKey", () => {
         spend: 0,
       };
       await openModal({ team, teams: [team] });
-      const toggle = screen.getByRole("switch", { name: "Lens" });
+      await openLoggingSettings();
+      const toggle = await screen.findByRole("switch", { name: "Lens" });
       await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
       expect(toggle).not.toBeChecked();
       await nameTheKey();

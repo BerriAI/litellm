@@ -755,10 +755,6 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
             <TooltipProvider>
               <form onSubmit={form.handleSubmit(onCreateSubmit)}>
                 <FieldGroup>
-                  <LensCreateField
-                    policy={lensPolicy ?? readLensPolicy(metadataPairsToObject(form.watch("metadata")))}
-                    onChange={setLensPolicy}
-                  />
                   <FormField control={form.control} name="team_alias" label={t("teams.page.create.fields.teamName")}>
                     {({ ref, value, ...field }) => (
                       <UIInput {...field} ref={ref} value={value ?? ""} data-testid="team-name-input" />
@@ -1334,6 +1330,10 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
                     </CollapsibleTrigger>
                     <CollapsibleContent className="px-4 pb-3">
                       <div className="mt-4">
+                        <LensCreateField
+                          policy={lensPolicy ?? readLensPolicy(metadataPairsToObject(form.watch("metadata")))}
+                          onChange={setLensPolicy}
+                        />
                         <PremiumLoggingSettings
                           value={loggingSettings}
                           onChange={setLoggingSettings}
