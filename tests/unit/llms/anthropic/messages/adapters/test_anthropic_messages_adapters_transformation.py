@@ -7340,6 +7340,30 @@ async def test_bedrock_converse_claude_gets_the_effort_rounded_onto_the_deployme
     assert _sent_converse_fields(_converse_route)["output_config"] == {"effort": sent}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "client_effort", "drop_params"),
+    [
+        pytest.param(_CONVERSE_EFFORT_MODEL, "high", False, id="opus_high"),
+        pytest.param("us.anthropic.claude-sonnet-4-6", "xhigh", False, id="sonnet46_xhigh"),
+        pytest.param("us.anthropic.claude-sonnet-4-6", "xhigh", True, id="sonnet46_xhigh_drop_params"),
+    ],
+)
+async def test_bedrock_converse_claude_keeps_the_deployment_pinned_effort_over_a_client_effort_without_thinking(
+    _converse_route: respx.Route, model: str, client_effort: str, drop_params: bool
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{model}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config={"effort": client_effort, "format": _CITY_FORMAT},
+        reasoning_effort="low",
+        drop_params=drop_params,
+    )
+
+    assert _sent_converse_fields(_converse_route)["output_config"] == {"effort": "low"}
+
+
 _APPLICATION_INFERENCE_PROFILE: Final = (
     "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcdef123456"
 )

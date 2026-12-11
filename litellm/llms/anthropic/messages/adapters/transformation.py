@@ -1556,6 +1556,7 @@ class LiteLLMAnthropicMessagesAdapter:
         new_kwargs: ChatCompletionRequest,
         custom_llm_provider: str | None,
         deployment_model_info: Mapping[str, object] | None,
+        translate_bare_output_effort: bool,
     ) -> None:
         """Forward the effort-bearing part of ``output_config`` to a Bedrock Claude target.
 
@@ -1564,7 +1565,9 @@ class LiteLLMAnthropicMessagesAdapter:
         ``_translate_output_format_to_openai`` carries it as ``response_format``. Without ``thinking``
         only ``effort`` goes, since the other keys (``task_budget``) never reached Converse there and
         it rejects them, and only through the ``bedrock`` provider, since an ARN-named model on another
-        (``litellm_proxy``) never got it there.
+        (``litellm_proxy``) never got it there. It also goes only when ``translate_bare_output_effort``
+        says the deployment pins no ``reasoning_effort``, since that pin outranks a bare client effort
+        here as on every other target.
 
         Without ``thinking`` the effort also goes only to a model known to take it. Clients like Claude
         Code send it with ``thinking`` off, and to model names they don't recognize, and the effort was
@@ -1579,7 +1582,7 @@ class LiteLLMAnthropicMessagesAdapter:
             return
 
         has_thinking: Final = bool(anthropic_message_request.get("thinking"))
-        if not has_thinking and custom_llm_provider != "bedrock":
+        if not has_thinking and (custom_llm_provider != "bedrock" or not translate_bare_output_effort):
             return
         effort_config: Final = {
             k: v for k, v in output_config.items() if k == "effort" or (has_thinking and k != "format")
@@ -1718,6 +1721,7 @@ class LiteLLMAnthropicMessagesAdapter:
             new_kwargs=new_kwargs,
             custom_llm_provider=custom_llm_provider,
             deployment_model_info=deployment_model_info,
+            translate_bare_output_effort=translate_bare_output_effort,
         )
         ## CONVERT ANTHROPIC MESSAGES TO OPENAI, after tools and thinking pick the route
         new_messages: Final = self.translate_anthropic_messages_to_openai(
