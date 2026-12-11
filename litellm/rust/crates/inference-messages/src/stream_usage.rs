@@ -183,6 +183,14 @@ pub mod testing {
                 ending(621, 20),
             ),
             shape(
+                "input_restated_with_null_cache_counts",
+                json!({
+                    "input_tokens": 621, "output_tokens": 20,
+                    "cache_creation_input_tokens": null, "cache_read_input_tokens": null
+                }),
+                ending(621, 20),
+            ),
+            shape(
                 "cache_creation_split_zeroed",
                 json!({
                     "output_tokens": 20,
