@@ -294,6 +294,14 @@ def test_spend_per_user_counts_only_the_days_inside_the_requested_range(gateway:
     assert rows == [pytest.approx(_seeded(team, member.user, member.email, 2))]
 
 
+def test_spend_per_user_reports_only_the_requested_team(gateway: Gateway, scenario: Scenario) -> None:
+    requested, keyless_of_requested = _team_with_rollup_rows(scenario, 1)
+    _, keyless_of_another_team = _team_with_rollup_rows(scenario, 1)
+    insert_daily_rows((*keyless_of_requested, *keyless_of_another_team))
+    rows: Final = _reported(_spend_by_user(gateway, (requested,), DAY, DAY))
+    assert rows == [pytest.approx(_seeded(requested, "", None, 1))]
+
+
 def test_cli_session_spend_is_reported_under_the_user_of_the_session(
     gateway: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:

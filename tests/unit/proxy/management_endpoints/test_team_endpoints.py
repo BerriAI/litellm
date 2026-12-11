@@ -100,7 +100,11 @@ from litellm.types.proxy.management_endpoints.team_endpoints import (
 )
 from litellm.types.utils import StandardAuditLogPayload
 from tests._master_key import MASTER_KEY
-from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_error, statement_timeout_reads
+from tests.unit.proxy.db.fake_prisma_engine import (
+    RecordingReadTransaction,
+    statement_timeout_error,
+    statement_timeout_reads,
+)
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
     JWTMappingRow,
@@ -18023,7 +18027,7 @@ def _team_spend_by_user_database(
     deleted_keys: Sequence[SimpleNamespace] = (),
     users: Sequence[SimpleNamespace] = (),
     daily_user_spend_owners: Sequence[Mapping[str, object]] = (),
-) -> None:
+) -> RecordingReadTransaction:
     prisma.db.litellm_teamtable.find_many = AsyncMock(return_value=list(teams))
     prisma.db.litellm_verificationtoken.find_many = _rows_matching_the_filter(keys)
     prisma.db.litellm_deletedverificationtoken.find_many = _rows_matching_the_filter(deleted_keys)
@@ -18031,7 +18035,7 @@ def _team_spend_by_user_database(
     prisma.db.tx = MagicMock(
         return_value=statement_timeout_reads(MagicMock(), AsyncMock(return_value=list(daily_user_spend_owners)))
     )
-    statement_timeout_reads(
+    return statement_timeout_reads(
         prisma,
         AsyncMock(side_effect=key_spend) if isinstance(key_spend, Exception) else AsyncMock(return_value=key_spend),
     )
@@ -18048,7 +18052,7 @@ async def test_get_team_spend_by_user_folds_the_daily_rollup_per_team_and_key_ow
     admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
     alpha = _team_spend_by_user_team("team-alpha", "Team Alpha", Member(user_id="alice", role="admin"), [])
     beta = _team_spend_by_user_team("team-beta", "Team Beta", Member(user_id="alice", role="user"), [])
-    _team_spend_by_user_database(
+    transaction = _team_spend_by_user_database(
         mock_db_client,
         teams=[alpha, beta],
         key_spend=[
@@ -18071,6 +18075,7 @@ async def test_get_team_spend_by_user_folds_the_daily_rollup_per_team_and_key_ow
         end_date="2026-09-04",
     )
 
+    assert any("statement_timeout = 30000" in statement for statement in transaction.statements)
     assert (response.start_date, response.end_date) == ("2026-09-01", "2026-09-04")
     assert [row.model_dump() for row in response.results] == [
         {
@@ -18142,6 +18147,34 @@ async def test_get_team_spend_by_user_reports_a_jwt_session_row_under_its_user(m
         ("dana", "dana@example.com", 0.5, 3),
         ("", None, 0.25, 2),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "last_owner,expected",
+    [("carol", ("carol", "carol@example.com", 0.5, 3)), ("dave", ("", None, 0.5, 3))],
+    ids=["one-owner", "two-owners"],
+)
+async def test_get_team_spend_by_user_reports_a_key_of_no_key_table_under_the_one_owner_its_daily_user_spend_names(
+    mock_db_client, last_owner: str, expected: tuple[str, str | None, float, int]
+):
+    from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
+
+    admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    alpha = _team_spend_by_user_team("team-alpha", "Team Alpha", Member(user_id="alice", role="admin"), [])
+    _team_spend_by_user_database(
+        mock_db_client,
+        teams=[alpha],
+        key_spend=[_team_key_spend("team-alpha", "sk-of-no-key-table", 0.5, 3)],
+        users=[_team_spend_by_user_user("carol"), _team_spend_by_user_user("dave")],
+        daily_user_spend_owners=[{"api_key": "sk-of-no-key-table", "first_owner": "carol", "last_owner": last_owner}],
+    )
+
+    response = await get_team_spend_by_user(
+        user_api_key_dict=admin, team_ids="team-alpha", start_date="2026-09-01", end_date="2026-09-04"
+    )
+
+    assert [(row.user_id, row.user_email, row.spend, row.api_requests) for row in response.results] == [expected]
 
 
 @pytest.mark.asyncio
