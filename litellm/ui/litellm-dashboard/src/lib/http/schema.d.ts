@@ -6466,6 +6466,7 @@ export interface paths {
         /**
          * Get Ui Settings
          * @description Get UI-specific configuration flags.
+         *     Without a configured database, answers from config.yaml and the defaults.
          */
         get: operations["get_ui_settings_get_ui_settings_get"];
         put?: never;

@@ -1759,6 +1759,39 @@ class TestProxySettingEndpoints:
         assert data["values"]["allow_lens_self_opt_out"] is bool(stored_opt_out)
         assert data["source"]["allow_lens_self_opt_out"] == ("default" if stored_opt_out is None else "db")
 
+    @pytest.mark.parametrize(
+        "configured,value,source",
+        [({"disable_blog_posts": True}, True, "config"), ({}, False, "default")],
+    )
+    def test_get_ui_settings_without_a_database_answers_from_config(
+        self, monkeypatch: pytest.MonkeyPatch, configured: dict[str, bool], value: bool, source: str
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "prisma_client", None)
+        monkeypatch.setattr(proxy_server, "database_url_configured", False)
+        proxy_server.proxy_config.settings.load_yaml(configured)
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200, response.text
+        assert response.json()["values"]["disable_blog_posts"] is value
+        assert response.json()["source"]["disable_blog_posts"] == source
+
+    def test_get_ui_settings_fails_while_the_configured_database_is_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "prisma_client", None)
+        monkeypatch.setattr(proxy_server, "database_url_configured", True)
+        proxy_server.proxy_config.settings.load_yaml({"disable_blog_posts": False})
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 500
+        assert response.json()["detail"] == {"error": "Database not connected. Please connect a database."}
+
     def test_get_ui_settings_schema_description_preserved_with_extensions(
         self, mock_auth, monkeypatch
     ):

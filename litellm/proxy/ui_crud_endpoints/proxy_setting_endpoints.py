@@ -2090,24 +2090,7 @@ async def update_background_chat_settings(
     return _background_chat_settings_response(config)
 
 
-@router.get(
-    "/get/ui_settings",
-    tags=["UI Settings"],
-    response_model=UISettingsResponse,
-)
-@with_service_target(CONFIG_PARAMS_TARGET)
-async def get_ui_settings():
-    """
-    Get UI-specific configuration flags.
-    """
-    from litellm.proxy.proxy_server import prisma_client, proxy_config
-
-    if prisma_client is None:
-        raise HTTPException(
-            status_code=500,
-            detail={"error": "Database not connected. Please connect a database."},
-        )
-
+async def _refresh_stored_ui_settings(prisma_client: object) -> Mapping[str, JsonValue]:
     db_record: Final = await _ui_settings_db(UISettingsRepository(prisma_client)).find_unique(
         where={"id": "ui_settings"}
     )
@@ -2124,6 +2107,31 @@ async def get_ui_settings():
     from litellm.proxy.proxy_server import ui_settings_cache
 
     await ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=ui_settings, ttl=UI_SETTINGS_CACHE_TTL)
+    return ui_settings
+
+
+@router.get(
+    "/get/ui_settings",
+    tags=["UI Settings"],
+    response_model=UISettingsResponse,
+)
+@with_service_target(CONFIG_PARAMS_TARGET)
+async def get_ui_settings():
+    """
+    Get UI-specific configuration flags.
+    Without a configured database, answers from config.yaml and the defaults.
+    """
+    from litellm.proxy.proxy_server import database_url_configured, prisma_client, proxy_config
+
+    if prisma_client is None and database_url_configured:
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "Database not connected. Please connect a database."},
+        )
+
+    ui_settings: Final[Mapping[str, JsonValue]] = (
+        {} if prisma_client is None else await _refresh_stored_ui_settings(prisma_client)
+    )
 
     effective_ui_settings: Final[Mapping[str, object]] = MappingProxyType(
         {
