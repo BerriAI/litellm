@@ -7601,6 +7601,15 @@ def build_custom_logger_compatible_class(
         ternary_logger: Final = TernaryLogger()
         _in_memory_loggers.append(ternary_logger)
         return ternary_logger
+    elif logging_integration == "meteroid":
+        from litellm.integrations.meteroid import MeteroidLogger
+
+        for callback in _in_memory_loggers:
+            if isinstance(callback, MeteroidLogger):
+                return callback
+        meteroid_logger: Final = MeteroidLogger()
+        _in_memory_loggers.append(meteroid_logger)
+        return meteroid_logger
     elif logging_integration == "deepeval":
         for callback in _in_memory_loggers:
             if isinstance(callback, DeepEvalLogger):
@@ -8158,6 +8167,12 @@ def get_custom_logger_compatible_class(
 
             for callback in _in_memory_loggers:
                 if isinstance(callback, TernaryLogger):
+                    return callback
+        elif logging_integration == "meteroid":
+            from litellm.integrations.meteroid import MeteroidLogger
+
+            for callback in _in_memory_loggers:
+                if isinstance(callback, MeteroidLogger):
                     return callback
         elif logging_integration == "deepeval":
             for callback in _in_memory_loggers:
