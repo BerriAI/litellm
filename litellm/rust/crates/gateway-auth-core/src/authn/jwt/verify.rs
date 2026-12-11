@@ -1977,6 +1977,60 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     }
 
     #[rstest]
+    #[tokio::test]
+    async fn after_an_outage_a_running_refresh_still_serves_the_stale_copy(settings: JwtSettings) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let host = with_cache(host(&[(JWKS, None)]), &usable_copy(&keys_key));
+        let token = rs256(Some("k"), json!({}));
+
+        let outage = verify(&host, &token, &settings, AT).await.map(|_| ());
+        {
+            let mut cache = host.json_cache.lock().unwrap();
+            cache.remove(&format!("litellm_jwks_unreachable_{keys_key}"));
+            cache.insert(format!("litellm_jwks_refreshing_{keys_key}"), json!(true));
+        }
+        let during_refresh = verify(&host, &token, &settings, AT).await.map(|_| ());
+
+        assert_eq!(
+            (outage, during_refresh, fetches(&host)),
+            (Ok(()), Ok(()), vec![format!("fetch {JWKS}")])
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_outage_after_a_refusal_still_serves_the_stale_copy(settings: JwtSettings) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let refused = (format!("litellm_jwks_refused_{keys_key}"), json!(true));
+        let host = with_cache(
+            host(&[(JWKS, None)]),
+            &[usable_copy(&keys_key).to_vec(), vec![refused]].concat(),
+        );
+
+        let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        assert_eq!(verified.map(|_| ()), Ok(()));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_refusal_with_no_usable_copy_writes_no_refresh_markers(settings: JwtSettings) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let host = host(&[]);
+
+        let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        assert_eq!(
+            (
+                verified.map(|_| ()),
+                writes(&host, &format!("litellm_jwks_refused_{keys_key}")),
+                writes(&host, &format!("litellm_jwks_refreshing_{keys_key}"))
+            ),
+            (Err(Error::HostFailed), Vec::new(), Vec::new())
+        );
+    }
+
+    #[rstest]
     #[case::usable_copy_marks_the_refresh(600.0, 3600.0, Some(NOW - 700.0), false, Some(30))]
     #[case::marker_capped_at_public_key_ttl(10.0, 3600.0, Some(NOW - 700.0), false, Some(10))]
     #[case::zero_stale_window(600.0, 0.0, Some(NOW - 700.0), true, None)]
