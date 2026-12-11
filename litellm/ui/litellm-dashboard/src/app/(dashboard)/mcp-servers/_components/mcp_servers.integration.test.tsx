@@ -240,6 +240,14 @@ describe("MCPServers URL state", () => {
     expect(lastUrl(onUrlUpdate)?.searchParams.has("team")).toBe(false);
   });
 
+  it("finds a card by its displayed name when it differs from its registered name", async () => {
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+      { ...urlServers[0], mcp_info: { server_name: "Alpha", display_name: "Documentation" } },
+    ]);
+    renderPage("?search=documentation");
+    expect(await screen.findByRole("button", { name: "Documentation" })).toBeVisible();
+  });
+
   it("searches by the query in the URL and writes what the user types", async () => {
     const onUrlUpdate = renderPage("?search=brav");
 

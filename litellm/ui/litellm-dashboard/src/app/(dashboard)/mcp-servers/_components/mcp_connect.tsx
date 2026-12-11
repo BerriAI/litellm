@@ -10,18 +10,7 @@ import { Kbd } from "@/components/ui/kbd";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-  CopyIcon,
-  Globe,
-  Zap,
-  Terminal,
-  Code,
-  CheckIcon,
-  ExternalLinkIcon,
-  Info,
-  KeyIcon,
-  ServerIcon,
-} from "lucide-react";
+import { CopyIcon, Zap, Terminal, Code, CheckIcon, ExternalLinkIcon, Info, KeyIcon, ServerIcon } from "lucide-react";
 import { getGatewayBaseUrl, getProxyBaseUrl } from "@/components/networking";
 import useProxySettings from "@/app/(dashboard)/hooks/proxySettings/useProxySettings";
 import { copyToClipboard as utilCopyToClipboard } from "@/utils/dataUtils";
@@ -35,24 +24,11 @@ import { uiHref } from "@/utils/uiHref";
 import { useQueryState, parseAsString } from "nuqs";
 
 const CONNECT_CLIENTS = ["codex", "desktop", "claude", "cursor", "http", "litellm", "openai"] as const;
-const AGENT_IDS = ["codex", "desktop", "claude", "cursor"] as const;
-
-const CLIENT_GROUPS = {
-  codex: "agents",
-  desktop: "agents",
-  claude: "agents",
-  cursor: "agents",
-  openai: "api",
-  litellm: "api",
-  http: "manual",
-} as const;
-const GROUPS = ["agents", "api", "manual"] as const;
-const GROUP_DEFAULTS = { agents: "codex", api: "openai", manual: "http" } as const;
+const AGENT_IDS = ["claude", "codex", "desktop", "cursor"] as const;
 
 interface CodeBlockProps {
   code: string;
   title?: string;
-  copyKey: string;
   className?: string;
 }
 
@@ -60,7 +36,7 @@ interface FeatureCardProps {
   icon: React.ReactNode;
   titleKey: ParseKeys;
   description: string;
-  children: React.ReactNode;
+  children: React.ReactNode | ((serverHeader: string) => React.ReactNode);
   serverName?: string;
   accessGroups?: string[];
 }
@@ -77,18 +53,8 @@ const FeatureCard: React.FC<FeatureCardProps> = ({
   const [useServerHeader, setUseServerHeader] = useState(false);
   const serverHeaderToggleId = useId();
 
-  const getHeadersConfig = () => {
-    const headers: Record<string, any> = {
-      "x-litellm-api-key": "Bearer YOUR_LITELLM_API_KEY",
-    };
-    if (useServerHeader && serverName) {
-      const formattedServerName = serverName.replace(/\s+/g, "_");
-      // Include both server name and access groups in the same header (comma-separated string)
-      const serverAndGroups = [formattedServerName, ...accessGroups].join(",");
-      headers["x-mcp-servers"] = serverAndGroups;
-    }
-    return headers;
-  };
+  const serverAndGroups = [serverName?.replace(/\s+/g, "_"), ...accessGroups].join(",");
+  const serverHeader = useServerHeader ? `,\n                "x-mcp-servers": ${JSON.stringify(serverAndGroups)}` : "";
 
   return (
     <Card>
@@ -100,78 +66,63 @@ const FeatureCard: React.FC<FeatureCardProps> = ({
             <span className="text-muted-foreground">{description}</span>
           </div>
         </div>
-        {serverName &&
-          (titleKey === "mcpServers.connect.implementationExampleCard.title" ||
-            titleKey === "mcpServers.connect.cursorTab.configurationCard.title") && (
-            <div className="mb-4">
-              <div className="flex items-center gap-2 mb-2">
-                <Switch
-                  id={serverHeaderToggleId}
-                  size="sm"
-                  checked={useServerHeader}
-                  onCheckedChange={setUseServerHeader}
-                />
-                <Label htmlFor={serverHeaderToggleId} className="font-normal leading-normal">
-                  <Trans i18nKey="mcpServers.connect.featureCard.serverHeaderToggle" components={{ code: <code /> }} />
-                </Label>
-              </div>
-              {useServerHeader && (
-                <Alert className="mt-2" variant="info">
-                  <Info />
-                  <AlertTitle>{t("mcpServers.connect.featureCard.optionsTitle")}</AlertTitle>
-                  <AlertDescription>
-                    <div>
-                      <p>
-                        <Trans
-                          i18nKey="mcpServers.connect.featureCard.optionServer"
-                          components={{
-                            strong: <strong />,
-                            code: <code />,
-                            server: <>{serverName.replace(/\s+/g, "_")}</>,
-                          }}
-                        />
-                      </p>
-                      <p>
-                        <Trans
-                          i18nKey="mcpServers.connect.featureCard.optionGroup"
-                          values={{ group: "dev-group" }}
-                          components={{ strong: <strong />, code: <code /> }}
-                        />
-                      </p>
-                      <p className="mt-2 text-sm text-muted-foreground">
-                        <Trans
-                          i18nKey="mcpServers.connect.featureCard.optionMix"
-                          values={{ example: "Server1,dev-group" }}
-                          components={{ code: <code /> }}
-                        />
-                      </p>
-                    </div>
-                  </AlertDescription>
-                </Alert>
-              )}
+        {serverName && typeof children === "function" && (
+          <div className="mb-4">
+            <div className="flex items-center gap-2 mb-2">
+              <Switch
+                id={serverHeaderToggleId}
+                size="sm"
+                checked={useServerHeader}
+                onCheckedChange={setUseServerHeader}
+              />
+              <Label htmlFor={serverHeaderToggleId} className="font-normal leading-normal">
+                <Trans i18nKey="mcpServers.connect.featureCard.serverHeaderToggle" components={{ code: <code /> }} />
+              </Label>
             </div>
-          )}
-        {React.Children.map(children, (child) => {
-          if (
-            React.isValidElement<CodeBlockProps>(child) &&
-            child.props.hasOwnProperty("code") &&
-            child.props.hasOwnProperty("copyKey")
-          ) {
-            const code = child.props.code;
-            if (code && code.includes('"headers":')) {
-              return React.cloneElement(child, {
-                code: code.replace(/"headers":\s*{[^}]*}/, `"headers": ${JSON.stringify(getHeadersConfig(), null, 8)}`),
-              });
-            }
-          }
-          return child;
-        })}
+            {useServerHeader && (
+              <Alert className="mt-2" variant="info">
+                <Info />
+                <AlertTitle>{t("mcpServers.connect.featureCard.optionsTitle")}</AlertTitle>
+                <AlertDescription>
+                  <div>
+                    <p>
+                      <Trans
+                        i18nKey="mcpServers.connect.featureCard.optionServer"
+                        components={{
+                          strong: <strong />,
+                          code: <code />,
+                          server: <>{serverName.replace(/\s+/g, "_")}</>,
+                        }}
+                      />
+                    </p>
+                    <p>
+                      <Trans
+                        i18nKey="mcpServers.connect.featureCard.optionGroup"
+                        values={{ group: "dev-group" }}
+                        components={{ strong: <strong />, code: <code /> }}
+                      />
+                    </p>
+                    <p className="mt-2 text-sm text-muted-foreground">
+                      <Trans
+                        i18nKey="mcpServers.connect.featureCard.optionMix"
+                        values={{ example: "Server1,dev-group" }}
+                        components={{ code: <code /> }}
+                      />
+                    </p>
+                  </div>
+                </AlertDescription>
+              </Alert>
+            )}
+          </div>
+        )}
+        {typeof children === "function" ? children(serverHeader) : children}
       </CardContent>
     </Card>
   );
 };
 
 const CodeBlock: React.FC<CodeBlockProps> = ({ code, title, className = "" }) => {
+  const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
 
   const copyCode = async () => {
@@ -181,30 +132,22 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ code, title, className = "" }) =>
   };
 
   return (
-    <div className="relative group">
-      {title && (
-        <div className="flex items-center gap-2 mb-2">
-          <Code size={16} className="text-info" />
-          <strong className="font-semibold text-foreground">{title}</strong>
-        </div>
-      )}
-      <Card className={`relative bg-muted ${className}`}>
-        <CardContent>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            onClick={copyCode}
-            className={`absolute top-2 right-2 z-raised transition-all duration-200 ${
-              copied
-                ? "text-success bg-success/10 border-success/20"
-                : "text-muted-foreground hover:text-foreground hover:bg-accent"
-            }`}
-          >
-            {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-          </Button>
-          <pre className="text-sm overflow-x-auto pr-10 text-foreground font-mono leading-relaxed">{code}</pre>
-        </CardContent>
-      </Card>
+    <div className="min-w-0 space-y-1.5">
+      {title && <p className="font-medium">{title}</p>}
+      <div className={`relative rounded-md border bg-muted/40 ${className}`}>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          aria-label={t(copied ? "mcpServers.agentSetup.copied" : "mcpServers.agentSetup.copySnippet")}
+          onClick={copyCode}
+          className="absolute right-1.5 top-1.5 text-muted-foreground"
+        >
+          {copied ? <CheckIcon /> : <CopyIcon />}
+        </Button>
+        <pre className="whitespace-pre-wrap p-3 pr-10 font-mono text-xs leading-relaxed [overflow-wrap:anywhere]">
+          {code}
+        </pre>
+      </div>
     </div>
   );
 };
@@ -251,15 +194,19 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
   const docBaseUrl = useProxySettings(accessToken).LITELLM_UI_API_DOC_BASE_URL;
   const proxyBaseUrl = resolveSnippetBaseUrl(docBaseUrl, getProxyBaseUrl());
   const gatewayBaseUrl = resolveSnippetBaseUrl(docBaseUrl, getGatewayBaseUrl());
-  const [currentServer] = useState("Zapier_MCP"); // This should match the current server being viewed
-  const [connectClient, setConnectClient] = useUrlTab(CONNECT_CLIENTS, "codex", "connect_client");
+  const [connectClient, setConnectClient] = useUrlTab(CONNECT_CLIENTS, "http", "connect_client");
 
-  const group = CLIENT_GROUPS[connectClient];
+  const apiClient = connectClient === "litellm" || connectClient === "openai";
+  const httpClient = apiClient ? "http" : connectClient;
   const [toolset, setToolset] = useQueryState("toolset", parseAsString);
   const base =
     (toolset ? gatewayBaseUrl : proxyBaseUrl) || (typeof window === "undefined" ? "" : window.location.origin);
-  const endpoint = base.replace(/\/+$/, "") + (toolset ? "/toolset/" + encodeURIComponent(toolset) : "") + "/mcp";
-  const [useVirtualKey, setUseVirtualKey] = useState(true);
+  const endpoint =
+    base.replace(/\/+$/, "") +
+    (toolset ? "/toolset/" + encodeURIComponent(toolset).replaceAll("'", "%27") : "") +
+    "/mcp";
+  const promptDetails = React.useRef<HTMLDetailsElement>(null);
+  const promptField = React.useRef<HTMLTextAreaElement>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const changeClient = (client: (typeof CONNECT_CLIENTS)[number]) => {
     setCopiedPrompt(false);
@@ -267,80 +214,22 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
   };
   const promptFor = (agent: AgentClient) => {
     const absolute = (path: string) => new URL(uiHref(path), window.location.origin).href;
-    return buildAgentSetupPrompt(
-      agent,
-      endpoint,
-      { connections: absolute("connect/"), catalog: absolute("mcp-servers/") + "?preset=" },
-      useVirtualKey,
-    );
+    return buildAgentSetupPrompt(agent, endpoint, {
+      connections: absolute("connect/"),
+      catalog: absolute("mcp-servers/") + "?preset=",
+    });
   };
   const copyPrompt = async (agent: AgentClient) => {
     const prompt = promptFor(agent);
     if (!(await utilCopyToClipboard(prompt))) {
-      const field = document.getElementById("setup-prompt-" + agent) as HTMLTextAreaElement | null;
-      field?.focus();
-      field?.select();
+      if (promptDetails.current) promptDetails.current.open = true;
+      promptField.current?.focus();
+      promptField.current?.select();
       return;
     }
     setCopiedPrompt(true);
     setTimeout(() => setCopiedPrompt(false), 2000);
   };
-  const agentGuide = (agent: AgentClient) => (
-    <div className="grid max-w-6xl items-start gap-5 lg:grid-cols-2">
-      <section className="min-w-0 space-y-3 rounded-lg border bg-card p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-base font-semibold">{t("mcpServers.agentSetup.withPrompt")}</h3>
-          <Button size="sm" onClick={() => void copyPrompt(agent)}>
-            <CopyIcon />
-            {t(copiedPrompt ? "mcpServers.agentSetup.copied" : "mcpServers.agentSetup.copy")}
-          </Button>
-        </div>
-        <Label className="block text-sm text-muted-foreground" htmlFor={`setup-prompt-${agent}`}>
-          {t("mcpServers.agentSetup.paste", { client: AGENTS[agent] })}
-        </Label>
-        <Textarea
-          id={`setup-prompt-${agent}`}
-          readOnly
-          className="h-48 resize-y field-sizing-fixed bg-muted/30 leading-relaxed"
-          value={typeof window !== "undefined" ? promptFor(agent) : ""}
-        />
-      </section>
-      <section className="min-w-0 space-y-3 px-1 py-4">
-        <h3 className="text-base font-semibold">{t("mcpServers.agentSetup.manual")}</h3>
-        <p className="text-sm">
-          {t(
-            useVirtualKey && agent === "claude" ? "mcpServers.agentSetup.claudeKey" : `mcpServers.agentSetup.${agent}`,
-          )}
-        </p>
-        <CodeBlock copyKey={agent} code={agentConfiguration(agent, endpoint, useVirtualKey)} />
-        <div className="flex flex-wrap items-center gap-2">
-          <Switch
-            id={`virtual-key-${agent}`}
-            checked={useVirtualKey}
-            onCheckedChange={(checked) => {
-              setUseVirtualKey(checked);
-              setCopiedPrompt(false);
-            }}
-          />
-          <Label htmlFor={`virtual-key-${agent}`}>{t("mcpServers.agentSetup.useKey")}</Label>
-        </div>
-        <p className="text-sm text-muted-foreground">
-          {useVirtualKey ? (
-            <>
-              {t("mcpServers.agentSetup.keyInstructions")}{" "}
-              <a href={uiHref("api-keys/")} className="underline">
-                {t("shell.nav.items.virtualKeys")}
-              </a>
-            </>
-          ) : (
-            t("mcpServers.agentSetup.browserAuth")
-          )}
-        </p>
-        <p className="text-sm text-muted-foreground">{t("mcpServers.agentSetup.verify")}</p>
-      </section>
-    </div>
-  );
-
   const liteLLMProxyTab = (
     <div className="flex w-full flex-col gap-6">
       <div className="bg-linear-to-r from-success/15 to-success/5 p-6 rounded-lg border border-success/15">
@@ -363,8 +252,7 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
             </div>
             <CodeBlock
               title={t("mcpServers.connect.codeBlocks.environmentVariable")}
-              code='export LITELLM_API_KEY="sk-..."'
-              copyKey="litellm-env"
+              code={'export LITELLM_MCP_KEY="<LITELLM_VIRTUAL_KEY>"'}
             />
           </div>
         </FeatureCard>
@@ -374,24 +262,21 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
           titleKey="mcpServers.connect.serverInfoCard.title"
           description={t("mcpServers.connect.serverInfoCard.description")}
         >
-          <CodeBlock
-            title={t("mcpServers.connect.codeBlocks.serverUrl")}
-            code={`${endpoint}`}
-            copyKey="litellm-server-url"
-          />
+          <CodeBlock title={t("mcpServers.connect.codeBlocks.serverUrl")} code={`${endpoint}`} />
         </FeatureCard>
 
         <FeatureCard
           icon={<Code className="text-success" size={16} />}
           titleKey="mcpServers.connect.implementationExampleCard.title"
           description={t("mcpServers.connect.litellmTab.exampleDescription")}
-          serverName={currentServer}
+          serverName="Zapier_MCP"
           accessGroups={["dev-group"]}
         >
-          <CodeBlock
-            code={`curl --location '${gatewayBaseUrl}/v1/responses' \\
+          {(serverHeader) => (
+            <CodeBlock
+              code={`curl --location '${gatewayBaseUrl}/v1/responses' \\
 --header 'Content-Type: application/json' \\
---header "Authorization: Bearer $LITELLM_VIRTUAL_KEY" \\
+--header "Authorization: Bearer $LITELLM_MCP_KEY" \\
 --data '{
     "model": "gpt-4",
     "tools": [
@@ -401,17 +286,16 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
             "server_url": "${toolset ? endpoint : "litellm_proxy"}",
             "require_approval": "never",
             "headers": {
-                "x-litellm-api-key": "Bearer YOUR_LITELLM_VIRTUAL_KEY",
-                "x-mcp-servers": "Zapier_MCP,dev-group"
+                "x-litellm-api-key": "Bearer '"$LITELLM_MCP_KEY"'"${serverHeader}
             }
         }
     ],
     "input": "Run available tools",
     "tool_choice": "required"
 }'`}
-            copyKey="litellm-curl"
-            className="text-xs"
-          />
+              className="text-xs"
+            />
+          )}
         </FeatureCard>
       </div>
     </div>
@@ -454,8 +338,7 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
             </div>
             <CodeBlock
               title={t("mcpServers.connect.codeBlocks.environmentVariable")}
-              code='export OPENAI_API_KEY="sk-..."'
-              copyKey="openai-env"
+              code={'export OPENAI_API_KEY="<OPENAI_API_KEY>"\nexport LITELLM_MCP_KEY="<LITELLM_VIRTUAL_KEY>"'}
             />
           </div>
         </FeatureCard>
@@ -465,11 +348,7 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
           titleKey="mcpServers.connect.serverInfoCard.title"
           description={t("mcpServers.connect.serverInfoCard.description")}
         >
-          <CodeBlock
-            title={t("mcpServers.connect.codeBlocks.serverUrl")}
-            code={`${endpoint}`}
-            copyKey="openai-server-url"
-          />
+          <CodeBlock title={t("mcpServers.connect.codeBlocks.serverUrl")} code={`${endpoint}`} />
         </FeatureCard>
 
         <FeatureCard
@@ -479,8 +358,9 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
           serverName={codeSamples.mcpServers.exampleServerName}
           accessGroups={["dev-group"]}
         >
-          <CodeBlock
-            code={`curl --location 'https://api.openai.com/v1/responses' \\
+          {(serverHeader) => (
+            <CodeBlock
+              code={`curl --location 'https://api.openai.com/v1/responses' \\
 --header 'Content-Type: application/json' \\
 --header "Authorization: Bearer $OPENAI_API_KEY" \\
 --data '{
@@ -492,17 +372,16 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
             "server_url": "${endpoint}",
             "require_approval": "never",
             "headers": {
-                "x-litellm-api-key": "Bearer YOUR_LITELLM_API_KEY",
-                "x-mcp-servers": "Zapier_MCP,dev-group"
+                "x-litellm-api-key": "Bearer '"$LITELLM_MCP_KEY"'"${serverHeader}
             }
         }
     ],
     "input": "Run available tools",
     "tool_choice": "required"
 }'`}
-            copyKey="openai-curl"
-            className="text-xs"
-          />
+              className="text-xs"
+            />
+          )}
         </FeatureCard>
       </div>
     </div>
@@ -552,21 +431,21 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
                 serverName={codeSamples.mcpServers.exampleServerName}
                 accessGroups={["dev-group"]}
               >
-                <CodeBlock
-                  code={`{
+                {(serverHeader) => (
+                  <CodeBlock
+                    code={`{
     "mcpServers": {
       "Zapier_MCP": {
         "url": "${endpoint}",
         "headers": {
-          "x-litellm-api-key": "Bearer YOUR_LITELLM_API_KEY",
-          "x-mcp-servers": "Zapier_MCP,dev-group"
+          "x-litellm-api-key": "Bearer \${env:LITELLM_MCP_KEY}"${serverHeader}
         }
       }
     }
   }`}
-                  copyKey="cursor-config"
-                  className="text-xs"
-                />
+                    className="text-xs"
+                  />
+                )}
               </FeatureCard>
             </StepCard>
           </div>
@@ -575,139 +454,129 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
     </div>
   );
 
-  const streamableHTTPTab = (
-    <div className="flex w-full flex-col gap-6">
-      <div className="bg-linear-to-r from-success/15 to-success/5 p-6 rounded-lg border border-success/15">
-        <div className="flex items-center gap-3 mb-3">
-          <Globe className="text-success" size={24} />
-          <h4 className="mb-0 text-base font-semibold text-success">{t("mcpServers.connect.httpTab.title")}</h4>
-        </div>
-        <span className="text-success">{t("mcpServers.connect.httpTab.description")}</span>
-      </div>
-
-      <FeatureCard
-        icon={<Globe className="text-success" size={16} />}
-        titleKey="mcpServers.connect.httpTab.connectionCard.title"
-        description={t("mcpServers.connect.httpTab.connectionCard.description")}
-      >
-        <div className="flex w-full flex-col gap-4">
-          <div>
-            <span>{t("mcpServers.connect.httpTab.connectionCard.instructions")}</span>
-          </div>
-          <CodeBlock
-            title={t("mcpServers.connect.codeBlocks.serverUrl")}
-            code={`${endpoint}`}
-            copyKey="http-server-url"
-          />
-          <CodeBlock
-            title={t("mcpServers.connect.codeBlocks.headersConfiguration")}
-            code={JSON.stringify(
-              {
-                "x-litellm-api-key": "Bearer YOUR_LITELLM_API_KEY",
-              },
-              null,
-              2,
-            )}
-            copyKey="http-headers"
-          />
-          <div className="mt-4">
-            <Button
-              variant="link"
-              className="p-0 h-auto text-info hover:text-info/80"
-              nativeButton={false}
-              render={
-                <a
-                  href="https://modelcontextprotocol.io/docs/concepts/transports"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                />
-              }
-            >
-              <ExternalLinkIcon size={14} />
-              {t("mcpServers.connect.httpTab.learnMore")}
-            </Button>
-          </div>
-        </div>
-      </FeatureCard>
-    </div>
-  );
-
   return (
     <div className="flex w-full flex-col gap-4">
       <div>
         <h2 className="text-lg font-semibold">{t("mcpServers.connect.title")}</h2>
-        <p className="text-sm text-muted-foreground">{t("mcpServers.agentSetup.endpoint")}</p>
       </div>
-      <div className="max-w-3xl">
-        <Label className="mb-1" htmlFor="mcp-connect-endpoint">
-          {t("mcpServers.agentSetup.scope")}
-        </Label>
-        <Select
-          items={[
-            { value: "", label: t("mcpServers.agentSetup.allAvailable") },
-            ...toolsets.map((s) => ({ value: s.toolset_name, label: s.toolset_name })),
-          ]}
-          value={toolset ?? ""}
-          onValueChange={(value) => void setToolset(value || null)}
-        >
-          <SelectTrigger id="mcp-connect-endpoint">
-            <SelectValue>{toolset || t("mcpServers.agentSetup.allAvailable")}</SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="">{t("mcpServers.agentSetup.allAvailable")}</SelectItem>
-            {toolsets.map((s) => (
-              <SelectItem key={s.toolset_name} value={s.toolset_name}>
-                {s.toolset_name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-      <div className="max-w-3xl">
-        <CodeBlock code={endpoint} copyKey="endpoint" />
-      </div>
-      <div className="flex flex-wrap gap-2 border-b pb-2" role="group" aria-label={t("mcpServers.connect.title")}>
-        {GROUPS.map((key) => (
-          <Button
-            key={key}
-            size="sm"
-            variant={group === key ? "secondary" : "ghost"}
-            aria-pressed={key === group}
-            onClick={() => changeClient(GROUP_DEFAULTS[key])}
-          >
-            {t(`mcpServers.agentSetup.${key}`)}
-          </Button>
-        ))}
-      </div>
-      <Tabs value={connectClient} onValueChange={changeClient} className="gap-4">
-        <TabsList className="h-auto max-w-full flex-wrap justify-start gap-1">
-          {group === "agents" &&
-            AGENT_IDS.map((id) => (
-              <TabsTrigger key={id} value={id}>
-                {AGENTS[id]}
-              </TabsTrigger>
-            ))}
-          {group === "api" && (
-            <>
-              <TabsTrigger value="litellm">{productNames.liteLLMProxy}</TabsTrigger>
-              <TabsTrigger value="openai">{productNames.openAIApi}</TabsTrigger>
-            </>
-          )}
-          {group === "manual" && <TabsTrigger value="http">{productNames.streamableHttp}</TabsTrigger>}
+      <Tabs value={apiClient ? connectClient : "http"} onValueChange={changeClient} className="gap-4">
+        <TabsList className="h-auto max-w-full flex-wrap justify-start">
+          <TabsTrigger value="http">{productNames.streamableHttp}</TabsTrigger>
+          <TabsTrigger value="litellm">{productNames.liteLLMProxy}</TabsTrigger>
+          <TabsTrigger value="openai">{productNames.openAIApi}</TabsTrigger>
         </TabsList>
-        {AGENT_IDS.map((id) => (
-          <TabsContent key={id} value={id} keepMounted>
-            {agentGuide(id)}
-            {id === "cursor" && (
-              <details className="mt-4">
-                <summary className="cursor-pointer text-sm font-medium">{t("mcpServers.agentSetup.advanced")}</summary>
-                {cursorTab}
-              </details>
-            )}
-          </TabsContent>
-        ))}
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          {!apiClient && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Label htmlFor="mcp-connect-client">{t("mcpServers.agentSetup.clientLabel")}</Label>
+              <Select
+                value={httpClient}
+                onValueChange={(value) => value && changeClient(value)}
+                items={[
+                  { value: "http", label: t("mcpServers.agentSetup.anyClient") },
+                  ...AGENT_IDS.map((id) => ({ value: id, label: AGENTS[id] })),
+                ]}
+              >
+                <SelectTrigger id="mcp-connect-client">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="http">{t("mcpServers.agentSetup.anyClient")}</SelectItem>
+                  {AGENT_IDS.map((id) => (
+                    <SelectItem key={id} value={id}>
+                      {AGENTS[id]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+          {(toolsets.length > 0 || toolset) && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Label className="text-muted-foreground" htmlFor="mcp-connect-endpoint">
+                {t("mcpServers.agentSetup.scope")}
+              </Label>
+              <Select
+                items={[
+                  { value: "", label: t("mcpServers.agentSetup.allAvailable") },
+                  ...toolsets.map((s) => ({ value: s.toolset_name, label: s.toolset_name })),
+                ]}
+                value={toolset ?? ""}
+                onValueChange={(value) => void setToolset(value || null)}
+              >
+                <SelectTrigger id="mcp-connect-endpoint">
+                  <SelectValue>{toolset || t("mcpServers.agentSetup.allAvailable")}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="">{t("mcpServers.agentSetup.allAvailable")}</SelectItem>
+                  {toolsets.map((s) => (
+                    <SelectItem key={s.toolset_name} value={s.toolset_name}>
+                      {s.toolset_name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+        </div>
         <TabsContent value="http" keepMounted>
-          {streamableHTTPTab}
+          <div className="max-w-3xl space-y-4">
+            {httpClient === "http" ? (
+              <>
+                <CodeBlock title={t("mcpServers.connect.codeBlocks.serverUrl")} code={endpoint} />
+                <CodeBlock
+                  title={t("mcpServers.agentSetup.authHeader")}
+                  code="Authorization: Bearer <LITELLM_VIRTUAL_KEY>"
+                />
+              </>
+            ) : (
+              <>
+                <p>{t(`mcpServers.agentSetup.${httpClient}`)}</p>
+                <CodeBlock code={agentConfiguration(httpClient, endpoint)} />
+              </>
+            )}
+            <p className="text-sm text-muted-foreground">
+              <Trans
+                i18nKey={httpClient === "http" ? "mcpServers.agentSetup.httpKey" : "mcpServers.agentSetup.clientKey"}
+                components={{
+                  keys: <a href={uiHref("api-keys/")} className="text-foreground underline underline-offset-2" />,
+                  code: <code />,
+                }}
+              />
+            </p>
+            <div className="space-y-2">
+              <Button variant="outline" size="sm" onClick={() => void copyPrompt(httpClient)}>
+                {copiedPrompt ? <CheckIcon /> : <CopyIcon />}
+                {t(copiedPrompt ? "mcpServers.agentSetup.copied" : "mcpServers.agentSetup.copy")}
+              </Button>
+              <details ref={promptDetails}>
+                <summary className="w-fit cursor-pointer text-sm text-muted-foreground">
+                  {t("mcpServers.agentSetup.viewPrompt")}
+                </summary>
+                <Textarea
+                  ref={promptField}
+                  aria-label={t("mcpServers.agentSetup.viewPrompt")}
+                  readOnly
+                  className="mt-2 h-36 resize-y field-sizing-fixed"
+                  value={typeof window !== "undefined" ? promptFor(httpClient) : ""}
+                />
+              </details>
+            </div>
+          </div>
+          {httpClient === "cursor" && (
+            <details className="mt-4 max-w-3xl">
+              <summary className="cursor-pointer text-sm font-medium">{t("mcpServers.agentSetup.advanced")}</summary>
+              {cursorTab}
+            </details>
+          )}
+          <a
+            href="https://modelcontextprotocol.io/docs/concepts/transports"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="mt-3 inline-block text-xs text-muted-foreground underline"
+          >
+            {t("mcpServers.connect.httpTab.learnMore")}
+          </a>
         </TabsContent>
         <TabsContent value="litellm" keepMounted>
           {liteLLMProxyTab}

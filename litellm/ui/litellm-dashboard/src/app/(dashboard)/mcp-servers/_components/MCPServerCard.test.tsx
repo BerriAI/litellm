@@ -1,17 +1,10 @@
 import React from "react";
-import { fireEvent, render as renderComponent, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import MCPServerCard from "./MCPServerCard";
 import type { MCPServer } from "@/components/mcp_tools/types";
 import { setServerRootPath } from "@/lib/serverRootPath";
-
-const render = (row: React.ReactElement) =>
-  renderComponent(
-    <table>
-      <tbody>{row}</tbody>
-    </table>,
-  );
 
 const baseServer: MCPServer = {
   server_id: "srv-1",

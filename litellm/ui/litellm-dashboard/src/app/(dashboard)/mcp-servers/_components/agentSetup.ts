@@ -5,34 +5,30 @@ export const AGENTS = {
   cursor: "Cursor",
 } as const;
 
-export type AgentClient = keyof typeof AGENTS;
+export type AgentClient = keyof typeof AGENTS | "http";
 
-export function agentConfiguration(client: AgentClient, endpoint: string, virtualKey = false) {
+export function agentConfiguration(client: AgentClient, endpoint: string) {
   const quotedUrl = "'" + endpoint.replaceAll("'", "%27") + "'";
   switch (client) {
     case "codex":
-      return "codex mcp add litellm --url " + quotedUrl + (virtualKey ? " --bearer-token-env-var LITELLM_MCP_KEY" : "");
+      return "codex mcp add litellm --url " + quotedUrl + " --bearer-token-env-var LITELLM_MCP_KEY";
     case "desktop":
-      return (
-        "[mcp_servers.litellm]\nurl = " +
-        JSON.stringify(endpoint) +
-        (virtualKey ? '\nbearer_token_env_var = "LITELLM_MCP_KEY"' : "")
-      );
+      return "[mcp_servers.litellm]\nurl = " + JSON.stringify(endpoint) + '\nbearer_token_env_var = "LITELLM_MCP_KEY"';
+    case "http":
+      return endpoint;
     case "claude":
-      return virtualKey
-        ? JSON.stringify(
-            { type: "http", url: endpoint, headers: { Authorization: "Bearer ${LITELLM_MCP_KEY}" } },
-            null,
-            2,
-          )
-        : "claude mcp add --scope local --transport http litellm " + quotedUrl;
+      return (
+        "claude mcp add --scope local --transport http litellm " +
+        quotedUrl +
+        " --header 'Authorization: Bearer ${LITELLM_MCP_KEY}'"
+      );
     case "cursor":
       return JSON.stringify(
         {
           mcpServers: {
             litellm: {
               url: endpoint,
-              ...(virtualKey && { headers: { Authorization: "Bearer ${env:LITELLM_MCP_KEY}" } }),
+              headers: { Authorization: "Bearer ${env:LITELLM_MCP_KEY}" },
             },
           },
         },
@@ -46,22 +42,18 @@ export function buildAgentSetupPrompt(
   client: AgentClient,
   endpoint: string,
   { connections, catalog }: { connections: string; catalog: string },
-  virtualKey = false,
 ) {
   const instructions = {
+    http: "Set up the MCP client I’m using with this Streamable HTTP endpoint.",
     codex: "Register the server with my Codex CLI.",
     desktop: "Merge this entry into my Codex desktop config.",
-    claude: virtualKey
-      ? "Merge this entry under mcpServers.litellm in my project’s .mcp.json."
-      : "Run this in my Claude Code project.",
+    claude: "Run this in my Claude Code project.",
     cursor: "Merge this entry into my project’s .cursor/mcp.json.",
   };
   return [
-    "Connect " + AGENTS[client] + " to my LiteLLM MCP gateway. " + instructions[client] + " Keep my other MCP servers.",
-    agentConfiguration(client, endpoint, virtualKey),
-    virtualKey
-      ? "Guide me through setting LITELLM_MCP_KEY securely with my scoped LiteLLM virtual key. Keep the key out of chat and config files."
-      : "Walk me through browser sign-in to LiteLLM.",
+    instructions[client] + " Connect it to my LiteLLM MCP gateway and keep my existing servers.",
+    agentConfiguration(client, endpoint),
+    "Use my LiteLLM virtual key from LITELLM_MCP_KEY for bearer authentication. If it’s missing, help me set it locally without sharing its value.",
     "Help me reload the client, list my tools and try one read-only call. If a provider needs my sign-in, send me to " +
       connections +
       ".",

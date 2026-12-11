@@ -2,7 +2,6 @@ import { displayTimestamp } from "@/i18n/displayDate";
 import { type FC, type KeyboardEvent, type MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, CircleAlert, Ellipsis, Trash2, Zap } from "lucide-react";
-import { TableRow, TableCell } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -60,8 +59,9 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
-  const alias = server.alias || server.server_name || "";
   const name = serverTitle(server);
+  const alias = server.alias || server.server_name;
+  const showAlias = alias && alias.toLowerCase() !== name.toLowerCase();
   const transport = server.transport || "http";
   const displayTransport = server.spec_path && transport !== "stdio" ? "openapi" : transport;
   const authType = server.auth_type || "none";
@@ -81,12 +81,13 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
   const missing = missingUserFields ?? [];
   const needsAttention = missing.length > 0;
 
+  const cardClass = needsAttention
+    ? "border-2 border-destructive/40 bg-destructive/5 hover:border-destructive/60 hover:shadow-md"
+    : "border border-border bg-card hover:shadow-md";
+
   const url = server.url || "";
   const { maskedUrl } = url ? getMaskedAndFullUrl(url) : { maskedUrl: "" };
 
-  // Transport-adapted identifier shown under the title. Every transport has
-  // something useful here, which keeps the tag row vertically aligned across
-  // cards in the grid (stdio cards no longer "snap up" because they lack a URL).
   let subtitle = "";
   if (transport === "stdio") {
     const parts = [server.command, ...(server.args ?? [])].filter(
@@ -99,163 +100,50 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
     subtitle = maskedUrl;
   }
 
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onClick();
+    }
+  };
+
   const hasMenu = !!onRecheckHealth || !!onDelete;
+
+  // Card uses role="button" + nested <button> children (Set, BYOK Connect, the
+  // recheck-health Badge), so a real <button> wrapper would produce invalid
+  // nested-interactive HTML. The role + tabIndex + Enter/Space handler keeps
+  // the whole card clickable and keyboard-accessible.
   return (
     <TooltipProvider>
-      <TableRow className={cn("cursor-pointer", needsAttention && "bg-destructive/5")} onClick={onClick}>
-        <TableCell className="min-w-56 max-w-md whitespace-normal">
-          <div className="flex items-start gap-3">
-            <MCPServerIcon server={server} className="size-7 shrink-0 object-contain text-muted-foreground" />
-            <div className="min-w-0 flex-1">
-              <Button
-                variant="link"
-                className="h-auto max-w-full justify-start whitespace-normal text-left break-words p-0 font-semibold text-foreground"
-                title={name}
-                onClick={(e) => {
-                  stop(e);
-                  onClick();
-                }}
-              >
-                {name}
-              </Button>
-              {subtitle && (
-                <p className="mt-1 whitespace-normal font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                  {subtitle}
-                </p>
-              )}
-              <p className="text-xs text-muted-foreground">
-                <MCPServerDescription server={server} />
-              </p>
-              <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
-                {alias && alias.toLowerCase() !== name.toLowerCase() && <span className="truncate">{alias}</span>}
-                {alias && alias.toLowerCase() !== name.toLowerCase() && <span>·</span>}
-                <Tooltip>
-                  <TooltipTrigger
-                    render={<span className="font-mono text-primary">{server.server_id.slice(0, 7)}</span>}
-                  />
-                  <TooltipContent>{server.server_id}</TooltipContent>
-                </Tooltip>
-              </div>
+      <div
+        role="button"
+        aria-label={name}
+        tabIndex={0}
+        onClick={onClick}
+        onKeyDown={handleKeyDown}
+        className={cn(
+          "group relative flex h-full cursor-pointer flex-col gap-3 rounded-lg p-4 transition-all duration-150 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
+          cardClass,
+        )}
+      >
+        <div className="flex items-start gap-3">
+          <MCPServerIcon server={server} className="size-9 shrink-0 rounded-sm object-contain text-muted-foreground" />
+          <div className="min-w-0 flex-1">
+            <div className="block w-full truncate text-left font-semibold" title={name}>
+              {name}
+            </div>
+            <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
+              {showAlias && <span className="truncate">{alias}</span>}
+              {showAlias && <span>·</span>}
+              <Tooltip>
+                <TooltipTrigger
+                  render={<span className="font-mono text-primary">{server.server_id.slice(0, 7)}</span>}
+                />
+                <TooltipContent>{server.server_id}</TooltipContent>
+              </Tooltip>
             </div>
           </div>
-        </TableCell>
-        <TableCell className="max-w-48 whitespace-normal">
-          {server.teams?.length ? server.teams.map((team) => team.team_alias || team.team_id).join(", ") : "—"}
-          <div className="flex flex-wrap gap-1">
-            {accessGroups.slice(0, 2).map((g) => (
-              <Tooltip key={g}>
-                <TooltipTrigger
-                  render={
-                    <Badge variant="outline" className="max-w-[120px] truncate">
-                      {g}
-                    </Badge>
-                  }
-                />
-                <TooltipContent>{g}</TooltipContent>
-              </Tooltip>
-            ))}
-            {accessGroups.length > 2 && (
-              <Tooltip>
-                <TooltipTrigger render={<Badge variant="outline">+{accessGroups.length - 2}</Badge>} />
-                <TooltipContent>{accessGroups.slice(2).join(", ")}</TooltipContent>
-              </Tooltip>
-            )}
-          </div>
-        </TableCell>
-        <TableCell className="max-w-56 whitespace-normal">
-          <div className="flex flex-wrap items-center gap-1">
-            {authType}
-            {oauthFlowUnset && (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Badge variant="outline">
-                      <CircleAlert />
-                      {t("mcpServers.serverCard.oauthFlowUnset.badge")}
-                    </Badge>
-                  }
-                />
-                <TooltipContent>{t("mcpServers.serverCard.oauthFlowUnset.tooltip")}</TooltipContent>
-              </Tooltip>
-            )}
-          </div>
-          {(server.is_byok || hasUserFields || needsAttention) && (
-            <div className="mt-auto flex flex-col gap-2">
-              {server.is_byok && <ByokRow connected={!!server.has_user_credential} onConnect={onByokConnect} />}
-              {hasUserFields && !needsAttention && <UserFieldsRow onUpdate={onOpenFillFields} />}
-              {needsAttention && (
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <span className="inline-flex items-center gap-1 font-semibold text-destructive">
-                          <CircleAlert className="size-3.5" />
-                          {t("mcpServers.serverCard.missingFields.summary", { count: missing.length })}
-                        </span>
-                      }
-                    />
-                    <TooltipContent>
-                      <div className="mb-1 font-semibold">{t("mcpServers.serverCard.missingFields.tooltipTitle")}</div>
-                      <ul className="ml-3">
-                        {missing.map((m) => (
-                          <li key={m}>• {m}</li>
-                        ))}
-                      </ul>
-                    </TooltipContent>
-                  </Tooltip>
-                  {onOpenFillFields && (
-                    <Button
-                      variant="destructive"
-                      size="sm"
-                      onClick={(e) => {
-                        stop(e);
-                        onOpenFillFields();
-                      }}
-                    >
-                      {t("mcpServers.serverCard.missingFields.set")}
-                    </Button>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-        </TableCell>
-        <TableCell>
-          {server.allowed_tools?.length || server.mcp_info?.tool_allowlist_enforced
-            ? server.allowed_tools?.length ?? 0
-            : t("mcpServers.toolConfiguration.allTools")}
-        </TableCell>
-        <TableCell>
-          <HealthChip
-            status={status}
-            isLoadingHealth={isLoadingHealth}
-            isRechecking={isRechecking}
-            onRecheck={onRecheckHealth}
-            lastCheck={server.last_health_check}
-            error={server.health_check_error}
-            dotClass={healthTone.dot}
-          />
-
-          <div className="mt-1 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-            <span>{displayTransport.toUpperCase()}</span>
-            <span aria-hidden>·</span>
-            <span title={networkAccess.description}>{networkAccess.label}</span>
-            {transport === "stdio" && !stdioEnabled && (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Badge variant="outline">
-                      <CircleAlert />
-                      {t("mcpServers.serverCard.stdioDisabled")}
-                    </Badge>
-                  }
-                />
-                <TooltipContent>{t(STDIO_DISABLED_MESSAGE_KEY)}</TooltipContent>
-              </Tooltip>
-            )}
-          </div>
-        </TableCell>
-        <TableCell className="w-10 text-right">
           {hasMenu && (
             <DropdownMenu>
               <DropdownMenuTrigger
@@ -300,8 +188,125 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
               </DropdownMenuContent>
             </DropdownMenu>
           )}
-        </TableCell>
-      </TableRow>
+        </div>
+
+        <div className="space-y-1">
+          <p className="line-clamp-2 text-sm text-muted-foreground empty:hidden">
+            <MCPServerDescription server={server} />
+          </p>
+          {subtitle && <p className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{subtitle}</p>}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <HealthChip
+            status={status}
+            isLoadingHealth={isLoadingHealth}
+            isRechecking={isRechecking}
+            onRecheck={onRecheckHealth}
+            lastCheck={server.last_health_check}
+            error={server.health_check_error}
+            dotClass={healthTone.dot}
+          />
+          <Badge variant="outline">{displayTransport.toUpperCase()}</Badge>
+          <Badge variant="outline">{authType}</Badge>
+          {transport === "stdio" && !stdioEnabled && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Badge variant="outline">
+                    <CircleAlert />
+                    {t("mcpServers.serverCard.stdioDisabled")}
+                  </Badge>
+                }
+              />
+              <TooltipContent>{t(STDIO_DISABLED_MESSAGE_KEY)}</TooltipContent>
+            </Tooltip>
+          )}
+          {oauthFlowUnset && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Badge variant="outline">
+                    <CircleAlert />
+                    {t("mcpServers.serverCard.oauthFlowUnset.badge")}
+                  </Badge>
+                }
+              />
+              <TooltipContent>{t("mcpServers.serverCard.oauthFlowUnset.tooltip")}</TooltipContent>
+            </Tooltip>
+          )}
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Badge variant="outline">
+                  <span className={cn("h-1.5 w-1.5 rounded-full", networkAccess.dotClassName)} />
+                  {networkAccess.label}
+                </Badge>
+              }
+            />
+            <TooltipContent>{networkAccess.description}</TooltipContent>
+          </Tooltip>
+          {accessGroups.slice(0, 2).map((g) => (
+            <Tooltip key={g}>
+              <TooltipTrigger
+                render={
+                  <Badge variant="outline" className="max-w-[120px] truncate">
+                    {g}
+                  </Badge>
+                }
+              />
+              <TooltipContent>{g}</TooltipContent>
+            </Tooltip>
+          ))}
+          {accessGroups.length > 2 && (
+            <Tooltip>
+              <TooltipTrigger render={<Badge variant="outline">+{accessGroups.length - 2}</Badge>} />
+              <TooltipContent>{accessGroups.slice(2).join(", ")}</TooltipContent>
+            </Tooltip>
+          )}
+        </div>
+
+        {(server.is_byok || hasUserFields || needsAttention) && (
+          <div className="mt-auto flex flex-col gap-2">
+            {server.is_byok && <ByokRow connected={!!server.has_user_credential} onConnect={onByokConnect} />}
+            {hasUserFields && !needsAttention && <UserFieldsRow onUpdate={onOpenFillFields} />}
+            {needsAttention && (
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <span className="inline-flex items-center gap-1 font-semibold text-destructive">
+                        <CircleAlert className="size-3.5" />
+                        {t("mcpServers.serverCard.missingFields.summary", { count: missing.length })}
+                      </span>
+                    }
+                  />
+                  <TooltipContent>
+                    <div className="mb-1 font-semibold">{t("mcpServers.serverCard.missingFields.tooltipTitle")}</div>
+                    <ul className="ml-3">
+                      {missing.map((m) => (
+                        <li key={m}>• {m}</li>
+                      ))}
+                    </ul>
+                  </TooltipContent>
+                </Tooltip>
+                {onOpenFillFields && (
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    onClick={(e) => {
+                      stop(e);
+                      onOpenFillFields();
+                    }}
+                  >
+                    {t("mcpServers.serverCard.missingFields.set")}
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </TooltipProvider>
   );
 };

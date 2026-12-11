@@ -14684,7 +14684,7 @@
         "apiKeyCard": {
           "title": "API 密钥设置",
           "description": "配置用于认证的 OpenAI API 密钥",
-          "instructions": "从 <docs>OpenAI 平台 <icon/></docs> 获取您的 API 密钥"
+          "instructions": "使用 <docs>OpenAI 平台 <icon/></docs>的密钥访问 Responses API，并使用 LiteLLM 虚拟密钥访问 MCP 网关。"
         },
         "exampleDescription": "使用 Responses API 的完整 cURL 示例"
       },
@@ -15069,13 +15069,7 @@
     },
     "inventory": {
       "artifacts": "发布和管理 HTML 工件。",
-      "lens": "读取 Lens 跟踪和分析。",
-      "server": "MCP 服务器",
-      "team": "团队",
-      "authentication": "身份验证",
-      "tools": "允许的工具",
-      "health": "健康状态",
-      "actions": "操作"
+      "lens": "读取 Lens 跟踪和分析。"
     },
     "directory": {
       "presets": "预设",
@@ -15090,16 +15084,12 @@
       "more": "加载更多"
     },
     "agentSetup": {
-      "setup": "设置 {{client}}",
       "copied": "已复制",
       "copy": "复制设置提示词",
-      "paste": "将此提示词复制到 {{client}}，让它完成配置并验证工具调用。",
-      "endpoint": "将客户端连接到此 Streamable HTTP 端点。",
       "codex": "运行此命令，启动新的 Codex 会话并打开 /mcp。",
       "desktop": "在 Codex 设置中打开 MCP 服务器，添加名为 litellm 的 Streamable HTTP 服务器，或将此条目添加到 Codex 配置并重启。",
       "claude": "在项目中运行此命令，然后在 Claude Code 中打开 /mcp。",
       "cursor": "将此条目合并到 .cursor/mcp.json，然后在 Cursor Settings → Tools & MCP 中启用 litellm。",
-      "verify": "重新连接，列出工具并运行一个只读工具。",
       "advanced": "Cursor 配置与请求头选项",
       "myTitle": "我的连接",
       "mySubtitle": "你可以通过网关访问这些 MCP 服务器。使用个人账号的服务需要登录。",
@@ -15113,24 +15103,22 @@
       "personalIdentity": "每位有访问权限的用户使用自己的账号登录。",
       "sharedIdentity": "所有有访问权限的用户均使用 OAuth 应用的服务身份。",
       "viewPrompt": "查看设置提示词",
-      "scope": "MCP 端点",
+      "scope": "工具集",
       "allAvailable": "所有可用服务器",
-      "agents": "MCP 客户端",
-      "api": "API 集成",
-      "manual": "手动设置",
       "disconnectTitle": "断开你的 {{name}} 账号？",
       "disconnectDescription": "要通过 LiteLLM 使用 {{name}}，你需要重新登录。",
       "signInTo": "登录 {{name}}",
       "retryStatus": "重试登录检查",
       "gatewayAccess": "可通过网关访问",
       "setCredentials": "设置凭据",
-      "withPrompt": "使用提示词设置",
-      "browserAuth": "如果网关已开启 MCP 客户端登录，请在客户端完成浏览器登录。",
+      "anyClient": "任意 MCP 客户端",
+      "clientLabel": "MCP 客户端",
+      "httpKey": "使用可访问这些工具的<keys>虚拟密钥</keys>。",
       "emptyPersonal": "你的账号暂无可用的 MCP 服务器。",
       "disconnectFailed": "无法断开账号连接",
-      "useKey": "使用 LiteLLM 虚拟密钥",
-      "keyInstructions": "在客户端环境中设置 LITELLM_MCP_KEY。使用有权访问所选服务器或工具集的虚拟密钥。",
-      "claudeKey": "在 .mcp.json 中将此条目添加到 mcpServers.litellm 下，然后重启 Claude Code。"
+      "authHeader": "Authorization 请求头",
+      "clientKey": "在客户端环境中，将 <code>LITELLM_MCP_KEY</code> 设为可访问这些工具的 <keys>LiteLLM 虚拟密钥</keys>。",
+      "copySnippet": "复制代码片段"
     }
   },
   "mcpTools": {

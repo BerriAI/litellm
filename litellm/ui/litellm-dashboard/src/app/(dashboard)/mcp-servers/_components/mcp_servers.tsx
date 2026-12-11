@@ -34,9 +34,9 @@ import { MCPToolsetsTab } from "./MCPToolsetsTab";
 import CreateMCPServer from "./CreateMCPServer";
 import ImportMCPServers from "./ImportMCPServers";
 import MCPConnect from "./mcp_connect";
-import { Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
 import MCPServerCard from "./MCPServerCard";
+import { serverTitle } from "@/components/mcp_tools/MCPServerIdentity";
 import { useMcpStdioEnabled } from "./StdioAvailability";
 import { MCPServerView } from "./mcp_server_view";
 import type {
@@ -70,8 +70,8 @@ const HEALTH_RANK: Record<string, number> = {
 };
 
 const compareByName = (a: MCPServer, b: MCPServer): number => {
-  const nameA = (a.server_name || a.alias || a.server_id).toLowerCase();
-  const nameB = (b.server_name || b.alias || b.server_id).toLowerCase();
+  const nameA = serverTitle(a).toLowerCase();
+  const nameB = serverTitle(b).toLowerCase();
   return nameA.localeCompare(nameB) || a.server_id.localeCompare(b.server_id);
 };
 
@@ -171,8 +171,6 @@ const ADMIN_SETTING_TABS = [
   { tab: "tool-search", label: "mcpServers.servers.tabs.toolSearch" },
   { tab: "network-settings", label: "mcpServers.servers.tabs.networkSettings" },
 ] as const;
-
-const INVENTORY_COLUMNS = ["server", "team", "authentication", "tools", "health", "actions"] as const;
 
 const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, isViewOnly = false }) => {
   const { t } = useTranslation();
@@ -333,13 +331,11 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
   const displayedServers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const matches = q
-      ? filteredServers.filter((s) => {
-          const name = (s.server_name || "").toLowerCase();
-          const alias = (s.alias || "").toLowerCase();
-          const url = (s.url || "").toLowerCase();
-          const id = s.server_id.toLowerCase();
-          return [name, alias, url, id].some((value) => value.includes(q));
-        })
+      ? filteredServers.filter((server) =>
+          [serverTitle(server), server.server_name, server.alias, server.url, server.server_id].some((value) =>
+            value?.toLowerCase().includes(q),
+          ),
+        )
       : filteredServers;
     return [...matches].sort((a, b) => compareServers(a, b, sortKey));
   }, [filteredServers, searchQuery, sortKey]);
@@ -630,40 +626,28 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                       </p>
                     </div>
                   ) : (
-                    <div className="overflow-hidden rounded-md border" data-testid="mcp-servers-grid">
-                      <Table>
-                        <TableHeader>
-                          <TableRow>
-                            {INVENTORY_COLUMNS.map((column) => (
-                              <TableHead key={column} className={column === "actions" ? "w-10" : undefined}>
-                                <span className={column === "actions" ? "sr-only" : undefined}>
-                                  {t(`mcpServers.inventory.${column}`)}
-                                </span>
-                              </TableHead>
-                            ))}
-                          </TableRow>
-                        </TableHeader>
-                        <TableBody>
-                          {displayedServers.map((server) => (
-                            <MCPServerCard
-                              key={server.server_id}
-                              server={server}
-                              missingUserFields={missingFieldsByServer[server.server_id]}
-                              hasUserFields={serversWithUserFields.has(server.server_id)}
-                              isLoadingHealth={isLoadingHealth}
-                              isRechecking={recheckingServerIds?.has(server.server_id)}
-                              onClick={() => openServer(server.server_id)}
-                              onRecheckHealth={
-                                recheckServerHealth ? () => recheckServerHealth(server.server_id) : undefined
-                              }
-                              onByokConnect={server.is_byok ? () => setByokModalServer(server) : undefined}
-                              onOpenFillFields={() => setEnvVarsModalServer(server)}
-                              onDelete={isAdmin ? () => handleDelete(server.server_id) : undefined}
-                              stdioEnabled={stdioEnabled}
-                            />
-                          ))}
-                        </TableBody>
-                      </Table>
+                    <div
+                      data-testid="mcp-servers-grid"
+                      className="grid auto-rows-fr grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
+                    >
+                      {displayedServers.map((server) => (
+                        <MCPServerCard
+                          key={server.server_id}
+                          server={server}
+                          missingUserFields={missingFieldsByServer[server.server_id]}
+                          hasUserFields={serversWithUserFields.has(server.server_id)}
+                          isLoadingHealth={isLoadingHealth}
+                          isRechecking={recheckingServerIds?.has(server.server_id)}
+                          onClick={() => openServer(server.server_id)}
+                          onRecheckHealth={
+                            recheckServerHealth ? () => recheckServerHealth(server.server_id) : undefined
+                          }
+                          onByokConnect={server.is_byok ? () => setByokModalServer(server) : undefined}
+                          onOpenFillFields={() => setEnvVarsModalServer(server)}
+                          onDelete={isAdmin ? () => handleDelete(server.server_id) : undefined}
+                          stdioEnabled={stdioEnabled}
+                        />
+                      ))}
                     </div>
                   )}
                 </div>

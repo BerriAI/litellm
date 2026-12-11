@@ -4,7 +4,7 @@ import { beforeEach, describe, it, expect, vi } from "vitest";
 import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
 import { getGatewayBaseUrl, getProxyBaseUrl, getProxyUISettings } from "@/components/networking";
 import MCPConnect from "./mcp_connect";
-import { act, renderWithProviders, screen, waitFor, within } from "@/../tests/test-utils";
+import { act, chooseSelectOption, renderWithProviders, screen, waitFor, within } from "@/../tests/test-utils";
 
 vi.mock("@/components/networking", () => ({
   getProxyBaseUrl: vi.fn().mockReturnValue("https://backend.example.com"),
@@ -21,11 +21,13 @@ const uiSettings = (docBaseUrl: string | null) => ({
 const activePanel = () => screen.getByRole("tabpanel");
 
 async function chooseClient(name: string) {
-  let group = "MCP clients";
-  if (["LiteLLM Proxy", "OpenAI API"].includes(name)) group = "API integrations";
-  if (name === "Streamable HTTP") group = "Manual setup";
-  if (!screen.queryByRole("tab", { name })) await userEvent.click(screen.getByRole("button", { name: group }));
-  await userEvent.click(screen.getByRole("tab", { name }));
+  if (name === "LiteLLM Proxy" || name === "OpenAI API") {
+    await userEvent.click(screen.getByRole("tab", { name }));
+    return;
+  }
+  await userEvent.click(screen.getByRole("tab", { name: "Streamable HTTP" }));
+  const client = screen.getByRole("combobox", { name: "MCP client" });
+  await chooseSelectOption(userEvent, client, name === "Streamable HTTP" ? "Any MCP client" : name);
 }
 
 const snippetLines = (pattern: RegExp) =>
@@ -45,7 +47,6 @@ describe("MCPConnect with LITELLM_UI_API_DOC_BASE_URL", () => {
     "shows %j instead of the backend and gateway URLs on every tab",
     async (docBaseUrl) => {
       vi.mocked(getProxyUISettings).mockResolvedValue(uiSettings(docBaseUrl));
-      const user = userEvent.setup();
       renderWithProviders(<MCPConnect accessToken={`token for ${docBaseUrl}`} />, {
         searchParams: "?connect_client=openai",
       });
@@ -72,7 +73,6 @@ describe("MCPConnect with LITELLM_UI_API_DOC_BASE_URL", () => {
 
   it("percent-encodes an apostrophe so it cannot close the quoted curl arguments", async () => {
     vi.mocked(getProxyUISettings).mockResolvedValue(uiSettings("https://docs.example.com/it's"));
-    const user = userEvent.setup();
     renderWithProviders(<MCPConnect accessToken="token for apostrophe" />, { searchParams: "?connect_client=openai" });
 
     await waitFor(() =>
@@ -89,7 +89,6 @@ describe("MCPConnect with LITELLM_UI_API_DOC_BASE_URL", () => {
     "keeps the HTTPS backend and gateway URLs when the setting is %j",
     async (docBaseUrl) => {
       vi.mocked(getProxyUISettings).mockResolvedValue(uiSettings(docBaseUrl));
-      const user = userEvent.setup();
       renderWithProviders(<MCPConnect accessToken={`token for ${docBaseUrl}`} />, {
         searchParams: "?connect_client=openai",
       });
@@ -109,7 +108,6 @@ describe("MCPConnect with LITELLM_UI_API_DOC_BASE_URL", () => {
     vi.mocked(getProxyBaseUrl).mockReturnValue("http://localhost:4000");
     vi.mocked(getGatewayBaseUrl).mockReturnValue("http://localhost:4000");
     vi.mocked(getProxyUISettings).mockResolvedValue(uiSettings("http://internal.example.com"));
-    const user = userEvent.setup();
     renderWithProviders(<MCPConnect accessToken="token for http" />, { searchParams: "?connect_client=openai" });
 
     await waitFor(() =>
@@ -134,9 +132,9 @@ describe("MCPConnect with LITELLM_UI_API_DOC_BASE_URL", () => {
     ["LiteLLM Proxy", "curl --location 'https://docs.example.com/v1/responses' \\"],
     ["Cursor", '"url": "https://docs.example.com/mcp",'],
   ])("keeps the %s server filter on when settings arrive late", async (tab, urlLine) => {
+    const user = userEvent.setup();
     const settings = Promise.withResolvers<ReturnType<typeof uiSettings>>();
     vi.mocked(getProxyUISettings).mockReturnValue(settings.promise);
-    const user = userEvent.setup();
     renderWithProviders(<MCPConnect accessToken={`late token for ${tab}`} />, {
       searchParams: "?connect_client=openai",
     });
@@ -153,24 +151,30 @@ describe("MCPConnect with LITELLM_UI_API_DOC_BASE_URL", () => {
 });
 
 describe("MCP client authentication", () => {
-  it("defaults to a scoped virtual key and updates the prompt when selecting browser sign-in", async () => {
+  it("shows the gateway endpoint and virtual-key header on arrival", () => {
     renderWithProviders(<MCPConnect accessToken={null} />);
-    const key = within(activePanel()).getByRole("switch", { name: "Use a LiteLLM virtual key" });
-    expect(key).toBeChecked();
-    expect(within(activePanel()).getByText(/^codex mcp add/)).toHaveTextContent(
-      "--bearer-token-env-var LITELLM_MCP_KEY",
-    );
-    expect(within(activePanel()).getByRole("link", { name: "Virtual Keys" })).toBeInTheDocument();
-    const prompt = within(activePanel()).getByRole("textbox");
-    expect((prompt as HTMLTextAreaElement).value).toContain("--bearer-token-env-var LITELLM_MCP_KEY");
-    await userEvent.click(key);
-    expect((prompt as HTMLTextAreaElement).value).toContain("browser sign-in");
+    expect(within(activePanel()).getByText("https://backend.example.com/mcp")).toBeVisible();
+    expect(within(activePanel()).getByText("Authorization: Bearer <LITELLM_VIRTUAL_KEY>")).toBeVisible();
+    expect(within(activePanel()).getByRole("link", { name: "Virtual Keys" })).toHaveAttribute("href", "/ui/api-keys/");
+  });
+
+  it.each([
+    ["Codex CLI", "codex mcp add", "--bearer-token-env-var LITELLM_MCP_KEY"],
+    ["Claude Code", "claude mcp add", "--header 'Authorization: Bearer ${LITELLM_MCP_KEY}'"],
+  ])("includes the selected toolset and key in the %s command and setup prompt", async (client, command, auth) => {
+    renderWithProviders(<MCPConnect accessToken={null} />, { searchParams: "?toolset=demo" });
+    await chooseClient(client);
+    const snippet = within(activePanel()).getByText(new RegExp(command), { selector: "pre" });
+    expect(snippet).toHaveTextContent("https://gateway.example.com/toolset/demo/mcp");
+    expect(snippet).toHaveTextContent(auth);
+    await userEvent.click(within(activePanel()).getByText("View setup prompt"));
+    const prompt = within(activePanel()).getByRole("textbox", { name: "View setup prompt" }) as HTMLTextAreaElement;
+    expect(prompt.value).toContain(snippet.textContent);
   });
 });
 
 describe("MCPConnect routing", () => {
   it("uses the gateway for Responses and the backend for MCP server URLs", async () => {
-    const user = userEvent.setup();
     renderWithProviders(<MCPConnect accessToken={null} />, { searchParams: "?connect_client=openai" });
 
     expect(within(activePanel()).getByText(/"server_url": "https:\/\/backend\.example\.com\/mcp"/)).toBeInTheDocument();
@@ -205,7 +209,7 @@ describe("MCPConnect (tab mount contract)", () => {
 describe("MCPConnect client tab URL state", () => {
   it.each([
     ["litellm", "LiteLLM Proxy"],
-    ["cursor", "Cursor"],
+    ["cursor", "Streamable HTTP"],
     ["http", "Streamable HTTP"],
   ])("opens the %s client tab named in the URL", (value, name) => {
     renderWithProviders(<MCPConnect accessToken={null} />, { searchParams: `?connect_client=${value}` });
@@ -223,7 +227,7 @@ describe("MCPConnect client tab URL state", () => {
     expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.get("tab")).toBe("connect");
     expect(screen.getByRole("tab", { name: "LiteLLM Proxy" })).toHaveAttribute("aria-selected", "true");
 
-    await chooseClient("Codex CLI");
+    await chooseClient("Streamable HTTP");
 
     expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.has("connect_client")).toBe(false);
   });
@@ -236,7 +240,7 @@ describe("MCPConnect client tab URL state", () => {
       resetUrlUpdateQueueOnMount: false,
     });
 
-    expect(screen.getByRole("tab", { name: "Codex CLI" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Streamable HTTP" })).toHaveAttribute("aria-selected", "true");
     await waitFor(() => expect(onUrlUpdate).toHaveBeenCalled());
     expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.has("connect_client")).toBe(false);
   });
