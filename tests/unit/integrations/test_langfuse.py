@@ -1177,7 +1177,7 @@ def test_failure_handler_langfuse_kwargs_excludes_original_response():
     try:
         # Mock LangFuseHandler to return our capturing mock logger
         with (
-            patch("litellm.litellm_core_utils.litellm_logging.LangFuseHandler") as mock_handler_class
+            patch("litellm.integrations.langfuse.langfuse_handler.LangFuseHandler") as mock_handler_class
         ):  # test-quality-ok: route the request to the capturing logger; the real handler builds live clients
             mock_handler_class.get_langfuse_logger_for_request.return_value = mock_langfuse_logger
 
@@ -2946,9 +2946,7 @@ def test_langfuse_logging_without_request_response(monkeypatch: pytest.MonkeyPat
             "messages": [{"role": "user", "content": _LANGFUSE_REDACTED}],
             "optional_params": {},
         },
-        response_obj=litellm.ModelResponse(
-            choices=[{"message": {"role": "assistant", "content": _LANGFUSE_REDACTED}}]
-        ),
+        response_obj=litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": _LANGFUSE_REDACTED}}]),
     )
     span = _exported_span(logger, exporter)
 

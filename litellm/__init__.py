@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc as _gc
+import sys as _sys
 import threading as _threading
 from typing import Final as _Final
 
@@ -2623,12 +2624,71 @@ def _register_async_client_cleanup_once() -> None:
         _async_client_cleanup_registered = True
 
 
+_INTEGRATIONS_LOADED_ON_FIRST_ACCESS: Final = frozenset(
+    {
+        "additional_logging_utils",
+        "agentops",
+        "argilla",
+        "arize",
+        "athina",
+        "azure_sentinel",
+        "azure_storage",
+        "batch_line_item_objects",
+        "batch_utils",
+        "clickhouse",
+        "datadog",
+        "deepeval",
+        "dotprompt",
+        "dynamodb",
+        "galileo",
+        "gcs_pubsub",
+        "greenscale",
+        "helicone",
+        "helicone_mock_client",
+        "humanloop",
+        "lago",
+        "langfuse",
+        "langsmith",
+        "langsmith_mock_client",
+        "langtrace",
+        "litellm_agent",
+        "literal_ai",
+        "logfire_logger",
+        "lunary",
+        "mlflow",
+        "newrelic",
+        "openmeter",
+        "opentelemetry",
+        "opentelemetry_utils",
+        "opik",
+        "pointfive",
+        "posthog",
+        "posthog_mock_client",
+        "prompt_layer",
+        "s3",
+        "sqs",
+        "supabase",
+        "traceloop",
+        "zerobus",
+    }
+)
+
+
 def __getattr__(name: str) -> Any:
     _register_async_client_cleanup_once()
 
     from ._lazy_imports import resolve_lazy_attribute
 
-    return resolve_lazy_attribute(__name__, name)
+    try:
+        return resolve_lazy_attribute(__name__, name)
+    except AttributeError:
+        if name not in _INTEGRATIONS_LOADED_ON_FIRST_ACCESS:
+            raise
+        return getattr(_sys.modules["litellm.integrations"], name)
+
+
+def __dir__() -> tuple[str, ...]:
+    return tuple(sorted({*globals(), *_INTEGRATIONS_LOADED_ON_FIRST_ACCESS}))
 
 
 # LITELLM_DISABLE_LAZY_LOADING resolves every lazy attribute of `litellm` and `litellm.utils` at `import litellm`, so
@@ -2642,6 +2702,15 @@ if os.getenv("LITELLM_DISABLE_LAZY_LOADING", "").lower() in ("1", "true", "yes",
 
     load_all()
 
+    from .litellm_core_utils.litellm_logging import load_lazy_integrations
+
+    load_lazy_integrations()
+
+
+from .litellm_core_utils.lazy_submodules import load_submodules_on_attribute_access as _load_on_access
+
+for _package_name in ("litellm.types.integrations", "litellm.cost.shared", "litellm.rust_bridge"):
+    _ = _load_on_access(_sys.modules[_package_name])
 
 mark_litellm_import_complete()
 

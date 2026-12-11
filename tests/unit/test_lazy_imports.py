@@ -143,3 +143,77 @@ def test_kwargs_funnel_and_its_importers_load_first_in_fresh_process(module: str
     the funnel and all_litellm_params must not turn that into a cycle."""
     result = run_child_interpreter(f"import {module}", timeout=120)
     assert result.returncode == 0, result.stderr
+
+
+def test_import_litellm_loads_no_vendor_logging_integration_until_its_callback_is_built():
+    result: Final = run_child_interpreter(
+        "import json, sys, litellm\n"
+        "from litellm.litellm_core_utils import litellm_logging\n"
+        "vendor_modules = set(litellm_logging._LAZY_INTEGRATION_MODULES.values())\n"
+        "loaded_at_import = sorted(vendor_modules & set(sys.modules))\n"
+        "litellm_logging._init_custom_logger_compatible_class(\n"
+        "    logging_integration='openmeter', internal_usage_cache=None, llm_router=None\n"
+        ")\n"
+        "print(json.dumps({\n"
+        "    'vendor_modules': len(vendor_modules),\n"
+        "    'loaded_at_import': loaded_at_import,\n"
+        "    'loaded_after_first_use': sorted(vendor_modules & set(sys.modules)),\n"
+        "}))\n",
+        env={**os.environ, "OPENMETER_API_KEY": "<OPENMETER_KEY>"},
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    loaded: Final = json.loads(result.stdout.splitlines()[-1])
+    assert loaded["vendor_modules"] > 0
+    assert loaded["loaded_at_import"] == []
+    assert loaded["loaded_after_first_use"] == ["litellm.integrations.openmeter"]
+
+
+def test_vendor_integration_submodule_is_reachable_as_an_attribute_after_a_bare_import_litellm():
+    result: Final = run_child_interpreter(
+        "import sys, litellm\n"
+        "assert 'litellm.integrations.openmeter' not in sys.modules\n"
+        "print(litellm.integrations.openmeter.OpenMeterLogger.__name__)\n"
+        "print(hasattr(litellm.integrations, 'no_such_integration'))\n"
+        "print(litellm.integrations.langfuse.langfuse.LangFuseLogger.__name__)\n"
+        "print(hasattr(litellm.integrations.langfuse, 'no_such_module'))\n"
+        "import litellm.integrations.datadog\n"
+        "print(litellm.integrations.datadog.datadog.DataDogLogger.__name__)\n"
+        "print(litellm.types.integrations.langfuse.__name__)\n"
+        "print(litellm.integrations.otel.model.db_endpoint.__name__)\n"
+        "print(litellm.lago is litellm.integrations.lago, hasattr(litellm, 'no_such_integration'))\n"
+        "print(hasattr(litellm, 'a.b'), hasattr(litellm, '.'), 'lago' in dir(litellm))\n"
+        "print(hasattr(litellm, 'prometheus'), litellm.integrations.prometheus.__name__)\n"
+        "import pathlib, tempfile\n"
+        "directory = tempfile.mkdtemp()\n"
+        "_ = pathlib.Path(directory, 'needs_missing_package.py').write_text('import no_such_package')\n"
+        "litellm.integrations.__path__.append(directory)\n"
+        "print(hasattr(litellm.integrations, 'needs_missing_package'))\n",
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-11:] == [
+        "OpenMeterLogger",
+        "False",
+        "LangFuseLogger",
+        "False",
+        "DataDogLogger",
+        "litellm.types.integrations.langfuse",
+        "litellm.integrations.otel.model.db_endpoint",
+        "True False",
+        "False False True",
+        "False litellm.integrations.prometheus",
+        "False",
+    ]
+
+
+def test_disable_lazy_loading_loads_every_vendor_logging_integration_at_import():
+    result: Final = run_child_interpreter(
+        "import json, sys, litellm\n"
+        "from litellm.litellm_core_utils import litellm_logging\n"
+        "print(json.dumps(sorted(set(litellm_logging._LAZY_INTEGRATION_MODULES.values()) - set(sys.modules))))\n",
+        env={**os.environ, "LITELLM_DISABLE_LAZY_LOADING": "1"},
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == []
