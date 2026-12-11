@@ -262,6 +262,32 @@ class TeamMetadataSchemaResponse(LiteLLMBaseModel):
     fields: tuple[TeamMetadataFieldSchema, ...]
 
 
+class AvailableTeamMember(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    role: Literal["admin", "user"]
+
+
+class AvailableTeam(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    team_id: str
+    team_alias: str | None
+    models: tuple[str, ...]
+    max_budget: float | None
+    members_with_roles: tuple[AvailableTeamMember, ...]
+
+    @classmethod
+    def from_team_table(cls, team: LiteLLM_TeamTable) -> "AvailableTeam":
+        return cls(
+            team_id=team.team_id,
+            team_alias=team.team_alias,
+            models=tuple(team.models),
+            max_budget=team.max_budget,
+            members_with_roles=tuple(AvailableTeamMember(role=member.role) for member in team.members_with_roles),
+        )
+
+
 class TeamUserSpendRow(LiteLLMBaseModel):
     team_id: str
     team_alias: str | None = None
