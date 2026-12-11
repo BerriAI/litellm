@@ -304,6 +304,14 @@ class ResponseHeaderRecorder(CustomLogger):
             return {{"x-custom-header": "custom-value", "x-callback-count": 5}}
         if mode == "duplicate":
             return {{"x-custom-header": "custom-value", "cache-control": "callback"}}
+        if mode == "invalid":
+            return {{
+                "x-custom-header": " custom-value\\t",
+                "x-callback-del": "a\\x7fb",
+                "x-callback bad": "v",
+                "x-callback-\\u20ac": "v",
+                "x-callback-utf8": "\\u4e2d\\u6587",
+            }}
         return {{"x-custom-header": "custom-value"}}
 
 
@@ -977,6 +985,7 @@ def test_tool_call_carries_callback_response_headers_on_every_native_streamable_
         ("crlf", "custom-value"),
         ("non_string", "custom-value"),
         ("duplicate", "custom-value"),
+        ("invalid", "custom-value"),
     ),
 )
 def test_native_tool_call_returns_the_same_result_whatever_the_response_headers_callback_does(
@@ -998,7 +1007,8 @@ def test_native_tool_call_returns_the_same_result_whatever_the_response_headers_
     assert called.headers.get("x-custom-header") == (trace if expected == "trace" else expected), called.headers
     assert called.headers.get("content-type") == control.headers.get("content-type"), called.headers
     assert "set-cookie" not in called.headers and "access-control-allow-origin" not in called.headers, called.headers
-    assert "x-callback-split" not in called.headers, called.headers
+    callback_names: Final = [name for name, _ in called.headers.raw if name.lower().startswith(b"x-callback")]
+    assert callback_names == ([b"x-callback-count"] if mode == "non_string" else []), called.headers.raw
     assert called.headers.get("x-callback-count") == ("5" if mode == "non_string" else None), called.headers
     transport_cache_control: Final = control.headers.get_list("cache-control")
     duplicated: Final = [*transport_cache_control, "callback"] if entry == "root" else ["callback"]
@@ -1009,8 +1019,11 @@ def test_native_tool_call_returns_the_same_result_whatever_the_response_headers_
     assert len(_traced(sunk, trace)) == 1, sunk
 
 
+UPSTREAM_INTERNAL_ERROR: Final = {"code": -32603, "message": "upstream internal failure"}
+
+
 @pytest.mark.parametrize("entry", NATIVE_ENTRY_POINTS)
-@pytest.mark.parametrize("failure", ("unknown-tool", "tool-error", "slow-tool"))
+@pytest.mark.parametrize("failure", ("unknown-tool", "tool-error", "rpc-error", "slow-tool"))
 def test_native_tool_call_that_fails_or_stalls_upstream_carries_callback_response_headers_and_the_plain_outcome(
     hooks_rig: HooksRig, gateway: Gateway, entry: EntryPoint, failure: str
 ) -> None:
@@ -1018,6 +1031,7 @@ def test_native_tool_call_that_fails_or_stalls_upstream_carries_callback_respons
     tool: Final = {
         "unknown-tool": _lookup_tool(),
         "tool-error": ScriptedTool("lookup", lambda _: {**text_result("upstream refused"), "isError": True}),
+        "rpc-error": ScriptedTool("lookup", lambda _: JsonRpcFailure(UPSTREAM_INTERNAL_ERROR)),
         "slow-tool": slow_tool("lookup", 1),
     }[failure]
     name: Final = "missing" if failure == "unknown-tool" else "lookup"
@@ -1038,7 +1052,7 @@ def test_native_tool_call_that_fails_or_stalls_upstream_carries_callback_respons
     assert called.headers.get("x-custom-header") == "custom-value", (called.headers, called.text)
     saw: Final = _only(_traced(sunk, trace))
     assert saw["model"] == f"MCP: {with_callback.alias}-{name}", saw
-    assert (saw["response"] is None) == (failure == "unknown-tool"), saw
+    assert (saw["response"] is None) == (failure in ("unknown-tool", "rpc-error")), saw
 
 
 @pytest.mark.parametrize("entry", NATIVE_ENTRY_POINTS)
@@ -1112,6 +1126,32 @@ def test_native_tool_call_that_needs_url_elicitation_carries_callback_response_h
     assert called.headers.get("x-custom-header") == "custom-value", (called.headers, called.text)
     saw: Final = _only(_traced(sunk, trace))
     assert (saw["model"], saw["response"]) == (f"MCP: {server.alias}-lookup", None), saw
+
+
+ARTIFACTS_UNAVAILABLE: Final = "Gateway artifact tools are unavailable for this request"
+
+
+def test_native_artifact_tool_call_carries_callback_response_headers_and_the_callback_sees_the_artifact_result(
+    hooks_rig: HooksRig,
+) -> None:
+    trace: Final = "artifact-" + uuid.uuid4().hex
+    with scripted_peer(_lookup_tool()) as peer, hooks_rig.sibling.scenario() as scenario:
+        server: Final = _lookup_server(scenario, peer)
+        hooks_rig.sunk()
+        peer.drain()
+        called: Final = McpCaller(
+            hooks_rig.sibling, server.key, "mcp", server.alias, {"x-integration-trace": trace}
+        ).rpc(
+            "tools/call", {"name": "litellm_list_artifacts", "arguments": {"litellm_tool_target": "litellm_artifacts"}}
+        )
+        sunk: Final = hooks_rig.sunk()
+        assert tool_calls(peer.drain()) == (), "the artifact tool call reached the peer"
+    assert _lookup_outcome(called) == (200, ARTIFACTS_UNAVAILABLE, True), called.text
+    assert called.headers.get("x-custom-header") == "custom-value", (called.headers, called.text)
+    saw: Final = _only(_traced(sunk, trace))
+    assert (saw["model"], saw["data_keys"]) == ("MCP: litellm_list_artifacts", ["arguments", "model", "name"]), saw
+    seen: Final = object_value(saw["response"])
+    assert (_texts(seen["content"]), seen["is_error"]) == ([ARTIFACTS_UNAVAILABLE], True), saw
 
 
 @dataclass(frozen=True, slots=True)
