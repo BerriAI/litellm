@@ -44,6 +44,7 @@ from integration._support.prometheus_series import (
     sse_data,
     worker_samples,
 )
+from integration.caching.response_cache_case import entry_keys, redis_store
 from pydantic import JsonValue
 
 pytestmark = pytest.mark.timeout(240)
@@ -207,9 +208,16 @@ class TestCapped:
         extra: Final = capped.key("h8")
         capped.provider.drain()
         before: Final = scrape(capped.gateway)
-        for key in (first, first, second, second, third, third, extra, extra):
-            response = capped.chat(key, shared)
-            assert response.status_code == 200 and shared.answer in response.text, response.text
+        with redis_store() as cache:
+            for filled, key in enumerate((first, second, third, extra), start=1):
+                for _ in ("fill", "hit"):
+                    response = capped.chat(key, shared)
+                    assert response.status_code == 200 and shared.answer in response.text, response.text
+                    eventually(
+                        lambda: len(frozenset(entry_keys(cache, shared.marker))),
+                        lambda entries, filled=filled: entries == filled,
+                        seconds=30,
+                    )
         samples: Final = eventually(
             lambda: scrape(capped.gateway),
             lambda after: _grew(before, after, CACHE_HITS, 1) or extra.alias in alias_values(after, CACHE_HITS),
