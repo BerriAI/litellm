@@ -1,6 +1,7 @@
 import hashlib
 import os
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -129,6 +130,7 @@ def _migrate_deploy(database_url: str, schema: Path) -> "subprocess.CompletedPro
         [sys.executable, "-I", "-m", "prisma", "migrate", "deploy", "--schema", str(schema)],
         capture_output=True,
         text=True,
+        check=False,
         env={**os.environ, "DATABASE_URL": database_url},
     )
 
@@ -277,7 +279,7 @@ class _OidRow:
 
 
 def _index_validity(database_url: str, suffix: str) -> Mapping[str, bool]:
-    """index name -> indisvalid for every index ending in `suffix` on the SpendLogs parent or one of its partitions."""
+    """Index name -> indisvalid for every index ending in `suffix` on the SpendLogs parent or one of its partitions."""
     with psycopg.connect(database_url) as conn, conn.cursor(row_factory=class_row(_IndexRow)) as cursor:
         rows: Final = cursor.execute(
             "SELECT c.relname AS name, i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
@@ -318,7 +320,7 @@ def _indexed_table(database_url: str, index: str) -> "str | None":
 
 
 def _ledger(database_url: str) -> Mapping[str, tuple[bool, bool]]:
-    """migration name -> (finished, rolled back) for the newest ledger row of each migration."""
+    """Migration name -> (finished, rolled back) for the newest ledger row of each migration."""
     with psycopg.connect(database_url) as conn, conn.cursor(row_factory=class_row(_LedgerRow)) as cursor:
         rows: Final = cursor.execute(
             "SELECT DISTINCT ON (migration_name) migration_name AS name, finished_at IS NOT NULL AS finished, "
@@ -739,15 +741,14 @@ def _pin_a_snapshot_on(database_url: str, table: str) -> "psycopg.Connection[tup
 
 
 def _leave_an_invalid_index(database_url: str, name: str, table: str, column: str) -> None:
-    with _pin_a_snapshot_on(database_url, table):
-        with psycopg.connect(database_url, autocommit=True) as builder:
-            builder.execute("SET statement_timeout = '1s'")
-            with pytest.raises(psycopg.errors.QueryCanceled):
-                builder.execute(
-                    sql.SQL("CREATE INDEX CONCURRENTLY {} ON {} ({})").format(
-                        sql.Identifier(name), sql.Identifier(table), sql.Identifier(column)
-                    )
+    with _pin_a_snapshot_on(database_url, table), psycopg.connect(database_url, autocommit=True) as builder:
+        builder.execute("SET statement_timeout = '1s'")
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            builder.execute(
+                sql.SQL("CREATE INDEX CONCURRENTLY {} ON {} ({})").format(
+                    sql.Identifier(name), sql.Identifier(table), sql.Identifier(column)
                 )
+            )
 
 
 @requires_db
@@ -1564,8 +1565,10 @@ def test_a_valid_partitioned_parent_index_under_another_name_is_renamed_with_its
         assert ensure_request_log_indexes(partitioned_database, "public") is True
 
     assert caplog.messages == [
-        "Renaming the equivalent index call_id_parent_by_hand on LiteLLM_SpendLogs "
-        f"to {CALL_ID_INDEX} instead of building a second one",
+        (
+            "Renaming the equivalent index call_id_parent_by_hand on LiteLLM_SpendLogs "
+            f"to {CALL_ID_INDEX} instead of building a second one"
+        ),
         "Building index LiteLLM_DailyUserSpend_api_key_date_idx on LiteLLM_DailyUserSpend concurrently",
         "Building index LiteLLM_EndUserTable_restricted_idx on LiteLLM_EndUserTable concurrently",
         "Request-log indexes are all in place",
@@ -2015,3 +2018,214 @@ def test_a_sql_ascii_database_migrates_on_every_boot_and_gets_its_request_log_in
             (API_KEY_INDEX, CALL_ID_INDEX),
         ).fetchall()
     assert sorted(valid) == sorted([(API_KEY_INDEX, True), (CALL_ID_INDEX, True)])
+
+
+@requires_db
+@pytest.mark.parametrize(
+    ("candidate_columns", "covering_sql", "expected_drop"),
+    (
+        pytest.param("(key)", "CREATE INDEX covering ON coverage_table (key)", True, id="exact"),
+        pytest.param("(key)", "CREATE INDEX covering ON coverage_table (key, day)", True, id="strict-prefix"),
+        pytest.param("(key)", "CREATE UNIQUE INDEX covering ON coverage_table (key)", True, id="unique"),
+        pytest.param(
+            "(key)", "ALTER TABLE coverage_table ADD CONSTRAINT covering PRIMARY KEY (key)", True, id="primary-key"
+        ),
+        pytest.param("(key, day)", "CREATE INDEX covering ON coverage_table (key)", False, id="shorter"),
+        pytest.param("(key, day)", "CREATE INDEX covering ON coverage_table (day, key)", False, id="reordered"),
+        pytest.param("(key)", "CREATE INDEX covering ON coverage_table (key) WHERE day > 0", False, id="partial"),
+        pytest.param("(key)", "CREATE INDEX covering ON coverage_table (lower(key))", False, id="expression"),
+        pytest.param("(key)", "CREATE INDEX covering ON coverage_table USING hash (key)", False, id="hash"),
+        pytest.param(
+            "(key)", "CREATE INDEX covering ON coverage_table (key text_pattern_ops)", False, id="operator-class"
+        ),
+        pytest.param("(key)", 'CREATE INDEX covering ON coverage_table (key COLLATE "POSIX")', False, id="collation"),
+        pytest.param("(key)", "CREATE INDEX covering ON coverage_table (key DESC)", False, id="descending"),
+        pytest.param("(key)", "CREATE INDEX covering ON coverage_table (key NULLS FIRST)", False, id="null-order"),
+    ),
+)
+def test_cleanup_requires_a_valid_btree_with_matching_leading_keys(
+    sql_ascii_database: str, candidate_columns: str, covering_sql: str, expected_drop: bool
+) -> None:
+    with psycopg.connect(sql_ascii_database, autocommit=True) as conn:
+        conn.execute("CREATE TABLE coverage_table (key text NOT NULL, day integer NOT NULL)")
+        conn.execute(sql.SQL("CREATE INDEX candidate ON coverage_table {}").format(sql.SQL(candidate_columns)))
+        conn.execute(covering_sql)
+
+    assert (
+        request_log_indexes.drop_redundant_indexes(
+            sql_ascii_database,
+            "public",
+            (request_log_indexes.RedundantIndex("coverage_table", "candidate"),),
+        )
+        is expected_drop
+    )
+    with psycopg.connect(sql_ascii_database) as conn:
+        remaining: Final = conn.execute("SELECT to_regclass('public.candidate') IS NOT NULL").fetchone()
+        covering: Final = conn.execute("SELECT to_regclass('public.covering') IS NOT NULL").fetchone()
+    assert remaining == (not expected_drop,)
+    assert covering == (True,)
+
+
+def _daily_user_spend_index_validity(database_url: str, name: str) -> Mapping[str, bool]:
+    with psycopg.connect(database_url) as conn, conn.cursor(row_factory=class_row(_IndexRow)) as cursor:
+        rows: Final = cursor.execute(
+            "SELECT c.relname AS name, i.indisvalid AS valid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relnamespace = 'public'::regnamespace AND c.relname = %s "
+            "AND i.indrelid = '\"LiteLLM_DailyUserSpend\"'::regclass",
+            (name,),
+        ).fetchall()
+    return MappingProxyType({row.name: row.valid for row in rows})
+
+
+def _daily_user_spend_hot_updates(database_url: str) -> int:
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        row: Final = conn.execute(
+            "SELECT n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = 'LiteLLM_DailyUserSpend'"
+        ).fetchone()
+    assert row is not None and isinstance(row[0], int), row
+    return row[0]
+
+
+@requires_db
+@pytest.mark.parametrize("release", ("20261204000000_drop_redundant_indexes_hot_fillfactor",))
+@pytest.mark.parametrize("covering_index", ("missing", "invalid"))
+def test_cleanup_survives_boot_index_reconciliation_and_replay(scratch_database: str, covering_index: str) -> None:
+    cleanup: Final = PACKAGE / "migrations/20261204000000_drop_redundant_indexes_hot_fillfactor/migration.sql"
+    script: Final = cleanup.read_text()
+    removed: Final = tuple(index.name for index in request_log_indexes.REDUNDANT_INDEXES)
+    hot_tables: Final = tuple(re.findall(r'ALTER TABLE "([^"]+)" SET \(fillfactor = 70\);', script))
+    cleaned_tables: Final = tuple(dict.fromkeys(index.table for index in request_log_indexes.REDUNDANT_INDEXES))
+    with psycopg.connect(scratch_database) as conn:
+        before: Final = conn.execute(
+            "SELECT relname FROM pg_class WHERE relkind = 'i' AND relname = ANY(%s)", (list(removed),)
+        ).fetchall()
+    assert len(removed) == 23
+    assert {row[0] for row in before} == set(removed)
+    assert len(hot_tables) == 19
+    assert not {"LiteLLM_DailyGlobalSpend", "LiteLLM_DailyPolicyMetrics"}.intersection(hot_tables)
+
+    deployed: Final = _migrate_deploy(scratch_database, PACKAGE / "schema.prisma")
+    assert deployed.returncode == 0, deployed.stderr
+    assert _daily_user_spend_index_validity(scratch_database, "LiteLLM_DailyUserSpend_api_key_idx") == {
+        "LiteLLM_DailyUserSpend_api_key_idx": True
+    }
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        conn.execute('DROP INDEX IF EXISTS "LiteLLM_DailyUserSpend_api_key_date_idx"')
+        conn.execute(
+            """
+            INSERT INTO "LiteLLM_DailyUserSpend" (id, user_id, date, api_key, spend, updated_at)
+            SELECT 'hot-' || n, NULL, '2026-12-04', 'usage-key', n, now()
+            FROM generate_series(1, 100) AS n
+            """
+        )
+    assert _daily_user_spend_index_validity(scratch_database, "LiteLLM_DailyUserSpend_api_key_date_idx") == {}
+    if covering_index == "invalid":
+        with (
+            _pin_a_snapshot_on(scratch_database, "LiteLLM_DailyUserSpend"),
+            psycopg.connect(scratch_database, autocommit=True) as builder,
+        ):
+            builder.execute("SET statement_timeout = '1s'")
+            with pytest.raises(psycopg.errors.QueryCanceled):
+                builder.execute(
+                    """
+                    CREATE INDEX CONCURRENTLY "LiteLLM_DailyUserSpend_api_key_date_idx"
+                    ON "LiteLLM_DailyUserSpend" (api_key, date)
+                    """
+                )
+        assert _daily_user_spend_index_validity(scratch_database, "LiteLLM_DailyUserSpend_api_key_date_idx") == {
+            "LiteLLM_DailyUserSpend_api_key_date_idx": False
+        }
+    assert request_log_indexes.drop_redundant_indexes(scratch_database, "public") is False
+    assert _daily_user_spend_index_validity(scratch_database, "LiteLLM_DailyUserSpend_api_key_idx") == {
+        "LiteLLM_DailyUserSpend_api_key_idx": True
+    }
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _daily_user_spend_index_validity(scratch_database, "LiteLLM_DailyUserSpend_api_key_date_idx") == {
+        "LiteLLM_DailyUserSpend_api_key_date_idx": True
+    }
+    with psycopg.connect(scratch_database) as conn:
+        conn.execute(script)
+        locks: Final = conn.execute(
+            """
+            SELECT c.relname, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+            WHERE l.pid = pg_backend_pid() AND l.granted AND c.relnamespace = 'public'::regnamespace
+              AND c.relname = ANY(%s)
+            """,
+            (list(hot_tables),),
+        ).fetchall()
+        assert set(locks) == {(table, "ShareUpdateExclusiveLock") for table in hot_tables}
+        with psycopg.connect(scratch_database, autocommit=True) as writer:
+            writer.execute("SET lock_timeout = '1s'")
+            readable: Final = writer.execute(
+                """SELECT spend FROM "LiteLLM_DailyUserSpend" WHERE id = 'hot-1'"""
+            ).fetchone()
+            updated: Final = writer.execute(
+                """UPDATE "LiteLLM_DailyUserSpend" SET spend = spend + 1 WHERE id = 'hot-1' RETURNING spend"""
+            ).fetchone()
+            writer.execute("SELECT pg_stat_force_next_flush()")
+            assert readable == (1,)
+            assert updated == (2,)
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert request_log_indexes.drop_redundant_indexes(scratch_database, "public") is True
+    _wait_until(
+        lambda: _daily_user_spend_hot_updates(scratch_database) > 0,
+        "the concurrent counter update appears in PostgreSQL HOT statistics",
+        seconds=10,
+    )
+    hot_updates_before: Final = _daily_user_spend_hot_updates(scratch_database)
+
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        remaining: Final = conn.execute(
+            "SELECT relname FROM pg_class WHERE relkind = 'i' AND relname = ANY(%s)", (list(removed),)
+        ).fetchall()
+        options: Final = conn.execute(
+            "SELECT relname, reloptions FROM pg_class WHERE relnamespace = 'public'::regnamespace "
+            "AND relname = ANY(%s)",
+            (list(hot_tables),),
+        ).fetchall()
+        redundant: Final = conn.execute(
+            """
+            SELECT t.relname, ia.relname, ib.relname
+            FROM pg_index a
+            JOIN pg_index b ON a.indrelid = b.indrelid AND a.indexrelid <> b.indexrelid
+            JOIN pg_class t ON t.oid = a.indrelid
+            JOIN pg_class ia ON ia.oid = a.indexrelid
+            JOIN pg_class ib ON ib.oid = b.indexrelid
+            JOIN pg_am am ON am.oid = ia.relam
+            WHERE t.relnamespace = 'public'::regnamespace
+              AND t.relname = ANY(%s)
+              AND am.amname = 'btree' AND ia.relam = ib.relam
+              AND NOT a.indisunique AND b.indisvalid
+              AND a.indexprs IS NULL AND b.indexprs IS NULL
+              AND a.indpred IS NULL AND b.indpred IS NULL
+              AND a.indnkeyatts <= b.indnkeyatts
+              AND NOT EXISTS (
+                  SELECT 1 FROM generate_series(0, a.indnkeyatts - 1) AS key(position)
+                  WHERE a.indkey[key.position] <> b.indkey[key.position]
+                     OR a.indclass[key.position] <> b.indclass[key.position]
+                     OR a.indcollation[key.position] <> b.indcollation[key.position]
+                     OR a.indoption[key.position] <> b.indoption[key.position]
+              )
+            """,
+            (list(cleaned_tables),),
+        ).fetchall()
+        usage: Final = conn.execute(
+            """
+            SELECT count(*), sum(spend) FROM "LiteLLM_DailyUserSpend"
+            WHERE api_key = 'usage-key' AND date >= '2026-12-04' AND date < '2026-12-05'
+            """
+        ).fetchone()
+        conn.execute("""UPDATE "LiteLLM_DailyUserSpend" SET spend = spend + 1 WHERE id = 'hot-1'""")
+        conn.execute("SELECT pg_stat_force_next_flush()")
+    assert remaining == []
+    assert {row[0] for row in options} == set(hot_tables)
+    assert all("fillfactor=70" in row[1] for row in options)
+    assert redundant == []
+    assert usage == (100, sum(range(1, 101)) + 1)
+    _wait_until(
+        lambda: _daily_user_spend_hot_updates(scratch_database) > hot_updates_before,
+        "a spend counter update appears in PostgreSQL HOT statistics",
+        seconds=10,
+    )
+    assert _daily_user_spend_hot_updates(scratch_database) > hot_updates_before
