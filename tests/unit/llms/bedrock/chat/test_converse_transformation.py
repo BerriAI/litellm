@@ -7506,7 +7506,7 @@ _APPLICATION_INFERENCE_PROFILE_ARN: Final = (
 )
 
 
-def _converse_output_config(model: str, output_config: dict, litellm_params: dict[str, object]) -> object:
+def _converse_output_config(model: str, output_config: dict[str, object], litellm_params: dict[str, object]) -> object:
     result: Final = AmazonConverseConfig()._transform_request(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
