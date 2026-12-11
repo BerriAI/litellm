@@ -4253,12 +4253,10 @@ class ComplexityRouter(CustomLogger):
         of starting a duplicate. A failed build is retried by the next request only.
         """
         while self._semantic_routelayer is None:
-            build = self._semantic_routelayer_build
-            if build is None or build.done():
-                build = asyncio.create_task(self._build_semantic_routelayer())
-                build.add_done_callback(_mark_build_failure_retrieved)
-                self._semantic_routelayer_build = build
-            await asyncio.shield(build)
+            if self._semantic_routelayer_build is None or self._semantic_routelayer_build.done():
+                self._semantic_routelayer_build = asyncio.create_task(self._build_semantic_routelayer())
+                self._semantic_routelayer_build.add_done_callback(_mark_build_failure_retrieved)
+            await asyncio.shield(self._semantic_routelayer_build)
         return self._semantic_routelayer
 
     async def _semantic_tier_override(
