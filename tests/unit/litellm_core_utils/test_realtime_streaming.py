@@ -6283,11 +6283,8 @@ async def test_xai_session_created_gate_leaves_out_the_vad_type(monkeypatch: pyt
     await streaming.backend_to_client_send_messages()
 
     sent: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
-    assert sent == [
-        {
-            "type": "session.update",
-            "session": {"type": "realtime", "audio": {"input": {"turn_detection": {"create_response": False}}}},
-        }
+    assert [(frame["type"], frame["session"]) for frame in sent] == [
+        ("session.update", {"type": "realtime", "audio": {"input": {"turn_detection": {"create_response": False}}}})
     ]
 
 

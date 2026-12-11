@@ -18,6 +18,7 @@ from litellm._logging import redact_internal_details_from_client_message, verbos
 from litellm._uuid import uuid
 from litellm.constants import (
     BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY,
+    REALTIME_GUARDRAIL_EVENT_ID_PREFIX,
     REALTIME_LAZY_SETUP_CONTENT_GRACE_SECONDS,
     REALTIME_LAZY_SETUP_DEADLINE_SECONDS,
     REALTIME_METERED_USAGE_KEY,
@@ -251,7 +252,6 @@ _GUARDRAIL_TURN_DETECTION_GATE: Final[Mapping[str, object]] = MappingProxyType(
 )
 _EMPTY_SESSION: Final[Mapping[str, object]] = MappingProxyType({})
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
-_GUARDRAIL_EVENT_ID_PREFIX: Final = "litellm_guardrail_"
 
 
 def _json_object(value: object) -> Mapping[str, object] | None:
@@ -350,7 +350,7 @@ def beta_item_to_ga(item: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _guardrail_event_id() -> str:
-    return f"{_GUARDRAIL_EVENT_ID_PREFIX}{uuid.uuid4().hex}"
+    return f"{REALTIME_GUARDRAIL_EVENT_ID_PREFIX}{uuid.uuid4().hex}"
 
 
 def _error_event_id(event: Mapping[str, object]) -> str | None:
@@ -1636,7 +1636,9 @@ class RealTimeStreaming:
 
     def _make_disable_auto_response_message(self) -> str:
         """Return a session.update that disables VAD auto-response."""
-        return json.dumps(self._make_turn_detection_update(self._gate_turn_detection(None)))
+        return json.dumps(
+            {**self._make_turn_detection_update(self._gate_turn_detection(None)), "event_id": _guardrail_event_id()}
+        )
 
     async def _send_guardrail_cancel(self, response_id: str | None = None) -> bool:
         event_id: Final = _guardrail_event_id()

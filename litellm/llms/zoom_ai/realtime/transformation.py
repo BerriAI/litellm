@@ -18,7 +18,7 @@ from typing import Final, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from litellm._logging import verbose_logger
-from litellm.constants import OPENAI_STOCK_REALTIME_VOICES
+from litellm.constants import OPENAI_STOCK_REALTIME_VOICES, REALTIME_GUARDRAIL_EVENT_ID_PREFIX
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object, without
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.base_llm.realtime.transformation import RealtimeBackend
@@ -328,6 +328,21 @@ def _json(event: Mapping[str, object]) -> str:
     return json.dumps(event, default=dict)
 
 
+def _merged(base: Mapping[str, object], update: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({**base, **{key: _merged_value(base.get(key), value) for key, value in update.items()}})
+
+
+def _merged_value(base: object, update: object) -> object:
+    base_fields: Final = as_str_mapping(base)
+    update_fields: Final = as_str_mapping(update)
+    return update if base_fields is None or update_fields is None else _merged(base_fields, update_fields)
+
+
+def _is_litellm_guardrail_gate(event: Mapping[str, object]) -> bool:
+    event_id: Final = event.get("event_id")
+    return isinstance(event_id, str) and event_id.startswith(REALTIME_GUARDRAIL_EVENT_ID_PREFIX)
+
+
 @dataclass(frozen=True, slots=True)
 class _ZoomSessionSettings:
     input_format: Mapping[str, object]
@@ -336,6 +351,7 @@ class _ZoomSessionSettings:
 
 _DEFAULT_SESSION_SETTINGS: Final = _ZoomSessionSettings(input_format=_GA_PCM_FORMAT, text_only=False)
 _DEFAULT_SESSION_UPDATE: Final = MappingProxyType({"type": "session.update"})
+_NO_SESSION_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,6 +377,8 @@ class ZoomAIVoiceAgentBackend:
     Zoom's errors name no event either, so when other events went before an update, an error is settled by
     deleting an item that cannot exist: Zoom answers in order, so that delete's error comes after the update's answer.
     Until Zoom accepts a session its errors name no item, so an error then is read as the update's answer.
+    Zoom takes listen and reasoning settings only in the first update it accepts, so LiteLLM's guardrail update
+    rides in every update until then rather than taking that place itself.
     """
 
     def __init__(
@@ -376,6 +394,7 @@ class ZoomAIVoiceAgentBackend:
         self._model: Final = ZOOM_AI_VOICE_AGENT_MODEL if think_provider is None else ZOOM_AI_VOICE_AGENT_BYOL_MODEL
         self._forward_lock: Final = asyncio.Lock()
         self._held: tuple[_HeldMessage, ...] = ()
+        self._guardrail_gate = _NO_SESSION_FIELDS
         self._session_accepted = False
         self._accepted_settings = _DEFAULT_SESSION_SETTINGS
         self._sent_settings = _DEFAULT_SESSION_SETTINGS
@@ -402,14 +421,17 @@ class ZoomAIVoiceAgentBackend:
 
     async def send(self, message: str | bytes) -> None:
         event: Final = loads_json_object(message)
-        held: Final = (
-            _HonoredSessionUpdate(
-                event, zoom_honored_session(as_str_mapping(event.get("session")) or {}, drop_params=self._drop_params)
-            )
-            if event is not None and event.get("type") == "session.update"
-            else _ClientMessage(message, event)
-        )
-        self._held = (*self._held, held)
+        if event is None or event.get("type") != "session.update":
+            await self._hold(_ClientMessage(message, event))
+            return
+        session: Final = zoom_honored_session(as_str_mapping(event.get("session")) or {}, drop_params=self._drop_params)
+        if _is_litellm_guardrail_gate(event) and not self._session_accepted:
+            self._guardrail_gate = session
+            return
+        await self._hold(_HonoredSessionUpdate(event, session))
+
+    async def _hold(self, message: _HeldMessage) -> None:
+        self._held = (*self._held, message)
         await self._forward_held()
 
     async def _forward_held(self) -> None:
@@ -449,9 +471,10 @@ class ZoomAIVoiceAgentBackend:
         self, event: Mapping[str, object], session: Mapping[str, object], *, default: bool
     ) -> None:
         current: Final = self._accepted_settings
+        gated: Final = session if self._session_accepted else _merged(self._guardrail_gate, session)
         settings: Final = _ZoomSessionSettings(
-            input_format=as_str_mapping(_setting(session, ("audio", "input", "format"))) or current.input_format,
-            text_only=session["output_modalities"] == ["text"] if "output_modalities" in session else current.text_only,
+            input_format=as_str_mapping(_setting(gated, ("audio", "input", "format"))) or current.input_format,
+            text_only=gated["output_modalities"] == ["text"] if "output_modalities" in gated else current.text_only,
         )
         think_provider: Final = (
             None if self._session_accepted or self._think_provider is None else self._think_provider.session_field()
@@ -459,7 +482,7 @@ class ZoomAIVoiceAgentBackend:
         zoom_event: Final = {
             **event,
             "session": zoom_session(
-                session, input_format=settings.input_format, text_only=settings.text_only, think_provider=think_provider
+                gated, input_format=settings.input_format, text_only=settings.text_only, think_provider=think_provider
             ),
         }
         self._sent_settings = settings

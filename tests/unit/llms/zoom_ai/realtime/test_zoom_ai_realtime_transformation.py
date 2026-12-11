@@ -5,16 +5,22 @@ import struct
 from collections.abc import Callable, Mapping, Sequence
 from types import TracebackType
 from typing import Final
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import TypeAdapter
+from websockets.exceptions import ConnectionClosed
 
+import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.zoom_ai.realtime.transformation import (
     ZoomAIThinkProvider,
     ZoomAIVoiceAgentBackend,
     zoom_ai_think_provider,
 )
+from litellm.types.guardrails import GuardrailEventHooks
 
 _JSON: Final = TypeAdapter(object)
 _TOOL: Final[Mapping[str, object]] = {"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {}}}
@@ -409,6 +415,97 @@ async def test_drop_params_drops_every_setting_zoom_cannot_honor_and_keeps_the_r
                 "speak": {},
             },
         }
+    ]
+
+
+class _SpokenInputGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        return inputs
+
+
+@pytest.mark.asyncio
+async def test_with_a_spoken_input_guardrail_the_clients_first_update_still_sets_language_and_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _SpokenInputGuardrail(
+                guardrail_name="spoken_input",
+                event_hook=GuardrailEventHooks.realtime_input_transcription,
+                default_on=True,
+            )
+        ],
+    )
+    client: Final = AsyncMock()
+    client.scope = {"headers": []}
+    client.receive_text = AsyncMock(
+        side_effect=[
+            json.dumps(
+                {
+                    "type": "session.update",
+                    "session": {
+                        "type": "realtime",
+                        "instructions": "Be brief.",
+                        "reasoning": {"effort": "low"},
+                        "audio": {"input": {"transcription": {"language": "es"}}},
+                    },
+                }
+            ),
+            ConnectionClosed(None, None),
+        ]
+    )
+    zoom: Final = _FakeZoomSocket()
+
+    await RealTimeStreaming(client, ZoomAIVoiceAgentBackend(zoom), MagicMock()).client_ack_messages()
+
+    assert zoom.sent_events() == [
+        {
+            "type": "session.update",
+            "session": {
+                "listen": {
+                    **_LISTEN_24K,
+                    "transcription": {"language": "es"},
+                    "turn_detection": {"create_response": False, "interrupt_response": True},
+                },
+                "think": {"instructions": "Be brief.", "reasoning": {"effort": "low"}},
+                "speak": {},
+            },
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_update_ahead_of_audio_goes_in_the_session_zoom_opens_with() -> None:
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+    append: Final = {"type": "input_audio_buffer.append", "audio": "AAAA"}
+
+    await _send_all(
+        backend,
+        {
+            "type": "session.update",
+            "event_id": "litellm_guardrail_1",
+            "session": {
+                "type": "realtime",
+                "audio": {"input": {"turn_detection": {"type": "server_vad", "create_response": False}}},
+            },
+        },
+        append,
+    )
+    await backend.recv()
+
+    assert zoom.sent_events() == [
+        {
+            "type": "session.update",
+            "session": {
+                "listen": {**_LISTEN_24K, "turn_detection": {"create_response": False, "interrupt_response": True}},
+                "think": {},
+                "speak": {},
+            },
+        },
+        append,
     ]
 
 
