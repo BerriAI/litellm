@@ -28,6 +28,7 @@ export interface RequestOptions {
   /** Send browser cookies with the request; needed for cookie-authenticated proxy routes. */
   credentials?: RequestCredentials;
   redirect?: RequestRedirect;
+  referrerPolicy?: ReferrerPolicy;
 }
 
 export class ApiError extends Error {
@@ -153,7 +154,17 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
   const doFetch: typeof fetch = (input, init) => (fetchImpl ?? fetch)(input, init);
 
   async function fetchChecked(method: HttpMethod, path: string, options: RequestOptions = {}): Promise<Response> {
-    const { accessToken, body, rawBody, query, headers: extraHeaders, signal, credentials, redirect } = options;
+    const {
+      accessToken,
+      body,
+      rawBody,
+      query,
+      headers: extraHeaders,
+      signal,
+      credentials,
+      redirect,
+      referrerPolicy,
+    } = options;
 
     const url = appendQuery(`${getBaseUrl()}${path}`, query);
 
@@ -169,7 +180,7 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
       Object.assign(headers, extraHeaders);
     }
 
-    const init: RequestInit = { method, headers, signal, credentials, redirect };
+    const init: RequestInit = { method, headers, signal, credentials, redirect, referrerPolicy };
     if (rawBody !== undefined) {
       init.body = rawBody;
     } else if (body !== undefined) {

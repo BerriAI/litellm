@@ -56,38 +56,19 @@ describe("MCPDiscovery", () => {
     const registry = JSON.parse(
       readFileSync(resolve(testDirectory, "../../../../../../../proxy/mcp_registry.json"), "utf8"),
     ) as { servers: DiscoverableMCPServer[] };
-    const expectedLogos = [
-      ["exa", "/ui/assets/logos/exa_ai.png"],
-      ["tavily", "/ui/assets/logos/tavily.png"],
-      ["slack", "/ui/assets/logos/slack.svg"],
-      ["twilio", "/ui/assets/logos/twilio.svg"],
-      [
-        "playwright",
-        "https://raw.githubusercontent.com/microsoft/playwright/2f6148bcd1a96ec687d55ce08645fc6315b1514e/packages/recorder/public/playwright-logo.svg",
-      ],
-      ["browserbase", "https://www.browserbase.com/favicon.svg"],
-      ["aws", "/ui/assets/logos/aws.svg"],
-    ] as const;
     setServerRootPath(root);
     vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({
-      servers: expectedLogos.map(([name]) => {
-        const server = registry.servers.find((entry) => entry.name === name)!;
-        return server;
-      }),
+      servers: registry.servers,
       categories: [],
     });
 
     renderWithProviders(<MCPDiscovery {...defaultProps} />);
 
-    for (const [name, source] of expectedLogos) {
-      const server = registry.servers.find((entry) => entry.name === name)!;
-      if (source.startsWith("/ui/")) {
-        expect(existsSync(resolve(testDirectory, "../../../../../public", source.slice(4)))).toBe(true);
-      }
-      expect(await screen.findByRole("img", { name: server.title })).toHaveAttribute(
-        "src",
-        source.startsWith("/ui/") ? `${root}${source}` : source,
-      );
+    for (const server of registry.servers) {
+      const source = server.icon_url ?? "";
+      expect(source).toMatch(/^\/ui\/assets\/logos\//);
+      expect(existsSync(resolve(testDirectory, "../../../../../public", source.slice(4)))).toBe(true);
+      expect(await screen.findByRole("img", { name: server.title })).toHaveAttribute("src", `${root}${source}`);
     }
   });
 

@@ -1,4 +1,6 @@
 "use client";
+import Link from "next/link";
+import { uiHref } from "@/utils/uiHref";
 
 import { ColumnDef } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
@@ -55,6 +57,14 @@ function ToolsetRowActions({ toolset, isAdmin, onEditClick, onDeleteClick }: Too
         <MoreHorizontal className="size-4" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-52">
+        <DropdownMenuItem
+          render={
+            <Link href={uiHref("mcp-servers/") + "?tab=connect&toolset=" + encodeURIComponent(toolset.toolset_name)} />
+          }
+        >
+          <Link2 />
+          {t("mcpServers.agentSetup.goToSetup")}
+        </DropdownMenuItem>
         <DropdownMenuItem
           data-testid="toolset-action-copy-url"
           onClick={() =>

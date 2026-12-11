@@ -79,6 +79,25 @@ def test_discovery_selects_a_launchable_transport_for_the_gateway(monkeypatch: p
                 assert "command" not in filesystem
 
 
+@pytest.mark.parametrize("team_id", [None, "example-team"])
+def test_internal_user_catalog_matches_submission_access(monkeypatch: pytest.MonkeyPatch, team_id: str | None) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    app: Final = FastAPI()
+    app.include_router(mgmt_endpoints.router)
+    app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER, team_id=team_id
+    )
+
+    with TestClient(app) as client:
+        response: Final = client.get("/v1/mcp/discover")
+        if team_id is None:
+            assert response.status_code == 403
+        else:
+            assert response.status_code == 200
+            servers: Final = response.json()["servers"]
+            assert servers and all(server["transport"] != "stdio" and "command" not in server for server in servers)
+
+
 def generate_mock_mcp_server_db_record(
     server_id: Optional[str] = None,
     alias: str = "Test DB Server",

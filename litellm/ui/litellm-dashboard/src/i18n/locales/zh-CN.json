@@ -13555,8 +13555,8 @@
       "registeredApp": "请使用已注册的 {{name}} OAuth 应用。",
       "appSetup": "应用设置说明",
       "redirectUrl": "请在应用设置中注册此重定向 URL。",
-      "signInDescription": "可立即登录以测试连接，也可在添加服务器后登录。",
-      "signInProvider": "使用 {{name}} 登录",
+      "signInDescription": "现在使用个人账号登录，或在添加服务器后登录。",
+      "signInProvider": "登录 {{name}}",
       "replacePlaceholder": "请替换启动配置中的 {{placeholder}}。",
       "payloadErrors": {
         "invalidToolDisplayName": "工具显示名称“{{displayName}}”无效。仅允许字母、数字、下划线和连字符（不能包含空格）。",
@@ -13821,7 +13821,7 @@
           "placeholder": "例如 3600"
         },
         "authorize": {
-          "description": "通过 OAuth 获取新的访问令牌，并作为认证值临时保留在会话中。",
+          "description": "使用个人账号登录并测试此配置。保存配置以保留更改。",
           "authorizing": "正在等待授权…",
           "exchanging": "正在交换授权码…",
           "start": "授权并获取令牌",
@@ -14267,7 +14267,7 @@
       },
       "header": {
         "title": "MCP 工具集",
-        "description": "来自一个或多个 MCP 服务器的指定工具集合，可通过 MCP 权限下拉框分配给密钥和团队。",
+        "description": "工具集为客户端提供一个端点，用于访问一个或多个 MCP 服务器中选定的工具。现有访问规则仍适用。",
         "newToolset": "新建工具集"
       },
       "loading": "正在加载工具集…",
@@ -14571,7 +14571,7 @@
         "title": "无法加载 MCP 语义筛选设置"
       },
       "intro": {
-        "title": "工具语义筛选",
+        "title": "语义过滤的工作原理",
         "description": "按查询相关性对 MCP 工具进行语义筛选，减少上下文占用并提升工具选择准确度。点击“保存设置”后在所有实例生效（约 10 秒内）。"
       },
       "updateError": {
@@ -14613,7 +14613,7 @@
         "title": "无法加载 MCP 工具搜索设置"
       },
       "intro": {
-        "title": "原生 MCP 工具搜索",
+        "title": "工具搜索的工作原理",
         "description": "控制原生 MCP 客户端用于发现工具的 <code>mcp_tool_search</code> 虚拟工具。设置嵌入模型后，工具将按名称和描述的语义排序，因此查询“FX”可以找到“foreign exchange rates”工具。未设置时使用关键词匹配。调用方只能看到其密钥、团队和服务器权限已允许的工具。"
       },
       "ranking": {
@@ -15066,6 +15066,71 @@
         "callAgain": "再次调用",
         "call": "调用工具"
       }
+    },
+    "inventory": {
+      "artifacts": "发布和管理 HTML 工件。",
+      "lens": "读取 Lens 跟踪和分析。",
+      "server": "MCP 服务器",
+      "team": "团队",
+      "authentication": "身份验证",
+      "tools": "允许的工具",
+      "health": "健康状态",
+      "actions": "操作"
+    },
+    "directory": {
+      "presets": "预设",
+      "name": "公共 MCP 注册表",
+      "hint": "搜索发布者列出的服务器。配置托管端点，或查看注册表记录以了解其他安装选项。",
+      "search": "搜索公共 MCP 注册表",
+      "searchAction": "搜索",
+      "configure": "配置",
+      "metadata": "查看记录",
+      "failed": "无法加载公共注册表。",
+      "retry": "重试",
+      "more": "加载更多"
+    },
+    "agentSetup": {
+      "setup": "设置 {{client}}",
+      "copied": "已复制",
+      "copy": "复制设置提示词",
+      "paste": "将此提示词复制到 {{client}}，让它完成配置并验证工具调用。",
+      "endpoint": "将客户端连接到此 Streamable HTTP 端点。",
+      "codex": "运行此命令，启动新的 Codex 会话并打开 /mcp。",
+      "desktop": "在 Codex 设置中打开 MCP 服务器，添加名为 litellm 的 Streamable HTTP 服务器，或将此条目添加到 Codex 配置并重启。",
+      "claude": "在项目中运行此命令，然后在 Claude Code 中打开 /mcp。",
+      "cursor": "将此条目合并到 .cursor/mcp.json，然后在 Cursor Settings → Tools & MCP 中启用 litellm。",
+      "verify": "重新连接，列出工具并运行一个只读工具。",
+      "advanced": "Cursor 配置与请求头选项",
+      "myTitle": "我的连接",
+      "mySubtitle": "你可以通过网关访问这些 MCP 服务器。使用个人账号的服务需要登录。",
+      "connectClient": "连接编程代理",
+      "allServers": "浏览 MCP 服务器",
+      "accountReady": "已登录",
+      "expired": "登录已过期",
+      "signIn": "登录",
+      "unavailable": "无法检查登录状态",
+      "goToSetup": "连接到工具集",
+      "personalIdentity": "每位有访问权限的用户使用自己的账号登录。",
+      "sharedIdentity": "所有有访问权限的用户均使用 OAuth 应用的服务身份。",
+      "viewPrompt": "查看设置提示词",
+      "scope": "MCP 端点",
+      "allAvailable": "所有可用服务器",
+      "agents": "MCP 客户端",
+      "api": "API 集成",
+      "manual": "手动设置",
+      "disconnectTitle": "断开你的 {{name}} 账号？",
+      "disconnectDescription": "要通过 LiteLLM 使用 {{name}}，你需要重新登录。",
+      "signInTo": "登录 {{name}}",
+      "retryStatus": "重试登录检查",
+      "gatewayAccess": "可通过网关访问",
+      "setCredentials": "设置凭据",
+      "withPrompt": "使用提示词设置",
+      "browserAuth": "如果网关已开启 MCP 客户端登录，请在客户端完成浏览器登录。",
+      "emptyPersonal": "你的账号暂无可用的 MCP 服务器。",
+      "disconnectFailed": "无法断开账号连接",
+      "useKey": "使用 LiteLLM 虚拟密钥",
+      "keyInstructions": "在客户端环境中设置 LITELLM_MCP_KEY。使用有权访问所选服务器或工具集的虚拟密钥。",
+      "claudeKey": "在 .mcp.json 中将此条目添加到 mcpServers.litellm 下，然后重启 Claude Code。"
     }
   },
   "mcpTools": {

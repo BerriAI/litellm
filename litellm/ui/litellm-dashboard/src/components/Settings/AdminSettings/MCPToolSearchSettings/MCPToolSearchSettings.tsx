@@ -6,7 +6,7 @@ import {
 } from "@/app/(dashboard)/hooks/mcpToolSearchSettings/useMCPToolSearchSettings";
 import { toast } from "@/lib/toast";
 import { Skeleton } from "@/components/ui/skeleton";
-import { CircleHelp, Info, Save } from "lucide-react";
+import { CircleHelp, Save } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
@@ -102,13 +102,14 @@ export default function MCPToolSearchSettings({ accessToken }: MCPToolSearchSett
 
   return (
     <div className="w-full">
-      <Alert variant="info" className="mb-6">
-        <Info />
-        <AlertTitle>{t("mcpServers.toolSearchSettings.intro.title")}</AlertTitle>
-        <AlertDescription>
+      <details className="mb-4 rounded-md border px-3 py-2">
+        <summary className="cursor-pointer text-sm font-medium">
+          {t("mcpServers.toolSearchSettings.intro.title")}
+        </summary>
+        <p className="pt-3 text-sm text-muted-foreground">
           <Trans i18nKey="mcpServers.toolSearchSettings.intro.description" components={{ code: <code /> }} />
-        </AlertDescription>
-      </Alert>
+        </p>
+      </details>
 
       <TooltipProvider>
         <form onSubmit={(event) => event.preventDefault()} noValidate>

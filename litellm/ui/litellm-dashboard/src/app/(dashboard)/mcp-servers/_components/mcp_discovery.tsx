@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect } from "react";
+import { PublicMCPRegistry } from "./PublicMCPRegistry";
 import { Search } from "lucide-react";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -9,7 +10,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/cva.config";
 import { fetchDiscoverableMCPServers } from "@/components/networking";
 import { DiscoverableMCPServer, DiscoverMCPServersResponse } from "@/components/mcp_tools/types";
-import { mcpLogoImg } from "./CreateMCPServer";
 import { resolveLogoSrc } from "@/lib/assetPaths";
 
 const ALL_CATEGORIES = "All";
@@ -32,6 +32,7 @@ interface MCPDiscoveryProps {
   onClose: () => void;
   onSelectServer: (server: DiscoverableMCPServer) => void;
   onCustomServer: () => void;
+  initialQuery?: string;
   accessToken: string | null;
 }
 
@@ -57,6 +58,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   onClose,
   onSelectServer,
   onCustomServer,
+  initialQuery = "",
   accessToken,
 }) => {
   const { t } = useTranslation();
@@ -69,6 +71,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [publicRegistry, setPublicRegistry] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState(ALL_CATEGORIES);
 
   useEffect(() => {
@@ -97,10 +100,11 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
 
   useEffect(() => {
     if (isVisible) {
-      setSearchQuery("");
+      setPublicRegistry(false);
+      setSearchQuery(initialQuery);
       setSelectedCategory(ALL_CATEGORIES);
     }
-  }, [isVisible]);
+  }, [isVisible, initialQuery]);
 
   const filteredServers = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -129,11 +133,6 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
         <DialogHeader>
           <div className="flex items-center justify-between border-b border-border pb-4">
             <div className="flex items-center space-x-3">
-              <img
-                src={resolveLogoSrc(mcpLogoImg)}
-                alt={t("mcpServers.discovery.logoAlt")}
-                className="mr-2 size-5 object-contain"
-              />
               <DialogTitle className="text-xl font-semibold">{t("mcpServers.discovery.title")}</DialogTitle>
             </div>
             <Button variant="link" size="sm" className="mr-8" onClick={onCustomServer}>
@@ -142,120 +141,142 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
           </div>
         </DialogHeader>
 
-        <div className="max-h-[70vh] overflow-y-auto">
-          {/* Filter pills */}
-          <div className="mb-3 flex flex-wrap gap-1.5">
-            {[ALL_CATEGORIES, ...categories].map((cat) => {
-              const isSelected = selectedCategory === cat;
-              return (
-                <Button
-                  key={cat}
-                  size="sm"
-                  variant={isSelected ? "default" : "outline"}
-                  onClick={() => setSelectedCategory(cat)}
-                >
-                  {cat === ALL_CATEGORIES ? t("mcpServers.discovery.allCategories") : categoryLabel(cat)}
-                </Button>
-              );
-            })}
-          </div>
-
-          {/* Search */}
-          <InputGroup className="mb-4 w-full">
-            <InputGroupAddon>
-              <Search className="size-4 text-muted-foreground" />
-            </InputGroupAddon>
-            <InputGroupInput
-              placeholder={t("mcpServers.discovery.searchPlaceholder")}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-          </InputGroup>
-
-          {/* Loading skeleton */}
-          {loading && (
-            <div className="flex flex-col gap-1">
-              {Array.from({ length: 8 }).map((_, i) => (
-                <Skeleton key={i} className="h-9 rounded-md" />
-              ))}
-            </div>
-          )}
-
-          {error && (
-            <div className="py-8 text-center text-muted-foreground">
-              <p className="text-sm">{t("mcpServers.discovery.loadError", { error })}</p>
-            </div>
-          )}
-
-          {!loading && !error && filteredServers.length === 0 && (
-            <div className="py-8 text-center text-muted-foreground">
-              <p className="text-sm">
-                {t("mcpServers.discovery.noServers")}{" "}
-                <Button variant="link" size="sm" onClick={onCustomServer}>
-                  {t("mcpServers.discovery.addCustomServer")}
-                </Button>
-              </p>
-            </div>
-          )}
-
-          {/* Server list grouped by category — 2 columns */}
-          {!loading &&
-            !error &&
-            Object.entries(groupedServers).map(([category, categoryServers]) => (
-              <div key={category} className="mb-4">
-                <div className="mb-1 border-b border-border py-1.5 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                  {categoryLabel(category)}
-                </div>
-                <div className="grid gap-x-4 sm:grid-cols-2">
-                  {categoryServers.map((server) => {
-                    const avatar = getInitialAvatar(server.title || server.name);
-                    return (
-                      <button
-                        type="button"
-                        aria-label={server.title || server.name}
-                        key={server.name}
-                        onClick={() => onSelectServer(server)}
-                        className="flex min-w-0 items-center rounded-md px-2.5 py-2 text-left transition-colors hover:bg-accent"
-                      >
-                        {server.icon_url ? (
-                          <img
-                            src={resolveLogoSrc(server.icon_url)}
-                            alt={server.title}
-                            className="mr-3 size-5 shrink-0 object-contain"
-                            onError={(e) => {
-                              const target = e.currentTarget;
-                              target.style.display = "none";
-                              const next = target.nextElementSibling as HTMLElement;
-                              if (next) next.style.display = "flex";
-                            }}
-                          />
-                        ) : null}
-                        <div
-                          className={cn(
-                            "mr-3 size-5 shrink-0 items-center justify-center rounded-sm text-[11px] font-semibold text-white",
-                            avatar.backgroundClass,
-                            server.icon_url ? "hidden" : "flex",
-                          )}
-                        >
-                          {avatar.initial}
-                        </div>
-                        <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
-                        {server.self_hosted ? (
-                          <span className="ml-2 shrink-0 text-xs text-muted-foreground">
-                            {t("mcpServers.discovery.needsEndpoint")}
-                          </span>
-                        ) : (
-                          <span aria-hidden className="ml-2 shrink-0 text-sm text-muted-foreground">
-                            &#8250;
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
+        <div className="flex gap-2 border-b pb-2">
+          <Button
+            size="sm"
+            aria-pressed={!publicRegistry}
+            variant={publicRegistry ? "ghost" : "secondary"}
+            onClick={() => setPublicRegistry(false)}
+          >
+            {t("mcpServers.directory.presets")}
+          </Button>
+          <Button
+            size="sm"
+            aria-pressed={publicRegistry}
+            variant={publicRegistry ? "secondary" : "ghost"}
+            onClick={() => setPublicRegistry(true)}
+          >
+            {t("mcpServers.directory.name")}
+          </Button>
         </div>
+        {publicRegistry ? (
+          <PublicMCPRegistry onSelect={onSelectServer} />
+        ) : (
+          <div className="max-h-[65vh] overflow-y-auto">
+            {/* Filter pills */}
+            <div className="mb-3 flex flex-wrap gap-1.5">
+              {[ALL_CATEGORIES, ...categories].map((cat) => {
+                const isSelected = selectedCategory === cat;
+                return (
+                  <Button
+                    key={cat}
+                    size="sm"
+                    variant={isSelected ? "default" : "outline"}
+                    onClick={() => setSelectedCategory(cat)}
+                  >
+                    {cat === ALL_CATEGORIES ? t("mcpServers.discovery.allCategories") : categoryLabel(cat)}
+                  </Button>
+                );
+              })}
+            </div>
+
+            {/* Search */}
+            <InputGroup className="mb-4 w-full">
+              <InputGroupAddon>
+                <Search className="size-4 text-muted-foreground" />
+              </InputGroupAddon>
+              <InputGroupInput
+                placeholder={t("mcpServers.discovery.searchPlaceholder")}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </InputGroup>
+
+            {/* Loading skeleton */}
+            {loading && (
+              <div className="flex flex-col gap-1">
+                {Array.from({ length: 8 }).map((_, i) => (
+                  <Skeleton key={i} className="h-9 rounded-md" />
+                ))}
+              </div>
+            )}
+
+            {error && (
+              <div className="py-8 text-center text-muted-foreground">
+                <p className="text-sm">{t("mcpServers.discovery.loadError", { error })}</p>
+              </div>
+            )}
+
+            {!loading && !error && filteredServers.length === 0 && (
+              <div className="py-8 text-center text-muted-foreground">
+                <p className="text-sm">
+                  {t("mcpServers.discovery.noServers")}{" "}
+                  <Button variant="link" size="sm" onClick={onCustomServer}>
+                    {t("mcpServers.discovery.addCustomServer")}
+                  </Button>
+                </p>
+              </div>
+            )}
+
+            {/* Server list grouped by category — 2 columns */}
+            {!loading &&
+              !error &&
+              Object.entries(groupedServers).map(([category, categoryServers]) => (
+                <div key={category} className="mb-4">
+                  <div className="mb-1 border-b border-border py-1.5 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
+                    {categoryLabel(category)}
+                  </div>
+                  <div className="grid gap-x-4 sm:grid-cols-2">
+                    {categoryServers.map((server) => {
+                      const avatar = getInitialAvatar(server.title || server.name);
+                      return (
+                        <button
+                          type="button"
+                          aria-label={server.title || server.name}
+                          key={server.name}
+                          onClick={() => onSelectServer(server)}
+                          className="flex min-w-0 items-center rounded-md px-2.5 py-2 text-left transition-colors hover:bg-accent"
+                        >
+                          {server.icon_url ? (
+                            <img
+                              src={resolveLogoSrc(server.icon_url)}
+                              alt={server.title}
+                              className="mr-3 size-5 shrink-0 object-contain"
+                              onError={(e) => {
+                                const target = e.currentTarget;
+                                target.style.display = "none";
+                                const next = target.nextElementSibling as HTMLElement;
+                                if (next) next.style.display = "flex";
+                              }}
+                            />
+                          ) : null}
+                          <div
+                            className={cn(
+                              "mr-3 size-5 shrink-0 items-center justify-center rounded-sm text-[11px] font-semibold text-white",
+                              avatar.backgroundClass,
+                              server.icon_url ? "hidden" : "flex",
+                            )}
+                          >
+                            {avatar.initial}
+                          </div>
+                          <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
+                          {server.self_hosted ? (
+                            <span className="ml-2 shrink-0 text-xs text-muted-foreground">
+                              {t("mcpServers.discovery.needsEndpoint")}
+                            </span>
+                          ) : (
+                            <span aria-hidden className="ml-2 shrink-0 text-sm text-muted-foreground">
+                              &#8250;
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+          </div>
+        )}
       </DialogContent>
     </Dialog>
   );

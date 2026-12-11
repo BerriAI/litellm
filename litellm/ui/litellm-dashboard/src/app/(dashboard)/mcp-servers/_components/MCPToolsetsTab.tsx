@@ -561,28 +561,30 @@ function ToolsetUsageGuide() {
   };
 
   return (
-    <div className="mb-6 rounded-lg border border-border bg-muted px-5 py-4">
-      <p className="text-sm font-medium text-foreground mb-1">{t("mcpServers.toolsetsTab.usageGuide.title")}</p>
-      <p className="text-sm text-muted-foreground mb-3">
-        <Trans
-          i18nKey="mcpServers.toolsetsTab.usageGuide.body"
-          components={{ menu: <span className="font-medium text-foreground" /> }}
-        />
-      </p>
-      <div className="text-xs text-muted-foreground mb-1">{t("mcpServers.toolsetsTab.usageGuide.configLabel")}</div>
-      <div className="relative">
-        <pre className="bg-card border border-border rounded-sm px-4 py-3 text-xs font-mono text-foreground overflow-x-auto leading-relaxed pr-14">
-          {snippet}
-        </pre>
-        <button
-          type="button"
-          onClick={copy}
-          className="absolute top-2 right-2 px-2 py-1 text-xs rounded-sm border bg-card hover:bg-muted text-muted-foreground hover:text-foreground border-border transition-colors"
-        >
-          {copied ? "✓" : t("mcpServers.toolsetsTab.usageGuide.copy")}
-        </button>
+    <details className="mb-4 rounded-md border px-3 py-2">
+      <summary className="cursor-pointer text-sm font-medium">{t("mcpServers.toolsetsTab.usageGuide.title")}</summary>
+      <div className="pt-3">
+        <p className="text-sm text-muted-foreground mb-3">
+          <Trans
+            i18nKey="mcpServers.toolsetsTab.usageGuide.body"
+            components={{ menu: <span className="font-medium text-foreground" /> }}
+          />
+        </p>
+        <div className="text-xs text-muted-foreground mb-1">{t("mcpServers.toolsetsTab.usageGuide.configLabel")}</div>
+        <div className="relative">
+          <pre className="bg-card border border-border rounded-sm px-4 py-3 text-xs font-mono text-foreground overflow-x-auto leading-relaxed pr-14">
+            {snippet}
+          </pre>
+          <button
+            type="button"
+            onClick={copy}
+            className="absolute top-2 right-2 px-2 py-1 text-xs rounded-sm border bg-card hover:bg-muted text-muted-foreground hover:text-foreground border-border transition-colors"
+          >
+            {copied ? "✓" : t("mcpServers.toolsetsTab.usageGuide.copy")}
+          </button>
+        </div>
       </div>
-    </div>
+    </details>
   );
 }
 

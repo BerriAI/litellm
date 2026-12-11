@@ -103,7 +103,8 @@ function OAuthSignIn({
           : t("mcpServers.createMcpServer.signInDescription")}
       </p>
       <Button
-        variant="secondary"
+        type="button"
+        variant="outline"
         onClick={oauthFlow.startOAuthFlow}
         disabled={oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"}
       >
@@ -508,8 +509,8 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
               {interactiveClientFields}
             </>
           )}
-          {isEditing && extraFields}
           {oauthFlow && <OAuthSignIn oauthFlow={oauthFlow} isEditing={isEditing} providerName={providerName} />}
+          {isEditing && extraFields}
         </>
       )}
       {showCreateOptions && (

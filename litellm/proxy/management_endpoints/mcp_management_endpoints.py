@@ -3526,17 +3526,17 @@ if MCP_AVAILABLE:
 
         Used by the UI to show a discovery grid when adding new MCP servers.
         """
-        # Admin Viewer follows the read-parity rule.
-        if not user_api_key_has_admin_view(user_api_key_dict):
+        admin_view: Final = user_api_key_has_admin_view(user_api_key_dict)
+        can_submit: Final = user_api_key_dict.user_role == LitellmUserRoles.INTERNAL_USER and bool(
+            user_api_key_dict.team_id
+        )
+        if not (admin_view or can_submit):
             raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": f"Only proxy admins can access MCP discovery. Your role={user_api_key_dict.user_role}"
-                },
+                status_code=403, detail={"error": "MCP discovery requires admin or team submission access."}
             )
 
         registry: Final = _load_mcp_registry()
-        stdio_enabled: Final = is_mcp_stdio_enabled()
+        stdio_enabled: Final = admin_view and is_mcp_stdio_enabled()
         launchers: Final = (
             {entry["name"]: entry for entry in registry.get("stdio_launchers", ())} if stdio_enabled else {}
         )

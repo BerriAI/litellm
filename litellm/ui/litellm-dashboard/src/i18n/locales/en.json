@@ -13600,8 +13600,8 @@
       "registeredApp": "Use a registered {{name}} OAuth app.",
       "appSetup": "App setup instructions",
       "redirectUrl": "Register this redirect URL in the app settings.",
-      "signInDescription": "Sign in to test this connection now, or add the server and sign in later.",
-      "signInProvider": "Sign in with {{name}}",
+      "signInDescription": "Sign in with your own account now, or after you add the server.",
+      "signInProvider": "Sign in to {{name}}",
       "replacePlaceholder": "Replace {{placeholder}} in the launch configuration.",
       "payloadErrors": {
         "invalidToolDisplayName": "Tool display name \"{{displayName}}\" is invalid. Only letters, digits, underscores, and hyphens are allowed (no spaces).",
@@ -13866,7 +13866,7 @@
           "placeholder": "e.g. 3600"
         },
         "authorize": {
-          "description": "Use OAuth to fetch a fresh access token and temporarily save it in the session as the authentication value.",
+          "description": "Sign in to test this configuration with your account. Save the configuration to keep your changes.",
           "authorizing": "Waiting for authorization...",
           "exchanging": "Exchanging authorization code...",
           "start": "Authorize & Fetch Token",
@@ -14312,7 +14312,7 @@
       },
       "header": {
         "title": "MCP Toolsets",
-        "description": "Curated collections of tools from one or more MCP servers. Assign toolsets to keys and teams via the MCP permissions dropdown.",
+        "description": "A toolset gives a client one endpoint for selected tools from one or more MCP servers. Existing access rules apply.",
         "newToolset": "New Toolset"
       },
       "loading": "Loading toolsets…",
@@ -14616,7 +14616,7 @@
         "title": "Could not load MCP Semantic Filter settings"
       },
       "intro": {
-        "title": "Semantic Tool Filtering",
+        "title": "How Semantic Filter works",
         "description": "Filter MCP tools semantically based on query relevance. This reduces context window size and improves tool selection accuracy. Click 'Save Settings' to apply changes across all pods (takes effect within 10 seconds)."
       },
       "updateError": {
@@ -14658,7 +14658,7 @@
         "title": "Could not load MCP tool search settings"
       },
       "intro": {
-        "title": "Native MCP Tool Search",
+        "title": "How Tool Search works",
         "description": "Controls the <code>mcp_tool_search</code> virtual tool that native MCP clients call to discover tools. With an embedding model set, tools are ranked by the meaning of their name and description, so a query like \"FX\" finds a \"foreign exchange rates\" tool. Without one, keyword matching is used. Callers only ever see tools their key, team and server permissions already allow."
       },
       "ranking": {
@@ -15111,6 +15111,71 @@
         "callAgain": "Call Again",
         "call": "Call Tool"
       }
+    },
+    "inventory": {
+      "artifacts": "Publish and manage HTML artifacts.",
+      "lens": "Read Lens traces and analysis.",
+      "server": "MCP Server",
+      "team": "Team",
+      "authentication": "Authentication",
+      "tools": "Allowed Tools",
+      "health": "Health",
+      "actions": "Actions"
+    },
+    "directory": {
+      "presets": "Presets",
+      "name": "Public MCP Registry",
+      "hint": "Search publisher-listed servers. Configure a hosted endpoint or view the registry record for other installation options.",
+      "search": "Search the public MCP Registry",
+      "searchAction": "Search",
+      "configure": "Configure",
+      "metadata": "View record",
+      "failed": "Could not load the public registry.",
+      "retry": "Retry",
+      "more": "Load more"
+    },
+    "agentSetup": {
+      "setup": "Set up {{client}}",
+      "copied": "Copied",
+      "copy": "Copy setup prompt",
+      "paste": "Paste this into {{client}} to set up the gateway and test a tool.",
+      "endpoint": "Connect your client to this Streamable HTTP endpoint.",
+      "codex": "Run this command, then start a new Codex session and open /mcp.",
+      "desktop": "In Codex settings, open MCP servers and add a Streamable HTTP server named litellm, or add this entry to your Codex configuration and restart.",
+      "claude": "Run this in your project, then open /mcp in Claude Code.",
+      "cursor": "Merge this entry into .cursor/mcp.json and enable litellm in Cursor Settings → Tools & MCP.",
+      "verify": "Reconnect, list your tools and try a read-only call.",
+      "advanced": "Cursor configuration and header options",
+      "myTitle": "My Connections",
+      "mySubtitle": "MCP servers you can access through your gateway. Sign in to services that use your own account.",
+      "connectClient": "Connect a coding agent",
+      "allServers": "Browse MCP servers",
+      "accountReady": "Signed in",
+      "expired": "Sign-in expired",
+      "signIn": "Sign in",
+      "unavailable": "Could not check sign-in",
+      "goToSetup": "Connect to toolset",
+      "personalIdentity": "Each user with access signs in to their own account.",
+      "sharedIdentity": "Everyone with access uses the OAuth application’s service identity.",
+      "viewPrompt": "View setup prompt",
+      "scope": "MCP endpoint",
+      "allAvailable": "All available servers",
+      "agents": "MCP clients",
+      "api": "API integrations",
+      "manual": "Manual setup",
+      "disconnectTitle": "Disconnect your {{name}} account?",
+      "disconnectDescription": "You’ll need to sign in again to use {{name}} through LiteLLM.",
+      "signInTo": "Sign in to {{name}}",
+      "retryStatus": "Retry sign-in check",
+      "gatewayAccess": "Available through gateway",
+      "setCredentials": "Set credentials",
+      "withPrompt": "Set up with a prompt",
+      "browserAuth": "Use browser sign-in if your gateway has enabled it for MCP clients.",
+      "emptyPersonal": "No MCP servers are available to your account.",
+      "disconnectFailed": "Could not disconnect the account",
+      "useKey": "Use a LiteLLM virtual key",
+      "keyInstructions": "Set LITELLM_MCP_KEY in your client’s environment. Use a key with access to the selected servers or toolset.",
+      "claudeKey": "In .mcp.json, add this entry under mcpServers.litellm, then restart Claude Code."
     }
   },
   "mcpTools": {

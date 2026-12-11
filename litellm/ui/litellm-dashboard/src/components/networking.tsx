@@ -7553,7 +7553,7 @@ export const getMCPOAuthUserCredentialStatus = async (
     headers: { [globalLitellmHeaderName]: `Bearer ${accessToken}` },
   });
   if (!response.ok) {
-    return { server_id: serverId, has_credential: false, is_expired: false };
+    throw new Error(i18n.t("mcpServers.agentSetup.unavailable"));
   }
   return response.json();
 };

@@ -119,7 +119,7 @@ describe("MCPSemanticFilterSettings", () => {
 
   it("should render", async () => {
     await renderSettings({ accessToken: "test-token" });
-    expect(screen.getByText("Semantic Tool Filtering")).toBeInTheDocument();
+    expect(screen.getByText("How Semantic Filter works")).toBeInTheDocument();
   });
 
   it("should show a login prompt when accessToken is null", () => {
@@ -140,7 +140,7 @@ describe("MCPSemanticFilterSettings", () => {
       error: null,
     } as any);
     await renderSettings({ accessToken: "test-token" });
-    expect(screen.queryByText("Semantic Tool Filtering")).not.toBeInTheDocument();
+    expect(screen.queryByText("How Semantic Filter works")).not.toBeInTheDocument();
   });
 
   it("should show an error alert when data fails to load", async () => {
@@ -166,9 +166,9 @@ describe("MCPSemanticFilterSettings", () => {
     expect(screen.getByText("Connection refused")).toBeInTheDocument();
   });
 
-  it("should render the info alert and form fields when data is loaded", async () => {
+  it("should render the explanation and form fields when data is loaded", async () => {
     await renderSettings({ accessToken: "test-token" });
-    expect(screen.getByText("Semantic Tool Filtering")).toBeInTheDocument();
+    expect(screen.getByText("How Semantic Filter works")).toBeInTheDocument();
     expect(screen.getByText("Enable Semantic Filtering")).toBeInTheDocument();
     expect(screen.getByText("Top K Results")).toBeInTheDocument();
     expect(screen.getByText("Similarity Threshold")).toBeInTheDocument();

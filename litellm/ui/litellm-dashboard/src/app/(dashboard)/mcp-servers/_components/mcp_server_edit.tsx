@@ -48,6 +48,7 @@ import StdioConfiguration from "./StdioConfiguration";
 import { StdioDisabledBanner, TransportSelectItems } from "./StdioAvailability";
 import TokenExchangeFormFields from "./TokenExchangeFormFields";
 import IdJagFormFields from "./IdJagFormFields";
+import { serverTitle } from "@/components/mcp_tools/MCPServerIdentity";
 import OAuthFormFields from "./OAuthFormFields";
 import MCPLogoSelector from "./MCPLogoSelector";
 import EnvVarsSection from "./EnvVarsSection";
@@ -1096,6 +1097,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                     )}
                     <OAuthFormFields
                       isM2M={isM2MFlow}
+                      providerName={!isDelegateAuth ? serverTitle(mcpServer) : undefined}
                       isEditing
                       oauthFlow={{
                         startOAuthFlow,

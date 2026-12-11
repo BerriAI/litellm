@@ -5,7 +5,6 @@ import { useTranslation } from "react-i18next";
 import { Save, Plus, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -346,15 +345,66 @@ const MCPNetworkSettings: React.FC<MCPNetworkSettingsProps> = ({ accessToken }) 
   const storedAllowlistIsEmpty = storedClients.kind === "clients" && storedClients.clients.length === 0;
 
   return (
-    <div className="space-y-6 p-4">
-      <div>
-        <p className="text-lg font-semibold">{t("mcpServers.networkSettings.privateRanges.title")}</p>
+    <div className="max-w-3xl space-y-5">
+      <h2 className="text-lg font-semibold">{t("mcpServers.servers.tabs.networkSettings")}</h2>
+      <section className="space-y-3 border-b pb-5">
+        <h3 className="text-sm font-semibold">{t("mcpServers.networkSettings.allowedClients.title")}</h3>
+        <p className="mt-1 text-sm text-muted-foreground">
+          {t("mcpServers.networkSettings.allowedClients.description")}
+        </p>
+
+        {storedAllowlistIsMalformed && (
+          <p className="mb-2 text-sm text-destructive">
+            {t("mcpServers.networkSettings.allowedClients.malformedWarning")}
+          </p>
+        )}
+        {storedAllowlistIsEmpty && (
+          <p className="mb-2 text-sm text-destructive">{t("mcpServers.networkSettings.allowedClients.emptyWarning")}</p>
+        )}
+        {allowedClients.length > 0 && (
+          <div className="mb-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {allowedClients.map((row) => (
+              <button
+                key={row.key}
+                type="button"
+                className="flex min-w-0 flex-col items-start gap-1 rounded-lg border border-border bg-background p-3 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                onClick={() => setClientDraft(row)}
+              >
+                <span className="w-full truncate text-sm font-medium">{row.alias}</span>
+                <span className="w-full truncate font-mono text-xs text-muted-foreground">{row.value}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setClientDraft({ key: null, alias: "", value: "" })}
+        >
+          <Plus />
+          {t("mcpServers.networkSettings.allowedClients.add")}
+        </Button>
+        <p className="mt-2 text-xs text-muted-foreground">{t("mcpServers.networkSettings.allowedClients.hint")}</p>
+
+        <div className="mt-6 mb-2 flex items-center">
+          <p className="text-sm font-medium">{t("mcpServers.networkSettings.clientIdHeader.title")}</p>
+        </div>
+        <Input
+          aria-label={t("mcpServers.networkSettings.clientIdHeader.ariaLabel")}
+          value={clientIdHeader}
+          placeholder={t("mcpServers.networkSettings.clientIdHeader.placeholder")}
+          onChange={(e) => setClientIdHeader(e.target.value)}
+        />
+        <p className="mt-2 text-xs text-muted-foreground">{t("mcpServers.networkSettings.clientIdHeader.hint")}</p>
+      </section>
+
+      <section className="space-y-3 border-b pb-5">
+        <h3 className="text-sm font-semibold">{t("mcpServers.networkSettings.privateRanges.title")}</h3>
         <p className="mt-1 text-sm text-muted-foreground">
           {t("mcpServers.networkSettings.privateRanges.description")}
         </p>
-      </div>
 
-      <Card className="p-6">
         {currentIp && (
           <div className="mb-4 rounded-lg bg-muted p-3">
             <p className="text-sm">
@@ -411,68 +461,12 @@ const MCPNetworkSettings: React.FC<MCPNetworkSettingsProps> = ({ accessToken }) 
           }}
         />
         <p className="mt-2 text-xs text-muted-foreground">{t("mcpServers.networkSettings.privateRanges.hint")}</p>
-      </Card>
+      </section>
 
-      <div>
-        <p className="text-lg font-semibold">{t("mcpServers.networkSettings.allowedClients.title")}</p>
-        <p className="mt-1 text-sm text-muted-foreground">
-          {t("mcpServers.networkSettings.allowedClients.description")}
-        </p>
-      </div>
-
-      <Card className="p-6">
-        {storedAllowlistIsMalformed && (
-          <p className="mb-2 text-sm text-destructive">
-            {t("mcpServers.networkSettings.allowedClients.malformedWarning")}
-          </p>
-        )}
-        {storedAllowlistIsEmpty && (
-          <p className="mb-2 text-sm text-destructive">{t("mcpServers.networkSettings.allowedClients.emptyWarning")}</p>
-        )}
-        {allowedClients.length > 0 && (
-          <div className="mb-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {allowedClients.map((row) => (
-              <button
-                key={row.key}
-                type="button"
-                className="flex min-w-0 flex-col items-start gap-1 rounded-lg border border-border bg-background p-3 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                onClick={() => setClientDraft(row)}
-              >
-                <span className="w-full truncate text-sm font-medium">{row.alias}</span>
-                <span className="w-full truncate font-mono text-xs text-muted-foreground">{row.value}</span>
-              </button>
-            ))}
-          </div>
-        )}
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={() => setClientDraft({ key: null, alias: "", value: "" })}
-        >
-          <Plus />
-          {t("mcpServers.networkSettings.allowedClients.add")}
-        </Button>
-        <p className="mt-2 text-xs text-muted-foreground">{t("mcpServers.networkSettings.allowedClients.hint")}</p>
-
-        <div className="mt-6 mb-2 flex items-center">
-          <p className="text-sm font-medium">{t("mcpServers.networkSettings.clientIdHeader.title")}</p>
-        </div>
-        <Input
-          aria-label={t("mcpServers.networkSettings.clientIdHeader.ariaLabel")}
-          value={clientIdHeader}
-          placeholder={t("mcpServers.networkSettings.clientIdHeader.placeholder")}
-          onChange={(e) => setClientIdHeader(e.target.value)}
-        />
-        <p className="mt-2 text-xs text-muted-foreground">{t("mcpServers.networkSettings.clientIdHeader.hint")}</p>
-      </Card>
-
-      <div>
-        <p className="text-lg font-semibold">{t("mcpServers.networkSettings.capabilities.title")}</p>
+      <section className="space-y-3 border-b pb-5">
+        <h3 className="text-sm font-semibold">{t("mcpServers.networkSettings.capabilities.title")}</h3>
         <p className="mt-1 text-sm text-muted-foreground">{t("mcpServers.networkSettings.capabilities.description")}</p>
-      </div>
 
-      <Card className="space-y-4 p-6">
         {CAPABILITY_TOGGLES.map(({ capability, labelKey, descriptionKey }) => (
           <div key={capability} className="flex items-center justify-between gap-4">
             <div>
@@ -489,9 +483,9 @@ const MCPNetworkSettings: React.FC<MCPNetworkSettingsProps> = ({ accessToken }) 
             />
           </div>
         ))}
-      </Card>
+      </section>
 
-      <div className="flex justify-end">
+      <div>
         <Button onClick={handleSave} disabled={saving}>
           <Save />
           {t("mcpServers.networkSettings.save")}

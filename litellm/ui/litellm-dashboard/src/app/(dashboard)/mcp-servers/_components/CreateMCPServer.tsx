@@ -74,9 +74,7 @@ import { useMcpFormSchema } from "./schema";
 import { requiredRule, validatorRules } from "@/components/common_components/formRules";
 import { allFieldsValue, mountedPaths, resetFields, setFieldsValue, singleBranchChange } from "./mcpFormStore";
 import { numberControl, notOnlyWhitespace, selectControl, selectTriggerControl, textControl } from "./mcpFieldRules";
-import mcpLogo from "../../../../../public/assets/logos/mcp_logo.png";
-
-export const mcpLogoImg = mcpLogo.src;
+import { Logo } from "@/components/molecules/logo/Logo";
 
 interface CreateMCPServerProps {
   userRole: string;
@@ -376,6 +374,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     }
     // eslint-disable-next-line react-hooks/set-state-in-effect -- Apply the catalog draft when the dialog opens.
     setTransportType(prefillData.transport);
+    setLogoUrl(prefillData.icon_url || undefined);
     form.reset({ ...CREATE_DEFAULTS, ...catalogDraft });
     setFormValues(catalogDraft);
     setAliasManuallyEdited(false);
@@ -453,6 +452,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       toolNameToDisplayName,
       toolNameToDescription,
       logoUrl,
+      displayName: values.server_name === catalogDraft?.server_name ? prefillData?.title : undefined,
       dcrClient: dcrClientRef.current,
     });
     if (built.kind !== "ok") {
@@ -616,6 +616,9 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   }, [isModalVisible, form, clearTools, resetOAuthFlow]);
 
   const isAdmin = isAdminRole(userRole);
+  const submitLabel = isAdmin
+    ? t("mcpServers.createMcpServer.actions.submit")
+    : t("mcpServers.servers.header.submitServer");
 
   const handleFormValuesChange = (changedValues: Record<string, unknown>, allValues: Record<string, unknown>) => {
     // Any change to a mint-relevant field (url, auth_type, oauth_flow_type, client creds/scopes, or the
@@ -806,7 +809,9 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                 &#8592;
               </Button>
             )}
-            <img src={mcpLogoImg} alt={t("mcpServers.createMcpServer.logoAlt")} className="size-5 object-contain" />
+            {logoUrl && (
+              <Logo src={logoUrl} label={prefillData?.title ?? ""} className="size-6 shrink-0 object-contain" />
+            )}
             <DialogTitle className="text-xl font-semibold">
               {isAdmin ? createTitle : t("mcpServers.createMcpServer.title.submitForReview")}
             </DialogTitle>
@@ -824,6 +829,11 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
               >
                 <div className="min-h-0 space-y-4 overflow-y-auto px-1 pb-2">
                   {prefillData && <p className="text-sm text-muted-foreground">{prefillData.description}</p>}
+                  {usesCatalogConnection && isOAuthAuthType && (
+                    <p className="text-sm text-muted-foreground">
+                      {t(isM2MFlow ? "mcpServers.agentSetup.sharedIdentity" : "mcpServers.agentSetup.personalIdentity")}
+                    </p>
+                  )}
                   {prefillData?.http_setup_url && transportType === TRANSPORT.HTTP && (
                     <p className="text-sm text-muted-foreground">
                       {t("mcpServers.createMcpServer.enterDeploymentUrl")}{" "}
@@ -1105,9 +1115,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                   </Button>
                   <Button type="submit" disabled={isLoading} aria-busy={isLoading}>
                     {isLoading && <UiLoadingSpinner className="size-4" />}
-                    {isLoading
-                      ? t("mcpServers.createMcpServer.actions.creating")
-                      : t("mcpServers.createMcpServer.actions.submit")}
+                    {isLoading ? t("mcpServers.createMcpServer.actions.creating") : submitLabel}
                   </Button>
                 </div>
               </form>

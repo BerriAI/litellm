@@ -25,6 +25,7 @@ import WorkerDropdown from "./Navbar/WorkerDropdown/WorkerDropdown";
 interface NavbarProps {
   accessToken: string | null;
   isPublicPage: boolean;
+  compact?: boolean;
   sidebarCollapsed?: boolean;
   onToggleSidebar?: () => void;
   deploymentHealth?: React.ReactNode;
@@ -37,6 +38,7 @@ const NAV_LOGO_CLASS_NAME = "h-auto max-h-full w-auto max-w-full object-contain"
 const Navbar: React.FC<NavbarProps> = ({
   accessToken,
   isPublicPage = false,
+  compact = false,
   sidebarCollapsed = false,
   onToggleSidebar,
   deploymentHealth,
@@ -92,6 +94,7 @@ const Navbar: React.FC<NavbarProps> = ({
                     className={cn(
                       "flex h-10 max-w-48 items-center justify-center overflow-hidden",
                       isPublicPage && "h-8 max-w-36 sm:h-10 sm:max-w-48",
+                      compact && "h-6 max-w-28",
                     )}
                   >
                     <img
@@ -108,7 +111,7 @@ const Navbar: React.FC<NavbarProps> = ({
                   </div>
                 </div>
               </Link>
-              {version && (
+              {!compact && version && (
                 <div className="relative">
                   {!disableBouncingIcon && (
                     <span
@@ -136,7 +139,12 @@ const Navbar: React.FC<NavbarProps> = ({
 
           {publicNavigation}
 
-          {!isPublicPage && (
+          {compact && (
+            <Link href={uiHref("mcp-servers/")} className="ml-4 border-l pl-4 text-sm font-medium hover:underline">
+              {t("mcpServers.servers.header.title")}
+            </Link>
+          )}
+          {!compact && !isPublicPage && (
             <div className="ml-4 flex shrink-0 items-center border-l border-border pl-4">
               <ViewSwitcher />
             </div>
@@ -149,15 +157,17 @@ const Navbar: React.FC<NavbarProps> = ({
               </div>
             )}
 
-            <nav
-              aria-label={t("shell.navbar.productDocs")}
-              className={`flex min-w-0 items-center gap-2 ${showWorkerSwitch ? "border-l border-border pl-4" : ""}`}
-            >
-              <DocsLink />
-              <BlogDropdown />
-            </nav>
+            {!compact && (
+              <nav
+                aria-label={t("shell.navbar.productDocs")}
+                className={`flex min-w-0 items-center gap-2 ${showWorkerSwitch ? "border-l border-border pl-4" : ""}`}
+              >
+                <DocsLink />
+                <BlogDropdown />
+              </nav>
+            )}
 
-            {!hideCommunityLinks && (
+            {!compact && !hideCommunityLinks && (
               <div className="hidden shrink-0 items-center border-l border-border pl-4 sm:flex">
                 <CommunityEngagementButtons />
               </div>
@@ -168,9 +178,13 @@ const Navbar: React.FC<NavbarProps> = ({
                 <div className="flex items-center gap-0.5 rounded-lg bg-muted px-1 py-0 transition-colors hover:bg-accent">
                   <ThemeToggle />
                   <span className="mx-0.5 h-6 w-px shrink-0 bg-border" aria-hidden />
-                  {deploymentHealth}
-                  <NotificationsBell accessToken={accessToken} deploymentHealthLink={deploymentHealthLink} />
-                  <span className="mx-0.5 h-6 w-px shrink-0 bg-border" aria-hidden />
+                  {!compact && (
+                    <>
+                      {deploymentHealth}
+                      <NotificationsBell accessToken={accessToken} deploymentHealthLink={deploymentHealthLink} />
+                      <span className="mx-0.5 h-6 w-px shrink-0 bg-border" aria-hidden />
+                    </>
+                  )}
                   <UserDropdown onLogout={handleLogout} />
                 </div>
               </div>

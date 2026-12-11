@@ -13,6 +13,7 @@ import * as networking from "@/components/networking";
 // Mock the networking module
 vi.mock("@/components/networking", () => ({
   fetchMCPServers: vi.fn(),
+  fetchDiscoverableMCPServers: vi.fn().mockResolvedValue([]),
   fetchMCPServerHealth: vi.fn(),
   deleteMCPServer: vi.fn(),
   getProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
@@ -223,23 +224,21 @@ describe("MCPServers", () => {
 
   it.each(["Admin", "Internal User"])("links a %s to their MCP connections page", async (userRole) => {
     vi.mocked(networking.fetchMCPServers).mockResolvedValue([]);
-
     render(
       <QueryClientProvider client={createQueryClient()}>
         <MCPServers {...defaultProps} userRole={userRole} />
       </QueryClientProvider>,
     );
-
-    const myConnections = await screen.findByRole("link", { name: "My Connections" });
-    expect(myConnections).toBeVisible();
-    expect(myConnections).toHaveAttribute("href", "/ui/connect");
-    for (const name of ["Semantic Filter", "Tool Search", "Network Settings", "Submitted MCPs"]) {
-      const tab = screen.queryByRole("tab", { name });
-      if (userRole === "Admin") {
-        expect(tab).toBeVisible();
-      } else {
-        expect(tab).not.toBeInTheDocument();
-      }
+    const personal = screen.getByRole("link", { name: "My Connections" });
+    expect(personal).toHaveAttribute("href", "/ui/connect");
+    expect(personal.parentElement?.firstElementChild).toBe(personal);
+    const settings = screen.queryByRole("button", { name: "Settings", exact: true });
+    if (userRole === "Admin") {
+      await userEvent.click(settings!);
+      expect(await screen.findByRole("menuitem", { name: "Semantic Filter" })).toBeVisible();
+      await userEvent.keyboard("{Escape}");
+    } else {
+      expect(settings).not.toBeInTheDocument();
     }
     expect(
       screen.getByRole("button", {
@@ -416,6 +415,7 @@ describe("MCPServers", () => {
     await waitFor(() => expect(globalThis.fetch).toHaveBeenCalled());
 
     await user.click(await screen.findByRole("button", { name: "+ Submit MCP Server" }));
+    await user.click(await screen.findByRole("button", { name: "+ Custom Server", exact: true }));
     await user.click(await screen.findByRole("combobox", { name: /Transport Type/ }));
 
     expect(await screen.findByRole("option", { name: /Standard Input\/Output \(stdio\)/ })).toHaveAttribute(

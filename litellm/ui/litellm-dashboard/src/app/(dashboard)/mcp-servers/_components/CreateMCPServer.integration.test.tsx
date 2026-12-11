@@ -161,7 +161,7 @@ describe("CreateMCPServer", () => {
     });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
+      fireEvent.click(screen.getByRole("button", { name: /Submit MCP Server$/ }));
     });
 
     await waitFor(() => expect(networking.registerMCPServer).toHaveBeenCalledTimes(1));
@@ -2001,7 +2001,7 @@ describe("CreateMCPServer", () => {
       const slack = registry.servers.find((entry) => entry.name === "slack")!;
       render(<CreateMCPServer {...defaultProps} prefillData={slack} />);
 
-      const signIn = await screen.findByRole("button", { name: "Sign in with Slack" });
+      const signIn = await screen.findByRole("button", { name: "Sign in to Slack" });
       const clientId = screen.getByLabelText("Client ID", { exact: true });
       const secret = screen.getByLabelText("Client Secret", { exact: true });
       expect(clientId).toBeVisible();

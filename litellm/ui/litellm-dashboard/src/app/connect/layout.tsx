@@ -12,7 +12,7 @@ export default function ConnectLayout({ children }: { children: React.ReactNode 
   return (
     <ThemeProvider accessToken={accessToken}>
       <div className="flex h-screen flex-col">
-        <Navbar accessToken={accessToken} isPublicPage={false} />
+        <Navbar compact accessToken={accessToken} isPublicPage={false} />
         <div className="min-h-0 flex-1 overflow-auto">{children}</div>
       </div>
     </ThemeProvider>

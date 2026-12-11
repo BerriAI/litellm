@@ -508,11 +508,11 @@ export interface MCPServer {
   env_vars?: MCPEnvVar[] | null;
 }
 
-export function mcpServerDisplayName(server: MCPServer): string {
+export function mcpServerDisplayName(server: MCPServer, fallback = server.server_id): string {
   const title = server.mcp_info?.display_name;
   const displayName = typeof title === "string" ? title.trim() : "";
   if (displayName) return displayName;
-  return server.server_name || server.alias || server.server_id;
+  return server.server_name || server.alias || fallback;
 }
 
 /** One environment variable entry on an MCP server. */
