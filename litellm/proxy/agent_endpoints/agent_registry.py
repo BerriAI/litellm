@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, runtime_checkable
@@ -94,6 +95,9 @@ class AgentRecord(Protocol):
 
     @property
     def kill_switch(self) -> Mapping[str, object] | None: ...
+
+    @property
+    def static_headers(self) -> Mapping[str, object] | None: ...
 
     @property
     def spend(self) -> float: ...
@@ -374,6 +378,60 @@ def serialize_agent_kill_switch(incoming: object, existing: object) -> str:
         _KILL_SWITCH_ADAPTER.validate_python(incoming), parse_agent_kill_switch(existing)
     )
     return safe_dumps(restored.model_dump() if restored is not None else None)
+
+
+_STATIC_HEADERS_ADAPTER: Final[TypeAdapter[Mapping[str, str]]] = TypeAdapter(Mapping[str, str])
+_EMPTY_STATIC_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
+
+
+def redact_agent_static_headers(
+    headers: Mapping[str, str] | None,
+) -> dict[str, str] | None:  # mutable-ok: AgentResponse.static_headers is declared as a plain dict, not Mapping
+    return None if headers is None else {name: REDACTED_BY_LITELM_STRING for name in headers}
+
+
+def _parse_agent_static_headers(value: object) -> Mapping[str, str]:
+    if value is None:
+        return _EMPTY_STATIC_HEADERS
+    if isinstance(value, str):
+        return _STATIC_HEADERS_ADAPTER.validate_json(value)
+    return _STATIC_HEADERS_ADAPTER.validate_python(value)
+
+
+@dataclass(frozen=True, slots=True)
+class MaskedStaticHeadersWithoutValue:
+    names: tuple[str, ...]
+
+
+def serialize_agent_static_headers(
+    incoming: Mapping[str, str] | None, existing: object
+) -> str | MaskedStaticHeadersWithoutValue:
+    """A header sent back as the redaction marker keeps its stored value. One with no stored value is a failure,
+    because dropping it would leave the agent without that header and nobody would notice until a call fails."""
+    headers: Final = incoming or _EMPTY_STATIC_HEADERS
+    stored: Final = _parse_agent_static_headers(existing)
+    unknown: Final = tuple(
+        sorted(name for name, value in headers.items() if value == REDACTED_BY_LITELM_STRING and name not in stored)
+    )
+    if unknown:
+        return MaskedStaticHeadersWithoutValue(names=unknown)
+    return safe_dumps(
+        {name: stored[name] if value == REDACTED_BY_LITELM_STRING else value for name, value in headers.items()}
+    )
+
+
+def _static_headers_for_write(incoming: Mapping[str, str] | None, existing: object) -> str:
+    match serialize_agent_static_headers(incoming, existing):
+        case str() as serialized:
+            return serialized
+        case MaskedStaticHeadersWithoutValue(names=names):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"static_headers {', '.join(names)} sent as {REDACTED_BY_LITELM_STRING} but no value is stored "
+                    "under that name. Send the real header value."
+                ),
+            )
 
 
 _MISSING_AGENT_PARAM: Final = object()
@@ -713,7 +771,9 @@ class AgentRegistry:
 
             # Serialize static_headers
             static_headers_obj: Final = agent.get("static_headers")
-            static_headers_val: Final[str | None] = safe_dumps(dict(static_headers_obj)) if static_headers_obj else None
+            static_headers_val: Final[str | None] = (
+                _static_headers_for_write(static_headers_obj, None) if static_headers_obj else None
+            )
 
             extra_headers_val: Final = agent.get("extra_headers")
             access_group_ids_val: Final = agent.get("access_group_ids")
@@ -852,8 +912,9 @@ class AgentRegistry:
                 if rate_field in agent:
                     update_data[rate_field] = agent.get(rate_field)
             if "static_headers" in agent:
-                headers_value: Final = agent.get("static_headers")
-                update_data["static_headers"] = safe_dumps(dict(headers_value) if headers_value is not None else {})
+                update_data["static_headers"] = _static_headers_for_write(
+                    agent.get("static_headers"), existing_agent.get("static_headers")
+                )
             if "extra_headers" in agent:
                 extra_headers_value: Final = agent.get("extra_headers")
                 update_data["extra_headers"] = extra_headers_value if extra_headers_value is not None else []
@@ -930,9 +991,8 @@ class AgentRegistry:
             agent_card_params: Final[str] = safe_dumps(agent_card_params_dict)
 
             # Serialize static_headers for update
-            static_headers_obj_u: Final = agent.get("static_headers")
-            static_headers_val_u: Final[str] = (
-                safe_dumps(dict(static_headers_obj_u)) if static_headers_obj_u is not None else safe_dumps({})
+            static_headers_val_u: Final[str] = _static_headers_for_write(
+                agent.get("static_headers"), existing_row.static_headers if existing_row is not None else None
             )
             extra_headers_val_u: Final = agent.get("extra_headers") or []
             access_group_ids_val_u: Final = tuple(dict.fromkeys(agent.get("access_group_ids") or ()))
