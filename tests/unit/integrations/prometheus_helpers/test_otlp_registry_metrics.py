@@ -1,0 +1,110 @@
+"""Metrics the proxy creates outside the Prometheus callback are read from the registry and pushed as deltas."""
+
+from typing import Final
+
+import pytest
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+from prometheus_client.metrics_core import Metric
+
+from litellm.integrations.prometheus_helpers.otlp_push_metrics import HistogramPoint, PushedMetric
+from litellm.integrations.prometheus_helpers.otlp_registry_metrics import RegistryMetricsReader
+
+
+@pytest.fixture
+def registry() -> CollectorRegistry:
+    return CollectorRegistry()
+
+
+def _reader(registry: CollectorRegistry, pushed_elsewhere: tuple[str, ...] = ()) -> RegistryMetricsReader:
+    return RegistryMetricsReader(registry=registry, pushed_elsewhere=lambda: pushed_elsewhere)
+
+
+def test_a_counter_is_read_as_its_increase_since_the_previous_read(registry: CollectorRegistry) -> None:
+    rejected: Final = Counter("litellm_admission_rejected_requests_total", "Rejected", ("reason",), registry=registry)
+    reader: Final = _reader(registry)
+    rejected.labels("queue_full").inc(3)
+
+    first: Final = reader.read()
+    rejected.labels("queue_full").inc(2)
+    rejected.labels("timeout").inc()
+    second: Final = reader.read()
+    third: Final = reader.read()
+
+    assert first.counters == {"litellm_admission_rejected_requests": {("queue_full",): 3.0}}
+    assert second.counters == {"litellm_admission_rejected_requests": {("queue_full",): 2.0, ("timeout",): 1.0}}
+    assert third.counters == {}
+    assert first.metrics["litellm_admission_rejected_requests"] == PushedMetric(
+        "litellm_admission_rejected_requests", "counter", "Rejected", ("reason",)
+    )
+
+
+def test_a_gauge_is_read_as_its_current_value_on_every_read(registry: CollectorRegistry) -> None:
+    in_flight: Final = Gauge("litellm_in_flight_requests", "In flight", registry=registry)
+    reader: Final = _reader(registry)
+    in_flight.inc(4)
+
+    first: Final = reader.read()
+    in_flight.dec()
+    second: Final = reader.read()
+
+    assert first.gauges == {"litellm_in_flight_requests": {(): 4.0}}
+    assert second.gauges == {"litellm_in_flight_requests": {(): 3.0}}
+
+
+def test_a_histogram_is_read_as_the_observations_since_the_previous_read(registry: CollectorRegistry) -> None:
+    latency: Final = Histogram("litellm_redis_latency", "Latency", ("redis",), buckets=(0.1, 1.0), registry=registry)
+    reader: Final = _reader(registry)
+    latency.labels("redis").observe(0.05)
+    latency.labels("redis").observe(0.5)
+
+    first: Final = reader.read()
+    latency.labels("redis").observe(5.0)
+    second: Final = reader.read()
+    third: Final = reader.read()
+
+    assert first.metrics["litellm_redis_latency"].upper_bounds == (0.1, 1.0)
+    assert first.histograms == {
+        "litellm_redis_latency": {("redis",): HistogramPoint((1, 1, 0), pytest.approx(0.55), 2, None, None)}
+    }
+    assert second.histograms == {"litellm_redis_latency": {("redis",): HistogramPoint((0, 0, 1), 5.0, 1, None, None)}}
+    assert third.histograms == {}
+
+
+def test_metrics_the_callback_pushes_and_metrics_of_other_libraries_are_not_read(registry: CollectorRegistry) -> None:
+    Counter("litellm_requests_metric", "Pushed by the callback", registry=registry).inc()
+    Gauge("litellm_remaining_team_budget_metric", "Pushed by the callback", registry=registry).set(1)
+    Gauge("process_open_fds", "Not a LiteLLM metric", registry=registry).set(9)
+    Gauge("litellm_in_flight_requests", "In flight", registry=registry).set(2)
+
+    read: Final = _reader(
+        registry, pushed_elsewhere=("litellm_requests_metric", "litellm_remaining_team_budget_metric")
+    ).read()
+
+    assert set(read.metrics) == {"litellm_in_flight_requests"}
+    assert read.counters == {}
+    assert read.gauges == {"litellm_in_flight_requests": {(): 2.0}}
+
+
+def test_a_metric_registered_after_the_reader_was_built_is_read(registry: CollectorRegistry) -> None:
+    reader: Final = _reader(registry)
+    assert reader.read().gauges == {}
+
+    Gauge("litellm_in_flight_requests", "In flight", registry=registry).set(1)
+
+    assert reader.read().gauges == {"litellm_in_flight_requests": {(): 1.0}}
+
+
+def test_a_collector_the_callback_pushes_is_never_collected(registry: CollectorRegistry) -> None:
+    class HighCardinalityCollector:
+        def describe(self) -> list[Metric]:
+            return [Metric("litellm_requests_metric", "Pushed by the callback", "counter")]
+
+        def collect(self) -> list[Metric]:
+            raise AssertionError("collected a metric the callback already pushes")
+
+    registry.register(HighCardinalityCollector())
+    Gauge("litellm_in_flight_requests", "In flight", registry=registry).set(2)
+
+    read: Final = _reader(registry, pushed_elsewhere=("litellm_requests_metric",)).read()
+
+    assert read.gauges == {"litellm_in_flight_requests": {(): 2.0}}

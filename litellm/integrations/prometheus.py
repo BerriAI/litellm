@@ -734,7 +734,7 @@ class PrometheusLogger(CustomLogger):
         **kwargs: object,
     ):
         try:
-            from prometheus_client import Counter, Gauge, Histogram
+            from prometheus_client import REGISTRY, Counter, Gauge, Histogram
 
             # Validate the caller-identity mode before any collector registers so an
             # invalid value cannot leave partially-registered metrics behind in the
@@ -797,6 +797,7 @@ class PrometheusLogger(CustomLogger):
                     push_interval_seconds,
                     pushed_metric_classes,
                 )
+                from litellm.integrations.prometheus_helpers.otlp_registry_metrics import RegistryMetricsReader
 
                 _keeps_prometheus: Final = _export_mode == "both"
                 _configured_gauge_ttl: Final = _positive_or_ignored(
@@ -831,6 +832,9 @@ class PrometheusLogger(CustomLogger):
                     store=_push_store,
                     exporter=otlp_metric_exporter or build_otlp_metric_exporter(),
                     interval_seconds=push_interval_seconds(os.environ),
+                    read_registry_metrics=RegistryMetricsReader(
+                        registry=REGISTRY, pushed_elsewhere=lambda: _push_store.metrics.keys()
+                    ).read,
                 )
                 self.otlp_metrics_pusher.start()
 

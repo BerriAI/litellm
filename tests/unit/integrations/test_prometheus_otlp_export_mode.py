@@ -9,7 +9,8 @@ from typing import Final, TypeAlias
 import pytest
 from fastapi import FastAPI
 from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
-from prometheus_client import REGISTRY, CollectorRegistry, Gauge, generate_latest
+from prometheus_client import REGISTRY, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
+from prometheus_client.metrics_core import Metric
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
@@ -384,3 +385,59 @@ def test_a_counter_idle_past_the_gauge_ttl_is_still_pushed(
     logger.otlp_metrics_pusher.push()
 
     assert sorted(attributes["hashed_api_key"] for attributes, _ in _points(exporter.pushes[0], name)) == ["a", "b"]
+
+
+@pytest.mark.parametrize("mode", ["otlp", "both"])
+def test_metrics_created_outside_the_callback_are_pushed_as_deltas_and_current_values(
+    mode: str, pushing_logger: PushingLogger
+) -> None:
+    logger, exporter = pushing_logger(mode)
+    in_flight: Final = Gauge("litellm_in_flight_requests", "In flight")
+    redis_failures: Final = Counter("litellm_redis_failed_requests", "Failures", ["redis", "error_class"])
+    redis_latency: Final = Histogram("litellm_redis_latency", "Latency", ["redis"], buckets=(0.1, 1.0))
+    labels: Final = _label_values(logger, "litellm_proxy_total_requests_metric")
+
+    in_flight.set(7)
+    redis_failures.labels("redis", "TimeoutError").inc(2)
+    redis_latency.labels("redis").observe(0.5)
+    logger.litellm_proxy_total_requests_metric.labels(**labels).inc()
+    logger.otlp_metrics_pusher.push()
+    redis_failures.labels("redis", "TimeoutError").inc()
+    logger.otlp_metrics_pusher.push()
+
+    first, second = (
+        {m["name"]: m["data"] for m in push["resource_metrics"][0]["scope_metrics"][0]["metrics"]}
+        for push in exporter.pushes
+    )
+    assert _points(exporter.pushes[0], "litellm_in_flight_requests") == [({}, 7.0)]
+    assert _points(exporter.pushes[1], "litellm_in_flight_requests") == [({}, 7.0)]
+    assert _points(exporter.pushes[0], "litellm_redis_failed_requests") == [
+        ({"redis": "redis", "error_class": "TimeoutError"}, 2.0)
+    ]
+    assert _points(exporter.pushes[1], "litellm_redis_failed_requests") == [
+        ({"redis": "redis", "error_class": "TimeoutError"}, 1.0)
+    ]
+    assert first["litellm_redis_failed_requests"]["aggregation_temporality"] == 1, "delta"
+    (latency,) = first["litellm_redis_latency"]["data_points"]
+    assert (latency["bucket_counts"], latency["explicit_bounds"], latency["count"]) == ([0, 1, 0], [0.1, 1.0], 1)
+    assert first["litellm_redis_latency"]["aggregation_temporality"] == 1, "delta"
+    assert "litellm_redis_latency" not in second, "nothing was observed in the second window"
+    assert _points(exporter.pushes[0], "litellm_proxy_total_requests_metric") == [(labels, 1.0)], "pushed once"
+
+
+def test_a_collector_that_fails_to_collect_does_not_stop_the_callback_metrics(pushing_logger: PushingLogger) -> None:
+    class BrokenCollector:
+        def describe(self) -> list[Metric]:
+            return [Metric("litellm_broken", "Broken", "gauge")]
+
+        def collect(self) -> list[Metric]:
+            raise RuntimeError("collect failed")
+
+    logger, exporter = pushing_logger("otlp")
+    REGISTRY.register(BrokenCollector())
+    labels: Final = _label_values(logger, "litellm_proxy_total_requests_metric")
+
+    logger.litellm_proxy_total_requests_metric.labels(**labels).inc()
+
+    assert logger.otlp_metrics_pusher.push()
+    assert _points(exporter.pushes[0], "litellm_proxy_total_requests_metric") == [(labels, 1.0)]

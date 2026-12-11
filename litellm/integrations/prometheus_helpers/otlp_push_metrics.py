@@ -16,7 +16,7 @@ import threading
 import time
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
@@ -61,8 +61,9 @@ class HistogramPoint:
     bucket_counts: tuple[int, ...]
     total: float
     count: int
-    minimum: float
-    maximum: float
+    # None when the smallest and largest observation are not known, as for a histogram read from a registry
+    minimum: float | None
+    maximum: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +81,26 @@ class DrainedMetrics:
         return sum(
             len(series) for series in chain(self.counters.values(), self.histograms.values(), self.gauges.values())
         )
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryMetrics:
+    """The metrics one push reads from a Prometheus registry, keyed like ``DrainedMetrics``, with their
+    descriptions."""
+
+    metrics: Mapping[str, PushedMetric]
+    counters: Mapping[str, Mapping[_LabelValues, float]]
+    histograms: Mapping[str, Mapping[_LabelValues, HistogramPoint]]
+    gauges: Mapping[str, Mapping[_LabelValues, float]]
+
+
+def _with_registry_metrics(drained: DrainedMetrics, read: RegistryMetrics) -> DrainedMetrics:
+    return replace(
+        drained,
+        counters={**read.counters, **drained.counters},
+        histograms={**read.histograms, **drained.histograms},
+        gauges={**read.gauges, **drained.gauges},
+    )
 
 
 @dataclass(slots=True)
@@ -502,8 +523,8 @@ def otlp_metrics_data(drained: DrainedMetrics, metrics: Mapping[str, PushedMetri
                         sum=point.total,
                         bucket_counts=point.bucket_counts,
                         explicit_bounds=metrics[name].upper_bounds,
-                        min=point.minimum,
-                        max=point.maximum,
+                        min=point.minimum,  # pyright: ignore[reportArgumentType]  # OTLP min and max are optional, None leaves them unset
+                        max=point.maximum,  # pyright: ignore[reportArgumentType]  # OTLP min and max are optional, None leaves them unset
                     )
                     for labels, point in series.items()
                 ],
@@ -582,6 +603,9 @@ def push_interval_seconds(environ: Mapping[str, str]) -> float:
     return DEFAULT_PUSH_INTERVAL_SECONDS
 
 
+_NO_REGISTRY_METRICS: Final = RegistryMetrics(metrics={}, counters={}, histograms={}, gauges={})
+
+
 class OtlpMetricsPusher:
     """Drains a store on a timer and exports it. A failed export drops that window, as the OpenTelemetry SDK
     does, so an unreachable receiver cannot grow the worker's memory."""
@@ -592,8 +616,10 @@ class OtlpMetricsPusher:
         exporter: MetricsExporter,
         interval_seconds: float,
         instance_id: str | None = None,
+        read_registry_metrics: Callable[[], RegistryMetrics] | None = None,
     ) -> None:
         self._store: Final = store
+        self._read_registry_metrics: Final = read_registry_metrics
         self._exporter: Final = exporter
         self._interval_seconds: Final = interval_seconds
         self._instance_id: Final = instance_id or _worker_instance_id()
@@ -617,12 +643,13 @@ class OtlpMetricsPusher:
         from opentelemetry.sdk.metrics.export import MetricExportResult
 
         with self._push_lock:
-            drained: Final = self._store.drain()
+            read: Final = self._read_registry()
+            drained: Final = _with_registry_metrics(self._store.drain(), read)
             if drained.series_count == 0:
                 return True
             try:
                 result: Final = self._exporter.export(
-                    otlp_metrics_data(drained, self._store.metrics, self._instance_id)
+                    otlp_metrics_data(drained, {**read.metrics, **self._store.metrics}, self._instance_id)
                 )
             except Exception as error:  # noqa: BLE001  # any exporter error drops one window, never the push thread
                 verbose_logger.warning("OTLP metrics push failed, %s series dropped: %s", drained.series_count, error)
@@ -631,6 +658,15 @@ class OtlpMetricsPusher:
                 return True
             verbose_logger.warning("OTLP metrics push failed, %s series dropped", drained.series_count)
             return False
+
+    def _read_registry(self) -> RegistryMetrics:
+        if self._read_registry_metrics is None:
+            return _NO_REGISTRY_METRICS
+        try:
+            return self._read_registry_metrics()
+        except Exception as error:  # noqa: BLE001  # a collector that fails to collect must not stop the callback's metrics
+            verbose_logger.warning("OTLP metrics push skipped the registry metrics: %s", error)
+            return _NO_REGISTRY_METRICS
 
     def _run(self) -> None:
         while not self._stopped.wait(self._interval_seconds):
