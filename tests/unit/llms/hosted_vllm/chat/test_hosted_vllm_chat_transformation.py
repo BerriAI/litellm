@@ -770,3 +770,51 @@ def test_hosted_vllm_tools_are_rewritten_without_touching_the_callers_tool() -> 
         }
     ]
     assert tools == tools_before
+
+
+@pytest.mark.parametrize(
+    ("message_fields", "expected_reasoning"),
+    [
+        ({"reasoning": "6 * 7 = 42"}, "6 * 7 = 42"),
+        ({"reasoning_content": None, "reasoning": "6 * 7 = 42"}, "6 * 7 = 42"),
+        ({"reasoning_content": "", "reasoning": "6 * 7 = 42"}, "6 * 7 = 42"),
+        ({"reasoning_content": "primary", "reasoning": None}, "primary"),
+    ],
+)
+def test_hosted_vllm_transform_response_reads_reasoning_field(
+    message_fields: dict[str, object], expected_reasoning: str
+) -> None:
+    raw_response: Final = httpx.Response(
+        status_code=200,
+        json={
+            "id": "chatcmpl-vllm",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "qwen3-32b",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "42", **message_fields},
+                }
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15},
+        },
+    )
+
+    response: Final = HostedVLLMChatConfig().transform_response(
+        model="qwen3-32b",
+        raw_response=raw_response,
+        model_response=ModelResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        messages=[{"role": "user", "content": "What is 6 * 7?"}],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+    message: Final = response.choices[0].message
+    assert message.content == "42"
+    assert message.reasoning_content == expected_reasoning
+    assert not hasattr(message, "reasoning")
