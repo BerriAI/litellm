@@ -70,9 +70,13 @@ _BEDROCK_CATALOG_PROVIDERS: Final = frozenset({"bedrock", "bedrock_converse"})
 
 
 def _openai_breakpoint_flag(entry: Mapping[str, object]) -> bool | None:
-    dedicated: Final = entry.get("supports_openai_prompt_cache_breakpoint")
-    flag: Final = entry.get("supports_prompt_cache_breakpoint") if dedicated is None else dedicated
-    return flag if isinstance(flag, bool) else None
+    flags: Final = (
+        entry.get("supports_openai_prompt_cache_breakpoint"),
+        entry.get("supports_prompt_cache_breakpoint"),
+    )
+    if any(flag is False for flag in flags):
+        return False
+    return next((flag for flag in flags if isinstance(flag, bool)), None)
 
 
 def _bedrock_catalog_breakpoint_flag(key: str) -> bool | None:
@@ -82,8 +86,7 @@ def _bedrock_catalog_breakpoint_flag(key: str) -> bool | None:
     entry: Final = _PARAMS_DICT_ADAPTER.validate_python(raw)
     if entry.get("litellm_provider") not in _BEDROCK_CATALOG_PROVIDERS:
         return None
-    flag: Final = entry.get("supports_openai_prompt_cache_breakpoint")
-    return flag if isinstance(flag, bool) else None
+    return _openai_breakpoint_flag(entry)
 
 
 def _bedrock_catalog_keys(name: str) -> tuple[str, str]:

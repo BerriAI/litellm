@@ -564,6 +564,29 @@ async def test_native_chat_does_not_inherit_non_bedrock_catalog_breakpoint_suppo
 
 
 @pytest.mark.parametrize(
+    "registered",
+    [
+        {"supports_prompt_cache_breakpoint": False},
+        {"supports_openai_prompt_cache_breakpoint": False, "supports_prompt_cache_breakpoint": True},
+    ],
+)
+async def test_native_chat_honors_a_registered_breakpoint_opt_out_under_either_flag_name(
+    local_cost_map: None, registered: dict[str, object]
+) -> None:
+    model: Final = "global.openai.gpt-6.1-sol"
+    litellm.register_model({model: registered})
+
+    body: Final = await _transformed_body(
+        model, _messages_with_a_marked_prefix(EXPLICIT_BREAKPOINT), {"drop_params": True}, False
+    )
+
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": "stable prefix"},
+        {"type": "text", "text": "variable suffix"},
+    ]
+
+
+@pytest.mark.parametrize(
     "breakpoint, sent",
     [
         ({"mode": "explicit", "ttl": "30m"}, EXPLICIT_BREAKPOINT),
