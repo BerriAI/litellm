@@ -21,9 +21,11 @@ from litellm.constants import (
     SPEND_LOG_CLEANUP_RUN_BUDGET_SECONDS,
 )
 from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import (
+    DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM,
     SPEND_LOG_CLEANUP_BOUND_SETTINGS,
     SPEND_LOG_RETENTION_JOB,
     SPEND_LOG_SIZE_CHECK_JOB,
+    SPEND_LOG_SIZE_CLEANUP_STATE_PARAM,
     SizeCleanupState,
     SpendLogCleanup,
     SpendLogStorage,
@@ -828,7 +830,6 @@ _DAILY_SPEND_ROLLUPS: Final = (
     "LiteLLM_DailyUserSpend",
     "LiteLLM_DailyTeamSpend",
     "LiteLLM_DailyOrganizationSpend",
-    "LiteLLM_DailyEndUserSpend",
     "LiteLLM_DailyAgentSpend",
     "LiteLLM_DailyCustomerMemberSpend",
     "LiteLLM_DailyGlobalSpend",
@@ -847,101 +848,115 @@ def _endless_backlog_db(clock: _ManualClock) -> MagicMock:
     return db
 
 
+def _pruned_before_writes(db: MagicMock) -> list[object]:
+    return [
+        call[0][2]
+        for call in db.execute_raw.call_args_list
+        if call[0][1:2] == (DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM,)
+    ]
+
+
+def _daily_rollup_deletes(db: MagicMock) -> list[tuple[str, object]]:
+    return [
+        (call[0][0].split('"')[1], call[0][1])
+        for call in db.execute_raw.call_args_list
+        if call[0][0].split('"')[1] in _DAILY_SPEND_ROLLUPS
+    ]
+
+
 @pytest.mark.asyncio
-async def test_daily_spend_retention_alone_prunes_the_seven_entity_rollups_by_calendar_day():
-    client = _mock_prisma_for_retention([0] * 7)
+async def test_daily_spend_retention_alone_prunes_six_entity_rollups_by_calendar_day_and_never_the_customer_one():
+    client = _mock_prisma_for_retention([1] + [0] * 6)
     cleaner = SpendLogCleanup(general_settings={"maximum_daily_spend_retention_period": "90d"})
     cutoff_day_before_the_run = (datetime.now(timezone.utc) - timedelta(days=90)).date().isoformat()
     await cleaner.cleanup_old_spend_logs(client)
     cutoff_day_after_the_run = (datetime.now(timezone.utc) - timedelta(days=90)).date().isoformat()
     calls = client.db.execute_raw.call_args_list
-    assert tuple(call[0][0].split('"')[1] for call in calls) == _DAILY_SPEND_ROLLUPS
-    assert all('WHERE "date" < $1' in call[0][0] for call in calls)
-    assert {call[0][1] for call in calls} <= {cutoff_day_before_the_run, cutoff_day_after_the_run}
+    deletes = _daily_rollup_deletes(client.db)
+    assert tuple(table for table, _ in deletes) == _DAILY_SPEND_ROLLUPS
+    assert all('WHERE "date" < $1' in call[0][0] for call in calls[1:])
+    assert {day for _, day in deletes} <= {cutoff_day_before_the_run, cutoff_day_after_the_run}
+    assert not any("LiteLLM_DailyEndUserSpend" in call[0][0] for call in calls)
 
 
-@pytest.mark.parametrize(
-    ("configured", "expected"),
-    [
-        ("30d", "2026-01-30"),
-        (30, "2026-01-30"),
-        ("0d", "2026-03-01"),
-        ("36500d", "1926-03-26"),
-        (None, None),
-        ("soon", None),
-        (1.5, None),
-        ("999999d", None),
-        ("9999999d", None),
-        (1000000000, None),
-        ("99999999999mo", None),
-    ],
-)
-def test_the_daily_spend_cutoff_day_is_the_utc_day_one_period_before_now(configured, expected):
-    now = datetime(2026, 3, 1, 0, 30, tzinfo=timezone.utc)
+@pytest.mark.asyncio
+async def test_the_day_the_daily_rollups_are_pruned_before_is_recorded_before_any_of_their_rows_is_deleted():
+    client = _mock_prisma_for_retention([1] + [0] * 6)
+    cleaner = SpendLogCleanup(general_settings={"maximum_daily_spend_retention_period": "90d"})
 
-    assert SpendLogCleanup.daily_spend_cutoff_day({"maximum_daily_spend_retention_period": configured}, now) == expected
+    await cleaner.cleanup_old_spend_logs(client)
+
+    (recorded_day,) = _pruned_before_writes(client.db)
+    assert client.db.execute_raw.call_args_list[0][0][1:] == (DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM, recorded_day)
+    assert [day for _, day in _daily_rollup_deletes(client.db)] == [recorded_day] * len(_DAILY_SPEND_ROLLUPS)
 
 
-_DAILY_SPEND_RETENTION: Final = "maximum_daily_spend_retention_period"
+@pytest.mark.asyncio
+async def test_no_daily_rollup_row_is_deleted_when_the_day_they_are_pruned_before_cannot_be_recorded(caplog):
+    db = MagicMock()
+    _wire_tx(db)
+
+    async def _execute_raw(sql: str, *args: object) -> int:
+        if args[:1] == (DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM,):
+            raise RuntimeError("config table is locked")
+        return 0
+
+    db.execute_raw = AsyncMock(side_effect=_execute_raw)
+    cleaner = SpendLogCleanup(
+        general_settings={
+            "maximum_daily_tag_spend_retention_period": "90d",
+            "maximum_daily_spend_retention_period": "90d",
+        }
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        outcome = await cleaner.cleanup_old_spend_logs(MagicMock(db=db))
+
+    assert outcome == "aborted"
+    assert _daily_rollup_deletes(db) == []
+    assert any('"LiteLLM_DailyTagSpend"' in call[0][0] for call in db.execute_raw.call_args_list)
+    (summary,) = [
+        record.getMessage() for record in caplog.records if "Spend log cleanup run finished" in record.getMessage()
+    ]
+    assert [table for table in _DAILY_SPEND_ROLLUPS if f"{table}: deleted=0 stop_reason=aborted" in summary] == list(
+        _DAILY_SPEND_ROLLUPS
+    )
+    assert any("config table is locked" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("configured", "expected"),
-    [
-        (
-            "30d",
-            [
-                ("INFO", f"Checking {_DAILY_SPEND_RETENTION}: 30d"),
-                ("INFO", f"{_DAILY_SPEND_RETENTION} set to 2592000 seconds"),
-            ],
-        ),
-        (
-            30,
-            [
-                ("INFO", f"Checking {_DAILY_SPEND_RETENTION}: 30"),
-                (
-                    "WARNING",
-                    f"{_DAILY_SPEND_RETENTION} is an integer (30); treating as days. "
-                    "Use a string like '3d' to be explicit.",
-                ),
-                ("INFO", f"{_DAILY_SPEND_RETENTION} set to 2592000 seconds"),
-            ],
-        ),
-        (
-            "soon",
-            [
-                ("INFO", f"Checking {_DAILY_SPEND_RETENTION}: soon"),
-                ("WARNING", f"Invalid {_DAILY_SPEND_RETENTION} value: soon, error: Invalid duration format"),
-            ],
-        ),
-        (
-            -3,
-            [
-                ("INFO", f"Checking {_DAILY_SPEND_RETENTION}: -3"),
-                (
-                    "WARNING",
-                    f"{_DAILY_SPEND_RETENTION} is an integer (-3); treating as days. "
-                    "Use a string like '3d' to be explicit.",
-                ),
-                ("WARNING", f"Invalid {_DAILY_SPEND_RETENTION} value: -3d, error: Invalid duration format"),
-            ],
-        ),
-        (None, [("INFO", f"Checking {_DAILY_SPEND_RETENTION}: None")]),
-    ],
+    "budget_runs_out",
+    ["before the day is recorded", "while the day is being recorded"],
 )
-async def test_a_cleanup_run_logs_once_how_it_read_the_daily_spend_retention(caplog, configured, expected):
-    client = _mock_prisma_for_retention([0] * 7)
-    cleaner = SpendLogCleanup(general_settings={_DAILY_SPEND_RETENTION: configured})
+async def test_a_run_out_of_budget_deletes_no_daily_rollup_row_and_reports_the_budget_not_a_fault(budget_runs_out):
+    clock: Final = _ManualClock()
+    db = MagicMock()
+    _wire_tx(db)
 
-    with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
-        await cleaner.cleanup_old_spend_logs(client)
+    async def _execute_raw(sql: str, *args: object) -> int:
+        if '"LiteLLM_DailyTagSpend"' in sql and budget_runs_out == "before the day is recorded":
+            clock.advance(60)
+        if args[:1] == (DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM,):
+            clock.advance(60)
+            raise RuntimeError("canceling statement due to statement timeout")
+        return 0
 
-    assert [
-        (record.levelname, record.getMessage())
-        for record in caplog.records
-        if _DAILY_SPEND_RETENTION in record.getMessage()
-    ] == expected
+    db.execute_raw = AsyncMock(side_effect=_execute_raw)
+    cleaner = SpendLogCleanup(
+        general_settings={
+            "maximum_daily_tag_spend_retention_period": "90d",
+            "maximum_daily_spend_retention_period": "90d",
+            "maximum_spend_logs_cleanup_run_budget": "10s",
+        },
+        clock=clock,
+    )
+
+    outcome = await cleaner.cleanup_old_spend_logs(MagicMock(db=db))
+
+    assert outcome == "budget_exhausted"
+    assert _daily_rollup_deletes(db) == []
+    assert len(_pruned_before_writes(db)) == (0 if budget_runs_out == "before the day is recorded" else 1)
 
 
 @pytest.mark.asyncio
@@ -950,7 +965,7 @@ async def test_spend_logs_retention_alone_keeps_the_daily_spend_rollups_forever(
     cleaner = SpendLogCleanup(general_settings={"maximum_spend_logs_retention_period": "7d"})
     await cleaner.cleanup_old_spend_logs(client)
     tables = {call[0][0].split('"')[1] for call in client.db.execute_raw.call_args_list}
-    assert not tables & set(_DAILY_SPEND_ROLLUPS)
+    assert not tables & {*_DAILY_SPEND_ROLLUPS, "LiteLLM_Config"}
 
 
 @pytest.mark.asyncio
@@ -1882,7 +1897,7 @@ def _wire_size_probes(
         return [{"remaining": 0}]
 
     async def _execute_raw(sql, *args):
-        if '"LiteLLM_Config"' in sql:
+        if args[:1] == (SPEND_LOG_SIZE_CLEANUP_STATE_PARAM,):
             saves.append(SizeCleanupState.model_validate_json(args[1]))
             return 1
         return await deletes(sql, *args)

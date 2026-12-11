@@ -45,7 +45,7 @@ from litellm.proxy.db.scheduled_job_runs import (
     cron_schedule,
     interval_schedule,
 )
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, query_raw_within_statement_timeout
 from litellm.types.llms.base import LiteLLMBaseModel
 
 StopReason: TypeAlias = Literal["exhausted", "target_reached", "budget_exhausted", "batch_cap_reached", "aborted"]
@@ -386,11 +386,44 @@ _DAILY_SPEND_ROLLUP_TABLES: Final = (
     "LiteLLM_DailyUserSpend",
     "LiteLLM_DailyTeamSpend",
     "LiteLLM_DailyOrganizationSpend",
-    "LiteLLM_DailyEndUserSpend",
     "LiteLLM_DailyAgentSpend",
     "LiteLLM_DailyCustomerMemberSpend",
     "LiteLLM_DailyGlobalSpend",
 )
+
+
+class _PrunedBeforeRow(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+    day: str
+
+
+_PRUNED_BEFORE_ROWS: Final = TypeAdapter(tuple[_PrunedBeforeRow, ...])
+DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM: Final = "daily_spend_rollups_pruned_before"
+_PRUNED_BEFORE_SQL: Final = """SELECT param_value #>> '{}' AS day FROM "LiteLLM_Config" WHERE param_name = $1"""
+_RECORD_PRUNED_BEFORE_SQL: Final = """
+    INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ($1, to_jsonb($2::text))
+    ON CONFLICT (param_name) DO UPDATE SET param_value = EXCLUDED.param_value
+    WHERE "LiteLLM_Config".param_value #>> '{}' < EXCLUDED.param_value #>> '{}'
+    """
+
+
+async def daily_spend_rollups_pruned_before(prisma_client: PrismaClient) -> str | None:
+    """
+    The day before which the cleanup has pruned the entity daily spend rollups, or None when it never pruned any.
+
+    The cleanup records it before the rows go and never moves it back, so it still holds after
+    maximum_daily_spend_retention_period is lengthened or unset.
+    """
+    rows: Final = _PRUNED_BEFORE_ROWS.validate_python(
+        await query_raw_within_statement_timeout(
+            prisma_client,
+            _PRUNED_BEFORE_SQL,
+            DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM,
+            what="Daily spend retention boundary",
+        )
+    )
+    return rows[0].day if rows else None
+
 
 # Partition children are counted with their parent: a partitioned parent has no storage of its own.
 _STORAGE_SQL: Final = """
@@ -544,66 +577,30 @@ class SpendLogCleanup:
             return default_seconds
         return parsed
 
-    @staticmethod
-    def _retention_duration(configured: str | int) -> str:
-        return f"{configured}d" if isinstance(configured, int) else configured
-
-    @staticmethod
-    def _duration_seconds(duration: str) -> int | ValueError:
-        try:
-            return duration_in_seconds(duration)
-        except ValueError as error:
-            return error
-
     def _retention_seconds_for(self, setting_name: str) -> int | None:
         """
         Parse one retention setting into seconds, or None when unset or invalid.
         """
-        configured: Final = self.general_settings.get(setting_name)
-        verbose_proxy_logger.info("Checking %s: %s", setting_name, configured)
+        retention_setting = self.general_settings.get(setting_name)
+        verbose_proxy_logger.info("Checking %s: %s", setting_name, retention_setting)
 
-        if configured is None:
+        if retention_setting is None:
             return None
 
-        if isinstance(configured, int):
-            verbose_proxy_logger.warning(
-                "%s is an integer (%s); treating as days. Use a string like '3d' to be explicit.",
-                setting_name,
-                configured,
-            )
-        duration: Final = self._retention_duration(configured)
-        retention_seconds: Final = self._duration_seconds(duration)
-        if isinstance(retention_seconds, ValueError):
-            verbose_proxy_logger.warning("Invalid %s value: %s, error: %s", setting_name, duration, retention_seconds)
+        try:
+            if isinstance(retention_setting, int):
+                verbose_proxy_logger.warning(
+                    "%s is an integer (%s); treating as days. Use a string like '3d' to be explicit.",
+                    setting_name,
+                    retention_setting,
+                )
+                retention_setting = f"{retention_setting}d"
+            retention_seconds: Final = duration_in_seconds(retention_setting)
+        except ValueError as e:
+            verbose_proxy_logger.warning("Invalid %s value: %s, error: %s", setting_name, retention_setting, e)
             return None
         verbose_proxy_logger.info("%s set to %s seconds", setting_name, retention_seconds)
         return retention_seconds
-
-    @staticmethod
-    def _cutoff_day(retention_seconds: int, now: datetime) -> str:
-        """
-        Daily rollup rows whose ISO day sorts before this UTC day are pruned; the day itself is kept.
-        """
-        return (now - timedelta(seconds=float(retention_seconds))).date().isoformat()
-
-    @staticmethod
-    def daily_spend_cutoff_day(settings: Mapping[str, object], now: datetime) -> str | None:
-        """
-        The day the entity daily spend rollups are kept from under these settings, or None when none is pruned,
-        which includes a period the cleanup cannot turn into a day.
-        """
-        configured: Final = settings.get("maximum_daily_spend_retention_period")
-        if not isinstance(configured, (str, int)):
-            return None
-        try:
-            retention_seconds: Final = SpendLogCleanup._duration_seconds(
-                SpendLogCleanup._retention_duration(configured)
-            )
-            if isinstance(retention_seconds, ValueError):
-                return None
-            return SpendLogCleanup._cutoff_day(retention_seconds, now)
-        except OverflowError:
-            return None
 
     def _should_delete_spend_logs(self) -> bool:
         """
@@ -1460,13 +1457,50 @@ class SpendLogCleanup:
         verbose_proxy_logger.info("Deleted %s expired daily tag spend rows", result.rows_deleted)
         return (result,)
 
+    async def _record_daily_spend_rollups_pruned_before(
+        self, prisma_client: PrismaClient, cutoff_day: str, deadline: float
+    ) -> StopReason | None:
+        """
+        None once `daily_spend_rollups_pruned_before` reports `cutoff_day` or a later day, else why it could not
+        be recorded. Rows may only be deleted after this returns None.
+        """
+        if self._clock() >= deadline:
+            return "budget_exhausted"
+        timeout_ms: Final = self._timeout_ms(deadline)
+        try:
+            async with (
+                db_span("record_daily_spend_rollups_pruned_before", "LiteLLM_Config"),
+                bounded_tx(prisma_client, timeout_ms) as tx,
+            ):
+                await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
+                await tx.execute_raw(
+                    trusted_sql(_RECORD_PRUNED_BEFORE_SQL), DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM, cutoff_day
+                )
+        except Exception as e:  # noqa: BLE001  # an unrecorded day skips this group, it must not fail the other groups
+            if self._clock() >= deadline:
+                return "budget_exhausted"
+            verbose_proxy_logger.warning(
+                "Could not record the day the daily spend rollups are pruned before, deleting none of them: %s: %s",
+                type(e).__name__,
+                e,
+            )
+            return "aborted"
+        return None
+
     async def _clean_daily_spend_rollups(
         self, prisma_client: PrismaClient, retention_seconds: int, deadline: float
     ) -> tuple[TableCleanupResult, ...]:
         """
         Prune per-day entity spend rows whose ISO day sorts before the horizon day; the horizon day itself is kept.
         """
-        cutoff_day: Final = self._cutoff_day(retention_seconds, datetime.now(timezone.utc))
+        horizon: Final = datetime.now(timezone.utc) - timedelta(seconds=float(retention_seconds))
+        cutoff_day: Final = horizon.date().isoformat()
+        unrecorded: Final = await self._record_daily_spend_rollups_pruned_before(prisma_client, cutoff_day, deadline)
+        if unrecorded is not None:
+            return tuple(
+                TableCleanupResult(table_name=table_name, rows_deleted=0, stop_reason=unrecorded)
+                for table_name in _DAILY_SPEND_ROLLUP_TABLES
+            )
         return tuple(
             [
                 await self._delete_old_rows_batched(
@@ -1732,10 +1766,6 @@ def _live_settings() -> Mapping[str, object]:
     from litellm.proxy.proxy_server import general_settings
 
     return general_settings  # pyright: ignore[reportUnknownVariableType]  # general_settings is an untyped module dict
-
-
-def live_daily_spend_cutoff_day() -> str | None:
-    return SpendLogCleanup.daily_spend_cutoff_day(_live_settings(), datetime.now(timezone.utc))
 
 
 def _cleanup_lease() -> timedelta:

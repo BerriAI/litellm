@@ -1,15 +1,15 @@
 """``LiteLLM_SpendLogs`` has no index on ``"user"`` or ``team_id``, so a read filtered by owner scans the
 whole date window. The owner's ``LiteLLM_Daily*Spend`` rows (kept after key deletion) plus their live keys
-name every api_key that produced those logs, and ``(api_key, "startTime")`` is indexed. Daily rows older than
-``maximum_daily_spend_retention_period`` are pruned, so a window that reaches them is read without the key list."""
+name every api_key that produced those logs, and ``(api_key, "startTime")`` is indexed. A window reaching days
+whose daily rows ``maximum_daily_spend_retention_period`` pruned is read without the key list."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
 from typing import Final
 
 from pydantic import ConfigDict, TypeAdapter
 
-from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import live_daily_spend_cutoff_day
+from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import daily_spend_rollups_pruned_before
 from litellm.proxy.utils import PrismaClient, query_raw_within_statement_timeout
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -58,22 +58,21 @@ def _daily_dates_around(start: date, end: date) -> tuple[str, str]:
     return (start - timedelta(days=1)).isoformat(), (end + timedelta(days=1)).isoformat()
 
 
-def _reads_pruned_days(first_day: str, kept_from: str | None) -> bool:
-    return kept_from is not None and first_day < kept_from
+async def _reads_pruned_days(prisma_client: PrismaClient, first_day: str) -> bool:
+    try:
+        pruned_before: Final = await daily_spend_rollups_pruned_before(prisma_client)
+    except Exception:  # noqa: BLE001  # without the key list the read is slower and still complete
+        return True
+    return pruned_before is not None and first_day < pruned_before
 
 
 async def spend_log_api_keys_for_user(
-    prisma_client: PrismaClient,
-    user_id: str,
-    start: date,
-    end: date,
-    *,
-    daily_rows_kept_from: Callable[[], str | None] = live_daily_spend_cutoff_day,
+    prisma_client: PrismaClient, user_id: str, start: date, end: date
 ) -> tuple[str, ...] | None:
     """The api_keys that can carry this user's spend logs in the window, or None when the list cannot be trusted
     to narrow the read: too many keys to help, or a window reaching days whose daily rows are pruned."""
     first, last = _daily_dates_around(start, end)
-    if _reads_pruned_days(first, daily_rows_kept_from()):
+    if await _reads_pruned_days(prisma_client, first):
         return None
     return _narrowing_keys(
         await query_raw_within_statement_timeout(
@@ -83,15 +82,10 @@ async def spend_log_api_keys_for_user(
 
 
 async def spend_log_api_keys_for_teams(
-    prisma_client: PrismaClient,
-    team_ids: Sequence[str],
-    start: date,
-    end: date,
-    *,
-    daily_rows_kept_from: Callable[[], str | None] = live_daily_spend_cutoff_day,
+    prisma_client: PrismaClient, team_ids: Sequence[str], start: date, end: date
 ) -> tuple[str, ...] | None:
     first, last = _daily_dates_around(start, end)
-    if _reads_pruned_days(first, daily_rows_kept_from()):
+    if await _reads_pruned_days(prisma_client, first):
         return None
     return _narrowing_keys(
         await query_raw_within_statement_timeout(

@@ -36,6 +36,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.ptu_pricing import ptu_terms
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import POD_LOCK_TARGET
+from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import daily_spend_rollups_pruned_before
 from litellm.proxy.spend_tracking.ptu_feature_flag import is_ptu_cost_attribution_enabled
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -572,20 +573,23 @@ def _lapsed_models(ptu_models: tuple[PTUModel, ...], now: datetime) -> tuple[str
     )
 
 
-def _backfill_window(ptu_models: tuple[PTUModel, ...], end: date) -> tuple[date, ...]:
+def _backfill_window(ptu_models: tuple[PTUModel, ...], end: date, pruned_before: str | None) -> tuple[date, ...]:
     """The UTC days the catch-up pass considers, oldest first, through ``end`` inclusive.
 
     Starts at the earliest declared ``ptu_effective_from``, floored at
-    ``PTU_ROLLUP_MAX_BACKFILL_DAYS`` before ``end``. A start is required alongside the
+    ``PTU_ROLLUP_MAX_BACKFILL_DAYS`` before ``end`` and at ``pruned_before``, the day before
+    which ``maximum_daily_spend_retention_period`` deleted the daily rows: a day with no
+    sentinel row there may have been priced and pruned, and pricing it again would restate
+    it under today's config every night. A start is required alongside the
     count and rate, so a deployment without one is not priced rather than being given the
     floor, which would bill it for the whole cap window. Empty when there is no PTU
-    config, or when every declared window opens after ``end``.
+    config, when every declared window opens after ``end``, or when ``end`` itself is pruned.
     """
     floor: Final = end - timedelta(days=PTU_ROLLUP_MAX_BACKFILL_DAYS)
     starts: Final = tuple(model.effective_from.date() for model in ptu_models if model.effective_from)
     if not starts:
         return ()
-    start: Final = max(min(starts), floor)
+    start: Final = max(min(starts), floor, date.fromisoformat(pruned_before) if pruned_before else floor)
     return tuple(start + timedelta(days=offset) for offset in range((end - start).days + 1))
 
 
@@ -649,7 +653,7 @@ async def run_ptu_flat_cost_backfill(
         return BackfillResult(start=end, end=end, days_scanned=0, rows_written=0)
 
     ptu_models: Final = (await _load_ptu_models(prisma_client, router=router)).models
-    days: Final = _backfill_window(ptu_models, end)
+    days: Final = _backfill_window(ptu_models, end, await daily_spend_rollups_pruned_before(prisma_client))
 
     if not days:
         return BackfillResult(start=end, end=end, days_scanned=0, rows_written=0)

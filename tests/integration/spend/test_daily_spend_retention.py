@@ -26,6 +26,7 @@ from tests.integration.spend.test_daily_tag_spend_retention import (
 pytestmark: Final = pytest.mark.shares_worker_state
 
 RETENTION_SETTING: Final = "maximum_daily_spend_retention_period"
+_CUSTOMER_ROLLUP: Final = "LiteLLM_DailyEndUserSpend"
 _REQUIRED_TEXT_COLUMNS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     {
         "LiteLLM_DailyUserSpend": ("api_key",),
@@ -69,8 +70,12 @@ def _remaining_days(marker: str, *, database_url: str | None = None) -> Mapping[
     return {table: _table_days(table, marker, database_url) for table in _REQUIRED_TEXT_COLUMNS}
 
 
-def _every_rollup_holds(days: tuple[str, ...]) -> Mapping[str, tuple[str, ...]]:
-    return {table: days for table in _REQUIRED_TEXT_COLUMNS}
+def _pruned_rollups(days: Mapping[str, tuple[str, ...]]) -> tuple[tuple[str, ...], ...]:
+    return tuple(kept for table, kept in days.items() if table != _CUSTOMER_ROLLUP)
+
+
+def _rollups_hold(days: tuple[str, ...], *, customer: tuple[str, ...]) -> Mapping[str, tuple[str, ...]]:
+    return {table: customer if table == _CUSTOMER_ROLLUP else days for table in _REQUIRED_TEXT_COLUMNS}
 
 
 def _succeeded_cleanup_runs(database_url: str | None) -> int:
@@ -110,6 +115,20 @@ def _listed_request_ids(gateway: Gateway, window: Mapping[str, str], owner: Mapp
     return frozenset(object_value(row)["request_id"] for row in list_value(listed["data"]))
 
 
+def _requests_by_user(
+    gateway: Gateway, team_id: str, start_day: str, end_day: str
+) -> list[tuple[JsonValue, JsonValue]]:
+    by_user: Final = gateway.get(
+        "/team/spend/by_user", {"team_ids": team_id, "start_date": start_day, "end_date": end_day}
+    )
+    return [(object_value(row)["user_id"], object_value(row)["api_requests"]) for row in list_value(by_user["results"])]
+
+
+def _await_cleanup_runs(database_url: str | None, runs: int) -> None:
+    already: Final = _succeeded_cleanup_runs(database_url)
+    eventually(lambda: _succeeded_cleanup_runs(database_url), lambda done: done >= already + runs, seconds=200)
+
+
 def _listed_retention_value(gateway: Gateway) -> JsonValue:
     listed: Final = _SETTINGS.validate_json(
         gateway.request("GET", "/config/list", params={"config_type": "general_settings"}).content
@@ -117,42 +136,45 @@ def _listed_retention_value(gateway: Gateway) -> JsonValue:
     return next((entry["field_value"] for entry in listed if entry["field_name"] == RETENTION_SETTING), "not listed")
 
 
-def test_daily_spend_retention_alone_prunes_only_days_before_the_horizon_from_every_rollup(
+def test_daily_spend_retention_alone_prunes_days_before_the_horizon_from_every_rollup_but_the_customer_one(
     gateway: Gateway, tmp_path: Path
 ) -> None:
     marker: Final = f"integration-retention-{uuid.uuid4().hex}"
-    expired, day_before_cutoff, on_the_cutoff, today = _day(200), _day(31), _day(30), _day(0)
+    seeded: Final = (_day(200), _day(31), _day(30), _day(0))
+    expired, day_before_cutoff, on_the_cutoff, today = seeded
     config: Final = _cleanup_config(tmp_path, {RETENTION_SETTING: "30d"})
     with owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.PRIVATE) as owned:
-        _seed_rollups(marker, (expired, day_before_cutoff, on_the_cutoff, today), database_url=owned.database_url)
-        remaining: Final = eventually(
+        _seed_rollups(marker, seeded, database_url=owned.database_url)
+        eventually(
             lambda: _remaining_days(marker, database_url=owned.database_url),
-            lambda days: not any(day_before_cutoff in kept or expired in kept for kept in days.values()),
+            lambda days: not any(day_before_cutoff in kept or expired in kept for kept in _pruned_rollups(days)),
             seconds=150,
         )
-        assert remaining == _every_rollup_holds((on_the_cutoff, today)), remaining
-        eventually(lambda: _succeeded_cleanup_runs(owned.database_url), lambda runs: runs > 0, seconds=30)
+        _await_cleanup_runs(owned.database_url, 1)
+        remaining: Final = _remaining_days(marker, database_url=owned.database_url)
+        assert remaining == _rollups_hold((on_the_cutoff, today), customer=seeded), remaining
 
 
 def test_config_update_turns_on_daily_spend_cleanup_without_a_restart(gateway: Gateway, tmp_path: Path) -> None:
     marker: Final = f"integration-retention-{uuid.uuid4().hex}"
-    expired, on_the_cutoff, today = _day(200), _day(30), _day(0)
+    seeded: Final = (_day(200), _day(30), _day(0))
+    expired, on_the_cutoff, today = seeded
     config: Final = _cleanup_config(tmp_path, {})
     with (
         owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.PRIVATE) as owned,
         owned.scenario() as scenario,
     ):
         model: Final = scenario.model()
-        _seed_rollups(marker, (expired, on_the_cutoff, today), database_url=owned.database_url)
+        _seed_rollups(marker, seeded, database_url=owned.database_url)
         assert _listed_retention_value(owned) is None
         owned.post("/config/update", {"general_settings": {RETENTION_SETTING: "30d"}})
         assert _listed_retention_value(owned) == "30d"
         remaining: Final = eventually(
             lambda: _remaining_days(marker, database_url=owned.database_url),
-            lambda days: not any(expired in kept for kept in days.values()),
+            lambda days: not any(expired in kept for kept in _pruned_rollups(days)),
             seconds=150,
         )
-        assert remaining == _every_rollup_holds((on_the_cutoff, today)), remaining
+        assert remaining == _rollups_hold((on_the_cutoff, today), customer=seeded), remaining
         assert _completion_id(owned, model).startswith("chatcmpl-")
 
 
@@ -169,7 +191,7 @@ def test_unparseable_daily_spend_retention_deletes_nothing_and_keeps_serving(gat
         with owned_proxy(gateway, tmp_path, {}, config=config) as owned, owned.scenario() as scenario:
             model: Final = scenario.model()
             eventually(lambda: _spend_log_present(request_id), lambda present: not present, seconds=150)
-            assert _remaining_days(marker) == _every_rollup_holds((expired,))
+            assert _remaining_days(marker) == _rollups_hold((expired,), customer=(expired,))
             assert _completion_id(owned, model).startswith("chatcmpl-")
     finally:
         _delete_rollups(marker)
@@ -185,15 +207,15 @@ def test_daily_spend_rollups_are_kept_forever_when_their_retention_is_unset(gate
         config: Final = _cleanup_config(tmp_path, {"maximum_spend_logs_retention_period": "30d"})
         with owned_proxy(gateway, tmp_path, {}, config=config):
             eventually(lambda: _spend_log_present(request_id), lambda present: not present, seconds=150)
-            assert _remaining_days(marker) == _every_rollup_holds((expired,))
+            assert _remaining_days(marker) == _rollups_hold((expired,), customer=(expired,))
     finally:
         _delete_rollups(marker)
 
 
-def test_owner_filtered_spend_logs_keep_a_deleted_keys_logs_after_its_daily_rows_are_pruned(
+def test_owner_filtered_spend_logs_keep_a_deleted_keys_logs_once_its_daily_rows_are_pruned_whatever_the_period_is_now(
     gateway: Gateway, tmp_path: Path
 ) -> None:
-    config: Final = _cleanup_config(tmp_path, {RETENTION_SETTING: "30d"})
+    config: Final = _cleanup_config(tmp_path, {"maximum_daily_tag_spend_retention_period": "30d"})
     with (
         owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.PRIVATE) as owned,
         owned.scenario() as scenario,
@@ -225,16 +247,31 @@ def test_owner_filtered_spend_logs_keep_a_deleted_keys_logs_after_its_daily_rows
         )
         owned.post("/key/delete", {"keys": [deleted_key]})
         _backdate_owner_spend(request_ids, user_id, team_id, _day(200), 200, owned.database_url)
+        window: Final = {"start_date": f"{_day(201)} 00:00:00", "end_date": f"{_day(199)} 23:59:59"}
+
+        def listed_by_each_owner_filter() -> tuple[
+            frozenset[JsonValue], frozenset[JsonValue], list[tuple[JsonValue, JsonValue]]
+        ]:
+            return (
+                _listed_request_ids(owned, window, {"user_id": user_id}),
+                _listed_request_ids(owned, window, {"team_id": team_id}),
+                _requests_by_user(owned, team_id, _day(201), _day(199)),
+            )
+
+        both_requests: Final = (frozenset(request_ids), frozenset(request_ids), [(user_id, 2)])
+
+        owned.post("/config/update", {"general_settings": {RETENTION_SETTING: "30d"}})
         eventually(
             lambda: _owner_daily_api_keys(user_id, team_id, owned.database_url), lambda keys: not keys, seconds=150
         )
+        assert listed_by_each_owner_filter() == both_requests
 
-        window: Final = {"start_date": f"{_day(201)} 00:00:00", "end_date": f"{_day(199)} 23:59:59"}
-        assert _listed_request_ids(owned, window, {"user_id": user_id}) == frozenset(request_ids)
-        assert _listed_request_ids(owned, window, {"team_id": team_id}) == frozenset(request_ids)
-        by_user: Final = owned.get(
-            "/team/spend/by_user", {"team_ids": team_id, "start_date": _day(201), "end_date": _day(199)}
-        )
-        assert [
-            (object_value(row)["user_id"], object_value(row)["api_requests"]) for row in list_value(by_user["results"])
-        ] == [(user_id, 2)]
+        owned.post("/config/update", {"general_settings": {RETENTION_SETTING: "400d"}})
+        assert _listed_retention_value(owned) == "400d"
+        _await_cleanup_runs(owned.database_url, 2)
+        assert listed_by_each_owner_filter() == both_requests, "the period was raised after the rows were pruned"
+
+        owned.post("/config/field/delete", {"field_name": RETENTION_SETTING, "config_type": "general_settings"})
+        assert _listed_retention_value(owned) is None
+        _await_cleanup_runs(owned.database_url, 2)
+        assert listed_by_each_owner_filter() == both_requests, "the period was unset after the rows were pruned"

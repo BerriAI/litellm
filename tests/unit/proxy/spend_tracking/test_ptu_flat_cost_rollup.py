@@ -12,6 +12,7 @@ import litellm.proxy.spend_tracking.ptu_flat_cost_rollup as ptu_rollup
 from litellm.constants import PTU_ROLLUP_MAX_BACKFILL_DAYS, PTU_SENTINEL_API_KEY
 from litellm.proxy.spend_tracking.ptu_feature_flag import PTU_COST_ATTRIBUTION_ENV_VAR
 from litellm.types.router import ModelInfo
+from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_reads
 from litellm.proxy.spend_tracking.ptu_flat_cost_rollup import (
     PTUModel,
     _active_hours_on_day,
@@ -820,8 +821,9 @@ def _stored_sentinel_row(team_id, day, model_id, model_group=None):
     return row
 
 
-def _prisma_for(model_rows, daily_table):
+def _prisma_for(model_rows, daily_table, daily_rows_pruned_before=None):
     prisma = MagicMock()
+    statement_timeout_reads(prisma, AsyncMock(return_value=[]), daily_rows_pruned_before=daily_rows_pruned_before)
     model_table = MagicMock()
     model_table.find_many = AsyncMock(return_value=model_rows)
     prisma.db = types.SimpleNamespace(
@@ -1424,6 +1426,67 @@ async def test_backfill_caps_lookback_for_a_window_older_than_the_cap():
     result = await run_ptu_flat_cost_backfill(prisma, today=TODAY)
 
     assert result.start == DAY - timedelta(days=PTU_ROLLUP_MAX_BACKFILL_DAYS)
+
+
+@pytest.mark.asyncio
+async def test_backfill_never_prices_a_day_whose_daily_rows_the_spend_retention_pruned():
+    """A pruned day has no sentinel row whether or not it was priced, so pricing it would restate it
+    under today's config every night. The day the rows are pruned before is itself still kept."""
+    table = _FakeSentinelTable()
+    prisma = _prisma_for(
+        [_windowed_row(effective_from=_midnight(_day(-9)))], table, daily_rows_pruned_before=_day(-4).isoformat()
+    )
+
+    result = await run_ptu_flat_cost_backfill(prisma, today=TODAY)
+
+    assert _priced_dates(table) == [_day(offset).isoformat() for offset in range(-4, 1)]
+    assert (result.start, result.days_scanned, result.rows_written) == (_day(-4), 5, 5)
+
+
+@pytest.mark.asyncio
+async def test_backfill_prices_nothing_when_every_elapsed_day_was_pruned():
+    table = _FakeSentinelTable()
+    prisma = _prisma_for(
+        [_windowed_row(effective_from=_midnight(_day(-9)))], table, daily_rows_pruned_before=TODAY.isoformat()
+    )
+
+    result = await run_ptu_flat_cost_backfill(prisma, today=TODAY)
+
+    assert table.upsert_keys == []
+    assert (result.days_scanned, result.rows_written) == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("opens", "expected_start"),
+    [(_day(-2), _day(-2)), (_day(-400), DAY - timedelta(days=PTU_ROLLUP_MAX_BACKFILL_DAYS))],
+    ids=["window", "lookback cap"],
+)
+async def test_days_pruned_long_before_the_backfill_window_do_not_widen_it(opens, expected_start):
+    table = _FakeSentinelTable()
+    prisma = _prisma_for(
+        [_windowed_row(effective_from=_midnight(opens))], table, daily_rows_pruned_before=_day(-300).isoformat()
+    )
+
+    result = await run_ptu_flat_cost_backfill(prisma, today=TODAY)
+
+    assert result.start == expected_start
+
+
+@pytest.mark.asyncio
+async def test_scheduled_rollup_backfills_nothing_when_the_pruned_days_cannot_be_read():
+    table = _FakeSentinelTable()
+    yesterday: Final = _SCHEDULED_NOW.date() - timedelta(days=1)
+    prisma = _prisma_for(
+        [_windowed_row(effective_from=_midnight(yesterday - timedelta(days=2)))],
+        table,
+        daily_rows_pruned_before=RuntimeError("database is down"),
+    )
+
+    result = await run_scheduled_ptu_rollup(prisma, clock=lambda: _SCHEDULED_NOW)
+
+    assert result is not None and result.rows_written == 1
+    assert _priced_dates(table) == [yesterday.isoformat()]
 
 
 @pytest.mark.asyncio
