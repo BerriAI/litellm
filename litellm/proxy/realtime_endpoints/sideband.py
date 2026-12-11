@@ -13,6 +13,7 @@ from typing import Final, TypeAlias
 from starlette.datastructures import URL, Headers
 from starlette.websockets import WebSocketDisconnect
 
+from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
 from litellm.litellm_core_utils.realtime_errors import refused_handshake_status
 
@@ -64,6 +65,19 @@ def _is_session_event(data: str) -> bool:
     return _event_type(data) not in (None, "error")
 
 
+def _error_message(text: str) -> str:
+    """The message an error frame carries, or the text as it is when it is no error frame, such as a close reason."""
+    error: Final = as_str_mapping(_event(text).get("error"))
+    message: Final = None if error is None else error.get("message")
+    return message if isinstance(message, str) else text
+
+
+@dataclass(frozen=True, slots=True)
+class _Settlement:
+    joined: bool
+    reason: str
+
+
 class SidebandClientWebSocket:
     """Stands in for the caller's socket on a session the proxy only listens to."""
 
@@ -73,7 +87,7 @@ class SidebandClientWebSocket:
         self.url: Final = URL(path)
         self._closed: Final = asyncio.Event()
         self._settled: Final = asyncio.Event()
-        self._joined: Final[list[bool]] = []  # mutable-ok: written once, when the first frame or the close arrives
+        self._settlement: Final[list[_Settlement]] = []  # mutable-ok: written once, by the first frame or the close
         self._ended: Final = asyncio.Event()
         self._gone: Final = asyncio.Event()
         self._refused_by_proxy: Final = asyncio.Event()
@@ -92,7 +106,12 @@ class SidebandClientWebSocket:
     @property
     def refused(self) -> bool:
         """Whether the session ended or was turned away before its relay to the provider ran."""
-        return self._joined == [False]
+        return bool(self._settlement) and not self._settlement[0].joined
+
+    @property
+    def refusal(self) -> str | None:
+        """Why the session was turned away, as the route said it, or None when it was not."""
+        return _error_message(self._settlement[0].reason) if self.refused else None
 
     @property
     def billed_seconds(self) -> float:
@@ -107,9 +126,9 @@ class SidebandClientWebSocket:
         """Whether the provider said the session is over, so there is nothing left to rejoin."""
         return self._ended.is_set()
 
-    def settle(self, joined: bool) -> None:
+    def settle(self, joined: bool, reason: str = "") -> None:
         if not self._settled.is_set():
-            self._joined.append(joined)
+            self._settlement.append(_Settlement(joined=joined, reason=reason))
             self._settled.set()
 
     async def joined(self, timeout: float = SIDEBAND_ATTACH_TIMEOUT_SECONDS) -> bool:
@@ -118,7 +137,7 @@ class SidebandClientWebSocket:
             await asyncio.wait_for(self._settled.wait(), timeout)
         except asyncio.TimeoutError:
             return False
-        return self._joined == [True]
+        return self._settlement[0].joined
 
     async def receive_text(self) -> str:
         # The relay reads its client only once the provider accepted the connection.
@@ -133,11 +152,11 @@ class SidebandClientWebSocket:
             self._gone.set()
         if _says_proxy_refused(data):
             self._refused_by_proxy.set()
-        self.settle(_is_session_event(data))
+        self.settle(_is_session_event(data), data)
 
     async def close(self, code: int = 1000, reason: str | None = None) -> None:
         self._closed.set()
-        self.settle(False)
+        self.settle(False, reason or f"closed with code {code}")
 
 
 SidebandSession: TypeAlias = Callable[[SidebandClientWebSocket, float], Coroutine[object, object, None]]
@@ -173,11 +192,11 @@ async def _joined_session(
     task: Final = asyncio.create_task(start(client, metered_seconds))
     _SIDEBAND_TASKS.add(task)
     task.add_done_callback(_SIDEBAND_TASKS.discard)
-    task.add_done_callback(lambda _finished: client.settle(False))
+    task.add_done_callback(lambda _finished: client.settle(False, "the session ended before it started"))
     if await client.joined(timeout):
         return _JoinedSession(client=client, task=task)
     refused: Final = client.refused
-    await client.close()
+    await client.close(reason=f"the session did not start within {timeout:g}s")
     finished, _ = await asyncio.wait({task}, timeout=wind_down if refused else 0)
     if not finished:
         _ = task.cancel()
@@ -238,6 +257,7 @@ async def _stay_joined(
 
 async def join_sideband(
     path: str,
+    call_id: str,
     start: SidebandSession,
     timeout: float = SIDEBAND_ATTACH_TIMEOUT_SECONDS,
     wind_down: float = _SIDEBAND_WIND_DOWN_SECONDS,
@@ -253,6 +273,9 @@ async def join_sideband(
     """
     joined: Final = await _joined_session(path, start, 0.0, timeout, wind_down)
     if not isinstance(joined, _JoinedSession):
+        verbose_proxy_logger.warning(
+            "The proxy's sideband could not join %s on %s to meter it: %s", call_id, path, joined.refusal
+        )
         return False
     supervisor: Final = asyncio.create_task(
         _stay_joined(path, start, joined, 0.0, _SIDEBAND_MAX_REJOINS, rejoin_delays)

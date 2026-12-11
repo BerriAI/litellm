@@ -100,6 +100,7 @@ async def _start_live_billing_sideband(session: _LiveSession, user_api_key_dict:
 
     return await join_sideband(
         _LIVE_SESSIONS_PATH,
+        session.session_id,
         lambda client, metered_seconds: _route_realtime_websocket_session(
             client,  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
             user_api_key_dict.model_copy(),

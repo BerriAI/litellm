@@ -1,4 +1,5 @@
 import json
+import logging
 from typing import Final
 
 import httpx
@@ -7,13 +8,16 @@ import respx
 from fastapi.testclient import TestClient
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.realtime_errors import close_after_upstream_handshake_refusal
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
 from litellm.proxy.realtime_endpoints import live_endpoints
 from litellm.proxy.realtime_endpoints.live_endpoints import _attachable_session, _LiveSession, _session_token
+from litellm.proxy.realtime_endpoints.sideband import SidebandClientWebSocket
 
 _NOW: Final = 1_800_000_000
 _OWNER: Final = UserAPIKeyAuth(token="owner-key-hash", team_id="team-a")
@@ -244,24 +248,35 @@ def test_create_refuses_a_transport_other_than_webrtc_without_calling_the_provid
 
 
 def test_create_refuses_a_session_the_proxy_could_not_join_to_meter(
-    live_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    live_client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from litellm.proxy import proxy_server
+
     respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
         return_value=httpx.Response(
             201, json={"session": {"id": "live_upstream"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
         )
     )
 
-    async def _does_not_join(_session: _LiveSession, _auth: UserAPIKeyAuth) -> bool:
-        return False
+    async def _provider_refuses_the_sideband(client: SidebandClientWebSocket, *_args: object, **_kwargs: object) -> None:
+        await close_after_upstream_handshake_refusal(client, 404)
 
-    monkeypatch.setattr(live_endpoints, "_start_live_billing_sideband", _does_not_join)
+    monkeypatch.setattr(proxy_server, "_route_realtime_websocket_session", _provider_refuses_the_sideband)
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
 
-    response: Final = live_client.post("/v1/live/sessions", json=_CREATE_BODY)
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        response: Final = live_client.post("/v1/live/sessions", json=_CREATE_BODY)
 
     assert response.status_code == 503, response.text
     assert "v=0 answer" not in response.text, "without the SDP answer the browser cannot start an unmetered session"
     assert "could not join this session to meter it" in response.text
+    assert (
+        "The proxy's sideband could not join live_upstream on /v1/live/sessions to meter it: "
+        "Upstream realtime handshake rejected with HTTP 404"
+    ) in [record.getMessage() for record in caplog.records]
 
 
 def test_create_starts_a_session_without_a_sideband_when_webrtc_metering_is_turned_off(
