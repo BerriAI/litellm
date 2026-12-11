@@ -1,12 +1,12 @@
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
-from functools import lru_cache, partial, reduce
+from functools import lru_cache, partial
 from itertools import accumulate, chain, islice, starmap, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeVar, cast, get_type_hints
@@ -929,6 +929,17 @@ def with_pins_that_fit(build: Callable[[bool], _GeminiRequestPart], pin_consts: 
     return build(False)
 
 
+def with_merges_that_fit(build: Callable[[bool], _GeminiRequestPart]) -> _GeminiRequestPart:
+    copying: Final = build(True)
+    if enums_fit(cast(JsonValue, copying)):  # cast-ok: built tools and schemas are JSON
+        return copying
+    verbose_logger.debug(
+        "Gemini anyOf merges that copy enum values skipped: the request's enum values exceed %s bytes",
+        GEMINI_MAX_ENUM_BYTES,
+    )
+    return build(False)
+
+
 def with_enums_that_fit(
     build: Callable[[bool, bool], _GeminiRequestPart], send_integer_enums: bool, pin_consts: bool
 ) -> _GeminiRequestPart:
@@ -1128,15 +1139,18 @@ def build_vertex_schema(
         send_integer_enums: bool - whether to send integer enums with string values instead of removing them
         pin_consts: bool - whether to send each scalar `const` as a one-value enum, since Gemini ignores `const`
     Returns:
-        parameters: dict - the input parameters, modified in place
+        dict - the built schema, leaving `parameters` unchanged
     """
-    return build_vertex_schema_within(
-        parameters,
-        MAX_ANYOF_MERGE_GROWTH_BYTES,
-        add_property_ordering=add_property_ordering,
-        send_integer_enums=send_integer_enums,
-        pin_consts=pin_consts,
-    )[0]
+    return with_merges_that_fit(
+        lambda anyof_merges_copy_enums: build_vertex_schema_within(
+            deepcopy(parameters),
+            MAX_ANYOF_MERGE_GROWTH_BYTES,
+            add_property_ordering=add_property_ordering,
+            send_integer_enums=send_integer_enums,
+            pin_consts=pin_consts,
+            anyof_merges_copy_enums=anyof_merges_copy_enums,
+        )[0]
+    )
 
 
 def build_vertex_schema_within(
@@ -1145,6 +1159,7 @@ def build_vertex_schema_within(
     add_property_ordering: bool = False,
     send_integer_enums: bool = False,
     pin_consts: bool = True,
+    anyof_merges_copy_enums: bool = True,
 ) -> tuple[dict[str, object], int]:
     # Get valid fields from Schema TypedDict
     valid_schema_fields: Final = set(get_type_hints(Schema).keys())
@@ -1161,27 +1176,28 @@ def build_vertex_schema_within(
             pins_empty_string=False,
         )
 
-    bytes_left: Final = _convert_schema_types(parameters, anyof_merge_bytes_left)
+    converted, bytes_left = _convert_schema_types(parameters, anyof_merge_bytes_left, anyof_merges_copy_enums)
+    converted_parameters: Final = dict(converted)
 
     # 5. Nullable fields:
     #     * https://github.com/pydantic/pydantic/issues/1270
     #     * https://stackoverflow.com/a/58841311
     #     * https://github.com/pydantic/pydantic/discussions/4872
-    convert_anyof_null_to_nullable(parameters)
+    convert_anyof_null_to_nullable(converted_parameters)
 
     # Handle empty strings in enum values - Gemini doesn't accept empty strings in enums
-    _fix_enum_empty_strings(parameters)
+    _fix_enum_empty_strings(converted_parameters)
 
     # Remove enums for non-string typed fields (Gemini requires enum only on strings)
-    _fix_enum_types(parameters, send_integer_enums=send_integer_enums)
+    _fix_enum_types(converted_parameters, send_integer_enums=send_integer_enums)
 
     # Handle empty items objects
-    process_items(parameters)
-    add_object_type(parameters)
+    process_items(converted_parameters)
+    add_object_type(converted_parameters)
     # Postprocessing
     # Filter out fields that don't exist in Schema
 
-    filtered: Final = filter_schema_fields(parameters, valid_schema_fields)
+    filtered: Final = filter_schema_fields(converted_parameters, valid_schema_fields)
 
     if add_property_ordering:
         set_schema_property_ordering(filtered)
@@ -1626,8 +1642,9 @@ _ANNOTATION_FIELDS: Final = frozenset(
 
 
 def _is_vacuous(branch: object) -> bool:
-    return isinstance(branch, dict) and _ANNOTATION_FIELDS.issuperset(
-        cast("Mapping[str, object]", branch)  # cast-ok: a JSON Schema object
+    return branch is True or (
+        isinstance(branch, dict)
+        and _ANNOTATION_FIELDS.issuperset(cast("Mapping[str, object]", branch))  # cast-ok: a JSON Schema object
     )
 
 
@@ -1696,9 +1713,9 @@ def _branch_of_type(
     narrowed: Final = cast("Mapping[str, object]", _narrowed_schema(type_branch, fields))  # cast-ok: both are dicts
     enum: Final = narrowed.get("enum")
     if not isinstance(enum, list) or json_type not in ("boolean", "integer", "number", "string"):
-        return deepcopy({**narrowed, "type": json_type})
+        return {**narrowed, "type": json_type}
     held: Final = [value for value in _list_field(narrowed, "enum") if _json_type_holds(json_type, value)]
-    return deepcopy({**narrowed, "type": json_type, "enum": held}) if held else None
+    return {**narrowed, "type": json_type, "enum": held} if held else None
 
 
 def _branch_types(branch: Mapping[str, object]) -> tuple[str, ...]:
@@ -1718,7 +1735,7 @@ def _merged_type(branch_types: Sequence[str], listed_type: str) -> str | None:
 
 def _branches_for_types(branch: object, type_branches: Sequence[Mapping[str, object]]) -> Sequence[object]:
     if not isinstance(branch, dict):
-        return (branch,)
+        return ()
     typed_branch: Final = cast("Mapping[str, object]", branch)  # cast-ok: a JSON Schema object
     branch_types: Final = _branch_types(typed_branch)
     candidates: Final = (
@@ -1748,6 +1765,10 @@ def _type_branch(node: Mapping[str, object], json_type: str) -> dict[str, object
     return {"type": json_type}
 
 
+def _detached(type_branch: Mapping[str, object]) -> Mapping[str, object]:
+    return deepcopy(type_branch) if type_branch["type"] in ("object", "array") else type_branch
+
+
 def _without_enum(schema: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in schema.items() if key != "enum"}
 
@@ -1765,59 +1786,97 @@ def _within_bytes(branches: Iterable[object], max_bytes: int) -> tuple[Sequence[
     return tuple(branch for branch, _ in built), built[-1][1] if built else 0
 
 
-def _merged_branches(
-    node: Mapping[str, object],
-    type_branches: Sequence[Mapping[str, object]],
-    existing_branches: Sequence[object],
-    growth_bytes_left: int,
-) -> tuple[Sequence[object], int] | None:
-    parent_fields: Final = _fields_for_anyof_branches(node)
-    with_parent_fields: Final = tuple({**_without_enum(parent_fields), **type_branch} for type_branch in type_branches)
-    branches: Final = (dict[str, object](),) if any(map(_is_vacuous, existing_branches)) else existing_branches
-    unmerged_bytes: Final = _json_bytes(with_parent_fields)
-    built: Final = _within_bytes(
-        chain.from_iterable(_branches_for_types(branch, with_parent_fields) for branch in branches),
-        unmerged_bytes + growth_bytes_left,
-    )
-    return None if built is None else (built[0], max(built[1] - unmerged_bytes, 0))
+def _enum_bytes_within(schemas: Sequence[object]) -> int:
+    return sum(map(_enum_bytes, _json_nodes(cast(JsonValue, list(schemas)))))  # cast-ok: JSON Schema branches
 
 
 @dataclass(frozen=True, slots=True)
 class _MergeBudget:
     bytes_left: int
+    copies_enums: bool = True
     skipped_a_merge: bool = False
 
 
-def _convert_schema_types(schema: object, anyof_merge_bytes_left: int = MAX_ANYOF_MERGE_GROWTH_BYTES) -> int:
+def _merged_branches(
+    node: Mapping[str, object],
+    type_branches: Sequence[Mapping[str, object]],
+    existing_branches: Sequence[object],
+    budget: _MergeBudget,
+) -> tuple[Sequence[object], int] | None:
+    parent_fields: Final = _fields_for_anyof_branches(node)
+    with_parent_fields: Final = tuple({**_without_enum(parent_fields), **type_branch} for type_branch in type_branches)
+    branches: Final = (dict[str, object](),) if any(map(_is_vacuous, existing_branches)) else existing_branches
+    todays_bytes: Final = _json_bytes(type_branches if len(type_branches) > 1 else existing_branches)
+    built: Final = _within_bytes(
+        chain.from_iterable(_branches_for_types(branch, with_parent_fields) for branch in branches),
+        todays_bytes + budget.bytes_left,
+    )
+    if built is None:
+        return None
+    merged, merged_bytes = built
+    adds_enum_copies: Final = _enum_bytes_within(merged) > _enum_bytes_within((*type_branches, *existing_branches))
+    if adds_enum_copies and not budget.copies_enums:
+        return (), 0
+    return tuple(map(deepcopy, merged)), max(merged_bytes - todays_bytes, 0)
+
+
+def _convert_schema_types(
+    schema: Mapping[str, object],
+    anyof_merge_bytes_left: int = MAX_ANYOF_MERGE_GROWTH_BYTES,
+    anyof_merges_copy_enums: bool = True,
+) -> tuple[Mapping[str, object], int]:
     """
     Convert type arrays and lowercase types for Vertex AI compatibility.
 
     Transforms OpenAI-style schemas to Vertex AI format by converting type arrays
     like ["string", "number"] to anyOf format and converting all types to uppercase.
     """
-    budget: Final = _convert_schema_types_within(schema, 0, _MergeBudget(anyof_merge_bytes_left))
+    converted, budget = _converted_node(
+        schema, 0, _MergeBudget(anyof_merge_bytes_left, copies_enums=anyof_merges_copy_enums)
+    )
     if budget.skipped_a_merge:
         verbose_logger.warning(
             "Vertex AI: left some anyOf branches next to a type unmerged, "
             "since merging them would send over %s more bytes of tool schema in this request than before",
             MAX_ANYOF_MERGE_GROWTH_BYTES,
         )
-    return budget.bytes_left
+    return converted, budget.bytes_left
 
 
-def _convert_schema_types_within(schema: object, depth: int, budget: _MergeBudget) -> _MergeBudget:
+def _convert_schema_types_within(schema: object, depth: int, budget: _MergeBudget) -> tuple[object, _MergeBudget]:
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         raise ValueError(
             f"Max depth of {DEFAULT_MAX_RECURSE_DEPTH} exceeded while processing schema. Please check the schema for excessive nesting."
         )
-
     if not isinstance(schema, dict):
-        return budget
-    node: Final = cast("dict[str, object]", schema)  # cast-ok: a JSON Schema object
+        return schema, budget
+    return _converted_node(cast("dict[str, object]", schema), depth, budget)  # cast-ok: a JSON Schema object
 
+
+def _converted_children(
+    children: Collection[object], depth: int, budget: _MergeBudget
+) -> tuple[tuple[object, ...], _MergeBudget]:
+    if not children:
+        return (), budget
+    seed: Final[tuple[object, _MergeBudget]] = (None, budget)
+    steps: Final = tuple(
+        accumulate(
+            children,
+            lambda done, child: _convert_schema_types_within(child, depth + 1, done[1]),
+            initial=seed,
+        )
+    )
+    return tuple(converted for converted, _ in steps[1:]), steps[-1][1]
+
+
+def _converted_node(
+    node: Mapping[str, object], depth: int, budget: _MergeBudget
+) -> tuple[Mapping[str, object], _MergeBudget]:
     type_val: Final = node.get("type")
     type_names: Final = (type_val,) if isinstance(type_val, str) else _list_field(node, "type")
     existing_branches: Final = _list_field(node, "anyOf")
+    if len(type_names) <= 1 and not any((existing_branches, "items" in node, _dict_field(node, "properties"))):
+        return ({**node, "type": type_names[0]} if type_names else {**node}), budget
     tries_merge: Final = bool(type_names and existing_branches)
     type_branches: Final = (
         tuple(_type_branch(node, t) for t in type_names if isinstance(t, str))
@@ -1825,39 +1884,44 @@ def _convert_schema_types_within(schema: object, depth: int, budget: _MergeBudge
         else ()
     )
     attempt: Final = (
-        _merged_branches(node, type_branches, existing_branches, budget.bytes_left)
-        if tries_merge and type_branches
-        else ((), 0)
+        _merged_branches(node, type_branches, existing_branches, budget) if tries_merge and type_branches else ((), 0)
     )
     merged, growth = ((), 0) if attempt is None else attempt
     merges: Final = not all(map(_is_null_branch, merged))
     new_branches: Final = (
-        list(merged) if merges else (list(map(deepcopy, type_branches)) if len(type_names) > 1 else None)
+        list(merged) if merges else (list(map(_detached, type_branches)) if len(type_names) > 1 else None)
     )
-    if new_branches is not None:
-        if any(t in ("object", "array") for t in type_names):
-            for field in _OBJECT_AND_ARRAY_FIELDS:
-                node.pop(field, None)
-        node["anyOf"] = new_branches
-        node.pop("type")
-    elif type_names:
-        node["type"] = type_names[0]
-
-    children: Final = (
-        *_dict_field(node, "properties").values(),
-        *((node["items"],) if "items" in node else ()),
-        *_list_field(node, "anyOf"),
+    drops_object_fields: Final = new_branches is not None and any(t in ("object", "array") for t in type_names)
+    reshaped: Final = (
+        {
+            **{
+                key: value
+                for key, value in node.items()
+                if key != "type" and not (drops_object_fields and key in _OBJECT_AND_ARRAY_FIELDS)
+            },
+            "anyOf": new_branches,
+        }
+        if new_branches is not None
+        else ({**node, "type": type_names[0]} if type_names else {**node})
     )
     budget_after: Final = (
         replace(budget, skipped_a_merge=True)
         if attempt is None
-        else replace(budget, bytes_left=budget.bytes_left - (growth if merges else 0))
+        else (replace(budget, bytes_left=budget.bytes_left - growth) if merges and growth else budget)
     )
-    return reduce(
-        lambda left, child: _convert_schema_types_within(child, depth + 1, left),
-        children,
-        budget_after,
+    properties: Final = _dict_field(reshaped, "properties")
+    converted_properties, after_properties = _converted_children(properties.values(), depth, budget_after)
+    converted_items, after_items = _converted_children(
+        (reshaped["items"],) if "items" in reshaped else (), depth, after_properties
     )
+    branches: Final = _list_field(reshaped, "anyOf")
+    converted_branches, after_branches = _converted_children(branches, depth, after_items)
+    return {
+        **reshaped,
+        **({"properties": dict(zip(properties, converted_properties))} if properties else {}),
+        **({"items": converted_items[0]} if converted_items else {}),
+        **({"anyOf": list(converted_branches)} if branches else {}),
+    }, after_branches
 
 
 def get_vertex_project_id_from_url(url: str) -> str | None:

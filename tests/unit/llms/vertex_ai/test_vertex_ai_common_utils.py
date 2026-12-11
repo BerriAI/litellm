@@ -1,4 +1,5 @@
 import copy
+import json
 import threading
 import time
 import tracemalloc
@@ -20,6 +21,7 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.vertex_ai.common_utils import (
+    MAX_ANYOF_MERGE_GROWTH_BYTES,
     VertexAITokenCounter,
     _fix_enum_types,
     build_json_schema,
@@ -1267,28 +1269,9 @@ def test_convert_schema_types_type_array_conversion():
         "$schema": "http://json-schema.org/draft-07/schema#",
     }
 
-    # Apply the transformation
-    _convert_schema_types(input_schema)
+    converted, _ = _convert_schema_types(input_schema)
 
-    # Verify the transformation
-    assert input_schema == expected_output
-
-    # Verify specific transformations:
-    # 1. Root level type converted to uppercase
-    assert input_schema["type"] == "object"
-
-    # 2. Type array converted to anyOf format
-    assert "anyOf" in input_schema["properties"]["studio"]
-    assert "type" not in input_schema["properties"]["studio"]
-
-    # 3. Individual types in anyOf are uppercase
-    anyof_types = input_schema["properties"]["studio"]["anyOf"]
-    assert anyof_types[0]["type"] == "string"
-    assert anyof_types[1]["type"] == "number"
-
-    # 4. Other properties preserved
-    assert input_schema["properties"]["studio"]["description"] == "The studio ID or name"
-    assert input_schema["required"] == ["studio"]
+    assert converted == expected_output
 
 
 def test_fix_enum_empty_strings():
@@ -3312,6 +3295,33 @@ def test_map_function_keeps_a_const_pinned_next_to_a_tool_whose_type_list_enum_h
     }
 
 
+def _catalog_entry(statuses: int) -> dict[str, JsonValue]:
+    return {
+        "type": ["object", "null"],
+        "properties": {
+            "status": {"type": "string", "enum": [f"status_value_{i:02d}" for i in range(statuses)]},
+            "kind": {"type": "string"},
+        },
+        "anyOf": [{"properties": {"kind": {"const": f"kind_{i}"}}} for i in range(6)],
+    }
+
+
+@pytest.mark.parametrize(("statuses", "branches"), [(3, 6), (50, 1)])
+def test_map_function_merges_anyof_branches_only_while_their_enum_copies_leave_consts_pinned(
+    statuses: int, branches: int
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    mapped: Final = VertexGeminiConfig()._map_function(
+        [_tool("set_mode", {"mode": {"const": "v2-strict"}}), _tool("catalog", {"entry": _catalog_entry(statuses)})],
+        {},
+    )
+
+    declarations: Final = mapped[0]["function_declarations"]
+    assert declarations[0]["parameters"]["properties"]["mode"] == {"type": "string", "enum": ["v2-strict"]}
+    assert len(declarations[1]["parameters"]["properties"]["entry"]["anyOf"]) == branches
+
+
 _ENTRY_PROPERTIES: Final[dict[str, JsonValue]] = {
     "kind": {"type": "string"},
     **{f"field_{i}": {"type": "string", "description": "x" * 40} for i in range(10)},
@@ -3710,12 +3720,48 @@ def test_build_vertex_schema_keeps_a_nested_required_list_to_the_properties_it_n
     }
 
 
-def test_build_vertex_schema_keeps_a_boolean_anyof_branch():
+@pytest.mark.parametrize(
+    ("field", "sent"),
+    [
+        ({"type": "string", "anyOf": [True, {"maxLength": 3}]}, {"anyOf": [{"type": "string"}]}),
+        (
+            {"type": ["string", "null"], "anyOf": [True, {"maxLength": 3}]},
+            {"anyOf": [{"type": "string", "nullable": True}]},
+        ),
+        (
+            {"type": ["string", "null"], "anyOf": [False, {"maxLength": 3}]},
+            {"anyOf": [{"type": "string", "maxLength": 3, "nullable": True}]},
+        ),
+    ],
+    ids=["true_next_to_a_type", "true_next_to_a_type_list", "false_next_to_a_type_list"],
+)
+def test_build_vertex_schema_sends_no_boolean_anyof_branch(
+    field: dict[str, JsonValue], sent: dict[str, JsonValue]
+) -> None:
+    built: Final = build_vertex_schema({"type": "object", "properties": {"field": field}})
+
+    assert built["properties"]["field"] == sent
+
+
+def test_build_vertex_schema_counts_anyof_merge_growth_past_the_branches_a_single_type_sends() -> None:
+    entry: Final[JsonValue] = {
+        "type": "object",
+        "properties": {f"field_{i}": {"type": "string"} for i in range(1_000)},
+        "anyOf": [{"required": ["field_1"]}],
+    }
+
+    built: Final = build_vertex_schema({"type": "object", "properties": {"entry": entry}})
+
+    assert len(json.dumps(built)) < MAX_ANYOF_MERGE_GROWTH_BYTES
+
+
+def test_build_vertex_schema_skips_anyof_merges_that_copy_enums_past_the_gemini_limit() -> None:
     built: Final = build_vertex_schema(
-        {"type": "object", "properties": {"field": {"type": "string", "anyOf": [True, {"maxLength": 3}]}}}
+        {"type": "object", "properties": {"mode": {"const": "v2-strict"}, "entry": _catalog_entry(50)}}
     )
 
-    assert built["properties"]["field"] == {"anyOf": [True, {"type": "string", "maxLength": 3}]}
+    assert enums_fit(TypeAdapter(JsonValue).validate_python(built))
+    assert built["properties"]["mode"] == {"type": "string", "enum": ["v2-strict"]}
 
 
 @pytest.mark.timeout(10)
