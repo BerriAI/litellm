@@ -365,10 +365,10 @@ def _json_object(body: bytes) -> Mapping[str, object]:
 
 def _loads(body: bytes) -> object:
     try:
-        import orjson
+        import meteorjson
     except ImportError:
         return json.loads(body)
-    return orjson.loads(body)
+    return meteorjson.loads(body)
 
 
 async def _form_object(scope: Scope, body: bytes) -> Mapping[str, object]:
