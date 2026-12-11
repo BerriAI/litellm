@@ -136,17 +136,18 @@ _guardrail_parent_call_errors: Final[contextvars.ContextVar[tuple[tuple[Exceptio
 )
 
 
-def _is_or_was_raised_from(
-    error: BaseException | None, earlier_error: Exception, seen: frozenset[int] = frozenset()
-) -> bool:
-    if error is None or id(error) in seen:
-        return False
-    if error is earlier_error:
-        return True
-    seen_with_error: Final = seen | {id(error)}
-    return _is_or_was_raised_from(error.__cause__, earlier_error, seen_with_error) or _is_or_was_raised_from(
-        error.__context__, earlier_error, seen_with_error
-    )
+_LONGEST_ERROR_CHAIN_FOLLOWED: Final = 32
+
+
+def _is_or_was_raised_from(error: Exception, earlier_error: Exception) -> bool:
+    current: BaseException | None = error  # rebind-ok: walks the chain of errors this one was raised from
+    for _ in range(_LONGEST_ERROR_CHAIN_FOLLOWED):
+        if current is None:
+            return False
+        if current is earlier_error:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def _parent_call_recorded_this_error_itself(error: Exception) -> bool:
@@ -167,7 +168,7 @@ def _leaving_the_logging_to_the_child_call() -> Generator[None]:
         seen_in_a_deeper_parent_call: Final = _parent_call_recorded_this_error_itself(e)
         _guardrail_parent_call_errors.set(
             (
-                *(entry for entry in _guardrail_parent_call_errors.get() if not _is_or_was_raised_from(e, entry[0])),
+                *(entry for entry in _guardrail_parent_call_errors.get() if entry[0] is not e),
                 (e, raised_after_recording or seen_in_a_deeper_parent_call),
             )
         )
@@ -1986,8 +1987,14 @@ class CustomGuardrail(CustomLogger):
     ) -> None:
         final_status: Final = None if final_error is None else self._error_status(final_error)
         run_recorded_its_own_entry: Final = _guardrail_self_recorded.get()
-        for parent_error, recorded_by_parent in _guardrail_parent_call_errors.get():
-            if not recorded_by_parent and self._error_status(parent_error) != final_status:
+        parent_errors: Final = _guardrail_parent_call_errors.get()
+        for position, (parent_error, recorded_by_parent) in enumerate(parent_errors):
+            status = self._error_status(parent_error)
+            re_raised_with_the_same_status = any(
+                _is_or_was_raised_from(later_error, parent_error) and self._error_status(later_error) == status
+                for later_error, _ in parent_errors[position + 1 :]
+            )
+            if not recorded_by_parent and not re_raised_with_the_same_status and status != final_status:
                 self._log_error(parent_error, request_data, event_type=event_type)
         _guardrail_self_recorded.set(run_recorded_its_own_entry)
 
