@@ -7,8 +7,11 @@ https://platform.openai.com/docs/api-reference/fine-tuning
 - fine_tuning.jobs.list()
 - client.fine_tuning.jobs.list_events()
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import contextvars
@@ -26,6 +29,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, require_attributes
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+
 if TYPE_CHECKING:
     from litellm.llms.azure.fine_tuning.handler import AzureOpenAIFineTuningAPI
 if TYPE_CHECKING:

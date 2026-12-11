@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 import asyncio
 import copy
 import inspect
@@ -133,6 +135,7 @@ from litellm.litellm_core_utils.realtime_errors import (
 )
 from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
 from litellm.llms.base_llm.anthropic_messages.transformation import (
@@ -181,6 +184,7 @@ from litellm.llms.base_llm.vector_store_files.transformation import (
     BaseVectorStoreFilesConfig,
 )
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock.base_aws_llm import SignsRequestsWithAWS, run_aws_signing, run_off_loop_if_aws
 from litellm.llms.custom_httpx.container_handler import raise_for_error_status

@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
@@ -20,6 +22,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_structure
+
 if TYPE_CHECKING:
     from litellm.llms.sagemaker.common_utils import deployment_inference_component
 from litellm.secret_managers.main import str_to_bool

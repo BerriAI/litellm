@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 import asyncio
 import json
 import re
@@ -29,6 +31,7 @@ from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extr
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
 )
+
 if TYPE_CHECKING:
     from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.databricks import DatabricksTool

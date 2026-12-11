@@ -1,8 +1,11 @@
 """
 Handles transforming from Responses API -> LiteLLM completion  (Chat Completion API)
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import json
 import re
@@ -101,8 +104,14 @@ from litellm.litellm_core_utils.tool_fields import (
     chat_member_name,
     qualified_member_name,
 )
+
 if TYPE_CHECKING:
-    from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params, anthropic_server_tool_calls, supports_anthropic_cache_control, validated_object_mapping
+    from litellm.llms.anthropic.common_utils import (
+        anthropic_server_tool_call_params,
+        anthropic_server_tool_calls,
+        supports_anthropic_cache_control,
+        validated_object_mapping,
+    )
 if TYPE_CHECKING:
     from litellm.llms.anthropic.messages.native.utils import anthropic_stop_reason, openai_chat_refusal_text
 if TYPE_CHECKING:
@@ -855,7 +864,9 @@ def _provider_fields_without_tool_searches(message: object, search_ids: frozense
     return {
         **fields,
         "server_tool_calls": [
-            call for call in _lazy_providers.anthropic_server_tool_call_params(message) if (call["id"] or "") not in search_ids
+            call
+            for call in _lazy_providers.anthropic_server_tool_call_params(message)
+            if (call["id"] or "") not in search_ids
         ],
         "tool_results": [
             result
@@ -2507,7 +2518,10 @@ class LiteLLMCompletionResponsesConfig:
             {
                 "provider_specific_fields": {
                     **(_lazy_providers.validated_object_mapping(last_message.get("provider_specific_fields")) or {}),
-                    "server_tool_calls": [*_lazy_providers.anthropic_server_tool_call_params(last_message), *new_server_tool_calls],
+                    "server_tool_calls": [
+                        *_lazy_providers.anthropic_server_tool_call_params(last_message),
+                        *new_server_tool_calls,
+                    ],
                 }
             }
             if new_server_tool_calls
@@ -3759,7 +3773,10 @@ class LiteLLMCompletionResponsesConfig:
         all_chat_completion_tools: Final[list[ChatCompletionMessageToolCall]] = []
         for choice in chat_completion_response.choices:
             if isinstance(choice, Choices):
-                for tool_call in (*_lazy_providers.anthropic_server_tool_calls(choice.message), *(choice.message.tool_calls or ())):
+                for tool_call in (
+                    *_lazy_providers.anthropic_server_tool_calls(choice.message),
+                    *(choice.message.tool_calls or ()),
+                ):
                     all_chat_completion_tools.append(tool_call)
                     TOOL_CALLS_CACHE.set_cache(
                         key=tool_call.id,
@@ -4216,7 +4233,8 @@ class LiteLLMCompletionResponsesConfig:
         claimed_call_ids: Final = frozenset(
             tool_call.id
             for tool_call in chain.from_iterable(
-                (*_lazy_providers.anthropic_server_tool_calls(choice.message), *(choice.message.tool_calls or ())) for choice in choices
+                (*_lazy_providers.anthropic_server_tool_calls(choice.message), *(choice.message.tool_calls or ()))
+                for choice in choices
             )
         )
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(

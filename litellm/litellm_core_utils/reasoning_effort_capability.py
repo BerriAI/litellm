@@ -23,8 +23,11 @@ is not a strength scale and does not reconcile with bedrock's output_config ceil
 llms/bedrock/common_utils.py, which ranks max below xhigh while the thinking-budget constants rank
 it above.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -42,6 +45,7 @@ from litellm.litellm_core_utils.reasoning_effort_strength import (
     nearest_declared_reasoning_effort,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_from_thinking_silently
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo, validated_object_mapping
 from litellm.types.llms.anthropic import AnthropicThinkingParam
@@ -210,7 +214,9 @@ def adaptive_thinking_without_effort(
     translated: Final = with_adaptive_thinking_as_effort(
         {"thinking": thinking}, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
     )
-    adaptive: Final = _lazy_providers.validated_object_mapping(translated.get("thinking")) if "output_config" in translated else None
+    adaptive: Final = (
+        _lazy_providers.validated_object_mapping(translated.get("thinking")) if "output_config" in translated else None
+    )
     return thinking if adaptive is None else adaptive
 
 

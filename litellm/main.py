@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 # LiteLLM main module: public completion, embedding, streaming, and moderation entrypoints.
 #
 # +-----------------------------------------------+
@@ -166,16 +168,29 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import NativeOutputFallback, deployment_model_info
+
 if TYPE_CHECKING:
-    from litellm.llms.bedrock.common_utils import BedrockError, BedrockModelInfo, bedrock_price_region, bedrock_route_for_request, bedrock_served_endpoint, bedrock_strict_tools_fallback, for_bedrock_json_tool_retry, is_bedrock_service_tier_rejection, without_bedrock_route_prefix
+    from litellm.llms.bedrock.common_utils import (
+        BedrockError,
+        BedrockModelInfo,
+        bedrock_price_region,
+        bedrock_route_for_request,
+        bedrock_served_endpoint,
+        bedrock_strict_tools_fallback,
+        for_bedrock_json_tool_retry,
+        is_bedrock_service_tier_rejection,
+        without_bedrock_route_prefix,
+    )
 if TYPE_CHECKING:
     from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
 if TYPE_CHECKING:
     from litellm.llms.cohere.common_utils import CohereModelInfo
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
+
 if TYPE_CHECKING:
     from litellm.llms.openai.chat.gpt_reasoning_transformation import DeferredReasoningDropWarnings, OpenAIGPT5Config
 if TYPE_CHECKING:
@@ -298,6 +313,7 @@ from .litellm_core_utils.prompt_templates.factory import (
 from .litellm_core_utils.streaming_chunk_builder_utils import (
     ChunkProcessor as ChunkProcessor,  # noqa: PLC0414  # public re-export
 )
+
 if TYPE_CHECKING:
     from .llms.anthropic.chat import AnthropicChatCompletion
 if TYPE_CHECKING:
@@ -309,7 +325,11 @@ if TYPE_CHECKING:
 if TYPE_CHECKING:
     from .llms.azure.chat.o_series_handler import AzureOpenAIO1ChatCompletion
 if TYPE_CHECKING:
-    from .llms.azure.common_utils import default_azure_api_version, has_explicit_azure_entra_credentials, uses_azure_entra_id_auth
+    from .llms.azure.common_utils import (
+        default_azure_api_version,
+        has_explicit_azure_entra_credentials,
+        uses_azure_entra_id_auth,
+    )
 if TYPE_CHECKING:
     from .llms.azure.completion.handler import AzureTextCompletion
 if TYPE_CHECKING:
@@ -343,6 +363,7 @@ if TYPE_CHECKING:
 from .llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
 from .llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from .llms.custom_llm import custom_chat_llm_router
+
 if TYPE_CHECKING:
     from .llms.databricks.common_utils import DatabricksBase
 if TYPE_CHECKING:
@@ -1707,7 +1728,9 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     )
     litellm_params: Final = (
         {**ctx.litellm_params, "azure_ad_token": None, "azure_ad_token_provider": None}
-        if api_key and not caller_sent_azure_ad_token and _lazy_providers.has_explicit_azure_entra_credentials(ctx.litellm_params)
+        if api_key
+        and not caller_sent_azure_ad_token
+        and _lazy_providers.has_explicit_azure_entra_credentials(ctx.litellm_params)
         else ctx.litellm_params
     )
     logger_fn: Final = ctx.logger_fn
@@ -3075,7 +3098,9 @@ def _complete_custom_openai(
     )
     custom_llm_provider: Final = ctx.custom_llm_provider
     custom_prompt_dict: Final = ctx.custom_prompt_dict
-    configured_extra_headers: Final = _lazy_providers.with_canonical_authorization(custom_llm_provider, ctx.extra_headers)
+    configured_extra_headers: Final = _lazy_providers.with_canonical_authorization(
+        custom_llm_provider, ctx.extra_headers
+    )
     extra_headers = (
         oauth_credential_free_headers(_FORWARDED_HEADERS_ADAPTER.validate_python(configured_extra_headers))
         if oauth_token is not None
@@ -3120,7 +3145,9 @@ def _complete_custom_openai(
         or _openai_key_fallback(custom_llm_provider)
     )
 
-    configured_headers: Final = _lazy_providers.with_canonical_authorization(custom_llm_provider, ctx.headers or litellm.headers)
+    configured_headers: Final = _lazy_providers.with_canonical_authorization(
+        custom_llm_provider, ctx.headers or litellm.headers
+    )
     headers = oauth_credential_free_headers(configured_headers) if oauth_token is not None else configured_headers
 
     # Add GitHub Copilot headers (same as /responses endpoint does)
@@ -3156,7 +3183,9 @@ def _complete_custom_openai(
     use_base_llm_http_handler: Final = get_secret_bool("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
     request_headers: Final = headers
     attribution_source: Final = (
-        provider_config if provider_config is not None else _lazy_providers.JSONProviderRegistry.get(custom_llm_provider)
+        provider_config
+        if provider_config is not None
+        else _lazy_providers.JSONProviderRegistry.get(custom_llm_provider)
     )
     attribution_client: Final = (
         client if isinstance(client, (openai.OpenAI, openai.AsyncOpenAI)) and not use_base_llm_http_handler else None
@@ -4845,7 +4874,10 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         model, ctx.request_params, additional_drop_params, deployment_model_info(ctx.litellm_params)
     )
     price_region: Final = _lazy_providers.bedrock_price_region(
-        bedrock_route, model, _lazy_providers.bedrock_served_endpoint(bedrock_route, api_base, ctx.optional_params), ctx.optional_params
+        bedrock_route,
+        model,
+        _lazy_providers.bedrock_served_endpoint(bedrock_route, api_base, ctx.optional_params),
+        ctx.optional_params,
     )
     logging.set_price_region(price_region)
     if price_region is not None:
@@ -4933,7 +4965,9 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
             ),
             converse_model,
             strict_tools_fallback=(
-                partial(_lazy_providers.bedrock_strict_tools_fallback, converse_model, converse_params, dict(litellm_params))
+                partial(
+                    _lazy_providers.bedrock_strict_tools_fallback, converse_model, converse_params, dict(litellm_params)
+                )
                 if drops_unsupported_params(litellm_params.get("drop_params"))
                 else None
             ),
@@ -6425,7 +6459,9 @@ def completion(
             api_base=api_base,
             api_key=api_key,
             litellm_params=supplemental_params.params,
-            azure_chat_has_explicit_entra=_lazy_providers.has_explicit_azure_entra_credentials(supplemental_params.params),
+            azure_chat_has_explicit_entra=_lazy_providers.has_explicit_azure_entra_credentials(
+                supplemental_params.params
+            ),
         )
         _record_agentic_loop_params(
             logging_obj=logging,
@@ -8212,7 +8248,11 @@ def embedding(
                     llm_provider="ollama",
                 )
             logging.record_call_target(api_base, api_key, headers)
-            ollama_embeddings_fn: Final = _lazy_providers.ollama.ollama_aembeddings if aembedding is True else _lazy_providers.ollama.ollama_embeddings
+            ollama_embeddings_fn: Final = (
+                _lazy_providers.ollama.ollama_aembeddings
+                if aembedding is True
+                else _lazy_providers.ollama.ollama_embeddings
+            )
             response = ollama_embeddings_fn(
                 api_base=api_base,
                 model=model,
@@ -9093,7 +9133,9 @@ async def amoderation(
     )
     openai_client: Final = kwargs.get("client", None)
     provider_api_key: Final = (
-        (api_key or _dynamic_api_key) if _lazy_providers.JSONProviderRegistry.exists(custom_llm_provider or "") else api_key
+        (api_key or _dynamic_api_key)
+        if _lazy_providers.JSONProviderRegistry.exists(custom_llm_provider or "")
+        else api_key
     )
     if missing_key_error := _lazy_providers.missing_json_provider_key_error(
         custom_llm_provider, model or "", provider_api_key, isinstance(openai_client, AsyncOpenAI)
@@ -9480,7 +9522,9 @@ def transcription(
             api_base=api_base,
             api_key=api_key,
             provider_config=(
-                provider_config if isinstance(provider_config, _lazy_providers.NvidiaRivaAudioTranscriptionConfig) else None
+                provider_config
+                if isinstance(provider_config, _lazy_providers.NvidiaRivaAudioTranscriptionConfig)
+                else None
             ),
         )
     elif custom_llm_provider == "soniox":

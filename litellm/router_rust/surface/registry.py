@@ -39,8 +39,11 @@ The attribute and method names follow the router core's (``_core_model_list``,
 ``_core_get_model_list`` ...), so ``litellm.router_api.RouterRegistry`` reads this object as its
 router and every ``registry()`` query dispatches the way it does on the Python core.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import copy
 import dataclasses
@@ -110,6 +113,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     without_model_capability_flags,
 )
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
 if TYPE_CHECKING:

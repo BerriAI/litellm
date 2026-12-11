@@ -4,8 +4,11 @@ Transformation layer for Bedrock AgentCore A2A provider.
 Constructs JSON-RPC envelopes, derives AgentCore URLs from model ARNs,
 and signs requests via AmazonAgentCoreConfig (SigV4 or JWT).
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import hashlib
 import json
@@ -22,6 +25,7 @@ from litellm.a2a_protocol.utils import (
     scope_session_to_principal,
 )
 from litellm.exceptions import BadRequestError
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock.base_aws_llm import bedrock_bearer_token
 if TYPE_CHECKING:
@@ -239,7 +243,9 @@ class BedrockAgentCoreA2ATransformation:
 
         if isinstance(litellm_params, CallerTokenParams):
             approved_model: Final = agentcore_model == f"agentcore/{litellm_params.runtime_arn}"
-            sigv4: Final = configured_api_key in (None, "") and not _lazy_providers.bedrock_bearer_token(signing_api_key)
+            sigv4: Final = configured_api_key in (None, "") and not _lazy_providers.bedrock_bearer_token(
+                signing_api_key
+            )
             if not approved_model or optional_params.get("aws_bedrock_runtime_endpoint") or not sigv4:
                 raise BadRequestError(
                     message="AgentCore caller-token forwarding requires the approved AWS runtime and SigV4",

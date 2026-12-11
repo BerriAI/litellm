@@ -1,11 +1,14 @@
 from typing import TYPE_CHECKING
 from litellm._lazy_exports import is_loaded_instance
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 from typing import Final, Literal
 
 import litellm
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
 from litellm.types.utils import LlmProviders, LlmProvidersSet

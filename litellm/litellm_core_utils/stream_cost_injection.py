@@ -1,6 +1,9 @@
 """Writes usage.cost into streamed usage events, for the proxy and for SDK streams alike."""
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import json
 from collections.abc import Mapping
@@ -13,6 +16,7 @@ from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import stream_cost_injection_requested
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.types.utils import ModelResponse, Usage

@@ -20,8 +20,11 @@ first (the alias map is the registry's live Python objects), the cache of discov
 configured ``max_input_tokens`` read (a value echoed from the loaded cost map is skipped), and the
 response headers.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import builtins
 import dataclasses
@@ -56,6 +59,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     resolve_supported_reasoning_efforts,
 )
 from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.redis.stores.router_usage import RouterUsage, UsageCounter
@@ -441,7 +445,9 @@ class HostModelInfo:
                         if team_may_use_deployment(_configured_model_info(deployment).get("team_id"), group.team_id)  # pyright: ignore[reportArgumentType]  # the configured team id
                         else []
                     ),
-                    "supports_fast_mode": _lazy_providers.AnthropicModelInfo.supports_fast_mode(litellm_model, llm_provider),
+                    "supports_fast_mode": _lazy_providers.AnthropicModelInfo.supports_fast_mode(
+                        litellm_model, llm_provider
+                    ),
                     "reasoning_efforts": None if efforts is None else list(efforts),
                 }
             case "group_seed":

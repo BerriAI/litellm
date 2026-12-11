@@ -1,6 +1,8 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import contextlib
@@ -83,6 +85,7 @@ from litellm.litellm_core_utils.socket_logging import (
     track_socket_logging,
 )
 from litellm.litellm_core_utils.thread_pool_executor import executor
+
 if TYPE_CHECKING:
     from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig

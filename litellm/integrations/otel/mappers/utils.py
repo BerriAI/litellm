@@ -4,8 +4,11 @@ Small, mapper-agnostic utilities — JSON serialization, message extraction, and
 extractor-table application — pulled out of the individual mapper modules so
 they live in one place.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -15,6 +18,7 @@ from typing import Final
 from litellm.integrations.otel.mappers.base import AttributeMap, AttrValue
 from litellm.integrations.otel.model.payloads import LLMCallSpanData, ToolDefinition
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
 

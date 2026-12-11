@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 import asyncio
 import contextvars
 import json
@@ -76,10 +78,12 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_deployment_reasoning_effort,
 )
+
 if TYPE_CHECKING:
     from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
 if TYPE_CHECKING:
     from litellm.llms.openai.common_utils import get_openai_credentials
 if TYPE_CHECKING:
@@ -135,6 +139,7 @@ else:
     ResponseText = str  # Fallback for ResponseText import
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.get_llm_provider_logic import is_openai_compatible_endpoint
+
 if TYPE_CHECKING:
     from litellm.llms.openai.data_residency import infer_openai_data_residency
 from litellm.types.litellm_params import (
@@ -2160,7 +2165,9 @@ def responses(
                 "aresponses": _is_async,
                 "litellm_call_id": litellm_call_id,
                 "model_info": kwargs.get("model_info"),
-                "data_residency": _lazy_providers.infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
+                "data_residency": _lazy_providers.infer_openai_data_residency(
+                    custom_llm_provider, litellm_params.api_base
+                ),
                 "metadata": (kwargs["litellm_metadata"] if "litellm_metadata" in kwargs else kwargs.get("metadata")),
                 "provider_affinity_header": litellm_params.provider_affinity_header,
             },
@@ -3152,7 +3159,9 @@ def compact_responses(
                 **responses_api_request_params,
                 "custom_llm_provider": custom_llm_provider,
                 "litellm_call_id": litellm_call_id,
-                "data_residency": _lazy_providers.infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
+                "data_residency": _lazy_providers.infer_openai_data_residency(
+                    custom_llm_provider, litellm_params.api_base
+                ),
             },
             custom_llm_provider=custom_llm_provider,
         )

@@ -16,7 +16,9 @@ Inspired by ClawRouter: https://github.com/BlockRunAI/ClawRouter
 
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import hashlib
@@ -84,6 +86,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     request_contains_image_content,
 )
 from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in_payload
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
 from litellm.llms.base_llm.base_utils import type_to_response_format_param

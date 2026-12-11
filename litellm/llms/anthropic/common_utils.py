@@ -1169,9 +1169,9 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         )
         deprefixed: Final = tuple(model[len(p) :] for p in prefixes if model.startswith(p))
         try:
-            from litellm.llms.bedrock.common_utils import BedrockModelInfo
+            from litellm.llms.bedrock.model_id import get_bedrock_base_model
 
-            base = BedrockModelInfo.get_base_model(model)
+            base = get_bedrock_base_model(model)
         except Exception:
             base = None
         bedrock_base: Final = (base, f"bedrock/{base}") if base else ()

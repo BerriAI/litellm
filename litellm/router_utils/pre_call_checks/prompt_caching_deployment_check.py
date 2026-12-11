@@ -3,8 +3,11 @@ Check if prompt caching is valid for a given deployment
 
 Route to previously cached model id, if valid
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import secrets
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
@@ -27,6 +30,7 @@ from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import deployment_ids_failed_in_request
 from litellm.litellm_core_utils.token_counter import offload_token_count
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock.common_utils import bedrock_cache_point_ttl_supported, bedrock_capability_model
 from litellm.responses.litellm_completion_transformation.transformation import (

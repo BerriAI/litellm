@@ -5,8 +5,11 @@ CustomLogger that intercepts WebSearch tool calls for models that don't
 natively support web search (e.g., Bedrock/Claude) and executes them
 server-side using litellm router's search tools.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import math
@@ -64,6 +67,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_chat_reasoning,
 )
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.messages.convertible_blocks import non_string_user_text_error
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse

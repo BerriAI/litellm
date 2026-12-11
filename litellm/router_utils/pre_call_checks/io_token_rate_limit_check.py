@@ -11,7 +11,9 @@ Used by ModelRateLimitingCheck when a deployment sets itpm/otpm.
 
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import contextlib
@@ -46,6 +48,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     OTPM_RESERVED_KEY,
 )
 from litellm.litellm_core_utils.token_counter import deployment_openai_model, offload_token_count
+
 if TYPE_CHECKING:
     from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.redis.stores.router_usage import MAX_INCREMENT, ROUTER_USAGE_TARGET, RouterUsage, UsageCounter

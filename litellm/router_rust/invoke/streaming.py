@@ -24,8 +24,11 @@ which is why they live in the host. Ported from the Python router's ``_acompleti
 ``_completion_streaming_iterator``, ``_aanthropic_messages_streaming_iterator`` and
 ``_aresponses_streaming_iterator``, without importing it.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import contextlib
@@ -85,6 +88,7 @@ from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hid
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import chunk_has_reported_usage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block
 if TYPE_CHECKING:
@@ -559,7 +563,10 @@ def _chat_chunk_is_output(chunk: object) -> bool:
     delta: Final = _first_choice_delta(chunk)
     return (
         _delta_has_any(delta, _FIRST_OUTPUT_DELTA_KEYS)
-        or any(_lazy_providers.is_signed_or_visible_thinking_block(block) for block in attribute_items(delta, "thinking_blocks"))
+        or any(
+            _lazy_providers.is_signed_or_visible_thinking_block(block)
+            for block in attribute_items(delta, "thinking_blocks")
+        )
         or any(_is_visible_or_signed_reasoning_detail(detail) for detail in attribute_items(delta, "reasoning_details"))
         or bool(_lazy_providers.anthropic_server_call_fields(delta))
         or _lazy_providers.openai_chat_refusal_text(delta) is not None

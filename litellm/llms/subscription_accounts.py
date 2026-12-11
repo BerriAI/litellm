@@ -2,8 +2,11 @@
 Providers whose requests are covered by a flat subscription, each with the way to read
 the account id of the login a deployment is signed into.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 from collections.abc import Callable, Mapping
 from types import MappingProxyType

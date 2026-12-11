@@ -318,7 +318,7 @@ def _workload_identity_auth(config: OpenAIWorkloadIdentityConfig) -> WorkloadIde
 
 def _load_sdk_workload_identity_auth() -> type[WorkloadIdentityAuth]:
     try:
-        from openai.auth._workload import WorkloadIdentityAuth as sdk_workload_identity_auth
+        from openai.auth import WorkloadIdentityAuth as sdk_workload_identity_auth
     except ImportError as e:
         raise OpenAIError(status_code=500, message=_SDK_UPGRADE_MESSAGE) from e
     return sdk_workload_identity_auth
@@ -326,7 +326,7 @@ def _load_sdk_workload_identity_auth() -> type[WorkloadIdentityAuth]:
 
 def _load_sdk_k8s_token_provider() -> Callable[[str], SubjectTokenProvider]:
     try:
-        from openai.auth._workload import k8s_service_account_token_provider
+        from openai.auth import k8s_service_account_token_provider
     except ImportError as e:
         raise OpenAIError(status_code=500, message=_SDK_UPGRADE_MESSAGE) from e
     return k8s_service_account_token_provider

@@ -69,6 +69,7 @@ from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import *
+from litellm.types.llms.openai_responses import *  # noqa: F403
 from litellm.types.responses.main import *
 from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders

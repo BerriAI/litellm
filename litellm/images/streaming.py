@@ -1,6 +1,8 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import datetime
@@ -22,6 +24,7 @@ from typing_extensions import TypedDict
 
 from litellm.litellm_core_utils.core_helpers import process_response_headers
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+
 if TYPE_CHECKING:
     from litellm.llms.openai.common_utils import OpenAIError
 from litellm.types.utils import ImageObject, ImageResponse

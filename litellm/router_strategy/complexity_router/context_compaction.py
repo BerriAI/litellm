@@ -1,6 +1,8 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import hashlib
@@ -27,8 +29,14 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # legacy privacy owner accepts validated call details
 )
+
 if TYPE_CHECKING:
-    from litellm.llms.compaction import CompactionProtocol, NativeCompactionProvider, dispatch, get_native_compaction_provider
+    from litellm.llms.compaction import (
+        CompactionProtocol,
+        NativeCompactionProvider,
+        dispatch,
+        get_native_compaction_provider,
+    )
 from litellm.router_deprecated import renamed_router_param
 from litellm.router_strategy.complexity_router.config import ContextCompactionConfig
 
@@ -284,7 +292,11 @@ async def _compactor_model(
             (candidate, provider)
             for candidate in candidates
             if (deployments := tuple(ctx.registry().deployments(model_name=candidate) or ()))
-            and (provider := _lazy_providers.get_native_compaction_provider(_MAPPING.validate_python(deployments[0]["litellm_params"])))
+            and (
+                provider := _lazy_providers.get_native_compaction_provider(
+                    _MAPPING.validate_python(deployments[0]["litellm_params"])
+                )
+            )
             is not None
             and all(
                 provider.supports_native_compaction(params := _MAPPING.validate_python(deployment["litellm_params"]))
@@ -334,7 +346,9 @@ async def _generate_summary(
     executor: Final = compaction_executor.get()
     with native_compaction_call():
         response: Final = await asyncio.wait_for(
-            executor(protocol, payload, parent_model) if executor is not None else _lazy_providers.dispatch(ctx, protocol, payload),
+            executor(protocol, payload, parent_model)
+            if executor is not None
+            else _lazy_providers.dispatch(ctx, protocol, payload),
             timeout=timeout,
         )
     summary: Final = provider.extract_summary(protocol, response)

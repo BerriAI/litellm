@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 #### What this does ####
 #    On success, logs events to Helicone
 import os
@@ -14,6 +16,7 @@ from litellm.integrations.helicone_mock_client import (
     create_mock_helicone_client,
     should_use_helicone_mock,
 )
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatCompletionMessageToolCall

@@ -6,7 +6,9 @@ This logger sends ``StandardLoggingPayload`` entries to an AWS SQS queue.
 
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import base64
@@ -28,9 +30,11 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock.base_aws_llm import run_aws_signing
 from litellm.llms.bedrock.web_identity_session_policy import SQS_LOGGING_SESSION_POLICY
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock.web_identity_session_policy import WebIdentitySessionPolicy
 from litellm.llms.custom_httpx.http_handler import (
@@ -314,7 +318,9 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
                 data=prepped.body,
                 headers=prepped.headers,
             )
-            await _lazy_providers.run_aws_signing(SigV4Auth(credentials, "sqs", self.sqs_region_name).add_auth, aws_request)
+            await _lazy_providers.run_aws_signing(
+                SigV4Auth(credentials, "sqs", self.sqs_region_name).add_auth, aws_request
+            )
 
             signed_headers: Final = dict(aws_request.headers.items())
 

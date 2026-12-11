@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 import asyncio
 import copy
 import json
@@ -38,6 +40,7 @@ from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.rust import RustLogger
 from litellm.integrations.custom_logger_v2.selection import Selection
 from litellm.integrations.s3 import resolve_s3_max_queue_size, resolve_s3_max_retry_age_seconds
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock.web_identity_session_policy import S3_LOGGING_SESSION_POLICY, session_policy_document
 from litellm.secret_managers.main import get_secret, get_secret_str
@@ -137,7 +140,9 @@ def _constants(batch_size: int | None = DEFAULT_S3_BATCH_SIZE) -> Mapping[str, o
         "upload_attempt_timeout_seconds": S3_UPLOAD_ATTEMPT_TIMEOUT_SECONDS,
         "download_read_timeout_seconds": COMPLETION_HTTP_FALLBACK_SECONDS,
         "download_connect_timeout_seconds": HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS,
-        "web_identity_session_policy": _lazy_providers.session_policy_document(_lazy_providers.S3_LOGGING_SESSION_POLICY),
+        "web_identity_session_policy": _lazy_providers.session_policy_document(
+            _lazy_providers.S3_LOGGING_SESSION_POLICY
+        ),
     }
 
 

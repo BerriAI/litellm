@@ -3,7 +3,9 @@
 #    On success, log events to Prometheus
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import math
@@ -75,6 +77,7 @@ from litellm.litellm_core_utils.service_tier_utils import (
     get_service_tier_from_standard_logging_payload,
     normalize_requested_service_tier,
 )
+
 if TYPE_CHECKING:
     from litellm.llms.azure.common_utils import caused_by_entra_rejection
 if TYPE_CHECKING:
@@ -373,7 +376,9 @@ _GOOGLE_PASS_THROUGH_PROVIDERS: Final = frozenset(
 
 def _is_llm_provider(name: str) -> bool:
     routable: Final = (
-        name in litellm.provider_list or _lazy_providers.JSONProviderRegistry.exists(name) or is_registered_custom_provider(name)
+        name in litellm.provider_list
+        or _lazy_providers.JSONProviderRegistry.exists(name)
+        or is_registered_custom_provider(name)
     )
     return routable and name not in prompt_management_callback_names(
         litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the router shares these prompt-management names
@@ -3847,7 +3852,9 @@ class PrometheusLogger(CustomLogger):
                 )
                 label_model_group = _bounded_requested_model_label(model_group, router_originated=True)
 
-            refused_prompt: Final = isinstance(exception, Exception) and _lazy_providers.is_answer_without_an_image(exception)
+            refused_prompt: Final = isinstance(exception, Exception) and _lazy_providers.is_answer_without_an_image(
+                exception
+            )
             enum_values: Final = UserAPIKeyLabelValues(
                 litellm_model_name=label_litellm_model_name,
                 model_id=label_model_id,

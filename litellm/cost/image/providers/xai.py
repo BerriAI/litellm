@@ -1,11 +1,14 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 from collections.abc import Mapping
 from typing import Final
 
 from pydantic import TypeAdapter
 
 from litellm.cost.shared.utils import get_cost_per_unit, resolve_image_model_info
+
 if TYPE_CHECKING:
     from litellm.llms.xai.common_utils import xai_reported_cost_in_usd
 from litellm.types.utils import ImageResponse, ModelInfo
@@ -43,7 +46,9 @@ def cost_calculator(
             "output_cost_per_image_2K",
         )
     )
-    billed_cost: Final = _lazy_providers.xai_reported_cost_in_usd(getattr(image_response.usage, "cost_in_usd_ticks", None))
+    billed_cost: Final = _lazy_providers.xai_reported_cost_in_usd(
+        getattr(image_response.usage, "cost_in_usd_ticks", None)
+    )
     if billed_cost is not None and not caller_set_prices:
         return billed_cost
 

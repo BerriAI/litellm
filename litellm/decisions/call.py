@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -45,8 +47,13 @@ from litellm.llms.base_llm.decisions.transformation import (
     without_raw_prompt_cache_breakpoints,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
 if TYPE_CHECKING:
-    from litellm.llms.openai.decisions.transformation import ir_to_openai_response, openai_input_to_ir, openai_request_to_ir
+    from litellm.llms.openai.decisions.transformation import (
+        ir_to_openai_response,
+        openai_input_to_ir,
+        openai_request_to_ir,
+    )
 from litellm.types.decisions import (
     DecisionQuestion,
     DecisionsAsset,

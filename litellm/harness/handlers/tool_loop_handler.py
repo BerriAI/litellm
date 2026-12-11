@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import copy
@@ -22,8 +24,15 @@ from litellm.harness.errors import CapabilityUnsupported
 from litellm.harness.handlers.base import BaseHarnessHandler
 from litellm.harness.types import Approval, Event, Reasoning, Text, ToolCall, ToolResult
 from litellm.llms.base_llm.harness.transformation import HarnessTurnError
+
 if TYPE_CHECKING:
-    from litellm.llms.tool_loop.harness.transformation import TOOL_LOOP_MAX_MODEL_CALLS, FunctionTool, ToolLoopHarnessConfig, completion_kwargs, function_tool
+    from litellm.llms.tool_loop.harness.transformation import (
+        TOOL_LOOP_MAX_MODEL_CALLS,
+        FunctionTool,
+        ToolLoopHarnessConfig,
+        completion_kwargs,
+        function_tool,
+    )
 from litellm.types.completion import ChatCompletionMessageParam
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import (
@@ -298,7 +307,9 @@ class ToolLoopHandler(BaseHarnessHandler):
                     "content": outcome.output,
                 }
                 self._messages = (*self._messages, tool_message)
-        raise HarnessTurnError(f"Harness.TOOL_LOOP exceeded {_lazy_providers.TOOL_LOOP_MAX_MODEL_CALLS} model calls in one turn")
+        raise HarnessTurnError(
+            f"Harness.TOOL_LOOP exceeded {_lazy_providers.TOOL_LOOP_MAX_MODEL_CALLS} model calls in one turn"
+        )
 
 
 def __getattr__(name: str) -> object:

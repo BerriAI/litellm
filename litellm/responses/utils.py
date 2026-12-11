@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 import base64
 import copy
 import os
@@ -47,6 +49,7 @@ from litellm.llms.base_llm.responses.transformation import (
     ReasoningFieldValues,
     ReasoningSummaryLevel,
 )
+
 if TYPE_CHECKING:
     from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.openai import (

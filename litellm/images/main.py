@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 import asyncio
 import contextvars
 import importlib
@@ -37,6 +39,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_request_utils import flatten_form_field_values
 from litellm.litellm_core_utils.mock_functions import mock_image_generation
+
 if TYPE_CHECKING:
     from litellm.llms.azure.common_utils import AZURE_V1_API_VERSION, is_azure_openai_v1_base
 from litellm.llms.base_llm import BaseImageEditConfig, BaseImageGenerationConfig
@@ -456,7 +459,11 @@ def image_generation(
             api_version = (
                 api_version
                 or litellm.api_version
-                or (_lazy_providers.AZURE_V1_API_VERSION if _lazy_providers.is_azure_openai_v1_base(api_base) else get_secret_str("AZURE_API_VERSION"))
+                or (
+                    _lazy_providers.AZURE_V1_API_VERSION
+                    if _lazy_providers.is_azure_openai_v1_base(api_base)
+                    else get_secret_str("AZURE_API_VERSION")
+                )
             )
 
             api_key = (
@@ -882,7 +889,9 @@ def image_variation(
         if api_base is None:
             raise ValueError("API base is required for OpenAI image variations")
         if api_key is None and (
-            _lazy_providers.resolve_openai_workload_identity_config(api_key=api_key, api_base=api_base, litellm_params=litellm_params)
+            _lazy_providers.resolve_openai_workload_identity_config(
+                api_key=api_key, api_base=api_base, litellm_params=litellm_params
+            )
             is None
         ):
             raise ValueError("API key is required for OpenAI image variations")

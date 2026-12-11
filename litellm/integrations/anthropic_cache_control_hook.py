@@ -8,8 +8,11 @@ Supported for both `v1/chat/completions` (via the prompt-management hook) and
 `v1/messages` (via `apply_to_anthropic_messages_request`).
 
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import bisect
 import copy
@@ -40,8 +43,13 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     with_prompt_cache_breakpoint,
     without_prompt_cache_breakpoints,
 )
+
 if TYPE_CHECKING:
-    from litellm.llms.anthropic.common_utils import is_claude_code_one_shot_subagent_request, supports_anthropic_cache_control, tool_call_is_rebuilt_as_server_tool_use
+    from litellm.llms.anthropic.common_utils import (
+        is_claude_code_one_shot_subagent_request,
+        supports_anthropic_cache_control,
+        tool_call_is_rebuilt_as_server_tool_use,
+    )
 from litellm.types.integrations.anthropic_cache_control_hook import (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     GATEWAY_INJECTED_FOR_EVERY_DEPLOYMENT,

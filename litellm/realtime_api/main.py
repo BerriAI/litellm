@@ -1,6 +1,9 @@
 """Abstraction function for OpenAI's realtime API"""
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import os
@@ -29,6 +32,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.base_llm.realtime.http_transformation import BaseRealtimeHTTPConfig
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
 if TYPE_CHECKING:
     from litellm.llms.xai.common_utils import XAIModelInfo
 from litellm.secret_managers.main import get_secret_str
@@ -61,6 +65,7 @@ from ..litellm_core_utils.realtime_streaming import (
     client_websocket_scope,
     translation_guardrails_apply,
 )
+
 if TYPE_CHECKING:
     from ..llms.azure.common_utils import get_azure_ad_token, get_azure_credentials
 if TYPE_CHECKING:
@@ -70,9 +75,11 @@ if TYPE_CHECKING:
 if TYPE_CHECKING:
     from ..llms.bedrock.realtime.handler import BedrockRealtime, raise_if_session_committed
 from ..llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, realtime_ssl_for_url
+
 if TYPE_CHECKING:
     from ..llms.openai.common_utils import is_openai_backed_api_base
 from ..llms.openai.live.handler import LiveAttach, LiveProviderFrameGate, LiveUpstream
+
 if TYPE_CHECKING:
     from ..llms.openai.live.handler import LiveRelayedFrame, OpenAILiveSessions
 if TYPE_CHECKING:
@@ -88,6 +95,7 @@ if TYPE_CHECKING:
 if TYPE_CHECKING:
     from ..llms.vertex_ai.common_utils import VertexAIError
 from ..llms.vertex_ai.realtime.transformation import vertex_realtime_config
+
 if TYPE_CHECKING:
     from ..llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig, confirm_live_setup_completed
 if TYPE_CHECKING:
@@ -317,7 +325,11 @@ async def _realtime_http_bearer_token(
 
 def _caller_extra_headers(custom_llm_provider: str, kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     extra_headers: Final = as_str_mapping(kwargs.get("extra_headers"))
-    return None if extra_headers is None else _lazy_providers.with_canonical_authorization(custom_llm_provider, dict(extra_headers))
+    return (
+        None
+        if extra_headers is None
+        else _lazy_providers.with_canonical_authorization(custom_llm_provider, dict(extra_headers))
+    )
 
 
 async def _get_realtime_http_extra_headers(
@@ -854,7 +866,8 @@ async def _azure_live_upstream(
             None
             if credentials.api_key
             else await asyncio.to_thread(
-                _lazy_providers.get_azure_ad_token, GenericLiteLLMParams(**{**litellm_params, "azure_ad_token": azure_ad_token})
+                _lazy_providers.get_azure_ad_token,
+                GenericLiteLLMParams(**{**litellm_params, "azure_ad_token": azure_ad_token}),
             )
         ),
     )
@@ -892,7 +905,7 @@ async def _alive_session(
         _raise_live_session_rejection(rejection)
     provider_frame_gate: Final = client_frame_gate
 
-    async def _gated(client_frame: str) -> LiveRelayedFrame:
+    async def _gated(client_frame: str) -> "LiveRelayedFrame":
         if provider_frame_gate is None:
             return _RelayedUnchanged(frame=client_frame)
         return await provider_frame_gate(client_frame, custom_llm_provider)
@@ -919,7 +932,9 @@ async def _alive_session(
         session_start=session_start,
         api_base=resolved_api_base,
         api_key=await _lazy_providers.resolve_openai_bearer_token_async(
-            static_api_key=_lazy_providers.openai_static_api_key(api_key), api_base=resolved_api_base, litellm_params=litellm_params
+            static_api_key=_lazy_providers.openai_static_api_key(api_key),
+            api_base=resolved_api_base,
+            litellm_params=litellm_params,
         ),
         attach=attach,
         client_frame_gate=None if provider_frame_gate is None else _gated,
@@ -1124,7 +1139,9 @@ async def _arealtime(
     elif _custom_llm_provider == "openai":
         api_base = dynamic_api_base or litellm_params.api_base or litellm.api_base or "https://api.openai.com/"
         api_key = await _lazy_providers.resolve_openai_bearer_token_async(
-            static_api_key=_lazy_providers.openai_static_api_key(dynamic_api_key), api_base=api_base, litellm_params=kwargs
+            static_api_key=_lazy_providers.openai_static_api_key(dynamic_api_key),
+            api_base=api_base,
+            litellm_params=kwargs,
         )
 
         await _lazy_providers.openai_realtime.async_realtime(

@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, cast  # noqa: TID251  # moved unchanged from litellm/main.py
@@ -25,10 +27,15 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     resolve_chat_reasoning,
 )
 from litellm.litellm_core_utils.tool_fields import drop_policy
+
 if TYPE_CHECKING:
     from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config, AzureAIStudioConfig
 if TYPE_CHECKING:
-    from litellm.llms.azure_ai.common_utils import azure_ai_supports_native_responses, foundry_chat_rejects_function_tools_while_reasoning, is_foundry_project_agent
+    from litellm.llms.azure_ai.common_utils import (
+        azure_ai_supports_native_responses,
+        foundry_chat_rejects_function_tools_while_reasoning,
+        is_foundry_project_agent,
+    )
 if TYPE_CHECKING:
     from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
 if TYPE_CHECKING:
@@ -241,9 +248,9 @@ def _checks_chat_reasoning_object(custom_llm_provider: str, api_base: str | None
 def _chat_refuses_effort_level(model: str, level: str) -> bool:
     if "reasoning_effort" not in (get_supported_openai_params(model=model, custom_llm_provider="openai") or ()):
         return True
-    return _lazy_providers.OpenAIGPT5Config.is_model_gpt_5_model(model) and _lazy_providers.OpenAIGPT5Config.refuses_reasoning_effort_level(
-        model, level
-    )
+    return _lazy_providers.OpenAIGPT5Config.is_model_gpt_5_model(
+        model
+    ) and _lazy_providers.OpenAIGPT5Config.refuses_reasoning_effort_level(model, level)
 
 
 def _without_refused_effort(
@@ -570,8 +577,8 @@ def responses_api_bridge_check(
     # exactly as the chat handler does, so a custom base set via litellm.api_base or
     # OPENAI_BASE_URL/OPENAI_API_BASE isn't misread as the default and bridged to a /responses route it
     # lacks. A whitespace-only base collapses to the default too.
-    on_foundry_openai_endpoint: Final = custom_llm_provider == "azure_ai" and _lazy_providers.azure_ai_supports_native_responses(
-        model, api_base
+    on_foundry_openai_endpoint: Final = (
+        custom_llm_provider == "azure_ai" and _lazy_providers.azure_ai_supports_native_responses(model, api_base)
     )
     mantle_series_name: Final = (
         _mantle_responses_series_name(model) if custom_llm_provider == "bedrock_mantle" else None
@@ -762,10 +769,12 @@ def _with_deployment_base_model(litellm_params: Mapping[str, object]) -> Mapping
 def _uses_gemini_converter(model: str, provider: LlmProviders, litellm_params: Mapping[str, object]) -> bool:
     if provider == LlmProviders.VERTEX_AI:
         return (
-            _lazy_providers.get_vertex_ai_model_route(model, _with_deployment_base_model(litellm_params)) == _lazy_providers.VertexAIModelRoute.GEMINI
+            _lazy_providers.get_vertex_ai_model_route(model, _with_deployment_base_model(litellm_params))
+            == _lazy_providers.VertexAIModelRoute.GEMINI
         )
     return isinstance(
-        ProviderConfigManager.get_provider_chat_config(model=model, provider=provider), _lazy_providers.VertexGeminiConfig
+        ProviderConfigManager.get_provider_chat_config(model=model, provider=provider),
+        _lazy_providers.VertexGeminiConfig,
     )
 
 

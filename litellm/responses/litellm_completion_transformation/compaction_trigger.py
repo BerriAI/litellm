@@ -3,8 +3,11 @@ A Responses ``compaction_trigger`` asks for exactly one ``compaction`` output it
 no such item, so the bridge asks the model for a summary in the same call and returns it as the summary-only
 compaction item it already replays on later turns.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 from collections.abc import Mapping
 from typing import Final
@@ -13,7 +16,11 @@ from openai.types.responses.easy_input_message_param import EasyInputMessagePara
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.llms.anthropic.messages.context_management.constants import COMPACT_DEFAULT_INSTRUCTIONS, COMPACT_NO_TOOL_CALLS_SUFFIX
+from litellm.llms.anthropic.messages.context_management.constants import (
+    COMPACT_DEFAULT_INSTRUCTIONS,
+    COMPACT_NO_TOOL_CALLS_SUFFIX,
+)
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.messages.context_management.constants import text_in_summary_tags
 from litellm.types.llms.openai import ResponseInputParam, ResponsesAPIOptionalRequestParams

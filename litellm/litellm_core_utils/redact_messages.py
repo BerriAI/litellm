@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 # +-----------------------------------------------+
 # |                                               |
 # |           Give Feedback / Get Help            |
@@ -35,8 +37,12 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
+
 if TYPE_CHECKING:
-    from litellm.llms.vertex_ai.common_utils import redact_vertex_ai_metadata_from_litellm_params, redact_vertex_ai_metadata_from_logged_object
+    from litellm.llms.vertex_ai.common_utils import (
+        redact_vertex_ai_metadata_from_litellm_params,
+        redact_vertex_ai_metadata_from_logged_object,
+    )
 from litellm.secret_managers.main import str_to_bool
 from litellm._lazy_exports import is_loaded_instance
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
@@ -171,15 +177,19 @@ def _is_answer_response(value: object) -> bool:
 
 
 def _is_redactable_response(response_obj: object) -> bool:
-    return isinstance(
-        response_obj,
-        (
-            litellm.ModelResponse,
-            litellm.TextCompletionResponse,
-            litellm.ResponsesAPIResponse,
-            litellm.EmbeddingResponse,
-        ),
-    ) or _is_answer_response(response_obj) or (isinstance(response_obj, dict) and ("choices" in response_obj or "output" in response_obj))
+    return (
+        isinstance(
+            response_obj,
+            (
+                litellm.ModelResponse,
+                litellm.TextCompletionResponse,
+                litellm.ResponsesAPIResponse,
+                litellm.EmbeddingResponse,
+            ),
+        )
+        or _is_answer_response(response_obj)
+        or (isinstance(response_obj, dict) and ("choices" in response_obj or "output" in response_obj))
+    )
 
 
 def _redacted_answer_response(

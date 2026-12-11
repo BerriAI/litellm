@@ -1,6 +1,9 @@
 """Per-line records of a finished batch for the loggers listed in batch_line_item_callbacks."""
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import hashlib
@@ -16,6 +19,7 @@ from litellm._logging import verbose_logger
 from litellm.batches.batch_utils import batch_cost_and_usage, iter_batch_input_lines, parse_batch_output_line
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import init_custom_logger_compatible_class, is_valid_sha256_hash
+
 if TYPE_CHECKING:
     from litellm.llms.vertex_ai.files.transformation import vertex_batch_row_custom_id
 from litellm.types.utils import (

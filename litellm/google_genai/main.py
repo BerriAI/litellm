@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 import asyncio
 import base64
 import contextvars
@@ -34,8 +36,13 @@ from litellm.llms.base_llm.google_genai.transformation import (
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_llm import CustomLLM
+
 if TYPE_CHECKING:
-    from litellm.llms.vertex_ai.gemini.transformation import snake_to_camel, tool_config_keeping_tool_choice, without_streamed_args_flag
+    from litellm.llms.vertex_ai.gemini.transformation import (
+        snake_to_camel,
+        tool_config_keeping_tool_choice,
+        without_streamed_args_flag,
+    )
 if TYPE_CHECKING:
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.base import LiteLLMBaseModel

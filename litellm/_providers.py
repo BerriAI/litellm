@@ -31,5 +31,24 @@ class _Providers:
             self.__dict__[name] = value
             return value
 
+    def bound(self, module_globals: dict[str, object]) -> "_BoundProviders":
+        return _BoundProviders(self, module_globals)
+
+
+class _BoundProviders:
+    """Per-module view: a name set on the importing module (e.g. by a test patch) wins over the shared provider."""
+
+    __slots__ = ("_module_globals", "_providers")
+
+    def __init__(self, providers: _Providers, module_globals: dict[str, object]) -> None:
+        self._providers = providers
+        self._module_globals = module_globals
+
+    def __getattr__(self, name: str) -> object:
+        try:
+            return self._module_globals[name]
+        except KeyError:
+            return getattr(self._providers, name)
+
 
 providers: Final = _Providers()

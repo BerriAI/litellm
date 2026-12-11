@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 
@@ -8,6 +10,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.integrations.otel.mappers.utils import json_or_none
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.messages.stream_assembly import assemble_anthropic_sse_stream, is_raw_sse_stream
 from litellm.types.llms.base import LiteLLMBaseModel

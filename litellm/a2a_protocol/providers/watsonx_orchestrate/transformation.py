@@ -6,8 +6,11 @@ WXO uses a REST API (not A2A/JSON-RPC) with an async-poll execution model:
   GET  /v1/orchestrate/runs/{id}  → poll until terminal state
   POST /v1/orchestrate/runs/stream → native SSE streaming
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
@@ -17,6 +20,7 @@ from uuid import uuid4
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, iter_items
+
 if TYPE_CHECKING:
     from litellm.llms.openai.common_utils import decoded_json_object
 

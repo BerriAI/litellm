@@ -13,8 +13,11 @@ the prompt embedding) and running KNN queries for retrieval. Prompt extraction,
 embedding generation, and cached-response parsing are reused from
 RedisSemanticCache since those are backend agnostic.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import hashlib
@@ -33,6 +36,7 @@ from redis.commands.search.query import Query
 from litellm._logging import print_verbose
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import float_of, set_item
+
 if TYPE_CHECKING:
     from litellm.llms.valkey.common_utils import build_valkey_url, pack_vector
 from litellm.types.semantic_cache import semantic_similarity_override
@@ -118,7 +122,9 @@ class ValkeySemanticCache(RedisSemanticCache):
                 "(or VALKEY_HOST/VALKEY_PORT), or pass redis_url."
             )
 
-        return _lazy_providers.build_valkey_url(host=resolved_host, port=resolved_port, password=resolved_password, ssl=ssl)
+        return _lazy_providers.build_valkey_url(
+            host=resolved_host, port=resolved_port, password=resolved_password, ssl=ssl
+        )
 
     @classmethod
     def _scope_tag(cls, key: str) -> str:

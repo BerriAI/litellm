@@ -4,8 +4,11 @@ Handler for Bedrock AgentCore A2A-native agents.
 Sends JSON-RPC envelopes directly to AgentCore endpoints, bypassing the
 completion bridge that would otherwise strip the envelope.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import json
 from collections.abc import AsyncIterator, Mapping
@@ -21,6 +24,7 @@ from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import (
 )
 from litellm.exceptions import Timeout
 from litellm.litellm_core_utils.core_helpers import json_contains, subscript
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock.base_aws_llm import run_aws_signing
 from litellm.llms.custom_httpx.http_handler import default_cached_client_timeout, get_async_httpx_client

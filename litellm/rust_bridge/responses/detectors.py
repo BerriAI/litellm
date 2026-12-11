@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 from collections.abc import Mapping, Sequence
 from itertools import accumulate, chain, repeat, takewhile
@@ -11,6 +13,7 @@ from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # tool lists stay
 from pydantic import TypeAdapter
 
 import litellm
+
 if TYPE_CHECKING:
     from litellm.llms.opencode.common_utils import is_opencode_api_base
 from litellm.rust_bridge.detectors import api_base, call_callbacks, overridden, present

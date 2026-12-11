@@ -14,7 +14,9 @@ if _os.environ.get("LITELLM_LAZY_FROM_IMPORTS"):
 
     _install_dataclass_code_cache()
 
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import gc as _gc
 import threading as _threading
@@ -53,9 +55,11 @@ from typing import (
     Union,
 )
 from collections.abc import Mapping
+
 # poc-lazy: from litellm.types.integrations.datadog import DatadogInitParams
 # poc-lazy: from litellm.types.integrations.newrelic import NewRelicInitParams
 from litellm.litellm_core_utils.env_flags import drop_params_env_flag, env_flag
+
 # poc-lazy: from litellm.types.integrations.pointfive import PointFiveInitParams
 # poc-lazy: from litellm.types.integrations.zerobus import ZerobusInitParams
 from litellm._logging import (
@@ -67,6 +71,7 @@ from litellm._logging import (
     log_level,
 )
 from litellm._logging import suppress_startup_output as suppress_startup_output
+
 # poc-lazy: from litellm.integrations.agent_tracing import trace_agent as trace_agent
 import re
 from litellm.constants import (
@@ -1528,7 +1533,6 @@ if TYPE_CHECKING:
     from .llms.vertex_ai.vertex_embeddings.transformation import VertexAITextEmbeddingConfig
 
 
-
 if TYPE_CHECKING:
     from .llms.bedrock.embed.amazon_titan_v2_transformation import AmazonTitanV2Config
 if TYPE_CHECKING:
@@ -2644,9 +2648,20 @@ def _shadowing_function(name: str, module_path: str) -> property:
     def load(module: object) -> object:
         import importlib
 
+        overrides = vars(module).get("_shadowing_overrides", {})
+        if name in overrides:
+            return overrides[name]
         return getattr(importlib.import_module(module_path), name)
 
-    return property(load, lambda module, value: None)
+    def store(module: object, value: object) -> None:
+        if getattr(value, "__name__", None) == f"{__name__}.{name}" and hasattr(value, "__spec__"):
+            return
+        vars(module).setdefault("_shadowing_overrides", {})[name] = value
+
+    def discard(module: object) -> None:
+        vars(module).get("_shadowing_overrides", {}).pop(name, None)
+
+    return property(load, store, discard)
 
 
 def _keep_functions_over_their_packages() -> None:

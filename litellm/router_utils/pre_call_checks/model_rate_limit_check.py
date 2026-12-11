@@ -10,8 +10,11 @@ When enabled via router_settings.optional_pre_call_checks: ["enforce_model_rate_
 When a deployment sets both itpm/otpm and tpm/rpm, both are enforced. A warning
 is logged the first time such a deployment is seen.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import contextlib
@@ -26,8 +29,13 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm.integrations.custom_logger import CustomLogger
+
 if TYPE_CHECKING:
-    from litellm.llms.gemini.empty_image_response import billed_deployment_tokens, is_answer_without_an_image, tokens_of_image_answers_billed_on_failure
+    from litellm.llms.gemini.empty_image_response import (
+        billed_deployment_tokens,
+        is_answer_without_an_image,
+        tokens_of_image_answers_billed_on_failure,
+    )
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, CounterIncrement, RouterUsage, UsageCounter
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     async_io_token_pre_call_check,

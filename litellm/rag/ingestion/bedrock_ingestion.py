@@ -11,7 +11,9 @@ Supports two modes:
 
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import json
@@ -22,6 +24,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.aws_partition import get_aws_arn_prefix
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.web_identity_session_policy import BEDROCK_KNOWLEDGE_BASE_INGESTION_SESSION_POLICY
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock.web_identity_session_policy import WebIdentitySessionPolicy
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion, RAGIngestBadRequestError

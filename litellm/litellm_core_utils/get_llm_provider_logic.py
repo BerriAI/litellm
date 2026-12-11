@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 from typing import Final, cast
 from urllib.parse import urlparse
 
@@ -17,6 +19,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     match_routing_generalization,
 )
 from litellm.litellm_core_utils.model_latest_aliases import resolve_model_latest_alias
+
 if TYPE_CHECKING:
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 if TYPE_CHECKING:

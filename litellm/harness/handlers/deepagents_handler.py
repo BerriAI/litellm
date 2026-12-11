@@ -9,7 +9,9 @@ Approval events and counts usage. Translation lives in
 
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import importlib
@@ -27,8 +29,27 @@ from litellm.harness.handlers.cli_handler import copy_skills
 from litellm.harness.options import DeepAgentsOptions
 from litellm.harness.types import Approval, Event
 from litellm.litellm_core_utils.core_helpers import callable_of, require_attributes, subscript, unpackable_mapping
+
 if TYPE_CHECKING:
-    from litellm.llms.deepagents.harness.transformation import EXECUTE_TOOLS, INSTALL_HINT, SKILLS_DIR, WRITE_TOOLS, TurnState, approval_requests, blocked_tools, chat_model_kwargs, decision, final_ai_text, interrupt_config, interrupts_in, normalized_tool_name, recursion_limit, stream_events, structured_json, update_events
+    from litellm.llms.deepagents.harness.transformation import (
+        EXECUTE_TOOLS,
+        INSTALL_HINT,
+        SKILLS_DIR,
+        WRITE_TOOLS,
+        TurnState,
+        approval_requests,
+        blocked_tools,
+        chat_model_kwargs,
+        decision,
+        final_ai_text,
+        interrupt_config,
+        interrupts_in,
+        normalized_tool_name,
+        recursion_limit,
+        stream_events,
+        structured_json,
+        update_events,
+    )
 
 if TYPE_CHECKING:
     from langchain_core.callbacks import BaseCallbackHandler

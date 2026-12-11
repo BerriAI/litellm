@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 import asyncio
 import contextvars
 from collections.abc import Awaitable, Coroutine
@@ -12,9 +14,11 @@ from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_o
 from litellm.litellm_core_utils.core_helpers import require_attributes, str_param, unpackable_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
+
 if TYPE_CHECKING:
     from litellm.llms.bedrock.rerank.handler import BedrockRerankHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
 if TYPE_CHECKING:
     from litellm.llms.together_ai.rerank.handler import TogetherAIRerank
 if TYPE_CHECKING:

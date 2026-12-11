@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 from collections.abc import AsyncIterator
 
 from litellm.a2a_protocol.litellm_completion_bridge.handler import (
@@ -7,6 +9,7 @@ from litellm.a2a_protocol.litellm_completion_bridge.handler import (
     A2ACompletionBridgeHandler,
 )
 from litellm.a2a_protocol.providers.base import BaseA2AProviderConfig
+
 if TYPE_CHECKING:
     from litellm.llms.langflow.a2a import merge_a2a_session_into_litellm_params
 

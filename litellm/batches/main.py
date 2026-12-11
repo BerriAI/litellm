@@ -9,8 +9,11 @@ https://platform.openai.com/docs/api-reference/batch
 - list_batch()
 
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import contextvars
@@ -28,6 +31,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.call_kwargs import logging_obj_of, optional_str
 from litellm.litellm_core_utils.core_helpers import callable_of, float_of, require_attributes, str_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.batches.handler import AnthropicBatchesHandler
 if TYPE_CHECKING:
@@ -36,9 +40,11 @@ if TYPE_CHECKING:
     from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
 if TYPE_CHECKING:
     from litellm.llms.openai.openai import OpenAIBatchesAPI
 from litellm.llms.vertex_ai.batches.handler import VertexAIBatchPrediction
+
 if TYPE_CHECKING:
     from litellm.llms.xai.batches.handler import XAIBatchesHandler
 from litellm.secret_managers.main import get_secret_str

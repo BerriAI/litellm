@@ -1,6 +1,8 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import inspect
@@ -35,6 +37,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of, string_field
+
 if TYPE_CHECKING:
     from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth

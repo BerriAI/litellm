@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 #### What this does ####
 #   identifies lowest tpm deployment
 import random
@@ -27,8 +29,13 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
+
 if TYPE_CHECKING:
-    from litellm.llms.gemini.empty_image_response import billed_deployment_tokens, is_answer_without_an_image, tokens_of_image_answers_billed_on_failure
+    from litellm.llms.gemini.empty_image_response import (
+        billed_deployment_tokens,
+        is_answer_without_an_image,
+        tokens_of_image_answers_billed_on_failure,
+    )
 from litellm.redis.stores.router_usage import (
     ROUTER_USAGE_TARGET,
     CounterIncrement,
@@ -350,7 +357,9 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
 
             total_tokens: Final = standard_logging_object.get("total_tokens")
             own_tokens: Final = deployment_tpm_tokens(
-                kwargs, response_obj, max(0, total_tokens - _lazy_providers.tokens_of_image_answers_billed_on_failure(kwargs))
+                kwargs,
+                response_obj,
+                max(0, total_tokens - _lazy_providers.tokens_of_image_answers_billed_on_failure(kwargs)),
             )
 
             # ------------
@@ -393,7 +402,9 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             if model_group is None or not isinstance(model_id, (str, int)):
                 return
             own_tokens: Final = deployment_tpm_tokens(
-                kwargs, response_obj, max(0, total_tokens - _lazy_providers.tokens_of_image_answers_billed_on_failure(kwargs))
+                kwargs,
+                response_obj,
+                max(0, total_tokens - _lazy_providers.tokens_of_image_answers_billed_on_failure(kwargs)),
             )
             counted_tokens: Final = get_counted_usage_tokens(
                 _SUCCESS_KWARGS_ADAPTER.validate_python(kwargs).get("litellm_params") or {},

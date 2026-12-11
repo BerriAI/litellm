@@ -7,7 +7,9 @@ so this implementation skips the embedding step and directly uploads files.
 
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 from typing import TYPE_CHECKING, Final, cast
 
@@ -22,6 +24,7 @@ from litellm.llms.custom_httpx.http_handler import (
     header_value,
     httpxSpecialProvider,
 )
+
 if TYPE_CHECKING:
     from litellm.llms.gemini.common_utils import GeminiModelInfo
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion

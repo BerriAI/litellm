@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -21,8 +23,13 @@ from litellm.litellm_core_utils.hidden_params import (
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
+
 if TYPE_CHECKING:
-    from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, anthropic_server_tool_calls, is_signed_or_visible_thinking_block
+    from litellm.llms.anthropic.common_utils import (
+        anthropic_server_call_fields,
+        anthropic_server_tool_calls,
+        is_signed_or_visible_thinking_block,
+    )
 if TYPE_CHECKING:
     from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.custom_httpx.stream_close import first_output_arrived
@@ -191,7 +198,10 @@ def _chunk_carries_output(chunk: ModelResponseStream) -> bool:
     delta: Final = _first_delta(chunk)
     return delta is not None and (
         _delta_fields_carry_output(delta)
-        or any(_lazy_providers.is_signed_or_visible_thinking_block(block) for block in attribute_items(delta, "thinking_blocks"))
+        or any(
+            _lazy_providers.is_signed_or_visible_thinking_block(block)
+            for block in attribute_items(delta, "thinking_blocks")
+        )
     )
 
 
@@ -745,7 +755,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _claimed_tool_call_ids(self, chunk: ModelResponseStream) -> frozenset[str]:
         delta: Final = _first_delta(chunk)
         delta_tool_calls: Final = (
-            (*_lazy_providers.anthropic_server_tool_calls(delta), *_tool_call_objects(getattr(delta, "tool_calls", None)))
+            (
+                *_lazy_providers.anthropic_server_tool_calls(delta),
+                *_tool_call_objects(getattr(delta, "tool_calls", None)),
+            )
             if delta is not None
             else ()
         )

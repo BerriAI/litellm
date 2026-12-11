@@ -1,8 +1,12 @@
 from typing import TYPE_CHECKING
 from litellm._lazy_exports import is_loaded_instance
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 # What is this?
 ## Common Utility file for Logging handler
 # Logging function -> log the exact model details + what's being sent | Non-Blocking
@@ -117,6 +121,7 @@ from litellm.exceptions import (
     validate_rate_limit_category,
     validate_rate_limit_type,
 )
+
 if TYPE_CHECKING:
     from litellm.integrations.agentops import AgentOps
 if TYPE_CHECKING:
@@ -127,22 +132,34 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts
+
 if TYPE_CHECKING:
     from litellm.integrations.custom_logger_v2.call import CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.field_sources import FieldSource, HookArgs
+
 if TYPE_CHECKING:
     from litellm.integrations.custom_logger_v2.field_sources import NO_SOURCES, with_sources
 if TYPE_CHECKING:
     from litellm.integrations.custom_logger_v2.host import get_dispatcher
 from litellm.integrations.custom_logger_v2.legacy import SyncLegacyBinding
+
 if TYPE_CHECKING:
-    from litellm.integrations.custom_logger_v2.legacy import Admit, KwargsFields, hook_subscribers, kwargs_after, kwargs_patch, run_subscribers, run_subscribers_sync
+    from litellm.integrations.custom_logger_v2.legacy import (
+        Admit,
+        KwargsFields,
+        hook_subscribers,
+        kwargs_after,
+        kwargs_patch,
+        run_subscribers,
+        run_subscribers_sync,
+    )
 if TYPE_CHECKING:
     from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.manifest import LegacyBinding
 from litellm.integrations.custom_logger_v2.outcomes import Patch
+
 if TYPE_CHECKING:
     from litellm.integrations.custom_logger_v2.rust import RustLogger
 if TYPE_CHECKING:
@@ -239,6 +256,7 @@ from litellm.litellm_core_utils.tool_fields import (
 )
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
+
 if TYPE_CHECKING:
     from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
@@ -2022,7 +2040,9 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         if custom_logger:
-            breakpoints_before: Final = _lazy_providers.AnthropicCacheControlHook.count_request_cache_breakpoints(messages)
+            breakpoints_before: Final = _lazy_providers.AnthropicCacheControlHook.count_request_cache_breakpoints(
+                messages
+            )
             (
                 model,
                 messages,
@@ -2041,7 +2061,8 @@ class Logging(LiteLLMLoggingBaseClass):
             if request_kwargs is not None:
                 _lazy_providers.AnthropicCacheControlHook.record_gateway_injection(
                     request_kwargs,
-                    _lazy_providers.AnthropicCacheControlHook.count_request_cache_breakpoints(messages) - breakpoints_before,
+                    _lazy_providers.AnthropicCacheControlHook.count_request_cache_breakpoints(messages)
+                    - breakpoints_before,
                     injected_for_every_deployment=injected_for_every_deployment,
                 )
         self.messages = messages
@@ -2074,7 +2095,9 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         if custom_logger:
-            breakpoints_before: Final = _lazy_providers.AnthropicCacheControlHook.count_request_cache_breakpoints(messages)
+            breakpoints_before: Final = _lazy_providers.AnthropicCacheControlHook.count_request_cache_breakpoints(
+                messages
+            )
             (
                 model,
                 messages,
@@ -2095,7 +2118,8 @@ class Logging(LiteLLMLoggingBaseClass):
             if request_kwargs is not None:
                 _lazy_providers.AnthropicCacheControlHook.record_gateway_injection(
                     request_kwargs,
-                    _lazy_providers.AnthropicCacheControlHook.count_request_cache_breakpoints(messages) - breakpoints_before,
+                    _lazy_providers.AnthropicCacheControlHook.count_request_cache_breakpoints(messages)
+                    - breakpoints_before,
                     injected_for_every_deployment=injected_for_every_deployment,
                 )
         self.messages = messages
@@ -2197,7 +2221,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
         if (
             anthropic_cache_control_logger
-            := _lazy_providers.AnthropicCacheControlHook.get_custom_logger_for_anthropic_cache_control_hook(non_default_params)
+            := _lazy_providers.AnthropicCacheControlHook.get_custom_logger_for_anthropic_cache_control_hook(
+                non_default_params
+            )
         ):
             self.model_call_details["prompt_integration"] = anthropic_cache_control_logger.__class__.__name__
             return anthropic_cache_control_logger
@@ -2565,7 +2591,8 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         masked: Final = get_masked_values(headers, ignore_sensitive_values=ignore_sensitive_headers)
         return {
-            name: REDACTED_HEADER_VALUE if _lazy_providers.is_vertex_labels_header(name) else value for name, value in masked.items()
+            name: REDACTED_HEADER_VALUE if _lazy_providers.is_vertex_labels_header(name) else value
+            for name, value in masked.items()
         }
 
     def post_call(self, original_response, input=None, api_key=None, additional_args={}):
@@ -2925,9 +2952,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         priced_result: Final = (
-            response_result.response
-            if _is_responses_terminal_event(response_result)
-            else response_result
+            response_result.response if _is_responses_terminal_event(response_result) else response_result
         )
 
         if self.a2a_agent_cost_per_query is not None:
@@ -4038,7 +4063,9 @@ class Logging(LiteLLMLoggingBaseClass):
         opt_outs: Final = self._v2_caller_opt_outs(litellm_params)
         if not (no_log or opt_outs):
             return None
-        return _lazy_providers.get_dispatcher().open_scope(_lazy_providers.RequestSelection(caller_opt_outs=opt_outs, no_log=no_log))
+        return _lazy_providers.get_dispatcher().open_scope(
+            _lazy_providers.RequestSelection(caller_opt_outs=opt_outs, no_log=no_log)
+        )
 
     def _v2_caller_opt_outs(self, litellm_params: object) -> frozenset[str]:
         if EnterpriseCallbackControls is None:
@@ -4380,7 +4407,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self, response: _LoggedResponse
     ) -> _LoggedResponse | ModelResponse | ModelResponseStream:
         request: Final = self.bridged_chat_request
-        if request is None or not is_loaded_instance(response, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
+        if request is None or not is_loaded_instance(
+            response, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"
+        ):
             return self._with_full_tool_names(response)
         return self._bridged_chat_response(response, request)
 
@@ -4388,7 +4417,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self, response: _LoggedResponse
     ) -> _LoggedResponse | ModelResponse | ModelResponseStream | TextCompletionResponse:
         request: Final = self.bridged_chat_request
-        if request is None or not is_loaded_instance(response, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
+        if request is None or not is_loaded_instance(
+            response, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"
+        ):
             return self._with_full_tool_names(response)
         served: Final = self._bridged_chat_response(response, request)
         if self.call_type not in (CallTypes.text_completion.value, CallTypes.atext_completion.value):  # pyright: ignore[reportUnknownMemberType]  # Logging.call_type is untyped
@@ -4612,7 +4643,9 @@ class Logging(LiteLLMLoggingBaseClass):
             or is_loaded_instance(logging_result, "litellm.types.utils", "LiteLLMRealtimeStreamLoggingObject")
             or is_loaded_instance(logging_result, "litellm.types.llms.openai", "OpenAIModerationResponse")
             or is_loaded_instance(logging_result, "litellm.llms.base_llm.ocr.transformation", "OCRResponse")  # OCR
-            or is_loaded_instance(logging_result, "litellm.llms.base_llm.search.transformation", "SearchResponse")  # Search API
+            or is_loaded_instance(
+                logging_result, "litellm.llms.base_llm.search.transformation", "SearchResponse"
+            )  # Search API
             or is_loaded_instance(logging_result, "litellm.types.decisions", "DecisionsResponse")
             or is_loaded_instance(logging_result, "litellm.types.decisions", "OpenAIDecisionResponse")
             or is_loaded_instance(logging_result, "litellm.types.extraction", "ExtractionResponse")
@@ -7222,7 +7255,9 @@ def set_callbacks(
             elif callback == "promptlayer":
                 promptLayerLogger = _lazy_providers.PromptLayerLogger()
             elif callback == "langfuse":
-                langFuseLogger = _lazy_providers.LangFuseLogger(langfuse_public_key=None, langfuse_secret=None, langfuse_host=None)
+                langFuseLogger = _lazy_providers.LangFuseLogger(
+                    langfuse_public_key=None, langfuse_secret=None, langfuse_host=None
+                )
             elif callback == "openmeter":
                 openMeterLogger = _lazy_providers.OpenMeterLogger()
             elif callback == "datadog":
@@ -7509,7 +7544,9 @@ def build_custom_logger_compatible_class(
         for callback in _in_memory_loggers:
             if isinstance(callback, _lazy_providers.ArizePhoenixLogger) and callback.callback_name == "arize_phoenix":
                 return callback
-        _arize_phoenix_otel_logger: Final = _lazy_providers.ArizePhoenixLogger(config=otel_config, callback_name="arize_phoenix")
+        _arize_phoenix_otel_logger: Final = _lazy_providers.ArizePhoenixLogger(
+            config=otel_config, callback_name="arize_phoenix"
+        )
         _in_memory_loggers.append(_arize_phoenix_otel_logger)
         return _arize_phoenix_otel_logger
     elif logging_integration == "levo":
@@ -8141,7 +8178,10 @@ def _maybe_auto_initialize_arize_phoenix(_in_memory_loggers: list[CustomLogger])
         return
 
     # Already registered — nothing to do
-    if any(isinstance(cb, _lazy_providers.ArizePhoenixLogger) and cb.callback_name == "arize_phoenix" for cb in _in_memory_loggers):
+    if any(
+        isinstance(cb, _lazy_providers.ArizePhoenixLogger) and cb.callback_name == "arize_phoenix"
+        for cb in _in_memory_loggers
+    ):
         return
 
     try:

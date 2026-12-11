@@ -4,8 +4,11 @@ Main File for Files API implementation
 https://platform.openai.com/docs/api-reference/files
 
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import contextvars
@@ -44,6 +47,7 @@ from litellm.litellm_core_utils.call_kwargs import logging_obj_of
 from litellm.litellm_core_utils.core_helpers import float_of, require_attributes
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
 if TYPE_CHECKING:
     from litellm.llms.azure.common_utils import get_azure_credentials
 if TYPE_CHECKING:
@@ -52,9 +56,11 @@ if TYPE_CHECKING:
     from litellm.llms.bedrock.files.handler import BedrockFilesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+
 if TYPE_CHECKING:
     from litellm.llms.openai.common_utils import get_openai_credentials
 from litellm.llms.openai.openai import FileDeleted, FileObject
+
 if TYPE_CHECKING:
     from litellm.llms.openai.openai import OpenAIFilesAPI
 if TYPE_CHECKING:

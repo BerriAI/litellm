@@ -17,8 +17,11 @@ anthropic:
         time_period: 7d
 ```
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 import asyncio
 import builtins
@@ -48,6 +51,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds_from
+
 if TYPE_CHECKING:
     from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.router_strategy.tag_based_routing import get_tags_from_request_kwargs

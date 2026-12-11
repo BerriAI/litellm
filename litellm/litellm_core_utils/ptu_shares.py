@@ -5,8 +5,11 @@ and each team's share converts to a normalized-tokens-per-minute ceiling through
 model's Azure sizing row, so the proxy enforces the split instead of an operator hand
 converting PTUs to ``model_tpm_limit``.
 """
+
 from typing import TYPE_CHECKING
-from litellm._providers import providers as _lazy_providers
+from litellm._providers import providers as _shared_providers
+
+_lazy_providers = _shared_providers.bound(globals())
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -16,6 +19,7 @@ from typing import Final, Generic, TypeAlias, TypeVar
 from litellm.litellm_core_utils.ptu_pricing import parsed_ptu_shares, ptu_terms
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id, team_may_use_deployment
 from litellm.llms.azure.ptu_capacity import PTUCapacity
+
 if TYPE_CHECKING:
     from litellm.llms.azure.ptu_capacity import deployment_ptu_capacity, is_azure_deployment, is_str_keyed_mapping
 
@@ -166,7 +170,9 @@ def _provider_model(deployment: Mapping[str, object]) -> object:
 
 def _deployment_model_group(deployment: Mapping[str, object]) -> str | None:
     model_info: Final = deployment.get("model_info")
-    public_name: Final = model_info.get("team_public_model_name") if _lazy_providers.is_str_keyed_mapping(model_info) else None
+    public_name: Final = (
+        model_info.get("team_public_model_name") if _lazy_providers.is_str_keyed_mapping(model_info) else None
+    )
     if isinstance(public_name, str):
         return public_name
     model_name: Final = deployment.get("model_name")
