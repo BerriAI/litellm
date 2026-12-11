@@ -3,7 +3,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -123,10 +123,38 @@ impl FailFastPool {
     }
 }
 
+/// Counts a connection as checked out of its pool until dropped.
+struct Lease(Arc<AtomicU32>);
+
+impl Lease {
+    fn take(checked_out: &Arc<AtomicU32>) -> Self {
+        checked_out.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(checked_out))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A connection and the schema configured on the endpoint that supplied it.
 pub struct Checkout<'a> {
     pub connection: Connection,
     pub schema: Option<&'a str>,
+    _lease: Option<Lease>,
+}
+
+impl Checkout<'static> {
+    /// A connection from a pool other than [`Pools`], which no health check counts as busy.
+    pub fn unpooled(connection: Connection) -> Self {
+        Self {
+            connection,
+            schema: None,
+            _lease: None,
+        }
+    }
 }
 
 struct Side {
@@ -134,6 +162,7 @@ struct Side {
     pool: FailFastPool,
     breaker: Breaker,
     recycled: Arc<Recycled>,
+    checked_out: Arc<AtomicU32>,
 }
 
 impl Side {
@@ -156,6 +185,7 @@ impl Side {
             },
             schema: endpoint.schema.clone(),
             recycled,
+            checked_out: Arc::default(),
             breaker: Breaker::new(
                 Config {
                     failure_threshold: 1,
@@ -171,6 +201,7 @@ impl Side {
         Checkout {
             connection,
             schema: self.schema.as_deref(),
+            _lease: Some(Lease::take(&self.checked_out)),
         }
     }
 
@@ -267,9 +298,11 @@ impl Pools {
         self.writer.acquire().await
     }
 
+    /// Every writer slot holds a connection checked out to a caller. A slot sqlx is still connecting counts toward
+    /// its pool size, so the size alone would call a server that never finished a connect busy.
     pub fn writer_is_saturated(&self) -> bool {
-        let pool = self.writer();
-        pool.num_idle() == 0 && pool.size() >= pool.options().get_max_connections()
+        self.writer.checked_out.load(Ordering::Acquire)
+            >= self.writer().options().get_max_connections()
     }
 
     pub fn recycle_after(&self, error: &Error) -> bool {
