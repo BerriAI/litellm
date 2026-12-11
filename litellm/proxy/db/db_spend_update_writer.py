@@ -35,6 +35,7 @@ from litellm.constants import (
     DB_DAILY_TAG_SPEND_UPDATE_JOB_NAME,
     DB_SPEND_UPDATE_JOB_NAME,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    JWT_SESSION_KEY_PREFIX,
 )
 from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX
@@ -1720,7 +1721,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None,
     ):
         try:
-            if hashed_token is None or prisma_client is None:
+            if hashed_token is None or prisma_client is None or hashed_token.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
                 return
 
             await self.spend_update_queue.add_update(

@@ -116,7 +116,7 @@ def _key_owners_in_team_activity(proxy: Gateway, team: str) -> dict[str, JsonVal
 def test_jwt_requests_are_logged_under_one_session_key_per_user(jwt_proxy: JwtProxy) -> None:
     proxy: Final = jwt_proxy.gateway
     with proxy.scenario() as scenario:
-        model: Final = scenario.model()
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
         failing_model: Final = scenario.model(api_base=UNREACHABLE_BASE, cooldown_time=0)
         alice: Final = scenario.user(user_role="internal_user")
         bob: Final = scenario.user(user_role="internal_user")
@@ -161,6 +161,30 @@ def test_jwt_requests_are_logged_under_one_session_key_per_user(jwt_proxy: JwtPr
         assert daily == {alice_key: (1, True), bob_key: (1, False)}
 
         assert _key_owners_in_team_activity(proxy, team) == {alice_key: alice, bob_key: bob}
+
+        charged: Final = {
+            row["user"]: row["spend"]
+            for row in proxy.rows(
+                'SELECT "user", sum(spend)::float8 AS spend FROM "LiteLLM_SpendLogs" WHERE team_id=%s GROUP BY "user"',
+                (team,),
+            )
+        }
+        assert charged[alice] > 0 and charged[bob] > 0, charged
+        spent: Final = eventually(
+            lambda: (
+                {
+                    row["user_id"]: row["spend"]
+                    for row in proxy.rows(
+                        'SELECT user_id, spend FROM "LiteLLM_UserTable" WHERE user_id IN (%s, %s)', (alice, bob)
+                    )
+                },
+                proxy.rows('SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id=%s', (team,))[0]["spend"],
+            ),
+            lambda spends: spends == (pytest.approx(charged), pytest.approx(sum(charged.values()))),
+            seconds=70,
+            return_last_on_timeout=True,
+        )
+        assert spent == (pytest.approx(charged), pytest.approx(sum(charged.values())))
 
 
 def test_callers_that_are_not_a_jwt_user_keep_their_logged_key(
