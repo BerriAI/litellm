@@ -528,6 +528,10 @@ async def test_prometheus_string_callback_counts_the_call_tokens(monkeypatch: py
 
 @pytest.mark.asyncio
 async def test_otel_string_callback_exports_a_span_for_the_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    from opentelemetry import trace as otel_trace
+
+    monkeypatch.setattr(otel_trace, "_TRACER_PROVIDER", None)
+    monkeypatch.setattr(otel_trace._TRACER_PROVIDER_SET_ONCE, "_done", False)
     monkeypatch.setenv("OTEL_EXPORTER", "in_memory")
     monkeypatch.setattr(litellm, "success_callback", ["otel"])
     await litellm.acompletion(model=MODEL, messages=MESSAGES, mock_response="otel reply")
