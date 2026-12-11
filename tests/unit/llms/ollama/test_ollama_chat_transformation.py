@@ -390,6 +390,67 @@ class TestOllamaToolCalling:
             "format" not in optional_params or optional_params.get("format") != "json"
         )
 
+    @staticmethod
+    def _two_tools() -> list[dict[str, object]]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": name,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+            for name in ("get_server_time", "get_weather")
+        ]
+
+    def test_tool_choice_none_sends_no_tools(self) -> None:
+        """Ollama has no tool_choice field, so "none" must stop the tools being sent at all.
+
+        Before, tool_choice was dropped and every tool still went to Ollama, so the model
+        could call one after the caller said not to.
+        """
+        optional_params = get_optional_params(
+            model="ollama_chat/qwen3:4b-instruct",
+            tools=self._two_tools(),
+            tool_choice="none",
+            custom_llm_provider="ollama_chat",
+        )
+
+        assert "tools" not in optional_params
+        assert "tool_choice" not in optional_params
+
+    def test_tool_choice_naming_a_function_sends_only_that_tool(self) -> None:
+        optional_params = get_optional_params(
+            model="ollama_chat/qwen3:4b-instruct",
+            tools=self._two_tools(),
+            tool_choice={"type": "function", "function": {"name": "get_weather"}},
+            custom_llm_provider="ollama_chat",
+        )
+
+        assert optional_params["tools"] == [self._two_tools()[1]]
+        assert "tool_choice" not in optional_params
+
+    @pytest.mark.parametrize(
+        "tool_choice",
+        [
+            pytest.param("auto", id="auto"),
+            pytest.param("required", id="required"),
+            pytest.param({"type": "function", "function": {"name": "not_a_tool"}}, id="unknown-name"),
+        ],
+    )
+    def test_tool_choice_that_cannot_narrow_keeps_every_tool(self, tool_choice: object) -> None:
+        tools = self._two_tools()
+        optional_params = get_optional_params(
+            model="ollama_chat/qwen3:4b-instruct",
+            tools=tools,
+            tool_choice=tool_choice,
+            custom_llm_provider="ollama_chat",
+        )
+
+        assert optional_params["tools"] == tools
+        assert "tool_choice" not in optional_params
+
     def test_finish_reason_tool_calls_non_streaming(self):
         """Test that finish_reason is set to 'tool_calls' when tool_calls present.
 
