@@ -954,7 +954,7 @@ TOPLEVEL: dict[str, tuple[str, str]] = {'AGENTIC_LOOP_CONTROL_KWARGS_KEYS': ('li
  'posthog': ('litellm.integrations.posthog', ''),
  'posthog_mock_client': ('litellm.integrations.posthog_mock_client', ''),
  'pre_process_non_default_params': ('litellm.main', 'pre_process_non_default_params'),
- 'print_verbose': ('litellm.scheduler', 'print_verbose'),
+ 'print_verbose': ('litellm._logging', 'print_verbose'),
  'prompt_factory': ('litellm.main', 'prompt_factory'),
  'prompt_layer': ('litellm.integrations.prompt_layer', ''),
  'prompt_management_applied': ('litellm.main', 'prompt_management_applied'),

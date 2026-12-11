@@ -4899,7 +4899,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         extra_body_drops: Final = frozenset(additional_drop_params or ())
         converse_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
 
-        def converse_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
+        def converse_attempt(fallback: NativeOutputFallback | None) -> "NativeOutputAttemptResult":
             return _lazy_providers.bedrock_converse_chat_completion.completion(
                 model=converse_model,
                 messages=messages,
@@ -4949,7 +4949,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
     elif bedrock_route == "converse_like":
         converse_like_model: Final = model.replace("converse_like/", "")
 
-        def converse_like_attempt() -> NativeOutputAttemptResult:
+        def converse_like_attempt() -> "NativeOutputAttemptResult":
             return base_llm_http_handler.completion(
                 model=converse_like_model,
                 stream=stream,
@@ -4973,7 +4973,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         )
     else:
 
-        def invoke_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
+        def invoke_attempt(fallback: NativeOutputFallback | None) -> "NativeOutputAttemptResult":
             return base_llm_http_handler.completion(
                 model=model,
                 stream=stream,
@@ -10504,7 +10504,7 @@ def _load_default_encoding() -> Tokenizer:
     return get_default_encoding()
 
 
-def __getattr__(name: str) -> Tokenizer:
+def __getattr__(name: str) -> object:
     """Lazy import handler for main module"""
     if name == "encoding":
         _encoding: Final = _load_default_encoding()
@@ -10513,8 +10513,4 @@ def __getattr__(name: str) -> Tokenizer:
         global _encoding_cache
         _encoding_cache = _encoding
         return _encoding
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __getattr__(name: str) -> object:
     return getattr(_lazy_providers, name)

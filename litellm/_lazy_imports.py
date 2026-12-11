@@ -175,12 +175,7 @@ def resolve_lazy_attribute(module_name: str, name: str) -> object:
             return _import(host, name, location)
     factory: Final = _LITELLM_FACTORIES.get(name) if module_name == "litellm" else None
     if factory is None:
-        from litellm._providers import providers
-
-        try:
-            return getattr(providers, name)
-        except AttributeError:
-            raise AttributeError(f"module {module_name!r} has no attribute {name!r}") from None
+        raise AttributeError(f"module {module_name!r} has no attribute {name!r}")
     cached: Final = _cached("litellm", name)
     return cached if cached is not _NOT_LOADED else _cache("litellm", name, factory())
 

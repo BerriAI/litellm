@@ -80,7 +80,7 @@ from ..litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason,
 from ..litellm_core_utils.hidden_params import set_extra_attribute
 from . import litellm_params as _litellm_params
 from .agents import LiteLLMSendMessageResponse
-from .guardrails import GuardrailEventHooks
+from .guardrail_event_hooks import GuardrailEventHooks
 from .litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
     BEDROCK_BATCH_KWARG_NAMES,

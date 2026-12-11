@@ -1,17 +1,24 @@
-from .anthropic_messages.transformation import BaseAnthropicMessagesConfig
-from .audio_transcription.transformation import BaseAudioTranscriptionConfig
-from .batches.transformation import BaseBatchesConfig
-from .chat.transformation import BaseConfig
-from .embedding.transformation import BaseEmbeddingConfig
-from .image_edit.transformation import BaseImageEditConfig
-from .image_generation.transformation import BaseImageGenerationConfig
+import importlib
+from typing import Final
 
-__all__ = [
-    "BaseAnthropicMessagesConfig",
-    "BaseAudioTranscriptionConfig",
-    "BaseBatchesConfig",
-    "BaseConfig",
-    "BaseEmbeddingConfig",
-    "BaseImageEditConfig",
-    "BaseImageGenerationConfig",
-]
+_EXPORTS: Final = {
+    "BaseAnthropicMessagesConfig": ".anthropic_messages.transformation",
+    "BaseAudioTranscriptionConfig": ".audio_transcription.transformation",
+    "BaseBatchesConfig": ".batches.transformation",
+    "BaseConfig": ".chat.transformation",
+    "BaseEmbeddingConfig": ".embedding.transformation",
+    "BaseImageEditConfig": ".image_edit.transformation",
+    "BaseImageGenerationConfig": ".image_generation.transformation",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str) -> object:
+    try:
+        module_path: Final = _EXPORTS[name]
+    except KeyError:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+    value: Final = getattr(importlib.import_module(module_path, __name__), name)
+    globals()[name] = value
+    return value

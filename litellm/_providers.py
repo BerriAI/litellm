@@ -4,16 +4,8 @@ import importlib
 import threading
 from typing import Final
 
+from litellm._provider_guard import ProviderNotInstalledError as ProviderNotInstalledError
 from litellm._provider_registry import PROVIDER_ATTRIBUTES
-
-
-class ProviderNotInstalledError(ImportError):
-    pass
-
-
-def _provider_of(module_path: str) -> str:
-    parts: Final = module_path.split(".")
-    return parts[2] if parts[:2] == ["litellm", "llms"] and len(parts) > 2 else module_path
 
 
 class _Providers:
@@ -27,16 +19,7 @@ class _Providers:
         with self._lock:
             if name in self.__dict__:
                 return self.__dict__[name]
-            try:
-                module = importlib.import_module(module_path)
-            except ModuleNotFoundError as e:
-                if e.name is not None and e.name.startswith("litellm.llms."):
-                    provider = _provider_of(e.name)
-                    raise ProviderNotInstalledError(
-                        f"The '{provider}' provider is not installed. Install it with `pip install 'litellm-core[{provider}]'`"
-                        " or install `litellm` for every provider."
-                    ) from e
-                raise
+            module = importlib.import_module(module_path)
             try:
                 value = getattr(module, attr)
             except AttributeError:

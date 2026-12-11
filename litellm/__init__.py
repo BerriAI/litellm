@@ -2647,6 +2647,10 @@ def _keep_functions_over_their_packages() -> None:
 
 _keep_functions_over_their_packages()
 
+from litellm import _provider_guard
+
+_provider_guard.install()
+
 
 def __getattr__(name: str) -> Any:
     _register_async_client_cleanup_once()
