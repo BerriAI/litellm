@@ -241,13 +241,14 @@ async def test_cancelled_blog_refresh_does_not_wedge_waiters() -> None:
     ("config", "saved", "fetches"),
     [
         ({"disable_blog_posts": True}, {}, False),
+        ({"disable_blog_posts": "true"}, {}, False),
         ({}, {"disable_blog_posts": True}, False),
         ({"disable_blog_posts": False}, {"disable_blog_posts": True}, True),
         ({}, {"disable_blog_posts": False}, True),
     ],
 )
 async def test_disable_blog_posts_stops_the_outbound_fetch(
-    config: dict[str, bool], saved: dict[str, bool], fetches: bool
+    config: dict[str, bool | str], saved: dict[str, bool], fetches: bool
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY

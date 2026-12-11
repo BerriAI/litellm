@@ -1905,23 +1905,24 @@ async def ui_setting_from_primary(prisma_client: object, name: str) -> object:
     return None if parsed is None else parsed.get(name)
 
 
-async def _ui_flag_on(name: str) -> bool:
-    """Whether a boolean UI setting is on, from config first and saved UI settings otherwise."""
+async def _ui_setting_value(name: str) -> object:
+    """A UI setting's value, from config first and saved UI settings otherwise."""
     from litellm.proxy.proxy_server import general_settings
 
     settings: Final = cast(Mapping[str, object], general_settings)  # cast-ok: bare dict
     configured: Final = settings.get(name)
     if configured is not None:
-        return configured is True
-    return (await get_ui_settings_cached()).get(name) is True
+        return configured
+    return (await get_ui_settings_cached()).get(name)
 
 
 async def new_chat_ui_enabled() -> bool:
-    return await _ui_flag_on("enable_new_chat_ui")
+    return await _ui_setting_value("enable_new_chat_ui") is True
 
 
 async def blog_posts_disabled() -> bool:
-    return await _ui_flag_on("disable_blog_posts")
+    value: Final = await _ui_setting_value("disable_blog_posts")
+    return UISettings.model_validate({"disable_blog_posts": False if value is None else value}).disable_blog_posts
 
 
 async def lens_self_opt_out_allowed(prisma_client: object) -> bool:
