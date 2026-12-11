@@ -220,7 +220,7 @@ from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.litellm_core_utils.guardrail_load_balancing import GuardrailPicks
+from litellm.litellm_core_utils.guardrail_load_balancing import GUARDRAIL_PICKS_KEY, GuardrailPicks
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
     Logging,
@@ -1115,15 +1115,13 @@ class _SameGuardrailList:
         return id(self.entries)
 
 
-_GUARDRAIL_PICKS_KEY: Final = "_litellm_guardrail_picks"
-
-
 def request_guardrail_picks(data: dict[str, object]) -> GuardrailPicks:  # mutable-ok: the live proxy request dict
-    existing: Final = data.get(_GUARDRAIL_PICKS_KEY)
+    existing: Final = data.get(GUARDRAIL_PICKS_KEY)
     if isinstance(existing, GuardrailPicks):
         return existing
     picks: Final = GuardrailPicks()
-    data[_GUARDRAIL_PICKS_KEY] = picks  # rebind-ok: hooks of one request share state only through its dict
+    if _guardrail_pools():
+        data[GUARDRAIL_PICKS_KEY] = picks  # rebind-ok: hooks of one request share state only through its dict
     return picks
 
 

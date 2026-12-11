@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Final
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
 
+GUARDRAIL_PICKS_KEY: Final = "_litellm_guardrail_picks"
+
 
 @dataclass(slots=True)
 class GuardrailPicks:

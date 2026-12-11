@@ -154,6 +154,21 @@ class McpResultGuardrail(CustomGuardrail):
         return inputs
 
 
+class RequestRecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="solo", event_hook=GuardrailEventHooks.post_call, default_on=True)
+        self.seen: list[frozenset[str]] = []
+
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        self.seen.append(frozenset(data))
+        return response
+
+    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        self.seen.append(frozenset(request_data))
+        async for chunk in response:
+            yield chunk
+
+
 class GuardrailActivator(CustomLogger):
     def __init__(self, action: str):
         super().__init__()
@@ -1279,6 +1294,46 @@ async def test_a_stream_runs_one_copy_when_the_pool_mixes_chunk_and_finished_res
         )
         assert streamed == ["raw"]
         assert (chunk_copy.calls, finished_copy.calls) == (index + 1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router_loaded", (False, True))
+async def test_a_guardrail_without_copies_sees_the_request_as_the_caller_sent_it(
+    router_loaded: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    solo: Final = RequestRecordingGuardrail()
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        Router(model_list=[], guardrail_list=_pool("solo", (solo,), "post_call")) if router_loaded else None,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [solo])
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    auth: Final = UserAPIKeyAuth(request_route="/v1/chat/completions")
+    data: Final = {"messages": [{"role": "user", "content": "hi"}], "stream": True}
+    sent: Final = frozenset(data)
+
+    streamed: Final = [
+        _chunk_text(chunk)
+        async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=auth, request_data=data, response=_output_chunks()
+        )
+    ]
+    await ProxyBaseLLMRequestProcessing._run_deferred_stream_guardrails(
+        captured_data=data,
+        captured_user_api_key_dict=auth,
+        captured_logging_obj=MagicMock(),
+        assembled_response=litellm.ModelResponse(choices=[{"message": {"content": "raw", "role": "assistant"}}]),
+        cache_hit=False,
+    )
+    await proxy_logging.post_call_success_hook(
+        user_api_key_dict=auth,
+        data=data,
+        response=litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "raw"}}]),
+    )
+
+    assert streamed == ["raw"]
+    assert solo.seen and all(keys == sent for keys in solo.seen)
+    assert frozenset(data) == sent
 
 
 @pytest.mark.asyncio
