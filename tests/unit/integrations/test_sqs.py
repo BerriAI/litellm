@@ -324,3 +324,56 @@ async def test_strip_base64_recursive_redaction():
         if isinstance(c, dict):
             s = json.dumps(c).lower()
             assert "base64," not in s, f"Found real base64 blob in: {s}"
+
+
+@pytest.mark.asyncio
+async def test_strip_base64_preserves_responses_api_input_and_output_text() -> None:
+    logger: Final = SQSLogger(sqs_strip_base64_files=True)
+    payload: Final = cast(
+        StandardLoggingPayload,
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Summarize the attached contract"},
+                        {"type": "input_text", "text": "Inline preview: data:image/png;base64,iVBORw0KGgo="},
+                        {
+                            "type": "input_file",
+                            "file_data": "data:application/pdf;base64,JVBERi0xLjQK",
+                            "filename": "c.pdf",
+                        },
+                        {
+                            "type": "input_image",
+                            "image_url": "data:image/png;base64,AAAA",
+                        },
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "Here is the summary."},
+                    ],
+                },
+            ]
+        },
+    )
+
+    stripped: Final = await logger._strip_base64_from_messages(payload)
+
+    assert stripped["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Summarize the attached contract"},
+                {"type": "input_text", "text": "Inline preview: [BASE64_REDACTED]"},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "output_text", "text": "Here is the summary."},
+            ],
+        },
+    ]
+
