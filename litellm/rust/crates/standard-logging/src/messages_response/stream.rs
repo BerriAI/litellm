@@ -8,6 +8,7 @@
 //! [`StreamedMessage`] keeps, event by event, what those chunks add up to, so the stream's
 //! events need not be held.
 
+use litellm_llms_types::formats::messages::MessagesUsage;
 use litellm_python_compat::{
     json::{dumps, from_json},
     truthy::json_truthy,
@@ -26,6 +27,11 @@ use super::{
     stop_reason_fields,
     usage::{Reasoning, ReportedUsage, StreamedOutput, StreamedUsage, calculate},
 };
+
+/// The usage a stream is at once an event reports the first argument after its events so far added up to the second.
+/// The route that serves the format owns this rule and prices the stream by it, and whoever feeds a stream's events
+/// here passes it in, so the stream logs the usage it was priced on.
+pub type UsageOver = fn(MessagesUsage, MessagesUsage) -> MessagesUsage;
 
 /// The events of a Messages stream, with the fields the chunk parser reads.
 #[derive(Deserialize)]
@@ -81,7 +87,7 @@ struct ToolCall {
 /// had sent by then.
 #[derive(Clone, Debug, PartialEq)]
 struct UsageChunk {
-    usage: Map<String, Value>,
+    usage: MessagesUsage,
     reasoning_len: Option<usize>,
 }
 
@@ -111,7 +117,7 @@ pub struct StreamedMessage {
     provider_fields: Map<String, Value>,
     refusal: String,
     finish_reason: Option<&'static str>,
-    cumulative_usage: Map<String, Value>,
+    cumulative_usage: MessagesUsage,
     usage_chunks: Vec<UsageChunk>,
     /// The model of the stream's first chunk, which `stream_chunk_builder` estimates an
     /// unreported output count with: the `message_start` model when the stream opens with one.
@@ -154,9 +160,9 @@ fn non_empty_text<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<&'a s
 }
 
 impl StreamedMessage {
-    /// Reads one event's `data`. Data that is not a Messages event adds nothing, as Python
-    /// skips a frame it cannot decode.
-    pub fn see(&mut self, data: &str) {
+    /// Reads one event's `data`, folding a usage it reports into the stream's with `usage_over`. Data
+    /// that is not a Messages event adds nothing, as Python skips a frame it cannot decode.
+    pub fn see(&mut self, data: &str, usage_over: UsageOver) {
         let Ok(event) = serde_json::from_str::<Event>(data) else {
             return;
         };
@@ -173,7 +179,7 @@ impl StreamedMessage {
         match event {
             Event::MessageStart { message } => {
                 self.ended_on_message_delta = false;
-                self.start(message);
+                self.start(message, usage_over);
             }
             Event::ContentBlockStart { content_block } => self.start_block(&content_block),
             Event::ContentBlockDelta { delta } => {
@@ -186,13 +192,13 @@ impl StreamedMessage {
             }
             Event::MessageDelta { delta, usage } => {
                 self.ended_on_message_delta = true;
-                self.message_delta(&delta, usage);
+                self.message_delta(&delta, usage, usage_over);
             }
             Event::Other => {}
         }
     }
 
-    fn start(&mut self, message: StartMessage) {
+    fn start(&mut self, message: StartMessage, usage_over: UsageOver) {
         if self.id.is_none() {
             self.id = message
                 .id
@@ -206,7 +212,7 @@ impl StreamedMessage {
             self.provider_field("input_transformations", input_transformations);
         }
         if let Some(usage) = message.usage {
-            self.count(usage);
+            self.count(usage, usage_over);
         }
     }
 
@@ -482,7 +488,12 @@ impl StreamedMessage {
         }
     }
 
-    fn message_delta(&mut self, delta: &Map<String, Value>, usage: Option<Map<String, Value>>) {
+    fn message_delta(
+        &mut self,
+        delta: &Map<String, Value>,
+        usage: Option<Map<String, Value>>,
+        usage_over: UsageOver,
+    ) {
         let stop_reason = delta.get(STOP_REASON);
         self.finish_reason = Some(finish_reason(
             stop_reason
@@ -490,7 +501,7 @@ impl StreamedMessage {
                 .filter(|reason| !reason.is_empty()),
         ));
         if let Some(usage) = usage {
-            self.count(usage);
+            self.count(usage, usage_over);
         }
         let stop_details = delta.get(STOP_DETAILS);
         for (key, value) in stop_reason_fields(stop_reason, stop_details) {
@@ -523,10 +534,13 @@ impl StreamedMessage {
         self.provider_fields.insert(key.to_owned(), value);
     }
 
-    /// `_handle_usage`: a chunk's usage over the ones before it, as Anthropic may leave out of
-    /// `message_delta` what `message_start` reported.
-    fn count(&mut self, usage: Map<String, Value>) {
-        self.cumulative_usage.extend(usage);
+    /// A usage-bearing chunk's usage over the ones before it. A usage the format's type cannot
+    /// read counts nothing.
+    fn count(&mut self, usage: Map<String, Value>, usage_over: UsageOver) {
+        let Ok(later) = serde_json::from_value::<MessagesUsage>(Value::Object(usage)) else {
+            return;
+        };
+        self.cumulative_usage = usage_over(later, std::mem::take(&mut self.cumulative_usage));
         self.usage_chunks.push(UsageChunk {
             usage: self.cumulative_usage.clone(),
             reasoning_len: (!self.reasoning.is_empty()).then_some(self.reasoning.len()),
@@ -546,7 +560,7 @@ impl StreamedMessage {
             .iter()
             .map(|chunk| {
                 calculate(
-                    ReportedUsage::read(&chunk.usage),
+                    ReportedUsage::read(&reported_fields(&chunk.usage)),
                     Reasoning {
                         content: chunk.reasoning_len.map(|len| &self.reasoning[..len]),
                         has_thinking_block: false,
@@ -646,6 +660,13 @@ impl StreamedMessage {
     }
 }
 
+fn reported_fields(usage: &MessagesUsage) -> Map<String, Value> {
+    match serde_json::to_value(usage) {
+        Ok(Value::Object(fields)) => fields,
+        _ => Map::new(),
+    }
+}
+
 fn pending_web_search_call(id: &str, input: &Value, tool_name: &str) -> Value {
     web_search_call(
         id,
@@ -697,6 +718,10 @@ fn output_text(message: &StreamedChatMessage) -> String {
 
 #[cfg(test)]
 mod tests {
+    use litellm_inference_messages::stream_usage::{
+        over,
+        testing::{final_shapes, started},
+    };
     use rstest::rstest;
 
     use super::super::tests::{CREATED, context, counter, fixture};
@@ -706,7 +731,7 @@ mod tests {
         let fixture = fixture(name);
         let mut message = StreamedMessage::default();
         for event in &fixture.events {
-            message.see(&event.to_string());
+            message.see(&event.to_string(), over);
         }
         (message, fixture)
     }
@@ -781,11 +806,46 @@ mod tests {
         );
     }
 
+    fn logged_usage(last: &Map<String, Value>) -> Value {
+        let mut message = StreamedMessage::default();
+        for event in [
+            json!({"type": "message_start", "message": {"id": "msg_1", "model": "claude", "usage": started()}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": last}),
+        ] {
+            message.see(&event.to_string(), over);
+        }
+        let fixture = fixture("text");
+        let count_tokens = counter(&fixture);
+        let logged = message
+            .response("claude", &context(&fixture, &count_tokens))
+            .expect("loggable");
+        serde_json::to_value(&logged.usage).expect("serializable")
+    }
+
+    /// However a stream's last `message_delta` states its usage, the stream logs what one restating the usage it
+    /// ends on logs
+    #[rstest]
+    fn a_stream_logs_the_usage_its_final_shape_ends_on() {
+        for shape in final_shapes() {
+            let Some(last) = shape.last else { continue };
+            assert_eq!(
+                logged_usage(&last),
+                logged_usage(&shape.ends_on),
+                "{}",
+                shape.name
+            );
+        }
+    }
+
     #[rstest]
     fn a_stream_without_an_id_logs_the_call_id() {
         let mut message = StreamedMessage::default();
         message.see(
             r#"{"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            over,
         );
         let fixture = fixture("text");
         let count_tokens = counter(&fixture);
@@ -804,7 +864,7 @@ mod tests {
     fn a_stream_python_assembles_nothing_from_is_refused(#[case] event: Option<&str>) {
         let mut message = StreamedMessage::default();
         if let Some(event) = event {
-            message.see(event);
+            message.see(event, over);
         }
         let fixture = fixture("text");
         let count_tokens = counter(&fixture);
@@ -822,7 +882,7 @@ mod tests {
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a long answer"}}"#,
         ] {
-            message.see(event);
+            message.see(event, over);
         }
         let fixture = fixture("text");
         let count_tokens = |model: Option<&str>, _: &str| match model {

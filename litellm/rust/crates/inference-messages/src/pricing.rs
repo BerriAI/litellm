@@ -23,6 +23,7 @@ use tokio_util::codec::Decoder;
 
 use crate::Error;
 use crate::interrupted::{Output, OutputCount, Recount};
+use crate::stream_usage;
 use crate::usage::{Metered, UsageContext, meter_usage};
 
 /// The deployment facts Python's `Logging.response_cost_calculator` prices a call with, sent by the host with the call.
@@ -274,7 +275,7 @@ impl CallPricing {
             meter,
             pending: BytesMut::new(),
             codec: SseCodec::default(),
-            usage: Map::new(),
+            usage: Some(MessagesUsage::default()),
             response_model: None,
             stop: Stop::default(),
             delta_last: false,
@@ -403,14 +404,15 @@ enum Recounting {
     Reported,
 }
 
-/// One stream's usage as the events go by. Like Python's `_handle_usage`, each event's usage object is merged over the
-/// ones before it, key by key
+/// One stream as its events go by
 struct StreamWatch {
     pricing: Arc<CallPricing>,
     meter: StreamMeter,
     pending: BytesMut,
     codec: SseCodec,
-    usage: Map<String, Value>,
+    /// The usage the events so far add up to, `None` once one reported a usage the format's type cannot read, which
+    /// leaves the stream for the host to price
+    usage: Option<MessagesUsage>,
     response_model: Option<String>,
     stop: Stop,
     /// The last event of the stream's terminal region was a `message_delta`. Python re-tokenizes a stream that ended
@@ -508,19 +510,16 @@ impl StreamWatch {
     }
 
     fn merge(&mut self, usage: Option<Map<String, Value>>) {
-        const PROMPT_COUNTS: [&str; 3] = [
-            "input_tokens",
-            "cache_creation_input_tokens",
-            "cache_read_input_tokens",
-        ];
-        self.usage
-            .extend(usage.into_iter().flatten().filter(|(name, count)| {
-                !count.is_null()
-                    && !(count.as_u64() == Some(0) && PROMPT_COUNTS.contains(&name.as_str()))
-            }));
+        let Some(usage) = usage else {
+            return;
+        };
+        let later = serde_json::from_value::<MessagesUsage>(Value::Object(usage)).ok();
+        self.usage = later
+            .zip(self.usage.take())
+            .map(|(later, earlier)| stream_usage::over(later, earlier));
     }
 
-    /// Prices the stream's merged usage at its `message_stop`, which a caller may stop reading at, or else where the
+    /// Prices the stream's usage at its `message_stop`, which a caller may stop reading at, or else where the
     /// stream ends. Python's assembled stream response drops the usage's `service_tier`, so the served tier never reaches
     /// its price and the request alone decides it
     fn settle(&mut self) {
@@ -556,26 +555,22 @@ impl StreamWatch {
         else {
             return;
         };
-        let usage = self
-            .usage
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .chain([("output_tokens".to_owned(), Value::from(output_tokens))])
-            .collect();
+        let usage = self.usage.clone().map(|usage| MessagesUsage {
+            output_tokens: Some(output_tokens),
+            ..usage
+        });
         if let Some(priced) = self.price_stream_usage(usage) {
             self.meter.settle(priced);
         }
     }
 
     /// The price of the stream's `usage`, with the output tokens it was priced at
-    fn price_stream_usage(&self, usage: Map<String, Value>) -> Option<PricedCost> {
-        let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
-        let priced = serde_json::from_value::<MessagesUsage>(Value::Object(usage))
-            .ok()
-            .and_then(|usage| {
-                self.pricing
-                    .billed(&usage, &self.stop, self.pricing.context())
-            })
+    fn price_stream_usage(&self, usage: Option<MessagesUsage>) -> Option<PricedCost> {
+        let usage = usage?;
+        let output_tokens = usage.output_tokens;
+        let priced = self
+            .pricing
+            .billed(&usage, &self.stop, self.pricing.context())
             .and_then(|billed| {
                 self.pricing.price_metered(
                     Billed {
@@ -594,9 +589,9 @@ impl StreamWatch {
         })
     }
 
-    /// `process_chunk_with_cost_injection` for a chunk of whole SSE frames: the first `message_delta` line whose own
-    /// usage prices gets that cost as `usage.cost`, written back the way Python's `json.dumps` writes it. Each line is
-    /// matched to the event `observe` already parsed, so nothing is decoded twice
+    /// `process_chunk_with_cost_injection` for a chunk of whole SSE frames: the first `message_delta` line that reports
+    /// a usage gets the cost of the stream's usage so far as `usage.cost`, written back the way Python's `json.dumps`
+    /// writes it. Each line is matched to the event `observe` already parsed, so nothing is decoded twice
     fn with_injected_cost(&self, chunk: Bytes, parsed: &[(String, Value)]) -> Bytes {
         let Ok(text) = std::str::from_utf8(&chunk) else {
             return chunk;
@@ -626,8 +621,8 @@ impl StreamWatch {
         Bytes::from(joined.join("\n"))
     }
 
-    /// The event with its usage's cost, for a `message_delta` whose own usage prices. Python reads that usage alone,
-    /// without the request's speed, and names the requested model as the response's
+    /// The event with the cost of the stream's usage so far, for a `message_delta` that reports a usage. Python prices
+    /// it without the request's speed, and names the requested model as the response's
     fn priced_event(&self, event: &Value) -> Option<String> {
         let Value::Object(fields) = event else {
             return None;
@@ -639,14 +634,14 @@ impl StreamWatch {
         let Value::Object(usage) = usage_value else {
             return None;
         };
-        let read = MessagesUsage::deserialize(usage_value).ok()?;
+        let read = self.usage.as_ref()?;
         let stop = fields
             .get("delta")
             .and_then(|delta| Stop::deserialize(delta).ok())
             .unwrap_or_default();
         let priced = self
             .pricing
-            .billed(&read, &stop, UsageContext::default())
+            .billed(read, &stop, UsageContext::default())
             .and_then(|metered| {
                 self.pricing
                     .price_metered(metered, Some(self.pricing.request_model.clone()))
@@ -690,6 +685,7 @@ fn ends_on_a_frame(chunk: &[u8]) -> bool {
 mod tests {
     use std::sync::Mutex;
 
+    use crate::stream_usage::testing::{final_shapes, started};
     use futures_util::TryStreamExt;
     use rstest::{fixture, rstest};
     use serde_json::json;
@@ -1230,17 +1226,16 @@ mod tests {
         );
     }
 
-    /// `python` is the `usage.cost` Python's `ProxyBaseLLMRequestProcessing._inject_cost_into_sse_frame_str`
-    /// wrote into the same `message_delta` frame on 2026-11-28, pricing its usage alone over the bundled
-    /// cost map's `claude-opus-5-5` row
+    /// The `usage.cost` written into the `message_delta` frame is what a message body with the stream's usage costs,
+    /// its searches and the input `message_start` reported included
     #[rstest]
-    #[case::one_web_search(json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 1}}), 0.012)]
-    #[case::several_web_searches(json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 3}}), 0.032)]
+    #[case::one_web_search(json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 1}}))]
+    #[case::several_web_searches(json!({"output_tokens": 100, "server_tool_use": {"web_search_requests": 3}}))]
     #[tokio::test]
-    async fn a_usage_event_with_web_searches_carries_the_cost_main_injects(
+    async fn a_usage_event_with_web_searches_carries_the_cost_of_the_whole_stream(
         #[case] usage: Value,
-        #[case] python: f64,
     ) {
+        let as_a_body = priced(opus(false).message(&body(searched(), usage.clone())));
         let sse = stream(searched(), usage);
         let frames: Vec<Result<Bytes, Error>> = sse
             .split_inclusive("\n\n")
@@ -1261,10 +1256,7 @@ mod tests {
             .filter_map(|frame| std::str::from_utf8(frame).ok()?.split_once("data: "))
             .filter_map(|(_, data)| serde_json::from_str::<Value>(data.trim()).ok())
             .find_map(|event| event["usage"]["cost"].as_f64());
-        assert!(
-            injected.is_some_and(|cost| (cost - python).abs() < 1e-12),
-            "{injected:?} != {python}"
-        );
+        assert_eq!(injected, Some(as_a_body));
     }
 
     #[rstest]
@@ -1290,6 +1282,60 @@ mod tests {
     impl Pricing for Declining {
         fn price(&self, _call: &PricedCall) -> Option<Receipt> {
             None
+        }
+    }
+
+    fn priced(cost: Cost) -> f64 {
+        match cost {
+            Cost::Priced(priced) => priced.receipt.total,
+            other => panic!("expected a priced call, got {other:?}"),
+        }
+    }
+
+    /// However a stream's last `message_delta` states its usage, the stream is billed, and tells its client it cost,
+    /// what a message body with the usage the stream ends on is billed
+    #[rstest]
+    #[tokio::test]
+    async fn a_stream_is_billed_on_the_usage_its_final_shape_ends_on() {
+        for shape in final_shapes() {
+            let Some(last) = shape.last else { continue };
+            let billed_as_a_body =
+                priced(opus(false).message(&body(text(), Value::Object(shape.ends_on))));
+            let frames: Vec<Result<Bytes, Error>> = [
+                json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": MODEL, "content": [], "stop_reason": null, "stop_sequence": null, "usage": started()}}),
+                json!({"type": "content_block_start", "index": 0, "content_block": text()}),
+                json!({"type": "content_block_stop", "index": 0}),
+                json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": last}),
+                json!({"type": "message_stop"}),
+            ]
+            .iter()
+            .map(|event| Ok(Bytes::from(format!("data: {event}\n\n"))))
+            .collect();
+            let meter = StreamMeter::default();
+
+            let delivered: Vec<Bytes> = opus(true)
+                .metered_stream(meter.clone(), futures_util::stream::iter(frames).boxed())
+                .try_collect()
+                .await
+                .unwrap();
+
+            let told: Vec<f64> = delivered
+                .iter()
+                .filter_map(|frame| {
+                    let event: Value =
+                        serde_json::from_slice(frame.strip_prefix(b"data: ")?).ok()?;
+                    event["usage"]["cost"].as_f64()
+                })
+                .collect();
+            assert_eq!(
+                (
+                    meter.settled_cost().map(|priced| priced.receipt.total),
+                    told
+                ),
+                (Some(billed_as_a_body), vec![billed_as_a_body]),
+                "{}",
+                shape.name
+            );
         }
     }
 
@@ -1329,7 +1375,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn an_injected_usage_event_carries_the_cost_of_its_own_usage_in_python_json(
+    async fn an_injected_usage_event_carries_the_cost_of_the_streams_usage_in_python_json(
         recording: Arc<Recording>,
     ) {
         let case = case("anthropic_stream");
@@ -1371,11 +1417,11 @@ mod tests {
         assert_eq!(
             delta,
             "event: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\", \
-             \"stop_sequence\": null}, \"usage\": {\"output_tokens\": 120, \"cost\": 0.00024}}\n\n"
+             \"stop_sequence\": null}, \"usage\": {\"output_tokens\": 120, \"cost\": 0.00174}}\n\n"
         );
-        let [own, whole]: [PricedCall; 2] = recording.calls().try_into().unwrap();
-        assert_eq!(own.usage.prompt_tokens, 0);
-        assert_eq!(whole.usage.prompt_tokens, 1500);
+        let [injected, settled]: [PricedCall; 2] = recording.calls().try_into().unwrap();
+        assert_eq!(injected.usage, settled.usage);
+        assert_eq!(settled.usage.prompt_tokens, 1500);
     }
 
     #[rstest]

@@ -20,7 +20,7 @@ use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
 pub use complete::complete_response;
-pub use stream::StreamedMessage;
+pub use stream::{StreamedMessage, UsageOver};
 pub use usage::{CompleteUsage, StreamedUsage};
 
 /// What a logged response is built with besides the answer.

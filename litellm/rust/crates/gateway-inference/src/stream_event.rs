@@ -5,6 +5,7 @@
 
 use litellm_core_utils::core_helpers::usage_from_parts;
 use litellm_host::interceptors::Cost;
+use litellm_inference_messages::stream_usage::{output_count, prompt_count};
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 
 /// The tokens an event's `usage` counts.
@@ -17,18 +18,16 @@ pub struct Counts {
 }
 
 impl Counts {
-    /// These counts over `earlier` ones, a count this event does not carry kept from them. A later prompt count of 0
-    /// is a gateway's placeholder for one it does not carry, where a later output count of 0 is the output.
+    /// These counts over `earlier` ones, each by the rule the Messages route folds a stream's usage with.
     pub(crate) fn over(self, earlier: Self) -> Self {
-        let prompt = |later: Option<u64>, earlier| later.filter(|count| *count > 0).or(earlier);
         Self {
-            input_tokens: prompt(self.input_tokens, earlier.input_tokens),
-            output_tokens: self.output_tokens.or(earlier.output_tokens),
-            cache_creation_input_tokens: prompt(
+            input_tokens: prompt_count(self.input_tokens, earlier.input_tokens),
+            output_tokens: output_count(self.output_tokens, earlier.output_tokens),
+            cache_creation_input_tokens: prompt_count(
                 self.cache_creation_input_tokens,
                 earlier.cache_creation_input_tokens,
             ),
-            cache_read_input_tokens: prompt(
+            cache_read_input_tokens: prompt_count(
                 self.cache_read_input_tokens,
                 earlier.cache_read_input_tokens,
             ),
@@ -108,7 +107,10 @@ pub type Read = fn(&str) -> Reading;
 mod tests {
     use litellm_cost::receipt::Receipt;
     use litellm_host::interceptors::{PricedCost, StreamMeter};
+    use litellm_inference_messages::stream_usage::testing::{final_shapes, started};
+    use litellm_llms_types::formats::messages::streaming::MessagesStreamUsage;
     use rstest::rstest;
+    use serde_json::{Map, Value};
 
     use super::*;
 
@@ -123,42 +125,26 @@ mod tests {
         Cost::Metered(meter)
     }
 
-    /// A stream cut short reports `message_start`'s placeholder of 2 output tokens, which the
-    /// output its meter counted replaces, so the spend log and the limits count what was billed.
-    #[rstest]
-    #[case::a_final_usage_zeroing_the_prompt_counts(Some(0), Some(50), Some(1_000), Some(50))]
-    #[case::a_final_usage_without_the_prompt_counts(None, Some(50), Some(1_000), Some(50))]
-    #[case::a_final_usage_restating_the_prompt_counts(Some(1_200), Some(50), Some(1_200), Some(50))]
-    #[case::a_final_usage_reporting_no_output(None, Some(0), Some(1_000), Some(0))]
-    fn a_later_usage_keeps_the_prompt_counts_it_does_not_carry(
-        #[case] later_prompt: Option<u64>,
-        #[case] later_output: Option<u64>,
-        #[case] prompt: Option<u64>,
-        #[case] output: Option<u64>,
-    ) {
-        let started = Counts {
-            input_tokens: Some(1_000),
-            output_tokens: Some(2),
-            cache_creation_input_tokens: Some(1_000),
-            cache_read_input_tokens: Some(1_000),
-        };
-        let later = Counts {
-            input_tokens: later_prompt,
-            output_tokens: later_output,
-            cache_creation_input_tokens: later_prompt,
-            cache_read_input_tokens: later_prompt,
-        };
-        assert_eq!(
-            later.over(started),
-            Counts {
-                input_tokens: prompt,
-                output_tokens: output,
-                cache_creation_input_tokens: prompt,
-                cache_read_input_tokens: prompt,
-            }
-        );
+    fn counts(usage: Map<String, Value>) -> Counts {
+        serde_json::from_value::<MessagesStreamUsage>(Value::Object(usage))
+            .unwrap()
+            .into()
     }
 
+    /// However a stream's last `message_delta` states its usage, the stream counts the usage it ends on
+    #[rstest]
+    fn a_stream_counts_the_usage_its_final_shape_ends_on() {
+        for shape in final_shapes() {
+            let counted = match shape.last {
+                Some(last) => counts(last).over(counts(started())),
+                None => counts(started()),
+            };
+            assert_eq!(counted, counts(shape.ends_on), "{}", shape.name);
+        }
+    }
+
+    /// A stream cut short reports `message_start`'s placeholder of 2 output tokens, which the
+    /// output its meter counted replaces, so the spend log and the limits count what was billed.
     #[rstest]
     #[case::a_meter_that_counted_the_output(Some(metered(Some(11))), Some(11))]
     #[case::a_meter_that_names_no_output(Some(metered(None)), Some(2))]

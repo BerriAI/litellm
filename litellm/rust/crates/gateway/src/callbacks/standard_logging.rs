@@ -923,7 +923,7 @@ mod tests {
         requested(entries, true);
         let mut stream = StreamedMessage::default();
         for event in [STREAM_START, STREAM_TEXT, STREAM_END] {
-            stream.see(event);
+            stream.see(event, litellm_inference_messages::stream_usage::over);
         }
         served(
             entries,

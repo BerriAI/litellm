@@ -21,7 +21,9 @@ impl ServedMessage {
     /// Adds one stream event's `data` to the stream `served` keeps, starting it on the first.
     pub(crate) fn see(served: &mut Option<Self>, data: &str) {
         match served.get_or_insert_with(|| Self::Streamed(Box::default())) {
-            Self::Streamed(stream) => stream.see(data),
+            Self::Streamed(stream) => {
+                stream.see(data, litellm_inference_messages::stream_usage::over)
+            }
             Self::Complete(_) => {}
         }
     }

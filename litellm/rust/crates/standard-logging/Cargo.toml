@@ -7,6 +7,7 @@ repository.workspace = true
 description = "The StandardLoggingPayload of litellm/types/utils.py: one call as every logging callback receives it"
 
 [dependencies]
+litellm-llms-types.workspace = true
 litellm-python-compat.workspace = true
 regex.workspace = true
 serde.workspace = true
@@ -15,4 +16,5 @@ strum.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+litellm-inference-messages = { workspace = true, features = ["test-support"] }
 rstest.workspace = true
