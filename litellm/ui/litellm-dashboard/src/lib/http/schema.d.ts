@@ -17462,6 +17462,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/skill-hub/skills/{name}/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Skill
+         * @description Re-fetch a cached skill from its stored remote Git source and publish a new version when changed.
+         */
+        post: operations["refresh_skill_skill_hub_skills__name__refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/skill-hub/skills/{name}/unpublish": {
         parameters: {
             query?: never;
@@ -48074,6 +48094,30 @@ export interface components {
                 [key: string]: number;
             };
         };
+        /** RefreshSkillRequest */
+        RefreshSkillRequest: {
+            /**
+             * Access Token
+             * Format: password
+             * @description Optional read-only access token used only for this refresh download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.
+             */
+            access_token?: string | null;
+            /**
+             * Expected Updated At
+             * @description Published updated_at read by the caller. A stale value returns 409
+             */
+            expected_updated_at?: string | null;
+            /**
+             * Ref
+             * @description Optional git commit, tag, or branch override for this refresh
+             */
+            ref?: string | null;
+            /**
+             * Version
+             * @description Explicit higher SemVer, or omit/null for an automatic patch bump
+             */
+            version?: string | null;
+        };
         /** RegenerateKeyRequest */
         RegenerateKeyRequest: {
             /** Access Group Ids */
@@ -51853,6 +51897,7 @@ export interface components {
             description: string;
             /** Digest */
             digest: string;
+            import_source?: components["schemas"]["SkillImportSource"] | null;
             /** Name */
             name: string;
             /** Origin */
@@ -52020,6 +52065,7 @@ export interface components {
             homepage?: string | null;
             /** Id */
             id: string;
+            import_source?: components["schemas"]["SkillImportSource"] | null;
             /** Keywords */
             keywords?: string[] | null;
             /** Name */
@@ -52277,6 +52323,35 @@ export interface components {
             next_offset: number | null;
             /** Versions */
             versions: components["schemas"]["SkillHubVersion"][];
+        };
+        /** SkillImportSource */
+        SkillImportSource: {
+            /**
+             * Git Host
+             * @description Archive API for a self-hosted Git host ('github' or 'gitlab'), if specified
+             */
+            git_host?: ("github" | "gitlab") | null;
+            /**
+             * Path
+             * @description Repository-relative skill directory, if specified
+             */
+            path?: string | null;
+            /**
+             * Ref
+             * @description Git commit, tag, or branch used to import this skill
+             * @default HEAD
+             */
+            ref: string;
+            /**
+             * Skill
+             * @description Selected skill name in a multi-skill repository, if specified
+             */
+            skill?: string | null;
+            /**
+             * Url
+             * @description Original HTTPS repository or skills.sh URL used to import this skill
+             */
+            url: string;
         };
         /** SkillReference */
         SkillReference: {
@@ -84172,6 +84247,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillHubSkill"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    refresh_skill_skill_hub_skills__name__refresh_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RefreshSkillRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubSkill"] | components["schemas"]["SkillHubPendingSkill"];
                 };
             };
             /** @description Validation Error */

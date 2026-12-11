@@ -3,13 +3,13 @@ import io
 import re
 import zipfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
-from pydantic import SecretStr
+from pydantic import SecretStr, TypeAdapter, ValidationError
 
 import litellm
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
@@ -25,7 +25,7 @@ from litellm.proxy.discovery_endpoints.agent_skills_archive import (
     safe_skill_archive_entry,
     skill_archive_entries,
 )
-from litellm.types.proxy.skill_hub import SkillHostKind
+from litellm.types.proxy.skill_hub import SkillHostKind, SkillImportSource
 
 MAX_IMPORT_BYTES: Final = 10 * 1024 * 1024
 _SEGMENT: Final = re.compile(r"[A-Za-z0-9_.-]+")
@@ -244,6 +244,78 @@ def parse_skill_source(
             return SkillImportError(400, "git_host gitlab does not apply to a GitHub repository")
         return _parse_github_path(parts, ref, skill, path, host, port)
     return _parse_gitlab_path(parts, ref, skill, path, host, port)
+
+
+_AGENT_SKILL_MAPPING: Final = TypeAdapter(Mapping[str, object])
+
+
+def read_import_source(manifest: Mapping[str, object]) -> SkillImportSource | None:
+    raw: Final = manifest.get("agent_skill")
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        agent_skill: Final = _AGENT_SKILL_MAPPING.validate_python(raw)
+    except ValidationError:
+        return None
+    stored: Final = agent_skill.get("import_source")
+    if isinstance(stored, Mapping):
+        try:
+            return SkillImportSource.model_validate(stored)
+        except ValidationError:
+            return None
+    origin: Final = agent_skill.get("origin")
+    if not isinstance(origin, str) or not origin:
+        return None
+    parsed: Final = parse_skill_source(origin, skill=None, ref="HEAD", path=None)
+    if isinstance(parsed, SkillImportError):
+        return None
+    declared_name: Final = agent_skill.get("name")
+    skill_name: Final = (
+        declared_name
+        if parsed.path is None and parsed.skill is None and isinstance(declared_name, str) and declared_name
+        else None
+    )
+    return SkillImportSource(url=origin, skill=skill_name)
+
+
+def resolve_refresh_source(
+    stored: SkillImportSource, ref_override: str | None = None
+) -> tuple[GitHubSkillSource, SkillImportSource] | SkillImportError:
+    parsed: Final = parse_skill_source(
+        stored.url,
+        skill=stored.skill,
+        ref=stored.ref,
+        path=stored.path,
+        git_host=stored.git_host,
+    )
+    if isinstance(parsed, SkillImportError):
+        return parsed
+    if ref_override is None or ref_override == parsed.ref:
+        return parsed, stored
+    if not _valid_ref(ref_override):
+        return SkillImportError(400, "The git ref must be a branch, tag, or commit")
+    updated_parsed: Final = replace(parsed, ref=ref_override)
+    reparsed: Final = parse_skill_source(
+        stored.url,
+        skill=stored.skill,
+        ref=ref_override,
+        path=stored.path,
+        git_host=stored.git_host,
+    )
+    if not isinstance(reparsed, SkillImportError):
+        return updated_parsed, stored.model_copy(update={"ref": ref_override})
+    repo_path: Final = parsed.project_path or f"{parsed.owner}/{parsed.repository}"
+    canonical_host: Final[SkillHostKind | None] = None if parsed.host in ("github.com", "gitlab.com") else parsed.kind
+    return (
+        updated_parsed,
+        SkillImportSource(
+            url=f"https://{parsed.netloc}/{repo_path}",
+            ref=ref_override,
+            path=parsed.path,
+            skill=parsed.skill,
+            git_host=canonical_host,
+        ),
+    )
 
 
 def _download_headers(token: str | None, *, gitlab: bool) -> Mapping[str, str]:

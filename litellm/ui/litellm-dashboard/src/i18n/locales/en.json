@@ -2231,6 +2231,23 @@
       "loadFailed": "Could not refresh published skills. The last loaded list may be out of date",
       "detailFailed": "Could not load the latest skill details. Retry before editing"
     },
+    "refresh": {
+      "button": "Refresh from source",
+      "title": "Refresh skill from source",
+      "sourceLabel": "Stored source",
+      "refLabel": "Git ref (optional)",
+      "refHint": "Leave blank to re-fetch from the stored branch, tag, or commit.",
+      "accessTokenLabel": "Access token (optional)",
+      "accessTokenHint": "Only needed for private repositories. Used for this refresh only and never stored.",
+      "submit": "Refresh",
+      "refreshing": "Refreshing…",
+      "toasts": {
+        "refreshed": "Refreshed \"{{name}}\" to v{{version}}",
+        "upToDate": "Skill is already up to date with its source",
+        "submitted": "Refresh submitted for admin review",
+        "failed": "Could not refresh skill from source"
+      }
+    },
     "table": {
       "empty": {
         "title": "No skills registered yet",
@@ -2589,6 +2606,7 @@
         "public": "Public",
         "draft": "Draft",
         "source": "Source",
+        "importedFrom": "Imported from",
         "downloadZip": "Download ZIP",
         "downloading": "Downloading…",
         "downloadFailed": "Could not download the skill. Try again.",

@@ -1999,3 +1999,167 @@ async def test_local_gitlab_import_serves_cached_copy_from_litellm_without_expos
     assert downloaded.status_code == 200
     _assert_portable(downloaded)
     hub.upstream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_refresh_cached_skill_from_stored_source_updates_archive_and_preserves_metadata(
+    hub: HubClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils import url_utils
+
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, *args, **kwargs: [
+            (url_utils.socket.AF_INET, url_utils.socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))
+        ],
+    )
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["gitlab.local"])
+
+    v1_files: Final = {
+        "SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Initial upstream description.\n---\n\nVersion 1 body.\n"
+        ).encode(),
+        "scripts/run.py": b"print('v1')\n",
+    }
+    v2_files: Final = {
+        "SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Updated upstream description.\n---\n\nVersion 2 body.\n"
+        ).encode(),
+        "scripts/run.py": b"print('v2')\n",
+    }
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v1_files, "skills-main/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={
+            "url": "https://gitlab.local/team/sub/skills",
+            "ref": "main",
+            "metadata": {"name": NAME, "domain": "Engineering", "keywords": ["gitlab"]},
+        },
+    )
+    assert imported.status_code == 200, imported.text
+    imported_payload: Final = imported.json()
+    assert imported_payload["version"] == "1.0.0"
+    assert imported_payload["import_source"] == {
+        "url": "https://gitlab.local/team/sub/skills",
+        "ref": "main",
+        "path": None,
+        "skill": None,
+        "git_host": None,
+    }
+    hub.plugins.find_unique.return_value = _stored_upload(hub)
+
+    # Unchanged upstream is idempotent and does not bump version
+    unchanged: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MASTER_KEY))
+    assert unchanged.status_code == 200, unchanged.text
+    assert unchanged.json()["version"] == "1.0.0"
+
+    # Upstream changes: refresh bumps patch version, updates archive, preserves registry metadata, and never stores token
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v2_files, "skills-main/"))
+    refresh_token: Final = "unit-test-" + "refresh-gitlab-token"
+    refreshed: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={"access_token": refresh_token, "expected_updated_at": imported_payload["updated_at"]},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    refreshed_payload: Final = refreshed.json()
+    assert refreshed_payload["version"] == "1.0.1"
+    assert refreshed_payload["description"] == "Updated upstream description."
+    assert refreshed_payload["domain"] == "Engineering"
+    assert refreshed_payload["keywords"] == ["gitlab"]
+    assert refreshed_payload["import_source"]["url"] == "https://gitlab.local/team/sub/skills"
+    assert refresh_token not in refreshed.text
+    assert hub.upstream.call_args.args[0].headers["private-token"] == refresh_token
+    updated_data: Final = hub.plugins.update.call_args.kwargs["data"]
+    assert refresh_token not in updated_data["manifest_json"]
+    upserted_content: Final = hub.archives.upsert.await_args.kwargs["data"]["update"]["content"]
+    hub.plugins.find_unique.return_value = _stored_upload(hub).model_copy(
+        update={
+            "version": updated_data["version"],
+            "description": updated_data["description"],
+            "manifest_json": updated_data["manifest_json"],
+        }
+    )
+    hub.archives.find_first.return_value = prisma_models.LiteLLM_ClaudeCodePluginUpload(
+        plugin_name=NAME,
+        content=upserted_content,
+    )
+    hub.archives.find_unique.return_value = hub.archives.find_first.return_value
+
+    content_resp: Final = await hub.client.get(f"{HUB}/{NAME}/content", headers=_headers(PLAIN_KEY))
+    assert content_resp.status_code == 200
+    assert "Version 2 body." in content_resp.text
+
+
+@pytest.mark.asyncio
+async def test_refresh_supports_legacy_origin_only_skill_and_ref_override(hub: HubClient) -> None:
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "repository/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://github.com/example/skills"},
+    )
+    assert imported.status_code == 200, imported.text
+    # Simulate a legacy manifest that only stored agent_skill.origin (pre-import_source)
+    record: Final = _stored_upload(hub)
+    manifest: Final = json.loads(record.manifest_json)
+    manifest["agent_skill"].pop("import_source", None)
+    hub.plugins.find_unique.return_value = record.model_copy(update={"manifest_json": json.dumps(manifest)})
+
+    v2_files: Final = {
+        "SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Summarize repository diffs.\n---\n\nRefreshed from tag.\n"
+        ).encode(),
+    }
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v2_files, "repository/"))
+    refreshed: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={"ref": "v2.0.0"},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["version"] == "1.0.1"
+    assert refreshed.json()["import_source"]["ref"] == "v2.0.0"
+    assert str(hub.upstream.call_args.args[0].url).endswith("/zip/v2.0.0")
+
+
+@pytest.mark.asyncio
+async def test_refresh_rejects_uploaded_skill_stale_timestamp_and_non_admin_creates_submission(
+    pending_hub: HubClient,
+) -> None:
+    hub: Final = pending_hub
+    uploaded: Final = await _upload(hub, _zip(FILES))
+    assert uploaded.status_code == 200, uploaded.text
+    hub.plugins.find_unique.return_value = _stored_upload(hub)
+    not_imported: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MASTER_KEY))
+    assert not_imported.status_code == 409, not_imported.text
+    assert "not imported" in not_imported.json()["detail"]
+
+    hub.plugins.find_unique.return_value = None
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "repository/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://github.com/example/skills"},
+    )
+    assert imported.status_code == 200, imported.text
+    hub.plugins.find_unique.return_value = _stored_upload(hub)
+
+    stale: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={"expected_updated_at": "2020-01-01T00:00:00Z"},
+    )
+    assert stale.status_code == 409, stale.text
+
+    v2_files: Final = {
+        "SKILL.md": (f"---\nname: {NAME}\ndescription: Member refresh.\n---\n\nUpdated body.\n").encode(),
+    }
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v2_files, "repository/"))
+    submitted: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MEMBER_KEY))
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["status"] == "pending_review"

@@ -26,9 +26,11 @@ from litellm.proxy.discovery_endpoints.skill_import import (
     SkillImportError,
     fetch_skill_source,
     parse_skill_source,
+    read_import_source,
+    resolve_refresh_source,
     select_imported_skill,
 )
-from litellm.types.proxy.skill_hub import SkillHostKind
+from litellm.types.proxy.skill_hub import SkillHostKind, SkillImportSource
 
 MANIFEST: Final = b"---\nname: pdf-summarizer\ndescription: Summarize PDFs.\n---\n\nRead the PDF.\n"
 SOURCE: Final = GitHubSkillSource("author", "repo", "HEAD", "pdf-summarizer", None)
@@ -453,3 +455,99 @@ async def test_custom_host_https_pins_validated_ip_when_ssl_verify_env_is_false(
     assert str(seen[0].url) == "https://93.184.216.34/api/v4/projects/team%2Fskills/repository/archive.zip"
     assert seen[0].headers["host"] == "git.public.example"
     assert seen[0].extensions["sni_hostname"] == "git.public.example"
+
+
+def test_read_import_source_reads_structured_and_legacy_origin_manifests() -> None:
+    structured: Final = read_import_source(
+        {
+            "agent_skill": {
+                "name": "pdf-summarizer",
+                "description": "Summarize PDFs.",
+                "digest": "sha256:abc",
+                "origin": "https://gitlab.local/team/skills",
+                "import_source": {
+                    "url": "https://gitlab.local/team/skills",
+                    "ref": "v1.0.0",
+                    "path": NESTED,
+                    "git_host": "gitlab",
+                },
+            }
+        }
+    )
+    assert structured == SkillImportSource(
+        url="https://gitlab.local/team/skills",
+        ref="v1.0.0",
+        path=NESTED,
+        git_host="gitlab",
+    )
+
+    legacy_repo: Final = read_import_source(
+        {
+            "agent_skill": {
+                "name": "pdf-summarizer",
+                "description": "Summarize PDFs.",
+                "digest": "sha256:abc",
+                "origin": "https://github.com/author/repo",
+            }
+        }
+    )
+    assert legacy_repo == SkillImportSource(url="https://github.com/author/repo", skill="pdf-summarizer")
+
+    legacy_browser: Final = read_import_source(
+        {
+            "agent_skill": {
+                "name": "pdf-summarizer",
+                "description": "Summarize PDFs.",
+                "digest": "sha256:abc",
+                "origin": "https://gitlab.local/team/repo/-/tree/main/skills/pdf-summarizer",
+            }
+        }
+    )
+    assert legacy_browser == SkillImportSource(
+        url="https://gitlab.local/team/repo/-/tree/main/skills/pdf-summarizer",
+        skill=None,
+    )
+
+    assert read_import_source({"agent_skill": {"name": "pdf-summarizer", "origin": None}}) is None
+    assert read_import_source({}) is None
+
+
+def test_resolve_refresh_source_handles_ref_override_for_repo_and_browser_urls() -> None:
+    repo_source: Final = SkillImportSource(
+        url="https://gitlab.local:8443/team/sub/skills",
+        ref="main",
+        path=NESTED,
+        git_host="gitlab",
+    )
+    resolved_same: Final = resolve_refresh_source(repo_source)
+    assert not isinstance(resolved_same, SkillImportError)
+    parsed_same, stored_same = resolved_same
+    assert parsed_same.ref == "main" and stored_same == repo_source
+
+    resolved_override: Final = resolve_refresh_source(repo_source, "v2.0.0")
+    assert not isinstance(resolved_override, SkillImportError)
+    parsed_override, stored_override = resolved_override
+    assert parsed_override.ref == "v2.0.0"
+    assert stored_override == SkillImportSource(
+        url="https://gitlab.local:8443/team/sub/skills",
+        ref="v2.0.0",
+        path=NESTED,
+        git_host="gitlab",
+    )
+
+    browser_source: Final = SkillImportSource(
+        url="https://gitlab.local/team/repo/-/tree/main/skills/pdf-summarizer",
+    )
+    resolved_browser: Final = resolve_refresh_source(browser_source, "release-2")
+    assert not isinstance(resolved_browser, SkillImportError)
+    parsed_browser, stored_browser = resolved_browser
+    assert parsed_browser.ref == "release-2" and parsed_browser.path == NESTED
+    assert stored_browser == SkillImportSource(
+        url="https://gitlab.local/team/repo",
+        ref="release-2",
+        path=NESTED,
+        git_host="gitlab",
+    )
+
+    invalid_ref: Final = resolve_refresh_source(repo_source, "../bad ref")
+    assert isinstance(invalid_ref, SkillImportError) and invalid_ref.status == 400
