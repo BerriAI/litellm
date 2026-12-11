@@ -1032,6 +1032,11 @@
                 }
               ]
             },
+            "budget_writable": {
+              "default": true,
+              "title": "Budget Writable",
+              "type": "boolean"
+            },
             "deployment_count": {
               "title": "Deployment Count",
               "type": "integer"
