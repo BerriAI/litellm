@@ -1608,6 +1608,16 @@ def _generic_shadow_extras(
     }
 
 
+def _primary_storage_disabled(
+    kwargs: Mapping[str, object], deployment: Mapping[str, object], defaults: Mapping[str, object]
+) -> bool:
+    configured: Final = {
+        key: defaults[key] if defaults.get(key) is not None else deployment.get(key) for key in ("extra_body", "store")
+    }
+    body: Final = as_dict(kwargs.get("extra_body", configured["extra_body"]))
+    return body.get("store", kwargs.get("store", configured["store"])) is False
+
+
 def _generic_silent_snapshot(
     kwargs: Mapping[str, object], extra_body: Mapping[str, JsonValue] | None
 ) -> Mapping[str, object]:
@@ -1724,9 +1734,13 @@ def _start_generic_silent_experiments(
         return
     if extra_body and (_has_shadow_body_override(extra_body) or _has_mcp_config(extra_body)):
         return
+    storage_disabled: Final = plan.host_op == "aresponses" and _primary_storage_disabled(
+        kwargs, deployment_params, core.shaping.default_litellm_params
+    )
+    mirror_kwargs: Final = {**kwargs, "store": False} if storage_disabled else kwargs
     try:
         loop: Final = asyncio.get_running_loop()
-        snapshots: Final = tuple((target, _generic_silent_snapshot(kwargs, extra_body)) for target in targets)
+        snapshots: Final = tuple((target, _generic_silent_snapshot(mirror_kwargs, extra_body)) for target in targets)
     except Exception as error:  # noqa: BLE001  # a background mirror must not fail the primary request
         verbose_router_logger.error("Could not prepare silent experiment: %s", error)
         return

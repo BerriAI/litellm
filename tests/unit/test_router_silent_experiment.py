@@ -1220,6 +1220,64 @@ async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("primary_params", "defaults", "request_params", "store"),
+    [
+        ({"extra_body": {"store": False}}, {}, {}, False),
+        ({"store": False}, {}, {}, False),
+        ({}, {"extra_body": {"store": False}}, {}, False),
+        ({"extra_body": {"store": False}}, {}, {"extra_body": {"store": True}}, True),
+    ],
+    ids=["deployment-body", "deployment-store", "router-default-body", "caller-body-override"],
+)
+async def test_generic_silent_model_honors_the_primary_storage_setting(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    primary_params: dict[str, object],
+    defaults: dict[str, object],
+    request_params: dict[str, object],
+    store: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test/v1/responses").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply("responses", name))
+        )
+        for name in ("primary", "shadow")
+    }
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "<API_KEY>",
+                    **params,
+                },
+            }
+            for name, params in (
+                ("primary", {"silent_model": "shadow", **primary_params}),
+                ("shadow", {"extra_body": {"store": True}}),
+            )
+        ],
+        default_litellm_params=defaults,
+        num_retries=0,
+    )
+    _ = await router.aresponses(model="primary", input="hello", **request_params)
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert {name: route.call_count for name, route in routes.items()} == {"primary": 1, "shadow": 1}
+    assert {name: json.loads(route.calls.last.request.content)["store"] for name, route in routes.items()} == {
+        "primary": store,
+        "shadow": store,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("request_options", "fallback_params", "fallback_calls"),
     [
         ({}, {}, 1),
