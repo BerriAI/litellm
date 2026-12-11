@@ -1251,7 +1251,15 @@ def _generic_attempt(
         raise MalformedRequestFieldError(
             message="silent model deployment has guardrails the request did not run", model=requested, llm_provider=""
         )
-    _start_generic_silent_experiments(core, plan, data, kwargs, mirror_state)
+    _start_generic_silent_experiments(
+        core,
+        plan,
+        data,
+        {**kwargs, "store": False}
+        if _opts_out_of_storage(plan.endpoint, data, core.shaping.default_litellm_params, kwargs)
+        else kwargs,
+        mirror_state,
+    )
     shadow_extras: Final[Mapping[str, object]] = (
         _generic_shadow_extras(kwargs, data, core.shaping.default_litellm_params) if mirrored else {}
     )
@@ -1608,6 +1616,14 @@ def _generic_shadow_extras(
             else {}
         ),
     }
+
+
+def _opts_out_of_storage(
+    endpoint: str, deployment: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
+) -> bool:
+    configured: Final = {key: value for key, value in defaults.items() if value is not None}
+    sent: Final = {**_deployment_call_params(endpoint, deployment, kwargs), **configured, **kwargs}
+    return as_dict(sent.get("extra_body")).get("store", sent.get("store")) is False
 
 
 def _generic_silent_snapshot(
