@@ -4,10 +4,12 @@ import importlib
 import importlib.abc
 import importlib.util
 import os
+import sys
 from typing import Final
 
 import pytest
 
+import litellm
 from litellm import _providers
 from litellm._provider_install import missing_provider_error
 from litellm._providers import (
