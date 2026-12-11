@@ -363,6 +363,43 @@ async def test_discovered_limits_are_isolated_overridable_and_refreshable(
     publish(litellm.model_cost)
 
 
+async def test_discovery_skips_deployments_with_both_token_limits() -> None:
+    hosts: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        return httpx.Response(200, json={"data": [{"id": "local-model", "max_model_len": 4096}]})
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "hosted_vllm/local-model",
+                    "api_base": f"https://{name}.test/v1",
+                    "api_key": "local-key",
+                },
+                "model_info": {"id": name, **limits},
+            }
+            for name, limits in (
+                ("configured", {"max_input_tokens": 2048, "max_output_tokens": 1024}),
+                ("partial", {"max_input_tokens": 512}),
+                ("unconfigured", {}),
+            )
+        ]
+    )
+    handler: Final = AsyncHTTPHandler()
+    await handler.client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        handler.client = client
+        await router.arefresh_model_info(client=handler)
+
+    assert sorted(hosts) == ["partial.test", "unconfigured.test"]
+    assert router.get_configured_token_limits("configured") == (2048, 1024)
+    assert router.get_configured_token_limits("partial") == (512, 4096)
+    assert router.get_configured_token_limits("unconfigured") == (4096, 4096)
+
+
 async def test_discovery_preserves_input_overrides_and_survives_outages(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
     responses: Final = iter(
