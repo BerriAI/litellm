@@ -244,13 +244,16 @@ async fn a_redis_that_is_down_fails_every_push_and_pop() {
 }
 
 #[rstest]
+#[case::opening("billing{region")]
+#[case::closing("billing}region")]
 #[tokio::test]
-async fn a_namespace_with_a_closing_brace_can_publish_and_retry_legacy_spend(
+async fn a_namespace_with_an_unmatched_brace_can_publish_and_retry_legacy_spend(
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+    #[case] namespace: &str,
 ) {
     let deployment = RedisDeployment::start(topology).await.unwrap();
     let mut config = redis_config(&deployment);
-    config.namespace = Namespace::new("billing}region");
+    config.namespace = Namespace::new(namespace);
     let buffer = TransactionBuffer::new(RedisClient::new(config).unwrap());
     let batch = LegacySpendBatch::fresh([(Queue::Balances, "charge".to_owned())]);
 
@@ -258,7 +261,7 @@ async fn a_namespace_with_a_closing_brace_can_publish_and_retry_legacy_spend(
     let retry = buffer.publish_legacy(&batch).await.unwrap();
     let held = listed(
         &connect(&deployment),
-        "billing}region:litellm_spend_update_buffer",
+        &format!("{namespace}:litellm_spend_update_buffer"),
     )
     .await;
 

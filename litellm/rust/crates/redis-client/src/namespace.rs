@@ -31,31 +31,33 @@ impl Namespace {
 
     /// Preserve existing sibling keys and use a slot-matching suffix when the tag is unrepresentable.
     pub fn colocated_sibling(&self, key: &str, label: &str) -> Option<String> {
-        self.sibling(key, label).or_else(|| {
-            let stored = self.apply(key);
-            let slot = Slot::for_key(&stored);
-            let label = label
-                .replace('%', "%25")
-                .replace('{', "%7b")
-                .replace('}', "%7d");
-            let mut sibling = format!("{stored}:{label}:").into_bytes();
-            let suffix = sibling.len();
-            sibling.extend_from_slice(b"AAA");
-            // When Redis hashes the whole key, a brace-free suffix can match its slot.
-            let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-            let n = letters.len();
-            for i in 0..n.pow(3) {
-                sibling[suffix..].copy_from_slice(&[
-                    letters[i % n],
-                    letters[i / n % n],
-                    letters[i / n / n],
-                ]);
-                if Slot::for_key(&sibling) == slot {
-                    return String::from_utf8(sibling).ok();
+        let stored = self.apply(key);
+        let slot = Slot::for_key(&stored);
+        self.sibling(key, label)
+            .filter(|sibling| Slot::for_key(self.apply(sibling)) == slot)
+            .or_else(|| {
+                let label = label
+                    .replace('%', "%25")
+                    .replace('{', "%7b")
+                    .replace('}', "%7d");
+                let mut sibling = format!("{stored}:{label}:").into_bytes();
+                let suffix = sibling.len();
+                sibling.extend_from_slice(b"AAA");
+                // When Redis hashes the whole key, a brace-free suffix can match its slot.
+                let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+                let n = letters.len();
+                for i in 0..n.pow(3) {
+                    sibling[suffix..].copy_from_slice(&[
+                        letters[i % n],
+                        letters[i / n % n],
+                        letters[i / n / n],
+                    ]);
+                    if Slot::for_key(&sibling) == slot {
+                        return String::from_utf8(sibling).ok();
+                    }
                 }
-            }
-            None
-        })
+                None
+            })
     }
 }
 
@@ -131,6 +133,7 @@ mod tests {
     #[case::closing_brace("billing}", "batch-1")]
     #[case::empty_tag("billing{}", "batch-2")]
     #[case::unclosed_tag_after_closing_brace("billing}{", "batch{3}")]
+    #[case::opening_brace("billing{region", "batch-4")]
     fn a_receipt_stays_in_the_queue_slot_when_the_queue_cannot_be_used_as_a_hash_tag(
         #[case] namespace: &str,
         #[case] delivery: &str,
