@@ -65,6 +65,7 @@ from litellm.constants import (
     PASSTHROUGH_UPSTREAM_ERROR_BODY_MAX_LOG_CHARS,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_BY_LITELLM,
+    REDACTED_HEADER_VALUE,
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     WEBSOCKET_CLOSE_REASON_MAX_BYTES,
@@ -1390,6 +1391,13 @@ def _unfiltered_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     return headers
 
 
+def _logged_upstream_headers(headers: Mapping[str, str], secret_header_names: frozenset[str]) -> Mapping[str, str]:
+    return {
+        name: REDACTED_HEADER_VALUE if name.lower() in secret_header_names else value
+        for name, value in redact_credential_headers(headers).items()
+    }
+
+
 _METHODS_WITHOUT_REQUEST_BODY: Final = frozenset({"GET", "DELETE"})
 
 
@@ -1716,6 +1724,7 @@ async def pass_through_request(
     response_owner: AsyncExitStack | None = None,
     *,
     preserve_trace_context: bool = False,
+    secret_header_names: frozenset[str] = frozenset(),
     follow_redirects: bool | None = None,
 ) -> Response:
     """
@@ -1745,6 +1754,8 @@ async def pass_through_request(
         raw_response: Relay opaque response bytes without parsing, buffering or following redirects
         response_owner: Request-scoped owner that closes the upstream even if streaming never starts
         preserve_trace_context: Relay the caller trace context without injecting the proxy span
+        secret_header_names: Lowercased names of headers the route fills from proxy credentials, masked
+            in what logging callbacks receive
         follow_redirects: Override the HTTP client's redirect behavior
     """
     from litellm.exceptions import ModifyResponseException
@@ -2117,7 +2128,7 @@ async def pass_through_request(
             additional_args={
                 "complete_input_dict": upstream_body,
                 "api_base": str(logging_url),
-                "headers": redact_credential_headers(outbound_headers),
+                "headers": _logged_upstream_headers(outbound_headers, secret_header_names),
             },
         )
         stream = HttpPassThroughEndpointHelpers.update_stream_param_based_on_request_body(
@@ -2847,6 +2858,8 @@ def create_pass_through_route(
     upstream_request_filter: UpstreamRequestFilter = _unfiltered_request,
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
+    secret_header_names: frozenset[str] = frozenset(),
+    follow_redirects: bool | None = None,
 ):
     # check if target is an adapter.py or a url
     from litellm._uuid import uuid
@@ -3002,6 +3015,8 @@ def create_pass_through_route(
                         operation=operation,
                         keep_target_query=keep_target_query,
                         preserve_trace_context=target_params.get("preserve_trace_context") is True,
+                        secret_header_names=secret_header_names,
+                        follow_redirects=follow_redirects,
                     )
                 finally:
                     _clear_pass_through_request_state(request.state)

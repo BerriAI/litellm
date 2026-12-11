@@ -98,6 +98,7 @@ GATEWAY_PATH_PREFIXES: tuple[str, ...] = (
     "/cohere/",
     "/gemini/",
     "/gigachat/",
+    "/gnani/",
     "/google/",
     "/vertex_ai/",
     "/vertex-ai/",
