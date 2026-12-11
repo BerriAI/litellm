@@ -2855,3 +2855,268 @@ def test_explicit_content_wins_without_mutating_form_fields():
     assert prepared[0] is fields
     assert prepared[1] == "\ufffd"
     assert _prepare_request_data_and_content(data="ignored\ud800", content=b"chosen") == (None, b"chosen")
+
+
+STREAMED_ERROR_BODY: Final = '{"error": {"code": 429, "message": "quota exceeded for é"}}'
+
+
+def _streamed_error_transport(body: str = STREAMED_ERROR_BODY) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda request: httpx.Response(503, request=request, text=body))
+
+
+@pytest.mark.asyncio
+async def test_async_streamed_error_body_is_text_like_the_unstreamed_one():
+    handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as streamed:
+        await handler.post("https://upstream.test", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        await handler.post("https://upstream.test")
+    assert (streamed.value.message, streamed.value.text) == (STREAMED_ERROR_BODY, STREAMED_ERROR_BODY)
+    assert streamed.value.text == unstreamed.value.text
+
+
+def test_sync_streamed_error_body_is_text_like_the_unstreamed_one():
+    handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as streamed:
+        handler.post("https://upstream.test", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        handler.post("https://upstream.test")
+    assert (streamed.value.message, streamed.value.text) == (STREAMED_ERROR_BODY, STREAMED_ERROR_BODY)
+    assert streamed.value.text == unstreamed.value.text
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_key_parameter_like_the_unstreamed_one_and_keeps_the_rest():
+    other_key: Final = "other" + "-tenant-key"
+    body: Final = json.dumps(
+        {
+            "error": {
+                "code": 429,
+                "message": f"relay failed calling https://up.test/v1?key={other_key}&alt=sse, limit: 10",
+            }
+        }
+    )
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport(body)))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport(body)))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        sync_handler.post("https://upstream.test/v1")
+    assert sync_streamed.value.text == async_streamed.value.text == unstreamed.value.text
+    assert json.loads(sync_streamed.value.text)["error"] == {
+        "code": 429,
+        "message": "relay failed calling https://up.test/v1?key=[REDACTED_API_KEY]&alt=sse, limit: 10",
+    }
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_short_key_parameter_at_the_end_of_a_message_and_keeps_the_error_code():
+    url: Final = httpx.URL("https://upstream.test/v1", params={"key": "1"})
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_echoing_url_error_transport()))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_echoing_url_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post(str(url), stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post(str(url), stream=True)
+    assert sync_streamed.value.text == async_streamed.value.text
+    assert json.loads(sync_streamed.value.text)["error"] == {
+        "code": 429,
+        "message": "limit: 10, retry in 31s, called https://upstream.test/v1?key=[REDACTED_API_KEY]",
+    }
+
+
+async def _streamed_error_messages(body: str) -> tuple[str, str]:
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport(body)))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport(body)))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post("https://upstream.test/v1", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post("https://upstream.test/v1", stream=True)
+    return (
+        json.loads(sync_streamed.value.text)["error"]["message"],
+        json.loads(async_streamed.value.text)["error"]["message"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_quoted_key_parameter_and_keeps_the_rest():
+    other_key: Final = "other" + "-tenant key, second half"
+    message: Final = (
+        f"denied key=\"{other_key}\" and key='{other_key}' and key=first,{other_key[:12]} for model x, limit: 10"
+    )
+    masked: Final = "denied key=\"[REDACTED_API_KEY]\" and key='[REDACTED_API_KEY]' and key=[REDACTED_API_KEY] for model x, limit: 10"
+    assert await _streamed_error_messages(json.dumps({"error": {"code": 429, "message": message}})) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_long_multiline_quoted_key_parameter_whole():
+    long_key: Final = "\n".join(["other tenant key line"] * 60)
+    masked: Final = 'denied key="[REDACTED_API_KEY]" for model x'
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"code": 429, "message": f'denied key="{long_key}" for model x'}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_quoted_key_parameter_that_starts_with_a_space():
+    masked: Final = 'denied key="[REDACTED_API_KEY]" for model x'
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"code": 429, "message": 'denied key=" other tenant key" for model x'}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_with_an_unclosed_quoted_key_parameter_keeps_the_later_fields():
+    masked: Final = 'denied key=" [REDACTED_API_KEY] tenant'
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"message": 'denied key=" other tenant', "code": 429, "status": 'a "quoted" word'}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_masks_a_single_quoted_key_parameter_that_holds_a_double_quote():
+    masked: Final = "denied key='[REDACTED_API_KEY]' for model x"
+    assert await _streamed_error_messages(
+        json.dumps({"error": {"code": 429, "message": "denied key='other \"tenant\" key' for model x"}})
+    ) == (masked, masked)
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_with_an_empty_key_parameter_stays_valid_json():
+    message: Final = "Relay failed calling https://relay.example/v1/models?alt=sse&key="
+    assert await _streamed_error_messages(json.dumps({"error": {"message": message, "code": 429}})) == (
+        message,
+        message,
+    )
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_keeps_a_parameter_whose_name_only_ends_in_key():
+    message: Final = "bad request, sort_key=created_at&cache-key=abc&monkey=banana&api_key=abc are not supported"
+    assert await _streamed_error_messages(json.dumps({"error": {"code": 400, "message": message}})) == (
+        message,
+        message,
+    )
+
+
+def _echoing_url_error_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(
+            503,
+            request=request,
+            json={"error": {"code": 429, "message": f"limit: 10, retry in 31s, called {request.url}"}},
+        )
+    )
+
+
+def test_get_async_httpx_client_separates_cache_by_keepalive_timeout(monkeypatch):
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+
+    cache = LLMClientCache()
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", cache)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    client_short = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 2},
+    )
+    client_long = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 30},
+    )
+    client_short_again = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 2.0},
+    )
+    client_zero = get_async_httpx_client(
+        llm_provider="openai",
+        params={"ssl_verify": None, "keepalive_timeout": 0},
+    )
+
+    assert client_short is client_short_again
+    assert client_short is not client_long
+    assert client_zero is not client_short
+    assert client_short.client._transport._pool._keepalive_expiry == 2.0
+    assert client_long.client._transport._pool._keepalive_expiry == 30.0
+    assert client_zero.client._transport._pool._keepalive_expiry == 0.0
+
+
+@pytest.mark.asyncio
+async def test_create_aiohttp_transport_rejects_mismatched_fallback_shared_session(monkeypatch):
+    from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+    from litellm.proxy import proxy_server as proxy_server_module
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
+
+    session_default = ClientSession(connector=TCPConnector(keepalive_timeout=float(AIOHTTP_KEEPALIVE_TIMEOUT)))
+    session_long = ClientSession(connector=TCPConnector(keepalive_timeout=40))
+    orig_session = proxy_server_module.shared_aiohttp_session
+    orig_sessions = dict(proxy_server_module.shared_aiohttp_sessions)
+    try:
+        proxy_server_module.shared_aiohttp_session = session_default
+        proxy_server_module.shared_aiohttp_sessions.clear()
+        proxy_server_module.shared_aiohttp_sessions[float(AIOHTTP_KEEPALIVE_TIMEOUT)] = session_default
+        proxy_server_module.shared_aiohttp_sessions[40.0] = session_long
+
+        fallback_default_transport = AsyncHTTPHandler.create_aiohttp_transport(
+            shared_session=session_long,
+            keepalive_timeout=None,
+        )
+        assert fallback_default_transport.client is session_default
+
+        fallback_openai_client = BaseOpenAILLM._get_async_http_client(
+            shared_session=session_long,
+            keepalive_timeout=None,
+        )
+        assert fallback_openai_client is not None
+        assert fallback_openai_client._transport.client is session_default
+
+        fallback_long_transport = AsyncHTTPHandler.create_aiohttp_transport(
+            shared_session=session_default,
+            keepalive_timeout=40,
+        )
+        assert fallback_long_transport.client is session_long
+
+        unpooled_transport = AsyncHTTPHandler.create_aiohttp_transport(
+            shared_session=session_long,
+            keepalive_timeout=3,
+        )
+        assert unpooled_transport.client is not session_long
+        assert unpooled_transport.client is not session_default
+    finally:
+        proxy_server_module.shared_aiohttp_session = orig_session
+        proxy_server_module.shared_aiohttp_sessions.clear()
+        proxy_server_module.shared_aiohttp_sessions.update(orig_sessions)
+        await session_default.close()
+        await session_long.close()
+
+
+def test_generic_litellm_params_keepalive_timeout_validation():
+    from pydantic import ValidationError
+
+    from litellm.types.router import GenericLiteLLMParams
+
+    assert GenericLiteLLMParams(keepalive_timeout=0).keepalive_timeout == 0.0
+    assert GenericLiteLLMParams(keepalive_timeout=12.5).keepalive_timeout == 12.5
+    assert GenericLiteLLMParams(keepalive_timeout=None).keepalive_timeout is None
+    assert GenericLiteLLMParams().keepalive_timeout is None
+
+    for invalid in (-1, -0.5, True, False, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            GenericLiteLLMParams(keepalive_timeout=invalid)  # pyright: ignore[reportArgumentType]  # tests invalid input rejection
+
+
+def test_openai_client_cache_key_separates_keepalive_timeout():
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+
+    base = {"api_key": "k", "api_base": "https://example.test/v1", "is_async": True}
+    key_short = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 2.0}, client_type="openai")
+    key_long = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 30.0}, client_type="openai")
+    key_azure_short = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 2.0}, client_type="azure")
+    key_azure_long = BaseOpenAILLM.get_openai_client_cache_key({**base, "keepalive_timeout": 30.0}, client_type="azure")
+
+    assert key_short != key_long
+    assert key_azure_short != key_azure_long

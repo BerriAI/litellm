@@ -1704,6 +1704,7 @@ async def _stream_terminal_event(
     *,
     guarded: bool = False,
     terminal_type: Literal["response.completed", "response.incomplete"] = "response.completed",
+    reasoning: str = "",
 ) -> object:
     message: Final = {
         "type": "message",
@@ -1721,8 +1722,24 @@ async def _stream_terminal_event(
         "output": [message],
         "usage": usage,
     }
+    reasoning_events: Final = (
+        [
+            _sse_event(
+                {
+                    "type": "response.reasoning_summary_text.delta",
+                    "item_id": "rs_guarded",
+                    "output_index": 0,
+                    "summary_index": 0,
+                    "delta": reasoning,
+                }
+            )
+        ]
+        if reasoning
+        else []
+    )
     iterator: Final = _make_iterator(
         sse_events=[
+            *reasoning_events,
             _sse_event(
                 {
                     "type": "response.output_text.delta",
@@ -1854,6 +1871,38 @@ async def test_stream_with_missing_usage_counts_serves_them_as_sent_and_bills_th
     ) == pytest.approx(expected)
 
 
+_RELAYED_REASONING: Final = "First I weigh the user's question, then I check the edge cases before replying."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported_details", "billed_reasoning"),
+    [
+        ({"output_tokens_details": {"reasoning_tokens": 500}}, lambda relayed: 500),
+        ({}, lambda relayed: relayed),
+    ],
+    ids=["reported_reasoning_tokens", "unreported_reasoning_tokens"],
+)
+async def test_stream_with_null_output_bills_relayed_reasoning_once(
+    reported_details: Mapping[str, object], billed_reasoning: Callable[[int], int]
+) -> None:
+    relayed_reasoning: Final = litellm.token_counter(
+        model="gpt-4o-mini", text=_RELAYED_REASONING, count_response_tokens=True
+    )
+    visible_output: Final = _estimated_counts()[1]
+    recorder: Final = _SuccessRecordingLogger()
+    await _stream_terminal_event(
+        {"input_tokens": 12, "output_tokens": None, "total_tokens": None, **reported_details},
+        _openai_logging_obj(callbacks=(recorder,)),
+        reasoning=_RELAYED_REASONING,
+    )
+
+    await _wait_until(lambda: len(recorder.logged_payloads) == 1)
+    payload: Final = recorder.logged_payloads[0]
+    assert isinstance(payload, dict)
+    assert payload["completion_tokens"] == visible_output + billed_reasoning(relayed_reasoning)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
 @pytest.mark.parametrize(
@@ -1921,6 +1970,7 @@ class _RecordingEstimator:
         responses_api_request: Mapping[str, object],
         generated_text: str,
         *,
+        generated_reasoning: str,
         use_default_image_token_count: bool,
     ) -> ResponseAPIUsage:
         self.threads = (*self.threads, threading.get_ident())

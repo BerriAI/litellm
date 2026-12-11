@@ -48,6 +48,8 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     extract_file_data,
     extract_file_metadata,
 )
+from litellm.litellm_core_utils.prompt_templates.image_handling import links_image_url_or_file_data_starting_with
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import string_field
 from litellm.litellm_core_utils.tool_fields import hosted_mcp_batch_row_remedy, tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY
@@ -878,13 +880,25 @@ def _names_the_response_format_tool(tool: object) -> bool:
             return False
 
 
+_CLAUDE_MEDIA_DOWNLOADING_ROLES: Final = frozenset(("user", "tool", "function"))
+_CLAUDE_DOWNLOADED_LINK_PREFIX: Final = "http"
+
+
+def _claude_conversion_downloads_media(messages: Iterable[AllMessageValues]) -> bool:
+    return links_image_url_or_file_data_starting_with(
+        (message for message in messages if string_field(message, "role") in _CLAUDE_MEDIA_DOWNLOADING_ROLES),
+        _CLAUDE_DOWNLOADED_LINK_PREFIX,
+    )
+
+
 def _openai_batch_jsonl_entry_to_vertex_anthropic_row(
     custom_id: object,
     messages: list[AllMessageValues],
     request_params: Mapping[str, object],
     model: str,
     deployment_params: Mapping[str, object],
-) -> Mapping[str, object]:
+    fetch_media: bool = True,
+) -> "Mapping[str, object] | _UnconvertedMediaBatchLine":
     """
     Transforms an OpenAI chat batch entry into the Anthropic Messages row Vertex batches Claude with,
     `{"custom_id": ..., "request": {"messages": [...], "anthropic_version": "vertex-2023-10-16", "max_tokens": ...}}`
@@ -920,6 +934,8 @@ def _openai_batch_jsonl_entry_to_vertex_anthropic_row(
             key: value for key, value in chat_params.items() if key not in _CLAUDE_BATCH_ROW_FIXED_PARAMS
         },
     )
+    if not fetch_media and _claude_conversion_downloads_media(messages):
+        return _UnconvertedMediaBatchLine()
     request_state: Final[dict[str, object]] = {"drop_params": drop_params}
     anthropic_request: Final[Mapping[str, object]] = config.transform_request(
         model=bare_model,
@@ -1478,18 +1494,16 @@ def _openai_batch_jsonl_entry_to_vertex_line(
     if not fetch_media and openai_messages_may_need_sync_media_fetch(chat_messages, "vertex_ai", model):
         return _UnconvertedMediaBatchLine()
     if is_anthropic_model:
-        return _VertexBatchLine(
-            rows=(
-                _openai_batch_jsonl_entry_to_vertex_anthropic_row(
-                    custom_id=openai_entry.get("custom_id"),
-                    messages=chat_messages,
-                    request_params={
-                        key: value for key, value in chat_request_body.items() if key not in ("model", "messages")
-                    },
-                    model=model,
-                    deployment_params=deployment_params,
-                ),
-            )
+        claude_row: Final = _openai_batch_jsonl_entry_to_vertex_anthropic_row(
+            custom_id=openai_entry.get("custom_id"),
+            messages=chat_messages,
+            request_params={key: value for key, value in chat_request_body.items() if key not in ("model", "messages")},
+            model=model,
+            deployment_params=deployment_params,
+            fetch_media=fetch_media,
+        )
+        return (
+            claude_row if isinstance(claude_row, _UnconvertedMediaBatchLine) else _VertexBatchLine(rows=(claude_row,))
         )
     drop_params: Final = row_or_deployment_drop_params(entry_body, deployment_params.get("drop_params"))
     vertex_request_body: Final = transform_request_body(

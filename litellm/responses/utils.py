@@ -217,9 +217,16 @@ def _filled_counts(known: _KnownCounts, estimate: Callable[[], ResponseAPIUsage]
             estimated: Final = estimate()
             return _counts(
                 estimated.input_tokens if input_tokens is None else input_tokens,
-                estimated.output_tokens + reasoning_tokens if output_tokens is None else output_tokens,
+                _estimated_output(estimated, reasoning_tokens) if output_tokens is None else output_tokens,
                 known.total_tokens,
             )
+
+
+def _estimated_output(estimated: ResponseAPIUsage, reported_reasoning_tokens: int) -> int:
+    details: Final = estimated.output_tokens_details
+    estimated_reasoning_tokens: Final = (None if details is None else details.reasoning_tokens) or 0
+    visible_tokens: Final = estimated.output_tokens - estimated_reasoning_tokens
+    return visible_tokens + (reported_reasoning_tokens or estimated_reasoning_tokens)
 
 
 def _usage_or_invalid_paths(fields: Mapping[str, object]) -> ResponseAPIUsage | tuple[tuple[int | str, ...], ...]:
