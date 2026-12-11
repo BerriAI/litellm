@@ -155,7 +155,13 @@ async def test_a_key_bound_credential_authenticates_only_with_a_proof_from_its_k
 
 
 @pytest.mark.asyncio
-async def test_fixed_websocket_accepts_dpop_proof_for_http_upgrade(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("websocket_scheme", "proof_scheme", "accepted"),
+    [("ws", "http", True), ("wss", "https", True), ("wss", "http", False)],
+)
+async def test_fixed_websocket_accepts_dpop_proof_for_http_upgrade(
+    monkeypatch: pytest.MonkeyPatch, websocket_scheme: str, proof_scheme: str, accepted: bool
+) -> None:
     credential: Final = "sk-dpop-websocket-key"
     token: Final = hash_token(credential)
     key_cache: Final = UserApiKeyCache()
@@ -173,7 +179,7 @@ async def test_fixed_websocket_accepts_dpop_proof_for_http_upgrade(monkeypatch: 
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
     monkeypatch.delenv("PROXY_BASE_URL", raising=False)
     path: Final = "/soniox"
-    proof: Final = dpop_proof(method="GET", url=f"http://llm.example.com{path}", access_token=credential)
+    proof: Final = dpop_proof(method="GET", url=f"{proof_scheme}://llm.example.com{path}", access_token=credential)
 
     async def receive() -> NoReturn:
         pytest.fail("Authentication read a WebSocket frame")
@@ -184,7 +190,7 @@ async def test_fixed_websocket_accepts_dpop_proof_for_http_upgrade(monkeypatch: 
     websocket: Final = WebSocket(
         {
             "type": "websocket",
-            "scheme": "ws",
+            "scheme": websocket_scheme,
             "path": path,
             "query_string": b"",
             "headers": [
@@ -197,6 +203,13 @@ async def test_fixed_websocket_accepts_dpop_proof_for_http_upgrade(monkeypatch: 
         send=send,
     )
 
+    if not accepted:
+        with pytest.raises(HTTPException) as rejected:
+            await user_api_key_auth_websocket_for_model(
+                websocket, "soniox-rt", fixed_model=True, close_on_auth_error=False
+            )
+        assert rejected.value.status_code == 401
+        return
     authorized: Final = await user_api_key_auth_websocket_for_model(
         websocket, "soniox-rt", fixed_model=True, close_on_auth_error=False
     )

@@ -1701,6 +1701,7 @@ async def user_api_key_auth_websocket_with_model(
         "type": "http",
         # DPoP verifies the HTTP upgrade method. Route checks read the WebSocket marker.
         "method": "GET",
+        "scheme": "https" if ws_scope.get("scheme") in ("https", "wss") else "http",
         FIXED_MODEL_WEBSOCKET_SCOPE_KEY: fixed_model,
         "query_string": ws_scope.get("query_string", b""),
         "headers": scope_headers,
@@ -1708,7 +1709,7 @@ async def user_api_key_auth_websocket_with_model(
         "client": ws_scope.get("client"),
         "state": ws_scope.setdefault("state", {}),
     }
-    for key in ("root_path", "app_root_path", "scheme", "server", "client"):
+    for key in ("root_path", "app_root_path", "server"):
         if key in ws_scope:
             synthetic_scope[key] = ws_scope[key]
     request: Final = Request(scope=synthetic_scope)
