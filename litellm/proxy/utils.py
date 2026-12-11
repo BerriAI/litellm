@@ -891,6 +891,12 @@ class _ReadBytesTap(Generic[_T]):
         await aclose_if_supported(self._source)
 
 
+class _PriceReadMessagesStream(Protocol):
+    def __call__(
+        self, *, litellm_logging_obj: Logging, request_body: Mapping[str, object], all_chunks: Sequence[str | bytes]
+    ) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class _RefusedStreamBilling:
     so_far: "Callable[[Logging], Awaitable[None]]"
@@ -2774,8 +2780,10 @@ class ProxyLogging:
         user_api_key_cache: UserApiKeyCache,
         premium_user: bool = False,
         hook_cache: DualCache | None = None,
+        price_read_messages_stream: _PriceReadMessagesStream | None = None,
     ):
         ## INITIALIZE  LITELLM CALLBACKS ##
+        self._price_read_messages_stream_with: Final = price_read_messages_stream
         self.call_details: dict = {}
         self.call_details["user_api_key_cache"] = user_api_key_cache
         self.hook_cache: Final = (
@@ -6031,7 +6039,7 @@ class ProxyLogging:
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
             raise
         except Exception as e:
-            unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, e, read_tap, upstream)
+            unlogged_billing: Final = self._refuse_unparked_stream(request_data, e, read_tap, upstream)
             if unlogged_billing is None and not ProxyLogging._discard_deferred_stream_logging_for_failure(
                 request_data, e
             ):
@@ -6395,8 +6403,8 @@ class ProxyLogging:
         logging_obj._deferred_stream_complete_args = None
         return True
 
-    @staticmethod
     def _refuse_unparked_stream(
+        self,
         request_data: Mapping[str, object],
         error: Exception,
         read_tap: "_ReadBytesTap[object] | None",
@@ -6408,8 +6416,8 @@ class ProxyLogging:
             if not ProxyLogging._refuse_messages_stream(request_data, error):
                 return None
             return _RefusedStreamBilling(
-                so_far=partial(ProxyLogging._price_read_messages_stream, request_data, read_tap=read_tap),
-                once_closed=partial(ProxyLogging._bill_read_messages_stream, request_data, read_tap=read_tap),
+                so_far=partial(self._price_read_messages_stream, request_data, read_tap=read_tap),
+                once_closed=partial(self._bill_read_messages_stream, request_data, read_tap=read_tap),
             )
         if not ProxyLogging._refuse_cut_off_chat_stream(request_data, error, provider_stream):
             return None
@@ -6521,9 +6529,8 @@ class ProxyLogging:
         assembled: Final = stream_chunk_builder(chunks=chunks, messages=messages or None, logging_obj=logging_obj)
         return assembled if isinstance(assembled, ModelResponse) else None
 
-    @staticmethod
     async def _bill_read_messages_stream(
-        request_data: Mapping[str, object], logging_obj: Logging, read_tap: "_ReadBytesTap[object]"
+        self, request_data: Mapping[str, object], logging_obj: Logging, read_tap: "_ReadBytesTap[object]"
     ) -> None:
         closing: Final = asyncio.shield(read_tap.aclose())
         GracefulShutdownManager.cut_short_at_shutdown(closing)
@@ -6532,11 +6539,10 @@ class ProxyLogging:
             verbose_proxy_logger.warning(
                 "Closing a refused /v1/messages stream failed: %s(%s)", type(close_error).__name__, close_error
             )
-        await ProxyLogging._price_read_messages_stream(request_data, logging_obj, read_tap)
+        await self._price_read_messages_stream(request_data, logging_obj, read_tap)
 
-    @staticmethod
     async def _price_read_messages_stream(
-        request_data: Mapping[str, object], logging_obj: Logging, read_tap: "_ReadBytesTap[object]"
+        self, request_data: Mapping[str, object], logging_obj: Logging, read_tap: "_ReadBytesTap[object]"
     ) -> None:
         from litellm.litellm_core_utils.asyncify import asyncify
         from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
@@ -6549,7 +6555,10 @@ class ProxyLogging:
         read_text: Final = b"".join(logging_obj.refused_stream_relayed or read_tap.read).decode(
             "utf-8", errors="replace"
         )
-        await asyncify(AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure)(
+        price: Final = (
+            self._price_read_messages_stream_with or AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure
+        )
+        await asyncify(price)(
             litellm_logging_obj=logging_obj, request_body=pricing_request, all_chunks=(read_text,) if read_text else ()
         )
 

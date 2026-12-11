@@ -55,6 +55,7 @@ class GracefulShutdownManager:
     _is_shutting_down: bool = False
     _shutdown_started_at: float | None = None
     _drain_performed: bool = False
+    _cutting_provider_waits_short: bool = False
     _sigterm_handler: Callable[[int, FrameType | None], None] | None = None
 
     @classmethod
@@ -72,25 +73,37 @@ class GracefulShutdownManager:
     def cut_short_at_shutdown(cls, waiting_on_provider: "asyncio.Future[None]") -> None:
         """Cancel ``waiting_on_provider`` if it has not ended once the drain ends, so the refused stream waiting on
         it bills what it has read."""
+        if cls._cutting_provider_waits_short:
+            waiting_on_provider.cancel()
+            return
         _PROVIDER_WAITS_CUT_SHORT_AT_SHUTDOWN.add(waiting_on_provider)
         waiting_on_provider.add_done_callback(_PROVIDER_WAITS_CUT_SHORT_AT_SHUTDOWN.discard)
 
     @classmethod
     async def settle_work_left_running(cls, timeout: float) -> None:
-        """Cut short the provider waits answered requests left running, and wait up to ``timeout`` seconds for the
-        work that logs and bills them, so their spend rows are queued before the spend flush."""
+        """Cut short the provider waits answered requests left running, now and as they start, and wait up to
+        ``timeout`` seconds for the work that logs and bills them, including work started while waiting, so their
+        spend rows are queued before the spend flush."""
+        cls._cutting_provider_waits_short = True
         for waiting_on_provider in tuple(_PROVIDER_WAITS_CUT_SHORT_AT_SHUTDOWN):
             waiting_on_provider.cancel()
+        await cls._wait_for_work_left_running(asyncio.get_running_loop().time() + timeout, timeout)
+
+    @classmethod
+    async def _wait_for_work_left_running(cls, deadline: float, timeout: float) -> None:
         unfinished_work: Final = tuple(work for work in _WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS if not work.done())
         if not unfinished_work:
             return
-        unfinished: Final = (await asyncio.wait(unfinished_work, timeout=timeout))[1]
-        if unfinished:
+        remaining: Final = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
             verbose_proxy_logger.warning(
                 "%d refused streams did not bill within %.3fs of shutdown; their spend may be lost",
-                len(unfinished),
+                len(unfinished_work),
                 timeout,
             )
+            return
+        _ = await asyncio.wait(unfinished_work, timeout=remaining)
+        await cls._wait_for_work_left_running(deadline, timeout)
 
     @classmethod
     def get_timeout(cls) -> float:
@@ -249,3 +262,4 @@ class GracefulShutdownManager:
         cls._is_shutting_down = False
         cls._shutdown_started_at = None
         cls._drain_performed = False
+        cls._cutting_provider_waits_short = False

@@ -5075,6 +5075,7 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
     failure_hook_answer: HTTPException | None = None,
     upstream_error: Exception | None = None,
     request_messages: list[dict[str, str]] | None = None,
+    price_read_messages_stream: Callable[..., None] | None = None,
 ) -> _BridgedMessagesStreamRefusal:
     from litellm.caching.caching import DualCache
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -5193,7 +5194,9 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
             "litellm_logging_obj": logging_obj,
             **({} if request_messages is None else {"messages": request_messages}),
         },
-        proxy_logging_obj=SlotRecordingProxyLogging(user_api_key_cache=DualCache()),
+        proxy_logging_obj=SlotRecordingProxyLogging(
+            user_api_key_cache=DualCache(), price_read_messages_stream=price_read_messages_stream
+        ),
     )
     return _BridgedMessagesStreamRefusal(
         relayed,
@@ -5460,10 +5463,9 @@ async def test_refused_bedrock_messages_stream_still_billing_at_shutdown_bills_w
     assert [row[:3] for row in logged] == [("failure", 30, 1)]
 
 
-@pytest.mark.asyncio
-async def test_refused_bedrock_messages_stream_priced_while_shutdown_cuts_it_short_bills_every_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def _refused_bedrock_messages_stream_billed_across_shutdown(
+    monkeypatch: pytest.MonkeyPatch, *, client_hangs_up_while_priced: bool
+) -> tuple[list[object], list[tuple[bool, object]], list[tuple[object, ...]]]:
     from litellm.litellm_core_utils import logging_worker
     from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
         AnthropicPassthroughLoggingHandler,
@@ -5475,16 +5477,12 @@ async def test_refused_bedrock_messages_stream_priced_while_shutdown_cuts_it_sho
     monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     pricing_started: Final = threading.Event()
     pricing_released: Final = threading.Event()
-    price: Final = AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure
 
     def price_once_released(**kwargs: object) -> None:
         pricing_started.set()
         _ = pricing_released.wait(5)
-        price(**kwargs)
+        AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(**kwargs)
 
-    monkeypatch.setattr(
-        AnthropicPassthroughLoggingHandler, "record_partial_usage_for_failure", staticmethod(price_once_released)
-    )
     provider_finished: Final = asyncio.Event()
     refused: Final = _bridged_messages_stream_refused_at_its_fourth_read(
         monkeypatch,
@@ -5493,22 +5491,60 @@ async def test_refused_bedrock_messages_stream_priced_while_shutdown_cuts_it_sho
         provider_finished=provider_finished,
         custom_llm_provider="bedrock",
         model=_BEDROCK_SONNET,
+        price_read_messages_stream=price_once_released,
     )
+    relayed: Final[list[object]] = []
 
-    relayed: Final = [chunk async for chunk in refused.relayed]
-    provider_finished.set()
-    assert await asyncio.to_thread(pricing_started.wait, 5)
+    async def relay() -> None:
+        async for chunk in refused.relayed:
+            relayed.append(chunk)
+
+    if client_hangs_up_while_priced:
+        relaying: Final = asyncio.ensure_future(relay())
+        await _eventually(pricing_started.is_set)
+        _ = relaying.cancel()
+        _ = await asyncio.wait((relaying,))
+    else:
+        pricing_released.set()
+        await relay()
+        pricing_released.clear()
+        pricing_started.clear()
+        provider_finished.set()
+        await _eventually(pricing_started.is_set)
     GracefulShutdownManager.start_shutdown()
     settling: Final = asyncio.ensure_future(GracefulShutdownManager.settle_work_left_running(timeout=5))
     await asyncio.sleep(0)
     pricing_released.set()
-    await settling
+    await asyncio.wait_for(settling, timeout=2)
     rows_before_the_spend_flush: Final = list(refused.failure_spend_rows)
     await worker.flush()
     logged: Final = list(refused.spend_rows.rows)
     await worker.stop()
     GracefulShutdownManager.reset()
+    return relayed, rows_before_the_spend_flush, logged
+
+
+@pytest.mark.asyncio
+async def test_refused_bedrock_messages_stream_priced_while_shutdown_settles_bills_every_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relayed, rows_before_the_spend_flush, logged = await _refused_bedrock_messages_stream_billed_across_shutdown(
+        monkeypatch, client_hangs_up_while_priced=False
+    )
 
     assert "pii-output" in str(relayed[-1])
     assert rows_before_the_spend_flush == [(True, 20)]
     assert [row[:3] for row in logged] == [("failure", 30, 20)]
+
+
+@pytest.mark.asyncio
+async def test_refused_bedrock_messages_stream_hung_up_on_while_shutdown_settles_bills_what_it_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relayed, rows_before_the_spend_flush, logged = await _refused_bedrock_messages_stream_billed_across_shutdown(
+        monkeypatch, client_hangs_up_while_priced=True
+    )
+
+    assert "pii-output" not in str(relayed)
+    assert rows_before_the_spend_flush == [(False, 1)]
+    assert [row[:3] for row in logged] == [("failure", 30, 1)]
