@@ -1,5 +1,6 @@
 import os
 import time
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -12,6 +13,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.accounting.application import AppliedDeliveries, apply_deliveries
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
+from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
@@ -36,6 +38,7 @@ class _AccountingAlerts(Protocol):
 
 
 _JOB: Final = "accounting_delivery"
+_NO_WAIT_LOCK_TIMEOUT_MS: Final = min(100, SPEND_ROLLUP_LOCK_TIMEOUT_MS)
 
 
 def _filled(result: DeliveryBatchResult[object], batch_size: int) -> bool:
@@ -60,14 +63,25 @@ async def flush_accounting_deliveries(
 ) -> None:
     apply_errors: Final[list[Exception]] = []  # mutable-ok: the key is rechecked once the transaction has released
 
-    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> AppliedDeliveries:
+    async def apply(
+        transaction: LedgerTransaction,
+        deliveries: tuple[DeliveryProjection, ...],
+        lock_timeout_ms: int | None = None,
+    ) -> AppliedDeliveries:
         try:
             return await apply_deliveries(
-                transaction, deliveries, prisma_client=prisma_client, writer=writer, proxy_logging_obj=proxy_logging_obj
+                transaction,
+                deliveries,
+                prisma_client=prisma_client,
+                writer=writer,
+                proxy_logging_obj=proxy_logging_obj,
+                lock_timeout_ms=lock_timeout_ms,
             )
         except Exception as apply_error:
             apply_errors.append(apply_error)
             raise
+
+    apply_without_waiting: Final = partial(apply, lock_timeout_ms=_NO_WAIT_LOCK_TIMEOUT_MS)
 
     database: Final = cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
         LedgerDatabase, prisma_client
@@ -84,6 +98,7 @@ async def flush_accounting_deliveries(
                 retry_only=retry_only,
                 lock_group=_locked_teams,
                 retry_batch_size=batch_size,
+                apply_without_waiting=apply_without_waiting,
             )
         finally:
             failures: Final = tuple(apply_errors)
