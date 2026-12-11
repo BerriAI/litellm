@@ -2653,6 +2653,23 @@ class TestVertexClaudeBatch:
         assert bad_row["response"] is None
         assert bad_row["error"]["code"] == "transformation_error"
 
+    @pytest.mark.respx(assert_all_called=False)
+    def test_claude_row_uploads_its_https_image_inline_from_the_download(self, config, respx_mock, monkeypatch):
+        monkeypatch.setattr(litellm, "user_url_validation", False)
+        respx_mock.get("https://claude-media.example/inline/cat.gif").mock(
+            return_value=httpx.Response(200, content=b"GIF89a", headers={"content-type": "image/gif"})
+        )
+        image: Final = {"type": "image_url", "image_url": {"url": "https://claude-media.example/inline/cat.gif"}}
+
+        (row,) = _uploaded_rows(
+            config,
+            CLAUDE_DEPLOYMENT,
+            [_claude_chat_entry("r1", "", max_tokens=10, messages=[{"role": "user", "content": [image]}])],
+        )
+
+        source: Final = {"type": "base64", "media_type": "image/gif", "data": base64.b64encode(b"GIF89a").decode()}
+        assert row["request"]["messages"] == [{"role": "user", "content": [{"type": "image", "source": source}]}]
+
     def test_claude_line_without_custom_id_is_a_400_at_upload(self, config):
         from litellm.llms.vertex_ai.common_utils import VertexAIError
 
@@ -3682,6 +3699,205 @@ def test_lines_after_a_refused_line_are_checked_until_one_would_fetch_its_media(
     assert "keys ['a.b']" in problems[1]
 
 
+_CLAUDE_MEDIA_URL: Final = "https://claude-media.example/cat.png"
+
+
+def _claude_tool_result_image_entry(url: str = _CLAUDE_MEDIA_URL) -> dict[str, object]:
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "get_image", "arguments": "{}"}}
+    image: Final = {"type": "image_url", "image_url": {"url": url}}
+    return _claude_chat_entry(
+        "r2",
+        "",
+        max_tokens=5,
+        messages=[
+            {"role": "user", "content": "Fetch the image"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": [image]},
+        ],
+    )
+
+
+def _claude_function_result_image_entry(url: str) -> dict[str, object]:
+    function_call: Final = {"name": "get_image", "arguments": "{}"}
+    image: Final = {"type": "image_url", "image_url": {"url": url}}
+    return _claude_chat_entry(
+        "r2",
+        "",
+        max_tokens=5,
+        messages=[
+            {"role": "user", "content": "Fetch the image"},
+            {"role": "assistant", "content": None, "function_call": function_call},
+            {"role": "function", "name": "get_image", "content": [image]},
+        ],
+    )
+
+
+def _claude_responses_image_entry() -> dict[str, object]:
+    image: Final = {"type": "input_image", "image_url": _CLAUDE_MEDIA_URL}
+    body: Final = {"model": "claude-sonnet-4-6", "max_output_tokens": 5, "input": [{"role": "user", "content": [image]}]}
+    return _responses_entry(body, custom_id="r2")
+
+
+def _claude_content_entry(part: Mapping[str, object]) -> dict[str, object]:
+    return _claude_chat_entry("r2", "", max_tokens=5, messages=[{"role": "user", "content": [dict(part)]}])
+
+
+def _refused_then(line_2: Mapping[str, object]) -> list[Mapping[str, object]]:
+    return [_schema_entry(_string_properties_schema("@type")), line_2, _claude_chat_entry(None, "hi", max_tokens=5)]
+
+
+@pytest.mark.parametrize(
+    "line_2",
+    [
+        pytest.param(_claude_content_entry({"type": "image_url", "image_url": {"url": _CLAUDE_MEDIA_URL}}), id="image"),
+        pytest.param(
+            _claude_content_entry({"type": "file", "file": {"file_data": "https://claude-media.example/doc.pdf"}}),
+            id="file_data",
+        ),
+        pytest.param(_claude_tool_result_image_entry(), id="tool_result_image"),
+        pytest.param(_claude_responses_image_entry(), id="responses_image"),
+        pytest.param(
+            _claude_content_entry({"type": "image_url", "image_url": {"url": "httpS://claude-media.example/cat.png"}}),
+            id="mixed_case_scheme_image",
+        ),
+        pytest.param(
+            _claude_content_entry({"type": "file", "file": {"file_data": "httpS://claude-media.example/doc.pdf"}}),
+            id="mixed_case_scheme_file_data",
+        ),
+        pytest.param(
+            _claude_tool_result_image_entry("httpS://claude-media.example/cat.png"),
+            id="mixed_case_scheme_tool_result_image",
+        ),
+        pytest.param(
+            _claude_function_result_image_entry("httpS://claude-media.example/cat.png"),
+            id="mixed_case_scheme_function_result_image",
+        ),
+        pytest.param(
+            _claude_content_entry({"type": "image_url", "image_url": {"url": "gs://my-bucket/photo"}}),
+            id="gcs_image_without_extension",
+        ),
+    ],
+)
+@pytest.mark.respx(assert_all_called=False)
+def test_a_claude_line_after_a_refused_line_stops_the_check_without_fetching_its_media(
+    config: VertexAIFilesConfig,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    line_2: Mapping[str, object],
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    media: Final = respx_mock.route(host="claude-media.example").mock(
+        return_value=httpx.Response(200, content=b"GIF89a", headers={"content-type": "image/gif"})
+    )
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, _refused_then(line_2))
+    assert not media.called
+    assert [problem.split(":")[0] for problem in exc_info.value.message.splitlines()] == [
+        "Batch input file line 1 could not be converted to a Vertex AI request",
+        "Batch input file line 2 and the lines after it were not checked, "
+        "because checking line 2 would fetch its media",
+    ]
+
+
+def _claude_responses_file_url_entry() -> dict[str, object]:
+    file: Final = {"type": "input_file", "file_url": "https://claude-media.example/doc.pdf"}
+    body: Final = {"model": "claude-sonnet-4-6", "max_output_tokens": 5, "input": [{"role": "user", "content": [file]}]}
+    return _responses_entry(body, custom_id="r2")
+
+
+def _claude_image_in_role_entry(role: str) -> dict[str, object]:
+    image: Final = {"type": "image_url", "image_url": {"url": _CLAUDE_MEDIA_URL}}
+    return _claude_chat_entry(
+        "r2",
+        "",
+        max_tokens=5,
+        messages=[
+            {"role": role, "content": [{"type": "text", "text": "context"}, image]},
+            {"role": "user", "content": "hi"},
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "line_2",
+    [
+        pytest.param(
+            _claude_content_entry({"type": "file", "file": {"file_id": "https://claude-media.example/doc.pdf"}}),
+            id="https_file_id",
+        ),
+        pytest.param(
+            _claude_content_entry({"type": "image", "source": {"type": "url", "url": _CLAUDE_MEDIA_URL}}),
+            id="native_image_url",
+        ),
+        pytest.param(_claude_responses_file_url_entry(), id="responses_file_url"),
+        pytest.param(_claude_image_in_role_entry("assistant"), id="assistant_image"),
+        pytest.param(_claude_image_in_role_entry("system"), id="system_image"),
+        pytest.param(_claude_image_in_role_entry("developer"), id="developer_image"),
+    ],
+)
+@pytest.mark.respx(assert_all_called=False)
+def test_a_claude_line_after_a_refused_line_that_downloads_nothing_is_checked(
+    config: VertexAIFilesConfig,
+    respx_mock: respx.MockRouter,
+    line_2: Mapping[str, object],
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    media: Final = respx_mock.route(host="claude-media.example").mock(return_value=httpx.Response(200))
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, _refused_then(line_2))
+    problems: Final = exc_info.value.message.splitlines()
+    assert not media.called
+    assert [problem.split(":")[0] for problem in problems] == [
+        "Batch input file line 1 could not be converted to a Vertex AI request",
+        "Batch input file line 3 could not be converted to a Vertex AI request",
+    ]
+    assert "custom_id is required on Claude lines" in problems[1]
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_claude_line_without_custom_id_after_a_refused_line_reports_that_before_any_download(
+    config: VertexAIFilesConfig,
+    respx_mock: respx.MockRouter,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    media: Final = respx_mock.route(host="claude-media.example").mock(return_value=httpx.Response(200))
+    image: Final = {"type": "image_url", "image_url": {"url": _CLAUDE_MEDIA_URL}}
+    line_2: Final = _claude_chat_entry(None, "", max_tokens=5, messages=[{"role": "user", "content": [image]}])
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, _refused_then(line_2))
+    problems: Final = exc_info.value.message.splitlines()
+    assert not media.called
+    assert [problem.split(":")[0] for problem in problems] == [
+        "Batch input file line 1 could not be converted to a Vertex AI request",
+        "Batch input file line 2 could not be converted to a Vertex AI request",
+    ]
+    assert "custom_id is required on Claude lines" in problems[1]
+
+
+def test_a_claude_line_with_a_non_string_role_after_a_refused_line_reports_the_role_type(
+    config: VertexAIFilesConfig,
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    line_2: Final = _claude_chat_entry("r2", "", max_tokens=5, messages=[{"role": ["user"], "content": "hi"}])
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, {"gcs_bucket_name": "my-bucket"}, _refused_then(line_2))
+    problems: Final = exc_info.value.message.splitlines()
+    assert [problem.split(" could not be converted")[0] for problem in problems] == [
+        "Batch input file line 1",
+        "Batch input file line 2",
+    ]
+    assert "Invalid type for 'messages[0].role': expected a string, got list" in problems[1]
+
+
 def test_a_400_lists_at_most_10_refused_keys_of_a_line_and_counts_the_rest(config: VertexAIFilesConfig) -> None:
     from litellm.llms.vertex_ai.common_utils import VertexAIError
 
@@ -3737,11 +3953,14 @@ def test_long_keys_bigquery_refuses_are_not_kept_in_memory_after_their_uploads_f
         return _schema_entry(_string_properties_schema(f"{index}" + "k" * 1_000_000))
 
     assert _upload_status(config, long_key_entry(0)) == 400
-    tracemalloc.start()
+    tracemalloc.start(25)
     try:
         statuses: Final = tuple(_upload_status(config, long_key_entry(index)) for index in range(1, 6))
         gc.collect()
-        retained: Final = tracemalloc.get_traced_memory()[0]
+        upload_allocations: Final = tracemalloc.take_snapshot().filter_traces(
+            (tracemalloc.Filter(True, __file__, all_frames=True),)
+        )
+        retained: Final = sum(trace.size for trace in upload_allocations.traces)
     finally:
         tracemalloc.stop()
 
@@ -4350,35 +4569,54 @@ def test_a_json_schema_nested_past_the_recursion_cap_answers_400_for_its_nesting
     assert exc_info.value.status_code == 400
 
 
-def _many_fields_union(seed: int, field_count: int, null_branches: int) -> dict[str, object]:
-    fields: Final = {f"field_{seed}_{index}": {"type": "string"} for index in range(field_count)}
+def _object_or_null_union(fields: Mapping[str, object], null_branches: int) -> dict[str, object]:
     return {
         "type": "object",
         "properties": {
-            "value": {"anyOf": [{"type": "object", "properties": fields}, *[{"type": "null"}] * null_branches]}
+            "value": {"anyOf": [{"type": "object", "properties": dict(fields)}, *[{"type": "null"}] * null_branches]}
         },
     }
 
 
+def _union_of_long_fields(field_count: int, seed: int) -> dict[str, object]:
+    fields: Final = {
+        f"field_{seed}_{index}": {"type": "string", "description": "x" * 4000} for index in range(field_count)
+    }
+    return _object_or_null_union(fields, null_branches=1)
+
+
+def _union_that_grows_past_the_cached_size_once_aligned(seed: int) -> dict[str, object]:
+    fields: Final = {
+        f"field_{seed}_{index}".ljust(150, "_"): {"type": "string", "description": "x" * 6290} for index in range(10)
+    }
+    return _object_or_null_union(fields, null_branches=5)
+
+
 @pytest.mark.parametrize(
-    ("field_count", "null_branches"),
-    [(8000, 1), (200, 100)],
-    ids=["large_schema", "small_schema_that_grows_large_once_aligned"],
+    "union",
+    [
+        functools.partial(_union_of_long_fields, 17),
+        functools.partial(_union_of_long_fields, 36),
+        _union_that_grows_past_the_cached_size_once_aligned,
+    ],
+    ids=[
+        "schema_just_over_the_cached_size",
+        "schema_over_twice_the_cached_size",
+        "schema_that_grows_past_the_cached_size_once_aligned",
+    ],
 )
 def test_aligned_json_schemas_a_worker_keeps_between_uploads_stay_small(
-    config: VertexAIFilesConfig, field_count: int, null_branches: int
+    config: VertexAIFilesConfig, union: Callable[[int], dict[str, object]]
 ) -> None:
     import gc
     import tracemalloc
 
-    _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(-1, field_count, null_branches))
+    _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, union(-1))
     gc.collect()
-    # 4 frames reach from json.dumps's encoder back to the vertex files code that called it, and each
-    # extra frame makes every allocation of these 8000-field schemas slower to trace
-    tracemalloc.start(4)
+    tracemalloc.start(16)
     try:
         for seed in range(8):
-            _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _many_fields_union(seed, field_count, null_branches))
+            _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, union(seed))
         gc.collect()
         snapshot: Final = tracemalloc.take_snapshot()
     finally:
@@ -4386,6 +4624,38 @@ def test_aligned_json_schemas_a_worker_keeps_between_uploads_stay_small(
 
     vertex_files_code: Final = tracemalloc.Filter(True, "*/litellm/llms/vertex_ai/files/*", all_frames=True)
     assert sum(trace.size for trace in snapshot.filter_traces((vertex_files_code,)).traces) < 1024 * 1024
+
+
+def _object_defaulting_to_new_keys(seed: int) -> dict[str, object]:
+    return {"type": "object", "default": {f"key_{seed}_{index}": 0 for index in range(1100)}}
+
+
+def _union_of_new_keys(seed: int) -> dict[str, object]:
+    return _object_or_null_union({f"key_{seed}_{index}": {"type": "integer"} for index in range(300)}, null_branches=1)
+
+
+def test_uploads_with_new_keys_stop_adding_to_what_a_worker_keeps(config: VertexAIFilesConfig) -> None:
+    import gc
+    import tracemalloc
+
+    tracemalloc.start(16)
+    try:
+        for seed in range(8):
+            _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _object_defaulting_to_new_keys(seed))
+        _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _union_of_new_keys(8))
+        gc.collect()
+        before: Final = tracemalloc.take_snapshot()
+        _uploaded_json_schema(config, _GEMINI_DEPLOYMENT, _union_of_new_keys(9))
+        gc.collect()
+        after: Final = tracemalloc.take_snapshot()
+    finally:
+        tracemalloc.stop()
+
+    vertex_files_code: Final = (tracemalloc.Filter(True, "*/litellm/llms/vertex_ai/files/*", all_frames=True),)
+    growth: Final = after.filter_traces(vertex_files_code).compare_to(
+        before.filter_traces(vertex_files_code), "filename"
+    )
+    assert sum(stat.count_diff for stat in growth) < 100
 
 
 @pytest.mark.parametrize("allowed", [("logprobs",), ("top_logprobs",), ("logprobs", "top_logprobs")])

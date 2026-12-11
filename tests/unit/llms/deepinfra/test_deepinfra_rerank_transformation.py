@@ -290,9 +290,7 @@ class TestDeepinfraRerankTransform:
     def test_get_supported_cohere_rerank_params(self):
         """Test getting supported parameters for DeepInfra rerank."""
         supported_params = self.config.get_supported_cohere_rerank_params(self.model)
-        assert "query" in supported_params
-        assert "documents" in supported_params
-        assert len(supported_params) == 2
+        assert supported_params == ["query", "documents", "top_n"]
 
     def test_query_replication_for_deepinfra_requirement(self):
         """Test that queries are replicated to match documents length as required by DeepInfra."""

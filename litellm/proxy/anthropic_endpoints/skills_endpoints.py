@@ -5,7 +5,7 @@ Anthropic Skills API endpoints - /v1/skills
 from types import MappingProxyType
 from typing import Annotated, Final
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
@@ -259,7 +259,7 @@ async def list_skills(
 
     # Read request body
     body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Use query params if not in body
     if "limit" not in data and limit is not None:
@@ -361,7 +361,7 @@ async def get_skill(
 
     # Read request body
     body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Set skill_id from path parameter
     data["skill_id"] = skill_id
@@ -460,7 +460,7 @@ async def delete_skill(
 
     # Read request body
     body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Set skill_id from path parameter
     data["skill_id"] = skill_id

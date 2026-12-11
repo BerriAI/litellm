@@ -78,6 +78,8 @@ from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageToolCall,
+    ChatCompletionTokenLogprob,
+    ChoiceLogprobs,
     Choices,
     Delta,
     GenericGuardrailAPIInputs,
@@ -603,6 +605,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     guardrailed_tool_calls=guardrailed_tool_calls[len(tool_calls_to_check) :],
                     task_mappings=tuple(mapping for mapping, _ in server_tool_call_tasks),
                 )
+
+            for choice in response.choices:
+                if getattr(choice, "logprobs", None) is not None:
+                    choice.logprobs = _without_alternative_tokens(choice.logprobs)
 
         verbose_proxy_logger.debug("OpenAI Chat Completions: Processed output response: %s", response)
 
@@ -1154,6 +1160,12 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
             choice = cast(Choices, response.choices[choice_idx])
 
+            if (
+                getattr(choice, "logprobs", None) is not None
+                and _mapped_text(choice, content_idx_optional) != guardrail_response
+            ):
+                choice.logprobs = None
+
             if content_idx_optional == _REFUSAL_CONTENT_POSITION:
                 _write_choice_refusal(choice, guardrail_response)
                 continue
@@ -1383,8 +1395,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         # Iterate through all responses and update content, matching each chunk's
         # choice by its index field: on n>1 streams a chunk usually carries one
         # choice at list position 0 whose index names the logical choice.
+        rewritten_choice_indices: Final = frozenset(choice_idx for choice_idx, _ in guardrail_map)
         for response in responses:
             for choice in response.choices:
+                if choice.index in rewritten_choice_indices and getattr(choice, "logprobs", None) is not None:
+                    choice.logprobs = None
                 if isinstance(choice, litellm.StreamingChoices):
                     content = choice.delta.content
                 elif isinstance(choice, litellm.Choices):
@@ -1545,6 +1560,35 @@ def _choice_has_content_to_scan(choice: Choices | StreamingChoices) -> bool:
         or (isinstance(body.tool_calls, list) and len(body.tool_calls) > 0)
         or bool(anthropic_server_tool_call_params(body))
     )
+
+
+def _mapped_text(choice: Choices, content_idx: int | None) -> object:
+    if content_idx == _REFUSAL_CONTENT_POSITION:
+        return choice_refusal(choice)
+    content: Final = choice.message.content
+    if isinstance(content, list) and content_idx is not None:
+        item: Final[object] = content[content_idx]
+        return stream_item_field(item, "text")
+    return content
+
+
+def _without_alternative_tokens(logprobs: object) -> ChoiceLogprobs | None:
+    if not isinstance(logprobs, ChoiceLogprobs) or (logprobs.content is None and logprobs.refusal is None):
+        return None
+    return ChoiceLogprobs.model_validate(
+        {
+            "content": _selected_tokens_only(logprobs.content),
+            "refusal": _selected_tokens_only(logprobs.refusal),
+        }
+    )
+
+
+def _selected_tokens_only(
+    tokens: Sequence[ChatCompletionTokenLogprob] | None,
+) -> tuple[ChatCompletionTokenLogprob, ...] | None:
+    if tokens is None:
+        return None
+    return tuple(token.model_copy(update={"top_logprobs": []}) for token in tokens)
 
 
 def _write_choice_refusal(choice: Choices | StreamingChoices, refusal: str) -> None:

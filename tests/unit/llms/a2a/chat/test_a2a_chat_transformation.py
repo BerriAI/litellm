@@ -1,6 +1,7 @@
 """Tests for litellm/llms/a2a/chat/transformation.py response transform."""
 
 import uuid
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -10,6 +11,7 @@ from pydantic import ValidationError
 from litellm.llms.a2a.chat.streaming_iterator import A2AModelResponseIterator
 from litellm.llms.a2a.chat.transformation import A2AConfig
 from litellm.llms.a2a.common_utils import A2AError
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
 
@@ -226,3 +228,39 @@ def test_transform_response_reports_an_undecodable_body_as_an_agent_error():
 
     assert exc_info.value.status_code == 502
     assert exc_info.value.message.startswith("Failed to parse A2A response: ")
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_estimated_usage_leaves_out_the_audio_a2a_never_sends():
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            A2AConfig()
+            .transform_response(
+                model="a2a/test-agent",
+                raw_response=_raw_response("hello from the agent"),
+                model_response=ModelResponse(),
+                logging_obj=MagicMock(),
+                request_data={},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)

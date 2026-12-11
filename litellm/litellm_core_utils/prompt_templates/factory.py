@@ -11,9 +11,19 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import Annotated, Final, NamedTuple, Protocol, TypeAlias, TypedDict, TypeVar, cast, overload
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Final,
+    NamedTuple,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    TypeVar,
+    cast,
+    overload,
+)
 
-from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, ValidationError, model_validator
 from pydantic_core import ErrorDetails, PydanticCustomError
 
@@ -91,6 +101,9 @@ from .common_utils import (
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
+
+if TYPE_CHECKING:
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 
 def default_pt(messages):
@@ -474,7 +487,7 @@ def phind_codellama_pt(messages):
 
 
 def _render_chat_template(
-    env: ImmutableSandboxedEnvironment,
+    env: "ImmutableSandboxedEnvironment",
     chat_template: str,
     bos_token: str,
     eos_token: str,
@@ -665,6 +678,8 @@ def _fetch_and_extract_template(
 
 async def ahf_chat_template(model: str, messages: Sequence[Mapping[str, object]], chat_template: str | None = None):
     """HuggingFace chat template (async version)"""
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         aget_chat_template_file,
         aget_tokenizer_config,
@@ -692,6 +707,8 @@ async def ahf_chat_template(model: str, messages: Sequence[Mapping[str, object]]
 
 def hf_chat_template(model: str, messages: Sequence[Mapping[str, object]], chat_template: str | None = None):
     """HuggingFace chat template (sync version)"""
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         get_chat_template_file,
         get_tokenizer_config,
@@ -7067,6 +7084,16 @@ def _render_custom_prompt_template(template: Mapping[str, object], messages: Seq
     )
 
 
+def _custom_prompt_part_text(part: object) -> str:
+    match part:
+        case str() as text:
+            return text
+        case {"text": str() as text}:
+            return text
+        case _:
+            return ""
+
+
 def custom_prompt(
     role_dict: Mapping[str, Mapping[str, str]],
     messages: list,
@@ -7092,14 +7119,13 @@ def custom_prompt(
         post_message_str = (
             role_dict[role]["post_message"] if role in role_dict and "post_message" in role_dict[role] else ""
         )
-        if isinstance(message["content"], str):
-            prompt += pre_message_str + message["content"] + post_message_str
-        elif isinstance(message["content"], list):
-            text_str = ""
-            for content in message["content"]:
-                if content.get("text", None) is not None and isinstance(content["text"], str):
-                    text_str += content["text"]
-            prompt += pre_message_str + text_str + post_message_str
+        match message.get("content"):
+            case str() as text:
+                prompt += pre_message_str + text + post_message_str
+            case list() as parts:
+                prompt += pre_message_str + "".join(map(_custom_prompt_part_text, parts)) + post_message_str
+            case _:
+                pass
 
         if role == "assistant":
             prompt += eos_token

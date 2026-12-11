@@ -7,9 +7,10 @@ import httpx
 from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, TypeAdapter
 
+import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
-from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
 from litellm.litellm_core_utils.model_cost_table import FailedLookup
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -72,6 +73,23 @@ class OllamaResponseIdNormalizer:
 class OllamaError(BaseLLMException):
     def __init__(self, status_code: int, message: str, headers: dict | httpx.Headers):
         super().__init__(status_code=status_code, message=message, headers=headers)
+
+
+def _carries_input_audio(message: object) -> bool:
+    fields: Final = as_str_mapping(message.model_dump() if isinstance(message, BaseModel) else message) or {}
+    parts: Final = as_object_list(fields.get("content")) or ()
+    return any((as_str_mapping(part) or {}).get("type") == "input_audio" for part in parts)
+
+
+def reject_input_audio(route: str, messages: Iterable[object], litellm_params: Mapping[str, object]) -> None:
+    if litellm.drop_params is True or litellm_params.get("drop_params") is True:
+        return
+    if any(map(_carries_input_audio, messages)):
+        raise OllamaError(
+            status_code=400,
+            message=f"{route} sends text and images only; remove input_audio from the message, or set drop_params: true to drop it",
+            headers={},
+        )
 
 
 _JPEG_AND_PNG_SIGNATURES: Final = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")

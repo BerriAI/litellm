@@ -57,10 +57,24 @@ from litellm.litellm_core_utils.core_helpers import (
     keyword_arguments,
     require_attributes,
 )
-from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
-from litellm.litellm_core_utils.harness_context import OPENCODE_MARKERS as _OPENCODE_REMINDER_MARKERS
-from litellm.litellm_core_utils.harness_context import SYSTEM_REMINDER_MARKERS as _DEFAULT_REMINDER_MARKERS
-from litellm.litellm_core_utils.harness_context import strip_marked_blocks as _strip_reminder_blocks
+from litellm.litellm_core_utils.harness_context import (
+    SYSTEM_REMINDER_MARKERS as _DEFAULT_REMINDER_MARKERS,
+)
+from litellm.litellm_core_utils.harness_context import (
+    human_text as _human_text,
+)
+from litellm.litellm_core_utils.harness_context import (
+    iter_human_asks_newest_first as _iter_human_asks_newest_first,
+)
+from litellm.litellm_core_utils.harness_context import (
+    message_text as _message_text,
+)
+from litellm.litellm_core_utils.harness_context import (
+    reminder_markers_for_request,
+)
+from litellm.litellm_core_utils.harness_context import (
+    strip_marked_blocks as _strip_reminder_blocks,
+)
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import forwarded_internal_call_metadata
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -527,8 +541,6 @@ def _log_rejected_classifier_verdict(
     verbose_router_logger.warning("ComplexityRouter: classifier verdict rejected (%s); %s", problems, reply)
 
 
-_OPENCODE_USER_AGENT_PREFIX: Final = "opencode/"
-
 _TRUNCATION_MARKER: Final = "..."
 _TRUNCATION_HEAD_FRACTION: Final = 0.3
 _MIN_QUOTED_TURN_CHARS: Final = 120
@@ -536,24 +548,6 @@ _MIN_QUOTED_TURN_CHARS: Final = 120
 _CLASSIFIER_CIRCUIT_OPEN_SIGNAL: Final = "classifier-circuit-open"
 
 _CJK_CHARACTER: Final = re.compile("[぀-ヿㇰ-ㇿ㐀-䶿一-鿿豈-﫿ｦ-ﾝ\U00020000-\U0003ffff]")
-
-
-def _is_opencode_user_agent(user_agent: str) -> bool:
-    return user_agent.lower().startswith(_OPENCODE_USER_AGENT_PREFIX)
-
-
-def _message_text(content: object) -> str:
-    """Flatten message content to plain text, joining multi-part text blocks.
-
-    Keeping only `type == "text"` parts is what drops tool-result turns with no tool-specific
-    handling: Messages-surface tool output rides a user turn as non-text `tool_result` blocks, so
-    the turn flattens to empty and callers skip it, and chat-completions puts it on a `tool` role
-    they never read.
-    """
-    if isinstance(content, list):
-        parts = tuple(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
-        return " ".join(parts).strip()
-    return content if isinstance(content, str) else ""
 
 
 def _conversation_text_lengths(content: object) -> Iterator[int]:
@@ -594,18 +588,6 @@ def _inline_image_part(part: Mapping[str, object]) -> ChatCompletionImageObject 
     return converted if url.startswith("data:") else None
 
 
-def _human_text(content: object, marker_pairs: tuple[tuple[str, str], ...] = _DEFAULT_REMINDER_MARKERS) -> str:
-    """Message content as the text a human wrote, with complete reminder blocks removed.
-
-    Harnesses inject reminders as ordinary text alongside the live ask, so the block is stripped and
-    the surrounding ask survives; rejecting the whole turn would throw the ask away. Everything
-    downstream reads only this, never the raw text: a quoted block is byte-identical to an injected
-    one, and this same string drives escalation keywords and keyword_tier_rules, which choose the
-    model and therefore the spend. An unclosed tag is not a block and is left intact.
-    """
-    return _strip_reminder_blocks(_message_text(content), marker_pairs)
-
-
 def _encrypted_classifier_task(
     request_kwargs: Mapping[str, object] | None,
     marker_pairs: tuple[tuple[str, str], ...],
@@ -640,18 +622,6 @@ def _encrypted_classifier_task(
         **current,
         "content": [part for part in parts if part.get("type") in ("input_text", "encrypted_content")],
     }
-
-
-def _iter_human_asks_newest_first(
-    messages: Sequence[Mapping[str, object]],
-    marker_pairs: tuple[tuple[str, str], ...] = _DEFAULT_REMINDER_MARKERS,
-) -> Iterator[str]:
-    """Yield user-turn texts that carry a real human ask, newest first, with harness noise removed."""
-    return (
-        text
-        for msg in reversed(messages)
-        if msg.get("role") == "user" and (text := _human_text(msg.get("content"), marker_pairs))
-    )
 
 
 def _conversation_is_continuing(messages: Sequence[Mapping[str, object]] | None) -> bool:
@@ -4394,11 +4364,7 @@ class ComplexityRouter(CustomLogger):
     def _reminder_markers_for_request(self, request_kwargs: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
         if self.config.reminder_markers is not None:
             return self._reminder_markers
-        if self._is_codex_request(request_kwargs):
-            return _CODEX_REMINDER_MARKERS
-        if self._request_user_agent_matches(request_kwargs, _is_opencode_user_agent):
-            return _OPENCODE_REMINDER_MARKERS
-        return _DEFAULT_REMINDER_MARKERS
+        return reminder_markers_for_request(request_kwargs)
 
     @staticmethod
     def _is_codex_request(request_kwargs: Mapping[str, object]) -> bool:
