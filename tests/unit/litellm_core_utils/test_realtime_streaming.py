@@ -11,12 +11,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import TypeAdapter
+from starlette.websockets import WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
 from litellm.constants import (
     BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY,
     REALTIME_LAZY_SETUP_DEADLINE_SECONDS,
@@ -8687,3 +8689,224 @@ async def test_gemini_live_session_closing_mid_cancelled_turn_still_bills_its_to
         ("cancelled", 0),
         ("cancelled", 30),
     ], billed_responses
+
+
+def _text_delta(response_id: str) -> str:
+    return json.dumps({"type": "response.output_text.delta", "response_id": response_id, "delta": "The"})
+
+
+def _finished_response(response_id: str, status: str, input_tokens: int, output_tokens: int) -> str:
+    usage: Final = {
+        "total_tokens": input_tokens + output_tokens,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "input_token_details": {"text_tokens": input_tokens, "audio_tokens": 0, "cached_tokens": 0},
+        "output_token_details": {"text_tokens": output_tokens, "audio_tokens": 0},
+    }
+    return json.dumps({"type": "response.done", "response": {"id": response_id, "status": status, "usage": usage}})
+
+
+class _OpenAIRealtimeBackend:
+    def __init__(self, frames: Sequence[str], answers_to_cancel: Mapping[str, Sequence[str]]) -> None:
+        self._frames: Final[asyncio.Queue[str]] = asyncio.Queue()
+        self._answers_to_cancel: Final = answers_to_cancel
+        self.cancelled: tuple[str, ...] = ()
+        for frame in frames:
+            self._frames.put_nowait(frame)
+
+    async def recv(self, decode: bool | None = None) -> str:
+        return await self._frames.get()
+
+    async def send(self, message: str) -> None:
+        event: Final = json.loads(message)
+        if event["type"] != "response.cancel":
+            return
+        self.cancelled = (*self.cancelled, event["response_id"])
+        asyncio.get_running_loop().call_later(0.05, self._answer_cancel, event["response_id"])
+
+    def _answer_cancel(self, response_id: str) -> None:
+        for frame in self._answers_to_cancel.get(response_id, ()):
+            self._frames.put_nowait(frame)
+
+
+class _ClientHangingUp:
+    def __init__(self, after_event_type: str, after_count: int, relay_notices_first: bool) -> None:
+        self.headers: Final = {}
+        self.scope: Final = {"headers": []}
+        self._after_event_type: Final = after_event_type
+        self._after_count: Final = after_count
+        self._relay_notices_first: Final = relay_notices_first
+        self._hung_up: Final = asyncio.Event()
+        self._client_loop_notices: Final = asyncio.Event()
+        self.received: tuple[str, ...] = ()
+
+    async def send_text(self, text: str) -> None:
+        if self._hung_up.is_set() and self._relay_notices_first:
+            self._client_loop_notices.set()
+            raise WebSocketDisconnect(code=1006)
+        self.received = (*self.received, json.loads(text)["type"])
+        if self.received.count(self._after_event_type) == self._after_count:
+            self._hung_up.set()
+            if not self._relay_notices_first:
+                self._client_loop_notices.set()
+
+    async def receive_text(self) -> str:
+        await self._client_loop_notices.wait()
+        raise WebSocketDisconnect(code=1000)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _HungUpSession:
+    relay: _RelaySession
+    limiter: _ScriptedTurnLimiter
+
+    def billed_usage(self) -> Usage:
+        (logged_session,) = self.relay.logging.logged_sessions
+        return RealtimeAPITokenUsageProcessor.collect_and_combine_usage_from_realtime_stream_results(
+            list(logged_session)
+        )
+
+
+def _hung_up_session(
+    backend: _OpenAIRealtimeBackend,
+    client: _ClientHangingUp,
+    *,
+    listens_only: bool = False,
+    open_response_usage_wait_seconds: float = 5.0,
+    usage_meter: XAIRealtimeUsageMeter | None = None,
+) -> _HungUpSession:
+    logging: Final = _RecordingLogging()
+    worker: Final = _InlineLoggingWorker()
+    limiter: Final = _ScriptedTurnLimiter()
+    streaming: Final = RealTimeStreaming(
+        client,
+        backend,
+        logging,
+        model="gpt-realtime",
+        logging_worker=worker,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        turn_limiters=lambda: (limiter,),
+        listens_only=listens_only,
+        open_response_usage_wait_seconds=open_response_usage_wait_seconds,
+        event_normalizer=None if usage_meter is None else XAIRealtimeNormalizer(),
+        usage_meter=usage_meter,
+    )
+    return _HungUpSession(relay=_RelaySession(streaming=streaming, logging=logging, worker=worker), limiter=limiter)
+
+
+_STREAMING_RESPONSE: Final = (_response_created("resp_1"), *(_text_delta("resp_1") for _ in range(3)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relay_notices_first", [False, True], ids=["client_loop_notices", "relay_send_fails"])
+async def test_a_client_hanging_up_mid_response_is_billed_for_the_cancelled_response(relay_notices_first: bool):
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE, {"resp_1": (_finished_response("resp_1", "cancelled", 133, 49),)}
+    )
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=relay_notices_first)
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ("resp_1",)
+    usage: Final = session.billed_usage()
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (133, 49, 182)
+    assert [charge[1] for charge in session.limiter.charges] == [182]
+
+
+@pytest.mark.asyncio
+async def test_a_response_started_while_the_hung_up_session_drains_is_cancelled_and_billed_too():
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE,
+        {
+            "resp_1": (_response_created("resp_2"), _finished_response("resp_1", "cancelled", 133, 49)),
+            "resp_2": (_finished_response("resp_2", "cancelled", 140, 0),),
+        },
+    )
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False)
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ("resp_1", "resp_2")
+    assert session.billed_usage().total_tokens == 182 + 140
+
+
+@pytest.mark.asyncio
+async def test_a_client_hanging_up_between_responses_ends_the_session_without_a_cancel():
+    backend: Final = _OpenAIRealtimeBackend(
+        (_response_created("resp_1"), _text_delta("resp_1"), _finished_response("resp_1", "completed", 133, 583)), {}
+    )
+    session: Final = _hung_up_session(backend, _ClientHangingUp("response.done", 1, relay_notices_first=False))
+
+    await session.relay.run()
+
+    assert backend.cancelled == ()
+    assert session.billed_usage().total_tokens == 716
+
+
+@pytest.mark.asyncio
+async def test_a_hung_up_session_is_logged_once_the_usage_wait_passes_when_the_backend_never_answers_the_cancel():
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {})
+    session: Final = _hung_up_session(
+        backend,
+        _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False),
+        open_response_usage_wait_seconds=0.1,
+    )
+
+    ended, _ = await asyncio.wait((asyncio.ensure_future(session.relay.run()),), timeout=3)
+
+    assert ended, "the hung-up session waited on the cancelled response forever"
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_a_listener_hanging_up_never_cancels_the_response_of_the_call_it_listens_to():
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE, {"resp_1": (_finished_response("resp_1", "cancelled", 133, 49),)}
+    )
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False), listens_only=True
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ()
+    assert len(session.relay.logging.logged_sessions) == 1
+
+
+def _audio_delta(response_id: str, seconds: float) -> str:
+    pcm16_24khz: Final = base64.b64encode(b"x" * int(seconds * 48000)).decode()
+    return json.dumps({"type": "response.output_audio.delta", "response_id": response_id, "delta": pcm16_24khz})
+
+
+@pytest.mark.asyncio
+async def test_an_xai_session_hung_up_mid_response_meters_the_audio_the_cancelled_response_still_sent():
+    backend: Final = _OpenAIRealtimeBackend(
+        (_response_created("resp_1"), _audio_delta("resp_1", 0.5), _audio_delta("resp_1", 0.5)),
+        {
+            "resp_1": (
+                json.dumps({"type": "ping"}),
+                "not json",
+                _audio_delta("resp_1", 0.5),
+                _finished_response("resp_1", "cancelled", 0, 0),
+            )
+        },
+    )
+    session: Final = _hung_up_session(
+        backend,
+        _ClientHangingUp("response.output_audio.delta", 2, relay_notices_first=False),
+        usage_meter=XAIRealtimeUsageMeter(),
+    )
+
+    await session.relay.run()
+
+    metered: Final = session.relay.logging.model_call_details[REALTIME_METERED_USAGE_KEY]
+    assert isinstance(metered, RealtimeMeteredUsage)
+    assert metered.audio_seconds_received == 1.5
