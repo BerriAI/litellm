@@ -109,5 +109,6 @@ async fn resolve_endpoint(
     url: &DatabaseUrl,
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
+    url.check_identity()?;
     endpoint::endpoint(url, overlay, settle(url).await)
 }

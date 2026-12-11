@@ -101,7 +101,7 @@ impl fmt::Display for ConnectOptions {
 /// `url` with libpq's TLS keys written the way Prisma reads them, the CA left where the url names it, since
 /// the TLS lines are read from Prisma's keys.
 fn prisma_spelling(url: &DatabaseUrl) -> DatabaseUrl {
-    let unpinned = quaint::connect_options(url);
+    let unpinned = quaint::rewrite(url);
     let sslcert = unpinned.root_cert.as_ref().map(|root| root.path.clone());
     unpinned.pin(sslcert).read_as(url.setting)
 }
@@ -144,7 +144,7 @@ impl Plan {
         if authority.username == POOL_USER {
             return Err(PgBouncerRefusal::PoolUser);
         }
-        if url.query.last(Key::Sslidentity).is_some() {
+        if url.query.last(Key::Sslidentity).is_some() || url.query.libpq_identity() {
             return Err(PgBouncerRefusal::ClientIdentity);
         }
         let tls = ConnectOptions::try_from(&prisma_spelling(url))?;
@@ -481,12 +481,12 @@ mod tests {
         "/x?application_name=my%20app&x=a%2Bb&y=%C3%A9&w=a%2Fb&v=a%20b&pgbouncer=true"
     )]
     #[case::the_hop_to_postgres_stays_with_pgbouncer(
-        "?host=/run/pg&sslmode=require&sslcert=/ca.pem&sslrootcert=/ca.pem&sslkey=/k&options=-c%20a%3D1&pgbouncer=true&pool_timeout=5",
+        "?host=/run/pg&sslmode=require&sslcert=/ca.pem&sslrootcert=/ca.pem&gssencmode=disable&options=-c%20a%3D1&pgbouncer=true&pool_timeout=5",
         "/x?pool_timeout=5&pgbouncer=true"
     )]
     #[case::session_and_unknown_keys_stay(
-        "?application_name=a&connect_timeout=3&sslcrl=/crl.pem",
-        "/x?application_name=a&connect_timeout=3&sslcrl=%2Fcrl.pem&pgbouncer=true"
+        "?application_name=a&connect_timeout=3&made_up=/x.pem",
+        "/x?application_name=a&connect_timeout=3&made_up=%2Fx.pem&pgbouncer=true"
     )]
     #[case::the_fragment_is_dropped("?a=1#frag", "/x?a=1&pgbouncer=true")]
     fn the_pooled_url_keeps_the_pool_settings(#[case] query: &str, #[case] tail: &str) {
@@ -534,6 +534,10 @@ mod tests {
     #[case::no_database("postgresql://u@db/", "must carry a host")]
     #[case::the_pool_user("postgresql://litellm_pgbouncer@db/x", "cannot be named")]
     #[case::a_client_identity("postgresql://u@db/x?sslidentity=", "client certificates")]
+    #[case::a_libpq_client_certificate(
+        "postgresql://u@db/x?sslcert=/client.pem&sslkey=/client.key",
+        "client certificates"
+    )]
     #[case::an_unknown_mode("postgresql://u@db/x?sslmode=bogus", "unsupported sslmode")]
     #[case::verification_without_a_ca(
         "postgresql://u@db/x?sslmode=verify-full",
