@@ -5009,7 +5009,7 @@ async def test_shadow_snapshot_stays_private_and_is_invalidated_before_logging_g
 
 
 async def _log_through_a_logging_only_guardrail_with_message_logging_off(
-    monkeypatch: pytest.MonkeyPatch, overrides_logging_hook: bool, stream: bool = False
+    monkeypatch: pytest.MonkeyPatch, overrides_logging_hook: bool, stream: bool = False, call_type: str = "acompletion"
 ) -> tuple[list[tuple[str, str]], Mapping[str, object]]:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.types.guardrails import GuardrailEventHooks
@@ -5055,7 +5055,7 @@ async def _log_through_a_logging_only_guardrail_with_message_logging_off(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": "raw prompt"}],
         stream=stream,
-        call_type="acompletion",
+        call_type=call_type,
         start_time=datetime.datetime.now(),
         litellm_call_id="logging-only-redacted",
         function_id="logging-only-redacted",
@@ -5088,6 +5088,19 @@ async def test_a_logging_only_guardrail_scans_the_raw_call_and_logs_only_its_red
     ] * 2
     assert "raw prompt" not in json.dumps(logged, default=str)
     assert "raw reply" not in json.dumps(logged, default=str)
+
+
+@pytest.mark.asyncio
+async def test_a_raw_logging_only_scan_of_a_call_type_without_a_translation_leaves_the_logs_as_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen, logged = await _log_through_a_logging_only_guardrail_with_message_logging_off(
+        monkeypatch, False, call_type="amoderation"
+    )
+
+    assert seen == []
+    assert logged["standard_logging_object"]["guardrail_information"] is None
+    assert "raw prompt" not in json.dumps(logged, default=str)
 
 
 @pytest.mark.asyncio
