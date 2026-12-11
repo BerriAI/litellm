@@ -159,6 +159,7 @@ from ..common_utils import (
     STOP_REASON_FIELDS,
     AnthropicError,
     AnthropicModelInfo,
+    SamplingPairRefused,
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
@@ -2330,6 +2331,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         requested_params: Final = cast(  # cast-ok: request_params is the untyped dict of the shared signature
             Mapping[str, object], request_params
         )
+        sampling_pair: Final = self.sampling_pair_decision(
+            model, requested_params, drop_params, self._resolved_provider
+        )
+        if isinstance(sampling_pair, SamplingPairRefused):
+            raise litellm.utils.UnsupportedParamsError(message=sampling_pair.message, status_code=400)
 
         for param, value in request_params.items():
             if param == "max_tokens" or param == "max_completion_tokens":
@@ -2360,6 +2366,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if _value is not None:
                     optional_params["stop_sequences"] = _value
             elif param == "temperature" or param == "top_p":
+                if param == sampling_pair:
+                    continue
                 AnthropicConfig._apply_sampling_param(
                     optional_params=optional_params,
                     model=model,
@@ -3018,9 +3026,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 custom_llm_provider=self._resolved_provider,
             )
         )
+        params_so_far: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
+            Mapping[str, object], optional_params
+        )
         for k, v in config.items():
-            if (
-                k not in optional_params
+            if k not in optional_params and not AnthropicModelInfo.default_completes_refused_sampling_pair(
+                model, self._resolved_provider, k, params_so_far
             ):  # completion(top_k=3) > anthropic_config(top_k=3) <- allows for dynamic variables to be passed in
                 optional_params[k] = v
 

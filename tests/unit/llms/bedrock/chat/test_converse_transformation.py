@@ -9651,18 +9651,22 @@ def test_converse_sampling_params_raise_without_drop_params(monkeypatch):
         )
 
 
-def test_converse_sampling_params_forwarded_on_models_that_accept_them():
+@pytest.mark.parametrize(
+    ("sampling", "sent"), [({"temperature": 0.5}, {"temperature": 0.5}), ({"top_p": 0.9}, {"topP": 0.9})]
+)
+def test_converse_sampling_params_forwarded_on_models_that_accept_them(
+    sampling: dict[str, float], sent: dict[str, float]
+) -> None:
     config = AmazonConverseConfig()
 
     result = config.map_openai_params(
-        non_default_params={"temperature": 0.5, "top_p": 0.9},
+        non_default_params=dict(sampling),
         optional_params={},
         model="us.anthropic.claude-sonnet-4-6",
-        drop_params=True,
+        drop_params=False,
     )
 
-    assert result["temperature"] == 0.5
-    assert result["topP"] == 0.9
+    assert {name: result.get(name) for name in sent} == sent
 
 
 def test_converse_top_k_dropped_for_models_that_removed_it():
@@ -11130,6 +11134,56 @@ def test_map_openai_params_retains_sampling_params_for_supported_models():
     )
     assert result.get("temperature") == 0.7
     assert result.get("topP") == 0.8
+
+
+@pytest.mark.parametrize(
+    "model", ["bedrock/converse/us.anthropic.claude-pair-9-v1:0", "us.anthropic.claude-pair-9-v1:0"]
+)
+def test_drop_params_sends_only_temperature_to_claude_that_rejects_temperature_with_top_p(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "anthropic.claude-pair-9-v1:0", {"supports_temperature_with_top_p": False})
+
+    result: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"temperature": 0.1, "top_p": 1, "max_tokens": 50},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+
+    assert (result.get("temperature"), result.get("topP"), result.get("maxTokens")) == (0.1, None, 50)
+
+
+def test_drop_params_keeps_top_p_when_thinking_is_on_for_claude_that_rejects_the_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "anthropic.claude-pair-9-v1:0", {"supports_temperature_with_top_p": False})
+
+    result: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"temperature": 0.1, "top_p": 1, "max_tokens": 4096, "reasoning_effort": "low"},
+        optional_params={},
+        model="us.anthropic.claude-pair-9-v1:0",
+        drop_params=True,
+    )
+
+    assert (result.get("temperature"), result.get("topP")) == (None, 1)
+
+
+def test_temperature_with_top_p_raises_without_drop_params_on_claude_that_rejects_the_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(litellm.model_cost, "anthropic.claude-pair-9-v1:0", {"supports_temperature_with_top_p": False})
+
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="temperature and top_p") as refused:
+        AmazonConverseConfig().map_openai_params(
+            non_default_params={"temperature": 0.1, "top_p": 1},
+            optional_params={},
+            model="us.anthropic.claude-pair-9-v1:0",
+            drop_params=False,
+        )
+
+    assert "claude-pair-9" not in refused.value.message
 
 
 def test_supports_sampling_params_prefixed_and_anthropic_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

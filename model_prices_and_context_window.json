@@ -1201,6 +1201,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5e-06,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
         "supports_assistant_prefill": true,
@@ -1233,6 +1234,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5e-06,
         "source": "https://aws.amazon.com/about-aws/whats-new/2025/10/claude-4-5-haiku-anthropic-amazon-bedrock",
         "supports_assistant_prefill": true,
@@ -1429,6 +1431,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -1471,6 +1474,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -1511,6 +1515,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -1551,6 +1556,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.75e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -1591,6 +1597,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.75e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -1631,6 +1638,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.75e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -3377,6 +3385,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -3416,6 +3425,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -3455,6 +3465,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.65e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -3494,6 +3505,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.65e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -3533,6 +3545,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.65e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -3572,6 +3585,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.65e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -3656,6 +3670,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -3872,6 +3887,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5.5e-06,
         "source": "https://aws.amazon.com/about-aws/whats-new/2025/10/claude-4-5-haiku-anthropic-amazon-bedrock",
         "supports_assistant_prefill": true,
@@ -4005,6 +4021,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.65e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -4086,6 +4103,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5e-06,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
@@ -4111,6 +4129,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
             "search_context_size_low": 0.01,
@@ -4143,6 +4162,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
             "search_context_size_low": 0.01,
@@ -4440,6 +4460,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
             "search_context_size_low": 0.01,
@@ -4509,6 +4530,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
             "search_context_size_low": 0.01,
@@ -16815,6 +16837,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.8e-05,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
@@ -16987,6 +17010,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.8e-05,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
@@ -17534,6 +17558,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5e-06,
         "output_cost_per_token_batches": 2.5e-06,
         "supports_assistant_prefill": true,
@@ -17560,6 +17585,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5e-06,
         "output_cost_per_token_batches": 2.5e-06,
         "supports_assistant_prefill": true,
@@ -17590,6 +17616,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "output_cost_per_token_batches": 7.5e-06,
         "search_context_cost_per_query": {
@@ -17625,6 +17652,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "output_cost_per_token_batches": 7.5e-06,
         "search_context_cost_per_query": {
@@ -17757,6 +17785,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "output_cost_per_token_batches": 7.5e-06,
         "search_context_cost_per_query": {
@@ -17803,6 +17832,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
@@ -17837,6 +17867,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "output_cost_per_token_batches": 1.25e-05,
         "search_context_cost_per_query": {
@@ -17874,6 +17905,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "output_cost_per_token_batches": 1.25e-05,
         "search_context_cost_per_query": {
@@ -17912,6 +17944,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "output_cost_per_token_batches": 1.25e-05,
         "search_context_cost_per_query": {
@@ -17954,6 +17987,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "output_cost_per_token_batches": 1.25e-05,
         "search_context_cost_per_query": {
@@ -25128,6 +25162,7 @@
             "notes": "Input/output cost per token is dbu cost * $0.070. Number provided for reference, '*_dbu_cost_per_token' used in actual calculation."
         },
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5.00003e-06,
         "output_dbu_cost_per_token": 7.1429e-05,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -25200,6 +25235,7 @@
             "notes": "Input/output cost per token is dbu cost * $0.070. Number provided for reference, '*_dbu_cost_per_token' used in actual calculation."
         },
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.500001e-05,
         "output_dbu_cost_per_token": 0.00035714,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -25225,6 +25261,7 @@
             "notes": "Input/output cost per token is dbu cost * $0.070. Number provided for reference, '*_dbu_cost_per_token' used in actual calculation."
         },
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.500001e-05,
         "output_dbu_cost_per_token": 0.00035714,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -25423,6 +25460,7 @@
             "notes": "Input/output cost per token is dbu cost * $0.070. Number provided for reference, '*_dbu_cost_per_token' used in actual calculation."
         },
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.500002e-05,
         "output_dbu_cost_per_token": 0.00021429,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -25448,6 +25486,7 @@
             "notes": "Input/output cost per token is dbu cost * $0.070. Number provided for reference, '*_dbu_cost_per_token' used in actual calculation."
         },
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.500002e-05,
         "output_dbu_cost_per_token": 0.00021429,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -29321,6 +29360,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5.5e-06,
         "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_assistant_prefill": true,
@@ -29538,6 +29578,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.65e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -39397,6 +39438,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -39473,6 +39515,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5e-06,
         "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_assistant_prefill": true,
@@ -45502,6 +45545,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.65e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -45539,6 +45583,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5.5e-06,
         "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_assistant_prefill": true,
@@ -56536,6 +56581,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5.5e-06,
         "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_assistant_prefill": true,
@@ -56689,6 +56735,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.65e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -56734,6 +56781,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.8e-05,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
@@ -57124,6 +57172,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5.5e-06,
         "supports_assistant_prefill": true,
         "supports_computer_use": true,
@@ -57182,6 +57231,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.75e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -57222,6 +57272,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -57262,6 +57313,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.75e-05,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -58970,6 +59022,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
             "search_context_size_low": 0.01,
@@ -59004,6 +59057,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
             "search_context_size_low": 0.01,
@@ -59126,6 +59180,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "output_cost_per_token_batches": 1.25e-05,
         "regional_endpoint_uplift_multiplier": 1.1,
@@ -59162,6 +59217,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "output_cost_per_token_batches": 1.25e-05,
         "regional_endpoint_uplift_multiplier": 1.1,
@@ -59201,6 +59257,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "output_cost_per_token_batches": 1.25e-05,
         "search_context_cost_per_query": {
@@ -59239,6 +59296,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "output_cost_per_token_batches": 1.25e-05,
         "search_context_cost_per_query": {
@@ -59937,6 +59995,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
             "search_context_size_low": 0.01,
@@ -60011,6 +60070,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "output_cost_per_token_batches": 7.5e-06,
         "supports_assistant_prefill": false,
@@ -60051,6 +60111,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
             "search_context_size_low": 0.01,
@@ -67828,6 +67889,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "output_cost_per_token_batches": 7.5e-06,
         "supports_assistant_prefill": false,
@@ -69654,6 +69716,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5.5e-06,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
         "supports_assistant_prefill": true,
@@ -70266,6 +70329,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 6e-06,
         "source": "https://aws.amazon.com/about-aws/whats-new/2025/10/claude-4-5-haiku-anthropic-amazon-bedrock",
         "supports_assistant_prefill": true,
@@ -70296,6 +70360,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 6e-06,
         "source": "https://aws.amazon.com/about-aws/whats-new/2025/10/claude-4-5-haiku-anthropic-amazon-bedrock",
         "supports_assistant_prefill": true,
@@ -86464,6 +86529,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
@@ -92214,6 +92280,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5e-06,
         "output_cost_per_token_batches": 2.5e-06,
         "supports_assistant_prefill": true,
@@ -92301,6 +92368,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "output_cost_per_token_batches": 1.25e-05,
         "search_context_cost_per_query": {
@@ -92339,6 +92407,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.5e-05,
         "output_cost_per_token_batches": 1.25e-05,
         "search_context_cost_per_query": {
@@ -92565,6 +92634,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "output_cost_per_token_batches": 7.5e-06,
         "search_context_cost_per_query": {
@@ -92600,6 +92670,7 @@
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.5e-05,
         "output_cost_per_token_batches": 7.5e-06,
         "search_context_cost_per_query": {
@@ -114766,6 +114837,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5.5e-06,
         "output_cost_per_token_batches": 2.75e-06,
         "prompt_cache_min_tokens": 4096.0,

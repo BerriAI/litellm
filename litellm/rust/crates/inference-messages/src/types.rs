@@ -219,6 +219,7 @@ mod tests {
                 "supports_legacy_thinking": false,
                 "supports_output_config": true,
                 "supports_sampling_params": false,
+                "supports_temperature_with_top_p": false,
                 "supports_speed": true,
                 "effort_tiers": {"minimal": false, "low": true, "medium": true, "high": true, "xhigh": true, "max": false}
             },
@@ -249,6 +250,7 @@ mod tests {
                 supports_legacy_thinking: false,
                 supports_output_config: true,
                 supports_sampling_params: false,
+                supports_temperature_with_top_p: false,
                 supports_speed: true,
                 supports_mid_conversation_system: false,
                 supports_per_turn_effort: false,
