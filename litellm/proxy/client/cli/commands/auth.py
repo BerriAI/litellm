@@ -797,10 +797,6 @@ def _handle_team_selection_during_polling(
     click.echo("Select a team for your CLI session...")
 
     team_id: Final = _render_and_prompt_for_team_selection(teams)
-
-    if not team_id:
-        return CliLoginFailure("No team selected.")
-
     click.echo(f"\nGenerating JWT for team: {team_id}")
 
     poll_url: Final = f"{base_url}/sso/cli/poll/{key_id}?team_id={team_id}"
@@ -820,12 +816,8 @@ def _handle_team_selection_during_polling(
     return jwt_token
 
 
-def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str | None:
-    """Render teams table and prompt user for a team selection.
-
-    Returns the selected team_id as a string, or None if selection was
-    cancelled or skipped without any teams available.
-    """
+def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str:
+    """Render teams table and prompt user for a team selection. Ctrl+C at the prompt raises click.Abort."""
     # Display teams as a simple list, but prefer showing aliases where
     # available while still keeping the underlying IDs intact.
     console: Final = Console()
@@ -851,12 +843,7 @@ def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str | None:
             choice = prompt_response.strip()
 
             if choice.lower() == "skip":
-                # Default to the first team's ID if the user skips an
-                # explicit selection.
-                if teams:
-                    first_team = teams[0]
-                    return str(first_team.get("team_id"))
-                return None
+                return str(teams[0].get("team_id"))
 
             index = int(choice) - 1
             if 0 <= index < len(teams):
@@ -869,9 +856,6 @@ def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str | None:
             click.echo(f"Invalid selection. Please enter a number between 1 and {len(teams)}")
         except ValueError:
             click.echo("Invalid input. Please enter a number or 'skip'")
-        except KeyboardInterrupt:
-            click.echo("\nTeam selection cancelled.")
-            return None
 
 
 def _claude_credential(base_url: str, api_key: str, renews: bool, stored: SecretSave) -> ClaudeCredential:

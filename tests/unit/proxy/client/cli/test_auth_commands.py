@@ -12,6 +12,7 @@ from typing import Final
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+import click
 import pytest
 import requests
 import responses
@@ -938,16 +939,41 @@ class TestCLIKeyRegenerationFlow:
 
             mock_show_commands.assert_called_once()
 
+    def test_login_skip_at_the_team_prompt_signs_in_with_the_first_team(self):
+        team_selection = Mock(status_code=200)
+        team_selection.json.return_value = {
+            "status": "ready",
+            "requires_team_selection": True,
+            "user_id": "test-user-456",
+            "teams": ["team-alpha", "team-beta"],
+        }
+        team_key = Mock(status_code=200)
+        team_key.json.return_value = {"status": "ready", "key": "sk-team-alpha", "user_id": "test-user-456"}
+
+        with (
+            patch("webbrowser.open"),
+            patch("requests.post", return_value=_mock_cli_sso_start_response()),
+            patch("requests.get", side_effect=[team_selection, team_key]) as mock_get,
+            patch("litellm.proxy.client.cli.commands.auth.save_cli_token") as mock_save,
+            patch("litellm.proxy.client.cli.interface.show_commands"),
+            patch("click.prompt", return_value="skip"),
+        ):
+            result = self.runner.invoke(login, obj={"base_url": "https://test.example.com"})
+
+        assert result.exit_code == 0
+        assert "team_id=team-alpha" in mock_get.call_args_list[1][0][0]
+        assert mock_save.call_args[0][0].key == "sk-team-alpha"
+
     @pytest.mark.parametrize(
         ("team_poll_body", "team_choice", "reason"),
         [
-            ({"status": "ready", "user_id": "test-user-456"}, "2", "The proxy sent no key for team team-beta."),
-            ({"status": "pending"}, "2", "Timed out waiting for the proxy to issue a key for team team-beta."),
-            ({"status": "pending"}, KeyboardInterrupt(), "No team selected."),
+            ({"status": "ready", "user_id": "test-user-456"}, "2", "Error: The proxy sent no key for team team-beta."),
+            ({"status": "pending"}, "2", "Error: Timed out waiting for the proxy to issue a key for team team-beta."),
+            ({"status": "pending"}, click.Abort(), "Aborted!"),
         ],
     )
     def test_login_fails_with_the_team_reason_when_the_team_key_never_comes(
-        self, team_poll_body: dict[str, str], team_choice: str | KeyboardInterrupt, reason: str
+        self, team_poll_body: dict[str, str], team_choice: str | click.Abort, reason: str
     ):
         team_selection = Mock(status_code=200)
         team_selection.json.return_value = {
@@ -970,7 +996,7 @@ class TestCLIKeyRegenerationFlow:
             result = self.runner.invoke(login, obj={"base_url": "https://test.example.com"})
 
         assert result.exit_code == 1
-        assert f"Error: {reason}" in result.output
+        assert reason in result.output
         mock_save.assert_not_called()
 
     def test_login_without_teams_flow(self):
