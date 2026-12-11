@@ -5090,6 +5090,7 @@ class SearchProviders(str, Enum):
     DEEPSEEK = "deepseek"
     XAI = "xai"
     LITELLM_PROXY = "litellm_proxy"
+    CLORO = "cloro"
 
 
 # Create a set of all search provider values for quick lookup
