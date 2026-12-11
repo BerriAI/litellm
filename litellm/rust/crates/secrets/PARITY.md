@@ -16,7 +16,7 @@ Public AWS, Vault, CyberArk, and Google read methods now use catalog selection. 
 
 ## Public API audit
 
-The rollout decision comes from [catalog.py](../../../litellm/rust_bridge/catalog.py). All secret-manager rules remain `PYTHON_ONLY`; `LITELLM_RUST` does not make these incomplete routes production-ready. Differential tests pass explicit rules into the dispatch boundary
+The rollout decision comes from [catalog.py](../../../../litellm/rust_bridge/catalog.py). All secret-manager rules remain `PYTHON_ONLY`; `LITELLM_RUST` does not make these incomplete routes production-ready. Differential tests pass explicit rules into the dispatch boundary
 
 | Python entrypoint | Native bridge coverage | Remaining API work |
 | --- | --- | --- |
