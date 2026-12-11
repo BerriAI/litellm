@@ -15772,7 +15772,7 @@ def _count_options_with_defaults(
 def _responses_drop_settings(responses_request: Mapping[str, object] | None) -> Mapping[str, object]:
     return {
         name: responses_request[name]
-        for name in ("drop_params", "allowed_openai_params")
+        for name in _REQUEST_DROP_SETTINGS
         if responses_request is not None and name in responses_request
     }
 

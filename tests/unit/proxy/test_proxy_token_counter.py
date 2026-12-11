@@ -10085,6 +10085,11 @@ def _tool_drop_router() -> Router:
                         "bedrock/chat_completions/us.deepseek.r1-v1:0",
                         {"reasoning_effort": "none", "top_k": 5, "additional_drop_params": ["top_k"]},
                     ),
+                    (
+                        "r1-reasoning-off-top-k",
+                        "bedrock/chat_completions/us.deepseek.r1-v1:0",
+                        {"reasoning_effort": "none", "top_k": 5},
+                    ),
                     ("ollama-llama", "ollama/llama3.2", {}),
                     ("lemonade-model", "lemonade/some-model", {}),
                 )
@@ -10213,6 +10218,17 @@ _ROUTE_COUNTS: Final = MappingProxyType(
         ),
         pytest.param(
             "utils", "r1-reasoning-off-dropped-top-k", {}, True, id="utils_deployment_drops_its_converse_only_param"
+        ),
+        pytest.param("utils", "r1-reasoning-off-top-k", {}, False, id="utils_converse_only_param_needs_converse"),
+        *(
+            pytest.param(
+                route,
+                "r1-reasoning-off-top-k",
+                {"additional_drop_params": ["top_k"]},
+                True,
+                id=f"{route}_request_drops_the_converse_only_param",
+            )
+            for route in ("utils", "anthropic", "responses")
         ),
         pytest.param(
             "utils",
