@@ -21,6 +21,7 @@ from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import GITHUB_COPILOT_DEFAULT_HOST, GITHUB_COPILOT_USER_SESSION_TTL_SECONDS
 from litellm.litellm_core_utils.asyncify import can_block_current_thread
+from litellm.litellm_core_utils.private_json import tighten_private_file, write_private_text
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
 from .common_utils import (
@@ -39,6 +40,7 @@ DEFAULT_GITHUB_COPILOT_USER_URL: Final = "https://api.github.com/copilot_interna
 
 
 def _read_token_file(path: str) -> str:
+    tighten_private_file(path)
     with open(path, "rb") as f:
         raw: Final = f.read()
     return raw.decode(json.detect_encoding(raw))
@@ -215,8 +217,7 @@ class Authenticator:
             try:
                 access_token = self._login()
                 try:
-                    with open(self.access_token_file, "w") as f:
-                        f.write(access_token)
+                    write_private_text(self.access_token_file, access_token)
                 except OSError:
                     verbose_logger.error("Error saving access token to file")
                 return access_token
