@@ -22,11 +22,13 @@ from litellm.proxy.artifacts.service import (
 )
 from tests.unit.llms.base_llm.files.fake_s3 import fake_s3
 from tests.unit.proxy.artifacts.fakes import (
+    UPDATED_AT,
     USERS,
     db_settings,
     delete_user,
     fake_prisma,
     matches,
+    published_minutes_apart,
     s3_settings,
     stored_pages,
 )
@@ -318,14 +320,156 @@ async def test_listing_shows_own_and_shared_artifacts_and_the_tools_can_ask_for_
 async def test_listing_pages_through_more_artifacts_than_one_page_holds(monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
     prisma = fake_prisma()
-    for title in ("a", "b", "c"):
-        await _publish(prisma, title=title)
+    published_minutes_apart(prisma, *[(await _publish(prisma, title=title)).artifact_id for title in ("a", "b", "c")])
 
     first = await _visible(prisma, OWNER)
     second = await _visible(prisma, OWNER, offset=2)
 
-    assert ([a.title for a in first.artifacts], first.has_more) == (["a", "b"], True)
-    assert ([a.title for a in second.artifacts], second.has_more) == (["c"], False)
+    assert ([a.title for a in first.artifacts], first.has_more) == (["c", "b"], True)
+    assert ([a.title for a in second.artifacts], second.has_more) == (["a"], False)
+
+
+async def _shared_titles(prisma: SimpleNamespace, viewer: Viewer, sharing: Sharing = OPEN, **filters: str) -> list[str]:
+    return sorted(a.title for a in (await service.list_shared(prisma, viewer, sharing, **filters)).artifacts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("viewer", "sharing", "found"),
+    [
+        (OWNER, OPEN, ["mate to team"]),
+        (TEAMMATE, OPEN, ["owner to everyone", "owner to team"]),
+        (GUEST, OPEN, ["owner invites guest", "owner to everyone"]),
+        (OUTSIDER, OPEN, ["owner to everyone"]),
+        (OUTSIDER, PUBLIC_LINKS, ["owner to everyone"]),
+        (TEAMMATE, ORGANIZATIONS_KEPT_APART, ["owner to team"]),
+        (GUEST, ORGANIZATIONS_KEPT_APART, ["owner invites guest"]),
+        (OUTSIDER, ORGANIZATIONS_KEPT_APART, []),
+    ],
+)
+async def test_the_shared_search_finds_what_others_let_the_viewer_open_and_never_a_link_only_or_own_page(
+    viewer, sharing, found
+):
+    prisma = fake_prisma()
+    with_public_links = db_settings(allow_public_links=True)
+    await _publish(prisma, title="owner private")
+    await _publish(prisma, title="owner invites guest", share_with=["guest"])
+    await _publish(prisma, title="owner to team", visibility="team")
+    await _publish(prisma, title="owner to everyone", visibility="everyone")
+    await _publish(prisma, config=with_public_links, title="owner public by link", visibility="public")
+    await _publish(prisma, replace(TEAMMATE, key_team_id="team-a"), title="mate to team", visibility="team")
+    await _publish(prisma, OUTSIDER, title="outsider private")
+    await _publish(prisma, GUEST, title="guest private")
+
+    assert await _shared_titles(prisma, viewer, sharing) == found
+
+
+@pytest.mark.asyncio
+async def test_the_shared_search_narrows_by_title_and_by_part_of_the_owners_email_or_id():
+    prisma = fake_prisma({**USERS, "u_1": {"user_email": "Mike.Chen@Example.com"}, "ux1": {"user_email": None}})
+    mike, no_email = Viewer(user_id="u_1"), Viewer(user_id="ux1")
+    await _publish(prisma, mike, title="Q4 Revenue Dashboard", visibility="everyone")
+    await _publish(prisma, mike, title="Hiring plan", visibility="everyone")
+    await _publish(prisma, no_email, title="Q4 notes", visibility="everyone")
+    await _publish(prisma, TEAMMATE, title="Q4 revenue draft, not shared")
+
+    assert {
+        "title": await _shared_titles(prisma, OUTSIDER, title="q4 rev"),
+        "email": await _shared_titles(prisma, OUTSIDER, owner="mike.chen"),
+        "id": await _shared_titles(prisma, OUTSIDER, owner="UX1"),
+        "an underscore in an id is not a wildcard": await _shared_titles(prisma, OUTSIDER, owner="u_1"),
+        "a percent sign is not a wildcard": await _shared_titles(prisma, OUTSIDER, title="%"),
+        "both": await _shared_titles(prisma, OUTSIDER, title="q4", owner="chen"),
+        "an owner whose pages the viewer cannot open": await _shared_titles(prisma, OUTSIDER, owner="mate"),
+    } == {
+        "title": ["Q4 Revenue Dashboard"],
+        "email": ["Hiring plan", "Q4 Revenue Dashboard"],
+        "id": ["Q4 notes"],
+        "an underscore in an id is not a wildcard": ["Hiring plan", "Q4 Revenue Dashboard"],
+        "a percent sign is not a wildcard": [],
+        "both": ["Q4 Revenue Dashboard"],
+        "an owner whose pages the viewer cannot open": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_shared_page_names_its_owner_and_never_its_team_or_who_else_it_was_shared_with():
+    prisma = fake_prisma({**USERS, "no-email": {}})
+    published = await _publish(prisma, visibility="team", share_with=["guest", "mate"])
+    unnamed = await _publish(prisma, Viewer(user_id="no-email"), title="Unsigned", share_with=["guest"])
+    published_minutes_apart(prisma, published.artifact_id, unnamed.artifact_id)
+
+    assert (await service.list_shared(prisma, GUEST, OPEN)).artifacts == (
+        Artifact(
+            artifact_id=unnamed.artifact_id,
+            title="Unsigned",
+            visibility="private",
+            owner_user_id="no-email",
+            owner_user_email=None,
+            team_id=None,
+            shared_with=(),
+            updated_at=(UPDATED_AT + timedelta(minutes=1)).isoformat(),
+            can_edit=False,
+        ),
+        Artifact(
+            artifact_id=published.artifact_id,
+            title="Report",
+            visibility="team",
+            owner_user_id="owner",
+            owner_user_email="owner@example.com",
+            team_id=None,
+            shared_with=(),
+            updated_at=UPDATED_AT.isoformat(),
+            can_edit=False,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_page_leaves_the_shared_search_only_when_the_viewers_last_grant_is_removed():
+    prisma = fake_prisma()
+    published = await _publish(prisma, visibility="team", share_with=["mate"])
+
+    async def after(**change: object) -> list[str]:
+        await service.update_sharing(
+            prisma, db_settings(), OWNER, published.artifact_id, ArtifactSharingUpdate.model_validate(change)
+        )
+        return await _shared_titles(prisma, TEAMMATE)
+
+    assert [await after(share_with=()), await after(visibility="private"), await after(share_with=("mate",))] == [
+        ["Report"],
+        [],
+        ["Report"],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_owners_pages_leave_the_shared_search():
+    prisma = fake_prisma()
+    await _publish(prisma, visibility="everyone")
+
+    delete_user(prisma, "owner")
+
+    assert await _shared_titles(prisma, OUTSIDER) == []
+
+
+@pytest.mark.asyncio
+async def test_the_shared_search_pages_through_results_and_own_pages_do_not_shift_the_offset(monkeypatch):
+    monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
+    prisma = fake_prisma()
+    in_order = (("a", TEAMMATE), ("mine", OWNER), ("b", TEAMMATE), ("c", TEAMMATE))
+    published = [await _publish(prisma, viewer, title=title, visibility="everyone") for title, viewer in in_order]
+    published_minutes_apart(prisma, *[artifact.artifact_id for artifact in published])
+
+    first = await service.list_shared(prisma, OWNER, OPEN)
+    second = await service.list_shared(prisma, OWNER, OPEN, offset=2)
+    past_the_end = await service.list_shared(prisma, OWNER, OPEN, offset=10)
+
+    assert [([a.title for a in page.artifacts], page.has_more) for page in (first, second, past_the_end)] == [
+        (["c", "b"], True),
+        (["a"], False),
+        ([], False),
+    ]
 
 
 @pytest.mark.asyncio

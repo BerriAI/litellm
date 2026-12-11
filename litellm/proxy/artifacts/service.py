@@ -809,6 +809,34 @@ async def list_visible(
     return await _page_of(prisma_client, where, viewer, offset)
 
 
+def _containing(text: str) -> Mapping[str, str]:
+    return {"contains": escape_like(text), "mode": "insensitive"}
+
+
+async def list_shared(
+    prisma_client: "PrismaClient",
+    viewer: Viewer,
+    sharing: Sharing,
+    *,
+    offset: int = 0,
+    title: str = "",
+    owner: str = "",
+) -> ArtifactPage:
+    """Pages other people own that the viewer can open, newest first. ``owner`` is part of an owner's email or
+    user id. It only narrows the pages the viewer can already open, so it cannot be used to look up other users."""
+    where: Final = {
+        **(_listed_for(viewer, sharing) or {}),
+        "user_id": {"not": viewer.user_id},
+        **({"title": _containing(title)} if title else {}),
+        **(
+            {"owner": {"is": {"OR": [{"user_id": _containing(owner)}, {"user_email": _containing(owner)}]}}}
+            if owner
+            else {}
+        ),
+    }
+    return await _page_of(prisma_client, where, viewer, offset)
+
+
 async def _visible_page(
     prisma_client: "PrismaClient", artifact_id: str, viewer: Viewer | None, sharing: Sharing
 ) -> "prisma_models.LiteLLM_ArtifactTable | None":
