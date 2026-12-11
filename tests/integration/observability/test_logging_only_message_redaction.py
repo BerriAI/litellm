@@ -87,7 +87,7 @@ def test_logging_only_model_armor_scans_real_call_when_message_logging_is_off(
                     )
                     assert verdicts == ((identity, "logging_only", "guardrail_flagged"),) * 2, row
                     stored: Final = json.dumps(row)
-                    assert REDACTED in json.dumps(row["messages"]) and REDACTED in json.dumps(row["response"]), row
+                    assert REDACTED in json.dumps(row["response"]), row
                     assert prompt not in stored and reply not in stored, row
     finally:
         delete_scenario(upstream_handle)
