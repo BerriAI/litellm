@@ -648,10 +648,13 @@ def test_responses_svg_author_uses_deployment_rates_before_list_price(
                 **({"custom_llm_provider": "openai"} if not provider_prefix else {}),
             },
             "model_info": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.003} if custom_author_rates else {},
-        }
+        },
+        *(
+            [{"model_name": "svg-author-unpriced", "litellm_params": {"model": f"openai/{author}"}}]
+            if unpriced_sibling
+            else []
+        ),
     ]
-    if unpriced_sibling:
-        deployments.append({"model_name": "svg-author-unpriced", "litellm_params": {"model": f"openai/{author}"}})
     router: Final = litellm.Router(model_list=deployments)
     output: Final = {
         "type": "image_generation_call",
