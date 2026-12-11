@@ -11317,6 +11317,7 @@ class ProviderConfigManager:
             LlmProviders.PARALLEL_AI,
             LlmProviders.VERCEL_AI_GATEWAY,
             LlmProviders.LITELLM_PROXY,
+            LlmProviders.OPENCODE_GO,
         ):
             configs: Final = {
                 LlmProviders.EMPIRIOLABS: litellm.EmpirioLabsDecisionsConfig,
@@ -11327,6 +11328,7 @@ class ProviderConfigManager:
                 LlmProviders.PARALLEL_AI: litellm.ParallelAIDecisionsConfig,
                 LlmProviders.VERCEL_AI_GATEWAY: litellm.VercelAIGatewayDecisionsConfig,
                 LlmProviders.LITELLM_PROXY: litellm.LiteLLMProxyDecisionsConfig,
+                LlmProviders.OPENCODE_GO: litellm.OpenCodeGoDecisionsConfig,
             }
             return configs[provider]()
         return None
