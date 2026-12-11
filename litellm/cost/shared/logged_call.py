@@ -16,8 +16,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class LoggedCall:
-    """What pricing reads of the call a logging object recorded. Cost code below ``logged_call`` never sees the
-    logging object itself."""
+    """The fields of a logging object that pricing reads. It holds the object's own ``litellm_params`` and
+    ``model_call_details`` dicts, not copies, and ``elapsed_ms`` asks the object for its response time."""
 
     model: str | None
     litellm_params: Mapping[str, object] | None
@@ -42,6 +42,12 @@ class LoggedCall:
     def recorded_model_call_details(self) -> Mapping[str, object] | None:
         self._raise_if_unreadable("model_call_details")
         return self.model_call_details
+
+    def required_model_call_details(self) -> Mapping[str, object]:
+        details: Final = self.recorded_model_call_details()
+        if details is None:
+            raise AttributeError("'NoneType' object has no attribute 'get'")
+        return details
 
     def recorded_breakdown_total(self) -> float | None:
         self._raise_if_unreadable("cost_breakdown")

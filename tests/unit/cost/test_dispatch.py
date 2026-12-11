@@ -15865,6 +15865,28 @@ def test_chat_call_is_priced_from_a_usage_read_only_through_get(local_model_cost
 
 
 @pytest.mark.parametrize(
+    ("call_type", "model"),
+    [
+        ("send_message", "a2a_agent/unlisted-agent"),
+        ("asend_message", "a2a_agent/unlisted-agent"),
+        ("call_mcp_tool", "MCP: unlisted-tool"),
+    ],
+)
+def test_completion_cost_raises_for_a_logging_object_whose_call_details_are_none(
+    _local_model_cost_map: None,
+    call_type: str,
+    model: str,
+) -> None:
+    with pytest.raises(AttributeError, match="'NoneType' object has no attribute 'get'"):
+        completion_cost(
+            completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+            model=model,
+            call_type=call_type,
+            litellm_logging_obj=SimpleNamespace(model=model, litellm_params={}, model_call_details=None),
+        )
+
+
+@pytest.mark.parametrize(
     ("call_type", "model", "custom_pricing", "missing_attribute"),
     [
         ("asend_message", "a2a_agent/unlisted-agent", None, "model_call_details"),
