@@ -1424,6 +1424,15 @@ model LiteLLM_ProxyWorkerHeartbeat {
   hostname          String
   started_at        DateTime @default(now())
   last_heartbeat_at DateTime @default(now())
+  newest_migration              String?
+  newest_migration_stable_since DateTime?
+}
+
+// Destructive migrations that have run on this database. A destructive migration is a SQL file
+// the proxy applies after every live worker has shipped the same newest migration for an hour.
+model LiteLLM_DestructiveMigration {
+  migration_name String   @id
+  applied_at     DateTime @default(now())
 }
 
 // Track the status of cron jobs running. Only allow one pod to run the job at a time
@@ -2033,7 +2042,7 @@ model LiteLLM_MemoryTable {
   @@index([team_id])
 }
 
-// HTML pages that agents publish through the gateway's MCP tools. A page stored in Postgres is the artifact's
+// Pages that agents publish through the gateway's MCP tools. A page stored in Postgres is the artifact's
 // LiteLLM_ArtifactPageTable row, and one stored in S3 or Azure Blob is named by `storage_url`. Deleting the
 // owner deletes the artifact.
 model LiteLLM_ArtifactTable {
@@ -2042,6 +2051,7 @@ model LiteLLM_ArtifactTable {
   team_id     String?
   title       String
   visibility  String   @default("private")
+  format      String   @default("html")
   storage_url String?
   created_at  DateTime @default(now())
   updated_at  DateTime @default(now()) @updatedAt
@@ -2055,11 +2065,11 @@ model LiteLLM_ArtifactTable {
   @@index([team_id])
 }
 
-// The HTML of an artifact stored in Postgres, at most one row per artifact. It is its own table so that listing
+// The contents of an artifact stored in Postgres, at most one row per artifact. It is its own table so that listing
 // artifacts or changing their sharing never reads the page. Deleting the artifact deletes it.
 model LiteLLM_ArtifactPageTable {
   artifact_id String @id
-  html        String
+  content     String @map("html")
 
   artifact LiteLLM_ArtifactTable @relation(fields: [artifact_id], references: [artifact_id], onDelete: Cascade)
 }

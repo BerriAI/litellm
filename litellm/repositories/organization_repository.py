@@ -6,10 +6,10 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 from litellm.models.organization import LiteLLM_OrganizationTable
-from litellm.proxy.common_utils.strict_cache_refill import strict_cache_refill
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustOrganizationRepository
 

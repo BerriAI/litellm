@@ -5,8 +5,6 @@ from functools import partial, reduce
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # the router passes the request kwargs as an untyped dict
 
-from pydantic import TypeAdapter
-
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.integrations.custom_logger import CustomLogger
@@ -27,8 +25,6 @@ from litellm.types.router import (
 # Status codes a generic API call's caller-supplied resource id can trigger on its own
 # (e.g. a nonexistent file/batch/thread id), independent of the selected deployment's health.
 _REQUEST_SCOPED_STATUS_CODES: Final = frozenset((404,))
-_NO_MODEL_CALL_DETAILS: Final[Mapping[str, object]] = MappingProxyType({})
-_FALLBACK_KWARGS_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
 @dataclass(slots=True)
@@ -143,33 +139,6 @@ def get_pre_routing_selection(kwargs: Mapping[str, object]) -> str | None:
 
 
 MID_STREAM_FALLBACK_CONTROLS_KEY: Final = "_mid_stream_fallback_controls"
-_PER_REQUEST_FALLBACK_CONTROL_KEYS: Final = (
-    "fallbacks",
-    "context_window_fallbacks",
-    "content_policy_fallbacks",
-    "num_retries",
-    "model_group_retry_policy",
-)
-
-
-@dataclass(frozen=True, slots=True)
-class MidStreamFallbackControls:
-    """
-    The per-request fallback and retry overrides every streaming attempt must see again.
-
-    async_function_with_retries pops them before the attempt function runs, so without this
-    carrier a fallback hop's own mid-stream re-entry would fall back to the router-level settings.
-    """
-
-    overrides: Mapping[str, object]
-
-
-_NO_FALLBACK_CONTROLS: Final = MidStreamFallbackControls(MappingProxyType({}))
-
-
-_MID_STREAM_RETRY_STRIPPED_KEYS: Final = (*_PER_REQUEST_FALLBACK_CONTROL_KEYS, "original_function")
-_MID_STREAM_RETRY_ATTEMPTED_KEY: Final = "attempted_retries"
-_MID_STREAM_RETRY_BUDGET_KEY: Final = "max_retries"
 
 
 def carry_superseded_attempt_usage(kwargs: Mapping[str, object]) -> None:

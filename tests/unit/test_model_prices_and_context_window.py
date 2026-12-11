@@ -80,6 +80,8 @@ def test_provider_model_info_resolves_in_its_published_mode(
     (
         ("openai/Qwen/Qwen3-ASR-1.7B", "audio_transcription", ("/v1/audio/transcriptions", "/v1/chat/completions")),
         ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
+        ("fal_ai/alibaba/happy-wan/prime/text-to-video", "video_generation", ("/v1/videos",)),
+        ("fal_ai/alibaba/happy-wan/prime/image-to-video", "video_generation", ("/v1/videos",)),
         ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
         ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
     ),

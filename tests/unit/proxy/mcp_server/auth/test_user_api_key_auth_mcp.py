@@ -29,7 +29,6 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     CatalogEntitlements,
     MCPRequestHandler,
@@ -40,6 +39,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
 from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
@@ -6580,6 +6580,7 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
     registry without any change to its stored permission. Reverting the team-side
     expansion collapses this to the inert literal and the result no longer contains the
     real servers."""
+    from litellm.proxy import proxy_server
     from litellm.proxy._types import (
         LiteLLM_ObjectPermissionTable,
         LiteLLM_TeamTable,
@@ -6591,6 +6592,7 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
     from litellm.types.mcp import MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
     monkeypatch.setattr(global_mcp_server_manager, "registry", {})
     monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
 
@@ -13212,7 +13214,11 @@ async def test_admin_owned_team_key_reaches_only_its_team_mcp_servers(
         update={"team_id": key_team_id, "user_role": owner_role, **credential_shape}
     )
 
-    assert set(await global_mcp_server_manager.get_allowed_mcp_servers(team_key)) == expected_servers
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+    assert set(await global_mcp_server_manager.get_allowed_mcp_servers(team_key)) == expected_servers | {
+        ARTIFACTS_MCP_ID
+    }
 
 
 @pytest.mark.asyncio
