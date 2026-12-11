@@ -37365,6 +37365,8 @@ export interface components {
              * @default []
              */
             by_status_code: components["schemas"]["GatewayRequestStatusCodeEntry"][];
+            /** Has Prior Activity */
+            has_prior_activity?: boolean | null;
             /**
              * Total Failed Requests
              * @default 0
@@ -69048,6 +69050,8 @@ export interface operations {
                 start_date?: string | null;
                 /** @description End date in YYYY-MM-DD format */
                 end_date?: string | null;
+                /** @description Check for recorded requests before the start date */
+                include_prior_activity?: boolean;
             };
             header?: never;
             path?: never;

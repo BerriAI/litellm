@@ -307,6 +307,23 @@ class TestGatewayDailyActivityRoute:
         assert response.status_code == 200
         assert prisma.db.query_raw.call_args_list[0].args[1:] == _FROZEN_RANGE
 
+    @pytest.mark.parametrize("has_prior_activity", [True, False])
+    def test_checks_for_requests_before_the_start_date_when_requested(self, has_prior_activity: bool) -> None:
+        prisma: Final = _prisma_returning([])
+        prisma.db.query_raw.side_effect = [[], [{"has_prior_activity": has_prior_activity}]]
+        app: Final = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[user_api_key_auth] = _admin
+        app.dependency_overrides[get_gateway_activity_repository] = lambda: GatewayActivityRepository(prisma)
+        response: Final = TestClient(app).get(
+            "/gateway/daily/activity",
+            params={"start_date": "2026-01-01", "end_date": "2026-01-31", "include_prior_activity": "true"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["has_prior_activity"] is has_prior_activity
+        assert prisma.db.query_raw.call_args.args[1:] == ("2026-01-01",)
+
     def test_serialized_response_carries_the_documented_shape(self):
         prisma: Final = _prisma_returning(
             [
@@ -349,4 +366,6 @@ class TestGatewayDailyActivityRoute:
                 }
             ],
             "by_status_code": [{"status_code": 500, "failed_requests": 3}],
+            "has_prior_activity": None,
         }
+        assert prisma.db.query_raw.call_count == 1
