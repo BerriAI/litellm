@@ -5641,7 +5641,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 verbose_logger.exception("Could not schedule synchronous success callbacks")
         await flush_post_call_redis_batches()
 
-    def _runs_raw_logging_only_scan(self, callbacks: tuple[object, ...]) -> bool:
+    def _runs_raw_logging_only_scan(self, callbacks: Iterable[object]) -> bool:
         from litellm.types.guardrails import GuardrailEventHooks
 
         return should_redact_message_logging(self.model_call_details) and any(
@@ -5654,7 +5654,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     def _raw_call_for_logging_only_scan(
-        self, callbacks: tuple[object, ...], result: object, raw_streaming_response: object
+        self, callbacks: Iterable[object], result: object, raw_streaming_response: object
     ) -> _LogHookRun | None:
         if not self._runs_raw_logging_only_scan(callbacks):
             return None
