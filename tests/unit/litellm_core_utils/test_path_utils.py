@@ -86,3 +86,20 @@ def test_join_within_keeps_symlinks_but_rejects_traversal(tmp_path):
     assert join_within(str(folder), "bad\x00name") is None
     with pytest.raises(ValueError, match="escapes base directory"):
         safe_join(str(folder), "link.yaml")
+
+
+def test_filesystem_root_as_base_dir():
+    root = os.path.abspath(os.sep)
+    child = os.path.join(root, "categories", "x.yaml")
+
+    assert safe_join(root, "categories", "x.yaml") == os.path.realpath(child)
+    assert try_safe_join(root, "categories", "x.yaml") == os.path.realpath(child)
+    assert is_within(child, root)
+    assert join_within(root, "categories", "x.yaml") == child
+
+
+def test_join_within_accepts_the_base_dir_itself(tmp_path):
+    base = os.path.normpath(os.path.abspath(str(tmp_path)))
+
+    assert join_within(str(tmp_path)) == base
+    assert join_within(str(tmp_path), ".") == base
