@@ -17,9 +17,12 @@ PROVIDER_REQUIREMENTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
         "bedrock": _AWS,
         "bedrock_mantle": _AWS,
         "huggingface": _HUGGING_FACE,
+        "opensearch": _AWS,
         "s3_vectors": _AWS,
         "sagemaker": _AWS,
         "sagemaker_chat": _AWS,
+        "sagemaker_nova": _AWS,
+        "strands_decider": _AWS,
     }
 )
 _REQUIREMENT_MODULES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
