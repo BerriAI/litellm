@@ -572,8 +572,23 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             return EndpointType.GEMINI
         if custom_llm_provider == "chatgpt":
             return EndpointType.OPENAI
-        if custom_llm_provider in ("eu_jev", "laya", "bespoke") and parsed_url.path.removesuffix("/").endswith(
-            "/v1/systemone"
+        normalized_path: Final = parsed_url.path.removesuffix("/")
+        if custom_llm_provider in ("eu_jev", "laya", "bespoke") and normalized_path.endswith("/v1/systemone"):
+            return EndpointType.DECISIONS
+        if custom_llm_provider == "bivia" and normalized_path.endswith(
+            (
+                "/v1/systemone",
+                "/decide",
+                "/boolean",
+                "/choice",
+                "/score",
+                "/set",
+                "/span",
+                "/extract",
+                "/ground",
+                "/audio/attribute",
+                "/ds",
+            )
         ):
             return EndpointType.DECISIONS
         if (

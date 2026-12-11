@@ -1129,6 +1129,97 @@ async def eu_jev_proxy_route(
 router.include_router(eu_jev_router)
 
 
+bivia_router: Final = APIRouter(route_class=YieldsToConfiguredPassThroughRoute)
+
+_BIVIA_ALLOWED_GET_ENDPOINTS: Final = frozenset({"v1/models", "capabilities", "health", "ready"})
+_BIVIA_ALLOWED_POST_ENDPOINTS: Final = frozenset(
+    {
+        "v1/systemone",
+        "decide",
+        "boolean",
+        "choice",
+        "score",
+        "set",
+        "span",
+        "extract",
+        "ground",
+        "audio/attribute",
+        "ds",
+    }
+)
+
+
+@bivia_router.api_route(
+    "/bivia/{endpoint:path}",
+    methods=["GET", "POST"],
+    tags=["Bivia Pass-through", "pass-through"],
+)
+async def bivia_proxy_route(
+    endpoint: str,
+    request: Request,
+    fastapi_response: Response,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> Response:
+    """
+    Forward requests to Articul8 Bivia (`https://api.articul8.ai/bivia/{endpoint}`) with `A8_API_KEY` (or `BIVIA_API_KEY`).
+
+    Supports public Bivia endpoints (`/bivia/v1/systemone`, `/bivia/decide`, `/bivia/boolean`,
+    `/bivia/choice`, `/bivia/score`, `/bivia/set`, `/bivia/span`, `/bivia/extract`, `/bivia/ground`,
+    `/bivia/audio/attribute`, `/bivia/ds`, `/bivia/v1/models`, `/bivia/capabilities`, `/bivia/health`,
+    `/bivia/ready`) with LiteLLM virtual keys, budgets, and usage logging.
+    """
+    normalized_endpoint: Final = endpoint.strip("/")
+    allowed_endpoints: Final = (
+        _BIVIA_ALLOWED_GET_ENDPOINTS
+        if request.method == "GET"
+        else _BIVIA_ALLOWED_POST_ENDPOINTS
+        if request.method == "POST"
+        else frozenset()
+    )
+    if normalized_endpoint not in allowed_endpoints:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unsupported Bivia endpoint: {request.method} /{normalized_endpoint}",
+        )
+    bivia_credentials: Final = passthrough_endpoint_router.get_proxy_wide_credentials(custom_llm_provider="bivia")
+    bivia_api_key: Final = (
+        (bivia_credentials.api_key if bivia_credentials is not None else None)
+        or get_secret_str("A8_API_KEY")
+        or get_secret_str("BIVIA_API_KEY")
+    )
+    if not bivia_api_key:
+        raise HTTPException(
+            status_code=503, detail="bivia is not configured, set A8_API_KEY (or BIVIA_API_KEY) on the proxy"
+        )
+    base_url: Final = httpx.URL(
+        (
+            (bivia_credentials.api_base if bivia_credentials is not None else None)
+            or get_secret_str("BIVIA_API_BASE")
+            or "https://api.articul8.ai/bivia"
+        )
+        .rstrip("/")
+        .removesuffix("/v1")
+    )
+    updated_url: Final = base_url.copy_with(
+        path=HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(base_url, f"/{normalized_endpoint}"),
+    )
+    endpoint_func: Final = create_pass_through_route(
+        endpoint=normalized_endpoint,
+        target=str(updated_url),
+        custom_headers={
+            "Authorization": f"Bearer {bivia_api_key}",
+        },
+        custom_llm_provider="bivia",
+        is_streaming_request=False,
+    )
+    return TypeAdapter(Response, config=ConfigDict(arbitrary_types_allowed=True)).validate_python(
+        await endpoint_func(request, fastapi_response, user_api_key_dict)
+    )
+
+
+router.include_router(bivia_router)
+
+
 @router.post(
     "/laya/v1/systemone",
     tags=["Laya Pass-through", "pass-through"],
