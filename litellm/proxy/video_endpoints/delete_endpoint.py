@@ -1,0 +1,124 @@
+"""DELETE /v1/videos/{video_id}: cancel a queued video task or delete a finished one."""
+
+from typing import Final, cast
+
+from fastapi import APIRouter, Depends, Request, Response
+
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
+from litellm.proxy.common_utils.openai_endpoint_utils import (
+    get_custom_llm_provider_from_request_body,
+    get_custom_llm_provider_from_request_headers,
+    get_custom_llm_provider_from_request_query,
+)
+from litellm.proxy.video_endpoints.utils import (
+    authorized_video_model,
+    encode_video_id_in_response,
+)
+from litellm.types.videos.utils import decode_video_id_with_provider
+
+
+async def video_delete(
+    video_id: str,
+    request: Request,
+    fastapi_response: Response,
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+):
+    """
+    Cancel a queued video generation task or delete a finished task.
+
+    Follows the OpenAI Videos API spec:
+    https://platform.openai.com/docs/api-reference/videos
+
+    Providers that cancel queued work upstream mark the task cancelled. Providers that only
+    delete finished tasks remove the task record. A running task cannot be cancelled by
+    providers such as Volcengine, and their error status is returned to the caller.
+
+    Example:
+    ```bash
+    curl -X DELETE "http://localhost:4000/v1/videos/video_123" \
+        -H "Authorization: Bearer $LITELLM_MASTER_KEY"
+    ```
+    """
+    from litellm.proxy.proxy_server import (
+        general_settings,  # pyright: ignore[reportUnknownVariableType]  # untyped proxy global
+        llm_router,
+        proxy_config,
+        proxy_logging_obj,
+        select_data_generator,
+        user_api_base,
+        user_max_tokens,
+        user_model,  # pyright: ignore[reportUnknownVariableType]  # untyped proxy global
+        user_request_timeout,
+        user_temperature,
+        version,
+    )
+
+    data: Final[dict[str, object]] = {"video_id": video_id}
+
+    decoded: Final = decode_video_id_with_provider(video_id)
+    provider_from_id: Final = decoded.get("custom_llm_provider")
+    model_id_from_decoded: Final = decoded.get("model_id")
+
+    custom_llm_provider: Final = (
+        get_custom_llm_provider_from_request_headers(request=request)
+        or get_custom_llm_provider_from_request_query(request=request)
+        or await get_custom_llm_provider_from_request_body(request=request)
+        or provider_from_id
+        or "openai"
+    )
+    if custom_llm_provider:
+        data["custom_llm_provider"] = custom_llm_provider
+
+    resolved_model: Final = await authorized_video_model(decoded, llm_router, user_api_key_dict)
+    if resolved_model:
+        data["model"] = resolved_model
+
+    processor: Final = ProxyBaseLLMRequestProcessing(data=data, served_model=decoded.get("served_model"))
+    try:
+        deleted: Final[object] = await processor.base_process_llm_request(
+            request=request,
+            fastapi_response=fastapi_response,
+            user_api_key_dict=user_api_key_dict,
+            route_type="avideo_delete",
+            proxy_logging_obj=proxy_logging_obj,
+            llm_router=llm_router,
+            general_settings=cast(dict[str, object], general_settings),
+            proxy_config=proxy_config,
+            select_data_generator=select_data_generator,
+            model=None,
+            user_model=cast(str | None, user_model),
+            user_temperature=user_temperature,
+            user_request_timeout=user_request_timeout,
+            user_max_tokens=user_max_tokens,
+            user_api_base=user_api_base,
+            version=version,
+        )
+    except Exception as e:
+        raise await processor.handle_llm_api_exception(
+            e=e,
+            user_api_key_dict=user_api_key_dict,
+            proxy_logging_obj=proxy_logging_obj,
+            version=version,
+        )
+    else:
+        return encode_video_id_in_response(
+            response=deleted,
+            fallback_provider=custom_llm_provider,
+            fallback_model_id=model_id_from_decoded,
+            polled_video=decoded,
+        )
+
+
+def register_video_delete_route(router: APIRouter) -> None:
+    for path in ("/v1/videos/{video_id}", "/videos/{video_id}"):
+        router.add_api_route(
+            path,
+            video_delete,
+            methods=["DELETE"],
+            dependencies=[Depends(user_api_key_auth)],
+            response_class=MeteorJSONResponse,
+            tags=["videos"],
+        )

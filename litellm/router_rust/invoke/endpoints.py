@@ -584,7 +584,10 @@ _HOST_GENERIC: Final[Mapping[str, str]] = MappingProxyType(
         "adecisions": "decisions.adecisions",
         "asystemone": "systemone.asystemone",
         "aextraction": "extraction.aextraction",
-        **{f"avideo_{name}": f"videos.avideo_{name}" for name in ("generation", "list", "status", "content", "remix")},
+        **{
+            f"avideo_{name}": f"videos.avideo_{name}"
+            for name in ("generation", "list", "status", "delete", "content", "remix")
+        },
         **{
             name: f"containers.{name}"
             for name in ("acreate_container", "alist_containers", "aretrieve_container", "adelete_container")

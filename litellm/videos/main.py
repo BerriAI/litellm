@@ -28,6 +28,7 @@ from litellm.types.videos.main import (
 )
 from litellm.types.videos.utils import decode_video_id_with_provider
 from litellm.utils import ProviderConfigManager, client
+from litellm.videos.delete import avideo_delete as avideo_delete
 from litellm.videos.utils import VideoGenerationRequestUtils
 
 _DECODED_JSON: Final = TypeAdapter(object)

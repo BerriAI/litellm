@@ -20,6 +20,7 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_query,
 )
 from litellm.proxy.image_endpoints.endpoints import batch_to_bytesio
+from litellm.proxy.video_endpoints.delete_endpoint import register_video_delete_route
 from litellm.proxy.video_endpoints.utils import (
     VideoRequestRoute,
     authorized_video_model,
@@ -38,6 +39,7 @@ from litellm.types.videos.utils import (
 
 router: Final = APIRouter()
 _OPAQUE_VALUE_ADAPTER: Final = TypeAdapter(object)
+register_video_delete_route(router)
 
 
 @router.post(
