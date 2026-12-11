@@ -100,6 +100,10 @@ _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.Cont
     "litellm_guardrail_self_recorded", default=False
 )
 
+_guardrail_being_logged: Final[contextvars.ContextVar["CustomGuardrail | None"]] = contextvars.ContextVar(
+    "litellm_guardrail_being_logged", default=None
+)
+
 ScannedTextScope: TypeAlias = Literal["texts", "tool_calls"]
 
 
@@ -2200,6 +2204,8 @@ def log_guardrail_information(func):
     async def async_wrapper(*args, **kwargs):
         start_time: Final = datetime.now()  # Move start_time inside the wrapper
         self: Final[CustomGuardrail] = args[0]
+        if _guardrail_being_logged.get() is self:
+            return await func(*args, **kwargs)
         request_data: Final[dict] = (
             kwargs["data"]
             if kwargs.get("data") is not None
@@ -2213,6 +2219,7 @@ def log_guardrail_information(func):
         original_inputs: Final = _original_inputs_for(func.__name__, kwargs, request_data, event_type)
 
         logging_obj: Final = kwargs.get("logging_obj") or request_data.get("litellm_logging_obj")
+        being_logged_token: Final = _guardrail_being_logged.set(self)
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
         try:
             response: Final = await func(*args, **kwargs)
@@ -2240,12 +2247,15 @@ def log_guardrail_information(func):
             )
         finally:
             _guardrail_self_recorded.reset(self_recorded_token)
+            _guardrail_being_logged.reset(being_logged_token)
             _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
 
     @functools.wraps(func)
     def sync_wrapper(*args, **kwargs):
         start_time: Final = datetime.now()  # Move start_time inside the wrapper
         self: Final[CustomGuardrail] = args[0]
+        if _guardrail_being_logged.get() is self:
+            return func(*args, **kwargs)
         request_data: Final[dict] = (
             kwargs["data"]
             if kwargs.get("data") is not None
@@ -2259,6 +2269,7 @@ def log_guardrail_information(func):
         original_inputs: Final = _original_inputs_for(func.__name__, kwargs, request_data, event_type)
 
         logging_obj: Final = kwargs.get("logging_obj") or request_data.get("litellm_logging_obj")
+        being_logged_token: Final = _guardrail_being_logged.set(self)
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
         try:
             response: Final = func(*args, **kwargs)
@@ -2282,6 +2293,7 @@ def log_guardrail_information(func):
             )
         finally:
             _guardrail_self_recorded.reset(self_recorded_token)
+            _guardrail_being_logged.reset(being_logged_token)
             _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
 
     @functools.wraps(func)
