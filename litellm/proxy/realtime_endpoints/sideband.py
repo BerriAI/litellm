@@ -90,6 +90,7 @@ class SidebandClientWebSocket:
         self._question: Final = question
         self._asked: Final = asyncio.Event()
         self._answered: Final = asyncio.Event()
+        self._question_refused: Final = asyncio.Event()
         self._models: Final[list[str]] = []  # mutable-ok: written once, when the call first names its model
         self._closed: Final = asyncio.Event()
         self._settled: Final = asyncio.Event()
@@ -131,6 +132,11 @@ class SidebandClientWebSocket:
     def call_model(self) -> str | None:
         """The model the call said it runs, in the first `session.updated` it sent this session."""
         return self._models[0] if self._models else None
+
+    @property
+    def question_refused(self) -> bool:
+        """Whether the call answered the question with an error, as a call of another session type does."""
+        return self._question_refused.is_set()
 
     async def model_answered(self) -> None:
         """Wait until the call named its model or refused the question."""
@@ -176,6 +182,7 @@ class SidebandClientWebSocket:
                 self._models.append(model)
                 self._answered.set()
             case {"type": "error"} if self._asked.is_set():
+                self._question_refused.set()
                 self._answered.set()
             case _:
                 pass
@@ -228,8 +235,19 @@ class SidebandRunsOtherModel:
     model: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class SidebandRunsOtherKind:
+    """The call refused the question its sideband asked, since it runs another session type than the one the
+    sideband was joined to meter."""
+
+
 SidebandJoin: TypeAlias = (
-    SidebandJoined | SidebandCallGone | SidebandRefusedByProxy | SidebandNotJoined | SidebandRunsOtherModel
+    SidebandJoined
+    | SidebandCallGone
+    | SidebandRefusedByProxy
+    | SidebandNotJoined
+    | SidebandRunsOtherModel
+    | SidebandRunsOtherKind
 )
 
 
@@ -381,7 +399,11 @@ class SidebandClaims:
         if here is not None:
             return SidebandAlreadyAttached() if here.joined else _HolderJoining()
         self._here[claim.key] = SidebandClaimHolder(claimant=claim.claimant, joined=False)
-        holder: Final = await self._held_by(claim, joined=False)
+        try:
+            holder: Final = await self._held_by(claim, joined=False)
+        except asyncio.CancelledError:
+            await self.release(claim)
+            raise
         if holder is None and fall_back_here:
             return claim
         if holder is not None and holder.claimant == claim.claimant:
@@ -513,7 +535,7 @@ async def _joined_session(
         await client.close()
         finished, _ = await asyncio.wait({task}, timeout=wind_down if refused else 0)
     except asyncio.CancelledError:
-        _ = task.cancel()
+        await _stopped(task, wind_down)
         raise
     if not finished:
         _ = task.cancel()
@@ -616,6 +638,11 @@ async def _call_model(joined: _JoinedSession, timeout: float) -> str | None:
     return joined.client.call_model
 
 
+async def _stopped(task: asyncio.Task[None], wind_down: float) -> None:
+    _ = task.cancel()
+    _ = await asyncio.wait({task}, timeout=wind_down)
+
+
 async def _left(joined: _JoinedSession, wind_down: float) -> None:
     await joined.client.close()
     finished, _ = await asyncio.wait({joined.task}, timeout=wind_down)
@@ -655,11 +682,11 @@ async def join_sideband(
         try:
             model: Final = await _call_model(joined, timeout)
         except asyncio.CancelledError:
-            _ = joined.task.cancel()
+            await _stopped(joined.task, wind_down)
             raise
         if model != expected_model.name:
             await _left(joined, wind_down)
-            return SidebandRunsOtherModel(model=model)
+            return SidebandRunsOtherKind() if joined.client.question_refused else SidebandRunsOtherModel(model=model)
     stopped: Final = asyncio.Event()
     supervisor: Final = asyncio.create_task(
         hold(_stay_joined(target, start, joined, 0.0, _SIDEBAND_MAX_REJOINS, rejoin_delays, stopped), stopped.set)

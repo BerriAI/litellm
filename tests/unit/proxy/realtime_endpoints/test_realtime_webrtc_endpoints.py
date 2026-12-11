@@ -2674,6 +2674,7 @@ class _Calls:
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
+            await _settle()
             self.stopped.append(call.call_id)
             raise
 
@@ -2730,6 +2731,11 @@ def attach_proxy(proxy_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> FastAPI
             "model_name": "mini-group",
             "litellm_params": {"model": "gpt-realtime-mini", "api_key": "<API_KEY>"},
             "model_info": {"id": "deployment-m"},
+        },
+        {
+            "model_name": "transcribe-group",
+            "litellm_params": {"model": "openai/gpt-4o-mini-transcribe", "api_key": "<API_KEY>"},
+            "model_info": {"id": "deployment-s", "supported_endpoints": ["/v1/audio/transcriptions"]},
         },
     ]
     monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=model_list))
@@ -2839,15 +2845,54 @@ async def test_an_attach_with_a_model_the_call_does_not_run_answers_400_and_leav
     assert (attached.status_code, calls.left) == (200, ["rtc_abc"])
 
 
-async def test_an_attach_to_a_call_that_answers_its_model_question_with_an_error_answers_502_at_once(
+async def test_an_attach_to_a_call_that_answers_its_model_question_with_an_error_answers_400_at_once(
     attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with _running_calls(runs=None) as calls, asyncio.timeout(SIDEBAND_ATTACH_TIMEOUT_SECONDS / 2):
         response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls))
 
-    assert response.status_code == 502, response.text
-    assert "could not learn which model this call runs" in response.json()["error"]["message"]
+    assert (response.status_code, response.json()["error"]["param"]) == (400, "model"), response.text
+    assert "runs another session type than the deployment of realtime-group" in response.json()["error"]["message"]
     assert calls.left == ["rtc_abc"]
+
+
+async def test_an_attach_with_a_model_whose_deployment_runs_no_realtime_calls_answers_400_without_joining(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        attach_proxy.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["transcribe-group"]),
+    )
+    async with _running_calls() as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls), body={"model": "transcribe-group"})
+
+    assert (response.status_code, response.json()["error"]["param"]) == (400, "model"), response.text
+    assert "transcribe-group runs neither" in response.json()["error"]["message"]
+    assert calls.opened == []
+
+
+async def test_an_attach_with_a_model_the_cost_map_does_not_list_meters_the_call_as_a_realtime_voice_call(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    unlisted: Final = {
+        "model_name": "unlisted-group",
+        "litellm_params": {"model": "openai/gpt-realtime-unlisted-snapshot", "api_key": "<API_KEY>"},
+        "model_info": {"id": "deployment-u"},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[unlisted]))
+    monkeypatch.setitem(
+        attach_proxy.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["unlisted-group"]),
+    )
+    async with _running_calls(runs="gpt-realtime-unlisted-snapshot") as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls), body={"model": "unlisted-group"})
+
+    assert response.status_code == 200, response.text
+    assert calls.opened == [("/v1/realtime", "rtc_abc", "caller-key-hash", "unlisted-group", "deployment-u")]
 
 
 async def test_an_attach_while_the_models_only_deployment_cools_down_answers_502_without_joining(
@@ -3372,7 +3417,7 @@ async def test_a_worker_whose_claim_lapsed_leaves_the_call_to_the_new_holder(
 @pytest.mark.parametrize(
     "first_answer", [_STALLS, _JOINS_AND_GOES_QUIET], ids=["before-it-joined", "before-the-call-named-its-model"]
 )
-async def test_an_attach_its_caller_stopped_waiting_for_stops_its_sideband_and_frees_the_call(
+async def test_an_attach_its_caller_stopped_waiting_for_stops_its_sideband_before_it_frees_the_call(
     attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch, later_on: str, first_answer: tuple[str, ...]
 ) -> None:
     store: Final = _SharedStore(_Clock())
@@ -3381,11 +3426,47 @@ async def test_an_attach_its_caller_stopped_waiting_for_stops_its_sideband_and_f
         later_worker: Final = first if later_on == "same-worker" else _worker(calls, store)
         with contextlib.suppress(asyncio.TimeoutError):
             _ = await asyncio.wait_for(_attach(monkeypatch, attach_proxy, first), 0.1)
-        await _settle()
+        stopped_once_freed: Final = tuple(calls.stopped)
         later: Final = await _attach(monkeypatch, attach_proxy, later_worker)
 
     assert later.status_code == 200, later.text
-    assert (calls.stopped, len(calls.opened)) == (["rtc_abc"], 2)
+    assert (stopped_once_freed, len(calls.opened)) == (("rtc_abc",), 2)
+
+
+class _AnswerLost:
+    """A shared store whose first hold reaches it but whose answer never comes back."""
+
+    def __init__(self, store: _SharedStore) -> None:
+        self._store: Final = store
+        self._lost = False
+
+    async def hold(self, key: str, claimant: str, ttl_seconds: int, joined: bool) -> SidebandClaimHolder:
+        held: Final = await self._store.hold(key, claimant, ttl_seconds, joined)
+        if self._lost:
+            return held
+        self._lost = True
+        await asyncio.Event().wait()
+        return held
+
+    async def release(self, key: str, claimant: str) -> object:
+        return await self._store.release(key, claimant)
+
+
+@pytest.mark.parametrize("later_on", ["same-worker", "another-worker"])
+async def test_an_attach_its_caller_stopped_waiting_for_while_it_claims_the_call_frees_the_call(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch, later_on: str
+) -> None:
+    store: Final = _SharedStore(_Clock())
+    async with _running_calls() as calls:
+        first: Final = _worker(calls, _AnswerLost(store))
+        later_worker: Final = first if later_on == "same-worker" else _worker(calls, store)
+        with contextlib.suppress(asyncio.TimeoutError):
+            _ = await asyncio.wait_for(_attach(monkeypatch, attach_proxy, first), 0.1)
+        async with asyncio.timeout(1):
+            later: Final = await _attach(monkeypatch, attach_proxy, later_worker)
+
+    assert later.status_code == 200, later.text
+    assert len(calls.opened) == 1
 
 
 async def test_every_claim_call_is_reported_under_the_realtime_call_claims_target(
