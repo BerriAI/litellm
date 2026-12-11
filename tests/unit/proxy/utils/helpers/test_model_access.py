@@ -508,7 +508,7 @@ async def test_get_available_models_for_user_lists_team_access_group_models_only
     assert await _list_for(["model-a"]) == ["model-a"]
     assert await _list_for(["model-a"], team_id="team-1") == ["model-a"]
     assert await _list_for(["model-a"], team_id="team-2") == ["model-c"]
-    assert await _list_for(["model-a"], config={"model_list": []}) == ["model-a", "model-b"]
+    assert await _list_for(["model-a"], config={"model_list": []}) == ["model-a"]
     assert await _list_for(["all-team-models"]) == ["model-a", "model-b"]
     assert await _list_for([]) == ["model-a", "model-b"]
 

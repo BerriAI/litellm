@@ -6,6 +6,7 @@ import {
   dailyActivityExportCall,
   dailyActivityKeySearchCall,
   dailyActivityModelTopKeysCall,
+  switchToWorkerUrl,
 } from "./networking";
 import type { DailyActivityEntity, DailyActivityRequest } from "./UsagePage/dailyActivityApi";
 
@@ -68,7 +69,7 @@ describe("dailyActivityAggregatedCall", () => {
     expect(url.searchParams.get("start_date")).toBe("2025-01-05");
     expect(url.searchParams.get("end_date")).toBe("2025-01-31");
     expect(url.searchParams.has("timezone")).toBe(true);
-    expect(url.searchParams.has("page")).toBe(false);
+    expect(url.searchParams.get("page")).toBe("1");
     expect(url.searchParams.has("page_size")).toBe(false);
   });
 
@@ -113,6 +114,57 @@ describe("dailyActivityAggregatedCall", () => {
     await dailyActivityAggregatedCall("user", req({ apiKey: "" }));
 
     expect(requestedUrl(mockFetch).searchParams.get("api_key")).toBe("");
+  });
+
+  it("fetches a single unpaginated aggregate for key detail", async () => {
+    const mockFetch = captureFetch();
+    await dailyActivityAggregatedCall("team", req({ apiKey: "key-detail", apiKeyLimit: 1 }));
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const url = requestedUrl(mockFetch);
+    expect(url.searchParams.get("api_key")).toBe("key-detail");
+    expect(url.searchParams.has("page")).toBe(false);
+  });
+
+  it("uses one unpaged request and no later pages when page one exceeds the traversal limit", async () => {
+    const mockFetch = captureFetch();
+    const unpaged = { results: [], metadata: { total_spend: 42 } };
+    const jsonResponse = (body: object) =>
+      new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ results: [], metadata: { page: 1, total_pages: 106, has_more: true } }))
+      .mockResolvedValueOnce(jsonResponse(unpaged));
+
+    await expect(
+      dailyActivityAggregatedCall("user", req({ endTime: new Date("2028-01-31T00:00:00Z") })),
+    ).resolves.toEqual(unpaged);
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const first = requestedUrl(mockFetch);
+    const fallback = requestedUrl(mockFetch, 1);
+    expect(first.searchParams.get("page")).toBe("1");
+    first.searchParams.delete("page");
+    expect(fallback.href).toBe(first.href);
+  });
+
+  it("does not send a continuation request after switching API bases", async () => {
+    const mockFetch = captureFetch();
+    const firstBase = "https://first-worker.example";
+    switchToWorkerUrl(firstBase);
+    mockFetch.mockImplementationOnce(async () => {
+      switchToWorkerUrl("https://second-worker.example");
+      return new Response(JSON.stringify({ results: [], metadata: { page: 1, total_pages: 2, has_more: true } }));
+    });
+
+    try {
+      await expect(dailyActivityAggregatedCall("user", req())).rejects.toThrow(
+        "The API base changed while loading daily activity. Please retry.",
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(requestedUrl(mockFetch).origin).toBe(firstBase);
+    } finally {
+      switchToWorkerUrl(null);
+    }
   });
 
   it("omits api_key entirely when none is given", async () => {
