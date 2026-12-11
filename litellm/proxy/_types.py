@@ -3212,14 +3212,14 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     maximum_daily_spend_retention_period: str | None = Field(
         None,
         description=(
-            "Maximum retention period for the per-day spend aggregate rows of users, teams, organizations, customers "
-            "(end users), agents, customer members, and the proxy-wide global total (e.g., '90d'). Rows whose day is "
-            "older than this are deleted by the spend log cleanup job, on that job's schedule. Unset means rows are "
-            "never deleted. Usage history older than the period is gone from the usage pages and APIs, and a manual "
-            "cost export backfill (CloudZero and Vantage/Focus) of a period older than the retention returns fewer "
-            "rows. Budgets read the stored spend counters. Two lookups read old rows, so keep this longer than the "
-            "longest budget duration in use. The budget reset job finds customers riding a key's default budget "
-            "tier from their LiteLLM_DailyEndUserSpend rows, and key owner recovery reads LiteLLM_DailyUserSpend."
+            "Maximum retention period for the per-day spend rows of users, teams, organizations, agents, customer "
+            "members, and the proxy-wide global total (e.g., '90d'). The spend log cleanup job permanently deletes "
+            "rows whose day is older than this, on that job's schedule. Unset means nothing is deleted. Everything "
+            "that reads this data loses the older days, including the usage pages and APIs, manual CloudZero and "
+            "Vantage/Focus export backfills, Slack per-user spend alerts, and other reports that look back over "
+            "recent days. The per-day rows of customers (end users) are not deleted because budget resets depend on "
+            "them. Budgets themselves read the stored spend counters. Key owner recovery reads the user rows, so it "
+            "loses the older days too."
         ),
     )
     maximum_spend_logs_size: str | None = Field(
