@@ -143,6 +143,7 @@ async def test_pre_call_hook_below_trigger_does_not_inject_empty_tools(monkeypat
             "compression_ratio": 0.0,
             "cache": {},
             "tools": [],
+            "truncated": False,
             "compression_skipped_reason": "below_trigger",
         }
 
@@ -165,6 +166,76 @@ async def test_pre_call_hook_below_trigger_does_not_inject_empty_tools(monkeypat
     assert "tools" not in result
     # Cache must not be populated for a no-op.
     assert result.get("litellm_call_id") not in logger._compression_cache_by_call_id
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_applies_a_compression_that_only_truncated():
+    """
+    A request whose only compressible message is too big to keep whole gets that
+    message truncated and nothing stubbed. The hook must still send the
+    truncated messages instead of the original request.
+    """
+    logger = CompressionInterceptionLogger(compression_trigger=5_000, compression_target=2_000)
+    one_line_history = "".join(f"record {i} shipped; " for i in range(6_000))
+    messages = [
+        {"role": "user", "content": one_line_history},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "which record shipped"},
+    ]
+
+    result = await logger.async_pre_call_deployment_hook(
+        kwargs={"model": "anthropic/claude-fable-5", "messages": messages},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert result is not None
+    truncated = result["messages"][0]["content"]
+    assert "[truncated for context window]" in truncated
+    assert len(truncated) < len(one_line_history) // 10
+    assert result["messages"][1:] == messages[1:]
+    assert "tools" not in result
+    assert result["litellm_call_id"] not in logger._compression_cache_by_call_id
+    assert result["litellm_metadata"]["compression_savings"]["tokens_saved"] > 0
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_leaves_request_untouched_when_only_tool_exchanges_would_be_dropped():
+    """
+    Tool exchanges with no room left even for a cut are dropped with no
+    placeholder, so when nothing else gets stubbed or truncated the hook must
+    send the original request rather than one missing its tool calls.
+    """
+    logger = CompressionInterceptionLogger(compression_trigger=5_000, compression_target=60)
+
+    def tool_exchange(tool_use_id: str, page: int) -> list[dict]:
+        orders = "".join(f"order {i} shipped; " for i in range(page * 1_000, (page + 1) * 1_000))
+        return [
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": tool_use_id, "name": "get_orders", "input": {"page": page}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": orders}],
+            },
+        ]
+
+    messages = [
+        {"role": "user", "content": "Fetch every page of orders"},
+        *tool_exchange("toolu_1", 0),
+        *tool_exchange("toolu_2", 1),
+        {"role": "assistant", "content": "Fetched both pages."},
+        {"role": "user", "content": "How many orders are there in total?"},
+    ]
+
+    result = await logger.async_pre_call_deployment_hook(
+        kwargs={"model": "anthropic/claude-fable-5", "messages": messages},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert result is not None
+    assert result["messages"] == messages
+    assert "tools" not in result
 
 
 @pytest.mark.asyncio
@@ -560,6 +631,7 @@ async def test_pre_call_hook_no_compression_records_no_savings(monkeypatch):
             "compressed_tokens": 100,
             "cache": {},
             "tools": [],
+            "truncated": False,
             "compression_skipped_reason": "below_trigger",
         },
     )
