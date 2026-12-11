@@ -117,6 +117,9 @@ if TYPE_CHECKING:
     from litellm.models.credentials import CredentialItem as CredentialItem
     from litellm.types.fine_tuning_job import LiteLLMFineTuningJob as LiteLLMFineTuningJob
     from litellm.types.llm_response_types import LLMResponseTypes as LLMResponseTypes
+    from litellm.types.llms.anthropic_messages.anthropic_response import (
+        AnthropicMessagesResponse as AnthropicMessagesResponse,
+    )
     from litellm.types.llms.openai import FineTuningJob as FineTuningJob
     from litellm.types.llms.openai import ResponsesAPIResponse as ResponsesAPIResponse
 else:

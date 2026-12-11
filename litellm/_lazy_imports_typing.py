@@ -4,6 +4,8 @@ them the names `litellm.__getattr__` resolves at run time."""
 # An untyped part of an imported name belongs to the module that defines it.
 # pyright: reportUnknownVariableType=false
 
+from collections.abc import Callable
+
 import litellm.integrations.azure_storage as azure_storage  # noqa: PLR0402  # type checkers do not read a namespace package off its parent
 import litellm.integrations.clickhouse as clickhouse  # noqa: PLR0402  # type checkers do not read a namespace package off its parent
 import litellm.integrations.datadog as datadog  # noqa: PLR0402  # type checkers do not read a namespace package off its parent
@@ -302,7 +304,6 @@ from litellm.litellm_core_utils.core_helpers import (
     without,
 )
 from litellm.litellm_core_utils.exception_mapping_utils import (
-    exception_type,
     mapped_stream_exception,
 )
 from litellm.litellm_core_utils.fallback_utils import (
@@ -1303,6 +1304,8 @@ from litellm.videos.main import (
 from litellm.videos.utils import (
     VideoGenerationRequestUtils,
 )
+
+exception_type: Callable[..., Exception]
 
 __all__ = [
     "AGENTIC_LOOP_CONTROL_KWARGS_KEYS",

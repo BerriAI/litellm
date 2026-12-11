@@ -41,6 +41,9 @@ from litellm.types.router_weights import RouterWeights
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.router_api import RoutingContext as RouterContext
+    from litellm.types.utils import (
+        CustomPricingLiteLLMParams as CustomPricingLiteLLMParams,  # noqa: PLC0414  # public re-export
+    )
 
 
 from .completion import CompletionRequest

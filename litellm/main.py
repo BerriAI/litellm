@@ -71,6 +71,137 @@ from litellm.utils import (
 )
 
 if TYPE_CHECKING:
+    from litellm._providers import (
+        NativeOutputAttemptResult as NativeOutputAttemptResult,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        anthropic_chat_completions as anthropic_chat_completions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        azure_ai_embedding as azure_ai_embedding,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        azure_anthropic_chat_completions as azure_anthropic_chat_completions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        azure_audio_transcriptions as azure_audio_transcriptions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        azure_chat_completions as azure_chat_completions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        azure_o1_chat_completions as azure_o1_chat_completions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        azure_text_completions as azure_text_completions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        base_llm_http_handler as base_llm_http_handler,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        bedrock_converse_chat_completion as bedrock_converse_chat_completion,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        bedrock_embedding as bedrock_embedding,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        bedrock_image_edit as bedrock_image_edit,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        bedrock_image_generation as bedrock_image_generation,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        bytez_transformation as bytez_transformation,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        codestral_text_completions as codestral_text_completions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        databricks_embedding as databricks_embedding,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        gdc_transformation as gdc_transformation,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        google_batch_embeddings as google_batch_embeddings,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        groq_chat_completions as groq_chat_completions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        heroku_transformation as heroku_transformation,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        huggingface_embed as huggingface_embed,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        lemonade_transformation as lemonade_transformation,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        nvidia_riva_audio_transcriptions as nvidia_riva_audio_transcriptions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        openai_audio_transcriptions as openai_audio_transcriptions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        openai_chat_completions as openai_chat_completions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        openai_image_variations as openai_image_variations,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        openai_like_chat_completion as openai_like_chat_completion,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        openai_like_embedding as openai_like_embedding,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        openai_text_completions as openai_text_completions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        ovhcloud_transformation as ovhcloud_transformation,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        predibase_chat_completions as predibase_chat_completions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        sagemaker_chat_completion as sagemaker_chat_completion,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        sagemaker_llm as sagemaker_llm,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        sap_gen_ai_hub_chat_completions as sap_gen_ai_hub_chat_completions,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        sap_gen_ai_hub_emb as sap_gen_ai_hub_emb,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        vertex_chat_completion as vertex_chat_completion,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        vertex_embedding as vertex_embedding,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        vertex_gemma_chat_completion as vertex_gemma_chat_completion,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        vertex_image_generation as vertex_image_generation,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        vertex_model_garden_chat_completion as vertex_model_garden_chat_completion,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        vertex_multimodal_embedding as vertex_multimodal_embedding,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        vertex_partner_models_chat_completion as vertex_partner_models_chat_completion,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
+        watsonx_chat_completion as watsonx_chat_completion,  # noqa: PLC0414  # public re-export
+    )
+
+if TYPE_CHECKING:
     from litellm.llms.base_llm.base_utils import BaseTokenCounter
     from litellm.router import Router
     from litellm.types.utils import TokenCountResponse

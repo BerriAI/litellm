@@ -22,7 +22,10 @@ _HEADER: Final = (
     ' it gives\nthem the names `litellm.__getattr__` resolves at run time."""\n\n'
     "# An untyped part of an imported name belongs to the module that defines it.\n"
     "# pyright: reportUnknownVariableType=false\n\n"
+    "from collections.abc import Callable\n"
 )
+# pyright reads an unannotated signature as partly unknown at every call site, so these keep a declared type.
+_DECLARED_TYPES: Final[Mapping[str, str]] = {"exception_type": "Callable[..., Exception]"}
 
 
 def _bound_names(node: ast.stmt) -> Iterator[str]:
@@ -88,6 +91,8 @@ def render() -> str:
     modules: Final = lazy_only_modules()
     attributes: Final = lazy_only_attributes()
     for name, (module, attribute) in attributes.items():
+        if name in _DECLARED_TYPES:
+            continue
         by_module[module].append(attribute if attribute == name else f"{attribute} as {name}")
     module_imports: Final = "".join(_module_import(name, path) for name, path in modules.items())
     attribute_imports: Final = "".join(
@@ -95,7 +100,8 @@ def render() -> str:
         for module, items in sorted(by_module.items())
     )
     exported: Final = "".join(f'    "{name}",\n' for name in sorted({*modules, *attributes}, key=_isort_key))
-    return f"{_HEADER}{module_imports}{attribute_imports}\n__all__ = [\n{exported}]\n"
+    declared: Final = "".join(f"{name}: {declared_type}\n" for name, declared_type in sorted(_DECLARED_TYPES.items()))
+    return f"{_HEADER}{module_imports}{attribute_imports}\n{declared}\n__all__ = [\n{exported}]\n"
 
 
 if __name__ == "__main__":

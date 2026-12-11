@@ -10,12 +10,12 @@ from urllib.parse import urlparse
 import httpx
 
 import litellm
+from litellm.litellm_core_utils import azure_model_router
 from litellm.litellm_core_utils.azure_model_router import (
     AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY as AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY,
 )
 from litellm.litellm_core_utils.azure_model_router import (
     azure_ai_route,
-    is_model_router_call,
     model_router_selected_model,
 )
 from litellm.litellm_core_utils.core_helpers import SupportsGet
@@ -350,7 +350,7 @@ class AzureFoundryModelInfo(BaseLLMModelInfo):
         caller-supplied name. The last two go through ``get_azure_ai_route`` so the model-router
         name heuristic lives in exactly one place.
         """
-        return is_model_router_call(model, hidden_params)
+        return azure_model_router.is_model_router_call(model, hidden_params)
 
     @staticmethod
     def get_api_base(api_base: str | None = None) -> str | None:
