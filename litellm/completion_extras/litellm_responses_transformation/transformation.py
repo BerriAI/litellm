@@ -621,6 +621,7 @@ _TOOL_ARGUMENTS_DELTA_EVENTS: Final = (
     ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value,
     ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA.value,
 )
+_USAGE_BEARING_EVENT_TYPES: Final = ("response.completed", "response.incomplete")
 
 
 _STREAM_ITEM: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
@@ -2469,7 +2470,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                         )
                     ]
                 )
-        elif event_type in ("response.completed", "response.incomplete"):
+        elif event_type in _USAGE_BEARING_EVENT_TYPES:
             response_data: Final = parsed_chunk.get("response", {})
             output_items: Final = response_data.get("output", []) if response_data else []
 
@@ -2583,6 +2584,8 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self,
         event: dict[str, object],  # mutable-ok: transform_streaming_response receives each chunk as a dict
     ) -> dict[str, object]:  # mutable-ok: translate_responses_chunk_to_openai_stream takes the event as a dict
+        if _responses_event_type(event) not in _USAGE_BEARING_EVENT_TYPES:
+            return event
         response: Final = as_str_mapping(event.get("response"))
         if response is None or self._usage_counts_filler is None:
             return event

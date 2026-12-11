@@ -1549,7 +1549,11 @@ _BRIDGED_PROMPT: Final = "What is the capital of France?"
 _BRIDGED_REPLY: Final = "The capital of France is Paris."
 
 
-def _bridged_responses_sse(usage: Mapping[str, object]) -> bytes:
+def _bridged_responses_sse(
+    usage: Mapping[str, object],
+    early_usage: Mapping[str, object] | None = None,
+    terminal_type: str = "response.completed",
+) -> bytes:
     response: Final = {
         "id": "resp_bridged",
         "object": "response",
@@ -1557,20 +1561,26 @@ def _bridged_responses_sse(usage: Mapping[str, object]) -> bytes:
         "model": "gpt-4o-mini",
         "output": [],
     }
+    in_progress: Final = {
+        **response,
+        "status": "in_progress",
+        **({} if early_usage is None else {"usage": early_usage}),
+    }
     events: Final = (
-        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {"type": "response.created", "sequence_number": 0, "response": in_progress},
+        {"type": "response.in_progress", "sequence_number": 1, "response": in_progress},
         {
             "type": "response.output_text.delta",
-            "sequence_number": 1,
+            "sequence_number": 2,
             "item_id": "msg_1",
             "output_index": 0,
             "content_index": 0,
             "delta": _BRIDGED_REPLY,
         },
         {
-            "type": "response.completed",
-            "sequence_number": 2,
-            "response": {**response, "status": "completed", "usage": usage},
+            "type": terminal_type,
+            "sequence_number": 3,
+            "response": {**response, "status": terminal_type.removeprefix("response."), "usage": usage},
         },
     )
     return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
@@ -1587,6 +1597,12 @@ class _ThreadRecordingEstimator:
         return _estimate_usage_safely(model, request_input, request, generated_text)
 
 
+@pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
+@pytest.mark.parametrize(
+    "early_usage",
+    [None, {"input_tokens": None, "output_tokens": None, "total_tokens": None}],
+    ids=["early_events_without_usage", "early_events_with_null_counts"],
+)
 @pytest.mark.parametrize(
     ("usage", "served", "estimates"),
     [
@@ -1622,7 +1638,11 @@ class _ThreadRecordingEstimator:
     ],
 )
 async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_counts_filled(
-    usage: Mapping[str, object], served: Callable[[int], tuple[int, int, int]], estimates: int
+    usage: Mapping[str, object],
+    served: Callable[[int], tuple[int, int, int]],
+    estimates: int,
+    early_usage: Mapping[str, object] | None,
+    terminal_type: str,
 ) -> None:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
@@ -1645,7 +1665,7 @@ async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_cou
         function_id="bridged-chat-usage",
     )
     responses_stream: Final = ResponsesAPIStreamingIterator(
-        response=httpx.Response(200, content=_bridged_responses_sse(usage)),
+        response=httpx.Response(200, content=_bridged_responses_sse(usage, early_usage, terminal_type)),
         model="gpt-4o-mini",
         responses_api_provider_config=OpenAIResponsesAPIConfig(),
         logging_obj=logging_obj,
