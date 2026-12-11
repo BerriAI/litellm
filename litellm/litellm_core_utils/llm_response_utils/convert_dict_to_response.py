@@ -69,6 +69,8 @@ from .get_headers import get_response_headers
 _MESSAGE_FIELDS: Final[frozenset[str]] = frozenset(Message.model_fields.keys())
 _CHOICES_FIELDS: Final[frozenset[str]] = frozenset(Choices.model_fields.keys())
 _MODEL_RESPONSE_FIELDS: Final[frozenset[str]] = frozenset(ModelResponse.model_fields.keys()) | {"usage"}
+_PROVIDER_COST_FIELDS: Final = frozenset({"cost", "cost_details"})
+_PROVIDER_USAGE: Final = TypeAdapter(Mapping[str, object])
 
 
 _ANNOTATION_ENTRIES: Final = TypeAdapter(tuple[object, ...])
@@ -1109,6 +1111,9 @@ def convert_to_model_response_object(
                 embedding_usage.completion_tokens = response_object["usage"].get("completion_tokens", 0)
                 embedding_usage.prompt_tokens = response_object["usage"].get("prompt_tokens", 0)
                 embedding_usage.total_tokens = response_object["usage"].get("total_tokens", 0)
+                provider_usage: Final = _PROVIDER_USAGE.validate_python(response_object["usage"])
+                for field in _PROVIDER_COST_FIELDS & provider_usage.keys():
+                    setattr(embedding_usage, field, provider_usage[field])
                 model_response_object.usage = embedding_usage
 
             if start_time is not None and end_time is not None:
