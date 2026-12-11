@@ -31,12 +31,12 @@ class _HasUsage(Protocol):
 
 def get_utc_datetime():
     import datetime as dt
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     if hasattr(dt, "UTC"):
         return datetime.now(dt.UTC)
     else:
-        return datetime.utcnow()
+        return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class LagoLogger(CustomLogger):

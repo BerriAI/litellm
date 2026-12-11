@@ -9583,7 +9583,7 @@ class ProxyConfig:
             if interval_hours is None and force_reload is False:
                 return  # No interval configured, skip reload
 
-            current_time: Final = datetime.utcnow()
+            current_time: Final = datetime.now(timezone.utc).replace(tzinfo=None)
 
             # Check if we need to reload based on interval or force reload
             should_reload = False
@@ -23581,7 +23581,7 @@ async def reload_anthropic_beta_headers(
 
         # Update pod's in-memory last reload time
         global last_anthropic_beta_headers_reload
-        current_time: Final = datetime.utcnow()
+        current_time: Final = datetime.now(timezone.utc).replace(tzinfo=None)
         last_anthropic_beta_headers_reload = current_time.isoformat()
 
         # Set force reload flag in database for other pods, preserving existing interval_hours
@@ -23692,7 +23692,7 @@ async def schedule_anthropic_beta_headers_reload(
             "message": f"Anthropic beta headers reload scheduled for every {hours} hours",
             "status": "success",
             "interval_hours": hours,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
         }
     except HTTPException:
         raise
@@ -23735,7 +23735,7 @@ async def cancel_anthropic_beta_headers_reload(
         return {
             "message": "Anthropic beta headers reload schedule cancelled",
             "status": "success",
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
         }
     except HTTPException:
         raise
@@ -23808,7 +23808,7 @@ async def get_anthropic_beta_headers_reload_status(
                 "next_run": None,
             }
 
-        current_time: Final = datetime.utcnow()
+        current_time: Final = datetime.now(timezone.utc).replace(tzinfo=None)
         next_run = None
 
         # Use pod's in-memory last reload time
