@@ -5880,7 +5880,7 @@ def _tag_matches_wildcard_configured_pattern(tags: Sequence[str], configured_tag
 
     pattern_router: Final = PatternMatchRouter()
     regex_pattern: Final = pattern_router.pattern_to_regex(configured_tag)
-    return any(re.match(pattern=regex_pattern, string=tag) for tag in tags)
+    return any(re.fullmatch(pattern=regex_pattern, string=tag) for tag in tags)
 
 
 def get_custom_labels_from_tags(tags: Sequence[str]) -> dict[str, str]:

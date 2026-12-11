@@ -77,7 +77,7 @@ def parse_model_quota_setting(setting: object) -> ModelQuotaPolicy | None:
 
 
 def _wildcard_matches(pattern: str, model: str) -> bool:
-    return re.match(_ROUTER_PATTERNS.pattern_to_regex(pattern), model) is not None
+    return re.fullmatch(_ROUTER_PATTERNS.pattern_to_regex(pattern), model) is not None
 
 
 def _router_specificity(pattern: str) -> tuple[int, int]:
@@ -245,11 +245,11 @@ def _patterns_tried_before(patterns: Sequence[str], regex: str) -> Sequence[str]
 
 def _team_pattern_serves(llm_router: "Router", team_id: str, pattern: str, model: str) -> bool:
     regex: Final = _ROUTER_PATTERNS.pattern_to_regex(pattern)
-    if re.match(regex, model) is None or _named_deployments(llm_router, model, team_id):
+    if re.fullmatch(regex, model) is None or _named_deployments(llm_router, model, team_id):
         return False
     team_router: Final = llm_router.registry().patterns(team=True).get(team_id)
     patterns: Final = () if team_router is None else tuple(team_router.patterns)
-    return not any(re.match(rival, model) is not None for rival in _patterns_tried_before(patterns, regex))
+    return not any(re.fullmatch(rival, model) is not None for rival in _patterns_tried_before(patterns, regex))
 
 
 def team_write_serves(llm_router: "Router | None", team_id: str, public_name: str, model: str) -> bool:
@@ -265,7 +265,7 @@ def team_write_serves(llm_router: "Router | None", team_id: str, public_name: st
 def _served_params(litellm_params: object, public_name: str, model: str) -> object:
     if "*" not in public_name or not is_str_keyed_mapping(litellm_params):
         return litellm_params
-    matched: Final = re.match(_ROUTER_PATTERNS.pattern_to_regex(public_name), model)
+    matched: Final = re.fullmatch(_ROUTER_PATTERNS.pattern_to_regex(public_name), model)
     called: Final = litellm_params.get("model")
     if matched is None or not isinstance(called, str):
         return litellm_params
