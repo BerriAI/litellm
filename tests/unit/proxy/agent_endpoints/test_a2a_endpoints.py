@@ -2616,6 +2616,38 @@ async def test_handle_stream_message_frames_a_mid_stream_guardrail_error_with_it
 
 
 @pytest.mark.asyncio
+async def test_handle_stream_message_keeps_internal_error_code_for_an_upstream_4xx_mid_stream():
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _handle_stream_message
+    from litellm.proxy.utils import ProxyLogging
+
+    async def fake_stream(**kwargs: object) -> AsyncIterator[dict[str, object]]:
+        yield {"jsonrpc": "2.0", "id": "req-1", "result": {"kind": "task", "id": "t-1"}}
+        raise litellm.NotFoundError(message="model gone", model="gpt-x", llm_provider="openai")
+
+    with ExitStack() as stack:
+        stack.enter_context(patch("litellm.a2a_protocol.main.A2A_SDK_AVAILABLE", True))
+        stack.enter_context(patch("litellm.a2a_protocol.asend_message_streaming", new=fake_stream))
+
+        response: Final = await _handle_stream_message(
+            api_base="http://upstream.local",
+            request_id="req-1",
+            params={"message": {"role": "user", "parts": [{"kind": "text", "text": "hi"}], "messageId": "msg-1"}},
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            request_data={"model": "a2a/test"},
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+        chunks: Final = [
+            chunk.decode() if isinstance(chunk, bytes) else chunk async for chunk in response.body_iterator
+        ]
+
+    error: Final = json.loads(chunks[-1].removeprefix("data: ").strip())["error"]
+    assert error["code"] == -32603
+    assert "data" not in error
+    assert "model gone" in error["message"]
+
+
+@pytest.mark.asyncio
 async def test_handle_stream_message_frames_upstream_call_failure_as_sse_error():
     """A failure raised before any event is streamed (with proxy hooks wired) is
     still delivered as a ``data:``-framed JSON-RPC error."""

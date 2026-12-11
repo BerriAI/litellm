@@ -336,6 +336,10 @@ def _jsonrpc_error(
 
 
 def _jsonrpc_stream_error(request_id: object, error: ProxyException) -> Mapping[str, object]:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": error.message}}
+
+
+def _jsonrpc_stream_guardrail_error(request_id: object, error: ProxyException) -> Mapping[str, object]:
     return {
         "jsonrpc": "2.0",
         "id": request_id,
@@ -579,6 +583,9 @@ async def _forward_jsonrpc_sse(
     def _serialize_error(proxy_exc: ProxyException) -> str:
         return f"data: {json.dumps(_jsonrpc_stream_error(request_id, proxy_exc))}\n\n"
 
+    def _serialize_guardrail_error(proxy_exc: ProxyException) -> str:
+        return f"data: {json.dumps(_jsonrpc_stream_guardrail_error(request_id, proxy_exc))}\n\n"
+
     if proxy_logging_obj is not None and user_api_key_dict is not None and request_data is not None:
         # Route streamed events through the shared streaming generator so the
         # post-call streaming hook (and therefore agent guardrails) inspects
@@ -594,6 +601,7 @@ async def _forward_jsonrpc_sse(
             proxy_logging_obj=proxy_logging_obj,
             serialize_chunk=_serialize_chunk,
             serialize_error=_serialize_error,
+            serialize_guardrail_error=_serialize_guardrail_error,
         )
     else:
 
@@ -708,6 +716,9 @@ async def _handle_stream_message(
                 def _sse_error(proxy_exc: ProxyException) -> str:
                     return _sse_event(_jsonrpc_stream_error(request_id, proxy_exc))
 
+                def _sse_guardrail_error(proxy_exc: ProxyException) -> str:
+                    return _sse_event(_jsonrpc_stream_guardrail_error(request_id, proxy_exc))
+
                 async for line in ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
                     response=a2a_stream,
                     user_api_key_dict=user_api_key_dict,
@@ -715,6 +726,7 @@ async def _handle_stream_message(
                     proxy_logging_obj=proxy_logging_obj,
                     serialize_chunk=_sse_chunk,
                     serialize_error=_sse_error,
+                    serialize_guardrail_error=_sse_guardrail_error,
                 ):
                     yield line
             else:

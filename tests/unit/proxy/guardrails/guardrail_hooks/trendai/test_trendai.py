@@ -962,7 +962,7 @@ async def test_payload_exceeding_max_scan_windows_is_rejected_without_scanning(
     assert scanned == []
     assert raised.value.status_code == 400
     (record,) = _guardrail_records(request_data)
-    assert record["guardrail_status"] == "guardrail_failed_to_respond"
+    assert record["guardrail_status"] == "guardrail_intervened"
 
 
 @pytest.mark.asyncio

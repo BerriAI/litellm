@@ -329,7 +329,13 @@ class TrendAIGuardrail(CustomGuardrail):
         *,
         event_type: GuardrailEventHooks | None,
     ) -> NoReturn:
-        self._record_failure(_SCAN_LIMIT_EXCEEDED_MESSAGE, request_data, started_at, event_type=event_type)
+        self._record(
+            MappingProxyType({"action": "block", "reason": _SCAN_LIMIT_EXCEEDED_MESSAGE}),
+            "guardrail_intervened",
+            request_data,
+            started_at,
+            event_type=event_type,
+        )
         raise GuardrailRaisedException(
             guardrail_name=self.guardrail_name,
             message=_SCAN_LIMIT_EXCEEDED_MESSAGE,
