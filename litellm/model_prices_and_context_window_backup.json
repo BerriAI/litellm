@@ -135333,6 +135333,14 @@
         "supports_xhigh_reasoning_effort": true
     },
     "gpt-6-luna-healthcare": {
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_12hr": 2.5e-07,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 5e-07,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-06,
+        "cache_creation_input_token_cost_above_12hr_priority": 5e-07,
+        "cache_creation_input_token_cost_above_272k_tokens": 2.5e-07,
+        "cache_creation_input_token_cost_above_272k_tokens_priority": 5e-07,
+        "cache_creation_input_token_cost_priority": 2.5e-07,
         "cache_read_input_token_cost": 1e-08,
         "cache_read_input_token_cost_above_272k_tokens": 2e-08,
         "cache_read_input_token_cost_above_272k_tokens_priority": 4e-08,
@@ -135393,6 +135401,14 @@
         "supports_xhigh_reasoning_effort": true
     },
     "gpt-6.1-terra-healthcare": {
+        "cache_creation_input_token_cost": 1.25e-06,
+        "cache_creation_input_token_cost_above_12hr": 2.5e-06,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 5e-06,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 1e-05,
+        "cache_creation_input_token_cost_above_12hr_priority": 5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens": 2.5e-06,
+        "cache_creation_input_token_cost_above_272k_tokens_priority": 5e-06,
+        "cache_creation_input_token_cost_priority": 2.5e-06,
         "cache_read_input_token_cost": 5e-08,
         "cache_read_input_token_cost_above_272k_tokens": 1e-07,
         "cache_read_input_token_cost_above_272k_tokens_priority": 2e-07,
@@ -135497,6 +135513,7 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_audio_input": true,
         "supports_computer_use": true,
         "supports_function_calling": true,
         "supports_max_reasoning_effort": true,
