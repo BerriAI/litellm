@@ -237,6 +237,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     thinking_on_by_default: ReadOnly[bool | None]
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
+    supports_safeguards: ReadOnly[bool | None]
     supports_per_turn_effort: ReadOnly[bool | None]
     supports_logprobs: ReadOnly[bool | None]
     supports_server_side_fallback: ReadOnly[bool | None]
@@ -4497,6 +4498,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_bedrock_native_structured_output",
         "supports_bedrock_native_structured_output_by_default",
         "supports_per_turn_control",
+        "supports_safeguards",
         "supports_per_turn_effort",
         "supports_logprobs",
         "supports_server_side_fallback",
