@@ -45,7 +45,8 @@ export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
     queryFn: ({ pageParam }: { pageParam: number }) => fetchArtifactList(pageParam, titleSearch),
     initialPageParam: 0,
     getNextPageParam: (last: ArtifactListResponse, pages: ArtifactListResponse[]) => {
-      return last.has_more ? pages.reduce((count, page) => count + page.artifacts.length, 0) : undefined;
+      if (!last.has_more) return undefined;
+      return last.next_offset ?? pages.reduce((count, page) => count + page.artifacts.length, 0);
     },
     enabled,
     retry: false,

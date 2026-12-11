@@ -53,6 +53,7 @@ const recorded: RecordedRequest[] = [];
 let pagedListing = false;
 let artifactsOff = false;
 let userSearchRefusal: string | null = null;
+let sharingTurnedOff = false;
 const requests = (method: string) => recorded.filter((request) => request.method === method);
 const userSearches = () =>
   recorded
@@ -79,7 +80,8 @@ const respond = async (request: Request): Promise<Response> => {
   if (request.method === "GET") {
     const term = url.searchParams.get("search")?.toLowerCase() ?? "";
     const offset = Number(url.searchParams.get("offset") ?? 0);
-    const matching = (pagedListing ? [OWNED, SHARED, OLDER] : [OWNED, SHARED]).filter((artifact) =>
+    const owned = sharingTurnedOff ? { ...OWNED, max_audience: "none" } : OWNED;
+    const matching = (pagedListing ? [owned, SHARED, OLDER] : [owned, SHARED]).filter((artifact) =>
       artifact.title.toLowerCase().includes(term),
     );
     return json({ artifacts: matching.slice(offset, offset + 2), has_more: matching.length > offset + 2, ...sharing });
@@ -106,6 +108,7 @@ describe("Artifacts page", () => {
     pagedListing = false;
     artifactsOff = false;
     userSearchRefusal = null;
+    sharingTurnedOff = false;
     vi.stubGlobal("fetch", vi.fn(respond));
   });
 
@@ -222,6 +225,30 @@ describe("Artifacts page", () => {
     await waitFor(() =>
       expect(requests("PATCH").map((request) => request.body)).toEqual([
         { expected_updated_at: OWNED.updated_at, visibility: "private", share_with: [] },
+      ]),
+    );
+  });
+
+  it("offers only the people already invited once an admin turned sharing off", async () => {
+    sharingTurnedOff = true;
+    const user = userEvent.setup();
+    renderPage();
+
+    await openShareDialog(user);
+    expect(await screen.findByText(/An admin has turned sharing off for this artifact/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Remove all invites" }));
+    const input = await screen.findByLabelText("Invite people");
+    await user.click(input);
+    await user.type(input, "o");
+    const list = await screen.findByTestId("paginated-multi-select-list");
+    expect(within(list).queryByText("bo@example.com")).not.toBeInTheDocument();
+    expect(userSearches()).toEqual([]);
+    await user.click(await within(list).findByText("ana@example.com"));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(requests("PATCH").map((request) => request.body)).toEqual([
+        { expected_updated_at: OWNED.updated_at, visibility: "private", share_with: ["u-ana"] },
       ]),
     );
   });
