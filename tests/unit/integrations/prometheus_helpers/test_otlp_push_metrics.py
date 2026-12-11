@@ -326,12 +326,12 @@ def test_built_exporter_splits_a_large_push_into_bounded_requests(
 def test_removed_counter_and_histogram_series_leave_the_push_window(keeps_prometheus: bool) -> None:
     from litellm.integrations.prometheus_helpers.otlp_push_metrics import PushedCounter, PushedHistogram
 
-    store = PushedSeriesStore()
-    suffix = "both" if keeps_prometheus else "otlp"
-    counter = PushedCounter(
+    store: Final = PushedSeriesStore()
+    suffix: Final = "both" if keeps_prometheus else "otlp"
+    counter: Final = PushedCounter(
         f"evicted_counter_{suffix}", "d", ["user"], push_store=store, keeps_prometheus=keeps_prometheus
     )
-    histogram = PushedHistogram(
+    histogram: Final = PushedHistogram(
         f"evicted_histogram_{suffix}", "d", ["user"], push_store=store, keeps_prometheus=keeps_prometheus
     )
     try:
@@ -342,7 +342,7 @@ def test_removed_counter_and_histogram_series_leave_the_push_window(keeps_promet
         counter.remove("evicted")
         histogram.remove("evicted")
 
-        drained = store.drain()
+        drained: Final = store.drain()
         assert set(drained.counters[counter._push_name]) == {("kept",)}
         assert set(drained.histograms[histogram._push_name]) == {("kept",)}
     finally:
@@ -352,7 +352,7 @@ def test_removed_counter_and_histogram_series_leave_the_push_window(keeps_promet
 
 
 def test_expired_gauge_labels_are_released_when_the_scrape_keeps_the_children() -> None:
-    now = [0.0]
+    now: Final = [0.0]
     store: Final = PushedSeriesStore(gauge_ttl_seconds=60, clock=lambda: now[0])
     budget: Final = PushedGauge("t_ttl_both", "budget", labelnames=["key"], push_store=store, keeps_prometheus=True)
     try:

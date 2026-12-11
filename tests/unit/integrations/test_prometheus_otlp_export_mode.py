@@ -247,7 +247,7 @@ def test_end_user_series_evicted_by_the_end_user_cap_are_not_pushed(
     name: Final = "litellm_proxy_total_requests_metric"
 
     for index in range(50):
-        labels = _label_values(logger, name, end_user=f"end-user-{index}")
+        labels: Final = _label_values(logger, name, end_user=f"end-user-{index}")
         logger.litellm_proxy_total_requests_metric.labels(**labels).inc()
         logger._track_end_user_metric_series(logger.litellm_proxy_total_requests_metric, name, labels)
     logger.otlp_metrics_pusher.push()
@@ -290,7 +290,7 @@ def test_a_gauge_expired_by_the_default_ttl_leaves_the_push_and_frees_its_series
     logger, exporter = pushing_logger("otlp")
     assert logger.otlp_metrics_pusher is not None
     name: Final = "litellm_remaining_api_key_budget_metric"
-    now = [time.monotonic()]
+    now: Final = [time.monotonic()]
     monkeypatch.setattr(bounded_prometheus_series_tracker.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(logger.otlp_metrics_pusher._store, "clock", lambda: now[0])
 
@@ -322,7 +322,7 @@ def test_a_gauge_the_push_expired_frees_its_series_slot_before_the_next_idle_che
     logger, exporter = pushing_logger("otlp")
     assert logger.otlp_metrics_pusher is not None
     name: Final = "litellm_remaining_api_key_budget_metric"
-    now = [time.monotonic()]
+    now: Final = [time.monotonic()]
     monkeypatch.setattr(bounded_prometheus_series_tracker.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(logger.otlp_metrics_pusher._store, "clock", lambda: now[0])
 
@@ -348,7 +348,7 @@ def test_a_gauge_refreshed_after_the_push_expired_it_keeps_its_series_slot(monke
         PrometheusSeriesLimits,
     )
 
-    now = [1000.0]
+    now: Final = [1000.0]
     monkeypatch.setattr(bounded_prometheus_series_tracker.time, "monotonic", lambda: now[0])
     tracker: Final = BoundedPrometheusSeriesTracker()
     limits: Final = PrometheusSeriesLimits(max_series=2, ttl_seconds=600, cleanup_interval_seconds=86400)
