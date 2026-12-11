@@ -650,6 +650,7 @@ def video_remix(
             litellm_params={
                 "litellm_call_id": litellm_call_id,
                 **video_remix_request_params,
+                **litellm_params.model_dump(include=set(CustomPricingLiteLLMParams.model_fields), exclude_none=True),
             },
             custom_llm_provider=custom_llm_provider,
         )
