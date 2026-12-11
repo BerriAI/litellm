@@ -1921,3 +1921,24 @@ async def test_a_sharing_change_is_held_to_the_limit_on_its_page_and_can_always_
     assert [person.user_id for person in already_invited.shared_with] == ["guest", "mate"]
     assert ([person.user_id for person in removed.shared_with], removed.max_audience) == (["mate"], "none")
     assert _invited_ids(prisma, page.artifact_id) == ["mate"]
+
+
+@pytest.mark.asyncio
+async def test_with_sharing_off_a_name_only_ever_means_someone_already_invited():
+    """``guest`` was invited before leaving the owner's organization. ``twin`` is in it and has ``guest`` as an
+    email address, so the directory would give ``twin`` for that name."""
+    users = {
+        "owner": {"orgs": ["org-1"], "user_email": "owner@example.com"},
+        "guest": {"orgs": ["org-1"], "user_email": "guest@example.com"},
+        "twin": {"orgs": ["org-1"], "user_email": "guest"},
+    }
+    prisma = fake_prisma(users)
+    page = await _publish(prisma, OWNER_WITHOUT_A_TEAM, share_with=["guest"])
+    _keep_organizations_apart(prisma)
+    users["guest"]["orgs"] = prisma.users["guest"]["orgs"] = ["org-2"]
+    await limits.set_limit(prisma, "gateway", None, "none", "root")
+
+    named_again = await _share(prisma, page.artifact_id, OWNER_WITHOUT_A_TEAM, add=["guest"])
+
+    assert [person.user_id for person in named_again.shared_with] == ["guest"]
+    assert _invited_ids(prisma, page.artifact_id) == ["guest"]

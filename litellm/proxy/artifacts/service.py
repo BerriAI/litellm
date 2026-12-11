@@ -1124,7 +1124,8 @@ async def prepare_sharing(
     """A change to who can open an artifact, checked and ready to save. ``add`` and ``remove`` name people by
     exact email address or user id. They change the invites one person at a time, so two changes made at the
     same moment both land. A name that is not exactly one person's refuses the whole change and says who it
-    could be."""
+    could be. Under a limit that allows no invites, ``add`` is looked up among the people already invited and
+    nowhere else, so it can never bring in someone new."""
     existing: Final = await _found(prisma_client, artifact_id)
     if existing is None or not can_edit(existing, viewer):
         return NOT_FOUND
@@ -1138,11 +1139,14 @@ async def prepare_sharing(
     if refused is not None:
         return refused
     before: Final = _as_artifact(existing, viewer, sharing)
-    if not sharing.limit.allows("users") and not all(_is_invited(name, before.shared_with) for name in add):
+    invites_open: Final = sharing.limit.allows("users")
+    if not invites_open and not all(_is_invited(name, before.shared_with) for name in add):
         return _over_limit(sharing.limit)
     joining: Final = _named(
         add,
-        await _in_directory(prisma_client, add, viewer, sharing) if add else (),
+        await _in_directory(prisma_client, add, viewer, sharing)
+        if add and invites_open
+        else tuple(_among(name, before.shared_with) for name in add),
         "matches nobody you can share with",
     )
     leaving: Final = _named(
