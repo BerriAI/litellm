@@ -12,7 +12,7 @@ litellm-redaction.workspace = true
 litellm-llms-types.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 serde_path_to_error = "0.1"
 strum.workspace = true
 thiserror.workspace = true
