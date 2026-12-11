@@ -11,7 +11,9 @@ from websockets.http11 import Request
 from websockets.typing import Subprotocol
 
 import litellm
+from litellm.llms.openai.realtime.handler import OpenAIRealtime
 from litellm.llms.zoom_ai.common_utils import ZOOM_AI_TRACKING_ID_PREFIX
+from litellm.llms.zoom_ai.realtime.handler import ZoomAIRealtime
 from litellm.realtime_api.main import realtime_health_check
 
 _JSON: Final = TypeAdapter(object)
@@ -57,7 +59,7 @@ def _voice_agent_url(server: Server) -> str:
 
 @pytest.mark.asyncio
 async def test_a_session_opens_the_v2_voice_agent_and_starts_it_with_the_deployment_llm() -> None:
-    voice_agent: Final = _FakeVoiceAgent()
+    voice_agent: Final = _FakeVoiceAgent(session_update_reply={"type": "session.updated", "session": {"id": "sess_1"}})
     client_sent: Final = asyncio.Event()
     client_received: Final[list[str]] = []  # mutable-ok: records what the proxy relays to the client
 
@@ -171,6 +173,15 @@ async def test_the_health_check_opens_the_v2_voice_agent_with_the_env_key_like_a
     assert voice_agent.handshakes[0].headers["Authorization"] == "Bearer <ZOOM_ENV_KEY>"
     assert voice_agent.handshakes[0].headers["x-zm-trackingid"].startswith(ZOOM_AI_TRACKING_ID_PREFIX)
     assert voice_agent.subprotocols == ["voice-agent.zoom.v2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("handler", "provider"), ((OpenAIRealtime, "OpenAI"), (ZoomAIRealtime, "Zoom AI")))
+async def test_a_session_without_a_key_names_the_provider_that_needs_one(
+    handler: type[OpenAIRealtime], provider: str
+) -> None:
+    with pytest.raises(ValueError, match=f"^api_key is required for {provider} realtime calls$"):
+        await handler().async_realtime(model="voice-agent", websocket=MagicMock(), logging_obj=MagicMock(), api_key=None)
 
 
 _BYOL_PARAMS: Final = {"byol_provider": "anthropic", "byol_model": "claude-haiku-5-5", "byol_api_key": "<BYOL_KEY>"}

@@ -22,6 +22,14 @@ _LISTEN_24K: Final = {"format": {"type": "pcm16", "rate": 24000}}
 _BYOL_THINK: Final = {
     "provider": {"type": "anthropic", "model": "claude-haiku-5-5", "headers": {"X-Api-Key": "<BYOL_KEY>"}}
 }
+_SESSION_UPDATED: Final = json.dumps({"type": "session.updated", "session": {"id": "sess_1"}})
+_REFUSED_VOICE: Final = json.dumps(
+    {"type": "error", "error": {"type": "invalid_request_error", "message": "unsupported voice 'bob'"}}
+)
+_ITEM: Final = {
+    "type": "conversation.item.create",
+    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
+}
 _ZOOM_SESSION_CREATED: Final = {
     "type": "session.created",
     "session": {
@@ -68,6 +76,12 @@ async def _send_all(backend: ZoomAIVoiceAgentBackend, *events: Mapping[str, obje
         await backend.send(json.dumps(event))
 
 
+async def _send_each_and_read_zoom_answer(backend: ZoomAIVoiceAgentBackend, *events: Mapping[str, object]) -> None:
+    for event in events:
+        await backend.send(json.dumps(event))
+        await backend.recv()
+
+
 @pytest.mark.asyncio
 async def test_a_ga_session_update_reaches_zoom_as_listen_think_and_speak() -> None:
     zoom: Final = _FakeZoomSocket()
@@ -104,7 +118,7 @@ async def test_a_ga_session_update_reaches_zoom_as_listen_think_and_speak() -> N
                 "listen": {
                     "format": {"type": "pcm16", "rate": 16000},
                     "transcription": {"language": "en"},
-                    "turn_detection": {"interrupt_response": False},
+                    "turn_detection": {"create_response": True, "interrupt_response": False},
                 },
                 "think": {
                     "instructions": "Be brief.",
@@ -120,9 +134,9 @@ async def test_a_ga_session_update_reaches_zoom_as_listen_think_and_speak() -> N
 
 @pytest.mark.asyncio
 async def test_input_audio_is_read_at_the_client_rate_across_updates_and_at_24_khz_when_it_names_none() -> None:
-    zoom: Final = _FakeZoomSocket()
+    zoom: Final = _FakeZoomSocket(*(_SESSION_UPDATED,) * 3)
 
-    await _send_all(
+    await _send_each_and_read_zoom_answer(
         ZoomAIVoiceAgentBackend(zoom),
         {"type": "session.update", "session": {"audio": {"input": {"format": {"type": "audio/pcm"}}}}},
         {"type": "session.update", "session": {"audio": {"input": {"format": {"type": "audio/pcm", "rate": 8000}}}}},
@@ -138,9 +152,9 @@ async def test_input_audio_is_read_at_the_client_rate_across_updates_and_at_24_k
 
 @pytest.mark.asyncio
 async def test_a_text_only_session_stays_text_only_across_later_updates() -> None:
-    zoom: Final = _FakeZoomSocket()
+    zoom: Final = _FakeZoomSocket(*(_SESSION_UPDATED,) * 3)
 
-    await _send_all(
+    await _send_each_and_read_zoom_answer(
         ZoomAIVoiceAgentBackend(zoom),
         {"type": "session.update", "session": {"output_modalities": ["text"]}},
         {"type": "session.update", "session": {"instructions": "Now answer in French."}},
@@ -182,15 +196,30 @@ async def test_under_drop_params_turning_server_vad_off_stops_zoom_answering_and
 
 
 @pytest.mark.asyncio
+async def test_under_drop_params_a_turn_detection_sent_after_turning_it_off_turns_zoom_answers_back_on() -> None:
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED, _SESSION_UPDATED)
+
+    await _send_each_and_read_zoom_answer(
+        ZoomAIVoiceAgentBackend(zoom, drop_params=True),
+        {"type": "session.update", "session": {"audio": {"input": {"turn_detection": None}}}},
+        {"type": "session.update", "session": {"audio": {"input": {"turn_detection": {"type": "server_vad"}}}}},
+    )
+
+    assert [event["session"]["listen"]["turn_detection"] for event in zoom.sent_events()] == [
+        {"create_response": False, "interrupt_response": False},
+        {"create_response": True, "interrupt_response": True},
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("setting", "param"),
     (
-        ({"audio": {"input": {"format": {"type": "audio/pcmu"}}}}, "audio.input.format"),
         ({"audio": {"input": {"noise_reduction": {"type": "near_field"}}}}, "audio.input.noise_reduction"),
         ({"audio": {"input": {"transcription": {"model": "gpt-4o-transcribe"}}}}, "audio.input.transcription.model"),
         ({"audio": {"input": {"transcription": {"prompt": "LiteLLM"}}}}, "audio.input.transcription.prompt"),
         ({"audio": {"input": {"turn_detection": None}}}, "audio.input.turn_detection"),
-        ({"audio": {"input": {"turn_detection": {"type": "semantic_vad"}}}}, "audio.input.turn_detection.type"),
+        ({"audio": {"input": {"turn_detection": {"type": "near_field_vad"}}}}, "audio.input.turn_detection.type"),
         ({"audio": {"input": {"turn_detection": {"threshold": 0.7}}}}, "audio.input.turn_detection.threshold"),
         ({"audio": {"input": {"turn_detection": {"silence_duration_ms": 200}}}}, "audio.input.turn_detection.silence_duration_ms"),
         ({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}}, "audio.output.format"),
@@ -201,21 +230,75 @@ async def test_under_drop_params_turning_server_vad_off_stops_zoom_answering_and
         ({"prompt": {"id": "pmpt_1"}}, "prompt"),
         ({"tracing": "auto"}, "tracing"),
         ({"include": ["item.input_audio_transcription.logprobs"]}, "include"),
+        ({"reasoning": {"effort": "low", "summary": "auto"}}, "reasoning"),
+        ({"parallel_tool_calls": False}, "parallel_tool_calls"),
     ),
 )
 async def test_a_setting_zoom_cannot_honor_is_refused_and_leaves_the_session_as_it_was(
     setting: Mapping[str, object], param: str
 ) -> None:
-    zoom: Final = _FakeZoomSocket()
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
     backend: Final = ZoomAIVoiceAgentBackend(zoom, think_provider=_BYOL)
 
     with pytest.raises(RealtimeTranscriptionProtocolError, match=rf"cannot honor session\.{param}\. Set drop_params"):
         await _send_all(backend, {"type": "session.update", "session": {"output_modalities": ["text"], **setting}})
-    await _send_all(backend, {"type": "response.create"})
+    await _send_each_and_read_zoom_answer(backend, {"type": "response.create"})
 
     assert zoom.sent_events() == [
         {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": _BYOL_THINK, "speak": {}}},
         {"type": "response.create"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", (False, True))
+@pytest.mark.parametrize(
+    ("setting", "param"),
+    (
+        ({"audio": {"input": {"format": {"type": "audio/pcmu"}}}}, "audio.input.format"),
+        ({"audio": {"input": {"format": {"type": "audio/pcma"}}}}, "audio.input.format"),
+        ({"audio": {"output": {"format": {"type": "audio/pcmu"}}}}, "audio.output.format"),
+    ),
+)
+async def test_an_audio_encoding_zoom_cannot_read_or_speak_is_refused_even_under_drop_params(
+    setting: Mapping[str, object], param: str, drop_params: bool
+) -> None:
+    zoom: Final = _FakeZoomSocket()
+
+    with pytest.raises(RealtimeTranscriptionProtocolError, match=rf"cannot honor session\.{param}$"):
+        await _send_all(
+            ZoomAIVoiceAgentBackend(zoom, drop_params=drop_params), {"type": "session.update", "session": setting}
+        )
+
+    assert zoom.sent_events() == []
+
+
+@pytest.mark.asyncio
+async def test_semantic_vad_and_a_reasoning_effort_reach_zoom_without_drop_params() -> None:
+    zoom: Final = _FakeZoomSocket()
+
+    await _send_all(
+        ZoomAIVoiceAgentBackend(zoom),
+        {
+            "type": "session.update",
+            "session": {
+                "reasoning": {"effort": "low"},
+                "audio": {
+                    "input": {"turn_detection": {"type": "semantic_vad", "eagerness": "auto", "create_response": False}}
+                },
+            },
+        },
+    )
+
+    assert zoom.sent_events() == [
+        {
+            "type": "session.update",
+            "session": {
+                "listen": {**_LISTEN_24K, "turn_detection": {"create_response": False, "interrupt_response": True}},
+                "think": {"reasoning": {"effort": "low"}},
+                "speak": {},
+            },
+        }
     ]
 
 
@@ -263,7 +346,11 @@ async def test_default_values_of_settings_zoom_cannot_honor_pass() -> None:
     assert zoom.sent_events() == [
         {
             "type": "session.update",
-            "session": {"listen": _LISTEN_24K, "think": {}, "speak": {"format": {"type": "pcm16", "rate": 16000}}},
+            "session": {
+                "listen": {**_LISTEN_24K, "turn_detection": {"create_response": True, "interrupt_response": True}},
+                "think": {},
+                "speak": {"format": {"type": "pcm16", "rate": 16000}},
+            },
         }
     ]
 
@@ -281,7 +368,6 @@ async def test_drop_params_drops_every_setting_zoom_cannot_honor_and_keeps_the_r
                 "tracing": "auto",
                 "audio": {
                     "input": {
-                        "format": {"type": "audio/pcma"},
                         "noise_reduction": {"type": "far_field"},
                         "transcription": {"model": "gpt-4o-transcribe", "language": "en"},
                         "turn_detection": {"type": "semantic_vad", "eagerness": "low", "create_response": False},
@@ -296,7 +382,11 @@ async def test_drop_params_drops_every_setting_zoom_cannot_honor_and_keeps_the_r
         {
             "type": "session.update",
             "session": {
-                "listen": {**_LISTEN_24K, "transcription": {"language": "en"}, "turn_detection": {"create_response": False}},
+                "listen": {
+                    **_LISTEN_24K,
+                    "transcription": {"language": "en"},
+                    "turn_detection": {"create_response": False, "interrupt_response": True},
+                },
                 "think": {"instructions": "Be brief."},
                 "speak": {},
             },
@@ -306,41 +396,99 @@ async def test_drop_params_drops_every_setting_zoom_cannot_honor_and_keeps_the_r
 
 @pytest.mark.asyncio
 async def test_a_client_that_skips_session_update_still_opens_a_zoom_session_first() -> None:
-    zoom: Final = _FakeZoomSocket()
-    item: Final = {
-        "type": "conversation.item.create",
-        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
-    }
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
 
-    await _send_all(ZoomAIVoiceAgentBackend(zoom), item, {"type": "response.create"})
+    await _send_all(backend, _ITEM, {"type": "response.create"})
+    await backend.recv()
 
     assert zoom.sent_events() == [
         {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": {}, "speak": {}}},
-        item,
+        _ITEM,
         {"type": "response.create"},
     ]
 
 
 @pytest.mark.asyncio
 async def test_a_session_zoom_refused_the_first_update_of_opens_with_defaults_before_the_next_event() -> None:
-    zoom: Final = _FakeZoomSocket(
-        json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "unsupported voice 'bob'"}})
-    )
+    zoom: Final = _FakeZoomSocket(_REFUSED_VOICE, _SESSION_UPDATED)
     backend: Final = ZoomAIVoiceAgentBackend(zoom, think_provider=_BYOL)
-    item: Final = {
-        "type": "conversation.item.create",
-        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
-    }
 
-    await _send_all(backend, {"type": "session.update", "session": {"audio": {"output": {"voice": "bob"}}}})
+    await _send_each_and_read_zoom_answer(
+        backend, {"type": "session.update", "session": {"audio": {"output": {"voice": "bob"}}}}
+    )
+    await _send_all(backend, _ITEM, {"type": "response.create"})
     await backend.recv()
-    await _send_all(backend, item, {"type": "response.create"})
 
     assert zoom.sent_events() == [
         {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": _BYOL_THINK, "speak": {"voice": "bob"}}},
         {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": _BYOL_THINK, "speak": {}}},
-        item,
+        _ITEM,
         {"type": "response.create"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_events_sent_before_zoom_answers_the_first_update_wait_for_an_accepted_session_in_order() -> None:
+    zoom: Final = _FakeZoomSocket(_REFUSED_VOICE, _SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+    refused_update: Final = {"type": "session.update", "session": {"audio": {"output": {"voice": "bob"}}}}
+    default_update: Final = {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": {}, "speak": {}}}
+    later_item: Final = {**_ITEM, "event_id": "evt_later"}
+
+    await _send_all(backend, refused_update, _ITEM, {"type": "response.create"})
+    sent_before_zoom_answered: Final = zoom.sent_events()
+    await backend.recv()
+    await _send_all(backend, later_item)
+    sent_before_zoom_accepted: Final = zoom.sent_events()
+    await backend.recv()
+
+    assert sent_before_zoom_answered == [
+        {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": {}, "speak": {"voice": "bob"}}}
+    ]
+    assert sent_before_zoom_accepted == [*sent_before_zoom_answered, default_update]
+    assert zoom.sent_events() == [*sent_before_zoom_accepted, _ITEM, {"type": "response.create"}, later_item]
+
+
+@pytest.mark.asyncio
+async def test_when_zoom_refuses_the_default_session_too_waiting_events_reach_zoom_without_another_retry() -> None:
+    zoom: Final = _FakeZoomSocket(_REFUSED_VOICE, json.dumps({"type": "error", "error": {"message": "bad BYOL key"}}))
+    backend: Final = ZoomAIVoiceAgentBackend(zoom, think_provider=_BYOL)
+
+    await _send_all(backend, {"type": "session.update", "session": {"audio": {"output": {"voice": "bob"}}}}, _ITEM)
+    await backend.recv()
+    await backend.recv()
+    await _send_all(backend, {"type": "response.create"})
+
+    assert zoom.sent_events() == [
+        {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": _BYOL_THINK, "speak": {"voice": "bob"}}},
+        {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": _BYOL_THINK, "speak": {}}},
+        _ITEM,
+        {"type": "response.create"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_update_zoom_refuses_leaves_the_audio_rate_and_output_as_zoom_last_accepted_them() -> None:
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED, _REFUSED_VOICE, _SESSION_UPDATED)
+
+    await _send_each_and_read_zoom_answer(
+        ZoomAIVoiceAgentBackend(zoom),
+        {"type": "session.update", "session": {"audio": {"input": {"format": {"type": "audio/pcm", "rate": 16000}}}}},
+        {
+            "type": "session.update",
+            "session": {
+                "output_modalities": ["text"],
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 8000}}, "output": {"voice": "bob"}},
+            },
+        },
+        {"type": "session.update", "session": {"instructions": "Be brief."}},
+    )
+
+    assert [(event["session"]["listen"], event["session"]["speak"]) for event in zoom.sent_events()] == [
+        ({"format": {"type": "pcm16", "rate": 16000}}, {}),
+        ({"format": {"type": "pcm16", "rate": 8000}}, None),
+        ({"format": {"type": "pcm16", "rate": 16000}}, {}),
     ]
 
 
@@ -376,13 +524,11 @@ async def test_the_byol_key_goes_in_every_session_update_until_zoom_accepts_it()
 async def test_a_response_override_zoom_refuses_is_dropped_only_under_drop_params(
     drop_params: bool, forwarded: Mapping[str, object]
 ) -> None:
-    zoom: Final = _FakeZoomSocket()
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom, drop_params=drop_params)
 
-    await _send_all(
-        ZoomAIVoiceAgentBackend(zoom, drop_params=drop_params),
-        {"type": "session.update", "session": {}},
-        {"type": "response.create", "event_id": "evt_2", "response": {"instructions": "Shout."}},
-    )
+    await _send_each_and_read_zoom_answer(backend, {"type": "session.update", "session": {}})
+    await _send_all(backend, {"type": "response.create", "event_id": "evt_2", "response": {"instructions": "Shout."}})
 
     assert zoom.sent_events() == [
         {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": {}, "speak": {}}},
@@ -426,7 +572,7 @@ async def test_zoom_session_events_reach_the_client_as_ga_sessions_naming_the_bi
                 "input": {
                     "format": {"type": "audio/pcm", "rate": 16000},
                     "transcription": {"language": "en"},
-                    "turn_detection": {"type": "server_vad", "create_response": True, "interrupt_response": True},
+                    "turn_detection": {"type": "semantic_vad", "create_response": True, "interrupt_response": True},
                 },
                 "output": {"format": {"type": "audio/pcm", "rate": 16000}, "voice": "jenna"},
             },

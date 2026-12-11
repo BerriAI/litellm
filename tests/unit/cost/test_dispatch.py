@@ -13329,6 +13329,50 @@ def test_zoom_ai_byol_session_also_bills_the_llm_tokens_at_the_byol_model_rates(
     )
 
 
+@pytest.mark.parametrize(
+    ("custom_rates", "llm_token_cost"),
+    (
+        ({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, 0.0),
+        ({"input_cost_per_token": 2e-06, "output_cost_per_token": 5e-06}, 36 * 2e-06 + 12 * 5e-06),
+        ({}, 36 * 1e-06 + 12 * 4e-06),
+    ),
+)
+def test_zoom_ai_byol_custom_token_rates_win_over_the_byol_model_rates(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    custom_rates: dict[str, float],
+    llm_token_cost: float,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "byol-test-llm",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "output_cost_per_token": 4e-06},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "zoom-byol-deployment",
+        {"litellm_provider": "zoom_ai", "mode": "realtime", "input_cost_per_second": 0.001, **custom_rates},
+    )
+    litellm.get_model_info.cache_clear()
+    start_time: Final = datetime.datetime(2025, 1, 1)
+    logging_obj: Final = _live_logging_object(start_time, start_time + datetime.timedelta(seconds=90))
+    logging_obj.model_call_details[ZOOM_AI_BYOL_LLM_KEY] = "openai/byol-test-llm"
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results(
+            {"type": "session.created", "session": {"model": "voice-agent-byol"}},
+            {"type": "response.done", "response": {"usage": {"input_tokens": 36, "output_tokens": 12}}},
+        ),
+        combined_usage_object=Usage(prompt_tokens=36, completion_tokens=12, total_tokens=48),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent-byol",
+        litellm_logging_obj=logging_obj,
+        custom_pricing_model="zoom-byol-deployment",
+    )
+
+    assert cost == pytest.approx(90 * 0.001 + llm_token_cost)
+
+
 def test_xai_realtime_missing_rates_bills_nothing(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(
         litellm.model_cost,

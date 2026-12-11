@@ -1,7 +1,7 @@
 """Zoom AI Voice Agent on the `/v1/realtime` endpoint. This requires websockets and runs only on the LiteLLM Proxy."""
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, ClassVar, Final
 
 from litellm.constants import REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES, ZOOM_AI_VOICE_AGENT_URL
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 class ZoomAIRealtime(OpenAIRealtime):
     """One per session, since each deployment can bring its own LLM"""
+
+    _PROVIDER_NAME: ClassVar[str] = "Zoom AI"
 
     def __init__(self, think_provider: ZoomAIThinkProvider | None = None) -> None:
         super().__init__()

@@ -1013,8 +1013,9 @@ async def _zoom_ai_realtime(
         )
         return
     think_provider: Final = zoom_ai_think_provider(model, deployment_params)
-    if think_provider is not None:
-        logging_obj.model_call_details[ZOOM_AI_BYOL_LLM_KEY] = think_provider.cost_map_name()
+    logging_obj.model_call_details[ZOOM_AI_BYOL_LLM_KEY] = (
+        None if think_provider is None else think_provider.cost_map_name()
+    )
     await ZoomAIRealtime(think_provider=think_provider).async_realtime(
         model=model,
         websocket=websocket,

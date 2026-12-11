@@ -504,7 +504,15 @@ def _candidate_realtime_token_costs(
         return None
 
 
-def _cost_map_entry_declares_pricing(model_name: str, custom_llm_provider: str) -> bool:
+def _prices_tokens(entry: Mapping[str, object]) -> bool:
+    return any(value is not None and "cost_per" in field and "token" in field for field, value in entry.items())
+
+
+def _cost_map_entry_declares_pricing(
+    model_name: str,
+    custom_llm_provider: str,
+    prices: Callable[[Mapping[str, object]], bool] = cost_map_entry_prices_anything,
+) -> bool:
     """Whether the entry behind ``model_name`` sets any rate of its own, even a zero one.
 
     The name is resolved the way ``get_model_info`` resolves it before the raw entry is read,
@@ -518,7 +526,7 @@ def _cost_map_entry_declares_pricing(model_name: str, custom_llm_provider: str) 
         litellm.model_cost.get(model_name),
         litellm.model_cost.get(f"{custom_llm_provider}/{model_name}"),
     )
-    return any(entry is not None and cost_map_entry_prices_anything(entry) for entry in entries)
+    return any(entry is not None and prices(entry) for entry in entries)
 
 
 def _first_priced_realtime_token_costs(
@@ -609,6 +617,10 @@ def handle_realtime_stream_cost_calculation(
             data_residency=None,
         )
         if zoom_ai_byol_llm is not None
+        and not (
+            custom_pricing_model is not None
+            and _cost_map_entry_declares_pricing(custom_pricing_model, custom_llm_provider, _prices_tokens)
+        )
         else _first_priced_realtime_token_costs(
             potential_model_names=potential_model_names,
             combined_usage_object=combined_usage_object,

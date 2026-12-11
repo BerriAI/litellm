@@ -7,7 +7,7 @@ This requires websockets, and is currently only supported on LiteLLM Proxy.
 import asyncio
 import ssl
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, ClassVar, Final, Literal
 
 from pydantic import TypeAdapter
 
@@ -92,6 +92,8 @@ class OpenAIRealtime(OpenAIChatCompletion):
     - _get_additional_headers(): Extra headers beyond Authorization
     - _get_ssl_config(): SSL configuration for WebSocket connection
     """
+
+    _PROVIDER_NAME: ClassVar[str] = "OpenAI"
 
     def _get_default_api_base(self) -> str:
         """
@@ -215,7 +217,7 @@ class OpenAIRealtime(OpenAIChatCompletion):
         if api_base is None:
             api_base = self._get_default_api_base()
         if api_key is None:
-            raise ValueError("api_key is required for realtime calls")
+            raise ValueError(f"api_key is required for {self._PROVIDER_NAME} realtime calls")
 
         # Use all query params if provided, else fallback to just model
         if query_params is None:
