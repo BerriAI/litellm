@@ -162,7 +162,8 @@ LOGIN_TIMED_OUT: Final = CliLoginFailure(
 )
 
 TEAM_NOT_PICKED: Final = CliLoginFailure(
-    "Team selection was cancelled, so the proxy issued no key. Run `lite login` again and enter a team's "
+    "No team was picked because the team prompt was cancelled or got no input, so the proxy issued no key. "
+    "Run `lite login` again and enter a team's "
     "index number or 'skip' at the team prompt."
 )
 
@@ -926,6 +927,19 @@ def _guide_tool_setup(base_url: str, api_key: str, vault: SecretVault, *, renews
         return False
 
 
+def _later_commands_get(api_key: str, stored: SecretSave, vault: SecretVault) -> bool:
+    """A keychain that took the new key serves it over a token file still describing the earlier login, while a
+    first login with no file to pair with, or one whose file names another proxy, leaves later commands without it."""
+    match stored:
+        case CredentialNotSaved():
+            return False
+        case CredentialNotRecorded():
+            login: Final = load_token(vault=vault)
+            return login is not None and login.get("key") == api_key
+        case _:
+            return True
+
+
 def _finish_login(
     base_url: str,
     api_key: str,
@@ -946,7 +960,7 @@ def _finish_login(
         click.echo(storage_notice(stored))
     if config_claude:
         _configure_claude_code(base_url, _claude_credential(base_url, api_key, renews, stored), renews)
-    saved: Final = not isinstance(stored, (CredentialNotSaved, CredentialNotRecorded))
+    saved: Final = _later_commands_get(api_key, stored, vault)
     launched: Final = guided and _guide_tool_setup(base_url, api_key, vault, renews=renews, saved=saved)
     if not saved and not launched:
         if config_claude:

@@ -1,5 +1,6 @@
 import dataclasses
 import datetime
+import errno
 import functools
 import itertools
 import json
@@ -990,7 +991,7 @@ class TestCLIKeyRegenerationFlow:
         [
             ({"status": "ready", "user_id": "test-user-456"}, "2", "Error: The proxy sent no key for team team-beta."),
             ({"status": "pending"}, "2", "Error: Timed out waiting for the proxy to issue a key for team team-beta."),
-            ({"status": "pending"}, click.Abort(), "Error: Team selection was cancelled, so the proxy issued no key."),
+            ({"status": "pending"}, click.Abort(), "Error: No team was picked because the team prompt was cancelled or got no input"),
         ],
     )
     def test_login_fails_with_the_team_reason_when_the_team_key_never_comes(
@@ -1363,12 +1364,12 @@ class TestKeychainBackedCommands:
     def setup_method(self):
         self.runner = CliRunner()
 
-    def _login(self, vault, base_url="https://test.example.com"):
+    def _login(self, vault, base_url="https://test.example.com", key="sk-minted"):
         poll_response = Mock()
         poll_response.status_code = 200
         poll_response.json.return_value = {
             "status": "ready",
-            "key": "sk-minted",
+            "key": key,
             "user_id": "test-user-123",
             "team_id": "team-1",
             "teams": ["team-1"],
@@ -1431,6 +1432,46 @@ class TestKeychainBackedCommands:
         assert DISABLE_KEYRING_ENV_VAR in result.output
         assert "No OS keychain available" not in result.output
         assert json.loads((isolated_home / ".litellm" / "token.json").read_text())["key"] == "sk-minted"
+
+    def _login_whose_token_file_cannot_be_replaced(self, vault):
+        with patch(
+            "litellm.litellm_core_utils.cli_token_utils.commit_staged_json",
+            side_effect=OSError(errno.EBUSY, "Device or resource busy"),
+        ):
+            return self._login(vault, key="sk-relogin")
+
+    def _key_later_commands_get(self, vault):
+        return self.runner.invoke(print_token, obj={"base_url": "https://test.example.com", "secret_vault": vault})
+
+    def test_a_relogin_the_keychain_kept_succeeds_though_the_token_file_could_not_be_replaced(
+        self, isolated_home, secret_vault_factory
+    ):
+        vault = secret_vault_factory()
+        self._login(vault)
+
+        result = self._login_whose_token_file_cannot_be_replaced(vault)
+
+        assert result.exit_code == 0, result.output
+        assert "Error: The new login was not fully saved" not in result.output
+        assert self._key_later_commands_get(vault).stdout.strip() == "sk-relogin"
+
+    @pytest.mark.parametrize(
+        "earlier_logins",
+        [(), ("https://other.example.com",)],
+        ids=["first-login", "earlier-login-on-another-proxy"],
+    )
+    def test_a_login_the_token_file_refused_fails_when_later_commands_would_not_get_its_key(
+        self, isolated_home, secret_vault_factory, earlier_logins
+    ):
+        vault = secret_vault_factory()
+        for base_url in earlier_logins:
+            self._login(vault, base_url=base_url)
+
+        result = self._login_whose_token_file_cannot_be_replaced(vault)
+
+        assert result.exit_code == 1, result.output
+        assert "Error: The new login was not fully saved" in result.output
+        assert "sk-relogin" not in self._key_later_commands_get(vault).stdout
 
     def test_whoami_and_print_token_read_through_the_keychain(self, isolated_home, secret_vault_factory):
         vault = secret_vault_factory()
