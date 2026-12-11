@@ -106,9 +106,18 @@ def _mark_guardrail_self_recorded(guardrail_status: GuardrailStatus) -> None:
         _guardrail_self_recorded.set(guardrail_status)
 
 
-_guardrail_being_logged: Final[contextvars.ContextVar[object]] = contextvars.ContextVar(
+_guardrail_being_logged: Final[contextvars.ContextVar[tuple[object, object, str] | None]] = contextvars.ContextVar(
     "litellm_guardrail_being_logged", default=None
 )
+
+
+def _is_parent_implementation_of_logged_call(guardrail: object, method: object, method_name: str) -> bool:
+    being_logged: Final = _guardrail_being_logged.get()
+    if being_logged is None:
+        return False
+    logged_guardrail, logged_method, logged_method_name = being_logged
+    return logged_guardrail is guardrail and logged_method is not method and logged_method_name == method_name
+
 
 ScannedTextScope: TypeAlias = Literal["texts", "tool_calls"]
 
@@ -2206,6 +2215,9 @@ def log_guardrail_information(func):
             return GuardrailEventHooks.post_call
         return None
 
+    method: Final = object()
+    method_name: Final = cast("str", func.__name__)  # cast-ok: a function name is always a str
+
     @functools.wraps(func)
     async def async_wrapper(*args, **kwargs):
         start_time: Final = datetime.now()  # Move start_time inside the wrapper
@@ -2223,7 +2235,7 @@ def log_guardrail_information(func):
         original_inputs: Final = _original_inputs_for(func.__name__, kwargs, request_data, event_type)
 
         logging_obj: Final = kwargs.get("logging_obj") or request_data.get("litellm_logging_obj")
-        being_logged_token: Final = _guardrail_being_logged.set(self)
+        being_logged_token: Final = _guardrail_being_logged.set((self, method, method_name))
         self_recorded_token: Final = _guardrail_self_recorded.set(None)
         try:
             response: Final = await func(*args, **kwargs)
@@ -2271,7 +2283,7 @@ def log_guardrail_information(func):
         original_inputs: Final = _original_inputs_for(func.__name__, kwargs, request_data, event_type)
 
         logging_obj: Final = kwargs.get("logging_obj") or request_data.get("litellm_logging_obj")
-        being_logged_token: Final = _guardrail_being_logged.set(self)
+        being_logged_token: Final = _guardrail_being_logged.set((self, method, method_name))
         self_recorded_token: Final = _guardrail_self_recorded.set(None)
         try:
             response: Final = func(*args, **kwargs)
@@ -2301,7 +2313,8 @@ def log_guardrail_information(func):
     @functools.wraps(func)
     def wrapper(*args: object, **kwargs: object):
         logged_func: Final = async_wrapper if inspect.iscoroutinefunction(func) else sync_wrapper
-        return (func if _guardrail_being_logged.get() is args[0] else logged_func)(*args, **kwargs)
+        is_parent_call: Final = _is_parent_implementation_of_logged_call(args[0], method, method_name)
+        return (func if is_parent_call else logged_func)(*args, **kwargs)
 
     vars(wrapper)[LOGS_GUARDRAIL_INFORMATION_MARKER] = True
     return wrapper

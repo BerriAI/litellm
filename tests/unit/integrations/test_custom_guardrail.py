@@ -1923,21 +1923,50 @@ class TestEventTypeLogging:
         expected = ["success", "guardrail_intervened"] if child_blocks else ["success"]
         assert [entry["guardrail_status"] for entry in logged] == expected
 
-    def test_sync_logged_method_calling_another_one_is_logged_once(self):
-        class SyncGuardrail(CustomGuardrail):
+    def test_sync_logged_method_calling_the_parent_one_is_logged_once(self):
+        class ParentGuardrail(CustomGuardrail):
             @log_guardrail_information
-            def inner(self, data: dict):
+            def scan(self, data: dict):
                 return data
 
+        class ChildGuardrail(ParentGuardrail):
             @log_guardrail_information
-            def outer(self, data: dict):
-                return self.inner(data=data)
+            def scan(self, data: dict):
+                return super().scan(data=data)
 
         request_data = {"metadata": {}}
-        SyncGuardrail(guardrail_name="sync").outer(data=request_data)
+        ChildGuardrail(guardrail_name="sync").scan(data=request_data)
 
         logged = request_data["metadata"]["standard_logging_guardrail_information"]
         assert [entry["guardrail_name"] for entry in logged] == ["sync"]
+
+    @pytest.mark.asyncio
+    async def test_hook_calling_its_own_apply_guardrail_logs_every_scan(self):
+        class PerMessageGuardrail(CustomGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                if "forbidden" in inputs["texts"][0]:
+                    raise GuardrailRaisedException(guardrail_name="per-message", message="blocked")
+                return inputs
+
+            @log_guardrail_information
+            async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+                for message in data["messages"]:
+                    with contextlib.suppress(GuardrailRaisedException):
+                        await self.apply_guardrail(
+                            inputs={"texts": [message["content"]]}, request_data=data, input_type="request"
+                        )
+                return data
+
+        request_data = {
+            "messages": [{"role": "user", "content": "hi"}, {"role": "user", "content": "forbidden"}],
+            "metadata": {},
+        }
+        await PerMessageGuardrail(guardrail_name="per-message").async_pre_call_hook(
+            user_api_key_dict=None, cache=None, data=request_data, call_type="completion"
+        )
+
+        logged = request_data["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_status"] for entry in logged] == ["success", "guardrail_intervened", "success"]
 
     @pytest.mark.asyncio
     async def test_guardrail_calling_a_different_guardrail_logs_both(self):
