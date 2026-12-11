@@ -969,7 +969,8 @@ async def test_a_download_with_a_byte_limit_decodes_every_frame_of_a_zstd_body(m
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_a_download_with_a_byte_limit_decodes_a_zstd_body_of_1024_frames(monkeypatch, mode):
-    url, _ = _serve_streamed_png(monkeypatch, mode, "zstd", lambda: (_zstd(b"") * 1023 + _zstd(PNG_BODY),))
+    body: Final = _zstd(b"") * 1023 + _zstd(PNG_BODY)
+    url, _ = _serve_streamed_png(monkeypatch, mode, "zstd", lambda: (body,))
 
     assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == (
         f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
@@ -978,7 +979,8 @@ async def test_a_download_with_a_byte_limit_decodes_a_zstd_body_of_1024_frames(m
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_a_download_with_a_byte_limit_refuses_a_zstd_body_of_more_than_1024_frames(monkeypatch, mode):
-    url, _ = _serve_streamed_png(monkeypatch, mode, "zstd", lambda: (_zstd(b"") * 1024 + _zstd(PNG_BODY),))
+    body: Final = _zstd(b"") * 1024 + _zstd(PNG_BODY)
+    url, _ = _serve_streamed_png(monkeypatch, mode, "zstd", lambda: (body,))
 
     with pytest.raises(litellm.ImageFetchError, match="more than 1024 frames"):
         await _convert_url(mode, url, max_bytes=len(PNG_BODY))
@@ -1143,7 +1145,8 @@ async def test_a_download_with_a_byte_limit_decodes_a_compressed_body_sent_one_b
 async def test_a_download_with_a_byte_limit_ignores_bytes_sent_after_its_compressed_body_ends(
     monkeypatch, mode, encoding, compress
 ):
-    url, _ = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (compress(PNG_BODY), b"\r\n"))
+    body: Final = compress(PNG_BODY)
+    url, _ = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (body, b"\r\n"))
 
     assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == (
         f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
@@ -1158,9 +1161,8 @@ async def test_a_download_with_a_byte_limit_stops_reading_once_its_compressed_bo
     monkeypatch, mode, encoding, compress
 ):
     rest_of_response: Final = repeat(bytes(64 * 1024), 64)
-    url, _ = _serve_streamed_png(
-        monkeypatch, mode, encoding, lambda: chain((compress(PNG_BODY),), rest_of_response)
-    )
+    body: Final = compress(PNG_BODY)
+    url, _ = _serve_streamed_png(monkeypatch, mode, encoding, lambda: chain((body,), rest_of_response))
 
     assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == (
         f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
