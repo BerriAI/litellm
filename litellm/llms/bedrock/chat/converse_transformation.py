@@ -3460,7 +3460,7 @@ class AmazonConverseConfig(BaseConfig):
         tools: Final[list[ChatCompletionToolCallChunk]] = []
         reasoningContentBlocks: list[BedrockConverseReasoningContentBlock] | None = None
         citationsContentBlocks: list[CitationsContentBlock] | None = None
-        for idx, content in enumerate(content_blocks):
+        for content in content_blocks:
             """
             - Content is either a tool response or text
             """
@@ -3485,7 +3485,7 @@ class AmazonConverseConfig(BaseConfig):
                     id=content["toolUse"]["toolUseId"],
                     type="function",
                     function=_function_chunk,
-                    index=idx,
+                    index=len(tools),
                 )
                 tools.append(_tool_response_chunk)
             if extracted_reasoning_content_str is not None:
@@ -3656,7 +3656,7 @@ class AmazonConverseConfig(BaseConfig):
             chat_completion_message["content"] = existing + json_mode_args if existing else json_mode_args
 
         real_tools: Final = [t for i, t in enumerate(tools) if i not in json_tool_indices]
-        return real_tools if real_tools else None
+        return [{**tool, "index": index} for index, tool in enumerate(real_tools)] if real_tools else None
 
     def _transform_response(
         self,

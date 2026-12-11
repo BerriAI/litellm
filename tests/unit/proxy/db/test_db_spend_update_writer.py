@@ -6336,6 +6336,7 @@ async def test_daily_spend_rows_survive_a_lock_timeout_for_the_next_flush():
 
     assert len(prisma_client.db.statements) == 1
     assert list(daily_spend_transactions) == ["key"]
+    proxy_logging.failure_handler.assert_called_once()
 
 
 def test_record_request_error_feeds_the_failure_rollup_with_the_logged_status() -> None:
