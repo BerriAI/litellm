@@ -292,6 +292,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_UserTable",
         "LiteLLM_ObjectPermissionTable",
         "LiteLLM_MCPServerTable",
+        "LiteLLM_MCPAccessRequest",
         "LiteLLM_MCPToolsetTable",
         "LiteLLM_MCPUserCredentials",
         "LiteLLM_MCPUserEnvVars",

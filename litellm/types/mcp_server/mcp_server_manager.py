@@ -337,6 +337,8 @@ class MCPServer(LiteLLMBaseModel):
     # ``tools/call`` (#51171). Keys the protocol or the gateway own are never
     # forwarded; see ``client_meta_for_upstream``.
     forward_client_meta: bool = False
+    discoverable: bool = False
+    created_by: str | None = None
     dcr_bridge: bool | None = None
     accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
     accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)

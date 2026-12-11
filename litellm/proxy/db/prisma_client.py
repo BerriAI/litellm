@@ -159,6 +159,9 @@ if TYPE_CHECKING:
         def litellm_invitationlink(self) -> TableActions[prisma_models.LiteLLM_InvitationLink]: ...
 
         @property
+        def litellm_mcpaccessrequest(self) -> TableActions[prisma_models.LiteLLM_MCPAccessRequest]: ...
+
+        @property
         def litellm_mcpservertable(self) -> TableActions[prisma_models.LiteLLM_MCPServerTable]: ...
 
         @property
@@ -1223,6 +1226,12 @@ class PrismaManager:
         return dname
 
     @staticmethod
+    def _apply_mcp_access_request_indexes(execute_file: Callable[[str], None]) -> None:
+        indexes: Final = importlib.resources.files("litellm.proxy.db") / "mcp_access_request_indexes.sql"
+        with importlib.resources.as_file(indexes) as path:
+            execute_file(str(path))
+
+    @staticmethod
     def _apply_replica_identity_full_if_requested() -> None:
         """
         `prisma db push` bypasses litellm-proxy-extras, so the opt-in
@@ -1345,6 +1354,15 @@ class PrismaManager:
                         stderr=None,
                     )
                     PrismaManager._apply_environment_variables_revision_trigger()
+
+                    def execute_file(path: str) -> None:
+                        run_prisma(
+                            ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", path],
+                            timeout=prisma_command_timeout(),
+                            env=os.environ.copy(),
+                        )
+
+                    PrismaManager._apply_mcp_access_request_indexes(execute_file)
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
             except subprocess.TimeoutExpired as e:
