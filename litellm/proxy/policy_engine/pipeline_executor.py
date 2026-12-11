@@ -431,6 +431,7 @@ class PipelineExecutor:
         streaming_chunks: list[object] | None = None,  # mutable-ok: shared buffered-stream chunks, read per step
         endpoint_translation: "BaseTranslation | None" = None,
         stream_already_sent: bool = False,
+        record_metrics: bool = True,
     ) -> PipelineExecutionResult:
         """
         Execute pipeline steps sequentially with conditional actions.
@@ -456,6 +457,8 @@ class PipelineExecutor:
             stream_already_sent: the client already received ``streaming_chunks``
                 live, so each step's rewrite is discarded right after the step and
                 every later step scans what the client received.
+            record_metrics: count each step whose guardrail ran in the
+                ``litellm_guardrail_*`` metrics. Off for a test run, which is not traffic.
 
         Returns:
             PipelineExecutionResult with terminal action and step results
@@ -491,7 +494,16 @@ class PipelineExecutor:
 
             duration = time.perf_counter() - start_time
 
-            _record_step_metrics(step.guardrail, outcome, original_exception, duration, mode)
+            if record_metrics and (
+                outcome != "pass"
+                or _guardrail_accepts_step(
+                    step.guardrail,
+                    cast(Mapping[str, object], working_data),  # cast-ok: the request payload is str-keyed
+                    mode,
+                    is_stream=streaming_chunks is not None,
+                )
+            ):
+                _record_step_metrics(step.guardrail, outcome, original_exception, duration, mode)
 
             action = _pipeline_action_for_step(step, outcome, original_exception)
 
@@ -844,9 +856,28 @@ def _carry_working_guardrail_information(
     _append_guardrail_information(request_data=request_data, entries=[e for e in recorded if e not in existing])
 
 
+def _guardrail_accepts_step(
+    guardrail_name: str,
+    data: Mapping[str, object],
+    mode: str,
+    *,
+    is_stream: bool,
+) -> bool:
+    """Whether the step's guardrail agrees to run on this request. A guardrail that declines
+    (wrong event hook, opted out by the request) returns from its hook without scanning,
+    which the step reports as a pass."""
+    callback: Final = PipelineExecutor.find_guardrail_callback(guardrail_name)
+    event_type: Final = _PIPELINE_EVENT_HOOKS.get(mode)
+    if callback is None or event_type is None:
+        return False
+    return callback.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # untyped data param
+        {**data, "stream": True} if is_stream else data, event_type
+    )
+
+
 def _step_metric_status(outcome: str, original_exception: Exception | None) -> tuple[str, str | None] | None:
-    """The ``status`` and ``error_type`` metric labels for a step, or None when its guardrail never ran:
-    a skipped step, or one that never reached its guardrail (not configured, unsupported mode)."""
+    """The ``status`` and ``error_type`` metric labels for a step, or None when the step never
+    reached its guardrail: skipped, not configured, or an unsupported mode."""
     if outcome == "pass":
         return ("success", None)
     if original_exception is None:
