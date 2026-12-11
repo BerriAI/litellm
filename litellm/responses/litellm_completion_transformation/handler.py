@@ -87,6 +87,14 @@ def _chat_completion_request(
     }
 
 
+def _model_that_resolves_back(completion_request: Mapping[str, object]) -> Mapping[str, object]:
+    model: Final = completion_request.get("model")
+    provider: Final = completion_request.get("custom_llm_provider")
+    if isinstance(model, str) and isinstance(provider, str) and model.startswith(f"{provider}/"):
+        return {"model": f"{provider}/{model}"}
+    return {}
+
+
 def _proxy_database_connected() -> bool:
     return attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "prisma_client") is not None
 
@@ -313,6 +321,7 @@ class LiteLLMCompletionTransformationHandler:
                     **request_kwargs,
                     **litellm_completion_request,
                     **with_caller_message_count(request_kwargs, responses_input_message_count(input)),
+                    **_model_that_resolves_back(litellm_completion_request),
                     "_skip_responses_api_bridge": True,
                 },
             )
@@ -414,6 +423,7 @@ class LiteLLMCompletionTransformationHandler:
             **request_kwargs,
             **completion_request,
             **with_caller_message_count(request_kwargs, caller_message_count),
+            **_model_that_resolves_back(completion_request),
             "_skip_responses_api_bridge": True,
         }
         _log_full_tool_names(request_kwargs, responses_api_request, request_input)
