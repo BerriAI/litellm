@@ -1181,7 +1181,7 @@ def test_scrubbed_record_scans_the_large_rendered_value_once(monkeypatch, format
 
 def test_stamped_record_is_not_scanned_again(monkeypatch):
     """JSON mode puts the filter on a third-party logger and again on the root handler its
-    records propagate to, so the second filter must trust the stamp instead of rescanning."""
+    records propagate to, so the second filter must recognise the record instead of rescanning."""
     counting = _CountingPattern(secret_redaction._SECRET_RE)
     monkeypatch.setenv("LITELLM_RUST", "0")
     monkeypatch.setattr(secret_redaction, "_SECRET_RE", counting)
@@ -1195,8 +1195,8 @@ def test_stamped_record_is_not_scanned_again(monkeypatch):
 
 
 def test_caller_supplied_stamp_never_skips_the_scrub(monkeypatch):
-    """The stamp is a private sentinel, so a caller passing extra={"litellm_redacted": True}
-    still gets the full scrub, and only the filter's own stamp lets a later pass skip it."""
+    """A caller passing extra={"litellm_redacted": True} cannot mark its own record as already
+    scrubbed, so it still gets the full scrub and only a scrubbed record skips a later pass."""
     counting = _CountingPattern(secret_redaction._SECRET_RE)
     monkeypatch.setenv("LITELLM_RUST", "0")
     monkeypatch.setattr(secret_redaction, "_SECRET_RE", counting)
@@ -1210,6 +1210,18 @@ def test_caller_supplied_stamp_never_skips_the_scrub(monkeypatch):
 
     assert SecretRedactionFilter().filter(record) is True
     assert counting.calls == 1
+
+
+def test_scrubbed_record_carries_no_redaction_marker_attribute(monkeypatch):
+    """A handler outside LiteLLM exports extra record fields as log attributes, and the opaque
+    sentinel that marked a scrubbed record was exported too, as an invalid attribute value."""
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    record = _make_record(logging.DEBUG, "api_key=sk-9876567890abcdefghij")
+
+    assert SecretRedactionFilter().filter(record) is True
+
+    assert "sk-9876567890abcdefghij" not in record.getMessage()
+    assert "litellm_redacted" not in record.__dict__
 
 
 def test_stack_info_is_scrubbed_before_the_plain_formatter(monkeypatch):
