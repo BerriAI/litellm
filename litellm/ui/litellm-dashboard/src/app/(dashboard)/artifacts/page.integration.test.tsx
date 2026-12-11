@@ -145,7 +145,7 @@ describe("Artifacts page", () => {
     expect(await screen.findByText("Artifacts are off on this gateway")).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list"]);
+    expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list?scope=library"]);
   });
 
   it("finds a title on an unloaded page without requiring Load more", async () => {
@@ -286,6 +286,16 @@ describe("Artifacts page", () => {
     expect(requests("DELETE").map((request) => request.path)).toEqual(["/artifact/art-1"]);
   });
 
+  it("lists only personal shares when Shared with me is selected", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByRole("table");
+    await user.click(screen.getByRole("button", { name: "Shared with me" }));
+    await waitFor(() => expect(requests("GET").at(-1)?.path).toBe("/artifact/list?scope=shared"));
+    expect(screen.getByRole("link", { name: "Explore" })).toHaveAttribute("href", "/ui/artifacts/explore");
+    expect(screen.queryByRole("link", { name: "Manage all artifacts" })).not.toBeInTheDocument();
+  });
+
   it("loads the next page after the rows already shown", async () => {
     pagedListing = true;
     const user = userEvent.setup();
@@ -295,7 +305,10 @@ describe("Artifacts page", () => {
 
     expect(await screen.findByText("Older plan")).toBeInTheDocument();
     expect(screen.getByText("Roadmap")).toBeInTheDocument();
-    expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list", "/artifact/list?offset=2"]);
+    expect(requests("GET").map((request) => request.path)).toEqual([
+      "/artifact/list?scope=library",
+      "/artifact/list?scope=library&offset=2",
+    ]);
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
   });
 });

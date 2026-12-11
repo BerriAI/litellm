@@ -117,7 +117,9 @@ class FakeArtifacts:
         if nested is None:
             return list(current)
         kept = [] if "deleteMany" in nested else list(current)
-        pages = kept + [SimpleNamespace(html=page["html"], markdown=page.get("markdown")) for page in nested.get("create", ())]
+        pages = kept + [
+            SimpleNamespace(html=page["html"], markdown=page.get("markdown")) for page in nested.get("create", ())
+        ]
         assert len(pages) <= 1, "an artifact has one page row at most"
         return pages
 
@@ -141,7 +143,14 @@ class FakeArtifacts:
             if with_owner and row.user_id in self.users
             else None
         )
-        return SimpleNamespace(**{**vars(row), "owner": owner, "pages": row.pages if with_page else None})
+        return SimpleNamespace(
+            **{
+                **vars(row),
+                "owner": owner,
+                "team": SimpleNamespace(team_alias=row.team_id) if row.team_id and "team" in (include or {}) else None,
+                "pages": row.pages if with_page else None,
+            }
+        )
 
     def _checked(self, row: SimpleNamespace) -> SimpleNamespace:
         if self.fail_next_write:
@@ -183,7 +192,13 @@ class FakeArtifacts:
 
     async def create(self, data: Mapping[str, object], include: Mapping[str, object] | None = None) -> SimpleNamespace:
         fields = {key: value for key, value in data.items() if key not in ("shares", "pages")}
-        defaults = {"team_id": None, "visibility": "private", "storage_url": None, "updated_at": UPDATED_AT}
+        defaults = {
+            "team_id": None,
+            "visibility": "private",
+            "storage_url": None,
+            "updated_at": UPDATED_AT,
+            "created_at": UPDATED_AT,
+        }
         related = {"shares": self._shares((), data.get("shares")), "pages": self._pages((), data.get("pages"))}
         row = self._checked(SimpleNamespace(**{**defaults, **fields, **related}))
         self.rows[row.artifact_id] = row

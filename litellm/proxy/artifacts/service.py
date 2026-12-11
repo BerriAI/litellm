@@ -60,6 +60,10 @@ _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
 
+ArtifactListScope: TypeAlias = Literal["accessible", "library", "shared", "explore", "manage"]
+SharedVia: TypeAlias = Literal["direct", "team"]
+
+
 class ArtifactVisibility(str, Enum):
     PRIVATE = "private"
     TEAM = "team"
@@ -164,6 +168,9 @@ class Artifact(BaseModel):
     shared_with: tuple[ArtifactRecipient, ...]
     updated_at: str | None
     can_edit: bool
+    shared_via: SharedVia | None = None
+    shared_via_team: str | None = None
+    in_explore: bool = False
     max_audience: Audience | None = None
     organization_id: str | None = None
 
@@ -299,42 +306,51 @@ def can_edit(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer) -> bool
     return viewer.is_admin or row.user_id == viewer.user_id
 
 
+def _shared_via(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer, sharing: Sharing) -> SharedVia | None:
+    if sharing.limit.allows("users") and any(share.user_id == viewer.user_id for share in row.shares or ()):
+        return "direct"
+    if sharing.limit.allows("team") and row.visibility == ArtifactVisibility.TEAM and row.team_id in viewer.team_ids:
+        return "team"
+    return None
+
+
+def _in_explore(visibility: str, sharing: Sharing) -> bool:
+    return visibility == ArtifactVisibility.EVERYONE and sharing.opens_to_everyone
+
+
 def can_view(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | None, sharing: Sharing) -> bool:
-    """A share wider than the artifact's limit opens it for nobody, and opens it again when the limit is lifted."""
     if sharing.opens_public_links and row.visibility == ArtifactVisibility.PUBLIC:
         return True
     if viewer is None:
         return False
-    if can_edit(row, viewer):
+    if can_edit(row, viewer) or _shared_via(row, viewer, sharing) or _in_explore(row.visibility, sharing):
         return True
-    if sharing.limit.allows("users") and any(share.user_id == viewer.user_id for share in row.shares or ()):
-        return True
-    if sharing.opens_to_everyone and row.visibility == ArtifactVisibility.EVERYONE:
-        return True
-    if row.visibility == ArtifactVisibility.ORG:
-        return sharing.limit.allows("org") and sharing.organization_id in viewer.organization_ids
     return (
-        sharing.limit.allows("team")
-        and row.visibility == ArtifactVisibility.TEAM
-        and row.team_id is not None
-        and row.team_id in viewer.team_ids
+        row.visibility == ArtifactVisibility.ORG
+        and sharing.limit.allows("org")
+        and sharing.organization_id in viewer.organization_ids
     )
 
 
-def _listed_for(viewer: Viewer, sharing: Sharing) -> Mapping[str, object] | None:
-    """Prisma ``where`` for the artifacts a signed-in viewer can open. A public page is reached by its link, so
-    it is listed only for the people the other rules already admit."""
-    if viewer.is_admin:
+def _listed_for(
+    viewer: Viewer, sharing: Sharing, scope: ArtifactListScope = "accessible"
+) -> Mapping[str, object] | None:
+    if scope == "explore":
+        return {"visibility": ArtifactVisibility.EVERYONE.value}
+    if scope in {"accessible", "manage"} and viewer.is_admin:
         return None
+    invited: Final = {"shares": {"some": {"user_id": viewer.user_id}}}
+    team: Final = {"visibility": ArtifactVisibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}}
+    if scope == "shared":
+        return {"user_id": {"not": viewer.user_id}, "OR": [invited, team]}
     return {
         "OR": [
             {"user_id": viewer.user_id},
-            {"shares": {"some": {"user_id": viewer.user_id}}},
-            *([{"visibility": ArtifactVisibility.EVERYONE.value}] if sharing.everyone else []),
+            invited,
+            team,
             *(
-                # bounded-ok: the teams on one user row
-                [{"visibility": ArtifactVisibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}}]
-                if viewer.team_ids
+                [{"visibility": ArtifactVisibility.EVERYONE.value}]
+                if scope == "accessible" and sharing.everyone
                 else []
             ),
         ]
@@ -342,7 +358,11 @@ def _listed_for(viewer: Viewer, sharing: Sharing) -> Mapping[str, object] | None
 
 
 def _as_artifact(
-    row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | None, sharing: Sharing | None = None
+    row: "prisma_models.LiteLLM_ArtifactTable",
+    viewer: Viewer | None,
+    sharing: Sharing | None = None,
+    *,
+    shared_via: SharedVia | None = None,
 ) -> Artifact:
     editable: Final = viewer is not None and can_edit(row, viewer)
     limited: Final = sharing if editable else None
@@ -360,6 +380,9 @@ def _as_artifact(
         ),
         updated_at=row.updated_at.isoformat() if row.updated_at else None,
         can_edit=editable,
+        in_explore=sharing is not None and _in_explore(row.visibility, sharing),
+        shared_via=shared_via,
+        shared_via_team=row.team.team_alias if shared_via == "team" and row.team else None,
         max_audience=limited.limit.max_audience if limited is not None and limited.limit.level is not None else None,
         organization_id=limited.organization_id if limited is not None else None,
     )
@@ -844,10 +867,14 @@ async def prepare_publish(
     artifact_id: Final = existing.artifact_id if existing is not None else str(uuid.uuid4())
     previous: Final = _as_artifact(existing, viewer) if existing is not None else None
     revision: Final = _next_revision(existing.updated_at if existing is not None else None)
+    visibility: Final = request.visibility or (
+        previous.visibility if previous is not None else ArtifactVisibility.PRIVATE
+    )
     candidate: Final = Artifact(
         artifact_id=artifact_id,
         title=request.title,
-        visibility=request.visibility or (previous.visibility if previous is not None else ArtifactVisibility.PRIVATE),
+        visibility=visibility,
+        in_explore=_in_explore(visibility, sharing),
         owner_user_id=previous.owner_user_id if previous is not None else viewer.user_id,
         owner_user_email=previous.owner_user_email if previous is not None else viewer.user_email,
         team_id=team_id,
@@ -929,18 +956,23 @@ async def _page_of(
     viewer: Viewer,
     offset: int,
     gateway: Sharing | None = None,
+    scope: ArtifactListScope = "accessible",
 ) -> ArtifactPage:
     """``where`` admits every artifact the viewer was given a way to open. With ``gateway``, the ones whose
     limit no longer allows that way are then left out, by the same check that opening one goes through."""
+    if scope == "explore" and (gateway is None or not gateway.everyone):
+        return ArtifactPage(artifacts=(), has_more=False)
+    size: Final = min(12, MAX_LISTED_ARTIFACTS) if scope == "explore" else MAX_LISTED_ARTIFACTS
+    sort_field: Final = "created_at" if scope == "explore" else "updated_at"
     rows: Final = await _table(prisma_client).find_many(
         where=where,
-        include=_WITH_SHARES,
-        order=[{"updated_at": "desc"}, {"artifact_id": "asc"}],
+        include={**_WITH_SHARES, "team": True} if scope in {"library", "shared"} else _WITH_SHARES,
+        order=[{sort_field: "desc"}, {"artifact_id": "asc"}],
         skip=max(offset, 0),
-        take=MAX_LISTED_ARTIFACTS + 1,
+        take=size + 1,
     )
-    read: Final = rows[:MAX_LISTED_ARTIFACTS]
-    has_more: Final = len(rows) > MAX_LISTED_ARTIFACTS
+    read: Final = rows[:size]
+    has_more: Final = len(rows) > size
     next_offset: Final = max(offset, 0) + len(read) if has_more else None
     if gateway is None:
         return ArtifactPage(
@@ -949,11 +981,22 @@ async def _page_of(
     sharings: Final = await _within_limits(
         prisma_client, gateway, tuple((row.artifact_id, row.user_id, row.team_id) for row in read)
     )
+
+    def listed(row: "prisma_models.LiteLLM_ArtifactTable", sharing: Sharing) -> Artifact | None:
+        via: Final = _shared_via(row, viewer, sharing)
+        if scope == "explore" and not _in_explore(row.visibility, sharing):
+            return None
+        if scope in {"library", "shared"} and row.user_id != viewer.user_id and via is None:
+            return None
+        if not can_view(row, viewer, sharing):
+            return None
+        return _as_artifact(row, viewer, sharing, shared_via=via if row.user_id != viewer.user_id else None)
+
     return ArtifactPage(
         artifacts=tuple(
-            _as_artifact(row, viewer, sharing)
+            artifact
             for row, sharing in zip(read, sharings, strict=True)
-            if can_view(row, viewer, sharing)
+            if (artifact := listed(row, sharing)) is not None
         ),
         has_more=has_more,
         next_offset=next_offset,
@@ -967,43 +1010,32 @@ async def list_own(
     return await _page_of(prisma_client, {"user_id": viewer.user_id}, viewer, offset, sharing)
 
 
-async def list_visible(
-    prisma_client: "PrismaClient", viewer: Viewer, sharing: Sharing, *, offset: int = 0, search: str = ""
-) -> ArtifactPage:
-    visible: Final = _listed_for(viewer, sharing)
-    title: Final = search.strip()
-    where: Final = (
-        {**(visible or {}), "title": {"contains": escape_like(title), "mode": "insensitive"}} if title else visible
-    )
-    return await _page_of(prisma_client, where, viewer, offset, sharing)
-
-
 def _containing(text: str) -> Mapping[str, str]:
     return {"contains": escape_like(text), "mode": "insensitive"}
 
 
-async def list_shared(
+async def list_visible(
     prisma_client: "PrismaClient",
     viewer: Viewer,
     sharing: Sharing,
     *,
     offset: int = 0,
-    title: str = "",
+    search: str = "",
     owner: str = "",
+    scope: ArtifactListScope = "accessible",
+    exclude_own: bool = False,
 ) -> ArtifactPage:
-    """Pages other people own that the viewer can open, newest first. ``owner`` is part of an owner's email or
-    user id. It only narrows the pages the viewer can already open, so it cannot be used to look up other users."""
     where: Final = {
-        **(_listed_for(viewer, sharing) or {}),
-        "user_id": {"not": viewer.user_id},
-        **({"title": _containing(title)} if title else {}),
+        **(_listed_for(viewer, sharing, scope) or {}),
+        **({"user_id": {"not": viewer.user_id}} if exclude_own else {}),
+        **({"title": _containing(search.strip())} if search.strip() else {}),
         **(
             {"owner": {"is": {"OR": [{"user_id": _containing(owner)}, {"user_email": _containing(owner)}]}}}
             if owner
             else {}
         ),
     }
-    return await _page_of(prisma_client, where, viewer, offset, sharing)
+    return await _page_of(prisma_client, where or None, viewer, offset, sharing, scope)
 
 
 async def _visible_page(
@@ -1210,6 +1242,7 @@ async def prepare_sharing(
         before.model_copy(
             update={
                 "visibility": visibility or before.visibility,
+                "in_explore": _in_explore(visibility or before.visibility, sharing),
                 "shared_with": after,
                 "updated_at": revision.isoformat(),
             }

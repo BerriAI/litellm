@@ -29956,6 +29956,11 @@ export interface components {
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
             /** Max Audience */
             max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
             /** Organization Id */
@@ -29964,6 +29969,10 @@ export interface components {
             owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
+            /** Shared Via */
+            shared_via?: ("direct" | "team") | null;
+            /** Shared Via Team */
+            shared_via_team?: string | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
             /** Team Id */
@@ -45435,6 +45444,11 @@ export interface components {
             content_hash?: string | null;
             /** Html */
             html: string;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
             /** Markdown */
             markdown?: string | null;
             /** Max Audience */
@@ -45445,6 +45459,10 @@ export interface components {
             owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
+            /** Shared Via */
+            shared_via?: ("direct" | "team") | null;
+            /** Shared Via Team */
+            shared_via_team?: string | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
             /** Team Id */
@@ -60538,6 +60556,7 @@ export interface operations {
             query?: {
                 offset?: number;
                 search?: string;
+                scope?: "accessible" | "library" | "shared" | "explore" | "manage";
             };
             header?: never;
             path?: never;
