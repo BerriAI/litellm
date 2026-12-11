@@ -175,12 +175,16 @@ async def test_stream_cut_while_piping_relays_what_arrived_then_raises_and_logs_
     assert isinstance(stream, AsyncIterator)
     read: Final = bytearray()
     with pytest.raises(httpx.ReadError):
-        async for chunk in stream:
-            read.extend(chunk)
+        await _read_into(stream, read)
 
     assert bytes(read) == b"".join(cut.payloads()[:5])
     assert len(await recorder.wait_for_async("async_log_failure_event")) == 1
     assert "async_log_success_event" not in recorder.names
+
+
+async def _read_into(stream: AsyncIterator[bytes], read: bytearray) -> None:
+    async for chunk in stream:
+        read.extend(chunk)
 
 
 async def _streamed_pre_call_input(server: RecordingServer) -> object:
