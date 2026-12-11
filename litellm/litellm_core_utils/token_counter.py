@@ -1791,7 +1791,9 @@ _PDF_STRING_NESTING_DEPTH: Final = 4
 _PDF_STRING_BODY: Final = reduce(
     lambda inner, _: rb"(?:[^()\\]|\\.|\(" + inner + rb"\))*", range(_PDF_STRING_NESTING_DEPTH), rb"(?:[^()\\]|\\.)*"
 )
-_PDF_STRING_OR_COMMENT: Final = re.compile(rb"%[^\r\n]*|\(" + _PDF_STRING_BODY + rb"\)?", re.DOTALL)
+_PDF_STRING_OR_COMMENT: Final = re.compile(
+    rb"%[^\r\n]*|\(" + _PDF_STRING_BODY + rb"\)|(?P<unread_from>\().*", re.DOTALL
+)
 _PDF_XOBJECT_DRAW: Final = re.compile(
     rb"/([^" + _PDF_TOKEN_END + rb"]*)[" + _PDF_WHITESPACE + rb"]+Do(?![^" + _PDF_TOKEN_END + rb"])"
 )
@@ -1814,11 +1816,12 @@ def _pdf_name(escaped: bytes) -> str:
 
 
 def _pdf_content_summary(content: _PdfContent) -> _PdfContentSummary:
-    data: Final = _PDF_STRING_OR_COMMENT.sub(b" ", content.get_data())
+    data: Final = _PDF_STRING_OR_COMMENT.sub(rb" \g<unread_from>", content.get_data())
     draws: Final = islice(_PDF_XOBJECT_DRAW.finditer(data), PDF_MAX_XOBJECT_DRAWS_PER_PAGE + 1)
+    leaves_a_string_unread: Final = b"(" in data
     return _PdfContentSummary(
         drawn_names=tuple(_pdf_name(draw[1]) for draw in draws),
-        draws_inline_image=_PDF_INLINE_IMAGE.search(data) is not None,
+        draws_inline_image=leaves_a_string_unread or _PDF_INLINE_IMAGE.search(data) is not None,
     )
 
 
@@ -1970,6 +1973,7 @@ _PDF_NAME_WORK: Final = 5
 _PDF_FONT_WORK: Final = 256
 _PDF_FORM_DRAW_WORK: Final = 128
 _PDF_PAGE_WORK: Final = 640
+_PDF_CONTENT_STREAM_WORK: Final = 8
 _PDF_TOKEN_WORK: Final = 2
 _PDF_TOKEN_CLASSES: Final = bytes(
     ord(" ") if byte in b"\t\n\x0c\r " else ord("(") if byte in b"()<>[]{}/%" else ord("a") for byte in range(256)
@@ -2362,9 +2366,18 @@ def _pdf_nested_draws(forms: tuple[Mapping[str, object], ...], _: None) -> tuple
     return tuple(islice(chain.from_iterable(map(_pdf_form_draws, forms)), _pdf_draws_affordable()))
 
 
+def _pdf_content_streams(page: _PdfPage) -> int:
+    page_dictionary: Final = _pdf_dictionary(page)
+    contents: Final = _pdf_value(page_dictionary, "/Contents") if page_dictionary is not None else None
+    streams: Final = as_object_list(contents)
+    return len(streams) if streams is not None else int(contents is not None)
+
+
 def _pdf_page_text_work(page: _PdfPage) -> Iterator[int]:
-    """The work pypdf does to read `page`'s text: its fonts and content, then every form it draws, level by level. A
-    page without resources has no text, so only its content is read, by the raster image check."""
+    """The work pypdf does to read `page`'s text: every stream its content joins, charged before any is read, since
+    pypdf joins them again at each read, then its fonts and content, then every form it draws, level by level. A page
+    without resources has no text, so only its content is read, by the raster image check."""
+    yield _pdf_content_streams(page) * _PDF_CONTENT_STREAM_WORK
     resources: Final = _pdf_resources(page)
     content: Final = _pdf_page_content(page)
     if not resources:

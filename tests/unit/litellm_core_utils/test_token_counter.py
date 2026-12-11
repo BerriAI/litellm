@@ -3525,6 +3525,18 @@ def test_openai_model_reads_a_shown_string_as_text_that_neither_draws_nor_hides_
     assert cost(shown + b" /X0 Do") - cost(shown) == _rendered_page_cost() - 13
 
 
+@pytest.mark.parametrize("nesting", [4, 5, 40])
+def test_openai_model_prices_a_draw_after_a_nested_string_like_a_draw_before_it(nesting: int):
+    """However deep a shown string nests its parentheses, a `%` in it hides no image drawn later on its line."""
+    model: Final = "gpt-4o"
+    shown: Final = b" BT (" + b"(" * nesting + b"x" + b")" * nesting + b" 50%) Tj ET"
+
+    def cost(drawing: bytes) -> int:
+        return _pdf_cost(model, _pdf_base64((_REVENUE_LINE,), xobjects=(_ONE_PIXEL_IMAGE,), drawing=drawing))
+
+    assert cost(shown + b" /X0 Do") == cost(b" /X0 Do\n" + shown)
+
+
 @pytest.mark.parametrize("escaped_name", ["/Im#231", "/#C4#E3", "/caf#C3#A9"], ids=["hex_escape", "gbk", "utf8"])
 def test_openai_model_finds_an_image_drawn_by_an_escaped_name(escaped_name: str):
     """A name written with #xx escapes reads the same in the content stream and in /Resources, decoded the way pypdf
@@ -3784,6 +3796,17 @@ def test_each_token_in_a_page_content_stream_adds_to_the_pdf_work_it_needs():
 
     assert _least_pdf_work_that_counts(many_short_tokens) > _least_pdf_work_that_counts(one_long_string)
     assert _pdf_cost("", many_short_tokens) == _pdf_cost("", one_long_string)
+
+
+def test_each_stream_a_page_content_joins_adds_to_the_pdf_work_it_needs():
+    empty_stream: Final = b"<< /Length 0 >>\nstream\n\nendstream"
+    one_stream: Final = _pdf_base64((_REVENUE_LINE,), xobjects=(empty_stream,), drawing=b"\n")
+    many_streams: Final = _pdf_base64(
+        (_REVENUE_LINE,), xobjects=(empty_stream,), contents="[4 0 R" + " 6 0 R" * 100 + "]"
+    )
+
+    assert _least_pdf_work_that_counts(many_streams) > _least_pdf_work_that_counts(one_stream)
+    assert _pdf_cost("", many_streams) == _pdf_cost("", one_stream)
 
 
 _THREE_PAGE_PDF: Final = _pdf_base64((_REVENUE_LINE,) * 3)

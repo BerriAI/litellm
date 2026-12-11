@@ -5,7 +5,7 @@ import json
 import math
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cache, lru_cache, partial
 from itertools import accumulate, chain, product
@@ -1829,9 +1829,9 @@ class _RequestInputTokens:
     bound, so a group whose deployments count a request unlike each other can price each at its own count."""
 
     by_model: Mapping[str, int | None]
-    by_name: Mapping[str, int] = _NO_NAMED_TOKENS
-    unread: Mapping[str, int] = _NO_NAMED_TOKENS
-    bounds: Mapping[str, int] = _NO_NAMED_TOKENS
+    by_name: Mapping[str, int] = field(default_factory=lambda: _NO_NAMED_TOKENS)
+    unread: Mapping[str, int] = field(default_factory=lambda: _NO_NAMED_TOKENS)
+    bounds: Mapping[str, int] = field(default_factory=lambda: _NO_NAMED_TOKENS)
 
 
 async def _count_request_input_tokens(
