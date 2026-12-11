@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias, cast
@@ -243,13 +244,11 @@ def pricing_provider_for_cost_candidate(
 
 
 _AZURE_SERVED_MODEL_HEADER: Final = "x-ms-served-model"
-_AZURE_DEPLOYMENT_ROUTES: Final = ("responses/", "o_series/", "gpt5_series/")
+_AZURE_DEPLOYMENT_ROUTES: Final = re.compile(r"^(?:(?:responses|o_series|gpt5_series)/)+")
 
 
 def _azure_deployment_name(requested_model: str) -> str:
-    deployment: Final = requested_model.removeprefix("azure/")
-    route: Final = next((route for route in _AZURE_DEPLOYMENT_ROUTES if deployment.startswith(route)), None)
-    return deployment if route is None else _azure_deployment_name(deployment.removeprefix(route))
+    return _AZURE_DEPLOYMENT_ROUTES.sub("", requested_model.removeprefix("azure/"), count=1)
 
 
 def _azure_served_model(
