@@ -1104,6 +1104,7 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
     PendingSpendIncrement,
     active_spend_counter_batch,
     forget_spend_counter,
+    is_team_key_exempt_from_user_budget,
     post_call_counter_keys,
     read_batched_spend_counter,
     record_spend_counter_value,
@@ -4143,7 +4144,11 @@ async def accounting_window_keys(
         for entity_type, entity_id, cache_key in (
             (Litellm_EntityType.KEY, token, AuthObject.virtual_key(token) if token is not None else None),
             (Litellm_EntityType.TEAM, team_id, AuthObject.team(team_id) if team_id is not None else None),
-            (Litellm_EntityType.USER, user_id, AuthObject.user(user_id) if user_id is not None else None),
+            (
+                Litellm_EntityType.USER,
+                None if is_team_key_exempt_from_user_budget(team_id) else user_id,
+                AuthObject.user(user_id) if user_id is not None else None,
+            ),
         )
         if entity_id is not None and cache_key is not None
     )
@@ -4597,7 +4602,7 @@ async def update_cache(
     if response_cost is None:
         return
 
-    if user_id is not None:
+    if user_id is not None and not is_team_key_exempt_from_user_budget(team_id):
         _add_spend(AuthObject.user(user_id), LiteLLM_UserTable, response_cost)
     if end_user_id is not None:
         _add_spend(AuthObject.end_user(end_user_id), LiteLLM_EndUserTable, response_cost)

@@ -39,6 +39,12 @@ from tests.unit.proxy.spend_tracking.native_budgets_replica import (
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 
+
+@pytest.fixture(autouse=True)
+def _apply_user_budget_to_team_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", True)
+
+
 TOKEN = UserAPIKeyAuth(token="hashed", team_id="team", user_id="user", org_id="org")
 TOKEN_KEYS = frozenset(
     {

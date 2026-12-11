@@ -31,6 +31,11 @@ from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reserv
 
 pytestmark = pytest.mark.usefixtures("native_budgets_on")
 
+
+@pytest.fixture(autouse=True)
+def _apply_user_budget_to_team_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", True)
+
 _ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _EVERY_BUCKET: Final = (
     "spend:key:hashed",

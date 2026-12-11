@@ -133,6 +133,11 @@ _SEED_FROM_SPEND_LOGS_USER_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_SQL.replace("
 _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL.replace(
     "team_id =", '"user" ='
 )
+_PERSONAL_KEY_ONLY_FILTER: Final = " AND (team_id IS NULL OR team_id = '')"
+_SEED_FROM_SPEND_LOGS_USER_PERSONAL_ONLY_SQL: Final = _SEED_FROM_SPEND_LOGS_USER_SQL + _PERSONAL_KEY_ONLY_FILTER
+_SEED_FROM_SPEND_LOGS_USER_PERSONAL_ONLY_UNBOUNDED_SQL: Final = (
+    _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL + _PERSONAL_KEY_ONLY_FILTER
+)
 
 _UPSERT_TRANSACTION_TIMEOUT: Final = timedelta(seconds=60)
 
@@ -303,12 +308,19 @@ async def spend_logs_seed_totals(
     counts everything: that can only over-count once, which enforcement
     tolerates, whereas under-counting is a budget bypass.
     """
+    from litellm.proxy.proxy_server import general_settings_view
+
+    user_queries: Final = (
+        (_SEED_FROM_SPEND_LOGS_USER_SQL, _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL)
+        if general_settings_view().get("apply_user_budget_to_team_keys") is True
+        else (_SEED_FROM_SPEND_LOGS_USER_PERSONAL_ONLY_SQL, _SEED_FROM_SPEND_LOGS_USER_PERSONAL_ONLY_UNBOUNDED_SQL)
+    )
     queries: Final = (
         (_SEED_FROM_SPEND_LOGS_KEY_SQL, _SEED_FROM_SPEND_LOGS_KEY_UNBOUNDED_SQL)
         if entity_type == Litellm_EntityType.KEY.value
         else (_SEED_FROM_SPEND_LOGS_TEAM_SQL, _SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL)
         if entity_type == Litellm_EntityType.TEAM.value
-        else (_SEED_FROM_SPEND_LOGS_USER_SQL, _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL)
+        else user_queries
         if entity_type == Litellm_EntityType.USER.value
         else None
     )

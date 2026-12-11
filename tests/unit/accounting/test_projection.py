@@ -328,6 +328,7 @@ async def test_entity_projection_matches_real_request_queues(monkeypatch: pytest
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
     monkeypatch.setitem(proxy_server.general_settings, "use_spend_logs_ledger", False)
+    monkeypatch.setitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", True)
     monkeypatch.setattr(client, "spend_log_transactions", [])
     monkeypatch.setattr(client, "model_usage_transactions", [])
     writer: Final = DBSpendUpdateWriter()
@@ -629,8 +630,11 @@ def test_guardrail_usage_is_dated_in_utc() -> None:
     ],
 )
 def test_untrusted_analytics_values_never_block_the_charge(
-    untrusted: Mapping[str, str], metadata: Mapping[str, object]
+    monkeypatch: pytest.MonkeyPatch, untrusted: Mapping[str, str], metadata: Mapping[str, object]
 ) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", True)
     row: Final[Mapping[str, object]] = {
         "request_id": "untrusted",
         "startTime": _NOW,
@@ -834,3 +838,83 @@ def test_receipts_without_customer_identity_do_not_create_customer_daily_rows() 
         "metadata": {"accounting_entities": {"api_key": "key"}},
     }
     assert not tuple(item for item in project(row) if item.table == "LiteLLM_DailyCustomerMemberSpend")
+
+
+@pytest.mark.parametrize(
+    ("team_id", "apply_user_budget", "expect_user_projection"),
+    [
+        ("team-1", None, False),
+        ("team-1", False, False),
+        ("team-1", True, True),
+        (None, None, True),
+        ("", None, True),
+    ],
+)
+def test_team_key_ledger_projection_exempts_user_table_and_user_windows(
+    monkeypatch: pytest.MonkeyPatch,
+    team_id: str | None,
+    apply_user_budget: bool | None,
+    expect_user_projection: bool,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    if apply_user_budget is None:
+        monkeypatch.delitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", raising=False)
+    else:
+        monkeypatch.setitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", apply_user_budget)
+
+    row: Final[Mapping[str, object]] = {
+        "request_id": "team-key-exemption",
+        "startTime": _NOW,
+        "api_key": "key-1",
+        "user": "user-1",
+        "team_id": team_id,
+        "end_user": "end-user-1",
+        "model": "gpt-4o",
+        "model_group": "gpt-4o",
+        "custom_llm_provider": "openai",
+        "spend": 0.5,
+        "metadata": {
+            "accounting_entities": {
+                "api_key": "key-1",
+                "user": "user-1",
+                "proxy_budget_name": "litellm-proxy-budget",
+                "team_id": team_id,
+                "end_user": "end-user-1",
+            },
+            "accounting_windows": [
+                {
+                    "entity_type": "user",
+                    "entity_id": "user-1",
+                    "window_duration": "7d",
+                    "window_start": _NOW.isoformat(),
+                    "reset_at": None,
+                },
+                {
+                    "entity_type": "team",
+                    "entity_id": "team-1",
+                    "window_duration": "7d",
+                    "window_start": _NOW.isoformat(),
+                    "reset_at": None,
+                },
+            ],
+        },
+    }
+    contributions: Final = project(row)
+    user_table_ids: Final = {
+        dict(item.key)["user_id"] for item in contributions if item.table == "LiteLLM_UserTable"
+    }
+    window_entity_types: Final = {
+        dict(item.key)["entity_type"] for item in contributions if item.table == "LiteLLM_BudgetWindowSpend"
+    }
+    tables: Final = {item.table for item in contributions}
+
+    assert ("user-1" in user_table_ids) is expect_user_projection
+    assert "litellm-proxy-budget" in user_table_ids
+    assert ("user" in window_entity_types) is expect_user_projection
+    assert "team" in window_entity_types
+    assert "LiteLLM_DailyUserSpend" in tables
+    assert "LiteLLM_EndUserTable" in tables
+    if team_id:
+        assert "LiteLLM_TeamTable" in tables
+        assert "LiteLLM_TeamMembership" in tables

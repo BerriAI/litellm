@@ -84,6 +84,7 @@ def _settings() -> Mapping[str, object]:
         "row_config": spend_log_row_config()._asdict(),
         "proxy_budget_name": litellm_proxy_budget_name if litellm.max_budget > 0 else None,
         "apply_search_free_tier": litellm.apply_search_free_tier is True,
+        "apply_user_budget_to_team_keys": general.get("apply_user_budget_to_team_keys") is True,
         "background_interaction_cost_polling": bool(BACKGROUND_INTERACTION_COST_POLLING_ENABLED),
         "spend_logs_metadata_fields": None if retention is None else retention.model_dump(mode="json"),
     }

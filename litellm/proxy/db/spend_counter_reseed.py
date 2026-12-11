@@ -480,9 +480,15 @@ class SpendCounterReseed:
         group_field: Final = _WINDOW_SPEND_LOG_FIELDS.get(entity_type)
         if group_field is None:
             return None
-        where: Final = {
+        from litellm.proxy.proxy_server import general_settings_view
+
+        personal_only: Final = (
+            entity_type == "User" and general_settings_view().get("apply_user_budget_to_team_keys") is not True
+        )
+        where: Final[Mapping[str, object]] = {
             group_field: entity_id,
             "startTime": {"gte": window_start},
+            **({"OR": [{"team_id": None}, {"team_id": ""}]} if personal_only else {}),
         }
 
         try:

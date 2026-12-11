@@ -36,6 +36,7 @@ globals().update(ledger_scenarios(scenarios, lambda name: name not in _FAKE_ONLY
 @pytest.fixture(autouse=True)
 def ledger_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     force_ledger_windows(monkeypatch)
+    monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", True)
 
 
 # The scenarios below are the original ones whose store was FakeSpendCounters, redefined under the same name on the

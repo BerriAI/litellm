@@ -69,6 +69,7 @@ struct Charge<'a> {
     row: &'a RowRequest,
     cost: f64,
     customer_hierarchy: bool,
+    apply_user_budget_to_team_keys: bool,
 }
 
 /// How a built row was recorded.
@@ -503,6 +504,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             row: write.request,
             cost,
             customer_hierarchy: true,
+            apply_user_budget_to_team_keys: settings.apply_user_budget_to_team_keys,
         };
         if let Err(error) = self
             .count(
@@ -927,6 +929,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
                     row,
                     cost,
                     customer_hierarchy: false,
+                    apply_user_budget_to_team_keys: failure.settings.apply_user_budget_to_team_keys,
                 };
                 counter_step(&charge, written, &[])
             })
@@ -974,6 +977,7 @@ fn counter_step(
                 .collect(),
         ),
         response_cost: Some(charge.cost),
+        apply_user_budget_to_team_keys: charge.apply_user_budget_to_team_keys,
         committed_tracked: written.committed_tracked,
         customer_windows: written.customer_windows,
         customer_scopes: if charge.customer_hierarchy {

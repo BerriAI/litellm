@@ -60,6 +60,11 @@ from litellm.redis.stores.spend_counters import SpendCounterStore
 from .conftest import normalize
 
 
+@pytest.fixture(autouse=True)
+def _apply_user_budget_to_team_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", True)
+
+
 def _spend_counters(monkeypatch: pytest.MonkeyPatch, **fake: object) -> FakeSpendCounters:
     spend: Final = FakeSpendCounters(**fake)  # pyright: ignore[reportArgumentType]  # test double fields
     monkeypatch.setattr(ps, "spend_counter_store", spend.store())

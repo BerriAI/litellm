@@ -49,6 +49,11 @@ _KEYED: Final[Mapping[str, object]] = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _apply_user_budget_to_team_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", True)
+
+
 @dataclass
 class AfterWrite:
     calls: list[Mapping[str, object]]
@@ -87,7 +92,11 @@ async def proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Proxy]:
     assert isinstance(handle, SpendCounters)
     after_write: Final = AfterWrite([])
     monkeypatch.setattr(ps, "prisma_client", client)
-    monkeypatch.setattr(ps, "general_settings", {"use_spend_logs_ledger": True})
+    monkeypatch.setattr(
+        ps,
+        "general_settings",
+        {"use_spend_logs_ledger": True, "apply_user_budget_to_team_keys": True},
+    )
     monkeypatch.setattr(ps.proxy_logging_obj.slack_alerting_instance, "alerting", [])
     monkeypatch.setattr(ps.proxy_logging_obj.db_spend_update_writer, "record_after_ledger_row", after_write.record)
     logger: Final = spend_logger(writer, handle)

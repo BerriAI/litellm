@@ -64,7 +64,11 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
     request_customer_cost_margin,
     snapshotless_cost_with_customer_margin,
 )
-from litellm.proxy.spend_tracking.spend_counter_batch import post_call_counter_keys, spend_counter_batch_scope
+from litellm.proxy.spend_tracking.spend_counter_batch import (
+    is_team_key_exempt_from_user_budget,
+    post_call_counter_keys,
+    spend_counter_batch_scope,
+)
 from litellm.proxy.spend_tracking.spend_event import (
     ObjectMapping,
     SpendEventBuildError,
@@ -1663,7 +1667,11 @@ async def _committed_spend_scope_of_row(
     return await warm_committed_counter_keys(
         spend_counter_store,
         EntitySpendCounterKeys.of(
-            token=token, team_id=team_id, user_id=user_id, org_id=org_id, end_user_id=end_user_id
+            token=token,
+            team_id=team_id,
+            user_id=None if is_team_key_exempt_from_user_budget(team_id) else user_id,
+            org_id=org_id,
+            end_user_id=end_user_id,
         ),
     )
 
