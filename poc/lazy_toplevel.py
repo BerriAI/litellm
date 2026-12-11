@@ -2,15 +2,16 @@
 
 usage: python poc/lazy_toplevel.py START_MARKER [KEEP_MODULE ...]
 """
-import ast, importlib, pathlib, pprint, sys
+import ast, importlib, os, pathlib, pprint, sys
 
 INIT = pathlib.Path("litellm/__init__.py")
 REG = pathlib.Path("litellm/_toplevel_registry.py")
 start_marker, keep = sys.argv[1], set(sys.argv[2:])
 src = INIT.read_text()
 lines = src.splitlines(keepends=True)
-start = next(i for i, l in enumerate(lines) if l.startswith(start_marker)) + 1
-end = next(i for i, l in enumerate(lines) if l.startswith("### GLOBAL CONFIG ###"))
+only = set(os.environ["ONLY"].split()) if os.environ.get("ONLY") else None
+start = 0 if only else next(i for i, l in enumerate(lines) if l.startswith(start_marker)) + 1
+end = len(lines) if only else next(i for i, l in enumerate(lines) if l.startswith("### GLOBAL CONFIG ###"))
 import litellm
 
 registry, drop = {}, []
@@ -28,7 +29,12 @@ for node in ast.parse(src).body:
     if isinstance(node, ast.ImportFrom):
         mod = ("litellm." if node.level else "") + (node.module or "")
         mod = mod.rstrip(".")
-        if not mod.startswith("litellm") or mod in keep or mod.startswith("litellm.types") or mod == "litellm.exceptions":
+        if node.col_offset:
+            continue
+        if only is not None:
+            if mod not in only:
+                continue
+        elif not mod.startswith("litellm") or mod in keep or mod.startswith("litellm.types") or mod == "litellm.exceptions":
             continue
         for a in node.names:
             if a.name == "*":

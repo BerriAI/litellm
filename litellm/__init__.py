@@ -39,11 +39,11 @@ from typing import (
     Union,
 )
 from collections.abc import Mapping
-from litellm.types.integrations.datadog import DatadogInitParams
-from litellm.types.integrations.newrelic import NewRelicInitParams
+# poc-lazy: from litellm.types.integrations.datadog import DatadogInitParams
+# poc-lazy: from litellm.types.integrations.newrelic import NewRelicInitParams
 from litellm.litellm_core_utils.core_helpers import drop_params_env_flag, env_flag
-from litellm.types.integrations.pointfive import PointFiveInitParams
-from litellm.types.integrations.zerobus import ZerobusInitParams
+# poc-lazy: from litellm.types.integrations.pointfive import PointFiveInitParams
+# poc-lazy: from litellm.types.integrations.zerobus import ZerobusInitParams
 from litellm._logging import (
     set_verbose,
     turn_on_debug,
@@ -53,7 +53,7 @@ from litellm._logging import (
     log_level,
 )
 from litellm._logging import suppress_startup_output as suppress_startup_output
-from litellm.integrations.agent_tracing import trace_agent as trace_agent
+# poc-lazy: from litellm.integrations.agent_tracing import trace_agent as trace_agent
 import re
 from litellm.constants import (
     DEFAULT_BATCH_SIZE,
@@ -94,7 +94,7 @@ from litellm.constants import (
     DEFAULT_ALLOWED_FAILS,
 )
 import httpx
-from openai import DefaultAsyncHttpxClient, DefaultHttpxClient
+# poc-lazy: from openai import DefaultAsyncHttpxClient, DefaultHttpxClient
 
 
 litellm_mode = os.getenv("LITELLM_MODE", "DEV")  # "PRODUCTION", "DEV"
@@ -376,7 +376,7 @@ include_cost_in_streaming_usage: bool = False
 reasoning_auto_summary: bool = False
 reasoning_effort_rounding: Literal["up", "down"] = "up"
 ### PROMPTS ####
-from litellm.types.prompts.init_prompts import PromptSpec
+# poc-lazy: from litellm.types.prompts.init_prompts import PromptSpec
 
 prompt_name_config_map: Dict[str, PromptSpec] = {}
 
@@ -1494,10 +1494,10 @@ from litellm.types.secret_managers.main import KeyManagementSettings
 _key_management_settings: KeyManagementSettings = KeyManagementSettings()
 
 # client must be imported immediately as it's used as a decorator at function definition time
-from .utils import client
+# poc-lazy: from .utils import client
 
 
-from .llms.custom_llm import CustomLLM
+# poc-lazy: from .llms.custom_llm import CustomLLM
 if TYPE_CHECKING:
     from .llms.anthropic.common_utils import AnthropicModelInfo
 if TYPE_CHECKING:
@@ -1527,7 +1527,7 @@ if TYPE_CHECKING:
 
 # Import LlmProviders here (before main import) because it's imported during import time
 # in multiple places including openai.py (via main import)
-from litellm.types.utils import LlmProviders
+# poc-lazy: from litellm.types.utils import LlmProviders
 
 ## Lazy loading this is not straightforward, will leave it here for now.
 # poc-lazy: from .main import *
