@@ -23,6 +23,7 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import HEURIST
 from litellm.router_strategy.base_routing_strategy import BaseRoutingStrategy
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2
+from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
 from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import PromptCachingDeploymentCheck
 from litellm.types.router import CustomRoutingStrategyBase, Deployment
 from tests.unit.test_router.core.construction_precall_helpers import CallbackHost
@@ -290,6 +291,34 @@ def test_set_optional_pre_call_checks_adds_and_drops_the_toggleable_checks(
     core.set_optional_pre_call_checks([])  # pyright: ignore[reportAttributeAccessIssue]  # see above
     assert core.optional_callbacks == []  # pyright: ignore[reportAttributeAccessIssue]  # see above
     assert not any(isinstance(callback, PromptCachingDeploymentCheck) for callback in host.lists["callbacks"])
+
+
+def test_set_optional_pre_call_checks_reuses_per_group_encrypted_content_affinity_instance(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(
+        model_list=list(GROUP),
+        optional_pre_call_checks=["responses_api_deployment_check"],
+        model_group_affinity_config={"g": ["responses_api_deployment_check", "encrypted_content_affinity"]},
+    )
+    initial: Final = next(
+        cb for cb in core.optional_callbacks if isinstance(cb, EncryptedContentAffinityCheck)  # pyright: ignore[reportAttributeAccessIssue]
+    )
+    assert initial.enable_global_affinity is False
+
+    for _ in range(5):
+        core.set_optional_pre_call_checks(["responses_api_deployment_check"])  # pyright: ignore[reportAttributeAccessIssue]
+
+    host_checks: Final = [cb for cb in host.lists["callbacks"] if isinstance(cb, EncryptedContentAffinityCheck)]
+    assert host_checks == [initial]
+    assert initial.enable_global_affinity is False
+
+    core.set_optional_pre_call_checks(["encrypted_content_affinity"])  # pyright: ignore[reportAttributeAccessIssue]
+    assert initial.enable_global_affinity is True
+
+    core.set_optional_pre_call_checks(["responses_api_deployment_check"])  # pyright: ignore[reportAttributeAccessIssue]
+    assert [cb for cb in host.lists["callbacks"] if isinstance(cb, EncryptedContentAffinityCheck)] == [initial]
+    assert initial.enable_global_affinity is False
 
 
 def test_initialize_assistants_endpoint_replaces_an_assigned_endpoint(make_core: MakeCore) -> None:
