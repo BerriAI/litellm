@@ -20,7 +20,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
-from litellm.cost_calculator import infer_call_type
+from litellm.cost.shared.response_usage import infer_call_type
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     clear_masked_entity_counts,
@@ -1402,12 +1402,9 @@ class UnifiedLLMGuardrails(CustomLogger):
                 if end_of_stream_only:
                     if not buffer_until_moderated:
                         endpoint_translation = stream_translation(call_type)
-                        stream_has_ended = hasattr(
-                            endpoint_translation, "_check_streaming_has_ended"
-                        ) and endpoint_translation._check_streaming_has_ended(responses_so_far)
                         if (
                             pending_end_of_stream_items
-                            or stream_has_ended
+                            or _ends_stream(endpoint_translation, item)
                             or (holds_tool_calls and endpoint_translation.starts_client_tool_call(item))
                         ):
                             pending_end_of_stream_items.append(item)

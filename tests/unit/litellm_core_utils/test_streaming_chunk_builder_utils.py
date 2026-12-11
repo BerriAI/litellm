@@ -1316,7 +1316,7 @@ def test_anthropic_speed_and_geo_survive_stream_assembly():
     """Anthropic prices fast mode and non-global regions with a multiplier read off
     ``usage.speed`` / ``usage.inference_geo``. Dropping them while reassembling a stream
     bills streamed fast-mode calls at the standard rate."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
 
     def _usage(**extra):
         usage = Usage(completion_tokens=100, prompt_tokens=1000, total_tokens=1100)
@@ -1375,6 +1375,31 @@ def test_pricing_fields_take_last_reported_value_across_stream_chunks():
     assert usage.speed == "fast"
     assert usage.inference_geo == "eu"
     assert usage.completion_tokens == 5
+
+
+def test_served_service_tier_survives_stream_assembly():
+    def _chunk(usage: Usage | None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-1",
+            created=1745513206,
+            model="claude-haiku-4-5",
+            choices=[StreamingChoices(index=0, delta=Delta(content="Hi"))],
+            usage=usage,
+        )
+
+    served_usage: Final = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, service_tier="standard")
+    served_chunks: Final = [_chunk(served_usage), _chunk(None)]
+    untiered_chunks: Final = [_chunk(Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))]
+
+    served: Final = ChunkProcessor(chunks=served_chunks).calculate_usage(
+        chunks=served_chunks, model="claude-haiku-4-5", completion_output="HiHi"
+    )
+    untiered: Final = ChunkProcessor(chunks=untiered_chunks).calculate_usage(
+        chunks=untiered_chunks, model="claude-haiku-4-5", completion_output="Hi"
+    )
+
+    assert served.service_tier == "standard"
+    assert getattr(untiered, "service_tier", None) is None
 
 
 def test_prompt_tokens_details_survive_later_usage_chunk_without_details():
@@ -3108,7 +3133,7 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
     """Anthropic bills each server-side fallback attempt on its own, so a streamed call that ends in an unbilled
     refusal is only free when ``usage.iterations`` shows a single attempt. Dropping the list while reassembling
     the stream would zero the earlier attempts' charges."""
-    from litellm.cost_calculator import completion_cost
+    from litellm.cost.entry import completion_cost
     from litellm.types.utils import Choices, Message, ModelResponse
 
     attempt: Final = {"type": "message", "input_tokens": 1000, "output_tokens": 0}

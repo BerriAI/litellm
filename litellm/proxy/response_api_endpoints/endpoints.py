@@ -37,9 +37,11 @@ from litellm._logging import verbose_proxy_logger
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
 from litellm.caching.dual_cache import DualCache
 from litellm.constants import (
+    AGENT_ATTRIBUTION_METADATA_KEYS,
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
 )
@@ -49,6 +51,7 @@ from litellm.integrations.custom_guardrail import (
     guardrail_request_data_with_streaming,
     without_server_streaming_classification,
 )
+from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
     as_str_mapping,
@@ -429,6 +432,7 @@ async def responses_api(
     ```
     """
     from litellm.proxy.proxy_server import (
+        background_responses_input_error,
         general_settings,
         llm_router,
         native_background_mode,
@@ -499,7 +503,11 @@ async def responses_api(
                 route_type="aresponses",
                 llm_router=llm_router,
             )
-            raise_if_required_body_param_missing(route_type="aresponses", data=data, llm_router=llm_router)
+            responses_request: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
+            raise_if_required_body_param_missing(route_type="aresponses", data=responses_request, llm_router=llm_router)
+            refused_input: Final = background_responses_input_error(responses_request)
+            if refused_input is not None:
+                raise refused_input
         except Exception as e:
             raise await processor.handle_llm_api_exception(
                 e=e,
@@ -1619,6 +1627,7 @@ class _TokenCountPayload(TypedDict):
     messages: ReadOnly[tuple[Mapping[str, object], ...]]
     tools: ReadOnly[object]
     tool_choice: ReadOnly[object]
+    response_format: ReadOnly[object]
 
 
 class _TokenCounter(Protocol):
@@ -1822,6 +1831,14 @@ def _missing_responses_param_response(param: str, body_call_id: str | None) -> J
     )
 
 
+def _responses_text_format_as_response_format(request_params: Mapping[str, object]) -> object:
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        LiteLLMCompletionResponsesConfig,
+    )
+
+    return LiteLLMCompletionResponsesConfig.transform_text_format_to_response_format(request_params.get("text"))
+
+
 def _responses_input_as_token_count_messages(
     input_value: str | ResponseInputParam,
     request_params: Mapping[str, object],
@@ -1948,12 +1965,14 @@ async def _responses_input_tokens(
             model_name,
         )
 
+    request_fields: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
     try:
         payload: Final[_TokenCountPayload] = {
             "model": model_name,
             "messages": _responses_input_as_token_count_messages(input_value=input_value, request_params=data),
             "tools": token_fields.get("tools"),
             "tool_choice": token_fields.get("tool_choice"),
+            "response_format": _responses_text_format_as_response_format(request_fields),
         }
         token_request: Final = TokenCountRequest.model_validate(payload)
     except ValidationError as e:
@@ -1976,7 +1995,6 @@ async def _responses_input_tokens(
             model_name,
         )
 
-    request_fields: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
     left_out_fields: Final = counted_fields.keys() | client_pricing_fields_stripped_for(user_api_key_dict)
     try:
         responses_request: Final = await _with_managed_file_id_mapping(
@@ -2314,13 +2332,9 @@ _UNTRUSTED_TURN_FIELDS: Final = frozenset(
     (*_UNTRUSTED_ROOT_CONTROL_FIELDS, "standard_callback_dynamic_params", "litellm_params")
 )
 _SOCKET_ATTRIBUTION_METADATA_FIELDS: Final = (
-    "agent_id",
-    "actor_agent_id",
-    "target_agent_id",
-    "billing_agent_id",
-    "agent_execution_mode",
-    "verified_human_user_id",
+    *AGENT_ATTRIBUTION_METADATA_KEYS,
     "session_id",
+    SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
 )
@@ -2863,6 +2877,7 @@ async def _responses_websocket_session(
         "method": "POST",
         "path": "/v1/responses",
         "headers": headers_list,
+        "client": websocket.scope.get("client"),
     }
     request: Final = Request(scope=scope)
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
@@ -2982,6 +2997,7 @@ async def _responses_websocket_session(
         try:
             failure_row: Final = await relay_and_bill_failure()
         finally:
+            _ = release_in_background(socket_logging.give_back_unclaimed())
             await proxy_logging_obj.arelease_responses_websocket_slot(
                 user_api_key_dict,
                 "turn_unfinished"

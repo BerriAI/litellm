@@ -11,6 +11,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
     build_window_spend_transaction,
 )
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.db.model_usage_rollup import queue_model_usage_upsert
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
@@ -50,7 +51,9 @@ async def apply_deliveries(
         )
         merged = merge_by_conflict_key(table, rows)
         for offset in range(0, len(merged), 100):
-            sql, params = build_bulk_upsert(table, merged[offset : offset + 100])
+            sql, params = build_bulk_upsert(
+                table, merged[offset : offset + 100], destructive_migration_runner.defaulted_key_columns(table.name)
+            )
             async with db_span("upsert_daily_spend", table.name):
                 await transaction.execute_raw(sql, *params)
     async with transaction.batch_() as batcher:
