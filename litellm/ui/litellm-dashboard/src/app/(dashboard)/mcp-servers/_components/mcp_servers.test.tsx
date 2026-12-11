@@ -232,13 +232,10 @@ describe("MCPServers", () => {
     const personal = screen.getByRole("link", { name: "My Connections" });
     expect(personal).toHaveAttribute("href", "/ui/connect");
     expect(personal.parentElement?.firstElementChild).toBe(personal);
-    const settings = screen.queryByRole("button", { name: "Settings", exact: true });
-    if (userRole === "Admin") {
-      await userEvent.click(settings!);
-      expect(await screen.findByRole("menuitem", { name: "Semantic Filter" })).toBeVisible();
-      await userEvent.keyboard("{Escape}");
-    } else {
-      expect(settings).not.toBeInTheDocument();
+    for (const name of ["Semantic Filter", "Tool Search", "Network Settings", "Submitted MCPs"]) {
+      const tab = screen.queryByRole("tab", { name });
+      if (userRole === "Admin") expect(tab).toBeVisible();
+      else expect(tab).not.toBeInTheDocument();
     }
     expect(
       screen.getByRole("button", {

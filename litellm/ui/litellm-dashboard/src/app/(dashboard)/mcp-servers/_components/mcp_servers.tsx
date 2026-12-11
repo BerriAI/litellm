@@ -2,15 +2,9 @@ import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/rol
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
 import type { ParseKeys } from "i18next";
-import { ChevronDown, CircleHelp, Plug, Search, Server, Settings } from "lucide-react";
+import { CircleHelp, Plug, Search, Server } from "lucide-react";
 import Link from "next/link";
 import { uiHref } from "@/utils/uiHref";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
@@ -172,7 +166,7 @@ const roleAccess = (role: string | null) => ({
   canViewLiveConnections: role !== null && isProxyAdminTierRole(role),
 });
 
-const SETTINGS_TABS = [
+const ADMIN_SETTING_TABS = [
   { tab: "semantic-filter", label: "mcpServers.servers.tabs.semanticFilter" },
   { tab: "tool-search", label: "mcpServers.servers.tabs.toolSearch" },
   { tab: "network-settings", label: "mcpServers.servers.tabs.networkSettings" },
@@ -483,54 +477,33 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           accessToken={accessToken}
         />
         <Tabs value={tab} onValueChange={setTab} className="w-full gap-6">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b">
-            <TabsList variant="line" className="min-w-0 max-w-full justify-start overflow-x-auto rounded-none p-0">
-              <TabsTrigger value="servers" className="flex-none px-3">
-                {t("mcpServers.servers.tabs.allServers")}
-              </TabsTrigger>
-              <TabsTrigger value="connect" className="flex-none px-3">
-                {t("mcpServers.servers.tabs.connect")}
-              </TabsTrigger>
-              <TabsTrigger value="toolsets" className="flex-none px-3">
-                {t("mcpServers.servers.tabs.toolsets")}
-              </TabsTrigger>
-              {isAdmin && (
-                <TabsTrigger value="submitted" className="flex-none px-3">
-                  {t("mcpServers.servers.tabs.submitted")}
-                </TabsTrigger>
-              )}
-              {canViewLiveConnections && (
-                <TabsTrigger value="connections" className="flex-none px-3">
-                  {t("mcpServers.servers.tabs.liveConnections")}
-                </TabsTrigger>
-              )}
-            </TabsList>
+          <TabsList variant="line" className="h-auto w-full justify-start overflow-x-auto rounded-none border-b p-0">
+            <TabsTrigger value="servers" className="flex-none rounded-none px-3 py-2">
+              {t("mcpServers.servers.tabs.allServers")}
+            </TabsTrigger>
+            <TabsTrigger value="connect" className="flex-none rounded-none px-3 py-2">
+              {t("mcpServers.servers.tabs.connect")}
+            </TabsTrigger>
+            <TabsTrigger value="toolsets" className="flex-none rounded-none px-3 py-2">
+              {t("mcpServers.servers.tabs.toolsets")}
+            </TabsTrigger>
             {isAdmin && (
-              <DropdownMenu>
-                <DropdownMenuTrigger
-                  className={buttonVariants({
-                    variant: SETTINGS_TABS.some((s) => s.tab === tab) ? "secondary" : "ghost",
-                    size: "sm",
-                  })}
-                >
-                  <Settings />
-                  {t("mcpServers.serverView.tabs.settings")}
-                  <ChevronDown />
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  {SETTINGS_TABS.map((s) => (
-                    <DropdownMenuItem
-                      key={s.tab}
-                      onClick={() => setTab(s.tab)}
-                      aria-current={tab === s.tab ? "page" : undefined}
-                    >
-                      {t(s.label)}
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
+              <TabsTrigger value="submitted" className="flex-none rounded-none px-3 py-2">
+                {t("mcpServers.servers.tabs.submitted")}
+              </TabsTrigger>
             )}
-          </div>
+            {canViewLiveConnections && (
+              <TabsTrigger value="connections" className="flex-none rounded-none px-3 py-2">
+                {t("mcpServers.servers.tabs.liveConnections")}
+              </TabsTrigger>
+            )}
+            {isAdmin &&
+              ADMIN_SETTING_TABS.map(({ tab: setting, label }) => (
+                <TabsTrigger key={setting} value={setting} className="flex-none rounded-none px-3 py-2">
+                  {t(label)}
+                </TabsTrigger>
+              ))}
+          </TabsList>
           <TabsContent value="servers" keepMounted>
             {selectedServer ? (
               <MCPServerView

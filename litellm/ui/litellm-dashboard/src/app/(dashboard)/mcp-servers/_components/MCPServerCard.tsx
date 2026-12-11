@@ -109,7 +109,7 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
             <div className="min-w-0 flex-1">
               <Button
                 variant="link"
-                className="h-auto max-w-full justify-start whitespace-normal text-left break-words p-0 font-medium text-foreground"
+                className="h-auto max-w-full justify-start whitespace-normal text-left break-words p-0 font-semibold text-foreground"
                 title={name}
                 onClick={(e) => {
                   stop(e);
@@ -118,17 +118,17 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
               >
                 {name}
               </Button>
-              <p className="text-xs text-muted-foreground">
-                <MCPServerDescription server={server} />
-              </p>
               {subtitle && (
                 <p className="mt-1 whitespace-normal font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
                   {subtitle}
                 </p>
               )}
+              <p className="text-xs text-muted-foreground">
+                <MCPServerDescription server={server} />
+              </p>
               <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
-                {alias && alias !== name && <span className="truncate">{alias}</span>}
-                {alias && alias !== name && <span>·</span>}
+                {alias && alias.toLowerCase() !== name.toLowerCase() && <span className="truncate">{alias}</span>}
+                {alias && alias.toLowerCase() !== name.toLowerCase() && <span>·</span>}
                 <Tooltip>
                   <TooltipTrigger
                     render={<span className="font-mono text-primary">{server.server_id.slice(0, 7)}</span>}
