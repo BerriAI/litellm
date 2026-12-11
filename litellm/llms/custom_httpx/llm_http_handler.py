@@ -1121,7 +1121,7 @@ class BaseLLMHTTPHandler:
                 should_retry = provider_config.should_retry_llm_api_inside_llm_translation_on_http_error(
                     e=e, litellm_params=litellm_params
                 )
-                if should_retry and not hit_max_retry:
+                if should_retry and not hit_max_retry and signed_json_body is None:
                     failed_attempt = len(recovered_records) + 1
                     if failed_attempt == 1:
                         snapshot_original_request_before_retry(logging_obj, request_data)
@@ -1200,7 +1200,7 @@ class BaseLLMHTTPHandler:
                 should_retry = provider_config.should_retry_llm_api_inside_llm_translation_on_http_error(
                     e=e, litellm_params=litellm_params
                 )
-                if should_retry and not hit_max_retry:
+                if should_retry and not hit_max_retry and signed_json_body is None:
                     failed_attempt = len(recovered_records) + 1
                     if failed_attempt == 1:
                         snapshot_original_request_before_retry(logging_obj, request_data)

@@ -3281,7 +3281,7 @@ def test_openai_sync_completion_422_retry_records_recovered_error_and_preserves_
         pre_call_count += 1
         return original_pre_call(*args, **kwargs)
 
-    logging_obj.pre_call = counting_pre_call  # type: ignore[method-assign]
+    setattr(logging_obj, "pre_call", counting_pre_call)
 
     with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
         response: Final = OpenAIChatCompletion().completion(
@@ -3481,7 +3481,7 @@ async def test_openai_acompletion_422_retry_records_recovered_error_and_preserve
         pre_call_count += 1
         return original_pre_call(*args, **kwargs)
 
-    logging_obj.pre_call = counting_pre_call  # type: ignore[method-assign]
+    setattr(logging_obj, "pre_call", counting_pre_call)
 
     with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
         async with httpx.AsyncClient() as http_client:
@@ -3578,7 +3578,7 @@ async def test_openai_async_streaming_422_retry_records_recovered_error_and_pres
         pre_call_count += 1
         return original_pre_call(*args, **kwargs)
 
-    logging_obj.pre_call = counting_pre_call  # type: ignore[method-assign]
+    setattr(logging_obj, "pre_call", counting_pre_call)
 
     with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
         async with httpx.AsyncClient() as http_client:

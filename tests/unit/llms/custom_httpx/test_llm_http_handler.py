@@ -2931,6 +2931,64 @@ def test_common_sync_call_records_recovered_provider_4xx_and_preserves_original_
     assert logging_obj.model_call_details["recovered_provider_errors"][0]["trigger"] == "extra_params_drop"
 
 
+@pytest.mark.asyncio
+async def test_common_async_call_does_not_retry_signed_json_body() -> None:
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    handler: Final = BaseLLMHTTPHandler()
+    provider_config: Final = AzureAIStudioConfig()
+    request_body: Final[dict[str, object]] = {
+        "model": "Llama-3.3-70B-Instruct",
+        "messages": [{"role": "user", "content": "hi"}],
+        "extra_param": "bad",
+    }
+    signed_bytes: Final = json.dumps(request_body).encode("utf-8")
+    logging_obj: Final = Logging(
+        model="Llama-3.3-70B-Instruct",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-signed-no-retry",
+        function_id="fn-signed-no-retry",
+    )
+    req: Final = httpx.Request("POST", "https://example.azure.ai/chat/completions")
+    err_resp: Final = httpx.Response(
+        422,
+        json={"error": {"message": "Extra inputs are not permitted: extra_param"}},
+        request=req,
+    )
+    post_calls: Final[list[object]] = []
+
+    async def fake_post(*args: object, **kwargs: object) -> httpx.Response:
+        post_calls.append(kwargs.get("data"))
+        raise httpx.HTTPStatusError("422", request=req, response=err_resp)
+
+    async_client: Final = AsyncHTTPHandler()
+    setattr(async_client, "post", fake_post)
+
+    with pytest.raises(BaseLLMException):
+        await handler._make_common_async_call(
+            async_httpx_client=async_client,
+            provider_config=provider_config,
+            api_base="https://example.azure.ai/chat/completions",
+            headers={"Authorization": "AWS4-HMAC-SHA256 ..."},
+            data=request_body,
+            timeout=5.0,
+            litellm_params={"drop_params": True},
+            logging_obj=logging_obj,
+            signed_json_body=signed_bytes,
+        )
+
+    assert post_calls == [signed_bytes]
+    assert "recovered_provider_errors" not in logging_obj.model_call_details
+    assert "retried_request_body" not in logging_obj.model_call_details
+
+
 def test_base_responses_config_sign_request_is_noop_by_default():
     """Default responses sign_request must be a no-op: unchanged headers, no signed body.
 
