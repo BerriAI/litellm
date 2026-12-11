@@ -866,10 +866,12 @@ def respx_provider_transport(monkeypatch: pytest.MonkeyPatch) -> None:
 _SCHEMA_WITH_SETTING_NAMES: Final = {
     "type": "object",
     "properties": {
-        "model": {"$ref": "#/$defs/Headers"},
+        "model": {"$ref": "#/$defs/Headers", "default": {"api_base": "caller-default"}},
         "nested": {"type": "object", "properties": {"password": {"type": "string"}, "api_base": True}},
     },
     "$defs": {"Headers": {"type": "string"}},
+    "discriminator": {"propertyName": "kind", "mapping": {"password": "#/$defs/Headers"}},
+    "dependentRequired": {"model": ["nested"]},
     "required": ["model"],
 }
 
@@ -878,16 +880,20 @@ _SCHEMA_WITH_SETTING_NAMES: Final = {
 @pytest.mark.usefixtures("respx_provider_transport")
 @pytest.mark.parametrize("surface", ["responses", "messages"])
 @pytest.mark.parametrize(
-    ("body_extras", "mirrored"),
+    ("tool_extras", "body_extras", "mirrored"),
     [
-        pytest.param({}, True, id="schema-names-only"),
-        pytest.param({"model": "overridden-model"}, False, id="model-override-beside-the-schema"),
-        pytest.param({"properties": {"api_base": "https://elsewhere.example.test"}}, False, id="setting-value"),
-        pytest.param({"properties": {"lookup": {"api_base": "https://elsewhere.example.test"}}}, False, id="nested"),
+        pytest.param({}, {}, True, id="schema-names-only"),
+        pytest.param({}, {"model": "overridden-model"}, False, id="model-override-beside-the-tools"),
+        pytest.param({}, {"properties": {"headers": {"x-team": "a"}}}, False, id="schema-shaped-field-outside-a-tool"),
+        pytest.param({"headers": {"x-team": "a"}}, {}, False, id="setting-on-the-tool-itself"),
     ],
 )
 async def test_generic_silent_model_mirrors_tool_schemas_whose_field_names_match_upstream_settings(
-    respx_mock: respx.MockRouter, surface: str, body_extras: dict[str, object], mirrored: bool
+    respx_mock: respx.MockRouter,
+    surface: str,
+    tool_extras: dict[str, object],
+    body_extras: dict[str, object],
+    mirrored: bool,
 ) -> None:
     path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
     provider_model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
@@ -919,7 +925,7 @@ async def test_generic_silent_model_mirrors_tool_schemas_whose_field_names_match
         if surface == "responses"
         else {"name": "lookup", "input_schema": _SCHEMA_WITH_SETTING_NAMES}
     )
-    extra_body: Final = {"tools": [tool], **body_extras}
+    extra_body: Final = {"tools": [{**tool, **tool_extras}], **body_extras}
     if surface == "responses":
         _ = await router.aresponses(model="primary", input="hello", extra_body=extra_body)
     else:

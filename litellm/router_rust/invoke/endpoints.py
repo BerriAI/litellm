@@ -16,8 +16,8 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from itertools import accumulate, chain, count, product, starmap, takewhile
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from itertools import accumulate, chain, count, product, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
@@ -1564,32 +1564,33 @@ def _configures_stateful(*configured: Mapping[str, object]) -> bool:
     )
 
 
-_JSON_SCHEMA_NAME_MAPS: Final = frozenset(
-    ("$defs", "definitions", "dependentSchemas", "patternProperties", "properties")
-)
-_MirrorBodyNode: TypeAlias = tuple[JsonValue | Mapping[str, JsonValue], bool]
+def _nested_json_values(
+    level: Sequence[JsonValue | Mapping[str, JsonValue]], _depth: int
+) -> tuple[JsonValue | Mapping[str, JsonValue], ...]:
+    return (
+        *chain.from_iterable(node.values() for node in level if isinstance(node, Mapping)),
+        *chain.from_iterable(node for node in level if isinstance(node, list)),
+    )
 
 
-def _child_nodes(node: JsonValue | Mapping[str, JsonValue]) -> Iterator[_MirrorBodyNode]:
-    if isinstance(node, Mapping):
-        return ((value, key in _JSON_SCHEMA_NAME_MAPS) for key, value in node.items())
-    return ((item, False) for item in node) if isinstance(node, list) else iter(())
+_TOOL_SCHEMA_KEYS: Final = frozenset(("input_schema", "parameters"))
 
 
-def _nested_json_values(level: Sequence[_MirrorBodyNode], _depth: int) -> tuple[_MirrorBodyNode, ...]:
-    return tuple(chain.from_iterable(_child_nodes(node) for node, _ in level))
+def _without_tool_schema(tool: JsonValue) -> JsonValue:
+    if not isinstance(tool, Mapping):
+        return tool
+    return {key: value for key, value in tool.items() if key not in _TOOL_SCHEMA_KEYS}
 
 
-def _setting_keys(node: JsonValue | Mapping[str, JsonValue], names_schemas: bool) -> Iterator[str]:
-    if not isinstance(node, Mapping):
-        return iter(())
-    return (key for key, named in node.items() if not (names_schemas and isinstance(named, Mapping | bool)))
+def _without_tool_schemas(extra_body: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    tools: Final = extra_body.get("tools")
+    return {**extra_body, "tools": list(map(_without_tool_schema, tools))} if isinstance(tools, list) else extra_body
 
 
 def _has_shadow_body_override(value: JsonValue | Mapping[str, JsonValue]) -> bool:
-    levels: Final = takewhile(bool, accumulate(count(), _nested_json_values, initial=((value, False),)))
-    keys: Final = chain.from_iterable(starmap(_setting_keys, chain.from_iterable(levels)))
-    return any(key.lower().replace("-", "_") in _GENERIC_MIRROR_BODY_OVERRIDES for key in keys)
+    levels: Final = takewhile(bool, accumulate(count(), _nested_json_values, initial=(value,)))
+    mappings: Final = (node for node in chain.from_iterable(levels) if isinstance(node, Mapping))
+    return any(key.lower().replace("-", "_") in _GENERIC_MIRROR_BODY_OVERRIDES for key in chain.from_iterable(mappings))
 
 
 def _generic_shadow_extras(
@@ -1735,7 +1736,7 @@ def _start_generic_silent_experiments(
         extra_body: Final = _GENERIC_MIRROR_EXTRA_BODY.validate_python(kwargs.get("extra_body"))
     except ValidationError:
         return
-    if extra_body and (_has_shadow_body_override(extra_body) or _has_mcp_config(extra_body)):
+    if extra_body and (_has_shadow_body_override(_without_tool_schemas(extra_body)) or _has_mcp_config(extra_body)):
         return
     try:
         loop: Final = asyncio.get_running_loop()
