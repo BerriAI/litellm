@@ -1245,7 +1245,8 @@ async def test_share_is_refused_in_the_limits_words_when_it_asks_for_more_than_t
         True,
         "An admin allows this page to be shared with invited people only. The limit is set for the whole gateway.",
     )
-    assert (invited.is_error, _invited(prisma, published["artifact_id"])) == (False, ["guest"])
+    assert (invited.is_error, json.loads(_text(invited))["max_audience"]) == (False, "users")
+    assert _invited(prisma, published["artifact_id"]) == ["guest"]
 
 
 @pytest.mark.asyncio
