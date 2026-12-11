@@ -582,6 +582,26 @@ class TestPIIMaskingScenario:
         ]
 
     @pytest.mark.asyncio
+    async def test_punctuated_words_keep_the_punctuation_after_a_masked_full_name(self):
+        class FullNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [text.replace("Dana Whitfield", "[PERSON]") for text in inputs["texts"]]}
+
+        spoken = ["Hi,", "this", "is", "Dana", "Whitfield,", "and", "I", "called."]
+        response = TranscriptionResponse(
+            text="Hi, this is Dana Whitfield, and I called.",
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FullNameMask(guardrail_name="full_name")
+        )
+
+        assert [word["word"] for word in result.words] == ["Hi,", "this", "is", "[PERSON],", "", "and", "I", "called."]
+
+    @pytest.mark.asyncio
     async def test_a_guardrail_keeping_line_breaks_keeps_each_segment_its_own_sentence(self):
         class NameAndAddressMask(CustomGuardrail):
             async def apply_guardrail(

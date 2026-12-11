@@ -196,17 +196,21 @@ def _polished_text(response: "TranscriptionResponse") -> tuple[str, ...]:
     return (polished,) if isinstance(polished, str) else ()
 
 
-def _tidied(original: str, text: str) -> str:
+def _tidied(original: str, text: str, punctuated: bool) -> str:
     if text == original or not original.strip():
         return text
     spaced: Final = re.sub(" {2,}", " ", text)
     trimmed: Final = spaced if original[-1].isspace() else spaced.rstrip()
-    return trimmed if original.rstrip()[-1] in _SENTENCE_ENDS else trimmed.rstrip(_SENTENCE_ENDS)
+    return trimmed if punctuated or original.rstrip()[-1] in _SENTENCE_ENDS else trimmed.rstrip(_SENTENCE_ENDS)
 
 
-def _guardrailed_entry(entry: Mapping[str, object], key: str, guardrailed: Iterator[str]) -> Mapping[str, object]:
+def _guardrailed_entry(
+    entry: Mapping[str, object], key: str, guardrailed: Iterator[str], punctuated: bool
+) -> Mapping[str, object]:
     original: Final = entry.get(key)
-    return {**entry, key: _tidied(original, next(guardrailed, original))} if isinstance(original, str) else entry
+    if not isinstance(original, str):
+        return entry
+    return {**entry, key: _tidied(original, next(guardrailed, original), punctuated)}
 
 
 def _guardrailed_entries(
@@ -217,8 +221,9 @@ def _guardrailed_entries(
     if joined is None:
         return ()
     replacements: Final = _regrouped_entry_texts(texts, joined, separator)
+    punctuated: Final = any(text.rstrip().endswith(tuple(_SENTENCE_ENDS)) for text in texts)
     entries: Final = _transcript_entries(response, field)
-    return ((field, [_guardrailed_entry(entry, key, replacements) for entry in entries]),)
+    return ((field, [_guardrailed_entry(entry, key, replacements, punctuated) for entry in entries]),)
 
 
 def _guardrailed_fields(
