@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from functools import reduce
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain, repeat
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -1292,6 +1293,76 @@ async def test_a_download_with_a_byte_limit_fails_on_a_corrupt_compressed_body(m
     )
 
     with pytest.raises(litellm.ImageFetchError, match="Unable to fetch image"):
+        await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY))
+
+
+@dataclass(frozen=True)
+class _BrotliDecompressorWithoutOutputLimit:
+    process: Callable[[bytes], bytes]
+    is_finished: Callable[[], bool]
+
+
+def _brotli_binding_without_an_output_limit() -> SimpleNamespace:
+    brotli: Final = pytest.importorskip("brotli")
+
+    def decompressor() -> _BrotliDecompressorWithoutOutputLimit:
+        real: Final = brotli.Decompressor()
+        return _BrotliDecompressorWithoutOutputLimit(lambda data: real.process(data), real.is_finished)
+
+    return SimpleNamespace(error=brotli.error, Decompressor=decompressor)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("binding", ("brotli", "brotlicffi"))
+async def test_a_download_with_a_byte_limit_decodes_br_with_a_brotli_binding_that_cannot_limit_its_output(
+    monkeypatch, mode, binding
+):
+    body: Final = _brotli(PNG_BODY)
+    stand_in: Final = _brotli_binding_without_an_output_limit()
+    monkeypatch.setitem(sys.modules, "brotli", None)
+    monkeypatch.setitem(sys.modules, binding, stand_in)
+    monkeypatch.setattr(image_handling, "_LAYER_DECODERS", image_handling._layer_decoders())
+    _serve_chunks(monkeypatch, mode, {"content-type": "image/png", "content-encoding": "br"}, body)
+
+    assert await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_download_with_a_byte_limit_decodes_every_frame_of_a_zstd_body_with_zstandard_alone(monkeypatch, mode):
+    zstandard: Final = pytest.importorskip("zstandard")
+    first_frame: Final = zstandard.ZstdCompressor().compress(PNG_BODY[:20])
+    body: Final = first_frame + zstandard.ZstdCompressor().compress(PNG_BODY[20:])
+    monkeypatch.setitem(sys.modules, _ZSTD_MODULE, None)
+    monkeypatch.setattr(image_handling, "_LAYER_DECODERS", image_handling._layer_decoders())
+    _serve_chunks(
+        monkeypatch,
+        mode,
+        {"content-type": "image/png", "content-encoding": "zstd"},
+        body[: len(first_frame) + 3],
+        body[len(first_frame) + 3 :],
+    )
+
+    assert await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+
+
+_DECODER_PACKAGES: Final = {"br": ("brotli", "brotlicffi"), "zstd": (_ZSTD_MODULE, "zstandard")}
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("encoding", ("br", "zstd"))
+async def test_a_download_with_a_byte_limit_refuses_a_body_in_a_coding_no_installed_package_decodes(
+    monkeypatch, mode, encoding
+):
+    for package in _DECODER_PACKAGES[encoding]:
+        monkeypatch.setitem(sys.modules, package, None)
+    monkeypatch.setattr(image_handling, "_LAYER_DECODERS", image_handling._layer_decoders())
+    _serve_chunks(monkeypatch, mode, {"content-type": "image/png", "content-encoding": encoding}, PNG_BODY)
+
+    with pytest.raises(litellm.ImageFetchError, match=f"no {encoding} decoder is installed"):
         await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY))
 
 

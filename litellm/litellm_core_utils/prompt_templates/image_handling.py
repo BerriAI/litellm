@@ -4,6 +4,7 @@ Helper functions to handle images passed in messages
 
 import asyncio
 import base64
+import importlib
 import math
 import sys
 import time
@@ -14,8 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import accumulate, chain, takewhile, tee
-from types import MappingProxyType
-from typing import Final, Protocol, TypeVar
+from types import MappingProxyType, ModuleType
+from typing import Final, Protocol, TypeVar, runtime_checkable
 from urllib.parse import urlparse
 
 import httpx
@@ -271,6 +272,7 @@ _PDF_PROBE_VERDICT_TTL: Final = 600
 _PDF_PROBE_FAILURE_TTL: Final = 60
 _DECODED_BODY_HEADERS: Final = frozenset({"content-encoding", "content-length", "transfer-encoding"})
 _BOUNDED_ACCEPT_ENCODING: Final = "gzip"
+_CODINGS_NEEDING_A_PACKAGE: Final = frozenset({"br", "zstd"})
 _GZIP_OR_ZLIB_WINDOW_BITS: Final = zlib.MAX_WBITS | 32
 _RAW_DEFLATE_WINDOW_BITS: Final = -zlib.MAX_WBITS
 _COMPRESSION_HEADER_SIZE: Final = 2
@@ -372,7 +374,7 @@ class _Decompressor(Protocol):
     @property
     def unused_data(self) -> bytes: ...
 
-    def decompress(self, data: bytes, /, max_length: int) -> bytes: ...
+    def decompress(self, data: bytes, max_length: int, /) -> bytes: ...
 
 
 def _decompress_within(decompressor: _Decompressor, invalid: type[Exception], chunk: bytes, limit: int) -> bytes:
@@ -410,33 +412,54 @@ def _deflater(first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:
 class _BrotliDecompressor(Protocol):
     def is_finished(self) -> bool: ...
 
-    def process(self, data: bytes, /, output_buffer_limit: int) -> bytes: ...
+    def process(self, data: bytes, /, output_buffer_limit: int = -1) -> bytes: ...
 
 
+@runtime_checkable
 class _Brotli(Protocol):
     error: type[Exception]
 
     def Decompressor(self) -> _BrotliDecompressor: ...
 
 
-def _unbrotli(decompressor: _BrotliDecompressor, invalid: type[Exception], chunk: bytes, limit: int) -> _Decoded:
+def _brotli_output(decompressor: _BrotliDecompressor, limits_output: bool, chunk: bytes, limit: int) -> bytes:
+    return decompressor.process(chunk, output_buffer_limit=limit) if limits_output else decompressor.process(chunk)
+
+
+def _unbrotli(
+    decompressor: _BrotliDecompressor, invalid: type[Exception], limits_output: bool, chunk: bytes, limit: int
+) -> _Decoded:
     try:
-        data: Final = decompressor.process(chunk, output_buffer_limit=limit)[:limit]
+        data: Final = _brotli_output(decompressor, limits_output, chunk, limit)[:limit]
     except invalid as e:
         raise _invalid_body(e) from e
     return _Decoded(data, finished=decompressor.is_finished())
 
 
+def _limits_brotli_output(brotli: _Brotli) -> bool:
+    try:
+        brotli.Decompressor().process(b"", output_buffer_limit=1)
+    except TypeError:
+        return False
+    return True
+
+
 def _brotli_layer(brotli: _Brotli) -> Callable[[bytes], Callable[[bytes, int], _Decoded]]:
-    return lambda _first_chunk: partial(_unbrotli, brotli.Decompressor(), brotli.error)
+    limits_output: Final = _limits_brotli_output(brotli)
+    return lambda _first_chunk: partial(_unbrotli, brotli.Decompressor(), brotli.error, limits_output)
+
+
+def _imported(name: str) -> ModuleType | None:
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
 
 
 def _brotli_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | None:
-    try:
-        import brotli  # pyright: ignore[reportMissingTypeStubs]  # brotli ships no type hints
-    except ImportError:
-        return None
-    return _brotli_layer(brotli)
+    modules: Final = (_imported(name) for name in ("brotli", "brotlicffi"))
+    brotli: Final = next((module for module in modules if isinstance(module, _Brotli)), None)
+    return None if brotli is None else _brotli_layer(brotli)
 
 
 @dataclass(slots=True)
@@ -463,7 +486,13 @@ class _ZstdFrames:
         return _Decoded(bytes(decoded), finished=False)
 
 
-def _zstd_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | None:
+def _zstd_layer(
+    start: Callable[[], _Decompressor], invalid: type[Exception]
+) -> Callable[[bytes], Callable[[bytes, int], _Decoded]]:
+    return lambda _first_chunk: _ZstdFrames(start, invalid, start())
+
+
+def _standard_zstd_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | None:
     try:
         if sys.version_info >= (3, 14):
             from compression.zstd import DecompressionParameter, ZstdDecompressor, ZstdError
@@ -471,30 +500,90 @@ def _zstd_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | No
             from backports.zstd import DecompressionParameter, ZstdDecompressor, ZstdError
     except ImportError:
         return None
-    start: Final = partial(
-        ZstdDecompressor, options={DecompressionParameter.window_log_max: _RFC_9659_ZSTD_WINDOW_LOG_MAX}
+    return _zstd_layer(
+        partial(ZstdDecompressor, options={DecompressionParameter.window_log_max: _RFC_9659_ZSTD_WINDOW_LOG_MAX}),
+        ZstdError,
     )
-    return lambda _first_chunk: _ZstdFrames(start, ZstdError, start())
 
 
-_LAYER_DECODERS: Final = MappingProxyType(
-    {
-        coding: decoders
-        for coding, decoders in (
-            ("gzip", _gunzipper),
-            ("x-gzip", _gunzipper),
-            ("deflate", _deflater),
-            ("br", _brotli_decoders()),
-            ("zstd", _zstd_decoders()),
-        )
-        if decoders is not None
-    }
-)
+class _UnlimitedDecompressor(Protocol):
+    @property
+    def eof(self) -> bool: ...
+
+    @property
+    def unused_data(self) -> bytes: ...
+
+    def decompress(self, data: bytes, /) -> bytes: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _WithoutOutputLimit:
+    decompressor: _UnlimitedDecompressor
+
+    @property
+    def eof(self) -> bool:
+        return self.decompressor.eof
+
+    @property
+    def unused_data(self) -> bytes:
+        return self.decompressor.unused_data
+
+    def decompress(self, data: bytes, _max_length: int, /) -> bytes:
+        return self.decompressor.decompress(data)
+
+
+class _ZstandardDecompressor(Protocol):
+    def decompressobj(self) -> _UnlimitedDecompressor: ...
+
+
+@runtime_checkable
+class _Zstandard(Protocol):
+    ZstdError: type[Exception]
+
+    def ZstdDecompressor(self, *, max_window_size: int) -> _ZstandardDecompressor: ...
+
+
+def _zstandard_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | None:
+    zstandard: Final = _imported("zstandard")
+    if not isinstance(zstandard, _Zstandard):
+        return None
+    return _zstd_layer(
+        lambda: _WithoutOutputLimit(
+            zstandard.ZstdDecompressor(max_window_size=1 << _RFC_9659_ZSTD_WINDOW_LOG_MAX).decompressobj()
+        ),
+        zstandard.ZstdError,
+    )
+
+
+def _layer_decoders() -> MappingProxyType[str, Callable[[bytes], Callable[[bytes, int], _Decoded]]]:
+    return MappingProxyType(
+        {
+            coding: decoders
+            for coding, decoders in (
+                ("gzip", _gunzipper),
+                ("x-gzip", _gunzipper),
+                ("deflate", _deflater),
+                ("br", _brotli_decoders()),
+                ("zstd", _standard_zstd_decoders() or _zstandard_decoders()),
+            )
+            if decoders is not None
+        }
+    )
+
+
+_LAYER_DECODERS: Final = _layer_decoders()
 
 
 def _content_codings(response: Response) -> tuple[str, ...]:
     labels: Final = response.headers.get_list("content-encoding", split_commas=True)
-    codings: Final = (label.lower() for label in labels)
+    codings: Final = tuple(label.lower() for label in labels)
+    undecodable: Final = next(
+        (coding for coding in codings if coding in _CODINGS_NEEDING_A_PACKAGE and coding not in _LAYER_DECODERS), None
+    )
+    if undecodable is not None:
+        raise litellm.ImageFetchError(
+            f"Error: The media body is {undecodable}-encoded, and no {undecodable} decoder is installed"
+        )
     return tuple(coding for coding in codings if coding in _LAYER_DECODERS)
 
 
