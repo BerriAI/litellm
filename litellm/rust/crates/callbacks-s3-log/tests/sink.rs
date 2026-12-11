@@ -16,8 +16,8 @@ use litellm_callbacks_s3_log::{BatchUploadFailure, Constants, Host, S3Log, S3Log
 use rstest::rstest;
 use serde_json::{Value, json};
 use wiremock::{
-    Mock, MockServer, Request, ResponseTemplate,
-    matchers::{method, path_regex},
+    Match, Mock, MockServer, Request, ResponseTemplate,
+    matchers::{header_regex, method, path_regex},
 };
 
 #[derive(Default)]
@@ -218,6 +218,40 @@ fn header(request: &Request, name: &str) -> Option<String> {
         .headers
         .get(name)
         .map(|value| value.to_str().unwrap().to_owned())
+}
+
+fn signed_for(region: &str) -> impl Match + use<> {
+    header_regex("authorization", &format!("/{region}/s3/aws4_request"))
+}
+
+fn moved_to(region: Option<&str>) -> ResponseTemplate {
+    let moved =
+        ResponseTemplate::new(301).set_body_string("<Error><Code>PermanentRedirect</Code></Error>");
+    match region {
+        Some(region) => moved.insert_header("x-amz-bucket-region", region),
+        None => moved,
+    }
+}
+
+async fn signed_regions(server: &MockServer) -> Vec<(String, String)> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| {
+            let authorization = header(request, "authorization").unwrap_or_default();
+            let region = authorization.split('/').nth(2).unwrap_or_default();
+            (request.method.to_string(), region.to_owned())
+        })
+        .collect()
+}
+
+fn requests(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected
+        .iter()
+        .map(|(method, region)| ((*method).to_owned(), (*region).to_owned()))
+        .collect()
 }
 
 #[rstest]
@@ -739,4 +773,164 @@ async fn the_constructor_cold_storage_owner_turns_batch_files_off(
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].url.path().starts_with(path));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_put_moved_to_the_bucket_region_is_resent_there_and_later_puts_go_straight_there() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(signed_for("us-east-1"))
+        .respond_with(moved_to(Some("eu-west-1")))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(signed_for("eu-west-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let (sink, host) = sink(&server, json!({}));
+    submit(&sink, event(&host, "a", "{}")).await;
+    let failure = sink.flush().await;
+    submit(&sink, event(&host, "b", "{}")).await;
+    sink.flush().await;
+
+    assert_eq!(
+        signed_regions(&server).await,
+        requests(&[
+            ("PUT", "us-east-1"),
+            ("PUT", "eu-west-1"),
+            ("PUT", "eu-west-1")
+        ])
+    );
+    assert_eq!(failure, None);
+    assert!(sink.queued_keys().is_empty());
+    assert_eq!(host.failures(), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_resend_after_a_move_does_not_use_up_an_attempt() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(signed_for("us-east-1"))
+        .respond_with(moved_to(Some("eu-west-1")))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(signed_for("eu-west-1"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(signed_for("eu-west-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let (sink, host) = sink(&server, json!({}));
+    submit(&sink, event(&host, "a", "{}")).await;
+    let failure = sink.flush().await;
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    assert_eq!(failure, None);
+    assert!(sink.queued_keys().is_empty());
+}
+
+#[rstest]
+#[case::no_header(None)]
+#[case::same_region(Some("us-east-1"))]
+#[case::invalid_region(Some("EU_West"))]
+#[tokio::test]
+async fn a_move_that_names_no_other_valid_region_is_a_plain_failure(
+    #[case] bucket_region: Option<&str>,
+) {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(moved_to(bucket_region))
+        .mount(&server)
+        .await;
+    let (sink, host) = sink(&server, json!({}));
+    submit(&sink, event(&host, "a", "{}")).await;
+    let failure = sink.flush().await;
+
+    assert_eq!(
+        signed_regions(&server).await,
+        requests(&[("PUT", "us-east-1")])
+    );
+    assert_eq!(sink.queued_keys().len(), 1);
+    assert_eq!(host.failures(), 1);
+    assert_eq!(
+        failure,
+        Some(BatchUploadFailure {
+            queued: 1,
+            failed: 1,
+            total: 1
+        })
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_chain_of_moves_is_followed_only_once_per_upload() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(signed_for("us-east-1"))
+        .respond_with(moved_to(Some("eu-west-1")))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(signed_for("eu-west-1"))
+        .respond_with(moved_to(Some("ap-south-1")))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(signed_for("ap-south-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let (sink, host) = sink(&server, json!({}));
+    submit(&sink, event(&host, "a", "{}")).await;
+    sink.flush().await;
+
+    assert_eq!(
+        signed_regions(&server).await,
+        requests(&[("PUT", "us-east-1"), ("PUT", "eu-west-1")])
+    );
+    assert_eq!(sink.queued_keys().len(), 1);
+    assert_eq!(host.failures(), 1);
+}
+
+#[rstest]
+#[case::learned_by_an_upload(true, &[("PUT", "us-east-1"), ("PUT", "eu-west-1"), ("GET", "eu-west-1")])]
+#[case::learned_by_the_read(false, &[("GET", "us-east-1"), ("GET", "eu-west-1")])]
+#[tokio::test]
+async fn a_read_goes_to_the_bucket_region_s3_named(
+    #[case] upload_first: bool,
+    #[case] expected: &[(&str, &str)],
+) {
+    let server = MockServer::start().await;
+    Mock::given(signed_for("us-east-1"))
+        .respond_with(moved_to(Some("eu-west-1")))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(signed_for("eu-west-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(signed_for("eu-west-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{\"id\": \"a\"}"))
+        .mount(&server)
+        .await;
+    let (sink, host) = sink(&server, json!({}));
+    if upload_first {
+        submit(&sink, event(&host, "a", "{}")).await;
+        sink.flush().await;
+    }
+    let downloaded = sink.download(DAY_KEY).await;
+
+    assert_eq!(signed_regions(&server).await, requests(expected));
+    assert_eq!(downloaded.as_deref(), Some(b"{\"id\": \"a\"}".as_slice()));
 }

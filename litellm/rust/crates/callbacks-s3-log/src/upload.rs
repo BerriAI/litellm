@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
@@ -17,7 +17,7 @@ use reqwest::Method;
 use crate::{
     key::{Location, hex_sha256, locate},
     limiter::Limiter,
-    settings::{Environment, Settings},
+    settings::{Environment, Settings, valid_region},
 };
 
 const ATTEMPTS: u32 = 3;
@@ -163,6 +163,7 @@ pub struct Uploader {
     pub clock: Clock,
     pub backoff: Backoff,
     pub retries: AtomicUsize,
+    pub bucket_region: Mutex<Option<String>>,
 }
 
 enum Attempt {
@@ -190,6 +191,16 @@ pub fn is_terminal(status: u16, body: &str) -> bool {
 
 pub fn python_backoff(attempt: u32) -> Duration {
     Duration::from_secs_f64(f64::from(1u32 << attempt) * (0.5 + rand::random::<f64>()))
+}
+
+pub fn taught_region<'a>(reply: &'a Reply, signed_region: &str) -> Option<&'a str> {
+    if !matches!(reply.status, 301 | 400) {
+        return None;
+    }
+    reply
+        .bucket_region
+        .as_deref()
+        .filter(|region| valid_region(region) && *region != signed_region)
 }
 
 fn is_throttled(attempt: &Attempt) -> bool {
@@ -246,7 +257,34 @@ impl Uploader {
     }
 
     fn locate(&self, key: &str) -> Result<Location, String> {
-        locate(&self.settings, self.environment_region.clone(), key)
+        let bucket_region = self
+            .bucket_region
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        locate(
+            &self.settings,
+            bucket_region,
+            self.environment_region.clone(),
+            key,
+        )
+    }
+
+    fn learn_region(&self, reply: &Reply, signed_region: &str) -> bool {
+        let Some(region) = taught_region(reply, signed_region) else {
+            return false;
+        };
+        let previous = self
+            .bucket_region
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(region.to_owned());
+        if previous.as_deref() != Some(region) {
+            tracing::warn!(
+                "s3 logging: S3 says the bucket is in {region}, not {signed_region}, sending to {region} from now on"
+            );
+        }
+        true
     }
 
     async fn attempt(
@@ -306,16 +344,17 @@ impl Uploader {
         limiter: &Limiter,
         in_flush: bool,
     ) -> Outcome {
-        let Location { region, url } = match self.locate(&object.key) {
-            Ok(location) => location,
-            Err(error) => {
-                tracing::error!("Error uploading to s3: {error}");
-                return Outcome::Retry;
-            }
-        };
         let headers = self.headers(object, body);
         let mut attempt_number = 0;
+        let mut redirected = false;
         let last = loop {
+            let Location { region, url } = match self.locate(&object.key) {
+                Ok(location) => location,
+                Err(error) => {
+                    tracing::error!("Error uploading to s3: {error}");
+                    return Outcome::Retry;
+                }
+            };
             let attempt = match self.attempt(&url, &region, &headers, body).await {
                 Ok(attempt) => attempt,
                 Err(error) => {
@@ -324,6 +363,13 @@ impl Uploader {
                 }
             };
             limiter.record(is_throttled(&attempt));
+            if !redirected
+                && let Attempt::Reply(reply) = &attempt
+                && self.learn_region(reply, &region)
+            {
+                redirected = true;
+                continue;
+            }
             if attempt_number + 1 >= ATTEMPTS {
                 break attempt;
             }
@@ -380,21 +426,8 @@ impl Uploader {
         }
     }
 
-    pub async fn download(&self, key: &str) -> Option<Bytes> {
-        let credentials = match self.resolve_credentials().await {
-            Ok(credentials) => credentials,
-            Err(error) => {
-                tracing::error!("Error downloading from S3: {error}");
-                return None;
-            }
-        };
-        let Location { region, url } = match self.locate(key) {
-            Ok(location) => location,
-            Err(error) => {
-                tracing::error!("Error downloading from S3: {error}");
-                return None;
-            }
-        };
+    async fn read(&self, key: &str, credentials: &Credentials) -> Result<(Reply, String), String> {
+        let Location { region, url } = self.locate(key)?;
         let headers = [("x-amz-content-sha256".to_owned(), EMPTY_SHA256.to_owned())];
         let reply = send(
             &self.download_client,
@@ -404,13 +437,34 @@ impl Uploader {
                 headers: &headers,
                 body: Bytes::new(),
                 region: &region,
-                credentials: &credentials,
+                credentials,
                 time: (self.clock)(),
                 read_timeout: Some(self.settings.download_read_timeout),
             },
         )
-        .await;
-        match reply {
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok((reply, region))
+    }
+
+    pub async fn download(&self, key: &str) -> Option<Bytes> {
+        let credentials = match self.resolve_credentials().await {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                tracing::error!("Error downloading from S3: {error}");
+                return None;
+            }
+        };
+        let first = self.read(key, &credentials).await;
+        let learned = first
+            .as_ref()
+            .is_ok_and(|(reply, region)| self.learn_region(reply, region));
+        let read = if learned {
+            self.read(key, &credentials).await
+        } else {
+            first
+        };
+        match read.map(|(reply, _)| reply) {
             Ok(reply) if reply.status == 200 => Some(reply.body),
             Ok(reply) => {
                 tracing::error!("S3 object not found, saw response={}", reply.text());
@@ -453,6 +507,28 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(is_terminal(status, body), expected);
+    }
+
+    #[rstest]
+    #[case::permanent_redirect(301, Some("eu-west-1"), Some("eu-west-1"))]
+    #[case::wrong_signing_region(400, Some("eu-west-1"), Some("eu-west-1"))]
+    #[case::no_header(301, None, None)]
+    #[case::same_region(301, Some("us-east-1"), None)]
+    #[case::invalid_region(301, Some("EU_West"), None)]
+    #[case::empty_region(400, Some(""), None)]
+    #[case::delivered(200, Some("eu-west-1"), None)]
+    #[case::forbidden(403, Some("eu-west-1"), None)]
+    fn only_a_redirect_naming_another_valid_region_teaches_it(
+        #[case] status: u16,
+        #[case] bucket_region: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let reply = Reply {
+            status,
+            bucket_region: bucket_region.map(str::to_owned),
+            body: Bytes::new(),
+        };
+        assert_eq!(taught_region(&reply, "us-east-1"), expected);
     }
 
     #[rstest]

@@ -214,11 +214,15 @@ pub fn object_url(settings: &Settings, region: &str, key: &str) -> String {
             format!("{scheme}{bucket}.{host}/{encoded}")
         }
         (Some(endpoint), Some(bucket)) => format!("{endpoint}/{bucket}/{encoded}"),
-        _ => format!(
-            "https://{}.s3.{region}.{}/{encoded}",
-            settings.bucket_name.as_deref().unwrap_or("None"),
-            aws_partition(region).dns_suffix
-        ),
+        _ => {
+            let bucket = settings.bucket_name.as_deref().unwrap_or("None");
+            let suffix = aws_partition(region).dns_suffix;
+            if bucket.contains('.') {
+                format!("https://s3.{region}.{suffix}/{bucket}/{encoded}")
+            } else {
+                format!("https://{bucket}.s3.{region}.{suffix}/{encoded}")
+            }
+        }
     }
 }
 
@@ -229,10 +233,14 @@ pub struct Location {
 
 pub fn locate(
     settings: &Settings,
+    bucket_region: Option<String>,
     environment_region: Option<String>,
     key: &str,
 ) -> Result<Location, String> {
-    let region = settings.signing_region(|| Ok(environment_region))?;
+    let region = match bucket_region {
+        Some(region) => region,
+        None => settings.signing_region(|| Ok(environment_region))?,
+    };
     Ok(Location {
         url: object_url(settings, &region, key),
         region,
@@ -341,11 +349,63 @@ mod tests {
             params.as_object().unwrap(),
             &crate::settings::Constants::default(),
         );
-        let location = locate(&settings, environment.map(str::to_owned), "k.json").unwrap();
+        let location = locate(&settings, None, environment.map(str::to_owned), "k.json").unwrap();
         assert_eq!(location.region, region);
         assert_eq!(
             location.url,
             format!("https://audit-bucket.s3.{region}.amazonaws.com/k.json")
+        );
+    }
+
+    #[rstest]
+    #[case::aws_host(
+        serde_json::json!({"s3_bucket_name": "audit-bucket", "s3_region_name": "us-east-1"}),
+        "https://audit-bucket.s3.eu-west-1.amazonaws.com/k.json"
+    )]
+    #[case::custom_endpoint(
+        serde_json::json!({"s3_bucket_name": "audit-bucket", "s3_region_name": "us-east-1", "s3_endpoint_url": "http://minio:9000"}),
+        "http://minio:9000/audit-bucket/k.json"
+    )]
+    fn a_bucket_region_s3_named_wins_over_the_configured_and_environment_regions(
+        #[case] params: serde_json::Value,
+        #[case] url: &str,
+    ) {
+        let settings = Settings::from_params(
+            params.as_object().unwrap(),
+            &crate::settings::Constants::default(),
+        );
+        let location = locate(
+            &settings,
+            Some("eu-west-1".to_owned()),
+            Some("ap-south-1".to_owned()),
+            "k.json",
+        )
+        .unwrap();
+        assert_eq!(location.region, "eu-west-1");
+        assert_eq!(location.url, url);
+    }
+
+    #[rstest]
+    #[case::commercial(
+        "eu-west-1",
+        "https://s3.eu-west-1.amazonaws.com/logs.example.com/2025-01-01/key.json"
+    )]
+    #[case::china(
+        "cn-north-1",
+        "https://s3.cn-north-1.amazonaws.com.cn/logs.example.com/2025-01-01/key.json"
+    )]
+    fn a_dotted_bucket_is_addressed_by_path_on_the_region_host(
+        #[case] region: &str,
+        #[case] expected: &str,
+    ) {
+        let params = serde_json::json!({"s3_bucket_name": "logs.example.com"});
+        let settings = Settings::from_params(
+            params.as_object().unwrap(),
+            &crate::settings::Constants::default(),
+        );
+        assert_eq!(
+            object_url(&settings, region, "2025-01-01/key.json"),
+            expected
         );
     }
 

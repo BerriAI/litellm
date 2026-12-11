@@ -429,7 +429,7 @@ fn invalid_region(region: &str) -> String {
     )
 }
 
-fn valid_region(region: &str) -> bool {
+pub(crate) fn valid_region(region: &str) -> bool {
     !region.is_empty()
         && region
             .bytes()
