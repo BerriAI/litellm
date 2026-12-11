@@ -14,10 +14,12 @@ from typing import Final, Literal
 from unittest.mock import MagicMock
 
 import pytest
+from prometheus_client import REGISTRY
 
 import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
@@ -2589,3 +2591,86 @@ def test_pipeline_step_is_detect_only_when_no_reachable_action_touches_the_respo
     step = PipelineStep(guardrail="scanner", on_pass=on_pass, on_fail=on_fail, on_error=on_error)
 
     assert pipeline_step_is_detect_only(step) is detect_only
+
+
+def _unregister_prometheus_collectors() -> None:
+    for collector in list(REGISTRY._collector_to_names):
+        REGISTRY.unregister(collector)
+
+
+@pytest.fixture
+def prometheus_logger() -> Iterable[PrometheusLogger]:
+    _unregister_prometheus_collectors()
+    yield PrometheusLogger()
+    _unregister_prometheus_collectors()
+
+
+def _guardrail_samples(metric_name: str) -> dict[tuple[tuple[str, str], ...], float]:
+    return {
+        tuple(sorted(sample.labels.items())): sample.value
+        for metric in REGISTRY.collect()
+        for sample in metric.samples
+        if sample.name == metric_name
+    }
+
+
+@pytest.mark.skipif(HTTPException is None, reason="fastapi not installed")
+@pytest.mark.asyncio
+async def test_pipeline_steps_are_counted_in_the_guardrail_prometheus_metrics(
+    monkeypatch: pytest.MonkeyPatch, prometheus_logger: PrometheusLogger
+):
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            prometheus_logger,
+            AlwaysPassGuardrail(guardrail_name="passes"),
+            AlwaysFailGuardrail(guardrail_name="blocks"),
+            HttpStatusGuardrail("outage", status_code=503),
+            StreamScopedPassGuardrail(guardrail_name="stream-only", stream_scope="streaming"),
+        ],
+    )
+
+    await PipelineExecutor.execute_steps(
+        steps=[
+            PipelineStep(guardrail="passes", on_pass="next", on_fail="block"),
+            PipelineStep(guardrail="blocks", on_pass="next", on_fail="next"),
+            PipelineStep(guardrail="outage", on_pass="next", on_fail="block", on_error="next"),
+            PipelineStep(guardrail="stream-only", on_pass="next", on_fail="block"),
+            PipelineStep(guardrail="not-configured", on_pass="next", on_fail="next"),
+        ],
+        mode="pre_call",
+        data={"messages": [{"role": "user", "content": "hi"}]},
+        user_api_key_dict=MagicMock(),
+        call_type="completion",
+        policy_name="content-safety",
+    )
+
+    assert _guardrail_samples("litellm_guardrail_requests_total") == {
+        (("guardrail_name", "passes"), ("hook_type", "pre_call"), ("status", "success")): 1.0,
+        (("guardrail_name", "blocks"), ("hook_type", "pre_call"), ("status", "intervened")): 1.0,
+        (("guardrail_name", "outage"), ("hook_type", "pre_call"), ("status", "error")): 1.0,
+    }
+    assert _guardrail_samples("litellm_guardrail_errors_total") == {
+        (("error_type", "HTTPException"), ("guardrail_name", "outage"), ("hook_type", "pre_call")): 1.0,
+    }
+    assert _guardrail_samples("litellm_guardrail_latency_seconds_count") == {
+        (
+            ("error_type", "none"),
+            ("guardrail_name", "passes"),
+            ("hook_type", "pre_call"),
+            ("status", "success"),
+        ): 1.0,
+        (
+            ("error_type", "none"),
+            ("guardrail_name", "blocks"),
+            ("hook_type", "pre_call"),
+            ("status", "intervened"),
+        ): 1.0,
+        (
+            ("error_type", "HTTPException"),
+            ("guardrail_name", "outage"),
+            ("hook_type", "pre_call"),
+            ("status", "error"),
+        ): 1.0,
+    }

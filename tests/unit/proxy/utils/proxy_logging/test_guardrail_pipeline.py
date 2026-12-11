@@ -4,7 +4,7 @@ Covers ``_should_use_guardrail_load_balancing``, ``_execute_guardrail_hook``,
 ``_execute_guardrail_with_load_balancing``, ``_process_guardrail_callback``,
 ``_process_prompt_template``, ``_process_guardrail_metadata``,
 ``_maybe_execute_pipelines``, ``_handle_pipeline_result``,
-``_run_guardrail_with_metrics``, ``_emit_guardrail_metrics``.
+``_run_guardrail_with_metrics``, ``emit_guardrail_metrics``.
 """
 
 from __future__ import annotations
@@ -636,7 +636,7 @@ def _prometheus_callback() -> MagicMock:
     """Stand-in PrometheusLogger that records ``_record_guardrail_metrics`` calls.
 
     ``MagicMock(spec=PrometheusLogger)`` passes the ``isinstance`` check inside
-    ``_emit_guardrail_metrics`` while letting us capture the recorded labels.
+    ``emit_guardrail_metrics`` while letting us capture the recorded labels.
     """
     return MagicMock(spec=PrometheusLogger)
 
