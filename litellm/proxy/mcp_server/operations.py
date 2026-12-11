@@ -4090,7 +4090,9 @@ async def _execute_mcp_server_tool_call(
         )
         data: Final = (
             await add_litellm_data_to_request(
-                data=body_data,
+                data=body_data
+                if not caller_session_id
+                else {**body_data, "metadata": {"session_id": caller_session_id}},
                 request=request,
                 # Bill a team-derived call to the team that granted it. A keyless admitted
                 # subject carries no team_id, so spend skipped team updates entirely and

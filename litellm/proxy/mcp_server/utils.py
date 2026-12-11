@@ -1053,13 +1053,7 @@ def _forwarded_upstream_header_names() -> frozenset[str]:
     )
 
 
-def upstream_credential_headers(header_names: Iterable[str]) -> frozenset[str]:
-    """Lowercased names of the headers in ``header_names`` that carry an upstream MCP
-    credential rather than request context: the configured client side auth header, any
-    header name a configured server forwards upstream via ``extra_headers``, and the
-    per-server ``x-mcp-{alias}-{header}`` family. ``clean_headers`` only knows the
-    credential headers of the chat completions path, so these are dropped on top of it.
-    """
+def _client_auth_and_per_server_headers(header_names: Iterable[str]) -> frozenset[str]:
     from .auth.user_api_key_auth_mcp import MCPRequestHandler
 
     non_credential: Final = frozenset(
@@ -1069,14 +1063,22 @@ def upstream_credential_headers(header_names: Iterable[str]) -> frozenset[str]:
         }
     )
     client_side_auth: Final = _mcp_client_side_auth_header_name().lower()
-    forwarded_upstream: Final = _forwarded_upstream_header_names()
     return frozenset(
         name
         for name in (raw_name.lower() for raw_name in header_names)
-        if name == client_side_auth
-        or name in forwarded_upstream
-        or (name.startswith(_MCP_SERVER_AUTH_HEADER_PREFIX) and name not in non_credential)
+        if name == client_side_auth or (name.startswith(_MCP_SERVER_AUTH_HEADER_PREFIX) and name not in non_credential)
     )
+
+
+def upstream_credential_headers(header_names: Iterable[str]) -> frozenset[str]:
+    """Lowercased names of the headers in ``header_names`` that carry an upstream MCP
+    credential rather than request context: the configured client side auth header, any
+    header name a configured server forwards upstream via ``extra_headers``, and the
+    per-server ``x-mcp-{alias}-{header}`` family. ``clean_headers`` only knows the
+    credential headers of the chat completions path, so these are dropped on top of it.
+    """
+    names: Final = frozenset(raw_name.lower() for raw_name in header_names)
+    return _client_auth_and_per_server_headers(names) | (names & _forwarded_upstream_header_names())
 
 
 def mcp_headers_without_upstream_credentials(raw_headers: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -1087,8 +1089,7 @@ def mcp_headers_without_upstream_credentials(raw_headers: Mapping[str, str] | No
     session header still names the session."""
     if not raw_headers:
         return {}
-    forwarded_upstream: Final = _forwarded_upstream_header_names()
-    excluded: Final = upstream_credential_headers(raw_headers.keys()) - forwarded_upstream
+    excluded: Final = _client_auth_and_per_server_headers(raw_headers.keys())
     return {name: value for name, value in raw_headers.items() if name.lower() not in excluded}
 
 
