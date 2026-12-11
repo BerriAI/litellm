@@ -4247,6 +4247,7 @@ dependencies = [
  "redis",
  "reqwest 0.12.28",
  "rstest",
+ "rustls 0.23.42",
  "serde",
  "serde_json",
  "serde_with",
