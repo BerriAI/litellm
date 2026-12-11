@@ -22,7 +22,7 @@ const makeModel = (overrides: Partial<ModelData> = {}): ModelData =>
       id: "model-1",
       created_at: "2024-01-02T00:00:00Z",
       updated_at: "2024-03-04T00:00:00Z",
-      created_by: "alice",
+      created_by: "operator",
       team_id: "team-1",
       db_model: true,
       access_groups: null,
@@ -76,26 +76,17 @@ const row = (modelId: string): HTMLElement => {
 };
 
 describe("AllModelsTable", () => {
-  it("renders the nine design columns and hides Source behind the Columns menu", async () => {
+  it("keeps operational columns visible and makes metadata available through Columns", async () => {
     const user = userEvent.setup();
     render(<AllModelsTable {...baseProps} />);
 
-    for (const header of [
-      "Model ID",
-      "Model Information",
-      "Credentials",
-      "Created By",
-      "Updated At",
-      "Costs",
-      "Team ID",
-      "Model Access Group",
-      "Actions",
-    ]) {
+    for (const header of ["Model Information", "Credentials", "Updated At", "Costs", "Actions"]) {
       expect(screen.getByRole("columnheader", { name: new RegExp(header, "i") })).toBeInTheDocument();
     }
 
     expect(screen.queryByRole("columnheader", { name: /^status$/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("columnheader", { name: /^source$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: /^model id$/i })).not.toBeInTheDocument();
     expect(screen.queryByText("DB Model")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /columns/i }));
@@ -127,7 +118,20 @@ describe("AllModelsTable", () => {
     const onModelIdClick = vi.fn();
     render(<AllModelsTable {...baseProps} onModelIdClick={onModelIdClick} />);
 
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^model id$/i }));
+    await user.keyboard("{Escape}");
     await user.click(screen.getByTestId("model-id-model-1"));
+
+    expect(onModelIdClick).toHaveBeenCalledWith("model-1");
+  });
+
+  it("opens the model detail from its name without showing the ID column", async () => {
+    const user = userEvent.setup();
+    const onModelIdClick = vi.fn();
+    render(<AllModelsTable {...baseProps} onModelIdClick={onModelIdClick} />);
+
+    await user.click(screen.getByRole("button", { name: "gpt-4-public" }));
 
     expect(onModelIdClick).toHaveBeenCalledWith("model-1");
   });
@@ -153,17 +157,24 @@ describe("AllModelsTable", () => {
     const onTeamIdClick = vi.fn();
     render(<AllModelsTable {...baseProps} onTeamIdClick={onTeamIdClick} />);
 
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^team id$/i }));
+    await user.keyboard("{Escape}");
     await user.click(screen.getByTestId("model-team-id-model-1"));
 
     expect(onTeamIdClick).toHaveBeenCalledWith("team-1");
   });
 
-  it("shows a dash when the model has no team", () => {
+  it("shows a dash when the model has no team", async () => {
+    const user = userEvent.setup();
     render(
       <AllModelsTable {...baseProps} data={[makeModel({ model_info: { team_id: "" } as ModelData["model_info"] })]} />,
     );
 
-    expect(within(row("model-1")).getAllByText("-").length).toBeGreaterThan(0);
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^team id$/i }));
+    await user.keyboard("{Escape}");
+    expect(within(row("model-1")).getByText("-")).toBeInTheDocument();
     expect(screen.queryByTestId("model-team-id-model-1")).not.toBeInTheDocument();
   });
 
@@ -225,9 +236,13 @@ describe("AllModelsTable", () => {
     expect(screen.getByText("openai-prod")).toBeInTheDocument();
   });
 
-  it("shows 'Defined in config' for a config model and the creator for a DB model", () => {
+  it("shows 'Defined in config' for a config model and the creator for a DB model", async () => {
+    const user = userEvent.setup();
     const { rerender } = render(<AllModelsTable {...baseProps} />);
-    expect(screen.getByText("alice")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^created by$/i }));
+    await user.keyboard("{Escape}");
+    expect(screen.getByText("operator")).toBeInTheDocument();
 
     rerender(
       <AllModelsTable
@@ -282,7 +297,8 @@ describe("AllModelsTable", () => {
     expect(screen.queryByText("$0.00")).not.toBeInTheDocument();
   });
 
-  it("collapses extra access groups behind a +N more badge", () => {
+  it("collapses extra access groups behind a +N more badge", async () => {
+    const user = userEvent.setup();
     render(
       <AllModelsTable
         {...baseProps}
@@ -294,6 +310,9 @@ describe("AllModelsTable", () => {
       />,
     );
 
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^model access group$/i }));
+    await user.keyboard("{Escape}");
     expect(screen.getByText("sales-team")).toBeInTheDocument();
     expect(screen.getByText("+2 more")).toBeInTheDocument();
   });
@@ -402,7 +421,9 @@ describe("AllModelsTable", () => {
     it("lets the creator delete their own DB model", async () => {
       const user = userEvent.setup();
       const onDeleteClick = vi.fn();
-      render(<AllModelsTable {...baseProps} userRole="Internal User" userID="alice" onDeleteClick={onDeleteClick} />);
+      render(
+        <AllModelsTable {...baseProps} userRole="Internal User" userID="operator" onDeleteClick={onDeleteClick} />,
+      );
 
       await user.click(screen.getByTestId("model-delete-model-1"));
       expect(onDeleteClick).toHaveBeenCalledWith("model-1");

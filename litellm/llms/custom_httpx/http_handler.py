@@ -9,12 +9,13 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from io import BytesIO
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Optional, TypeAlias, TypedDict, TypeVar
 
+import anyio
 import certifi
 import httpx
 from aiohttp import ClientSession, DummyCookieJar, TCPConnector
@@ -294,6 +295,72 @@ def anchor_handler_to(response: httpx.Response, handler: object) -> None:
     each anchor holds it separately.
     """
     weakref.finalize(response, _drop_streaming_anchor, handler)
+
+
+class _RetryClientStream(httpx.AsyncByteStream):
+    def __init__(self, stream: httpx.AsyncByteStream, client: httpx.AsyncClient) -> None:
+        self._stream = stream
+        self._client = client
+        self._cleanup: asyncio.Task[None] | None = None
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in self._stream:
+                yield chunk
+        finally:
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        started_cleanup: Final = self._cleanup is None
+        if self._cleanup is None:
+            self._cleanup = _start_retry_client_cleanup(self._client, self._stream)
+        await _wait_for_retry_client_cleanup(self._cleanup, report_error=started_cleanup)
+
+
+def _start_retry_client_cleanup(
+    client: httpx.AsyncClient, stream: httpx.AsyncByteStream | None = None
+) -> asyncio.Task[None]:
+    async def close() -> None:
+        try:
+            if stream is not None:
+                await stream.aclose()
+        finally:
+            await client.aclose()
+
+    return asyncio.create_task(close())
+
+
+async def _wait_for_retry_client_cleanup(cleanup: asyncio.Task[None], *, report_error: bool = True) -> None:
+    try:
+        await asyncio.wait((cleanup,))
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            while not cleanup.done():
+                try:
+                    await asyncio.wait((cleanup,))
+                except asyncio.CancelledError:
+                    continue
+        if not cleanup.cancelled():
+            cleanup.exception()
+        raise
+    if report_error:
+        cleanup.result()
+
+
+async def _close_retry_client(client: httpx.AsyncClient) -> None:
+    await _wait_for_retry_client_cleanup(_start_retry_client_cleanup(client))
+
+
+async def _hand_retry_client_to(response: httpx.Response, client: httpx.AsyncClient) -> httpx.Response:
+    if response.is_closed:
+        await _close_retry_client(client)
+    else:
+        stream: Final = response.stream
+        if not isinstance(stream, httpx.AsyncByteStream):
+            await _close_retry_client(client)
+            raise TypeError("An async retry must return an async stream")
+        response.stream = _RetryClientStream(stream, client)  # rebind-ok: preserve HTTPX response identity
+    return response
 
 
 def blocked_cookie_jar() -> CookieJar:
@@ -612,6 +679,25 @@ def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
     return error_message
 
 
+_REDACTED_API_KEY: Final = "[REDACTED_API_KEY]"
+_KEY_PARAMETER_VALUE: Final = re.compile(
+    rf"""(?<![\w-])key=(?!{re.escape(_REDACTED_API_KEY)})"""
+    + r"""(?:(?P<quote>\\?["'])(?!\s*(?:[,:}\]]|$))(?:(?!(?P=quote))(?:\\[\s\S]|[^"\\])){1,4096}(?P=quote)"""
+    + r"""|(?P<open>\\?["'](?!\s*(?:[,:}\]]|$))[ \t]*)?[^&\s"'\\<>]+)"""
+)
+
+
+def _masked_key_parameter(found: re.Match[str]) -> str:
+    quote: Final = found.group("quote")
+    if quote:
+        return f"key={quote}{_REDACTED_API_KEY}{quote}"
+    return f"key={found.group('open') or ''}{_REDACTED_API_KEY}"
+
+
+def decode_streamed_error_body(body: bytes) -> str:
+    return _KEY_PARAMETER_VALUE.sub(_masked_key_parameter, body.decode("utf-8", errors="replace"))
+
+
 def _safe_get_response_text(response: httpx.Response) -> str:
     """Safely read response text, falling back to empty string on decoding errors."""
     try:
@@ -654,7 +740,7 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
     """Raise a MaskedHTTPStatusError for sync HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_sensitive_info(
+            _body: Final = decode_streamed_error_body(
                 _safe_read_response(
                     e.response,
                     timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
@@ -706,7 +792,7 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     """Raise a MaskedHTTPStatusError for async HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_sensitive_info(
+            _body: Final = decode_streamed_error_body(
                 await _safe_aread_response(
                     e.response,
                     timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
@@ -1101,7 +1187,7 @@ class AsyncHTTPHandler:
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
-                return await self.single_connection_request(
+                retried: Final = await self.single_connection_request(
                     url=url,
                     method="POST",
                     client=new_client,
@@ -1112,8 +1198,10 @@ class AsyncHTTPHandler:
                     stream=stream,
                     content=content,
                 )
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.TimeoutException as e:
             _raise_timeout(e, start_time)
         except httpx.HTTPStatusError as e:
@@ -1177,9 +1265,10 @@ class AsyncHTTPHandler:
                     retried.raise_for_status()
                 except httpx.HTTPStatusError as retried_error:
                     await _raise_masked_async_error(retried_error, stream)
-                return retried
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.TimeoutException as e:
             _raise_timeout(e, start_time)
         except httpx.HTTPStatusError as e:
@@ -1224,7 +1313,7 @@ class AsyncHTTPHandler:
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
-                return await self.single_connection_request(
+                retried: Final = await self.single_connection_request(
                     url=url,
                     method="PATCH",
                     client=new_client,
@@ -1235,8 +1324,10 @@ class AsyncHTTPHandler:
                     stream=stream,
                     content=content,
                 )
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.TimeoutException as e:
             _raise_timeout(e, start_time)
         except httpx.HTTPStatusError as e:
@@ -1282,7 +1373,7 @@ class AsyncHTTPHandler:
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
-                return await self.single_connection_request(
+                retried: Final = await self.single_connection_request(
                     url=url,
                     method="DELETE",
                     client=new_client,
@@ -1293,8 +1384,10 @@ class AsyncHTTPHandler:
                     stream=stream,
                     content=content,
                 )
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.HTTPStatusError as e:
             await _raise_masked_async_error(e, stream)
         except Exception as e:
@@ -1331,7 +1424,12 @@ class AsyncHTTPHandler:
             content=request_content,
         )
         response: Final = await client.send(req, stream=stream)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            if not stream:
+                raise
+            await _raise_masked_async_error(e, stream)
         return response
 
     # Strong references to finalizer-scheduled client-close tasks. A bare
@@ -2131,7 +2229,7 @@ class HTTPHandler:
 
 def get_async_httpx_client(
     llm_provider: LlmProviders | httpxSpecialProvider | str,
-    params: dict | None = None,
+    params: Mapping[str, Any] | None = None,
     shared_session: Optional["ClientSession"] = None,
 ) -> AsyncHTTPHandler:
     """
