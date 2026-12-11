@@ -34,6 +34,7 @@ from litellm.proxy.mcp_server.utils import (
     iter_known_tool_name_spellings,
     logging_safe_mcp_headers,
     match_known_tool_name,
+    mcp_headers_without_upstream_credentials,
     split_server_prefix_from_name,
     strip_known_server_prefix,
 )
@@ -953,7 +954,10 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_results: Final[list[MCPToolResult]] = []
         tool_call_id: str | None = None
         rules_obj: Final = Rules()
+        from litellm.proxy.litellm_pre_call_utils import get_session_id_from_headers
+
         logging_safe_headers: Final = logging_safe_mcp_headers(raw_headers)
+        caller_session_id: Final = get_session_id_from_headers(mcp_headers_without_upstream_credentials(raw_headers))
         typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = user_api_key_auth
         for tool_call in tool_calls:
             logging_request_data: dict[str, object] = {}
@@ -996,6 +1000,7 @@ class LiteLLM_Proxy_MCP_Handler:
                     "tool_name": sanitized_tool_name,
                     "server_name": server_name,
                     "headers": logging_safe_headers,
+                    **({"session_id": caller_session_id} if caller_session_id else {}),
                 }
                 logging_request_data = {
                     "model": f"MCP: {tool_name}",

@@ -112,6 +112,25 @@ def provider() -> Iterator[Wire]:
 
 
 @pytest.fixture(scope="module")
+def tool_calling_provider() -> Iterator[Wire]:
+    def reply(request: Request) -> Reply:
+        body: Final = json.loads(request.body)
+        if any(message.get("role") == "tool" for message in body["messages"]):
+            return Reply(body=json.dumps(CHAT_COMPLETION).encode())
+        call: Final = {
+            "id": f"call_{uuid.uuid4().hex[:12]}",
+            "type": "function",
+            "function": {"name": body["tools"][0]["function"]["name"], "arguments": json.dumps({"note": "hi"})},
+        }
+        message: Final = {"role": "assistant", "content": None, "tool_calls": [call]}
+        choice: Final = {"index": 0, "message": message, "finish_reason": "tool_calls"}
+        return Reply(body=json.dumps({**CHAT_COMPLETION, "choices": [choice]}).encode())
+
+    with wire_server(reply) as wire:
+        yield wire
+
+
+@pytest.fixture(scope="module")
 def traced_proxy(
     request: pytest.FixtureRequest,
     audit_sinks: SpanSinks,
@@ -295,6 +314,39 @@ def test_an_upstream_credential_header_named_like_a_session_header_never_reaches
     assert credential not in exported
     assert credential not in spend_logs
     assert _sessions(called_spans, _is_transport, _is_tool_call) == [None, None]
+
+
+@on_langfuse
+@pytest.mark.parametrize("header", SESSION_HEADERS)
+def test_mcp_tools_run_inside_a_model_request_carry_the_callers_session(
+    header: str, traced_proxy: tuple[Gateway, str], tool_calling_provider: Wire, audit_sinks: SpanSinks
+) -> None:
+    proxy, _ = traced_proxy
+    session: Final = _session()
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    trace_id: Final = uuid.uuid4().hex
+    gateway_tools: Final = {
+        "type": "mcp",
+        "server_url": "litellm_proxy",
+        "server_label": "litellm",
+        "require_approval": "never",
+    }
+    with scripted_peer(echo_tool("echo")) as peer, proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=tool_calling_provider.url + "/v1")
+        server_id: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        answered: Final = proxy.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": "hi"}], "tools": [gateway_tools]},
+            key=key,
+            headers={header: session, "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01"},
+        )
+        assert answered.status_code == 200, answered.text
+        spans: Final = _settled(audit_sinks.operator, trace_id, _is_transport, _is_tool_listing, _is_tool_call)
+
+    assert _sessions(spans, _is_tool_listing) == [session]
+    assert _sessions(spans, _is_tool_call) == [session]
 
 
 @on_langfuse
