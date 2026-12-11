@@ -3,7 +3,7 @@ import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache, partial, reduce
@@ -1686,7 +1686,7 @@ def _branches_for_types(branch: object, type_branches: Sequence[Mapping[str, obj
     )
 
 
-_MAX_ANYOF_MERGE_GROWTH_BYTES: Final = 100_000
+_MAX_ANYOF_MERGE_GROWTH_BYTES: Final = 10_000
 _END_OF_BRANCHES: Final = object()
 
 
@@ -1727,12 +1727,18 @@ def _merged_branches(
     parent_fields: Final = _fields_for_anyof_branches(node)
     with_parent_fields: Final = tuple({**parent_fields, **type_branch} for type_branch in type_branches)
     branches: Final = (dict[str, object](),) if any(map(_is_vacuous, existing_branches)) else existing_branches
-    node_bytes: Final = _json_bytes(node)
+    unmerged_bytes: Final = _json_bytes(with_parent_fields)
     built: Final = _within_bytes(
         chain.from_iterable(_branches_for_types(branch, with_parent_fields) for branch in branches),
-        node_bytes + growth_bytes_left,
+        unmerged_bytes + growth_bytes_left,
     )
-    return None if built is None else (built[0], max(built[1] - node_bytes, 0))
+    return None if built is None else (built[0], max(built[1] - unmerged_bytes, 0))
+
+
+@dataclass(frozen=True, slots=True)
+class _MergeBudget:
+    bytes_left: int
+    skipped_a_merge: bool = False
 
 
 def _convert_schema_types(schema: object, depth: int = 0) -> None:
@@ -1742,39 +1748,38 @@ def _convert_schema_types(schema: object, depth: int = 0) -> None:
     Transforms OpenAI-style schemas to Vertex AI format by converting type arrays
     like ["string", "number"] to anyOf format and converting all types to uppercase.
     """
-    _ = _convert_schema_types_within(schema, depth, _MAX_ANYOF_MERGE_GROWTH_BYTES)
+    if _convert_schema_types_within(schema, depth, _MergeBudget(_MAX_ANYOF_MERGE_GROWTH_BYTES)).skipped_a_merge:
+        verbose_logger.warning(
+            "Vertex AI: left some anyOf branches next to a type unmerged, "
+            "since merging them would send over %s more bytes of tool schema than before",
+            _MAX_ANYOF_MERGE_GROWTH_BYTES,
+        )
 
 
-def _convert_schema_types_within(schema: object, depth: int, growth_bytes_left: int) -> int:
+def _convert_schema_types_within(schema: object, depth: int, budget: _MergeBudget) -> _MergeBudget:
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         raise ValueError(
             f"Max depth of {DEFAULT_MAX_RECURSE_DEPTH} exceeded while processing schema. Please check the schema for excessive nesting."
         )
 
     if not isinstance(schema, dict):
-        return growth_bytes_left
+        return budget
     node: Final = cast("dict[str, object]", schema)  # cast-ok: a JSON Schema object
 
     type_val: Final = node.get("type")
     type_names: Final = (type_val,) if isinstance(type_val, str) else _list_field(node, "type")
     existing_branches: Final = _list_field(node, "anyOf")
-    tries_merge: Final = bool(type_names and existing_branches) and growth_bytes_left > 0
+    tries_merge: Final = bool(type_names and existing_branches)
     type_branches: Final = (
         tuple(_type_branch(node, t) for t in type_names if isinstance(t, str))
         if tries_merge or len(type_names) > 1
         else ()
     )
     attempt: Final = (
-        _merged_branches(node, type_branches, existing_branches, growth_bytes_left)
+        _merged_branches(node, type_branches, existing_branches, budget.bytes_left)
         if tries_merge and type_branches
         else ((), 0)
     )
-    if attempt is None:
-        verbose_logger.warning(
-            "Vertex AI: left anyOf branches next to a type unmerged here and in the rest of the schema, "
-            "since merging them would add over %s bytes",
-            _MAX_ANYOF_MERGE_GROWTH_BYTES,
-        )
     merged, growth = ((), 0) if attempt is None else attempt
     merges: Final = not all(map(_is_null_branch, merged))
     new_branches: Final = (
@@ -1794,10 +1799,15 @@ def _convert_schema_types_within(schema: object, depth: int, growth_bytes_left: 
         *((node["items"],) if "items" in node else ()),
         *_list_field(node, "anyOf"),
     )
+    budget_after: Final = (
+        replace(budget, skipped_a_merge=True)
+        if attempt is None
+        else replace(budget, bytes_left=budget.bytes_left - (growth if merges else 0))
+    )
     return reduce(
         lambda left, child: _convert_schema_types_within(child, depth + 1, left),
         children,
-        0 if attempt is None else growth_bytes_left - (growth if merges else 0),
+        budget_after,
     )
 
 

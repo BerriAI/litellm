@@ -3602,7 +3602,7 @@ def test_build_vertex_schema_stops_merging_nested_anyof_branches_once_they_pass_
     assert len(repr(built)) < 1_000_000
 
 
-def test_build_vertex_schema_keeps_merging_after_large_merges_that_add_nothing():
+def test_build_vertex_schema_still_merges_a_small_anyof_after_a_large_one_is_left_unmerged():
     large_branches: Final[JsonValue] = {
         "type": ["object", "null"],
         "anyOf": [
@@ -3626,6 +3626,7 @@ def test_build_vertex_schema_keeps_merging_after_large_merges_that_add_nothing()
         }
     )
 
+    assert built["properties"]["large_29"] == {"anyOf": [{"type": "object", "nullable": True}]}
     assert built["properties"]["capabilities"] == {
         "anyOf": [
             {
@@ -3636,6 +3637,24 @@ def test_build_vertex_schema_keeps_merging_after_large_merges_that_add_nothing()
             }
             for value in ("People", "Email")
         ]
+    }
+
+
+def test_build_vertex_schema_keeps_todays_output_when_a_merge_would_copy_many_properties_into_each_branch():
+    properties: Final[dict[str, JsonValue]] = {
+        "kind": {"type": "string"},
+        **{f"field_{i}": {"type": "string", "description": "x" * 60} for i in range(39)},
+    }
+    entry: Final[JsonValue] = {
+        "type": ["object", "null"],
+        "properties": properties,
+        "anyOf": [{"properties": {"kind": {"const": f"kind_{i}"}}} for i in range(12)],
+    }
+
+    built: Final = build_vertex_schema({"type": "object", "properties": {"entry": entry}})
+
+    assert built["properties"]["entry"] == {
+        "anyOf": [{"type": "object", "properties": properties, "nullable": True}]
     }
 
 
