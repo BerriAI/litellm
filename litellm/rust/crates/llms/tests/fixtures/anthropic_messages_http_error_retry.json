@@ -26,6 +26,11 @@
       "expected": true
     },
     {
+      "name": "tool_turn_must_start_with_thinking",
+      "error_text": "{\"message\":\"messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking\"}",
+      "expected": false
+    },
+    {
       "name": "bound_to_a_different_conversation",
       "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.",
       "expected": true
@@ -80,6 +85,38 @@
     {
       "name": "plain_signature",
       "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block",
+      "expected": false
+    }
+  ],
+  "missing_leading_thinking_error": [
+    {
+      "name": "tool_turn",
+      "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+      "expected": true
+    },
+    {
+      "name": "prefill_in_an_error_envelope",
+      "error_text": "{\"message\":\"messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `text`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking\"}",
+      "expected": true
+    },
+    {
+      "name": "invalid_signature",
+      "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block",
+      "expected": false
+    },
+    {
+      "name": "empty_thinking",
+      "error_text": "messages.1.content.0.thinking: each thinking block must contain thinking",
+      "expected": false
+    },
+    {
+      "name": "unrelated",
+      "error_text": "max_tokens: 4096 > 64000",
+      "expected": false
+    },
+    {
+      "name": "empty",
+      "error_text": "",
       "expected": false
     }
   ],
@@ -179,6 +216,17 @@
         "stripped": true
       },
       {
+        "name": "must_start_with_thinking_after_no_strip",
+        "status": 400,
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 2048
+        },
+        "retried": false,
+        "stripped": true
+      },
+      {
         "name": "unpinned_binding_mismatch",
         "status": 400,
         "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.",
@@ -246,6 +294,931 @@
         },
         "retried": false,
         "stripped": false
+      }
+    ]
+  },
+  "leading_thinking_retry": {
+    "request": {
+      "model": "claude-opus-4-1",
+      "max_tokens": 4096
+    },
+    "thinking": {
+      "type": "enabled",
+      "budget_tokens": 1024
+    },
+    "status": 400,
+    "cases": [
+      {
+        "name": "unsigned_thinking_stripped_from_the_tool_turn",
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "I should look up Paris first.",
+                "signature": ""
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          }
+        ],
+        "retried": true
+      },
+      {
+        "name": "clear_thinking_edit_goes_with_thinking_on_the_retry",
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "I should look up Paris first.",
+                "signature": ""
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          }
+        ],
+        "retried": true,
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_thinking_20251015",
+              "keep": "all"
+            }
+          ]
+        }
+      },
+      {
+        "name": "other_edits_stay_when_the_clear_thinking_edit_goes",
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "I should look up Paris first.",
+                "signature": ""
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          }
+        ],
+        "retried": true,
+        "context_management": {
+          "edits": [
+            {
+              "type": "clear_thinking_20251015",
+              "keep": "all"
+            },
+            {
+              "type": "clear_tool_uses_20250919"
+            }
+          ]
+        },
+        "retried_context_management": {
+          "edits": [
+            {
+              "type": "clear_tool_uses_20250919"
+            }
+          ]
+        }
+      },
+      {
+        "name": "unsigned_thinking_stripped_from_an_earlier_step_of_the_tool_loop",
+        "error_text": "messages.3.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "I should look up Paris first."
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_2",
+                "name": "get_weather",
+                "input": {
+                  "city": "Rome"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_2",
+                "content": "24 C and clear"
+              }
+            ]
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_2",
+                "name": "get_weather",
+                "input": {
+                  "city": "Rome"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_2",
+                "content": "24 C and clear"
+              }
+            ]
+          }
+        ],
+        "retried": true
+      },
+      {
+        "name": "prefill",
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `text`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What color is the sky?"
+          },
+          {
+            "role": "assistant",
+            "content": "The color is"
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What color is the sky?"
+          },
+          {
+            "role": "assistant",
+            "content": "The color is"
+          }
+        ],
+        "retried": false
+      },
+      {
+        "name": "prefill_continuing_a_stripped_tool_turn",
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "I should look up Paris first.",
+                "signature": ""
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": "Paris is"
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": "Paris is"
+          }
+        ],
+        "retried": true
+      },
+      {
+        "name": "prefill_after_an_earlier_turn_lost_unsigned_thinking",
+        "error_text": "messages.3.content.0.type: Expected `thinking` or `redacted_thinking`, but found `text`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "Say hi."
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "The user wants a greeting.",
+                "signature": ""
+              },
+              {
+                "type": "text",
+                "text": "Hi!"
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "What color is a clear daytime sky?"
+          },
+          {
+            "role": "assistant",
+            "content": "The color is"
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "Say hi."
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Hi!"
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "What color is a clear daytime sky?"
+          },
+          {
+            "role": "assistant",
+            "content": "The color is"
+          }
+        ],
+        "retried": false
+      },
+      {
+        "name": "prefill_that_opened_with_unsigned_thinking",
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `text`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What color is the sky? Answer in one word."
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "The sky is blue.",
+                "signature": ""
+              },
+              {
+                "type": "text",
+                "text": "The color is"
+              }
+            ]
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What color is the sky? Answer in one word."
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "The color is"
+              }
+            ]
+          }
+        ],
+        "retried": true
+      },
+      {
+        "name": "tool_turn_that_never_had_thinking",
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          }
+        ],
+        "retried": false
+      },
+      {
+        "name": "unsigned_thinking_the_host_kept",
+        "error_text": "messages.3.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "I should look up Paris first.",
+                "signature": ""
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_2",
+                "name": "get_weather",
+                "input": {
+                  "city": "Rome"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_2",
+                "content": "24 C and clear"
+              }
+            ]
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "I should look up Paris first.",
+                "signature": ""
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_2",
+                "name": "get_weather",
+                "input": {
+                  "city": "Rome"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_2",
+                "content": "24 C and clear"
+              }
+            ]
+          }
+        ],
+        "retried": false
+      },
+      {
+        "name": "text_before_the_unsigned_thinking_of_the_tool_turn",
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `text`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Let me check Paris."
+              },
+              {
+                "type": "thinking",
+                "thinking": "I should look up Paris first.",
+                "signature": ""
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Let me check Paris."
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          }
+        ],
+        "retried": false
+      },
+      {
+        "name": "unsigned_thinking_stripped_from_a_later_step_of_a_tool_loop_that_opened_without_thinking",
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
+        "caller_messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "thinking",
+                "thinking": "I should look up Rome next.",
+                "signature": ""
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_2",
+                "name": "get_weather",
+                "input": {
+                  "city": "Rome"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_2",
+                "content": "22 C and clear"
+              }
+            ]
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is the weather in Paris and in Rome?"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {
+                  "city": "Paris"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "18 C and sunny"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_2",
+                "name": "get_weather",
+                "input": {
+                  "city": "Rome"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_2",
+                "content": "22 C and clear"
+              }
+            ]
+          }
+        ],
+        "retried": false
       }
     ]
   },

@@ -25,8 +25,7 @@ def test_a_file_with_only_comments_has_no_statements():
 
 def test_destructive_migrations_are_read_in_name_order(tmp_path: Path):
     for name, sql in (("2_later", "DROP TABLE b;"), ("1_first", "DROP TABLE a; DROP TABLE c;")):
-        (tmp_path / name).mkdir()
-        (tmp_path / name / "migration.sql").write_text(sql)
+        (tmp_path / f"{name}.sql").write_text(sql)
     assert shipped_destructive_migrations(tmp_path) == (
         ("1_first", ("DROP TABLE a;", "DROP TABLE c;")),
         ("2_later", ("DROP TABLE b;",)),

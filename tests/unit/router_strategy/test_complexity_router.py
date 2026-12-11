@@ -10676,8 +10676,8 @@ class TestContextAwareClassifier:
     def test_only_text_reminder_tails_are_ignored_for_new_asks(
         self, tail: list[dict[str, object]], expected: bool
     ) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _newest_turn_is_human_ask,
         )
 
@@ -10899,8 +10899,8 @@ class TestContextAwareClassifier:
 
     @pytest.mark.parametrize("envelope", _CODEX_ENVELOPES)
     def test_codex_envelopes_preserve_delegated_task_and_prior_context(self, envelope: str) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _extract_current_ask_and_system_prompt,
             _extract_prior_turns,
             _newest_turn_ask,
@@ -10927,8 +10927,8 @@ class TestContextAwareClassifier:
 
     @pytest.mark.parametrize("envelope", _CODEX_ENVELOPES)
     def test_codex_marker_override_and_incomplete_blocks_preserve_text(self, envelope: str) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _strip_reminder_blocks,
         )
 

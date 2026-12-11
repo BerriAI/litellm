@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
     add_retry_headers_to_response,
 )
+from litellm.litellm_core_utils.attempt_settlement import RoutedAttempt
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
@@ -69,6 +70,7 @@ from litellm.vector_stores.search_query import store_search_params
 
 if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache
+    from litellm.redis.stores.router_pod_sessions import PodAttemptLease
     from litellm.redis.stores.router_usage import RouterUsage
     from litellm.router_api import RouterRegistry
     from litellm.router_rust.core import RustCore
@@ -2679,11 +2681,6 @@ class RustEndpoints:
 
     def text_completion(self, request: Mapping[str, object]) -> object:
         """The sync `text_completion`: one pick, no retries, the group name as the model."""
-        from litellm.litellm_core_utils.routing_common_utils import (
-            deployment_model_id_pin,
-            metadata_defaults_under_request,
-        )
-
         kwargs: Final = without(request, "is_retry", "is_fallback", "is_async")
         model: Final = kwargs.get("model")
         prompt: Final = kwargs.get("prompt")
@@ -2692,12 +2689,34 @@ class RustEndpoints:
         kwargs["num_retries"] = kwargs.get("num_retries", self._core.resolved.num_retries)
         metadata_bucket(kwargs, "metadata").update({"model_group": model})
         with endpoint_selection("text_completion", model=model):
-            deployment: Final = self._core.router.get_available_deployment(
+            picked: Final = self._core.router.pick_sync_deployment(
                 model=model,  # pyright: ignore[reportArgumentType]  # the name as given
                 messages=_user_message(prompt),
+                input=None,
                 specific_deployment=kwargs.pop("specific_deployment", None),  # pyright: ignore[reportArgumentType]  # the request's value, as given
                 request_kwargs=kwargs,
+                resolve_pods=False,
             )
+        deployment, lease = self._core.router.reserve_pod_sync(picked, kwargs, RoutedAttempt().attempt_id)
+        try:
+            return self._invoke_text_completion(as_dict(deployment), kwargs, prompt, lease)
+        finally:
+            if lease is not None and not lease.transferred:
+                lease.close()
+
+    def _invoke_text_completion(
+        self,
+        deployment: Mapping[str, object],
+        kwargs: Mapping[str, object],
+        prompt: object,
+        lease: "PodAttemptLease | None",
+    ) -> object:
+        from litellm.litellm_core_utils.routing_common_utils import (
+            deployment_model_id_pin,
+            metadata_defaults_under_request,
+        )
+        from litellm.router_rust.invoke.streaming import hold_sync_text_stream_lease
+
         data, merged, ignored = with_model_cache_controls(as_dict(deployment.get("litellm_params")), kwargs)
         call_kwargs: Final = dict(merged)
         for key, value in self._core.resolved.default_litellm_params.items():
@@ -2714,6 +2733,8 @@ class RustEndpoints:
             **{**data, "prompt": prompt, "caching": self._cache_responses, **call_kwargs}
         )
         report_ignored_cache_controls(response, ignored)
+        if lease is not None:
+            _ = hold_sync_text_stream_lease(response, lease)
         return response
 
     async def aadapter_completion(
