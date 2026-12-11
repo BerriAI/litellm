@@ -912,6 +912,31 @@ async def test_openai_format_count_keeps_chat_shape_when_a_drop_setting_removes_
 
 
 @pytest.mark.asyncio
+async def test_openai_format_count_sends_the_instructions_a_drop_params_bridge_sends_past_a_refused_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    refused_mode_and_context: Final = {"reasoning_effort": {"effort": "low", "mode": "pro", "context": "current_turn"}}
+    deployment: Final = _chat_deployment(
+        {"model": "openai/gpt-5.4-mini", "instructions": DEPLOYMENT_RULES, "drop_params": True}, {}
+    )
+    with respx.mock:
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=GENERATED_RESPONSE)
+        )
+        await litellm.Router(model_list=[deployment], num_retries=0).acompletion(
+            model="qa-chat", messages=[dict(message) for message in CHAT_MESSAGES], **refused_mode_and_context
+        )
+    generated: Final = json.loads(generation.calls.last.request.content)
+    counted: Final = await _openai_format_count_body(monkeypatch, deployment, chat_params=refused_mode_and_context)
+
+    assert (counted.get("instructions"), _system_turns(counted)) == (
+        generated.get("instructions"),
+        _system_turns(generated),
+    )
+
+
+@pytest.mark.asyncio
 async def test_openai_format_count_answers_an_error_for_a_responses_deployment_with_a_malformed_api_base() -> None:
     deployment: Final = _chat_deployment(
         {"api_base": "http://[bad", "instructions": DEPLOYMENT_RULES}, {"mode": "responses"}
