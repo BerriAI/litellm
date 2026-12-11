@@ -51,14 +51,8 @@ def test_routes_on_litellm_proxy():
         except Exception as exc:
             print(f"warning: failed to force-load {feat.name}: {exc}")
 
-    _all_routes = []
-    for route in app.routes:
-
-        _path_as_str = str(route.path)
-        if ":path" in _path_as_str:
-            # remove the :path
-            _path_as_str = _path_as_str.replace(":path", "")
-        _all_routes.append(_path_as_str)
+    registered = {str(route.path) for route in app.routes}
+    _all_routes = registered | {path.replace(":path", "") for path in registered}
 
     print("ALL ROUTES on LiteLLM Proxy:", _all_routes)
     print("\n\n")
@@ -125,7 +119,7 @@ def test_is_llm_api_route(route: str, expected: bool):
         "/v1/threads/thread_id/invalid",
         "/threads/thread_id/invalid",
         "/v1/batches/123/invalid",
-        "/engines/model/invalid/completions",
+        "/engines/provider/model/embeddings/invalid",
     ],
 )
 def test_is_llm_api_route_similar_but_false(route: str):
