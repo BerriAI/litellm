@@ -359,7 +359,7 @@ def test_on_a_managed_gateway_only_a_gateway_administrator_changes_a_keys_lens_s
     ("mode", "requested", "stored", "written"),
     (
         ("everyone", {"note": "new"}, {"note": "old", "lens_enabled": False}, {"note": "new", "lens_enabled": False}),
-        ("selected", None, {"lens_enabled": True}, {"lens_enabled": True}),
+        ("selected", {}, {"note": "old", "lens_enabled": True}, {"lens_enabled": True}),
         ("selected", {"note": "new"}, {"note": "old"}, {"note": "new"}),
         (None, {"note": "new"}, {"lens_enabled": False}, {"note": "new"}),
     ),
@@ -384,15 +384,17 @@ async def test_a_member_key_update_that_leaves_the_lens_switch_out_keeps_the_sto
 
 
 @pytest.mark.asyncio
-async def test_a_member_key_update_that_flips_the_stored_lens_switch_is_refused(
+@pytest.mark.parametrize("requested", ({"note": "new", "lens_enabled": True}, None), ids=("flipped", "null-metadata"))
+async def test_a_member_key_update_that_flips_or_nulls_metadata_holding_a_lens_switch_is_refused(
+    requested: dict[str, object] | None,
     lens_collection: Callable[..., CollectionState],
 ) -> None:
     lens_collection(store=_gateway(CollectionSettings(mode="everyone")))
 
     with pytest.raises(HTTPException) as refused:
         await prepare_key_update_data(
-            UpdateKeyRequest(key="hashed-key", metadata={"note": "new", "lens_enabled": True}),
-            LiteLLM_VerificationToken(token="hashed-key", metadata={"lens_enabled": False}),
+            UpdateKeyRequest(key="hashed-key", metadata=requested),
+            LiteLLM_VerificationToken(token="hashed-key", metadata={"note": "old", "lens_enabled": False}),
             user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="member"),
         )
 

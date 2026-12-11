@@ -481,91 +481,17 @@
       ]
     },
     {
-      "declared": "litellm_redis_daily_org_spend_update_queue_latency",
-      "documentation": "Latency for redis_daily_org_spend_update_queue service",
-      "kind": "histogram",
-      "labelnames": [
-        "redis_daily_org_spend_update_queue"
-      ],
-      "buckets": [
-        0.005,
-        0.01,
-        0.025,
-        0.05,
-        0.1,
-        0.25,
-        0.5,
-        1.0,
-        2.0,
-        5.0,
-        10.0,
-        30.0,
-        60.0,
-        120.0,
-        300.0,
-        420.0,
-        600.0
-      ]
-    },
-    {
-      "declared": "litellm_redis_daily_org_spend_update_queue_failed_requests",
-      "documentation": "Total failed_requests for redis_daily_org_spend_update_queue service",
-      "kind": "counter",
-      "labelnames": [
-        "redis_daily_org_spend_update_queue",
-        "error_class",
-        "function_name"
-      ]
-    },
-    {
-      "declared": "litellm_redis_daily_org_spend_update_queue_total_requests",
-      "documentation": "Total total_requests for redis_daily_org_spend_update_queue service",
-      "kind": "counter",
+      "declared": "litellm_redis_daily_org_spend_update_queue_size",
+      "documentation": "Gauge for redis_daily_org_spend_update_queue service",
+      "kind": "gauge",
       "labelnames": [
         "redis_daily_org_spend_update_queue"
       ]
     },
     {
-      "declared": "litellm_redis_daily_team_spend_update_queue_latency",
-      "documentation": "Latency for redis_daily_team_spend_update_queue service",
-      "kind": "histogram",
-      "labelnames": [
-        "redis_daily_team_spend_update_queue"
-      ],
-      "buckets": [
-        0.005,
-        0.01,
-        0.025,
-        0.05,
-        0.1,
-        0.25,
-        0.5,
-        1.0,
-        2.0,
-        5.0,
-        10.0,
-        30.0,
-        60.0,
-        120.0,
-        300.0,
-        420.0,
-        600.0
-      ]
-    },
-    {
-      "declared": "litellm_redis_daily_team_spend_update_queue_failed_requests",
-      "documentation": "Total failed_requests for redis_daily_team_spend_update_queue service",
-      "kind": "counter",
-      "labelnames": [
-        "redis_daily_team_spend_update_queue",
-        "error_class",
-        "function_name"
-      ]
-    },
-    {
-      "declared": "litellm_redis_daily_team_spend_update_queue_total_requests",
-      "documentation": "Total total_requests for redis_daily_team_spend_update_queue service",
-      "kind": "counter",
+      "declared": "litellm_redis_daily_team_spend_update_queue_size",
+      "documentation": "Gauge for redis_daily_team_spend_update_queue service",
+      "kind": "gauge",
       "labelnames": [
         "redis_daily_team_spend_update_queue"
       ]
@@ -579,91 +505,17 @@
       ]
     },
     {
-      "declared": "litellm_redis_daily_customer_member_spend_update_queue_latency",
-      "documentation": "Latency for redis_daily_customer_member_spend_update_queue service",
-      "kind": "histogram",
-      "labelnames": [
-        "redis_daily_customer_member_spend_update_queue"
-      ],
-      "buckets": [
-        0.005,
-        0.01,
-        0.025,
-        0.05,
-        0.1,
-        0.25,
-        0.5,
-        1.0,
-        2.0,
-        5.0,
-        10.0,
-        30.0,
-        60.0,
-        120.0,
-        300.0,
-        420.0,
-        600.0
-      ]
-    },
-    {
-      "declared": "litellm_redis_daily_customer_member_spend_update_queue_failed_requests",
-      "documentation": "Total failed_requests for redis_daily_customer_member_spend_update_queue service",
-      "kind": "counter",
-      "labelnames": [
-        "redis_daily_customer_member_spend_update_queue",
-        "error_class",
-        "function_name"
-      ]
-    },
-    {
-      "declared": "litellm_redis_daily_customer_member_spend_update_queue_total_requests",
-      "documentation": "Total total_requests for redis_daily_customer_member_spend_update_queue service",
-      "kind": "counter",
+      "declared": "litellm_redis_daily_customer_member_spend_update_queue_size",
+      "documentation": "Gauge for redis_daily_customer_member_spend_update_queue service",
+      "kind": "gauge",
       "labelnames": [
         "redis_daily_customer_member_spend_update_queue"
       ]
     },
     {
-      "declared": "litellm_redis_daily_tag_spend_update_queue_latency",
-      "documentation": "Latency for redis_daily_tag_spend_update_queue service",
-      "kind": "histogram",
-      "labelnames": [
-        "redis_daily_tag_spend_update_queue"
-      ],
-      "buckets": [
-        0.005,
-        0.01,
-        0.025,
-        0.05,
-        0.1,
-        0.25,
-        0.5,
-        1.0,
-        2.0,
-        5.0,
-        10.0,
-        30.0,
-        60.0,
-        120.0,
-        300.0,
-        420.0,
-        600.0
-      ]
-    },
-    {
-      "declared": "litellm_redis_daily_tag_spend_update_queue_failed_requests",
-      "documentation": "Total failed_requests for redis_daily_tag_spend_update_queue service",
-      "kind": "counter",
-      "labelnames": [
-        "redis_daily_tag_spend_update_queue",
-        "error_class",
-        "function_name"
-      ]
-    },
-    {
-      "declared": "litellm_redis_daily_tag_spend_update_queue_total_requests",
-      "documentation": "Total total_requests for redis_daily_tag_spend_update_queue service",
-      "kind": "counter",
+      "declared": "litellm_redis_daily_tag_spend_update_queue_size",
+      "documentation": "Gauge for redis_daily_tag_spend_update_queue service",
+      "kind": "gauge",
       "labelnames": [
         "redis_daily_tag_spend_update_queue"
       ]
@@ -685,48 +537,43 @@
       ]
     },
     {
-      "declared": "litellm_redis_window_spend_update_queue_latency",
-      "documentation": "Latency for redis_window_spend_update_queue service",
-      "kind": "histogram",
+      "declared": "litellm_redis_window_spend_update_queue_size",
+      "documentation": "Gauge for redis_window_spend_update_queue service",
+      "kind": "gauge",
       "labelnames": [
         "redis_window_spend_update_queue"
-      ],
-      "buckets": [
-        0.005,
-        0.01,
-        0.025,
-        0.05,
-        0.1,
-        0.25,
-        0.5,
-        1.0,
-        2.0,
-        5.0,
-        10.0,
-        30.0,
-        60.0,
-        120.0,
-        300.0,
-        420.0,
-        600.0
       ]
     },
     {
-      "declared": "litellm_redis_window_spend_update_queue_failed_requests",
-      "documentation": "Total failed_requests for redis_window_spend_update_queue service",
-      "kind": "counter",
+      "declared": "litellm_redis_tool_discovery_queue_size",
+      "documentation": "Gauge for redis_tool_discovery_queue service",
+      "kind": "gauge",
       "labelnames": [
-        "redis_window_spend_update_queue",
-        "error_class",
-        "function_name"
+        "redis_tool_discovery_queue"
       ]
     },
     {
-      "declared": "litellm_redis_window_spend_update_queue_total_requests",
-      "documentation": "Total total_requests for redis_window_spend_update_queue service",
-      "kind": "counter",
+      "declared": "litellm_redis_spend_logs_queue_size",
+      "documentation": "Gauge for redis_spend_logs_queue service",
+      "kind": "gauge",
       "labelnames": [
-        "redis_window_spend_update_queue"
+        "redis_spend_logs_queue"
+      ]
+    },
+    {
+      "declared": "litellm_redis_gateway_requests_queue_size",
+      "documentation": "Gauge for redis_gateway_requests_queue service",
+      "kind": "gauge",
+      "labelnames": [
+        "redis_gateway_requests_queue"
+      ]
+    },
+    {
+      "declared": "litellm_redis_request_errors_queue_size",
+      "documentation": "Gauge for redis_request_errors_queue service",
+      "kind": "gauge",
+      "labelnames": [
+        "redis_request_errors_queue"
       ]
     }
   ]

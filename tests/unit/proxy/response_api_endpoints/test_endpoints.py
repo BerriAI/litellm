@@ -5576,6 +5576,75 @@ class TestResponsesWSFirstFrameModelAuth:
             route="/v1/responses",
         )
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("client_host", "expect_allowed"),
+        [("192.0.2.10", True), ("198.51.100.7", False)],
+        ids=["allowed-ip", "disallowed-ip"],
+    )
+    async def test_first_frame_auth_preserves_websocket_client_for_key_ip_allowlist(
+        self, client_host: str, expect_allowed: bool
+    ):
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+
+        ws = MagicMock()
+        ws.headers = {}
+        ws.query_params = {}
+        ws.scope = {"headers": [], "client": (client_host, 54321)}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        ws.receive_text = AsyncMock(
+            return_value=json.dumps({"type": "response.create", "model": "gpt-4o-mini", "input": []})
+        )
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+
+        processor = MagicMock()
+        processor.common_processing_pre_call_logic = AsyncMock(return_value=({"model": "gpt-4o-mini"}, MagicMock()))
+
+        async def fake_llm_call():
+            return None
+
+        async def route_stub(**_kwargs: object):
+            return fake_llm_call()
+
+        routed: Final = AsyncMock(side_effect=route_stub)
+        user_api_key_dict: Final = UserAPIKeyAuth(
+            token="key-hash",
+            allowed_ips=["192.0.2.0/24"],
+            models=["gpt-4o-mini"],
+        )
+        empty_settings: Final[dict[str, object]] = {}
+
+        with (
+            patch("litellm.proxy.proxy_server.master_key", "master-key-for-test"),
+            patch("litellm.proxy.proxy_server.user_custom_auth", None),
+            patch("litellm.proxy.proxy_server.general_settings", empty_settings),
+            patch("litellm.proxy.proxy_server.llm_model_list", []),
+            patch("litellm.proxy.proxy_server.llm_router", None),
+            patch("litellm.proxy.proxy_server.prisma_client", None),
+            patch(
+                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                return_value=processor,
+            ),
+            patch("litellm.proxy.route_llm_request.route_request", routed),
+        ):
+            await responses_websocket_endpoint(
+                websocket=ws,
+                model=None,
+                user_api_key_dict=user_api_key_dict,
+            )
+
+        if expect_allowed:
+            routed.assert_awaited_once()
+            ws.close.assert_not_awaited()
+        else:
+            routed.assert_not_awaited()
+            ws.close.assert_awaited_once()
+            error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+            assert error_frame["status"] == 403
+            assert "Client IP is not allowed" in error_frame["error"]["message"]
+
 
 class TestReadWSModelFromFirstFrameErrors:
     @pytest.mark.asyncio

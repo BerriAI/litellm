@@ -54,11 +54,13 @@ fn every_messages_provider_retries_like_the_python_base_config(
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
                         body: table["stripped_request"].clone(),
+                        recovered_error: None,
                     }
                 } else {
                     RetriedRequest {
                         reasons: Vec::new(),
                         body: body.clone(),
+                        recovered_error: None,
                     }
                 }
             });
@@ -124,6 +126,7 @@ fn every_messages_provider_drops_rejected_strict_tools_like_the_python_base_conf
                 RetriedRequest {
                     reasons,
                     body: expected,
+                    recovered_error: None,
                 }
             });
             config.retry_after_http_error(
@@ -192,6 +195,7 @@ fn every_messages_provider_keeps_thinking_for_a_clear_thinking_edit_like_the_pyt
                 .then_some(RetriedRequest {
                     reasons: vec![RetryReason::ThinkingSignature],
                     body: expected,
+                    recovered_error: None,
                 })
         })
         .map(|case| case["name"].as_str().unwrap())
@@ -237,8 +241,9 @@ fn every_messages_provider_renames_rejected_tool_use_ids_like_the_python_base_co
                 let mut renamed = body.clone();
                 renamed["messages"] = table["renamed_messages"].clone();
                 RetriedRequest {
-                    reasons: Vec::new(),
+                    reasons: vec![RetryReason::ToolUseIdRename],
                     body: renamed,
+                    recovered_error: None,
                 }
             });
             config.retry_after_http_error(

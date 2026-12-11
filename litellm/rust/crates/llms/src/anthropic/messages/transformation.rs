@@ -328,6 +328,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         .then(|| messages_with_renamed_tool_use_ids(&body))
         .flatten();
     if let (Some(renamed_messages), Value::Object(fields)) = (renamed_messages, &mut body) {
+        reasons.push(RetryReason::ToolUseIdRename);
         fields.insert("messages".to_owned(), Value::Array(renamed_messages));
     }
     let without_strict = if is_claude_strict_tools_rejection(status, error_text) {
@@ -341,7 +342,11 @@ pub fn transform_anthropic_messages_request_on_http_error(
         });
         fields.insert("tools".to_owned(), Value::Array(without_strict.tools));
     }
-    RetriedRequest { reasons, body }
+    RetriedRequest {
+        reasons,
+        body,
+        recovered_error: None,
+    }
 }
 
 pub fn retry_anthropic_messages_after_http_error(
@@ -2588,11 +2593,13 @@ mod tests {
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
                         body: table["stripped_request"].clone(),
+                        recovered_error: None,
                     }
                 } else {
                     RetriedRequest {
                         reasons: Vec::new(),
                         body,
+                        recovered_error: None,
                     }
                 };
                 retried != case["retried"].as_bool().unwrap() || transformed != expected
@@ -2650,6 +2657,7 @@ mod tests {
                         != RetriedRequest {
                             reasons,
                             body: expected,
+                            recovered_error: None,
                         }
             })
             .map(|case| case["name"].as_str().unwrap())

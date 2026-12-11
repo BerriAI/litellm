@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from collections.abc import AsyncIterator, Iterator
 from types import MappingProxyType, SimpleNamespace
 from typing import Final
@@ -23,6 +24,7 @@ from litellm.router_rust.invoke.streaming import (
     _usage_total_tokens,
     wrap_anthropic_stream,
 )
+from litellm.types.utils import GenericStreamingChunk
 
 
 class _ManualClock:
@@ -314,3 +316,45 @@ def test_a_usage_record_whose_cache_read_reports_disagree_takes_the_smallest_off
     }
 
     assert _usage_cache_read_tokens(disagreeing) == 0
+
+
+class _ProviderStreamHeldOpen(litellm.CustomLLM):
+    def __init__(self, released: threading.Event) -> None:
+        super().__init__()
+        self._released: Final = released
+
+    def streaming(self, *args: object, **kwargs: object) -> Iterator[GenericStreamingChunk]:
+        try:
+            yield GenericStreamingChunk(text="hello ", is_finished=False, finish_reason="", index=0)
+            yield GenericStreamingChunk(text="world", is_finished=True, finish_reason="stop", index=0)
+        finally:
+            self._released.set()
+
+
+@pytest.mark.parametrize("closes_by", ("close", "with_block"))
+def test_a_sync_router_stream_closed_before_its_first_read_releases_the_provider_stream(
+    monkeypatch: pytest.MonkeyPatch, closes_by: str
+) -> None:
+    released: Final = threading.Event()
+    monkeypatch.setattr(
+        litellm,
+        "custom_provider_map",
+        [{"provider": "held-open-provider", "custom_handler": _ProviderStreamHeldOpen(released)}],
+    )
+    monkeypatch.setattr(litellm, "provider_list", list(litellm.provider_list))
+    monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "held", "litellm_params": {"model": "held-open-provider/model"}}]
+    )
+    stream: Final = router.completion(model="held", messages=[{"role": "user", "content": "hi"}], stream=True)
+    assert isinstance(stream, litellm.CustomStreamWrapper)
+    assert not released.is_set()
+
+    if closes_by == "close":
+        stream.close()
+    else:
+        with stream:
+            pass
+
+    assert released.is_set()
+    assert list(stream) == []

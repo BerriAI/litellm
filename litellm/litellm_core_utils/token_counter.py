@@ -1523,6 +1523,12 @@ def deployment_openai_model(deployment: object) -> str | None:
     return _as_openai_model(_served_model(deployment))
 
 
+def deployment_openai_models(deployments: Mapping[str, object]) -> Mapping[str, str | None]:
+    served: Final = {key: _served_model(deployment) for key, deployment in deployments.items()}
+    openai_models: Final = {model: _as_openai_model(model) for model in frozenset(served.values())}
+    return {key: openai_models[model] for key, model in served.items()}
+
+
 def served_openai_models(deployments: Iterable[object]) -> tuple[str | None, ...]:
     """The distinct OpenAI models `deployments` serve, with None standing for any deployment serving another model."""
     served: Final = dict.fromkeys(_served_model(deployment) for deployment in deployments)

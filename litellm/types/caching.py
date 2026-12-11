@@ -3,7 +3,7 @@ from enum import Enum
 from typing import Final, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -22,6 +22,14 @@ class LiteLLMCacheType(str, Enum):
 class SemanticCacheScope(str, Enum):
     KEY = "key"
     END_USER = "end_user"
+
+
+class ExactCacheScope(str, Enum):
+    KEY = "key"
+    TEAM = "team"
+
+
+EXACT_CACHE_SCOPE_PARAM: Final = "exact_cache_scope"
 
 
 CachingSupportedCallTypes = Literal[
@@ -92,6 +100,8 @@ class RedisPipelineRpushOperation(TypedDict):
 
     key: str
     values: ReadOnly[Sequence[str]]
+    max_len: NotRequired[ReadOnly[int | None]]
+    ttl: NotRequired[ReadOnly[int | None]]
 
 
 class RedisPipelineLpopOperation(TypedDict):

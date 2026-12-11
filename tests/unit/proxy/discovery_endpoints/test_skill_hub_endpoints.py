@@ -932,6 +932,108 @@ async def test_skill_scan_requires_full_admin(hub: HubClient, key: str, method: 
     assert response.status_code == 403, response.text
 
 
+@pytest.mark.parametrize("from_url,legacy", ((False, False), (True, False), (False, True)))
+async def test_draft_scan_returns_findings_without_saving_a_skill(
+    hub: HubClient,
+    monkeypatch: pytest.MonkeyPatch,
+    from_url: bool,
+    legacy: bool,
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.discovery_endpoints import skill_scanning
+
+    report: Final = {
+        "scanner_version": "example",
+        "complete": True,
+        "scan_mode": "static-only",
+        "risk_score": 35,
+        "findings": [
+            {
+                "rule_id": "example",
+                "severity": "MEDIUM",
+                "message": "Review instructions",
+                "file": "SKILL.md",
+                "start_line": 4,
+                "explanation": None,
+                "remediation": None,
+            }
+        ],
+        "limitations": [],
+    }
+
+    files: Final = {**FILES, "SKILL.md": b"Legacy instructions"} if legacy else FILES
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        with zipfile.ZipFile(io.BytesIO(request.content)) as archive:
+            assert {name: archive.read(name) for name in archive.namelist()} == files
+        return httpx.Response(200, json=report)
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(skill_scanning, "get_async_httpx_client", lambda *_args, **_kwargs: handler)
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {
+            "skill_scanner": {
+                "endpoint": "https://scanner.example/scan",
+                "api_key_env": "DRAFT_SCANNER_TEST_KEY",
+            }
+        },
+    )
+    monkeypatch.setenv("DRAFT_SCANNER_TEST_KEY", "test")
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "repo-main/skills/notes/"))
+    async with handler.client:
+        response = await hub.client.post(
+            f"{HUB}/scan",
+            headers=_headers(MEMBER_KEY),
+            data={"source": json.dumps({"url": "https://github.com/example/repo", "path": "skills/notes"})}
+            if from_url
+            else None,
+            files=None if from_url else {"file": ("draft.zip", _zip(files))},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json() == report
+    assert hub.database.litellm_skillsubmission.rows == ()
+    hub.plugins.create.assert_not_awaited()
+    hub.archives.upsert.assert_not_awaited()
+
+
+@pytest.mark.parametrize("key,status", ((VIEWER_KEY, 403), (MEMBER_KEY, 503)))
+async def test_draft_scans_require_a_writer_and_configured_scanner(hub: HubClient, key: str, status: int) -> None:
+    response = await hub.client.post(f"{HUB}/scan", headers=_headers(key), files={"file": ("skill.zip", _zip(FILES))})
+    assert response.status_code == status, response.text
+
+
+async def test_draft_scan_timeout_returns_gateway_timeout(hub: HubClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.discovery_endpoints import skill_scanning
+
+    def timed_out(_request: httpx.Request) -> httpx.Response:
+        raise asyncio.TimeoutError
+
+    handler = AsyncHTTPHandler(transport=httpx.MockTransport(timed_out))
+    monkeypatch.setattr(skill_scanning, "get_async_httpx_client", lambda *_args, **_kwargs: handler)
+    monkeypatch.setattr(proxy_server, "general_settings", {
+        "skill_scanner": {"endpoint": "https://scanner.example/scan", "api_key_env": "DRAFT_SCANNER_TEST_KEY"},
+    })
+    monkeypatch.setenv("DRAFT_SCANNER_TEST_KEY", "test")
+    async with handler.client:
+        result = await hub.client.post(f"{HUB}/scan", headers=_headers(MEMBER_KEY), files={"file": ("skill.zip", _zip(FILES))})
+    assert result.status_code == 504, result.text
+    assert result.json() == {"detail": "Scan timed out. Try scanning again."}
+
+
+async def test_draft_scan_limit_leaves_room_to_publish(hub: HubClient) -> None:
+    archive = _zip(FILES)
+    for _ in range(10):
+        response = await hub.client.post(f"{HUB}/scan", headers=_headers(MASTER_KEY), files={"file": ("skill.zip", archive)})
+        assert response.status_code == 503, response.text
+    limited = await hub.client.post(f"{HUB}/scan", headers=_headers(MASTER_KEY), files={"file": ("skill.zip", archive)})
+    assert limited.status_code == 429 and limited.headers["retry-after"] == "60", limited.text
+    published = await _upload(hub, archive, MASTER_KEY)
+    assert published.status_code == 200, published.text
+
+
 async def test_unconfigured_scanning_preserves_manual_approval(pending_hub: HubClient) -> None:
     hub = pending_hub
     created = await _upload(hub, _zip(FILES), MEMBER_KEY, version=None)
