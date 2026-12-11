@@ -301,6 +301,12 @@ nothing here imports outside it:
   request parent and the post-response work (the response-cache write, the Redis batch flush, success-callback DB
   reads) that would otherwise become a root linked to its request. Model call spans are always exported, and one
   made after the response, like a shadow eval's classifier call, stays in its request's trace.
+  To parent MCP `tools/call` and `tools/list` spans under a valid W3C `params._meta.traceparent` and link the
+  gateway transport span instead of anchoring to the transport span, set
+  `LITELLM_OTEL_MCP_PARENT_TO_META_TRACEPARENT=true` or `mcp_parent_to_meta_traceparent: true` under
+  `callback_settings.otel` (defaults to `false`). When enabled, `ParentBased` samplers follow the client's
+  `traceparent` sampled flag (`-00` drops the MCP span and `-01` samples it), so enable it only when MCP clients are
+  trusted.
   `excluded_services` withholds datastore spans from key/team `callback_vars`
   destinations while the operator's own exporters keep them: set
   `LITELLM_OTEL_EXCLUDED_SERVICES` (comma-separated) or `excluded_services`
