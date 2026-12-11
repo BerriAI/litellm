@@ -1827,6 +1827,92 @@ class TestEventTypeLogging:
         assert {entry["guardrail_name"] for entry in logged} == {"guardrail-a", "guardrail-b"}
         assert len(logged) == 2
 
+    @pytest.mark.asyncio
+    async def test_apply_guardrail_calling_the_parent_one_is_recorded_once(self):
+        """A subclass whose apply_guardrail calls the parent's (both wrapped by
+        __init_subclass__) must record one entry, as the pipeline calls it (by keyword).
+        The inner wrapper records the run; its reset used to hand the outer wrapper back
+        the False it had set, so the outer one recorded the same run again."""
+
+        class ParentGuardrail(CustomGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return inputs
+
+        class ChildGuardrail(ParentGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return await super().apply_guardrail(
+                    inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
+                )
+
+        request_data = {"metadata": {}}
+        await ChildGuardrail(guardrail_name="child").apply_guardrail(
+            inputs={"texts": ["x"]}, request_data=request_data, input_type="request"
+        )
+
+        logged = request_data["metadata"]["standard_logging_guardrail_information"]
+        assert len(logged) == 1
+        assert logged[0]["guardrail_name"] == "child"
+
+    @pytest.mark.asyncio
+    async def test_apply_guardrail_calling_the_parent_one_records_a_block_once(self):
+        """Same on the failure path: the inner wrapper records the block and re-raises; the
+        outer one must only re-raise."""
+
+        class ParentGuardrail(CustomGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                raise ValueError("blocked")
+
+        class ChildGuardrail(ParentGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return await super().apply_guardrail(
+                    inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
+                )
+
+        request_data = {"metadata": {}}
+        with pytest.raises(ValueError, match="blocked"):
+            await ChildGuardrail(guardrail_name="child").apply_guardrail(
+                inputs={"texts": ["x"]}, request_data=request_data, input_type="request"
+            )
+
+        logged = request_data["metadata"]["standard_logging_guardrail_information"]
+        assert len(logged) == 1
+
+    def test_nested_sync_wrappers_record_once(self):
+        """The sync wrapper keeps the mark for an enclosing wrapper too."""
+        from litellm.integrations.custom_guardrail import log_guardrail_information
+
+        class SyncGuardrail(CustomGuardrail):
+            @log_guardrail_information
+            def inner(self, data: dict):
+                return data
+
+            @log_guardrail_information
+            def outer(self, data: dict):
+                return self.inner(data=data)
+
+        request_data = {"metadata": {}}
+        SyncGuardrail(guardrail_name="sync").outer(data=request_data)
+
+        assert len(request_data["metadata"]["standard_logging_guardrail_information"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_recorded_run_does_not_leak_into_the_next_top_level_one(self):
+        """At the top level the mark is not kept: the next guardrail in the same context
+        records its own run."""
+
+        class OneGuardrail(CustomGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return inputs
+
+        request_data = {"metadata": {}}
+        for name in ("first", "second"):
+            await OneGuardrail(guardrail_name=name).apply_guardrail(
+                inputs={"texts": ["x"]}, request_data=request_data, input_type="request"
+            )
+
+        logged = request_data["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_name"] for entry in logged] == ["first", "second"]
+
     def test_add_standard_logging_falls_back_to_event_hook_when_event_type_is_none(
         self,
     ):

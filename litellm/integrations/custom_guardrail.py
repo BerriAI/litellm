@@ -100,6 +100,21 @@ _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.Cont
     "litellm_guardrail_self_recorded", default=False
 )
 
+
+def _reset_guardrail_self_recorded(token: "contextvars.Token[bool]") -> None:
+    """Restore ``_guardrail_self_recorded`` after a ``log_guardrail_information`` wrapper.
+
+    A plain ``reset`` would also drop the "recorded" mark set inside it: when a wrapped
+    ``apply_guardrail`` calls another wrapped one (``super().apply_guardrail(...)``), the inner
+    wrapper records the run, then restores the ``False`` the outer wrapper set, and the outer
+    wrapper records the same run again. Keep the mark for an enclosing wrapper; at the top level
+    (``token.old_value`` is ``Token.MISSING``) leave the variable as it was.
+    """
+    recorded: Final = _guardrail_self_recorded.get()
+    _guardrail_self_recorded.reset(token)
+    if recorded and token.old_value is not contextvars.Token.MISSING:
+        _guardrail_self_recorded.set(True)
+
 ScannedTextScope: TypeAlias = Literal["texts", "tool_calls"]
 
 
@@ -2239,7 +2254,7 @@ def log_guardrail_information(func):
                 event_type=event_type,
             )
         finally:
-            _guardrail_self_recorded.reset(self_recorded_token)
+            _reset_guardrail_self_recorded(self_recorded_token)
             _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
 
     @functools.wraps(func)
@@ -2281,7 +2296,7 @@ def log_guardrail_information(func):
                 event_type=event_type,
             )
         finally:
-            _guardrail_self_recorded.reset(self_recorded_token)
+            _reset_guardrail_self_recorded(self_recorded_token)
             _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
 
     @functools.wraps(func)
