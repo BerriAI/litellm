@@ -10893,6 +10893,14 @@ async def test_websocket_passthrough_keeps_a_session_open_while_client_frames_ke
     assert all("seconds" not in call.kwargs.get("reason", "") for call in websocket.close.await_args_list)
 
 
+def _reporting_into(reported: list[Exception]) -> Callable[[Exception], Exception]:
+    def report(error: Exception) -> Exception:
+        reported.append(error)
+        return error
+
+    return report
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_kind", ["rejected_handshake", "unreachable_host"])
 async def test_websocket_passthrough_reports_an_upstream_that_never_connected(failure_kind: str):
@@ -10915,7 +10923,7 @@ async def test_websocket_passthrough_reports_an_upstream_that_never_connected(fa
             forward_headers=False,
             endpoint="/provider/v1/tts",
             accept_websocket=False,
-            on_upstream_connect_failure=reported.append,
+            on_upstream_connect_failure=_reporting_into(reported),
         )
 
     assert reported == [connect_error]
@@ -10931,7 +10939,9 @@ async def test_websocket_passthrough_does_not_report_an_upstream_that_failed_aft
     reported: Final[list[Exception]] = []
     websocket: Final = _client_websocket(_pending_receive)
 
-    await _relay_tts_session(websocket, _BrokenUpstreamWebSocket(), on_upstream_connect_failure=reported.append)
+    await _relay_tts_session(
+        websocket, _BrokenUpstreamWebSocket(), on_upstream_connect_failure=_reporting_into(reported)
+    )
 
     assert websocket.close.await_args_list[0].kwargs["code"] == 1011
     assert reported == []
@@ -12479,8 +12489,24 @@ async def test_websocket_passthrough_connect_failure_logs_the_model_the_caller_n
     assert failure.request_data["model"] == expected_model
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["rejected_handshake", "unreachable_host"])
+async def test_websocket_passthrough_connect_failure_logs_the_error_the_route_maps_it_to(failure_kind: str):
+    route_error: Final = litellm.AuthenticationError(message="key rejected", llm_provider="gnani", model="timbre-v3.0")
+
+    failure: Final = await _run_websocket_connect_failure(
+        failure_kind, _VERTEX_LIVE_TARGET, True, on_upstream_connect_failure=lambda _: route_error
+    )
+
+    assert failure.original_exception is route_error
+
+
 async def _run_websocket_connect_failure(
-    failure_kind: str, target: str, builtin_provider_route: bool, model: str | None = None
+    failure_kind: str,
+    target: str,
+    builtin_provider_route: bool,
+    model: str | None = None,
+    on_upstream_connect_failure: Callable[[Exception], Exception] | None = None,
 ) -> _RecordedFailure:
     recorder: Final = _FailureHookRecorder()
     with (
@@ -12503,6 +12529,7 @@ async def _run_websocket_connect_failure(
             accept_websocket=False,
             builtin_provider_route=builtin_provider_route,
             model=model,
+            on_upstream_connect_failure=on_upstream_connect_failure,
         )
     assert len(recorder.failures) == 1
     return recorder.failures[0]

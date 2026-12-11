@@ -3683,7 +3683,7 @@ async def websocket_passthrough_request(
     routed_deployment: WebSocketRoutedDeployment | None = None,
     logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
     idle_close_seconds: float | None = None,
-    on_upstream_connect_failure: Callable[[Exception], None] | None = None,
+    on_upstream_connect_failure: Callable[[Exception], Exception] | None = None,
 ):
     """
     WebSocket passthrough request handler.
@@ -3714,7 +3714,8 @@ async def websocket_passthrough_request(
             audio are not held in memory until the socket closes
         idle_close_seconds: Optional time with no frame in either direction after which the relay closes the session
         on_upstream_connect_failure: Optional report of an upstream that never connected, so the route can hold the
-            failure against the deployment it picked
+            failure against the deployment it picked. It returns the error the failure row records, so the row can
+            carry the provider error the route's REST call would raise
     """
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy.proxy_server import general_settings_view, proxy_config, proxy_logging_obj
@@ -4242,12 +4243,9 @@ async def websocket_passthrough_request(
 
     except InvalidStatus as exc:
         verbose_proxy_logger.exception("WebSocket passthrough (%s): upstream rejected WebSocket connection", endpoint)
-        if on_upstream_connect_failure is not None:
-            on_upstream_connect_failure(exc)
-
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
-            original_exception=exc,
+            original_exception=exc if on_upstream_connect_failure is None else on_upstream_connect_failure(exc),
             request_data=_build_passthrough_failure_request_payload(
                 parsed_body=_relay_failure_body(model, routed_deployment),
                 kwargs=kwargs,
@@ -4270,12 +4268,13 @@ async def websocket_passthrough_request(
         verbose_proxy_logger.exception(
             "WebSocket passthrough (%s): unexpected error while proxying WebSocket", endpoint
         )
-        if on_upstream_connect_failure is not None and not upstream_open.is_set():
-            on_upstream_connect_failure(e)
-
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
-            original_exception=e,
+            original_exception=(
+                on_upstream_connect_failure(e)
+                if on_upstream_connect_failure is not None and not upstream_open.is_set()
+                else e
+            ),
             request_data=_build_passthrough_failure_request_payload(
                 parsed_body=_relay_failure_body(model, routed_deployment),
                 kwargs=kwargs,

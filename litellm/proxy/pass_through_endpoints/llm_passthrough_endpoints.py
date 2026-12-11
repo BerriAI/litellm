@@ -4328,7 +4328,7 @@ class _WebsocketRelay(Protocol):
         routed_deployment: WebSocketRoutedDeployment | None = None,
         logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
         idle_close_seconds: float | None = None,
-        on_upstream_connect_failure: Callable[[Exception], None] | None = None,
+        on_upstream_connect_failure: Callable[[Exception], Exception] | None = None,
     ) -> None: ...
 
 
@@ -4690,10 +4690,11 @@ def _deployment_id(deployment: Mapping[str, object]) -> str | None:
 
 def _hold_failed_connect_against_deployment(
     llm_router: Router, deployment: Mapping[str, object], provider_model: str, error: Exception
-) -> None:
+) -> Exception:
+    failure: Final = gnani_tts_connect_failure(provider_model, error)
     _ = llm_router.deployment_callback_on_failure(
         {
-            "exception": gnani_tts_connect_failure(provider_model, error),
+            "exception": failure,
             "litellm_params": {
                 **(as_str_mapping(deployment.get("litellm_params")) or {}),
                 "model_info": deployment.get("model_info"),
@@ -4703,6 +4704,7 @@ def _hold_failed_connect_against_deployment(
         None,
         None,
     )
+    return failure
 
 
 def _deployment_character_rate(

@@ -79,7 +79,7 @@ class _RelayCall:
     routed_deployment: WebSocketRoutedDeployment | None
     logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None
     idle_close_seconds: float | None
-    on_upstream_connect_failure: Callable[[Exception], None] | None
+    on_upstream_connect_failure: Callable[[Exception], Exception] | None
 
 
 class _FakeRelay:
@@ -102,7 +102,7 @@ class _FakeRelay:
         routed_deployment: WebSocketRoutedDeployment | None = None,
         logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
         idle_close_seconds: float | None = None,
-        on_upstream_connect_failure: Callable[[Exception], None] | None = None,
+        on_upstream_connect_failure: Callable[[Exception], Exception] | None = None,
     ) -> None:
         self.calls.append(
             _RelayCall(
@@ -376,7 +376,7 @@ async def test_gnani_tts_stops_picking_a_deployment_whose_upstream_never_connect
         call = _only_call((await _serve(f"model={ALIAS}", llm_router))[1])
         if call.custom_headers["X-API-Key-ID"] == "gnani-unreachable-key":
             assert call.on_upstream_connect_failure is not None
-            call.on_upstream_connect_failure(ConnectionRefusedError(111, "Connect call failed"))
+            _ = call.on_upstream_connect_failure(ConnectionRefusedError(111, "Connect call failed"))
             failed_connects += 1
     await asyncio.sleep(0.5)
 
@@ -388,24 +388,35 @@ async def test_gnani_tts_stops_picking_a_deployment_whose_upstream_never_connect
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("connect_failure", "still_served"),
+    ("connect_failure", "logged_error", "still_served"),
     [
-        pytest.param(InvalidStatus(Response(401, "Unauthorized", Headers())), False, id="gnani_rejects_the_key"),
-        pytest.param(ConnectionRefusedError(111, "Connect call failed"), True, id="upstream_unreachable"),
+        pytest.param(
+            InvalidStatus(Response(401, "Unauthorized", Headers())),
+            litellm.AuthenticationError,
+            False,
+            id="gnani_rejects_the_key",
+        ),
+        pytest.param(
+            ConnectionRefusedError(111, "Connect call failed"),
+            litellm.InternalServerError,
+            True,
+            id="upstream_unreachable",
+        ),
     ],
 )
-async def test_gnani_tts_cools_a_lone_deployment_on_a_failed_connect_as_rest_speech_does(
-    connect_failure: Exception, still_served: bool
+async def test_gnani_tts_logs_and_cools_a_lone_deployment_on_a_failed_connect_as_rest_speech_does(
+    connect_failure: Exception, logged_error: type[Exception], still_served: bool
 ):
     llm_router: Final = _router(_gnani_deployment())
     call: Final = _only_call((await _serve(f"model={ALIAS}", llm_router))[1])
     assert call.on_upstream_connect_failure is not None
-    call.on_upstream_connect_failure(connect_failure)
+    logged: Final = call.on_upstream_connect_failure(connect_failure)
 
     websocket, relay = await _serve(f"model={ALIAS}", llm_router)
 
-    assert (len(relay.calls), websocket.closed) == (
-        (1, None) if still_served else (0, (1008, f"No deployment is available for model '{ALIAS}'"))
+    assert (type(logged), len(relay.calls), websocket.closed) == (
+        logged_error,
+        *((1, None) if still_served else (0, (1008, f"No deployment is available for model '{ALIAS}'"))),
     )
 
 def _team_deployment() -> Mapping[str, object]:
