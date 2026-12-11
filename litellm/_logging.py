@@ -101,7 +101,6 @@ def redact_string(value: str) -> str:
 _redact_string = redact_string
 
 
-_REDACTED_RECORD_ATTR: Final = "litellm_redacted"
 _REDACTED_RECORDS: Final[weakref.WeakSet[logging.LogRecord]] = weakref.WeakSet()
 _CALLER_ERROR_RECORD_ATTR: Final = "litellm_caller_error"
 CALLER_ERROR_LOG_EXTRA: Final = MappingProxyType({_CALLER_ERROR_RECORD_ATTR: True})
@@ -544,9 +543,7 @@ def _process_record(record: logging.LogRecord, *, base64_limit: int, text_limit:
                 ),
             )
             for key, value in _record_attributes(record).items()
-            if key not in _STANDARD_RECORD_ATTRS
-            and key != _REDACTED_RECORD_ATTR
-            and not isinstance(value, _UNREDACTED_SCALAR_TYPES)
+            if key not in _STANDARD_RECORD_ATTRS and not isinstance(value, _UNREDACTED_SCALAR_TYPES)
         )
         if redact
         else ()
@@ -852,7 +849,7 @@ def _get_standard_record_attrs() -> frozenset[str]:
 
 
 _STANDARD_RECORD_ATTRS: Final = _get_standard_record_attrs()
-_NON_EXTRA_RECORD_ATTRS: Final = _STANDARD_RECORD_ATTRS | {_REDACTED_RECORD_ATTR, _CALLER_ERROR_RECORD_ATTR}
+_NON_EXTRA_RECORD_ATTRS: Final = _STANDARD_RECORD_ATTRS | {_CALLER_ERROR_RECORD_ATTR}
 
 # CorrelationContextFilter is the only legitimate source for these two JSON fields;
 # see JsonFormatter.format() for why they're excluded from the generic message-content

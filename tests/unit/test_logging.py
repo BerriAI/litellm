@@ -1032,6 +1032,10 @@ def _base64_run(length: int) -> str:
     return (_PDF_BASE64 * (length // len(_PDF_BASE64) + 1))[:length]
 
 
+def _secret_shaped_value() -> str:
+    return "sk-" + "live" + "9876567890abcd"
+
+
 def test_debug_record_collapses_long_base64_runs():
     """A DEBUG line dumping a document upload keeps its text but not the megabytes of
     base64, which cost seconds of event-loop time per line in the secret regex alone."""
@@ -1195,33 +1199,50 @@ def test_stamped_record_is_not_scanned_again(monkeypatch):
 
 
 def test_caller_supplied_stamp_never_skips_the_scrub(monkeypatch):
-    """A caller passing extra={"litellm_redacted": True} cannot mark its own record as already
-    scrubbed, so it still gets the full scrub and only a scrubbed record skips a later pass."""
+    """Only the filter's WeakSet marks a record as already scrubbed, so a caller-supplied
+    litellm_redacted attribute cannot skip the pass that scrubs the rest of the record."""
     counting = _CountingPattern(secret_redaction._SECRET_RE)
     monkeypatch.setenv("LITELLM_RUST", "0")
     monkeypatch.setattr(secret_redaction, "_SECRET_RE", counting)
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
-    record = _make_record(logging.DEBUG, "api_key=sk-9876567890abcdefghij")
+    secret = _secret_shaped_value()
+    record = _make_record(logging.DEBUG, "request sent")
     record.litellm_redacted = True
+    record.api_key = secret
 
     assert SecretRedactionFilter().filter(record) is True
-    assert "sk-9876567890abcdefghij" not in record.getMessage()
-    assert counting.calls == 1
+    assert secret not in record.api_key
+    assert counting.calls == 2
 
     assert SecretRedactionFilter().filter(record) is True
-    assert counting.calls == 1
+    assert counting.calls == 2
+
+
+def test_caller_supplied_redaction_marker_extra_is_still_scrubbed(monkeypatch):
+    """A caller-supplied litellm_redacted extra must take the normal extras scrub path, since
+    an unscrubbed extra value reaches external handlers such as OpenTelemetry."""
+    monkeypatch.setenv("LITELLM_RUST", "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    secret = _secret_shaped_value()
+    record = _make_record(logging.INFO, "request sent")
+    record.litellm_redacted = "api_key=" + secret
+
+    assert SecretRedactionFilter().filter(record) is True
+
+    assert secret not in record.litellm_redacted
 
 
 def test_scrubbed_record_carries_no_redaction_marker_attribute(monkeypatch):
-    """A handler outside LiteLLM exports extra record fields as log attributes, and the opaque
-    sentinel that marked a scrubbed record was exported too, as an invalid attribute value."""
+    """A handler outside LiteLLM exports extra record fields as log attributes, so the filter
+    must not add any attribute of its own to a record it scrubs."""
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
     record = _make_record(logging.DEBUG, "api_key=sk-9876567890abcdefghij")
+    before = set(record.__dict__)
 
     assert SecretRedactionFilter().filter(record) is True
 
     assert "sk-9876567890abcdefghij" not in record.getMessage()
-    assert "litellm_redacted" not in record.__dict__
+    assert set(record.__dict__) == before
 
 
 def test_stack_info_is_scrubbed_before_the_plain_formatter(monkeypatch):
