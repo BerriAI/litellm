@@ -12696,6 +12696,10 @@ class ProviderConfigManager:
             )
 
             return DashScopeTextToSpeechConfig()
+        elif litellm.LlmProviders.OPENROUTER == provider:
+            from litellm.llms.openrouter.text_to_speech.transformation import OpenRouterTextToSpeechConfig
+
+            return OpenRouterTextToSpeechConfig()
         return None
 
     @staticmethod
