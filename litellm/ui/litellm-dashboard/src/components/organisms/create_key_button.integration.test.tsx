@@ -1406,6 +1406,28 @@ describe("CreateKey", () => {
       expect(screen.queryByRole("option", { name: "beta-models" })).not.toBeInTheDocument();
     });
 
+    it("leaves model access group names out of a project's disallowed model options", async () => {
+      state.projects = [
+        {
+          project_id: "project-remote",
+          project_alias: "Remote Project",
+          team_id: "team-remote",
+          models: ["gpt-4", "beta-models"],
+        },
+      ];
+      vi.mocked(modelAvailableCall).mockImplementation(async (...args: Parameters<typeof modelAvailableCall>) =>
+        listModelsOrAccessGroups(["gpt-4"], args[4] === "team-remote" ? ["beta-models"] : [])(...args),
+      );
+      await openModal({ teams: [] });
+      await userEvent.click(await screen.findByLabelText("Project"));
+      await userEvent.click(await screen.findByRole("option", { name: /Remote Project/ }));
+
+      await userEvent.click(await screen.findByLabelText("Disallowed Models"));
+
+      expect(await screen.findByRole("option", { name: "gpt-4" })).toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByRole("option", { name: "beta-models" })).not.toBeInTheDocument());
+    });
+
     it("keeps the schema-driven Advanced Settings from rendering a second disallowed models control", async () => {
       await openModal();
       await openSection(/Optional Settings/i);

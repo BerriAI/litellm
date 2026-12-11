@@ -638,6 +638,11 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       const projectModels = project?.models ?? [];
       // eslint-disable-next-line react-hooks/set-state-in-effect -- Sync project model options when the project query resolves.
       setModelsToPick(projectModels);
+      if (userID && userRole && accessToken) {
+        fetchModelAccessGroupNames(userID, userRole, accessToken, project?.team_id ?? null).then(
+          setModelAccessGroupNames,
+        );
+      }
       form.setValue("models", []);
       form.setValue("disallowed_models", []);
       return;
