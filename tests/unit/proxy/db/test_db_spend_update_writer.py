@@ -2864,6 +2864,7 @@ async def test_batch_database_updates_isolation_on_failure(caplog: pytest.LogCap
 @pytest.mark.asyncio
 async def test_an_end_user_id_the_bridge_refuses_keeps_the_user_and_proxy_budget_postings(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ):
     monkeypatch.setattr(litellm, "max_budget", 10.0)
     db_writer = DBSpendUpdateWriter()
@@ -2882,6 +2883,7 @@ async def test_an_end_user_id_the_bridge_refuses_keeps_the_user_and_proxy_budget
         for call in db_writer.spend_update_queue.add_update.await_args_list
     }
     assert posted == {(Litellm_EntityType.USER, "u1"), (Litellm_EntityType.USER, "budget")}
+    assert r"\ud800" in caplog.text
 
 
 @pytest.mark.asyncio

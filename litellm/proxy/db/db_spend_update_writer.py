@@ -1776,7 +1776,7 @@ class DBSpendUpdateWriter:
         except Exception as e:
             spend_log_error(
                 "Spend tracking - failed to enqueue user spend update. "
-                "user_id=%s, end_user_id=%s, response_cost=%s - %s",
+                "user_id=%s, end_user_id=%r, response_cost=%s - %s",
                 user_id,
                 end_user_id,
                 response_cost,
