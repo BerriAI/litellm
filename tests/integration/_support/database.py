@@ -21,7 +21,7 @@ def read_rows(
         return ROWS.validate_python(connection.execute(query, parameters).fetchall())
 
 
-def write_rows(query: LiteralString, parameters: tuple[str, ...], *, database_url: str | None = None) -> None:
+def write_rows(query: LiteralString, parameters: tuple[object, ...], *, database_url: str | None = None) -> None:
     with psycopg.connect(database_url or os.environ["DATABASE_URL"]) as connection:
         connection.execute(query, parameters)
 
