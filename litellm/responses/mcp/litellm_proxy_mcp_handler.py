@@ -1002,7 +1002,7 @@ class LiteLLM_Proxy_MCP_Handler:
                     "tool_name": sanitized_tool_name,
                     "server_name": server_name,
                     "headers": logging_safe_headers,
-                    **({"session_id": caller_session_id} if caller_session_id else {}),
+                    **({"trace_id": caller_session_id, "session_id": caller_session_id} if caller_session_id else {}),
                 }
                 logging_request_data = {
                     "model": f"MCP: {tool_name}",
