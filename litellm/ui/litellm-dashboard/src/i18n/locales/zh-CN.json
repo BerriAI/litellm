@@ -9060,7 +9060,9 @@
         "costTracking": "成本追踪",
         "uiTheme": "UI 主题",
         "telemetry": "遥测",
-        "customers": "$t(customerPortal.entities.organizations)"
+        "customers": "$t(customerPortal.entities.organizations)",
+        "playground": "试验场",
+        "apiPlayground": "API 试验场"
       },
       "homeLink": "LiteLLM 首页"
     },
@@ -11595,6 +11597,20 @@
       "interactionsApi": {
         "requestFailed": "发起 Interactions API 请求时出错。错误：{{error}}"
       }
+    },
+    "suggestionLabels": {
+      "poem": "给我写一首诗",
+      "quantum": "解释量子计算",
+      "meeting": "起草一封礼貌的会议邀请邮件",
+      "agentHelp": "你能帮我做什么？",
+      "agentAbout": "介绍一下你自己",
+      "agentTasks": "你能执行哪些任务？",
+      "salesChart": "生成示例销售数据 CSV 并绘制图表",
+      "gatewayChart": "生成比较 LiteLLM 等 AI 网关的 PNG 柱状图",
+      "pricingChart": "生成 LLM 定价数据 CSV 并绘制折线图",
+      "summarize": "能总结一下要点吗？",
+      "assumptions": "你做了哪些假设？",
+      "nextSteps": "接下来该怎么做？"
     }
   },
   "compliancePrompts": {

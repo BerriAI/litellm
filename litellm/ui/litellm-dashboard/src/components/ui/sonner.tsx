@@ -1,16 +1,19 @@
 "use client";
 
+import { useDirection } from "@base-ui/react/direction-provider";
 import { CircleCheckIcon, InfoIcon, Loader2Icon, OctagonXIcon, TriangleAlertIcon } from "lucide-react";
 import { useTheme } from "next-themes";
 import { Toaster as Sonner, type ToasterProps } from "sonner";
 
 function Toaster({ ...props }: ToasterProps) {
   const { resolvedTheme } = useTheme();
+  const direction = useDirection();
 
   return (
     <Sonner
       theme={resolvedTheme === "dark" ? "dark" : "light"}
-      position="top-right"
+      dir={direction}
+      position={direction === "rtl" ? "top-left" : "top-right"}
       closeButton
       className="toaster group"
       icons={{

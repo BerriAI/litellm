@@ -788,7 +788,7 @@ export default function ComplianceUI({
                 <button
                   type="button"
                   onClick={() => setShowGuardrailDropdown(!showGuardrailDropdown)}
-                  className="w-full flex items-center justify-between border border-border rounded-lg px-3 py-2 text-sm text-left hover:border-ring transition-colors"
+                  className="w-full flex items-center justify-between border border-border rounded-lg px-3 py-2 text-sm text-start hover:border-ring transition-colors"
                 >
                   <span className={selectedGuardrails.length > 0 ? "text-foreground" : "text-muted-foreground"}>
                     {selectedGuardrails.length > 0
@@ -809,7 +809,7 @@ export default function ComplianceUI({
                           key={g.id}
                           type="button"
                           onClick={() => toggleGuardrail(g.id)}
-                          className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-left hover:bg-accent"
+                          className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-start hover:bg-accent"
                         >
                           <div
                             className={`w-4 h-4 rounded-sm border flex items-center justify-center shrink-0 ${selectedGuardrails.includes(g.id) ? "bg-info border-info" : "border-border"}`}
@@ -893,9 +893,9 @@ export default function ComplianceUI({
         </div>
 
         {/* Panels */}
-        <div className="flex flex-1 min-h-0 overflow-hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-auto lg:flex-row lg:overflow-hidden">
           {/* Left: Prompt library */}
-          <div className="w-[400px] shrink-0 border-r border-border flex flex-col bg-card overflow-hidden">
+          <div className="flex max-h-80 w-full shrink-0 flex-col overflow-hidden border-b border-border bg-card lg:max-h-none lg:w-[400px] lg:border-e lg:border-b-0">
             <div className="flex-1 overflow-y-auto min-h-0">
               <div className="px-4 pt-4 pb-2">
                 <div className="flex items-center justify-between mb-2.5">
@@ -1094,7 +1094,7 @@ export default function ComplianceUI({
                       <button
                         type="button"
                         onClick={() => toggleFramework(fw.name)}
-                        className="w-full flex items-center gap-2 px-3 py-2.5 text-left bg-muted hover:bg-accent transition-colors rounded-lg border border-border"
+                        className="w-full flex items-center gap-2 px-3 py-2.5 text-start bg-muted hover:bg-accent transition-colors rounded-lg border border-border"
                       >
                         {isExpanded ? (
                           <ChevronDown className="w-4 h-4 text-muted-foreground shrink-0" />
@@ -1130,7 +1130,7 @@ export default function ComplianceUI({
                       </button>
 
                       {isExpanded && (
-                        <div className="ml-3 mt-1 space-y-0.5 border-l-2 border-border pl-3">
+                        <div className="ms-3 mt-1 space-y-0.5 border-s-2 border-border ps-3">
                           {fw.categories.map((category) => {
                             const isCatExpanded = expandedCategories.has(category.name);
                             const selectedInCat = category.prompts.filter((p) => selectedPromptIds.has(p.id)).length;
@@ -1143,7 +1143,7 @@ export default function ComplianceUI({
                                 <button
                                   type="button"
                                   onClick={() => toggleCategory(category.name)}
-                                  className="w-full flex items-center gap-1.5 px-2.5 py-2 text-left hover:bg-accent transition-colors"
+                                  className="w-full flex items-center gap-1.5 px-2.5 py-2 text-start hover:bg-accent transition-colors"
                                 >
                                   {isCatExpanded ? (
                                     <ChevronDown className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
@@ -1239,7 +1239,7 @@ export default function ComplianceUI({
           </div>
 
           {/* Right panel */}
-          <div className="flex-1 flex flex-col bg-muted overflow-hidden min-w-0">
+          <div className="flex min-h-96 min-w-0 flex-1 flex-col overflow-hidden bg-muted lg:min-h-0">
             <div className="shrink-0 bg-card border-b border-border px-4">
               <div className="flex items-center gap-0">
                 <button

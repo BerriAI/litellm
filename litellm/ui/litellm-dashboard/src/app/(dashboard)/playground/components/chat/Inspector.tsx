@@ -35,9 +35,9 @@ export type CodeSdk = "openai" | "azure";
 function TraceRow({ title, description, children }: { title: string; description?: string; children?: ReactNode }) {
   return (
     <Item size="xs" className="flex-nowrap px-0 py-1.5">
-      <ItemContent className="flex-none gap-0">
-        <ItemTitle className="font-normal whitespace-nowrap text-muted-foreground">{title}</ItemTitle>
-        {description && <ItemDescription className="whitespace-nowrap">{description}</ItemDescription>}
+      <ItemContent className="min-w-0 flex-initial gap-0">
+        <ItemTitle className="font-normal wrap-anywhere text-muted-foreground">{title}</ItemTitle>
+        {description && <ItemDescription className="wrap-anywhere">{description}</ItemDescription>}
       </ItemContent>
       {children && <ItemActions className="min-w-0 flex-1 justify-end text-sm tabular-nums">{children}</ItemActions>}
     </Item>
@@ -53,11 +53,13 @@ function StatGrid({ stats }: { stats: readonly StatValue[] }) {
     <ItemGroup className="grid grid-cols-3 gap-x-4 gap-y-3 py-2 has-data-[size=sm]:gap-y-3">
       {shown.map((stat) => (
         <Item key={stat.label} size="sm" className="flex-col flex-nowrap items-start gap-0.5 p-0">
-          <ItemDescription className="inline-flex items-center gap-1 whitespace-nowrap [&_svg]:size-3.5">
+          <ItemDescription className="inline-flex items-center gap-1 [&_svg]:size-3.5 [&_svg]:shrink-0">
             {stat.icon}
             {stat.label}
           </ItemDescription>
-          <ItemTitle className="tabular-nums">{stat.value}</ItemTitle>
+          <ItemTitle className="tabular-nums">
+            <bdi>{stat.value}</bdi>
+          </ItemTitle>
         </Item>
       ))}
     </ItemGroup>
@@ -140,13 +142,17 @@ function Routing({ message }: { message: MessageType }) {
       )}
       {trace?.callId && (
         <TraceRow title={t("playground.chat.inspector.routing.callId")}>
-          <span className="min-w-0 truncate font-mono text-xs">{trace.callId}</span>
+          <bdi dir="ltr" className="min-w-0 truncate font-mono text-xs">
+            {trace.callId}
+          </bdi>
           <CopyIconButton value={trace.callId} label={t("playground.chat.inspector.routing.callIdCopy")} />
         </TraceRow>
       )}
       {trace?.responseId && (
         <TraceRow title={t("playground.chat.inspector.routing.responseId")}>
-          <span className="min-w-0 truncate font-mono text-xs">{trace.responseId}</span>
+          <bdi dir="ltr" className="min-w-0 truncate font-mono text-xs">
+            {trace.responseId}
+          </bdi>
           <CopyIconButton value={trace.responseId} label={t("playground.chat.inspector.routing.responseIdCopy")} />
         </TraceRow>
       )}

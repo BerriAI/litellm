@@ -1,3 +1,4 @@
+import { DirectionProvider } from "@base-ui/react/direction-provider";
 import type { ColumnDef, ExpandedState, OnChangeFn, PaginationState, VisibilityState } from "@tanstack/react-table";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -164,13 +165,13 @@ const numericColumns: ColumnDef<Person, unknown>[] = [
 const CHARLIE_ALICE_BOB: Person[] = [person("c", "Charlie"), person("a", "Alice"), person("b", "Bob")];
 
 describe("DataTable numeric columns", () => {
-  it("right-aligns the header and cells of a numeric column only", () => {
+  it("aligns the header and cells of a numeric column to the reading end", () => {
     render(<DataTable data={[person("a", "Alice")]} columns={numericColumns} sortingMode="client" />);
 
-    expect(screen.getByRole("columnheader", { name: "Spend" })).toHaveClass("text-right", "tabular-nums");
-    expect(screen.getByRole("cell", { name: "$1.50" })).toHaveClass("text-right", "tabular-nums");
-    expect(screen.getByRole("columnheader", { name: "Name" })).not.toHaveClass("text-right");
-    expect(screen.getByRole("cell", { name: "Alice" })).not.toHaveClass("text-right");
+    expect(screen.getByRole("columnheader", { name: "Spend" })).toHaveClass("text-end", "tabular-nums");
+    expect(screen.getByRole("cell", { name: "$1.50" })).toHaveClass("text-end", "tabular-nums");
+    expect(screen.getByRole("columnheader", { name: "Name" })).not.toHaveClass("text-end");
+    expect(screen.getByRole("cell", { name: "Alice" })).not.toHaveClass("text-end");
   });
 });
 
@@ -289,6 +290,22 @@ describe("DataTable error state", () => {
 });
 
 describe("DataTable layout", () => {
+  it("widens an RTL column when its resize handle is dragged left", () => {
+    const columns: ColumnDef<Person>[] = [{ accessorKey: "name", header: "Name", size: 160 }];
+    render(
+      <DirectionProvider direction="rtl">
+        <DataTable data={CHARLIE_ALICE_BOB} columns={columns} enableColumnResizing />
+      </DirectionProvider>,
+    );
+    const column = screen.getByRole("columnheader", { name: "Name" });
+
+    fireEvent.mouseDown(screen.getByTestId("column-resizer-name"), { clientX: 500 });
+    fireEvent.mouseMove(document, { clientX: 460 });
+    fireEvent.mouseUp(document, { clientX: 460 });
+
+    expect(column).toHaveStyle({ width: "200px" });
+  });
+
   it("stretches the table to fill the container when resizing is on, so hidden columns leave no right-side gap", () => {
     render(<DataTable data={CHARLIE_ALICE_BOB} columns={nameCellColumns} enableColumnResizing />);
 
@@ -787,7 +804,7 @@ describe("DataTable pinned columns", () => {
   it("applies sticky positioning to a pinned column only", () => {
     render(<DataTable data={CHARLIE_ALICE_BOB} columns={pinnedColumns} />);
 
-    expect(screen.getByRole("columnheader", { name: "Name" })).toHaveStyle({ position: "sticky", left: "0px" });
+    expect(screen.getByRole("columnheader", { name: "Name" })).toHaveStyle("position: sticky; inset-inline-start: 0px");
     expect(screen.getByRole("columnheader", { name: "Email" })).not.toHaveStyle({ position: "sticky" });
   });
 });

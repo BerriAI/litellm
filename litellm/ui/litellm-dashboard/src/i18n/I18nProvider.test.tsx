@@ -1,3 +1,4 @@
+import { useDirection } from "@base-ui/react/direction-provider";
 import { render, screen } from "@testing-library/react";
 import i18next, { type InitOptions } from "i18next";
 import { useState } from "react";
@@ -5,7 +6,7 @@ import { I18nextProvider, initReactI18next, useTranslation } from "react-i18next
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { LanguageGate } from "./I18nProvider";
-import { Locales, Messages } from "./languages";
+import { LOCALES, Locales, Messages } from "./languages";
 import en from "./locales/en.json";
 
 const JAPANESE_LOGOUT = "ログアウト";
@@ -28,11 +29,13 @@ const createI18n = () => {
 function AccountMenuLabels() {
   const { t, i18n } = useTranslation();
   const [labelReadOnce] = useState(() => i18n.t("shell.sidebarAccountMenu.logout"));
+  const direction = useDirection();
   return (
     <>
       <p data-testid="logout">{t("shell.sidebarAccountMenu.logout")}</p>
       <p data-testid="logout-read-once">{labelReadOnce}</p>
       <p data-testid="change-password">{t("shell.sidebarAccountMenu.changePassword")}</p>
+      <p data-testid="component-direction">{direction}</p>
     </>
   );
 }
@@ -50,6 +53,7 @@ const renderGate = (stored: string | null, locales: Locales) => {
 
 afterEach(() => {
   document.documentElement.lang = "en";
+  document.documentElement.dir = "ltr";
   vi.restoreAllMocks();
 });
 
@@ -61,6 +65,16 @@ describe("LanguageGate", () => {
     expect(screen.getByTestId("logout-read-once")).toHaveTextContent(JAPANESE_LOGOUT);
     expect(screen.getByTestId("change-password")).toHaveTextContent(en.shell.sidebarAccountMenu.changePassword);
     expect(document.documentElement.lang).toBe("ja");
+    expect(document.documentElement.dir).toBe("ltr");
+  });
+
+  it("loads Persian and sets right-to-left direction for the document and its controls", async () => {
+    renderGate("fa", LOCALES);
+
+    expect(await screen.findByTestId("logout")).toHaveTextContent("خروج");
+    expect(screen.getByTestId("component-direction")).toHaveTextContent("rtl");
+    expect(document.documentElement.lang).toBe("fa");
+    expect(document.documentElement.dir).toBe("rtl");
   });
 
   it.each([null, "en", "fr"])("shows English without loading anything when the stored value is %j", (stored) => {
@@ -74,9 +88,11 @@ describe("LanguageGate", () => {
 
   it("falls back to English when the translations fail to load", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    renderGate("ja", new Map([["ja", () => Promise.reject(new Error("offline"))]]));
+    renderGate("fa", new Map([["fa", () => Promise.reject(new Error("offline"))]]));
 
     expect(await screen.findByTestId("logout")).toHaveTextContent(en.shell.sidebarAccountMenu.logout);
     expect(document.documentElement.lang).toBe("en");
+    expect(document.documentElement.dir).toBe("ltr");
+    expect(screen.getByTestId("component-direction")).toHaveTextContent("ltr");
   });
 });

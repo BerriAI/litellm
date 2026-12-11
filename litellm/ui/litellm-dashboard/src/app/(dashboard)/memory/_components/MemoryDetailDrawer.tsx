@@ -35,7 +35,7 @@ export function MemoryDetailDrawer({ row, onClose }: MemoryDetailDrawerProps) {
         if (!open) onClose();
       }}
     >
-      <SheetContent className="overflow-y-auto data-[side=right]:w-full data-[side=right]:max-w-full data-[side=right]:sm:w-[720px] data-[side=right]:sm:max-w-full">
+      <SheetContent className="overflow-y-auto data-[axis=inline]:w-full data-[axis=inline]:max-w-full data-[axis=inline]:sm:w-[720px] data-[axis=inline]:sm:max-w-full">
         <SheetHeader className="border-b">
           <SheetTitle>
             {row ? <code className={CODE_CLASS}>{row.key}</code> : t("memory.detailDrawer.title")}
