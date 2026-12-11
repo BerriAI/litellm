@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use futures_util::future::{AbortHandle, Abortable};
 use litellm_host::call::HostedCompletion;
 use litellm_host::machine::{Machine, MachineStep};
@@ -39,6 +39,12 @@ impl<C> Piped<C> {
 }
 
 pub(crate) type PipeOutput<C> = Arc<parking_lot::Mutex<Piped<C>>>;
+
+/// A chunk behind its little-endian `u32` length, so the reader yields exactly the chunks written.
+fn framed(chunk: Bytes) -> impl Buf {
+    let length = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+    Bytes::copy_from_slice(&length.to_le_bytes()).chain(chunk)
+}
 
 impl<M: Machine + 'static> RustMachine<M>
 where
@@ -76,7 +82,10 @@ where
                     }
                 };
                 let written = match writer.as_mut() {
-                    Some(writer) => writer.write_all(&chunk_bytes(&chunk)).await.is_ok(),
+                    Some(writer) => writer
+                        .write_all_buf(&mut framed(chunk_bytes(&chunk)))
+                        .await
+                        .is_ok(),
                     None => false,
                 };
                 {

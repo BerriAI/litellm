@@ -55,37 +55,29 @@ def _headers(head: object) -> Mapping[str, object]:
     return cast("Mapping[str, object]", head)  # cast-ok: encode_stream_head always builds a str-keyed dict
 
 
-_PIPE_READ_SIZE: Final = 1 << 18
-_FRAME_ENDS: Final = (b"\n\n", b"\r\n\r\n", b"\r\r")
+_CHUNK_LENGTH_SIZE: Final = 4
 
 
-def _whole_frames_end(buffered: bytes) -> int:
-    return max((buffered.rfind(end) + len(end) for end in _FRAME_ENDS if end in buffered), default=0)
-
-
-class _FramePipe:
-    """The socket a native stream writes its remaining frames to, read as whole frames."""
+class _ChunkPipe:
+    """The socket a native stream writes its remaining chunks to, each behind its little-endian u32 length."""
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._reader: Final = reader
         self._writer: Final = writer
-        self._held = b""
 
     @classmethod
-    async def open(cls, pipe: socket.socket) -> _FramePipe:
+    async def open(cls, pipe: socket.socket) -> _ChunkPipe:
         reader, writer = await asyncio.open_connection(sock=pipe)
         return cls(reader, writer)
 
     async def read(self) -> bytes | None:
-        data: Final[bytes] = await self._reader.read(_PIPE_READ_SIZE)
-        if not data:
-            held: Final = self._held
-            self._held = b""
-            return held or None
-        buffered: Final = self._held + data
-        end: Final = _whole_frames_end(buffered)
-        self._held = buffered[end:]
-        return buffered[:end] if end else await self.read()
+        try:
+            header: Final = await self._reader.readexactly(_CHUNK_LENGTH_SIZE)
+        except asyncio.IncompleteReadError as ended:
+            if ended.partial:
+                raise
+            return None
+        return await self._reader.readexactly(int.from_bytes(header, "little"))
 
     def close(self) -> None:
         self._writer.close()
@@ -160,7 +152,7 @@ class AsyncStream(AsyncIterator[object]):
     def __init__(self, execution: Execution, head: object) -> None:
         self._execution: Final = execution
         self._done = False
-        self._pipe: _FramePipe | None = None
+        self._pipe: _ChunkPipe | None = None
         self._hidden_params: dict[str, object] = dict(_headers(head))  # mutable-ok: header writers mutate it
 
     def __aiter__(self) -> AsyncStream:
@@ -170,9 +162,9 @@ class AsyncStream(AsyncIterator[object]):
         if self._done:
             raise StopAsyncIteration
         if self._pipe is not None:
-            frames: Final = await self._read_pipe(self._pipe)
-            if frames is not None:
-                return frames
+            piped: Final = await self._read_pipe(self._pipe)
+            if piped is not None:
+                return piped
         try:
             step: Final = await _settle(self._execution, self._execution.send(None))
         except BaseException:
@@ -182,7 +174,7 @@ class AsyncStream(AsyncIterator[object]):
             case StreamChunk(chunk):
                 return chunk
             case StreamPipe(pipe):
-                self._pipe = await _FramePipe.open(pipe)
+                self._pipe = await _ChunkPipe.open(pipe)
                 return await self.__anext__()
             case Complete():
                 self._finish()
@@ -191,9 +183,9 @@ class AsyncStream(AsyncIterator[object]):
                 self._finish()
                 raise RuntimeError(_REOPENED)
 
-    async def _read_pipe(self, pipe: _FramePipe) -> bytes | None:
+    async def _read_pipe(self, pipe: _ChunkPipe) -> bytes | None:
         try:
-            frames: Final = await pipe.read()
+            chunk: Final = await pipe.read()
         except BaseException as error:
             self._close_pipe()
             try:
@@ -201,9 +193,9 @@ class AsyncStream(AsyncIterator[object]):
             finally:
                 self._finish()
             raise
-        if frames is None:
+        if chunk is None:
             self._close_pipe()
-        return frames
+        return chunk
 
     def _close_pipe(self) -> None:
         if self._pipe is not None:
