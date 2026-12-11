@@ -680,6 +680,7 @@ impl<H: RouterHost> Call<'_, H> {
                 healthy,
                 plugin_models.as_deref(),
                 &snapshot.registry,
+                resolution.kind,
             )?;
         }
 
