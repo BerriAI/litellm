@@ -41,6 +41,7 @@ from litellm.responses.mcp import litellm_proxy_mcp_handler as mcp_handler_modul
 from litellm.responses.mcp.litellm_proxy_mcp_handler import (
     LiteLLM_Proxy_MCP_Handler,
 )
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.guardrails import GuardrailEventHooks
 from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -673,6 +674,7 @@ async def test_the_mcp_tool_listings_spend_log_leaves_the_requests_budget_reserv
         mcp_tools_with_litellm_proxy=[{"type": "mcp", "server_url": "litellm_proxy"}],
     )
 
+    await drain_logging_tasks()
     assert _logged_attribution_and_reservation(recorder) == [("u", None)]
     assert caller.budget_reservation == {"reserved_cost": 0.5, "finalized": False}
 
@@ -1693,6 +1695,7 @@ async def test_responses_discovery_logs_sanitized_caller_headers(monkeypatch: py
         secret_fields={"raw_headers": headers},
     )
     assert result is response
+    await drain_logging_tasks()
     logger.async_success_handler.assert_awaited_once()
     logged: Final = setup.call_args.kwargs["metadata"]["headers"]
     assert logged == {"x-app-id": "app-a", "x-nuid": "user-a", "x-user-id": "identity-a"}
