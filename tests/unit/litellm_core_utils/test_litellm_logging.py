@@ -5009,7 +5009,7 @@ async def test_shadow_snapshot_stays_private_and_is_invalidated_before_logging_g
 
 
 async def _log_through_a_logging_only_guardrail_with_message_logging_off(
-    monkeypatch: pytest.MonkeyPatch, overrides_logging_hook: bool
+    monkeypatch: pytest.MonkeyPatch, overrides_logging_hook: bool, stream: bool = False
 ) -> tuple[list[tuple[str, str]], Mapping[str, object]]:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.types.guardrails import GuardrailEventHooks
@@ -5054,7 +5054,7 @@ async def _log_through_a_logging_only_guardrail_with_message_logging_off(
     logging_obj: Final = LitellmLogging(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": "raw prompt"}],
-        stream=False,
+        stream=stream,
         call_type="acompletion",
         start_time=datetime.datetime.now(),
         litellm_call_id="logging-only-redacted",
@@ -5075,10 +5075,11 @@ async def _log_through_a_logging_only_guardrail_with_message_logging_off(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 async def test_a_logging_only_guardrail_scans_the_raw_call_and_logs_only_its_redacted_verdict(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, stream: bool
 ) -> None:
-    seen, logged = await _log_through_a_logging_only_guardrail_with_message_logging_off(monkeypatch, False)
+    seen, logged = await _log_through_a_logging_only_guardrail_with_message_logging_off(monkeypatch, False, stream)
 
     assert seen == [("request", "raw prompt"), ("response", "raw reply")]
     verdicts: Final = logged["standard_logging_object"]["guardrail_information"]
