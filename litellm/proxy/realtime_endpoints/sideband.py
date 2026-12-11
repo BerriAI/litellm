@@ -6,6 +6,7 @@ WebSocket session route, with a client that never speaks.
 """
 
 import asyncio
+import logging
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, TypeAlias
@@ -255,8 +256,9 @@ async def _rejoined(
     )
 
 
-def _warn_gave_up(call_id: str, path: str, why: str) -> None:
-    verbose_proxy_logger.warning(
+def _log_gave_up(call_id: str, path: str, why: str, level: int = logging.WARNING) -> None:
+    verbose_proxy_logger.log(
+        level,
         "The proxy's sideband stopped rejoining %s on %s, so the call is not metered if it is still running: %s",
         call_id,
         path,
@@ -277,7 +279,8 @@ async def _stay_joined(
 
     The call runs between the caller and the provider, so a dropped sideband does not end it, and the proxy
     never ends it either. A provider that answers a rejoin with 404 no longer has the call, which is how calls end,
-    so only that refusal stops the rejoins without a warning.
+    so that refusal stops the rejoins quietly. A stop the proxy makes without asking the provider, at its own limits
+    or after its last rejoin, is logged at info, since a call that just ended looks the same.
 
     A session is told the seconds the sessions before it billed, since a provider that bills by the second
     reports a running total for the whole call.
@@ -286,16 +289,16 @@ async def _stay_joined(
     if joined.client.session_ended:
         return
     if rejoins_left <= 0:
-        _warn_gave_up(call_id, path, f"it dropped again after {_SIDEBAND_MAX_REJOINS} rejoins")
+        _log_gave_up(call_id, path, f"it dropped again after {_SIDEBAND_MAX_REJOINS} rejoins", logging.INFO)
         return
     now_metered_seconds: Final = metered_seconds + joined.client.billed_seconds
     match await _rejoined(path, start, now_metered_seconds, rejoin_delays):
         case _JoinedSession() as rejoined:
             await _stay_joined(path, call_id, start, rejoined, now_metered_seconds, rejoins_left - 1, rejoin_delays)
         case _GaveUp(last_refusal=last_refusal):
-            _warn_gave_up(call_id, path, last_refusal)
+            _log_gave_up(call_id, path, last_refusal)
         case _TurnedAway(last_refusal=last_refusal):
-            verbose_proxy_logger.warning(
+            verbose_proxy_logger.info(
                 "The proxy's own limits turned away the sideband's rejoins of %s on %s, "
                 "so the call has either ended or is running unmetered: %s",
                 call_id,
@@ -303,7 +306,7 @@ async def _stay_joined(
                 last_refusal,
             )
         case _CallGone(refusal=refusal) if refused_handshake_status(refusal) != _CALL_ENDED_STATUS:
-            _warn_gave_up(call_id, path, refusal)
+            _log_gave_up(call_id, path, refusal)
         case _CallGone():
             return
 

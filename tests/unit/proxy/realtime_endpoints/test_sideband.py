@@ -272,22 +272,34 @@ _STOPPED_REJOINING: Final = (
 )
 
 
+def _sideband_logs(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    return [(record.levelno, record.getMessage()) for record in caplog.records if record.module == "sideband"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("sessions", "warning"),
+    ("sessions", "logged"),
     [
         (
             (_DROPPED, _NOT_ADMITTED, _NOT_ADMITTED, _UNREACHABLE, _UNREACHABLE, _UNREACHABLE),
-            _STOPPED_REJOINING + "Cannot connect to host",
+            [(logging.WARNING, _STOPPED_REJOINING + "Cannot connect to host")],
         ),
         (
             (_DROPPED, _UNREACHABLE, _NOT_ADMITTED, _NOT_ADMITTED, _NOT_ADMITTED),
-            "The proxy's own limits turned away the sideband's rejoins of rtc_abc123 on /v1/realtime, "
-            "so the call has either ended or is running unmetered: Rate limit exceeded",
+            [
+                (
+                    logging.INFO,
+                    "The proxy's own limits turned away the sideband's rejoins of rtc_abc123 on /v1/realtime, "
+                    "so the call has either ended or is running unmetered: Rate limit exceeded",
+                )
+            ],
         ),
-        ((_DROPPED, _UNREACHABLE, _UNAUTHORIZED), _STOPPED_REJOINING + "Upstream realtime handshake rejected with HTTP 401"),
-        ((_DROPPED, _UNREACHABLE, _REFUSED), None),
-        ((_DROPPED, _DROPPED, _CLOSED_BY_PROVIDER), None),
+        (
+            (_DROPPED, _UNREACHABLE, _UNAUTHORIZED),
+            [(logging.WARNING, _STOPPED_REJOINING + "Upstream realtime handshake rejected with HTTP 401")],
+        ),
+        ((_DROPPED, _UNREACHABLE, _REFUSED), []),
+        ((_DROPPED, _DROPPED, _CLOSED_BY_PROVIDER), []),
     ],
     ids=[
         "no-rejoin-joined-by-the-last-delay",
@@ -299,7 +311,7 @@ _STOPPED_REJOINING: Final = (
 )
 async def test_a_sideband_that_stops_rejoining_a_call_that_may_still_run_logs_the_call_and_why(
     sessions: tuple[tuple[str, ...], ...],
-    warning: str | None,
+    logged: list[tuple[int, str]],
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -310,18 +322,16 @@ async def test_a_sideband_that_stops_rejoining_a_call_that_may_still_run_logs_th
         for frame in next(remaining):
             await client.send_text(frame)
 
-    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+    with caplog.at_level(logging.INFO, logger=verbose_proxy_logger.name):
         assert await join_sideband("/v1/realtime", "rtc_abc123", _session, rejoin_delays=(0, 0, 0, 0, 0)) is True
         await _background_work_done()
 
     assert next(remaining, None) is None
-    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == (
-        [] if warning is None else [warning]
-    )
+    assert _sideband_logs(caplog) == logged
 
 
 @pytest.mark.asyncio
-async def test_a_sideband_that_keeps_dropping_stops_rejoining_and_logs_how_often_it_rejoined(
+async def test_a_sideband_that_keeps_dropping_stops_rejoining_and_notes_how_often_it_rejoined_below_warning(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
@@ -331,11 +341,14 @@ async def test_a_sideband_that_keeps_dropping_stops_rejoining_and_logs_how_often
         opened.append(client.url.path)
         await client.send_text(_DROPPED[0])
 
-    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+    with caplog.at_level(logging.INFO, logger=verbose_proxy_logger.name):
         assert await join_sideband("/v1/live/sessions", "sess_test", _session, rejoin_delays=(0,)) is True
         await _background_work_done()
 
-    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == [
-        "The proxy's sideband stopped rejoining sess_test on /v1/live/sessions, "
-        f"so the call is not metered if it is still running: it dropped again after {len(opened) - 1} rejoins"
+    assert _sideband_logs(caplog) == [
+        (
+            logging.INFO,
+            "The proxy's sideband stopped rejoining sess_test on /v1/live/sessions, "
+            f"so the call is not metered if it is still running: it dropped again after {len(opened) - 1} rejoins",
+        )
     ]
