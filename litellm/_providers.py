@@ -13,14 +13,16 @@ from litellm._lazy_imports import BoundAttributes
 from litellm._provider_install import ProviderNotInstalledError, import_provider_module, provider_of
 
 if TYPE_CHECKING:
+    from litellm.litellm_core_utils.claude_targets import is_claude_tool_target
     from litellm.llms.anthropic.chat import AnthropicChatCompletion
     from litellm.llms.anthropic.common_utils import (
         AnthropicModelInfo,
         anthropic_server_tool_call_params,
         anthropic_server_tool_calls,
-        is_claude_tool_target,
+        is_claude_code_one_shot_subagent_request,
         merge_anthropic_beta_headers,
         supports_anthropic_cache_control,
+        tool_call_is_rebuilt_as_server_tool_use,
         validated_object_mapping,
     )
     from litellm.llms.anthropic.messages.native.utils import anthropic_stop_reason, openai_chat_refusal_text
@@ -387,7 +389,11 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         ),
         "infer_openai_data_residency": ("litellm.llms.openai.data_residency", "infer_openai_data_residency"),
         "is_bedrock_service_tier_rejection": ("litellm.llms.bedrock.common_utils", "is_bedrock_service_tier_rejection"),
-        "is_claude_tool_target": ("litellm.llms.anthropic.common_utils", "is_claude_tool_target"),
+        "is_claude_code_one_shot_subagent_request": (
+            "litellm.llms.anthropic.common_utils",
+            "is_claude_code_one_shot_subagent_request",
+        ),
+        "is_claude_tool_target": ("litellm.litellm_core_utils.claude_targets", "is_claude_tool_target"),
         "is_foundry_project_agent": ("litellm.llms.azure_ai.common_utils", "is_foundry_project_agent"),
         "is_native_vertex_batch_output_row": (
             "litellm.llms.vertex_ai.batches.transformation",
@@ -431,6 +437,10 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         "run_aws_signing": ("litellm.llms.bedrock.base_aws_llm", "run_aws_signing"),
         "run_off_loop_if_aws": ("litellm.llms.bedrock.base_aws_llm", "run_off_loop_if_aws"),
         "supports_anthropic_cache_control": ("litellm.llms.anthropic.common_utils", "supports_anthropic_cache_control"),
+        "tool_call_is_rebuilt_as_server_tool_use": (
+            "litellm.llms.anthropic.common_utils",
+            "tool_call_is_rebuilt_as_server_tool_use",
+        ),
         "titan_embedding_usage_from_batch_output": (
             "litellm.llms.bedrock.batches.transformation",
             "titan_embedding_usage_from_batch_output",
@@ -648,6 +658,7 @@ __all__ = [
     "import_provider_module",
     "infer_openai_data_residency",
     "is_bedrock_service_tier_rejection",
+    "is_claude_code_one_shot_subagent_request",
     "is_claude_tool_target",
     "is_foundry_project_agent",
     "is_native_vertex_batch_output_row",
@@ -678,6 +689,7 @@ __all__ = [
     "run_off_loop_if_aws",
     "supports_anthropic_cache_control",
     "titan_embedding_usage_from_batch_output",
+    "tool_call_is_rebuilt_as_server_tool_use",
     "uses_azure_entra_id_auth",
     "validated_object_mapping",
     "vertex_ai_non_gemini",

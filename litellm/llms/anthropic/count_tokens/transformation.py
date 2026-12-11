@@ -24,6 +24,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 from litellm._internal_context import unsent_transform
 from litellm.constants import ANTHROPIC_TOKEN_COUNTING_BETA_VERSION, DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.claude_targets import is_claude_model_target
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_blocks,
@@ -36,7 +37,6 @@ from litellm.llms.anthropic.common_utils import (
     carries_signed_compaction_block,
     context_management_betas,
     context_management_with_edits,
-    is_claude_model_target,
     json_message_without_provider_specific_fields,
     merge_anthropic_beta_headers,
     strip_unsigned_thinking_from_anthropic_messages,
