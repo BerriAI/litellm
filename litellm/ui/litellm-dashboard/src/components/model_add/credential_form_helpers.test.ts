@@ -209,14 +209,21 @@ describe("credentialProviderOptions", () => {
   it("drops providers whose metadata lists no credential fields", () => {
     const providerMetadata = [metadata("OpenAI", 2), metadata("ChatGPT Subscription", 0), metadata("Ollama", 1)];
 
-    expect(credentialProviderOptions(options, providerMetadata).map(({ value }) => value)).toEqual([
+    expect(credentialProviderOptions(options, providerMetadata, null).map(({ value }) => value)).toEqual([
       "OpenAI",
       "Ollama",
     ]);
   });
 
   it("keeps providers that metadata does not mention and every provider before metadata loads", () => {
-    expect(credentialProviderOptions(options, [metadata("OpenAI", 1)])).toEqual(options);
-    expect(credentialProviderOptions(options, undefined)).toEqual(options);
+    expect(credentialProviderOptions(options, [metadata("OpenAI", 1)], null)).toEqual(options);
+    expect(credentialProviderOptions(options, undefined, null)).toEqual(options);
+  });
+
+  it("keeps the stored credential's provider even when it has no credential fields", () => {
+    const providerMetadata = [metadata("OpenAI", 1), metadata("ChatGPT Subscription", 0)];
+
+    expect(credentialProviderOptions(options, providerMetadata, "chatgpt")).toEqual(options);
+    expect(credentialProviderOptions(options, providerMetadata, "ChatGPT Subscription")).toEqual(options);
   });
 });

@@ -227,7 +227,8 @@ describe("CredentialModal provider list", () => {
     expect(offered.map((option) => option.textContent)).toContain(Providers.BIGMODEL);
   });
 
-  it("keeps showing the provider of a stored credential that has no credential fields", async () => {
+  it("keeps offering a stored credential's provider after switching away from it", async () => {
+    const user = userEvent.setup();
     renderModal({
       mode: "edit",
       existingCredential: {
@@ -236,8 +237,12 @@ describe("CredentialModal provider list", () => {
         credential_info: { custom_llm_provider: "CHATGPT" },
       },
     });
+    await chooseProvider(user, Providers.OpenAI);
+    await screen.findByLabelText("OpenAI API Key");
 
-    expect(await screen.findByRole("combobox", { name: /Provider/ })).toHaveValue(Providers.CHATGPT);
+    await chooseProvider(user, Providers.CHATGPT);
+
+    expect(screen.getByRole("combobox", { name: /Provider/ })).toHaveValue(Providers.CHATGPT);
   });
 });
 

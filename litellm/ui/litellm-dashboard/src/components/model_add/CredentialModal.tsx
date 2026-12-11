@@ -135,8 +135,8 @@ function CredentialModalForm({
   const registry = useMountRegistry();
   const { data: providerMetadata } = useProviderFields();
   const providerOptions = useMemo(
-    () => credentialProviderOptions(allProviderOptions, providerMetadata),
-    [providerMetadata],
+    () => credentialProviderOptions(allProviderOptions, providerMetadata, storedProvider),
+    [providerMetadata, storedProvider],
   );
 
   const formAdapterFor = (provider: string | null) => ({

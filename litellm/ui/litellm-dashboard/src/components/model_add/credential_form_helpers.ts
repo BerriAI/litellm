@@ -98,11 +98,14 @@ export function resetCredentialFormOnProviderChange(
 export const credentialProviderOptions = (
   options: readonly SearchSelectOption[],
   providerMetadata: readonly ProviderCreateInfo[] | undefined,
+  storedProvider: string | null,
 ): SearchSelectOption[] => {
   const withoutCredentialFields = new Set(
     (providerMetadata ?? [])
       .filter((provider) => provider.credential_fields.length === 0)
       .map((provider) => provider.provider_display_name),
   );
-  return options.filter((option) => !withoutCredentialFields.has(option.label));
+  const isStoredProvider = (option: SearchSelectOption) =>
+    option.value.toLowerCase() === storedProvider?.toLowerCase() || option.label === storedProvider;
+  return options.filter((option) => !withoutCredentialFields.has(option.label) || isStoredProvider(option));
 };
