@@ -103,6 +103,7 @@ from litellm.proxy.auth.budget_throttle import (
     should_throttle_budget_exceeded,
 )
 from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
+from litellm.proxy.auth.key_disallowed_models import ensure_key_may_call_model
 from litellm.proxy.auth.model_access_denied import (
     customer_model_access_denied_client_message,
     model_access_denied_client_message,
@@ -1274,7 +1275,9 @@ def check_opaque_inference_controls(value: object, *, depth: int = 0) -> None:
     for name, control in fields.items():
         if control in (None, {}, [], ()):
             continue
-        if name in {"models", "team_models", "allowed_models"} and "*" not in (_opaque_control_items(control)):
+        if name == "disallowed_models" or (
+            name in {"models", "team_models", "allowed_models"} and "*" not in (_opaque_control_items(control))
+        ):
             raise HTTPException(status_code=403, detail="Opaque inference cannot enforce model restrictions")
         if name.endswith(("tpm_limit", "tpd_limit", "max_budget", "model_rpm_limit")) or name in {
             "tpm_limit_per_model",
@@ -5158,7 +5161,7 @@ def check_model_access_helper(
 _check_model_access_helper: Final = check_model_access_helper
 
 
-def _owning_team_names_for_team_deployment(
+def owning_team_names_for_team_deployment(
     model: str,
     llm_router: RegistryReader | None,
     team_id: str | None,
@@ -5248,7 +5251,7 @@ def _can_object_call_model(
     owning_team_names: Final = (
         ()
         if key_alias_applied
-        else _owning_team_names_for_team_deployment(
+        else owning_team_names_for_team_deployment(
             model=model, llm_router=llm_router, team_id=team_id, team_model_aliases=team_model_aliases
         )
     )
@@ -5732,6 +5735,7 @@ async def can_key_call_model(
     Raises:
         - Exception: If token not allowed to call model
     """
+    ensure_key_may_call_model(model, valid_token, llm_router)
     if _is_dashboard_session(valid_token) and personal_key_team_model_access_applies(valid_token):
         from litellm.proxy.proxy_server import (
             prisma_client as dashboard_prisma_client,
@@ -5841,7 +5845,9 @@ async def _can_key_call_resolved_model(
     skip_key_model_check: Final = (
         isinstance(valid_token.models, list) and SpecialModelNames.all_team_models.value in valid_token.models
     )
-    if not skip_key_model_check:
+    if skip_key_model_check:
+        ensure_key_may_call_model(model, valid_token, llm_router)
+    else:
         await can_key_call_model(
             model=model,
             llm_model_list=llm_model_list,

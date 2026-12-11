@@ -129,6 +129,7 @@ const OPENAPI_SCHEMA = {
             title: "Model Max Budget",
           },
           max_budget: { type: "number", title: "Max Budget" },
+          disallowed_models: { type: "array", items: { type: "string" }, title: "Disallowed Models" },
         },
       },
     },
@@ -258,6 +259,12 @@ const createdPayload = async () => {
   return vi.mocked(keyCreateCall).mock.calls[0][2] as Record<string, unknown>;
 };
 
+const listModelsOrAccessGroups =
+  (models: string[], accessGroups: string[]) =>
+  async (...args: Parameters<typeof modelAvailableCall>) => ({
+    data: (args[6] === true ? accessGroups : models).map((id) => ({ id })),
+  });
+
 describe("CreateKey", () => {
   beforeEach(() => {
     testQueryClient.clear();
@@ -280,7 +287,7 @@ describe("CreateKey", () => {
     vi.mocked(toast.fromError).mockClear();
     vi.mocked(modelAvailableCall)
       .mockClear()
-      .mockResolvedValue({ data: [{ id: "gpt-4" }] });
+      .mockImplementation(listModelsOrAccessGroups(["gpt-4"], []));
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
@@ -1371,6 +1378,101 @@ describe("CreateKey", () => {
 
       expect(await screen.findByRole("option", { name: "All Team Models" })).toBeInTheDocument();
       expect(screen.queryByRole("option", { name: "All Proxy Models" })).not.toBeInTheDocument();
+    });
+  });
+
+  describe("disallowed models", () => {
+    it("sends the model picked as disallowed on the create request", async () => {
+      await openModal();
+      await nameTheKey();
+
+      await userEvent.click(await screen.findByLabelText("Disallowed Models"));
+      await userEvent.click(await screen.findByRole("option", { name: "gpt-4" }));
+      await userEvent.keyboard("{Escape}");
+      await submit();
+
+      expect((await createdPayload()).disallowed_models).toEqual(["gpt-4"]);
+    });
+
+    it("offers the models a key would get but none of the model access group names", async () => {
+      vi.mocked(modelAvailableCall).mockImplementation(
+        listModelsOrAccessGroups(["gpt-4", "beta-models"], ["beta-models"]),
+      );
+      await openModal();
+
+      await userEvent.click(await screen.findByLabelText("Disallowed Models"));
+
+      expect(await screen.findByRole("option", { name: "gpt-4" })).toBeInTheDocument();
+      expect(screen.queryByRole("option", { name: "beta-models" })).not.toBeInTheDocument();
+    });
+
+    it("leaves model access group names out of a project's disallowed model options", async () => {
+      state.projects = [
+        {
+          project_id: "project-remote",
+          project_alias: "Remote Project",
+          team_id: "team-remote",
+          models: ["gpt-4", "beta-models"],
+        },
+      ];
+      vi.mocked(modelAvailableCall).mockImplementation(async (...args: Parameters<typeof modelAvailableCall>) =>
+        listModelsOrAccessGroups(["gpt-4"], args[4] === "team-remote" ? ["beta-models"] : [])(...args),
+      );
+      await openModal({ teams: [] });
+      await userEvent.click(await screen.findByLabelText("Project"));
+      await userEvent.click(await screen.findByRole("option", { name: /Remote Project/ }));
+
+      await userEvent.click(await screen.findByLabelText("Disallowed Models"));
+
+      expect(await screen.findByRole("option", { name: "gpt-4" })).toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByRole("option", { name: "beta-models" })).not.toBeInTheDocument());
+    });
+
+    it("keeps a project's access group names when an earlier lookup answers late", async () => {
+      state.projects = [
+        {
+          project_id: "project-remote",
+          project_alias: "Remote Project",
+          team_id: "team-remote",
+          models: ["gpt-4", "beta-models"],
+        },
+      ];
+      type Listing = Awaited<ReturnType<ReturnType<typeof listModelsOrAccessGroups>>>;
+      const earlier: { answer: (listing: Listing) => void } = { answer: () => undefined };
+      const earlierLookup = new Promise<Listing>((resolve) => {
+        earlier.answer = resolve;
+      });
+      vi.mocked(modelAvailableCall).mockImplementation(async (...args: Parameters<typeof modelAvailableCall>) =>
+        args[6] === true && args[4] !== "team-remote"
+          ? earlierLookup
+          : listModelsOrAccessGroups(["gpt-4"], ["beta-models"])(...args),
+      );
+      await openModal({ teams: [] });
+      await userEvent.click(await screen.findByLabelText("Project"));
+      await userEvent.click(await screen.findByRole("option", { name: /Remote Project/ }));
+      await userEvent.click(await screen.findByLabelText("Disallowed Models"));
+      expect(await screen.findByRole("option", { name: "gpt-4" })).toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByRole("option", { name: "beta-models" })).not.toBeInTheDocument());
+
+      await act(async () => {
+        earlier.answer({ data: [] });
+        await earlierLookup;
+      });
+
+      expect(screen.getByRole("option", { name: "gpt-4" })).toBeInTheDocument();
+      expect(screen.queryByRole("option", { name: "beta-models" })).not.toBeInTheDocument();
+    });
+
+    it("keeps the schema-driven Advanced Settings from rendering a second disallowed models control", async () => {
+      await openModal();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      await screen.findByLabelText("Soft Budget");
+
+      const disallowedLabels = screen.getAllByText(
+        (_, element) => element?.tagName === "LABEL" && element.textContent?.trim() === "Disallowed Models",
+      );
+      expect(disallowedLabels).toHaveLength(1);
     });
   });
 

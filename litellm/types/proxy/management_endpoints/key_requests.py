@@ -1,5 +1,5 @@
 import enum
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
 from ipaddress import ip_network
 from types import MappingProxyType
@@ -24,6 +24,7 @@ def _fallback_targets(rules: ContentPolicyFallbackRules) -> Iterator[object]:
             yield from targets
 
 
+MAX_KEY_DISALLOWED_MODELS: Final = 500
 _ALLOWED_IPS: Final[TypeAdapter[list[str] | None]] = TypeAdapter(list[str] | None)  # mutable-ok: validates JSON arrays
 
 
@@ -63,6 +64,7 @@ class KeyRequestBase(GenerateRequestBase):
 
     allowed_passthrough_routes: list[object] | None = None
     denied_passthrough_routes: list[str] | None = None
+    disallowed_models: Sequence[str] | None = Field(default=None, max_length=MAX_KEY_DISALLOWED_MODELS)
     allowed_vector_store_indexes: list[AllowedVectorStoreIndexItem] | None = None
     rpm_limit_type: Literal["guaranteed_throughput", "best_effort_throughput", "dynamic"] | None = (
         None  # raise an error if 'guaranteed_throughput' is set and we're overallocating rpm

@@ -109,6 +109,22 @@ const PREMIUM_METADATA_FIELDS = ["policies", "guardrails", "prompts", "tags", "a
 const isEmptyValue = (v: unknown): boolean =>
   v == null || (Array.isArray(v) && v.length === 0) || (typeof v === "string" && v.trim() === "");
 
+const DisallowedModels = ({ models, label }: { models: readonly string[] | undefined; label: string }) => {
+  if (!models || models.length === 0) return null;
+  return (
+    <div>
+      <p className="text-sm font-medium">{label}</p>
+      <div className="mt-2 flex flex-wrap gap-2">
+        {models.map((model) => (
+          <Badge key={model} variant="destructive" className="min-w-0 break-words">
+            {model}
+          </Badge>
+        ))}
+      </div>
+    </div>
+  );
+};
+
 export default function KeyInfoView({
   onClose,
   keyData,
@@ -1153,6 +1169,11 @@ export default function KeyInfoView({
                         )}
                       </div>
                     </div>
+
+                    <DisallowedModels
+                      models={currentKeyData.disallowed_models}
+                      label={t("keyDetail.keyInfoView.settings.disallowedModels")}
+                    />
 
                     <div>
                       <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.rateLimits")}</p>

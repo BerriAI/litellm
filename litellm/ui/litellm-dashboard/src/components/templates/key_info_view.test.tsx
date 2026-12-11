@@ -556,6 +556,25 @@ describe("KeyInfoView", () => {
     expect(await within(await screen.findByTestId("key-other-settings")).findByText("test-tag")).toBeInTheDocument();
   });
 
+  it("should list the key's disallowed models on the overview", async () => {
+    vi.mocked(useAuthorized).mockReturnValue(baseUseAuthorizedMock);
+
+    renderWithProviders(
+      <KeyInfoView
+        keyData={{ ...MOCK_KEY_DATA, disallowed_models: ["blocked-model-x"] }}
+        onClose={() => {}}
+        keyId={"test-key-id"}
+        onKeyDataUpdate={() => {}}
+        teams={[]}
+      />,
+    );
+
+    const access = within(await screen.findByTestId("key-access-card"));
+    expect(access.getByText("blocked-model-x")).toBeInTheDocument();
+    expect(access.getByText("Disallowed Models")).toBeInTheDocument();
+    expect(screen.getAllByText("blocked-model-x")).toHaveLength(2);
+  });
+
   it("should not render tags in metadata textarea", async () => {
     vi.mocked(useAuthorized).mockReturnValue(baseUseAuthorizedMock);
 

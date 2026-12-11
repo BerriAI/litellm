@@ -78,6 +78,7 @@ import {
 import { TagRateLimitEditor, TagRateLimitEntry } from "../key_team_helpers/TagRateLimitEditor";
 import {
   excludeProxyWideSentinel,
+  fetchModelAccessGroupNames,
   getModelDisplayName,
   hasAllModelsSentinel,
 } from "../key_team_helpers/fetch_available_models_team_key";
@@ -121,6 +122,7 @@ const GENERATE_KEY_EXCLUDED_FIELDS = [
   "team_id",
   "organization_id",
   "models",
+  "disallowed_models",
   "duration",
   "metadata",
   "tags",
@@ -337,6 +339,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   const [apiKey, setApiKey] = useState(null);
   const [userModels, setUserModels] = useState<string[]>([]);
   const [modelsToPick, setModelsToPick] = useState<string[]>([]);
+  const [modelAccessGroupNames, setModelAccessGroupNames] = useState<string[]>([]);
   const [hasPrefilled, setHasPrefilled] = useState(false);
   const [pendingPrefillModels, setPendingPrefillModels] = useState<string[] | null>(null);
   const [guardrailsList, setGuardrailsList] = useState<string[]>([]);
@@ -629,14 +632,25 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   // Note: Model prefill from URL params is handled by the useEffect below, which
   // watches for pendingPrefillModels + modelsToPick to both be populated.
   useEffect(() => {
+    let current = true;
+    const keepAccessGroupNames = (names: string[]) => {
+      if (current) setModelAccessGroupNames(names);
+    };
+    const supersede = () => {
+      current = false;
+    };
     if (selectedProjectId) {
       // When a project is selected, use the project's models
       const project = projects?.find((p) => p.project_id === selectedProjectId);
       const projectModels = project?.models ?? [];
       // eslint-disable-next-line react-hooks/set-state-in-effect -- Sync project model options when the project query resolves.
       setModelsToPick(projectModels);
+      if (userID && userRole && accessToken) {
+        fetchModelAccessGroupNames(userID, userRole, accessToken, project?.team_id ?? null).then(keepAccessGroupNames);
+      }
       form.setValue("models", []);
-      return;
+      form.setValue("disallowed_models", []);
+      return supersede;
     }
     if (userID && userRole && accessToken) {
       fetchTeamModels(userID, userRole, accessToken, selectedCreateKeyTeam?.team_id ?? null).then((models) => {
@@ -645,14 +659,19 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
         );
         setModelsToPick(allModels);
       });
+      fetchModelAccessGroupNames(userID, userRole, accessToken, selectedCreateKeyTeam?.team_id ?? null).then(
+        keepAccessGroupNames,
+      );
     }
     // Only clear models if we don't have pending prefill models
     if (!pendingPrefillModels) {
       form.setValue("models", []);
     }
+    form.setValue("disallowed_models", []);
     // Clear MCP server selection when team changes (available servers may differ)
     form.setValue("allowed_mcp_servers_and_groups", { servers: [], accessGroups: [] });
     form.setValue("mcp_tool_permissions", {});
+    return supersede;
   }, [selectedCreateKeyTeam, selectedProjectId, accessToken, userID, userRole, form]);
 
   // Apply deferred model prefill once the available model list arrives.
@@ -802,12 +821,17 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     })),
   ];
 
+  const disallowedModelOptions: MultiSelectOption[] = modelsToPick
+    .filter((model) => !modelAccessGroupNames.includes(model))
+    .map((model) => ({ value: model, label: getModelDisplayName(model) }));
+
   const changeKeyType = (write: FieldWrite) => (value: string) => {
     write(value);
     setKeyType(value);
     // Clear models field and disable if management or read_only
     if (value === "management" || value === "read_only") {
       form.setValue("models", []);
+      form.setValue("disallowed_models", []);
     }
   };
 
@@ -1090,6 +1114,30 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                             form.setValue("models", ["all-proxy-models"]);
                           }
                         }}
+                      />
+                    )}
+                  </MountedFormField>
+
+                  <MountedFormField
+                    label={
+                      <span>
+                        {t("createKey.disallowedModels.label")}{" "}
+                        <SimpleTooltip content={t("createKey.disallowedModels.tooltip")}>
+                          <Info className="ml-1 inline size-3.5 align-text-bottom" />
+                        </SimpleTooltip>
+                      </span>
+                    }
+                    name="disallowed_models"
+                    className="mt-4"
+                  >
+                    {(control) => (
+                      <MultiSelect
+                        id={control.id}
+                        options={disallowedModelOptions}
+                        value={(control.value as string[] | undefined) ?? []}
+                        placeholder={t("createKey.disallowedModels.placeholder")}
+                        disabled={keyType === "management" || keyType === "read_only"}
+                        onValueChange={control.onChange}
                       />
                     )}
                   </MountedFormField>

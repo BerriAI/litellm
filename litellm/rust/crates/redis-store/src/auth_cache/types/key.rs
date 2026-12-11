@@ -62,6 +62,7 @@ record! {
         object_permission_id: Option<String>,
         object_permission: Option<ObjectPermissionEntry>,
         access_group_ids: Option<Vec<String>>,
+        disallowed_models: Option<Vec<String>>,
         rotation_count: Option<i64> = Some(0),
         auto_rotate: Option<bool> = Some(false),
         rotation_interval: Option<String>,

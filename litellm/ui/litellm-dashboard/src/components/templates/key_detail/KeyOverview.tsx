@@ -136,6 +136,7 @@ export function KeyOverview(props: KeyOverviewProps) {
       ) : null}
       <AccessCard
         models={stringList(keyData.models)}
+        disallowedModels={stringList(keyData.disallowed_models)}
         team={props.team}
         access={access}
         accessGroupNames={props.accessGroupNames}

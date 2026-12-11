@@ -21,12 +21,13 @@ const VISIBLE_MODELS = 8;
 
 interface AccessCardProps {
   models: readonly string[];
+  disallowedModels: readonly string[];
   team: { id: string; name: string } | null;
   access: KeyAccess;
   accessGroupNames: ReadonlySet<string> | undefined;
 }
 
-export function AccessCard({ models, team, access, accessGroupNames }: AccessCardProps) {
+export function AccessCard({ models, disallowedModels, team, access, accessGroupNames }: AccessCardProps) {
   const { t } = useTranslation();
   const names = useKeyAccessNames(access);
   const cells = [
@@ -107,6 +108,18 @@ export function AccessCard({ models, team, access, accessGroupNames }: AccessCar
   return (
     <SectionCard icon={Lock} title={t("keyDetail.overview.access.title")} testId="key-access-card">
       <ModelList models={models} team={team} accessGroupNames={accessGroupNames} />
+      {disallowedModels.length > 0 ? (
+        <div className="flex min-w-0 flex-col gap-2">
+          <SubHead title={t("keyDetail.overview.access.disallowedModels")} count={disallowedModels.length} />
+          <BadgeRow>
+            {disallowedModels.map((model) => (
+              <Badge key={model} variant="destructive" className="min-w-0 break-words">
+                {model}
+              </Badge>
+            ))}
+          </BadgeRow>
+        </div>
+      ) : null}
       <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-x-6 gap-y-4 border-t border-border pt-3">
         {cells}
       </div>

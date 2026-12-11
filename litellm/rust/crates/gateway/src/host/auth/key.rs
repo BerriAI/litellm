@@ -251,6 +251,7 @@ fn classify_key_fields(key: &KeyEntry) -> Held {
         allowed_routes,
         allowed_ips,
         access_group_ids,
+        disallowed_models,
         object_permission_id,
         allowed_model_region,
         customer_hierarchy,
@@ -308,6 +309,7 @@ fn classify_key_fields(key: &KeyEntry) -> Held {
                     allowed_routes,
                     allowed_ips,
                     access_group_ids,
+                    disallowed_models,
                     object_permission_id,
                     allowed_model_region,
                     customer_hierarchy,
@@ -587,6 +589,7 @@ mod tests {
     #[case::user_tpm_limit(json!({"user_tpm_limit": 1}), "user_tpm_limit")]
     #[case::a_field_this_build_does_not_name(json!({"future_limit": 1}), "unread")]
     #[case::a_key_ip_allowlist(json!({"allowed_ips": ["2001:db8::/32"]}), "allowed_ips")]
+    #[case::a_key_model_deny_list(json!({"disallowed_models": ["gpt-denied"]}), "disallowed_models")]
     fn an_auth_field_the_rust_app_does_not_honor_is_named(
         #[case] change: Fields,
         #[case] field: &str,
