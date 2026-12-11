@@ -82,11 +82,11 @@ def completion(
         try:
             output_text = response.json()["outputs"]
         except Exception as e:
-            PetalsError(
+            raise PetalsError(
                 status_code=response.status_code,
-                message=str(e),
+                message=response.text,
                 headers=response.headers,
-            )
+            ) from e
 
     else:
         try:
