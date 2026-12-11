@@ -9,8 +9,15 @@ import inspect
 import json
 import os
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    nullcontext,
+    suppress,
+)
 from functools import partial
 from importlib.metadata import version
 from types import MappingProxyType
@@ -24,7 +31,7 @@ from mcp import ClientSession, MCPError, ReadResourceResult, Resource, StdioServ
 from mcp.client._input_required import run_input_required_driver
 from mcp.client.session import ClientRequestContext, ElicitationFnT, LoggingFnT, SamplingFnT
 from mcp.client.sse import sse_client
-from mcp.client.stdio import stdio_client
+from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._stream_protocols import ReadStream, WriteStream
 from mcp.shared.dispatcher import CallOptions
@@ -41,6 +48,27 @@ _DispatcherFactory: TypeAlias = Callable[
     [ReadStream[SessionMessage | Exception], WriteStream[SessionMessage]], JSONRPCDispatcher
 ]
 _SessionCallbackName: TypeAlias = Literal["sampling_callback", "elicitation_callback", "logging_callback"]
+
+
+@asynccontextmanager
+async def _stdio_client_running_scripts_through_sh(
+    server_params: StdioServerParameters,
+) -> AsyncGenerator[_TransportStreams, None]:
+    async with AsyncExitStack() as stack:
+        yield await _enter_stdio_client(stack, server_params)
+
+
+async def _enter_stdio_client(stack: AsyncExitStack, server_params: StdioServerParameters) -> _TransportStreams:
+    try:
+        return await stack.enter_async_context(stdio_client(server_params))
+    except OSError as error:
+        if not is_exec_format_error(error):
+            raise
+    search_path: Final = (get_default_environment() | (server_params.env or {})).get("PATH")
+    shell_argv: Final = through_posix_shell((server_params.command, *server_params.args), search_path)
+    return await stack.enter_async_context(
+        stdio_client(server_params.model_copy(update={"command": shell_argv[0], "args": list(shell_argv[1:])}))
+    )
 
 
 SESSION_CLEANUP_TIMEOUT_MESSAGE: Final = "MCP session cleanup timed out"
@@ -106,6 +134,7 @@ from litellm.constants import (
     MCP_TOOL_LISTING_MAX_PAGES,
     MCP_TOOL_LISTING_TIMEOUT,
 )
+from litellm.litellm_core_utils.exec_fallback import is_exec_format_error, through_posix_shell
 from litellm.llms.custom_httpx.http_handler import get_ssl_configuration
 from litellm.mcp_client.tools import list_tools_result_with_pagination, list_tools_with_pagination
 from litellm.proxy.mcp_server.mcp_context import get_active_mcp_request_ctx
@@ -716,7 +745,7 @@ class MCPClient:
                 args=self.stdio_config.get("args", []),
                 env=self._get_safe_stdio_env(self.stdio_config.get("env")),
             )
-            return stdio_client(server_params), None
+            return _stdio_client_running_scripts_through_sh(server_params), None
         if self.transport_type == MCPTransport.sse:
             headers = self._get_auth_headers()
             httpx_client_factory = (

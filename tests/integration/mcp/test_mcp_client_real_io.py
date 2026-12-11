@@ -1,5 +1,6 @@
 import asyncio
 import json
+import shlex
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -42,7 +43,7 @@ from litellm.mcp_client.client import (
     as_mcp_read_timeout,
 )
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
-from litellm.types.mcp import MCPTransport
+from litellm.types.mcp import MCPStdioConfig, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests._support.clock_loops import AutojumpClockLoop, ManualClockLoop
 
@@ -224,6 +225,22 @@ def _diagnostic_transport(transport: MCPTransport, mode: str, failure_method: st
         return httpx2.AsyncClient(transport=httpx2.MockTransport(respond), headers=headers, timeout=timeout, auth=auth)
 
     return sse_client("https://example.com/sse", httpx_client_factory=factory)
+
+
+@pytest.mark.asyncio
+async def test_stdio_server_started_from_a_script_with_no_shebang_lists_its_tools(tmp_path: Path) -> None:
+    server: Final = tmp_path / "diagnostic_server.py"
+    server.write_text(_DIAGNOSTIC_STDIO_SERVER)
+    script: Final = tmp_path / "start-diagnostic-server"
+    script.write_text(f"exec {shlex.quote(sys.executable)} -u {shlex.quote(str(server))} ok none\n")
+    script.chmod(0o755)
+    client: Final = MCPClient(
+        transport_type=MCPTransport.stdio, stdio_config=MCPStdioConfig(command=str(script), args=[]), timeout=10
+    )
+
+    tools: Final = await asyncio.wait_for(client.list_tools(raise_on_error=True), timeout=30)
+
+    assert [tool.name for tool in tools] == ["ping"]
 
 
 @pytest.mark.asyncio

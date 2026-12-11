@@ -16,6 +16,7 @@ from litellm.constants import HARNESS_PROCESS_KILL_GRACE_SECONDS
 from litellm.harness.errors import SandboxError
 from litellm.harness.sandbox.base import CompletedRun, Process
 from litellm.harness.sandbox.snapshot import snapshot_local
+from litellm.litellm_core_utils.exec_fallback import is_exec_format_error, through_posix_shell
 
 _SECRET_PREFIXES: Final = (
     "ANTHROPIC_",
@@ -128,6 +129,29 @@ async def collect_output(handle: Process, cmd: Sequence[str], timeout: float | N
     )
 
 
+async def _start_process(cmd: Sequence[str], work_dir: str, env: Mapping[str, str]) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=work_dir,
+        env=env,
+        start_new_session=True,
+    )
+
+
+async def _spawn_running_scripts_through_sh(
+    cmd: Sequence[str], work_dir: str, env: Mapping[str, str]
+) -> asyncio.subprocess.Process:
+    try:
+        return await _start_process(cmd, work_dir, env)
+    except OSError as error:
+        if not is_exec_format_error(error):
+            raise
+    return await _start_process(through_posix_shell(cmd, env.get("PATH")), work_dir, env)
+
+
 def _is_within(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
@@ -187,14 +211,8 @@ class LocalSandbox:
             raise SandboxError("exec() needs a non-empty command")
         work_dir: Final = self._resolve_cwd(cwd)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=work_dir,
-                env=self.child_env(MappingProxyType({**(env or {}), "PWD": work_dir})),
-                start_new_session=True,
+            proc = await _spawn_running_scripts_through_sh(
+                cmd, work_dir, self.child_env(MappingProxyType({**(env or {}), "PWD": work_dir}))
             )
         except (FileNotFoundError, PermissionError) as exc:
             raise SandboxError(f"could not start {cmd[0]}: {exc}") from exc

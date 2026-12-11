@@ -1652,5 +1652,5 @@ def test_a_tls_connect_over_a_socket_the_peer_reset_on_uvloop_leaves_no_fd_to_cl
         return sock
 
     reset_socket: Final = uvloop.run(scenario())
-    # uvloop < 0.24.0 closed the fd but left the socket holding it (MagicStack/uvloop#786, released 2026-12-08)
+    # uvloop 0.23.0 closed the fd but left the socket holding it (MagicStack/uvloop#786, fixed in 0.24.0)
     assert reset_socket.fileno() == -1, "the socket still holds the fd its failed transport already closed"
