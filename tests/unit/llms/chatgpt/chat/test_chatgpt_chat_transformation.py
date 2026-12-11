@@ -63,7 +63,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import MappingProxyType
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Final
 
 import httpx
@@ -756,6 +756,13 @@ def _fails_on_account_a(request: httpx.Request) -> httpx.Response:
     )
 
 
+def _fails_after_its_first_token(request: httpx.Request) -> httpx.Response:
+    if request.headers["ChatGPT-Account-Id"] != "acct-a":
+        return _subscription_response(request)
+    frames: Final = _sse_frames(_subscription_response(request))[:2] + _sse_frames(_fails_on_account_a(request))[1:]
+    return httpx.Response(200, content=b"".join(frames), headers={"content-type": "text/event-stream"})
+
+
 def _held_after_first_token(release: asyncio.Event) -> Callable[[httpx.Request], httpx.Response]:
     def reply(request: httpx.Request) -> httpx.Response:
         frames: Final = _sse_frames(_subscription_response(request))
@@ -774,6 +781,14 @@ def _held_after_first_token(release: asyncio.Event) -> Callable[[httpx.Request],
 
 async def _streamed_text(stream: AsyncIterator[litellm.ModelResponseStream]) -> str:
     return "".join([chunk.choices[0].delta.content or "" async for chunk in stream if chunk.choices])
+
+
+async def _eventually(condition: Callable[[], Awaitable[bool]]) -> None:
+    async def _poll() -> None:
+        while not await condition():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(_poll(), timeout=5)
 
 
 @pytest.mark.asyncio
@@ -833,3 +848,96 @@ async def test_open_chat_stream_holds_its_deployments_parallel_request_slot(
 
     assert (first_chunk.choices[0].delta.content or "") + rest == "acct-a"
     assert after_close == "acct-a"
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_failing_before_its_first_token_is_retried(
+    auth_files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "subscription",
+                "litellm_params": {"model": "chatgpt/gpt-6.1-sol", "chatgpt_auth_file": str(auth_files[0])},
+            }
+        ],
+        num_retries=1,
+        retry_after=0,
+    )
+    replies: Final = iter((_fails_on_account_a, _subscription_response))
+    with respx.mock as transport:
+        route: Final = transport.post(SUBSCRIPTION_URL).mock(side_effect=lambda request: next(replies)(request))
+        text: Final = await _streamed_text(
+            await router.acompletion(model="subscription", messages=[{"role": "user", "content": "Hello"}], stream=True)
+        )
+
+    assert text == "acct-a"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_failing_after_its_first_token_cools_its_deployment_down(
+    auth_files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "pool",
+                "litellm_params": {"model": "chatgpt/gpt-6.1-sol", "chatgpt_auth_file": str(path), "order": order},
+                "model_info": {"id": f"deployment-{order}"},
+            }
+            for order, path in enumerate(auth_files, start=1)
+        ],
+        num_retries=0,
+        allowed_fails=0,
+        cooldown_time=60,
+    )
+    params: Final = MappingProxyType(
+        {"model": "pool", "messages": [{"role": "user", "content": "Hello"}], "stream": True}
+    )
+
+    async def _first_deployment_cooled_down() -> bool:
+        return bool(router.health().cooldowns.get_active_cooldowns(("deployment-1",), None))
+
+    with respx.mock as transport:
+        transport.post(SUBSCRIPTION_URL).mock(side_effect=_fails_after_its_first_token)
+        with pytest.raises(litellm.InternalServerError):
+            await _streamed_text(await router.acompletion(**params))
+        await _eventually(_first_deployment_cooled_down)
+        after_failure: Final = await _streamed_text(await router.acompletion(**params))
+
+    assert after_failure == "acct-b"
+
+
+@pytest.mark.asyncio
+async def test_finished_chat_stream_counts_toward_its_deployments_usage(
+    auth_files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "subscription",
+                "litellm_params": {
+                    "model": "chatgpt/gpt-6.1-sol",
+                    "chatgpt_auth_file": str(auth_files[0]),
+                    "tpm": 1000,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    with respx.mock as transport:
+        transport.post(SUBSCRIPTION_URL).mock(side_effect=_subscription_response)
+        text: Final = await _streamed_text(
+            await router.acompletion(model="subscription", messages=[{"role": "user", "content": "Hello"}], stream=True)
+        )
+
+    async def _tokens_counted() -> bool:
+        return (await router.health().usage("subscription"))[0] != 0
+
+    await _eventually(_tokens_counted)
+    assert text == "acct-a"
+    assert await router.health().usage("subscription") == (2, 1)
