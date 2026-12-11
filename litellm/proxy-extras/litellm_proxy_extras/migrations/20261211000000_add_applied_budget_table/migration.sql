@@ -1,6 +1,5 @@
 SET LOCAL lock_timeout = '10s';
 
--- CreateTable
 CREATE TABLE IF NOT EXISTS "LiteLLM_AppliedBudget" (
     "id" TEXT NOT NULL,
     "entity_type" TEXT NOT NULL,
@@ -18,11 +17,8 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_AppliedBudget" (
     CONSTRAINT "LiteLLM_AppliedBudget_pkey" PRIMARY KEY ("id")
 );
 
--- CreateIndex
 CREATE UNIQUE INDEX IF NOT EXISTS "LiteLLM_AppliedBudget_entity_type_entity_id_budget_id_key" ON "LiteLLM_AppliedBudget"("entity_type", "entity_id", "budget_id");
 
--- CreateIndex
 CREATE INDEX IF NOT EXISTS "LiteLLM_AppliedBudget_budget_id_idx" ON "LiteLLM_AppliedBudget"("budget_id");
 
--- CreateIndex
 CREATE INDEX IF NOT EXISTS "LiteLLM_AppliedBudget_budget_reset_at_idx" ON "LiteLLM_AppliedBudget"("budget_reset_at");
