@@ -153,7 +153,10 @@ def _committed_reader(committed: CommittedBudgetSpend):
 
 
 @pytest.mark.asyncio
-async def test_committed_spend_is_read_once_for_every_budgeted_entity():
+async def test_committed_spend_is_read_once_for_every_budgeted_entity(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", True)
     token = UserAPIKeyAuth(token="hashed", team_id="t1", user_id="u1", org_id="o1", spend=1.0, max_budget=10.0)
     token.org_budget_snapshot = OrgBudgetSnapshot(spend=40.0, max_budget=500.0)
     committed = CommittedBudgetSpend(key=1.3, team=20.3, user=5.3, org=40.3, end_user=0.8)

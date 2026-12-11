@@ -67,6 +67,13 @@ from litellm.types.utils import CallTypes, LiteLLMBatch, ModelResponse, PromptTo
 from litellm.types.videos.main import VideoObject
 
 
+@pytest.fixture(autouse=True)
+def _apply_user_budget_to_team_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", True)
+
+
 @pytest.mark.asyncio
 async def test_async_post_call_failure_hook():
     # Setup
@@ -3308,7 +3315,10 @@ async def test_a_billed_failure_raises_the_live_spend_counters_while_error_logs_
 ):
     from litellm.proxy.proxy_server import increment_spend_counters
 
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"disable_error_logs": True})
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings",
+        {"disable_error_logs": True, "apply_user_budget_to_team_keys": True},
+    )
     for key, spend in _LIVE_COUNTERS.items():
         live_spend_counters.set_local(key, spend)
 

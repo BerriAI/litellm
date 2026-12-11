@@ -266,7 +266,11 @@ pub(crate) fn plan(step: &CounterStep) -> Vec<Scope> {
             }],
         )]));
     }
-    if let Some(user_id) = &step.user_id {
+    let exempt_user = step.team_id.as_deref().is_some_and(|id| !id.is_empty())
+        && !step.apply_user_budget_to_team_keys;
+    if !exempt_user
+        && let Some(user_id) = &step.user_id
+    {
         scopes.push(Scope::sequential([
             counter(
                 SpendCounter::User(user_id.clone()),
@@ -385,6 +389,7 @@ mod tests {
             ]),
             model_access_groups: Some(vec![Some("g".into()), None, Some("g".into())]),
             response_cost: Some(1.5),
+            apply_user_budget_to_team_keys: true,
             committed_tracked: vec![parsed("spend:key:hashed")],
             customer_windows: vec![
                 customer_window("spend:customer_org:c:window:1mo@x", Some("1mo")),
@@ -448,6 +453,40 @@ mod tests {
                 vec!["project_id:p1".into()],
             ]
         );
+    }
+
+    #[rstest]
+    #[case::team_key_toggle_off(Some("t1"), false, false)]
+    #[case::team_key_toggle_on(Some("t1"), true, true)]
+    #[case::personal_key(None, false, true)]
+    #[case::empty_team_id(Some(""), false, true)]
+    fn user_scope_respects_team_key_budget_exemption(
+        #[case] team_id: Option<&str>,
+        #[case] apply_user_budget_to_team_keys: bool,
+        #[case] expect_user_scope: bool,
+    ) {
+        let planned = keys(&plan(&CounterStep {
+            token: Some("hashed".into()),
+            team_id: team_id.map(str::to_owned),
+            user_id: Some("u1".into()),
+            response_cost: Some(1.5),
+            apply_user_budget_to_team_keys,
+            ..CounterStep::default()
+        }));
+        let has_user_scope = planned
+            .iter()
+            .any(|scope| scope == &vec!["spend:user:u1".to_owned(), "windows:u1".to_owned()]);
+        assert_eq!(has_user_scope, expect_user_scope);
+        if let Some(team) = team_id {
+            assert!(planned.iter().any(|scope| {
+                scope == &vec![format!("spend:team:{team}"), format!("windows:team_id:{team}")]
+            }));
+            assert!(
+                planned
+                    .iter()
+                    .any(|scope| scope == &vec![format!("spend:team_member:u1:{team}")])
+            );
+        }
     }
 
     #[rstest]
