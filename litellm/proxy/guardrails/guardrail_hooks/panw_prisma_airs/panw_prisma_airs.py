@@ -43,6 +43,7 @@ from litellm.llms.anthropic.common_utils import (
     write_anthropic_server_tool_calls,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -388,6 +389,9 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                         # Extract message content
                         if choice.message.content:
                             text_parts.append(str(choice.message.content))
+
+                        if (refusal := choice_refusal(choice)) is not None:
+                            text_parts.append(refusal)
 
                         # Extract tool call arguments
                         for tool_call in tool_calls_with_server_tool_calls(choice.message):
@@ -782,6 +786,9 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                         choice.message.content = masked_text
                     elif isinstance(content, list):
                         choice.message.content = self._mask_content_list(content, masked_text)
+
+                if choice_refusal(choice) is not None:
+                    choice.message.refusal = masked_text
 
                 write_anthropic_server_tool_calls(
                     choice.message,

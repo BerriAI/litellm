@@ -6757,5 +6757,48 @@ class TestPanwAirsServerToolCalls:
         assert message.tool_calls is None
 
 
+class TestPanwAirsRefusals:
+    @pytest.mark.asyncio
+    async def test_streamed_refusal_is_scanned_and_masked(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        refusal: Final = "I can't share the SSN 123-45-6789."
+        masked: Final = "I can't share the SSN ***********."
+        transport: Final = MagicMock(
+            side_effect=lambda request: httpx.Response(
+                200,
+                json={
+                    "action": "block",
+                    "category": "dlp",
+                    "scan_id": "s1",
+                    "response_masked_data": {"data": masked},
+                },
+            )
+        )
+        handler: Final = make_handler(
+            mask_response_content=True,
+            http_client=AsyncHTTPHandler(transport=httpx.MockTransport(transport)),
+        )
+
+        async def upstream():
+            yield ModelResponseStream(
+                id="chatcmpl-1", choices=[StreamingChoices(index=0, delta=Delta(role="assistant", refusal=refusal))]
+            )
+            yield ModelResponseStream(
+                id="chatcmpl-1", choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]
+            )
+
+        delivered: Final = [
+            chunk
+            async for chunk in handler.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=user_api_key_dict,
+                response=upstream(),
+                request_data={"model": "gpt-4o", "litellm_call_id": "call-refusal", "metadata": {}},
+            )
+        ]
+
+        sent_contents: Final = [json.loads(call.args[0].content)["contents"] for call in transport.call_args_list]
+        assert sent_contents == [[{"response": refusal}]]
+        assert "".join(getattr(chunk.choices[0].delta, "refusal", None) or "" for chunk in delivered) == masked
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

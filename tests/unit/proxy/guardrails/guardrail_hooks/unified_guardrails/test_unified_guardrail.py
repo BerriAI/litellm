@@ -1017,6 +1017,20 @@ def _delta_text(item):
     return item.choices[0].delta.content or ""
 
 
+def _refusal_stream(*pieces: str) -> list[ModelResponseStream]:
+    return [
+        _stream_chunk(""),
+        *(ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(refusal=piece))]) for piece in pieces),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+    ]
+
+
+def _streamed_refusal(out: list[object]) -> str:
+    return "".join(
+        getattr(item.choices[0].delta, "refusal", None) or "" for item in out if getattr(item, "choices", None)
+    )
+
+
 class TestStreamingTransform:
     """Streaming text-transformation (incremental_diff) path on the OpenAI chat
     completions streaming surface."""
@@ -1160,6 +1174,25 @@ class TestStreamingTransform:
         assert out, "expected at least one synthetic chunk"
         assert out[-1].choices[0].finish_reason == "stop"
         assert "".join(_delta_text(i) for i in out) == "HELLO WORLD"
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_delivers_a_guardrailed_refusal_and_its_finish_reason(self):
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), _StreamingTextGuardrail(), _refusal_stream("I'm sorry, ", "I can't help.")
+        )
+
+        assert _streamed_refusal(out) == "I'M SORRY, I CAN'T HELP."
+        assert [choice.finish_reason for item in out for choice in item.choices if choice.finish_reason] == ["stop"]
+        assert out[-1].choices[0].finish_reason == "stop"
+
+    @pytest.mark.asyncio
+    async def test_incremental_diff_blocked_refusal_never_reaches_the_client(self):
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), _MarkerBlockingStreamingTextGuardrail(), _refusal_stream("I'm sorry, BLOCKME")
+        )
+
+        assert out
+        assert "BLOCKME" not in _streamed_refusal(out)
 
     @pytest.mark.asyncio
     async def test_end_of_stream_only_emits_single_final_chunk(self):
