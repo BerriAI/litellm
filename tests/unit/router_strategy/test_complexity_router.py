@@ -6588,6 +6588,10 @@ class TestSemanticKeywordTierRules:
         wraps the build in a shared asyncio.Task shielded from cancellation,
         mirroring AutoRouter._ensure_routelayer (PR #39954).
 
+        Each cancelled caller waits until it has entered the hook before being
+        cancelled, so all 4 cancellations are genuine mid-build disconnections
+        rather than pre-entry cancellations.
+
         Regression: revert _ensure_semantic_routelayer to the bare await pattern
         and this test produces started_builds > 1.
         """
@@ -6620,19 +6624,34 @@ class TestSemanticKeywordTierRules:
         )
         msg = [{"role": "user", "content": "roll out my k8s cluster"}]
 
-        cancelled_tasks = []
+        # Wrap async_pre_routing_hook to signal when each caller enters it,
+        # so we can confirm mid-hook cancellation for every cancelled task.
+        entered_events: list[asyncio.Event] = []
+        original_hook = router.async_pre_routing_hook
+        call_index = 0
+
+        async def _tracked_hook(*args, **kwargs):
+            nonlocal call_index
+            idx = call_index
+            call_index += 1
+            if idx < len(entered_events):
+                entered_events[idx].set()
+            return await original_hook(*args, **kwargs)
+
+        router.async_pre_routing_hook = _tracked_hook  # type: ignore[method-assign]
+
         for _ in range(4):
+            entered = asyncio.Event()
+            entered_events.append(entered)
             task = asyncio.ensure_future(
                 router.async_pre_routing_hook(model="test-model", request_kwargs={}, messages=msg)
             )
-            while builds_started < 1:
-                await asyncio.sleep(0)
+            await entered.wait()
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
                 pass
-            cancelled_tasks.append(task)
 
         healthy = asyncio.ensure_future(
             router.async_pre_routing_hook(model="test-model", request_kwargs={}, messages=msg)
