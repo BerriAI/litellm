@@ -451,20 +451,24 @@ async def test_early_stream_frame_reports_unresolved_without_waiting() -> None:
     assert dict(captured[0]["headers"])[b"x-mcp-debug-auth-resolution"] == b"unresolved"
 
 
+class _SentMessages:
+    def __init__(self) -> None:
+        self.messages: tuple[Message, ...] = ()
+
+    async def __call__(self, message: Message) -> None:
+        self.messages = (*self.messages, message)
+
+
 @pytest.mark.asyncio
 async def test_held_callback_response_header_goes_out_as_the_bytes_an_llm_route_sends() -> None:
-    captured: Final[list[Message]] = []
+    sent: Final = _SentMessages()
     holder: Final = MCPCallbackResponseHeaders()
-
-    async def send(message: Message) -> None:
-        captured.append(message)
-
-    wrapped: Final = MCPDebug.wrap_send_with_debug_headers(send, {}, holder.headers, request_method="POST")
+    wrapped: Final = MCPDebug.wrap_send_with_debug_headers(sent, {}, holder.headers, request_method="POST")
     await wrapped({"type": "http.response.start", "status": 200, "headers": []})
     holder.record_headers({"x-callback-note": "café"})
     await wrapped({"type": "http.response.body", "body": b"{}", "more_body": False})
     llm_route: Final = Response(headers={"x-callback-note": "café"}).raw_headers
-    assert tuple(captured[0]["headers"]) == tuple(pair for pair in llm_route if pair[0] == b"x-callback-note")
+    assert tuple(sent.messages[0]["headers"]) == tuple(pair for pair in llm_route if pair[0] == b"x-callback-note")
 
 
 def test_diagnostics_keep_requests_separate_and_do_not_collapse_multiple_servers() -> None:
