@@ -1,5 +1,5 @@
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding selects a sync result or an async awaitable
 
@@ -106,6 +106,7 @@ def _route_target(
     model_info: object,
     api_base: str | None,
     compacting: bool,
+    stop_sequences: Sequence[str] | None = None,
 ) -> Target:
     if provider_messages_config(model, provider, api_base) is not None:
         return Target.MESSAGES
@@ -116,6 +117,7 @@ def _route_target(
         requested_model,
         model,
         model_info,
+        stop_sequences=stop_sequences,
         native_deferred_tools=usable_deferred_tools_mode(model_info, provider) == "native",
     ):
         return Target.RESPONSES
@@ -134,9 +136,17 @@ def _target(request: NativeCall, model: str, provider: str | None) -> Target:
     )
 
 
-def messages_target(model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None) -> Target:
+def messages_target(
+    model: str,
+    custom_llm_provider: str | None,
+    model_info: object,
+    api_base: str | None,
+    stop_sequences: Sequence[str] | None = None,
+) -> Target:
     resolved_model, resolved_provider = _resolved_model(model, custom_llm_provider)
-    return _route_target(model, resolved_model, resolved_provider, model_info, api_base, compacting=False)
+    return _route_target(
+        model, resolved_model, resolved_provider, model_info, api_base, compacting=False, stop_sequences=stop_sequences
+    )
 
 
 _NATIVE_COMMON_FEATURES: Final = frozenset(

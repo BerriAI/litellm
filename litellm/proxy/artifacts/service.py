@@ -47,9 +47,11 @@ NO_USER: Final = "Artifacts need a key that belongs to a gateway user"
 MAX_ARTIFACT_BYTES: Final = 3 * 1024 * 1024
 MAX_LISTED_ARTIFACTS: Final = 100
 MAX_SHARE_RECIPIENTS: Final = 100
+MAX_SHARE_CHANGES: Final = 10
+_MATCHES_SHOWN: Final = 5
 # Never text/html: a bucket that became reachable from a browser must not serve a page there.
 _STORED_CONTENT_TYPE: Final = "application/octet-stream"
-_WITH_SHARES: Final = {"shares": {"include": {"user": True}}}
+_WITH_SHARES: Final = {"owner": True, "shares": {"include": {"user": True}}}
 _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
@@ -137,6 +139,7 @@ class Artifact(BaseModel):
     title: str
     visibility: ArtifactVisibility
     owner_user_id: str
+    owner_user_email: str | None = None
     team_id: str | None
     shared_with: tuple[ArtifactRecipient, ...]
     updated_at: str | None
@@ -145,6 +148,8 @@ class Artifact(BaseModel):
 
 class OpenedArtifact(Artifact):
     html: str
+    allow_public_links: bool = False
+    allow_sharing_with_everyone: bool = False
 
 
 class ArtifactPage(BaseModel):
@@ -163,6 +168,7 @@ class Viewer:
     team_ids: frozenset[str] = frozenset()
     key_team_id: str | None = None
     has_user_row: bool = True
+    user_email: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,7 +181,7 @@ class Sharing:
 
 def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSettings | None:
     """None when artifacts are off. Settings that do not validate also leave artifacts off, never half-configured."""
-    if general_settings.get("artifacts_enabled") is not True:
+    if general_settings.get("artifacts_enabled", True) is not True:
         return None
     if ARTIFACT_SETTINGS_KEY not in general_settings:
         return ArtifactSettings()
@@ -194,6 +200,7 @@ async def viewer_for(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> View
     user: Final = await UserRepository(prisma_client, use_writer=True).find_by_id(key.user_id)
     return Viewer(
         user_id=key.user_id,
+        user_email=user.user_email if user is not None else None,
         is_admin=key.user_role == LitellmUserRoles.PROXY_ADMIN,
         team_ids=frozenset(user.teams) if user is not None else frozenset(),
         key_team_id=None if key.team_id in (None, UI_SESSION_TOKEN_TEAM_ID) else key.team_id,
@@ -267,6 +274,7 @@ def _as_artifact(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | No
         title=row.title,
         visibility=ArtifactVisibility(row.visibility),
         owner_user_id=row.user_id,
+        owner_user_email=row.owner.user_email if row.owner else None,
         team_id=row.team_id if editable else None,
         shared_with=tuple(
             ArtifactRecipient(user_id=share.user_id, user_email=share.user.user_email if share.user else None)
@@ -396,6 +404,131 @@ async def _invited(
     return tuple(by_id[user_id] for user_id in wanted)
 
 
+_NAMED_SQL: Final = """
+SELECT invited.user_id, invited.user_email
+FROM "LiteLLM_UserTable" AS invited
+WHERE ({named})
+  AND invited.user_id <> $3
+  AND (
+    $2::text IS NULL
+    OR EXISTS (
+      SELECT 1
+      FROM "LiteLLM_OrganizationMembership" AS theirs
+      JOIN "LiteLLM_OrganizationMembership" AS mine ON mine.organization_id = theirs.organization_id
+      WHERE theirs.user_id = invited.user_id AND mine.user_id = $2
+    )
+  )
+ORDER BY invited.user_id
+LIMIT $4::int
+"""
+_EXACTLY_NAMED_SQL: Final = _NAMED_SQL.format(named="invited.user_id = $1 OR lower(invited.user_email) = lower($1)")
+_PARTLY_NAMED_SQL: Final = _NAMED_SQL.format(named="invited.user_id ILIKE $1 OR invited.user_email ILIKE $1")
+
+
+class _Match(ArtifactRecipient):
+    exact: bool
+
+
+def _matches(people: Sequence[ArtifactRecipient], *, exact: bool) -> tuple[_Match, ...]:
+    return tuple(_Match(user_id=person.user_id, user_email=person.user_email, exact=exact) for person in people)
+
+
+async def _in_directory(
+    prisma_client: "PrismaClient", names: Sequence[str], viewer: Viewer, sharing: Sharing
+) -> tuple[tuple[_Match, ...], ...]:
+    """For each name, the people whose exact email address or user id it is among those the viewer may invite,
+    or else the people it is part of. The exact lookup runs on indexes, and the user table is only searched for a
+    name that is nobody's. The rule for who may be invited matches ``_invited``, so a name never reveals a user an
+    invite by id would refuse."""
+    among: Final = (None if viewer.is_admin or sharing.everyone else viewer.user_id, viewer.user_id, _MATCHES_SHOWN + 1)
+
+    async with prisma_client.tx() as tx:
+
+        async def matching(name: str) -> tuple[_Match, ...]:
+            exactly: Final = _INVITABLE.validate_python(await tx.query_raw(_EXACTLY_NAMED_SQL, name, *among))
+            if exactly:
+                return _matches(exactly, exact=True)
+            pattern: Final = f"%{escape_like(name)}%"
+            partly: Final = _INVITABLE.validate_python(await tx.query_raw(_PARTLY_NAMED_SQL, pattern, *among))
+            return _matches(partly, exact=False)
+
+        return tuple([await matching(name) for name in names])
+
+
+def _among(name: str, people: Sequence[ArtifactRecipient]) -> tuple[_Match, ...]:
+    """The invited people a name is or could be, by the rule ``_in_directory`` follows: ``lower`` and never
+    ``casefold``, which would take strasse@ as the address straße@."""
+    wanted: Final = name.lower()
+    exactly: Final = tuple(
+        person for person in people if name == person.user_id or wanted == (person.user_email or "").lower()
+    )
+    if exactly:
+        return _matches(exactly, exact=True)
+    return _matches(
+        [
+            person
+            for person in people
+            if wanted in person.user_id.lower() or wanted in (person.user_email or "").lower()
+        ],
+        exact=False,
+    )
+
+
+def _described(people: Sequence[ArtifactRecipient]) -> str:
+    shown: Final = ", ".join(
+        f"{person.user_email or 'no email'} (user ID {person.user_id})" for person in people[:_MATCHES_SHOWN]
+    )
+    return shown + (", and others" if len(people) > _MATCHES_SHOWN else "")
+
+
+def _meant(name: str, matches: Sequence[_Match], when_nobody: str) -> ArtifactRecipient | Refused:
+    """The person whose email address or user id the name is exactly. A name that is only part of one picks
+    nobody, even when it could be just one person: the people it could be are named back, so a page is never
+    shared with, or closed to, someone on a guess."""
+    match tuple(match for match in matches if match.exact):
+        case (only,):
+            return ArtifactRecipient(user_id=only.user_id, user_email=only.user_email)
+        case ():
+            if not matches:
+                return Refused(f"'{name}' {when_nobody}.")
+            return Refused(
+                f"'{name}' is not an exact email address or user ID. It could be {_described(matches)}. Ask the "
+                "user which person they mean, then call again with that person's exact email address or user ID."
+            )
+        case several:
+            return Refused(
+                f"'{name}' is the email address or user ID of several people: {_described(several)}. Ask the "
+                "user which person they mean, then call again with that person's user ID."
+            )
+
+
+def _named(
+    names: Sequence[str], matched: Sequence[Sequence[_Match]], when_nobody: str
+) -> tuple[ArtifactRecipient, ...] | Refused:
+    people: Final = tuple(_meant(name, matches, when_nobody) for name, matches in zip(names, matched, strict=True))
+    unclear: Final = tuple(person.reason for person in people if isinstance(person, Refused))
+    if unclear:
+        return Refused(" ".join(unclear))
+    return tuple(dict.fromkeys(person for person in people if not isinstance(person, Refused)))
+
+
+_TOO_MANY_RECIPIENTS: Final = Refused(f"An artifact can be shared with at most {MAX_SHARE_RECIPIENTS} people.")
+
+
+@dataclass(frozen=True, slots=True)
+class _InviteChange:
+    """People to add to and remove from an artifact's invites, leaving the rest as they are."""
+
+    add: tuple[ArtifactRecipient, ...]
+    remove: frozenset[str]
+
+    def applied_to(self, current: Sequence[ArtifactRecipient]) -> tuple[ArtifactRecipient, ...] | Refused:
+        kept: Final = tuple(person for person in current if person.user_id not in self.remove)
+        held: Final = frozenset(person.user_id for person in kept)
+        after: Final = (*kept, *(person for person in self.add if person.user_id not in held))
+        return after if len(after) <= MAX_SHARE_RECIPIENTS else _TOO_MANY_RECIPIENTS
+
+
 def _share_rows(invited: Sequence[ArtifactRecipient]) -> Sequence[Mapping[str, str]]:
     return [{"user_id": user.user_id} for user in invited]
 
@@ -455,32 +588,60 @@ async def _created(
         return _GONE
 
 
+async def _invites_after(
+    table: TableActions["prisma_models.LiteLLM_ArtifactTable"], artifact_id: str, change: _InviteChange
+) -> tuple[ArtifactRecipient, ...] | Refused:
+    row: Final = await table.find_unique(where={"artifact_id": artifact_id}, include=_WITH_SHARES)
+    shares: Final = (row.shares if row is not None else None) or ()
+    return change.applied_to(tuple(ArtifactRecipient(user_id=share.user_id, user_email=None) for share in shares))
+
+
 async def _updated(
     prisma_client: "PrismaClient",
     artifact_id: str,
     fields: Mapping[str, object],
-    invited: Sequence[ArtifactRecipient] | None,
+    invited: Sequence[ArtifactRecipient] | _InviteChange | None,
     *,
-    expected_updated_at: datetime,
+    expected_updated_at: datetime | None,
 ) -> _Updated | Refused:
     """One write for the row, its page and its invites, with the row locked first. Two updates of one artifact
     then land one after the other, and each learns which stored object it replaced. A foreign key refuses the
-    write when an invited user was deleted meanwhile, which keeps a deleted user's id from keeping any access."""
+    write when an invited user was deleted meanwhile, which keeps a deleted user's id from keeping any access.
+
+    A list of invites replaces the stored ones, so it is refused when ``expected_updated_at`` is no longer the
+    row's revision. An ``_InviteChange`` is worked out from the invites read under the lock, so it needs none.
+
+    The revision saved is the one in ``fields``, which the caller has already answered with, unless the row has
+    since reached it. Then it is the next one after the row's, so a revision never repeats or goes back."""
     from prisma.errors import ForeignKeyViolationError
 
-    replaced: Final[Mapping[str, object]] = (
-        {} if invited is None else {"shares": {"deleteMany": {}, "create": _share_rows(invited)}}
-    )
     try:
         async with prisma_client.tx() as tx:
             locked: Final = _LOCKED_ARTIFACT.validate_python(await tx.query_raw(_ARTIFACT_LOCK_SQL, artifact_id))
             if not locked:
                 return NOT_FOUND
-            if _utc_milliseconds(locked[0].updated_at) != _utc_milliseconds(expected_updated_at):
+            revision: Final = locked[0].updated_at
+            if expected_updated_at is not None and _utc_milliseconds(revision) != _utc_milliseconds(
+                expected_updated_at
+            ):
                 return STALE_ARTIFACT
-            updated: Final = await ArtifactRepository(_OpenTransaction(tx)).table.update(
+            table: Final = ArtifactRepository(_OpenTransaction(tx)).table
+            invites: Final = (
+                await _invites_after(table, artifact_id, invited) if isinstance(invited, _InviteChange) else invited
+            )
+            if isinstance(invites, Refused):
+                return invites
+            replaced: Final[Mapping[str, object]] = (
+                {} if invites is None else {"shares": {"deleteMany": {}, "create": _share_rows(invites)}}
+            )
+            answered: Final = fields.get("updated_at")
+            updated: Final = await table.update(
                 where={"artifact_id": artifact_id},
-                data={"updated_at": _next_revision(expected_updated_at), **fields, **replaced},
+                data={
+                    **fields,
+                    "updated_at": _next_revision(revision, answered if isinstance(answered, datetime) else None),
+                    **replaced,
+                },
                 include=_WITH_SHARES,
             )
             return NOT_FOUND if updated is None else _Updated(updated, locked[0].storage_url)
@@ -509,9 +670,9 @@ def _utc_milliseconds(value: datetime) -> datetime:
     return utc.replace(microsecond=(utc.microsecond // 1000) * 1000)
 
 
-def _next_revision(previous: datetime | None) -> datetime:
-    now: Final = _utc_milliseconds(datetime.now(timezone.utc))
-    return now if previous is None else max(now, _utc_milliseconds(previous) + timedelta(milliseconds=1))
+def _next_revision(previous: datetime | None, wanted: datetime | None = None) -> datetime:
+    at: Final = _utc_milliseconds(wanted or datetime.now(timezone.utc))
+    return at if previous is None else max(at, _utc_milliseconds(previous) + timedelta(milliseconds=1))
 
 
 @dataclass(frozen=True, slots=True)
@@ -551,6 +712,7 @@ async def prepare_publish(
         title=request.title,
         visibility=request.visibility or (previous.visibility if previous is not None else ArtifactVisibility.PRIVATE),
         owner_user_id=previous.owner_user_id if previous is not None else viewer.user_id,
+        owner_user_email=previous.owner_user_email if previous is not None else viewer.user_email,
         team_id=team_id,
         shared_with=invited if invited is not None else (previous.shared_with if previous is not None else ()),
         updated_at=revision.isoformat(),
@@ -653,6 +815,34 @@ async def list_visible(
     return await _page_of(prisma_client, where, viewer, offset)
 
 
+def _containing(text: str) -> Mapping[str, str]:
+    return {"contains": escape_like(text), "mode": "insensitive"}
+
+
+async def list_shared(
+    prisma_client: "PrismaClient",
+    viewer: Viewer,
+    sharing: Sharing,
+    *,
+    offset: int = 0,
+    title: str = "",
+    owner: str = "",
+) -> ArtifactPage:
+    """Pages other people own that the viewer can open, newest first. ``owner`` is part of an owner's email or
+    user id. It only narrows the pages the viewer can already open, so it cannot be used to look up other users."""
+    where: Final = {
+        **(_listed_for(viewer, sharing) or {}),
+        "user_id": {"not": viewer.user_id},
+        **({"title": _containing(title)} if title else {}),
+        **(
+            {"owner": {"is": {"OR": [{"user_id": _containing(owner)}, {"user_email": _containing(owner)}]}}}
+            if owner
+            else {}
+        ),
+    }
+    return await _page_of(prisma_client, where, viewer, offset)
+
+
 async def _visible_page(
     prisma_client: "PrismaClient", artifact_id: str, viewer: Viewer | None, sharing: Sharing
 ) -> "prisma_models.LiteLLM_ArtifactTable | None":
@@ -664,14 +854,22 @@ async def _visible_page(
 
 
 async def _open_revision(
-    row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings, viewer: Viewer | None
+    row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings, viewer: Viewer | None, sharing: Sharing
 ) -> OpenedArtifact:
     html: Final = (
         "".join(page.html for page in row.pages or ())
         if row.storage_url is None
         else (await _storage_holding(row.storage_url, settings).download_file(row.storage_url)).decode()
     )
-    return OpenedArtifact.model_validate({**_as_artifact(row, viewer).model_dump(), "html": html})
+    artifact: Final = _as_artifact(row, viewer)
+    return OpenedArtifact.model_validate(
+        {
+            **artifact.model_dump(),
+            "html": html,
+            "allow_public_links": sharing.public_links if artifact.can_edit else False,
+            "allow_sharing_with_everyone": sharing.everyone if artifact.can_edit else False,
+        }
+    )
 
 
 async def opened(
@@ -682,7 +880,7 @@ async def opened(
     if row is None:
         return None
     try:
-        return await _open_revision(row, settings, viewer)
+        return await _open_revision(row, settings, viewer, sharing)
     except Exception:
         if row.storage_url is None:
             raise
@@ -691,7 +889,7 @@ async def opened(
             return None
         if latest.storage_url == row.storage_url:
             raise
-        return await _open_revision(latest, settings, viewer)
+        return await _open_revision(latest, settings, viewer, sharing)
 
 
 async def update_sharing(
@@ -720,6 +918,78 @@ async def update_sharing(
         expected_updated_at=request.expected_updated_at or existing.updated_at,
     )
     return saved if isinstance(saved, Refused) else _as_artifact(saved.row, viewer)
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSharing:
+    artifact: Artifact
+    save: Callable[[], Awaitable[Artifact | Refused]]
+
+
+async def prepare_sharing(
+    prisma_client: "PrismaClient",
+    settings: ArtifactSettings,
+    viewer: Viewer,
+    artifact_id: str,
+    *,
+    visibility: ArtifactVisibility | None = None,
+    add: Sequence[str] = (),
+    remove: Sequence[str] = (),
+) -> PreparedSharing | Refused:
+    """A change to who can open an artifact, checked and ready to save. ``add`` and ``remove`` name people by
+    exact email address or user id. They change the invites one person at a time, so two changes made at the
+    same moment both land. A name that is not exactly one person's refuses the whole change and says who it
+    could be."""
+    existing: Final = await _found(prisma_client, artifact_id)
+    if existing is None or not can_edit(existing, viewer):
+        return NOT_FOUND
+    sharing: Final = await sharing_for(prisma_client, settings)
+    change: Final = _visibility_change(visibility, existing)
+    refused: Final = None if change is None else _visibility_refused(change, existing.team_id, sharing)
+    if refused is not None:
+        return refused
+    before: Final = _as_artifact(existing, viewer)
+    joining: Final = _named(
+        add,
+        await _in_directory(prisma_client, add, viewer, sharing) if add else (),
+        "matches nobody you can share with",
+    )
+    leaving: Final = _named(
+        remove,
+        tuple(_among(name, before.shared_with) for name in remove),
+        "is not someone this page is shared with",
+    )
+    if isinstance(joining, Refused) or isinstance(leaving, Refused):
+        unclear: Final = " ".join(side.reason for side in (joining, leaving) if isinstance(side, Refused))
+        return Refused(f"Nothing was changed. {unclear}")
+    invites: Final = _InviteChange(add=joining, remove=frozenset(person.user_id for person in leaving))
+    if any(person.user_id in invites.remove for person in invites.add):
+        return Refused("Nothing was changed. The same person is being added and removed.")
+    after: Final = invites.applied_to(before.shared_with)
+    if isinstance(after, Refused):
+        return after
+    revision: Final = _next_revision(existing.updated_at)
+
+    async def save() -> Artifact | Refused:
+        saved: Final = await _updated(
+            prisma_client,
+            artifact_id,
+            {"updated_at": revision, **({"visibility": change.value} if change is not None else {})},
+            invites,
+            expected_updated_at=None,
+        )
+        return saved if isinstance(saved, Refused) else _as_artifact(saved.row, viewer)
+
+    return PreparedSharing(
+        before.model_copy(
+            update={
+                "visibility": visibility or before.visibility,
+                "shared_with": after,
+                "updated_at": revision.isoformat(),
+            }
+        ),
+        save,
+    )
 
 
 async def delete(

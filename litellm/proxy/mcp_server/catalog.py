@@ -24,8 +24,10 @@ from typing_extensions import Self
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
+from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
 
 if TYPE_CHECKING:
@@ -113,7 +115,11 @@ def _snapshot(manager: MCPServerManager, database_identity: str) -> CatalogSnaps
             database_identity,
             tuple(sorted(manager.registry)),
             tuple((key, _configuration_identity(value)) for key, value in sorted(manager.config_mcp_servers.items())),
-            tuple(_configuration_identity(value) for value in servers.values() if isinstance(value, BuiltinLensServer)),
+            tuple(
+                _configuration_identity(value)
+                for value in servers.values()
+                if isinstance(value, (BuiltinLensServer, BuiltinArtifactsServer))
+            ),
         ),
         sort_keys=True,
     )
@@ -204,7 +210,7 @@ class CatalogSnapshots:
         expected: Final = snapshot.servers[server.server_id]
         registered: Final = (
             self.manager.live_registry().get(server.server_id)
-            if isinstance(expected, BuiltinLensServer)
+            if isinstance(expected, (BuiltinLensServer, BuiltinArtifactsServer))
             else self.manager.registry.get(server.server_id) or self.manager.config_mcp_servers.get(server.server_id)
         )
         if (
@@ -628,6 +634,15 @@ def catalog_operation(
         return wrapped
 
     return decorate
+
+
+def validated_listing_scope(function: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    @wraps(function)
+    async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: preserves ParamSpec
+        async with validated_listing():
+            return await function(*args, **kwargs)
+
+    return wrapped
 
 
 def global_manager() -> MCPServerManager:
@@ -1222,6 +1237,7 @@ async def list_gateway_tools(
     )
 
 
+@validated_listing_scope
 async def list_gateway_catalog(
     context: OperationContext, request: CatalogListRequest, *, log_list_tools_to_spendlogs: bool = True
 ) -> CatalogListResult:

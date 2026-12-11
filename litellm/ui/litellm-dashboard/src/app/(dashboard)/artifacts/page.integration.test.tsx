@@ -22,6 +22,7 @@ const OWNED = {
   visibility: "private",
   shared_with: [{ user_id: "u-ana", user_email: "ana@example.com" }],
   owner_user_id: "u1",
+  owner_user_email: "owner@example.com",
   team_id: "team-a",
   updated_at: "2026-12-01T00:00:00+00:00",
   can_edit: true,
@@ -31,6 +32,7 @@ const SHARED = {
   artifact_id: "art-2",
   title: "Roadmap",
   owner_user_id: "u2",
+  owner_user_email: null,
   can_edit: false,
   shared_with: [],
 };
@@ -116,6 +118,20 @@ describe("Artifacts page", () => {
     expect(link).toHaveAttribute("target", "_blank");
     expect(screen.getByRole("link", { name: "Roadmap" })).toBeInTheDocument();
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
+  });
+
+  it("shows the owner's email in the table and delete confirmation, falling back to user ID when no email is set", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(await screen.findByRole("link", { name: "owner@example.com" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "u2" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: `Open actions for ${HOSTILE_TITLE}` }));
+    await user.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("owner@example.com")).toBeInTheDocument();
   });
 
   it("says artifacts are off when the gateway has none configured, after asking once", async () => {
