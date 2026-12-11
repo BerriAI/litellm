@@ -705,6 +705,11 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_token_count,
     rejected_token_count,
 )
+from litellm.proxy.common_utils.ui_theme_asset_store import (
+    ThemeAssetStore,
+    is_theme_asset_reference,
+    theme_asset_store,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
 from litellm.proxy.config_resolvers import (
@@ -1678,7 +1683,7 @@ class _AiohttpConnectorKwargs(TypedDict, total=False):
     socket_factory: Callable[[_AiohttpAddrInfo], socket.socket]
 
 
-async def initialize_shared_aiohttp_session() -> "ClientSession | None":
+async def initialize_shared_aiohttp_session(keepalive_timeout: float | None = None) -> "ClientSession | None":
     """Initialize shared aiohttp session for connection reuse with connection limits."""
     try:
         from aiohttp import ClientSession, DummyCookieJar, TCPConnector
@@ -1687,8 +1692,11 @@ async def initialize_shared_aiohttp_session() -> "ClientSession | None":
             build_aiohttp_keepalive_socket_factory,
         )
 
+        effective_keepalive_timeout: Final[float] = float(
+            AIOHTTP_KEEPALIVE_TIMEOUT if keepalive_timeout is None else keepalive_timeout
+        )
         connector_kwargs: Final[_AiohttpConnectorKwargs] = {
-            "keepalive_timeout": AIOHTTP_KEEPALIVE_TIMEOUT,
+            "keepalive_timeout": effective_keepalive_timeout,
             "ttl_dns_cache": AIOHTTP_TTL_DNS_CACHE,
         }
         if AIOHTTP_NEEDS_CLEANUP_CLOSED:
@@ -1709,8 +1717,10 @@ async def initialize_shared_aiohttp_session() -> "ClientSession | None":
         )
 
         verbose_proxy_logger.info(
-            "SESSION REUSE: Created shared aiohttp session for connection pooling (ID: %s, limit=%s, limit_per_host=%s)",
+            "SESSION REUSE: Created shared aiohttp session for connection pooling "
+            "(ID: %s, keepalive_timeout=%s, limit=%s, limit_per_host=%s)",
             id(session),
+            effective_keepalive_timeout,
             AIOHTTP_CONNECTOR_LIMIT,
             AIOHTTP_CONNECTOR_LIMIT_PER_HOST,
         )
@@ -1720,6 +1730,22 @@ async def initialize_shared_aiohttp_session() -> "ClientSession | None":
             "Failed to create shared aiohttp session: %s. Continuing without session reuse.", e
         )
         return None
+
+
+async def close_shared_aiohttp_sessions() -> None:
+    unique_sessions: Final[dict[int, ClientSession]] = {
+        id(session): session
+        for session in (*shared_aiohttp_sessions.values(), shared_aiohttp_session)
+        if session is not None
+    }
+    sessions_to_close: Final[tuple[ClientSession, ...]] = tuple(unique_sessions.values())
+    shared_aiohttp_sessions.clear()
+    for session in sessions_to_close:
+        try:
+            await session.close()
+            verbose_proxy_logger.info("SESSION REUSE: Closed shared aiohttp session (ID: %s)", id(session))
+        except Exception as e:
+            verbose_proxy_logger.error("Error closing shared aiohttp session: %s", e)
 
 
 _initialize_shared_aiohttp_session: Final = initialize_shared_aiohttp_session
@@ -2216,6 +2242,8 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     shared_aiohttp_session = (  # rebind-ok: pre-existing rebinding on a rename-only line
         await initialize_shared_aiohttp_session()
     )
+    if shared_aiohttp_session is not None:
+        shared_aiohttp_sessions[float(AIOHTTP_KEEPALIVE_TIMEOUT)] = shared_aiohttp_session
 
     model_info_refresh_disabled: Final = ProxyStartupEvent.model_info_refresh_disabled()
     model_info_scheduler: Final = (
@@ -2294,13 +2322,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             await bill_detached_stream_drains_on_shutdown(
                 max(DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS, GracefulShutdownManager.remaining(5.0))
             )
-            # Shutdown event - close shared aiohttp session
-            if shared_aiohttp_session is not None:
-                try:
-                    await shared_aiohttp_session.close()
-                    verbose_proxy_logger.info("SESSION REUSE: Closed shared aiohttp session")
-                except Exception as e:
-                    verbose_proxy_logger.error("Error closing shared aiohttp session: %s", e)
+            await close_shared_aiohttp_sessions()
 
             await _drain_spend_event_producer_on_shutdown()
             if telemetry_start is not None:
@@ -3407,6 +3429,7 @@ master_key: str | None = None
 otel_logging = False
 prisma_client: PrismaClient | None = None
 shared_aiohttp_session: Optional["ClientSession"] = None  # Global shared session for connection reuse
+shared_aiohttp_sessions: Final[dict[float, "ClientSession"]] = {}  # mutable-ok: per-timeout shared aiohttp session pool
 user_api_key_cache: UserApiKeyCache = UserApiKeyCache(
     default_in_memory_ttl=UserAPIKeyCacheTTLEnum.in_memory_cache_ttl.value
 )
@@ -21408,11 +21431,24 @@ def get_logo_url():
     return {"logo_url": ""}
 
 
-def _serve_custom_ui_logo(candidate: str) -> Response | None:
+async def _uploaded_theme_asset_response(reference: str, assets: ThemeAssetStore | None) -> Response | None:
+    asset: Final = await assets.load(reference) if assets is not None else None
+    if asset is None:
+        verbose_proxy_logger.warning(
+            "Uploaded UI theme image %r could not be read from the S3 logging bucket, falling back", reference
+        )
+        return None
+    return Response(content=asset.content, media_type=asset.media_type)
+
+
+async def _serve_custom_ui_logo(candidate: str, assets: ThemeAssetStore | None) -> Response | None:
     """Serve one admin-configured logo, or None when it is unusable so the caller falls back."""
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
     )
+
+    if is_theme_asset_reference(candidate):
+        return await _uploaded_theme_asset_response(candidate, assets)
 
     # Remote logo URLs are loaded by the browser. The proxy should not fetch
     # arbitrary admin-configured URLs server-side.
@@ -21435,6 +21471,7 @@ def _serve_custom_ui_logo(candidate: str) -> Response | None:
 async def get_image(
     theme: Literal["light", "dark"] | None = None,
     variant: Literal["full", "monogram"] = "full",
+    assets: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)] = None,
 ):
     """Get logo to show on admin UI"""
 
@@ -21483,16 +21520,9 @@ async def get_image(
     )
     verbose_proxy_logger.debug("Custom logo candidates, in fallback order: %s", custom_logo_candidates)
 
-    custom_logo_response: Final = next(
-        (
-            response
-            for response in (_serve_custom_ui_logo(candidate) for candidate in custom_logo_candidates)
-            if response is not None
-        ),
-        None,
-    )
-    if custom_logo_response is not None:
-        return custom_logo_response
+    for candidate in custom_logo_candidates:
+        if (custom_logo_response := await _serve_custom_ui_logo(candidate, assets)) is not None:
+            return custom_logo_response
 
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
@@ -21507,7 +21537,7 @@ async def get_image(
 
 
 @app.get("/get_favicon", include_in_schema=False)
-async def get_favicon():
+async def get_favicon(assets: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)] = None):
     """Get custom favicon for the admin UI."""
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
@@ -21521,6 +21551,11 @@ async def get_favicon():
         if os.path.exists(default_favicon):
             return FileResponse(default_favicon, media_type="image/x-icon")
         raise HTTPException(status_code=404, detail="Default favicon not found")
+
+    if is_theme_asset_reference(favicon_url):
+        uploaded_favicon: Final = await _uploaded_theme_asset_response(favicon_url, assets)
+        if uploaded_favicon is not None:
+            return uploaded_favicon
 
     if favicon_url.startswith(("http://", "https://")):
         return RedirectResponse(url=favicon_url)
