@@ -9410,22 +9410,18 @@ class TestTeamMemberAutoRouterWrites:
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("scope", ["organization", "project"])
-    async def test_team_admin_auto_router_acl_lookup_fails_closed(self, scope: str) -> None:
+    async def test_team_admin_auto_router_project_lookup_fails_closed(self) -> None:
         from litellm.proxy.management_helpers.auto_router_permissions import (
             authorize_auto_router_dependencies,
         )
 
-        team = self._team().model_copy(
-            update={"organization_id": "missing-org" if scope == "organization" else None}
-        )
+        team = self._team()
         actor = UserAPIKeyAuth(
             user_id="owner",
             user_role=LitellmUserRoles.INTERNAL_USER,
-            project_id="missing-project" if scope == "project" else None,
+            project_id="missing-project",
         )
         database = self._database(team, self._row())
-        database.db.litellm_organizationtable.find_unique = AsyncMock(return_value=None)
         database.db.litellm_projecttable.find_unique = AsyncMock(return_value=None)
         with pytest.raises(HTTPException) as denied:
             await authorize_auto_router_dependencies(
@@ -9439,7 +9435,29 @@ class TestTeamMemberAutoRouterWrites:
                 llm_router=self._catalog(),
             )
         assert denied.value.status_code == 403
-        assert denied.value.detail == f"The auto router's {scope} is unavailable."
+        assert denied.value.detail == "The auto router's project is unavailable."
+
+    @pytest.mark.asyncio
+    async def test_team_admin_auto_router_organization_lookup_fails_closed(self) -> None:
+        from litellm.proxy.management_helpers.auto_router_permissions import (
+            _load_auto_router_dependency_objects,
+        )
+
+        team = self._team().model_copy(update={"organization_id": "missing-org"})
+        database = self._database(team, self._row())
+        database.db.litellm_organizationtable.find_unique = AsyncMock(return_value=None)
+        with pytest.raises(HTTPException) as denied:
+            await _load_auto_router_dependency_objects(
+                user_api_key_dict=UserAPIKeyAuth(
+                    user_id="owner",
+                    user_role=LitellmUserRoles.INTERNAL_USER,
+                ),
+                team=team,
+                prisma_client=database,
+                enforce_member_access=False,
+            )
+        assert denied.value.status_code == 403
+        assert denied.value.detail == "The auto router's organization is unavailable."
 
     @pytest.mark.asyncio
     async def test_team_admin_auto_router_write_requires_catalog(self) -> None:
