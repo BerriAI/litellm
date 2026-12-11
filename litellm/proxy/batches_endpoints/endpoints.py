@@ -248,10 +248,13 @@ async def _managed_counterpart_of_read(
     )
 
 
-def _batch_cost_row_metadata(managed_counterpart_id: str | None) -> Mapping[str, object]:
-    if _deployment_of_managed_batch(managed_counterpart_id) is None:
+def _batch_cost_row_metadata(
+    batch_id: str, unified_batch_id: str | Literal[False], managed_counterpart_id: str | None
+) -> Mapping[str, object]:
+    proxy_batch_id: Final = batch_id if unified_batch_id else managed_counterpart_id
+    if _deployment_of_managed_batch(proxy_batch_id) is None:
         return MappingProxyType({})
-    return MappingProxyType({BATCH_COST_SETTLED_UNDER_METADATA_KEY: managed_counterpart_id})
+    return MappingProxyType({BATCH_COST_SETTLED_UNDER_METADATA_KEY: proxy_batch_id})
 
 
 def _deployment_of_managed_batch(managed_batch_id: str | None) -> str | None:
@@ -841,7 +844,10 @@ async def retrieve_batch(
             llm_router,
             prisma_client,
         )
-        read_metadata: Final = {**accounting_metadata, **_batch_cost_row_metadata(managed_counterpart_id)}
+        read_metadata: Final = {
+            **accounting_metadata,
+            **_batch_cost_row_metadata(batch_id, unified_batch_id, managed_counterpart_id),
+        }
         if read_metadata:
             _litellm_metadata_of(data).update(read_metadata)
         if recorded_cost is not None:

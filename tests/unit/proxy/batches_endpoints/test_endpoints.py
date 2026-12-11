@@ -54,6 +54,7 @@ import litellm.proxy.batches_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
 from litellm.constants import (
     BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY,
+    BATCH_COST_SETTLED_UNDER_METADATA_KEY,
     UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX
@@ -2012,7 +2013,10 @@ async def test_retrieve__unified_batch_id_routes_to_router(retrieve_harness):
 
     # router receives the (still-encoded) batch id verbatim - this layer does
     # not decode it for the unified path.
-    assert retrieve_harness.router_kwargs() == {"batch_id": "batch-unified-blob"}
+    assert retrieve_harness.router_kwargs() == {
+        "batch_id": "batch-unified-blob",
+        "litellm_metadata": {BATCH_COST_SETTLED_UNDER_METADATA_KEY: "batch-unified-blob"},
+    }
 
     # hidden params: unified id passed through, model_id parsed from it.
     assert resp._hidden_params["unified_batch_id"] == UNIFIED_BATCH_ID
@@ -3982,11 +3986,15 @@ async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_priced_by_the_d
     assert priced_by == ("bedrock-batch-deployment" if creating_deployment else None)
 
 
-def _cost_row_id_of_read(harness: RetrieveHarness) -> str | None:
-    logged_kwargs: Final = {"litellm_params": {"litellm_metadata": dict(_provider_call_metadata(harness))}}
+def _cost_row_id_of_read(
+    harness: RetrieveHarness,
+    forwarded_metadata: Callable[[RetrieveHarness], Mapping[str, object]],
+    logged_batch: LiteLLMBatch,
+) -> str | None:
+    logged_kwargs: Final = {"litellm_params": {"litellm_metadata": dict(forwarded_metadata(harness))}}
     return get_spend_logs_id(
         CallTypes.aretrieve_batch.value,
-        {"id": harness.litellm_aretrieve.return_value.id},
+        {"id": logged_batch.id},
         logged_kwargs,
         get_litellm_metadata_from_kwargs(logged_kwargs),
     )
@@ -3994,7 +4002,7 @@ def _cost_row_id_of_read(harness: RetrieveHarness) -> str | None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("managed_batches", "spend_rows", "read_id", "provider", "settled_under"),
+    ("managed_batches", "spend_rows", "read_id", "provider", "settled_under", "forwarded_metadata"),
     (
         pytest.param(
             (),
@@ -4002,6 +4010,7 @@ def _cost_row_id_of_read(harness: RetrieveHarness) -> str | None:
             _BEDROCK_JOB_ARN,
             "bedrock",
             _BEDROCK_JOB_MODEL_ENCODED_ID,
+            _provider_call_metadata,
             id="raw_read_of_a_model_encoded_batch",
         ),
         pytest.param(
@@ -4010,6 +4019,7 @@ def _cost_row_id_of_read(harness: RetrieveHarness) -> str | None:
             _BEDROCK_JOB_MODEL_ENCODED_ID,
             None,
             _BEDROCK_JOB_MODEL_ENCODED_ID,
+            _provider_call_metadata,
             id="model_encoded_read",
         ),
         pytest.param(
@@ -4018,9 +4028,27 @@ def _cost_row_id_of_read(harness: RetrieveHarness) -> str | None:
             _BEDROCK_JOB_ARN,
             "bedrock",
             _BEDROCK_JOB_UNIFIED_ID,
+            _provider_call_metadata,
             id="raw_read_of_a_unified_batch",
         ),
-        pytest.param((), (), _BEDROCK_JOB_ARN, "bedrock", _BEDROCK_JOB_ARN, id="raw_read_of_an_outside_batch"),
+        pytest.param(
+            (_managed_bedrock_job(),),
+            (),
+            _BEDROCK_JOB_UNIFIED_ID,
+            None,
+            _BEDROCK_JOB_UNIFIED_ID,
+            _router_call_metadata,
+            id="unified_read_logged_before_its_id_is_swapped_in",
+        ),
+        pytest.param(
+            (),
+            (),
+            _BEDROCK_JOB_ARN,
+            "bedrock",
+            _BEDROCK_JOB_ARN,
+            _provider_call_metadata,
+            id="raw_read_of_an_outside_batch",
+        ),
     ),
 )
 async def test_retrieve__every_read_of_a_batch_settles_its_cost_under_one_row(
@@ -4030,11 +4058,12 @@ async def test_retrieve__every_read_of_a_batch_settles_its_cost_under_one_row(
     read_id: str,
     provider: str | None,
     settled_under: str,
+    forwarded_metadata: Callable[[RetrieveHarness], Mapping[str, object]],
 ):
     retrieve_harness.router.registry.return_value.all.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
-    retrieve_harness.litellm_aretrieve.return_value = make_batch(
-        id=_BEDROCK_JOB_ARN, status="completed", output_file_id="s3://bucket/out"
-    )
+    provider_batch: Final = make_batch(id=_BEDROCK_JOB_ARN, status="completed", output_file_id="s3://bucket/out")
+    retrieve_harness.litellm_aretrieve.return_value = provider_batch
+    retrieve_harness.router.aretrieve_batch.return_value = provider_batch
     with (
         patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
         patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
@@ -4046,7 +4075,10 @@ async def test_retrieve__every_read_of_a_batch_settles_its_cost_under_one_row(
     ):
         await call_retrieve(retrieve_harness, read_id, provider=provider)
 
-    assert _cost_row_id_of_read(retrieve_harness) == f"{settled_under}{BATCH_COST_REQUEST_ID_SUFFIX}"
+    assert (
+        _cost_row_id_of_read(retrieve_harness, forwarded_metadata, provider_batch)
+        == f"{settled_under}{BATCH_COST_REQUEST_ID_SUFFIX}"
+    )
 
 
 @pytest.mark.asyncio
