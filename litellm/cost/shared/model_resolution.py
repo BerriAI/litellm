@@ -140,10 +140,12 @@ def bedrock_pricing_info(
     registration: Final = _bedrock_cost_registration(model)
     profile: Final = _invoked_model_id_profile(invoked_model_id, region_name) if invoked_model_id else None
     profile_prices: Final = cost_map_key_declared_prices(profile["key"]) if profile is not None else None
-    if profile is None or not profile_prices:
+    if not invoked_model_id or profile is None or not profile_prices:
         return cost_map_model_info(registration[0], None) if registration is not None else None
     overrides: Final = registration[1] if registration is not None and registration[0] != profile["key"] else {}
-    served_rates: Final = _served_model_rates(model, profile["key"])
+    served_rates: Final = pricing_with_overrides(
+        _served_model_rates(model, profile["key"]), _served_model_rates(invoked_model_id, profile["key"])
+    )
     if not overrides and not served_rates:
         return profile
     return cast(

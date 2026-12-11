@@ -4541,6 +4541,63 @@ def test_a_price_registered_for_a_plain_model_id_wins_over_the_built_in_row_of_i
     )
 
 
+
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        pytest.param({"model": "bedrock/eu-central-1/global.amazon.nova-2-lite-v1:0"}, id="region-path"),
+        pytest.param(
+            {"model": "bedrock/global.amazon.nova-2-lite-v1:0", "aws_region_name": "eu-central-1"},
+            id="aws-region-name",
+        ),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_a_plain_model_id_call_bills_cache_reads_at_the_model_id_rate_when_its_region_row_has_none(
+    deployment: dict[str, str], respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    profile: Final = "global.amazon.nova-2-lite-v1:0"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        profile,
+        {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "cache_read_input_token_cost": 1e-07,
+        },
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"bedrock/eu-central-1/{profile}",
+        {"litellm_provider": "bedrock", "mode": "chat", "input_cost_per_token": 3e-06, "output_cost_per_token": 5e-06},
+    )
+    respx_mock.post(
+        re.compile(r"https://bedrock-runtime\.eu-central-1\.amazonaws\.com/model/global\.amazon\.nova-2-lite-v1[^/]*/converse$")
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                **_CONVERSE_SIGNED_RESPONSE,
+                "usage": {"inputTokens": 10, "outputTokens": 4, "cacheReadInputTokens": 1000, "totalTokens": 1014},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model_id=profile,
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        **deployment,
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(10 * 3e-06 + 1000 * 1e-07 + 4 * 5e-06)
+
 def _converse_signed_stream_response() -> httpx.Response:
     return httpx.Response(
         200,
