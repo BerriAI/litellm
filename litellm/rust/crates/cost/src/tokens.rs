@@ -141,7 +141,7 @@ fn attempt<S: RowSource>(
         basis: basis.clone(),
         total: 0.0,
     };
-    Some(apply_adjustments(source, query, candidate, receipt).into())
+    Some(apply_adjustments(source, &query.header.adjustments, candidate, receipt).into())
 }
 
 fn quote_of<'a>(row: &'a impl LoweredRow, call: &CallContext, prompt_tokens: u64) -> Quote<'a> {
@@ -151,9 +151,9 @@ fn quote_of<'a>(row: &'a impl LoweredRow, call: &CallContext, prompt_tokens: u64
 }
 
 /// Applies the discount and margin the query asks for and settles the total
-fn apply_adjustments<S: RowSource>(
+pub(crate) fn apply_adjustments<S: RowSource>(
     source: &S,
-    query: &TokensQuery,
+    policy: &AdjustmentPolicy,
     candidate: &Candidate,
     receipt: Receipt,
 ) -> Receipt {
@@ -162,7 +162,7 @@ fn apply_adjustments<S: RowSource>(
         cost,
         discount,
         margin,
-    } = match &query.header.adjustments {
+    } = match policy {
         AdjustmentPolicy::None => Adjusted {
             cost: original,
             discount: Discount::default(),
