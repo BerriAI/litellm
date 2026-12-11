@@ -7,6 +7,7 @@ import json
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, cast
 
@@ -155,16 +156,31 @@ def langsmith_proxy(
         yield owned.gateway
 
 
-def _posted_runs(requests: list[Request]) -> tuple[Mapping[str, JsonValue], ...]:
-    def unzipped(body: bytes) -> bytes:
-        return gzip.decompress(body) if body[:2] == b"\x1f\x8b" else body
+def _unzipped(body: bytes) -> bytes:
+    return gzip.decompress(body) if body[:2] == b"\x1f\x8b" else body
 
-    return tuple(
-        run
-        for request in requests
-        if request.method == "POST" and request.target.endswith("/runs/batch")
-        for run in json.loads(unzipped(request.body)).get("post", [])
-    )
+
+@dataclass
+class _LangsmithRuns:
+    wire: Wire
+    posted: tuple[Mapping[str, JsonValue], ...] = ()
+
+    def mcp_runs(self, session: str) -> tuple[Mapping[str, JsonValue], ...]:
+        self.posted = (
+            *self.posted,
+            *(
+                run
+                for request in self.wire.drain()
+                if request.method == "POST" and request.target.endswith("/runs/batch")
+                for run in json.loads(_unzipped(request.body)).get("post", [])
+            ),
+        )
+        return tuple(
+            run
+            for run in self.posted
+            if session in json.dumps(run)
+            and cast("Mapping[str, JsonValue]", run["inputs"]).get("call_type") in ("list_mcp_tools", "call_mcp_tool")
+        )
 
 
 @pytest.fixture(scope="module")
@@ -398,7 +414,7 @@ def test_mcp_runs_sent_to_langsmith_never_name_the_callers_session_as_a_langsmit
         "server_label": "litellm",
         "require_approval": "never",
     }
-    received: Final[list[Request]] = []
+    delivered: Final = _LangsmithRuns(langsmith_runs)
     with scripted_peer(echo_tool("echo")) as peer, langsmith_proxy.scenario() as scenario:
         model: Final = scenario.model(api_base=tool_calling_provider.url + "/v1")
         server_id: Final = register_mcp(scenario, peer, alias)
@@ -416,18 +432,8 @@ def test_mcp_runs_sent_to_langsmith_never_name_the_callers_session_as_a_langsmit
         )
         assert answered.status_code == 200, answered.text
 
-        def mcp_runs() -> tuple[Mapping[str, JsonValue], ...]:
-            received.extend(langsmith_runs.drain())
-            return tuple(
-                run
-                for run in _posted_runs(received)
-                if session in json.dumps(run)
-                and cast("Mapping[str, JsonValue]", run["inputs"]).get("call_type")
-                in ("list_mcp_tools", "call_mcp_tool")
-            )
-
         runs: Final = eventually(
-            mcp_runs,
+            lambda: delivered.mcp_runs(session),
             lambda found: (
                 sorted(cast("Mapping[str, JsonValue]", run["inputs"])["call_type"] for run in found)
                 == ["call_mcp_tool", "call_mcp_tool", "list_mcp_tools", "list_mcp_tools"]
