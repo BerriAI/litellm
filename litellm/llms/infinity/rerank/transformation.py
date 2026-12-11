@@ -73,7 +73,7 @@ class InfinityRerankConfig(CohereRerankConfig):
         litellm_params: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         if api_key is None:
-            api_key = get_secret_str("INFINITY_API_KEY") or get_secret_str("INFINITY_API_KEY") or litellm.infinity_key
+            api_key = get_secret_str("INFINITY_API_KEY") or litellm.infinity_key
 
         default_headers: Final[dict[str, object]] = {
             "Authorization": f"Bearer {api_key}",
