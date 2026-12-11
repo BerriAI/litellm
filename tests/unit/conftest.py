@@ -140,7 +140,8 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
 def run_in_utc() -> None:
     os.environ["TZ"] = "UTC"  # test-quality-ok: the clock zone must be set before litellm imports
-    time.tzset()
+    if hasattr(time, "tzset"):
+        time.tzset()
 
 
 run_in_utc()
