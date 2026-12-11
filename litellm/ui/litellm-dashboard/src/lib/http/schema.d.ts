@@ -15714,7 +15714,10 @@ export interface paths {
          * Attach Realtime Call
          * @description Meter a Realtime WebRTC call that was created directly with OpenAI, on the calling key.
          *     The proxy joins the call's sideband with the API key of the model's deployment and logs and bills each of
-         *     its turns once. It only listens and sends nothing into the call. A call the proxy already meters answers 409.
+         *     its turns once, with the attach request's headers, such as its tags. It only listens, apart from one
+         *     `session.update` that changes nothing, which tells it the call's model. A call that runs another model than the
+         *     deployment answers 400, and a call the proxy already meters answers 409. It answers 400 too while
+         *     `general_settings.meter_webrtc_calls` is false, since the proxy then cannot join calls.
          *     The proxy cannot check which OpenAI project created a call, so keep the call id as secret as the ephemeral
          *     key, since any key allowed on the model that holds it can attach the call.
          */
@@ -24262,7 +24265,10 @@ export interface paths {
          * Attach Realtime Call
          * @description Meter a Realtime WebRTC call that was created directly with OpenAI, on the calling key.
          *     The proxy joins the call's sideband with the API key of the model's deployment and logs and bills each of
-         *     its turns once. It only listens and sends nothing into the call. A call the proxy already meters answers 409.
+         *     its turns once, with the attach request's headers, such as its tags. It only listens, apart from one
+         *     `session.update` that changes nothing, which tells it the call's model. A call that runs another model than the
+         *     deployment answers 400, and a call the proxy already meters answers 409. It answers 400 too while
+         *     `general_settings.meter_webrtc_calls` is false, since the proxy then cannot join calls.
          *     The proxy cannot check which OpenAI project created a call, so keep the call id as secret as the ephemeral
          *     key, since any key allowed on the model that holds it can attach the call.
          */

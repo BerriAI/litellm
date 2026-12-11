@@ -1,19 +1,25 @@
 import asyncio
 import contextlib
 import json
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from typing import Final
 
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
 from litellm.proxy.realtime_endpoints.sideband import (
+    ExpectedCallModel,
+    RedisScript,
+    RedisSidebandClaimStore,
     SidebandCallGone,
+    SidebandClaim,
+    SidebandClaims,
     SidebandClientWebSocket,
     SidebandJoin,
     SidebandJoined,
     SidebandNotJoined,
     SidebandRefusedByProxy,
+    SidebandRunsOtherModel,
     join_sideband,
     realtime_call_id,
 )
@@ -131,6 +137,26 @@ async def test_a_refused_sideband_finishes_releasing_its_holds_before_it_is_stop
     assert await asyncio.wait_for(outcome, 1) == "released"
 
 
+@pytest.mark.asyncio
+async def test_a_sideband_leaves_a_call_that_does_not_name_its_model_in_time() -> None:
+    asked: Final[list[str]] = []
+    left: Final = asyncio.Event()
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        asked.append(await client.receive_text())
+        with contextlib.suppress(WebSocketDisconnect):
+            _ = await client.receive_text()
+        left.set()
+
+    joined: Final = await join_sideband(
+        "/v1/realtime", _session, timeout=0.05, expected_model=ExpectedCallModel(name="gpt-realtime", is_translation=False)
+    )
+
+    assert joined == SidebandRunsOtherModel(model=None)
+    assert [json.loads(question) for question in asked] == [{"type": "session.update", "session": {"type": "realtime"}}]
+    await asyncio.wait_for(left.wait(), 1)
+
+
 _DROPPED: Final = ('{"type":"session.created"}',)
 _REFUSED: Final = ('{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 404"}}',)
 _RATE_LIMITED: Final = ('{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 429"}}',)
@@ -207,6 +233,56 @@ async def test_a_sideband_its_holder_stops_leaves_the_call_and_does_not_rejoin_i
 
     assert joined == SidebandJoined()
     assert opened == ["/v1/realtime"]
+
+
+@pytest.mark.asyncio
+async def test_a_sideband_its_holder_stops_while_it_waits_to_rejoin_does_not_rejoin_the_call() -> None:
+    opened: Final[list[str]] = []
+    dropped: Final = asyncio.Event()
+    stops: Final[asyncio.Future[Callable[[], None]]] = asyncio.get_running_loop().create_future()
+    supervised: Final = asyncio.Event()
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        opened.append(client.url.path)
+        await client.send_text('{"type":"session.created"}')
+        dropped.set()
+
+    async def _held(supervisor: Coroutine[object, object, None], stop: Callable[[], None]) -> None:
+        stops.set_result(stop)
+        await supervisor
+        supervised.set()
+
+    joined: Final = await join_sideband("/v1/realtime", _session, rejoin_delays=(60,), hold=_held)
+    await asyncio.wait_for(dropped.wait(), 1)
+    for _ in range(20):
+        await asyncio.sleep(0)
+    (await stops)()
+    await asyncio.wait_for(supervised.wait(), 1)
+
+    assert joined == SidebandJoined()
+    assert opened == ["/v1/realtime"]
+
+
+class _ClaimScripts:
+    """Answers each claim script the way the workers' shared Redis does while the claim is free."""
+
+    def __init__(self, encoded: bool) -> None:
+        self._encoded: Final = encoded
+
+    def async_register_script(self, script: str) -> RedisScript:
+        async def _run(_keys: Sequence[str], args: Sequence[str | int]) -> object:
+            claimant: Final = str(args[0])
+            return claimant.encode() if self._encoded else claimant
+
+        return _run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoded", [True, False], ids=["redis-answers-bytes", "redis-decodes-its-answers"])
+async def test_a_free_claim_in_the_shared_redis_is_taken_whichever_way_redis_encodes_its_answer(encoded: bool) -> None:
+    claims: Final = SidebandClaims(lambda: RedisSidebandClaimStore(_ClaimScripts(encoded)))
+
+    assert isinstance(await claims.claim("rtc_abc", fall_back_here=False), SidebandClaim)
 
 
 @pytest.mark.asyncio
