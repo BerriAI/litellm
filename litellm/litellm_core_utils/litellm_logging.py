@@ -749,6 +749,7 @@ def resolve_mantle_region_for_cost(
 _PER_CALL_LITELLM_PARAM_DICTS: Final = frozenset({"metadata", "litellm_metadata"})
 _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 _SERVED_ANTHROPIC_BODY: Final = TypeAdapter(dict[str, object])
+_RAW_REQUEST_BODY: Final = TypeAdapter(dict[str, object])
 _GOOGLE_USAGE_FIELDS: Final = frozenset(UsageMetadata.__annotations__)
 _REDACTED_RESULT: Final = TypeAdapter(object)
 _AGENT_PRICE: Final[TypeAdapter[float]] = TypeAdapter(Annotated[NonNegativeFloat, AllowInfNan(False)])
@@ -2219,9 +2220,14 @@ class Logging(LiteLLMLoggingBaseClass):
             return custom_logger
         return None
 
-    def _get_raw_request_body(self, data: dict[str, object] | str | None) -> dict[str, object]:
+    def _get_raw_request_body(self, data: dict[str, object] | str | bytes | None) -> dict[str, object]:
         if data is None:
             return {"error": "Received empty dictionary for raw request body"}
+        if isinstance(data, bytes):
+            try:
+                return _RAW_REQUEST_BODY.validate_json(data)
+            except ValidationError:
+                return {"error": f"Request body of {len(data)} bytes is not a JSON object, so it is not shown"}
         if isinstance(data, str):
             try:
                 return json.loads(data)

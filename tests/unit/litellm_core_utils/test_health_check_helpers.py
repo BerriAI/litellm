@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from fastapi.encoders import jsonable_encoder
 import responses
 import respx
 
@@ -2513,6 +2514,23 @@ async def test_embedding_mode_wildcard_health_check_probes_a_plain_model_id_befo
 
     assert "error" not in response, response
     assert _sent_models(upstream) == ["voyage-fixture-lite"]
+
+
+@pytest.mark.asyncio
+async def test_failed_transcription_wildcard_health_check_returns_a_json_serializable_raw_request(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(monkeypatch, "deepgram", {"deepgram/fixture-nova": ("audio_transcription", 1e-6)})
+    upstream: Final = respx_mock.post(url__startswith="https://api.deepgram.com/v1/listen").respond(
+        401, json={"err_code": "INVALID_AUTH", "err_msg": "Invalid credentials."}
+    )
+
+    response: Final = await ahealth_check({"model": "deepgram/*", "api_key": "fake-key"}, mode="audio_transcription")
+    encoded: Final = json.loads(json.dumps(jsonable_encoder(response)))
+
+    assert upstream.call_count == 1
+    assert "Invalid credentials" in encoded["error"]
+    assert encoded["raw_request_typed_dict"]["raw_request_api_base"].startswith("https://api.deepgram.com/v1/listen")
 
 
 @pytest.mark.asyncio
