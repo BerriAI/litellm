@@ -493,6 +493,59 @@ class LangfuseOtelLogger(OpenTelemetry):
                 span=span, kwargs=kwargs, metadata=metadata, input_json=input_json, output_json=output_json
             )
 
+        resolved_model_name: Final = LangfuseOtelLogger._resolve_logged_model_name(
+            kwargs=kwargs,
+            metadata=metadata,
+        )
+        if resolved_model_name:
+            safe_set_attribute(span, LangfuseLLMObsOTELAttributes.LLM_MODEL_NAME, resolved_model_name)
+            response_model_value: Final = (
+                response_obj.get("model")
+                if isinstance(response_obj, Mapping)
+                else getattr(response_obj, "model", None)
+            )
+            if response_model_value:
+                safe_set_attribute(span, "llm.response.model", resolved_model_name)
+
+    @staticmethod
+    def _resolve_logged_model_name(
+        kwargs: Mapping[str, object],
+        metadata: Mapping[str, object],
+    ) -> str | None:
+        """
+        Resolves the canonical logged model name matching SpendLogs
+        (standard_logging_object.model / model_group) so Langfuse OTEL spans
+        record the exact same model identifier as spend logs.
+        """
+        standard_logging_payload: Final = kwargs.get("standard_logging_object")
+        logged_model_name: str | None = None
+        logged_model_group: str | None = None
+
+        if isinstance(standard_logging_payload, Mapping):
+            raw_logged_model: Final = standard_logging_payload.get("model")
+            if isinstance(raw_logged_model, str) and raw_logged_model.strip():
+                logged_model_name = raw_logged_model.strip()
+            raw_logged_model_group: Final = standard_logging_payload.get("model_group")
+            if isinstance(raw_logged_model_group, str) and raw_logged_model_group.strip():
+                logged_model_group = raw_logged_model_group.strip()
+
+        if not logged_model_group and isinstance(metadata, Mapping):
+            raw_metadata_model_group: Final = metadata.get("model_group")
+            if isinstance(raw_metadata_model_group, str) and raw_metadata_model_group.strip():
+                logged_model_group = raw_metadata_model_group.strip()
+
+        if logged_model_name:
+            if "/" in logged_model_name:
+                return logged_model_name
+            if logged_model_group and "*" not in logged_model_group and "/" in logged_model_group:
+                return logged_model_group
+            return logged_model_name
+
+        if logged_model_group and "*" not in logged_model_group:
+            return logged_model_group
+
+        return None
+
     @staticmethod
     def _set_trace_fields(
         span: Span,
