@@ -2081,6 +2081,29 @@ async def test_pass_through_request_strips_client_guardrail_information(allow_cl
 
 
 @pytest.mark.asyncio
+async def test_pass_through_request_refused_before_its_upstream_logs_under_the_call_id_it_answers() -> None:
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=RuntimeError("refused by a pre-call hook"))
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        with pytest.raises(ProxyException) as refused:
+            await pass_through_request(
+                request=mock_request,
+                target="http://test.com",
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(),
+                custom_body={"model": "gpt-5.4-mini"},
+            )
+
+    logged: Final = mock_proxy_logging.post_call_failure_hook.await_args.kwargs["request_data"]
+    assert logged["litellm_call_id"] == refused.value.headers["x-litellm-call-id"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("currency", ["EUR", "USD"])
 async def test_pass_through_request_rejects_pricing_currency_before_any_hook_or_upstream(currency: str) -> None:
     mock_request: Final = MagicMock(spec=Request)

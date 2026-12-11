@@ -10263,6 +10263,7 @@ async def async_assistants_data_generator(response, user_api_key_dict: UserAPIKe
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=request_data,
+            dispatched_call_type=CallTypes.arun_thread.value,
         )
         verbose_proxy_logger.debug(
             "An error occurred: %s",
@@ -15548,7 +15549,7 @@ async def run_thread(
                         request_data=data,
                     ),
                     media_type="text/event-stream",
-                    headers={},  # Added empty headers dict, original call missed this argument
+                    headers={LITELLM_CALL_ID_HEADER: litellm_call_id},
                     request=request,
                 )
 
@@ -20713,7 +20714,12 @@ async def async_queue_request(
         return response
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=request_body
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data={
+                **(request_body if isinstance(request_body, dict) else {}),
+                "litellm_call_id": litellm_call_id,
+            },
         )
         failure: Final = _queued_call_failure(e)
         failure.headers = under_caller_headers(failure.headers, {LITELLM_CALL_ID_HEADER: litellm_call_id})

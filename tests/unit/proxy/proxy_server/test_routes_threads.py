@@ -15,8 +15,9 @@ Pins (PR2):
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import AbstractContextManager
-from typing import Callable, Final
+from typing import Callable, Final, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -315,16 +316,29 @@ def test_threads_routes_keep_the_mapped_provider_status(
     }
 
 
-@pytest.mark.parametrize(
-    ("method", "path", "router_method", "payload"),
-    [
-        ("POST", "/v1/threads", "acreate_thread", {}),
-        ("GET", "/v1/threads/thr_1", "aget_thread", None),
-        ("POST", "/v1/threads/thr_1/messages", "a_add_message", {"role": "user", "content": "hi"}),
-        ("GET", "/v1/threads/thr_1/messages", "aget_messages", None),
-        ("POST", "/v1/threads/thr_1/runs", "arun_thread", {"assistant_id": "asst_1"}),
-    ],
+FAILING_THREADS_CALLS: Final = (
+    ("POST", "/v1/threads", "acreate_thread", {}),
+    ("GET", "/v1/threads/thr_1", "aget_thread", None),
+    ("POST", "/v1/threads/thr_1/messages", "a_add_message", {"role": "user", "content": "hi"}),
+    ("GET", "/v1/threads/thr_1/messages", "aget_messages", None),
+    ("POST", "/v1/threads/thr_1/runs", "arun_thread", {"assistant_id": "asst_1"}),
+    ("POST", "/v1/threads/thr_1/runs", "arun_thread", {"assistant_id": "asst_1", "stream": True}),
 )
+
+
+def _fail_threads_call(router: MagicMock, router_method: str, payload: dict[str, object] | None) -> None:
+    not_found: Final = litellm.NotFoundError(
+        message="NotFoundError: OpenAIException - Error code: 404", model="gpt-5.4-mini", llm_provider="openai"
+    )
+    if payload is None or payload.get("stream") is not True:
+        getattr(router, router_method).side_effect = not_found
+        return
+    run_stream: Final = MagicMock()
+    run_stream.__aenter__.side_effect = not_found
+    router.arun_thread.return_value = run_stream
+
+
+@pytest.mark.parametrize(("method", "path", "router_method", "payload"), FAILING_THREADS_CALLS)
 def test_failed_threads_call_answers_and_logs_under_the_callers_call_id(
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
@@ -333,13 +347,11 @@ def test_failed_threads_call_answers_and_logs_under_the_callers_call_id(
     method: str,
     path: str,
     router_method: str,
-    payload: dict[str, str] | None,
+    payload: dict[str, object] | None,
 ) -> None:
     failure_hook: Final = AsyncMock(return_value=None)
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
-    getattr(patched_threads, router_method).side_effect = litellm.NotFoundError(
-        message="NotFoundError: OpenAIException - Error code: 404", model="gpt-5.4-mini", llm_provider="openai"
-    )
+    _fail_threads_call(patched_threads, router_method, payload)
     with auth_as():
         response: Final = client.request(method, path, json=payload, headers={"x-litellm-call-id": "caller-call-id"})
     assert failure_hook.await_args is not None
@@ -350,3 +362,58 @@ def test_failed_threads_call_answers_and_logs_under_the_callers_call_id(
         logged["request_data"]["litellm_call_id"],
         logged["dispatched_call_type"],
     ) == (404, "caller-call-id", "caller-call-id", router_method)
+
+
+@pytest.mark.parametrize(("method", "path", "router_method", "payload"), FAILING_THREADS_CALLS)
+def test_failed_threads_calls_without_a_call_id_each_answer_and_log_under_their_own_id(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_threads: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    router_method: str,
+    payload: dict[str, object] | None,
+) -> None:
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+    _fail_threads_call(patched_threads, router_method, payload)
+    with auth_as():
+        answered_ids: Final = tuple(
+            client.request(method, path, json=payload).headers["x-litellm-call-id"] for _ in range(2)
+        )
+    logged_ids: Final = tuple(call.kwargs["request_data"]["litellm_call_id"] for call in failure_hook.await_args_list)
+    assert (logged_ids, len(set(answered_ids))) == (answered_ids, 2)
+
+
+def test_a_streamed_run_that_fails_after_its_keepalive_logs_under_the_callers_call_id(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_threads: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+
+    async def fail_after_a_keepalive(**_: object) -> NoReturn:
+        await asyncio.sleep(0.3)
+        raise litellm.NotFoundError(
+            message="NotFoundError: OpenAIException - Error code: 404", model="gpt-5.4-mini", llm_provider="openai"
+        )
+
+    patched_threads.arun_thread.side_effect = fail_after_a_keepalive
+    with auth_as():
+        response: Final = client.post(
+            "/v1/threads/thr_1/runs",
+            json={"assistant_id": "asst_1", "stream": True},
+            headers={"x-litellm-call-id": "caller-call-id"},
+        )
+    assert failure_hook.await_args is not None
+    logged: Final = failure_hook.await_args.kwargs
+    assert (
+        response.status_code,
+        response.content.startswith(b": ping"),
+        logged["request_data"]["litellm_call_id"],
+        logged["dispatched_call_type"],
+    ) == (200, True, "caller-call-id", "arun_thread")
