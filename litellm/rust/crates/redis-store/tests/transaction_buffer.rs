@@ -314,6 +314,47 @@ async fn a_client_denied_scripting_can_still_publish_bounded_legacy_spend(
 
 #[rstest]
 #[tokio::test]
+async fn a_retry_without_receipts_sends_only_the_lists_redis_refused(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let daily_key = "litellm_daily_spend_update_buffer";
+    raw.send(commands::set(
+        daily_key,
+        "wrong type",
+        Duration::from_secs(90),
+    ))
+    .await
+    .unwrap();
+    deployment
+        .cli_on_every_node(&["ACL", "SETUSER", "default", "-@scripting"])
+        .await
+        .unwrap();
+    let buffer = TransactionBuffer::new(raw.clone());
+    let mut batch = LegacySpendBatch::fresh([
+        (Queue::Balances, "charge".to_owned()),
+        (Queue::DailyUser, "day".to_owned()),
+    ]);
+
+    let refused = buffer.publish_legacy_owed(&mut batch).await;
+    raw.send(commands::del(&[daily_key])).await.unwrap();
+    let retried = buffer.publish_legacy_owed(&mut batch).await;
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(
+        (
+            retried.unwrap(),
+            batch.is_empty(),
+            buffer.pop(Queue::Balances, 2).await.unwrap(),
+            buffer.pop(Queue::DailyUser, 2).await.unwrap(),
+        ),
+        ((), true, values(&["charge"]), values(&["day"]))
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn retrying_a_partial_legacy_batch_only_publishes_the_missing_family(
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
 ) {

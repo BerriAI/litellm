@@ -72,6 +72,22 @@ impl LegacySpendBatch {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Takes out each queue whose outcome is a success, in the batch's queue order, and answers
+    /// the first failure. What stays is what a retry owes.
+    fn settle(&mut self, outcomes: Vec<Result<usize, Error>>) -> Result<(), Error> {
+        let mut outcomes = outcomes.into_iter();
+        let mut first_failure = None;
+        self.entries.retain(|_| match outcomes.next() {
+            Some(Ok(_)) => false,
+            Some(Err(error)) => {
+                first_failure.get_or_insert(error);
+                true
+            }
+            None => true,
+        });
+        first_failure.map_or(Ok(()), Err)
+    }
 }
 
 /// What a pipelined drain took from one queue, and the failure that cut it short.
@@ -268,6 +284,22 @@ impl TransactionBuffer {
 
     /// The length of each queue after it took the batch's values, in the batch's queue order.
     pub async fn publish_legacy(&self, batch: &LegacySpendBatch) -> Result<Vec<usize>, Error> {
+        self.publish_each(batch).await?.into_iter().collect()
+    }
+
+    /// Publishes `batch` and takes out of it each queue Redis confirmed, so after a failure it
+    /// holds only what a retry owes. A confirmed queue is then never sent again: its receipt
+    /// lasts a day and a retry can outlast it, and a client denied scripting has no receipt.
+    pub async fn publish_legacy_owed(&self, batch: &mut LegacySpendBatch) -> Result<(), Error> {
+        let outcomes = self.publish_each(batch).await?;
+        batch.settle(outcomes)
+    }
+
+    /// What each queue answered to the batch's values, in the batch's queue order.
+    async fn publish_each(
+        &self,
+        batch: &LegacySpendBatch,
+    ) -> Result<Vec<Result<usize, Error>>, Error> {
         if batch.is_empty() {
             return Ok(Vec::new());
         }
@@ -295,7 +327,11 @@ impl TransactionBuffer {
             replies.push(pipeline.add(commands::eval_source(PUBLISH_ONCE, &[key, &receipt], args)));
         }
         pipeline.flush().await;
-        Ok(try_join_all(replies.into_iter().map(Declared::resolve)).await?)
+        Ok(join_all(replies.into_iter().map(Declared::resolve))
+            .await
+            .into_iter()
+            .map(|reply| reply.map_err(Error::from))
+            .collect())
     }
 
     pub async fn gateway_counts(&self, rows: &[GatewayCount]) -> Result<(), Error> {

@@ -102,22 +102,24 @@ fn entries(rows: &[QueuedSpendLog], keep_logs: bool) -> Vec<(Queue, String)> {
 trait Lists: Sync {
     type Refused;
 
+    /// Publishes `batch` and leaves in it only what a retry owes.
     fn publish(
         &self,
-        batch: &LegacySpendBatch,
+        batch: &mut LegacySpendBatch,
     ) -> impl Future<Output = Result<(), Self::Refused>> + Send;
 }
 
 impl Lists for TransactionBuffer {
     type Refused = litellm_redis_store::Error;
 
-    async fn publish(&self, batch: &LegacySpendBatch) -> Result<(), Self::Refused> {
-        self.publish_legacy(batch).await.map(drop)
+    async fn publish(&self, batch: &mut LegacySpendBatch) -> Result<(), Self::Refused> {
+        self.publish_legacy_owed(batch).await
     }
 }
 
-/// The batch a refused publish left, retried under the same delivery ID before another is built.
-/// With scripting, receipts let a previously successful list skip its retry.
+/// What a refused publish left of its batch, retried under the same delivery ID before another is
+/// built. A list Redis confirmed is not sent again, and with scripting a receipt keeps a list
+/// whose answer was lost from taking its values twice.
 #[derive(Default)]
 struct Unsent(tokio::sync::Mutex<Option<LegacySpendBatch>>);
 
@@ -134,7 +136,7 @@ impl Unsent {
             if unsent.is_none() {
                 *unsent = next();
             }
-            let Some(batch) = unsent.as_ref() else {
+            let Some(batch) = unsent.as_mut() else {
                 return Ok(());
             };
             if !batch.is_empty() {
@@ -296,7 +298,7 @@ mod tests {
     impl Lists for Counted {
         type Refused = ();
 
-        async fn publish(&self, _: &LegacySpendBatch) -> Result<(), ()> {
+        async fn publish(&self, _: &mut LegacySpendBatch) -> Result<(), ()> {
             if self.down.load(Ordering::SeqCst) {
                 return Err(());
             }
