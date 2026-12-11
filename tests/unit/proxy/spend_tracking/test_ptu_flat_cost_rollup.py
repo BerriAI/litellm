@@ -1474,7 +1474,7 @@ async def test_days_pruned_long_before_the_backfill_window_do_not_widen_it(opens
 
 
 @pytest.mark.asyncio
-async def test_scheduled_rollup_backfills_nothing_when_the_pruned_days_cannot_be_read():
+async def test_yesterdays_rollup_stands_and_the_catch_up_is_skipped_when_the_pruned_days_cannot_be_read():
     table = _FakeSentinelTable()
     yesterday: Final = _SCHEDULED_NOW.date() - timedelta(days=1)
     prisma = _prisma_for(

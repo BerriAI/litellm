@@ -30,7 +30,7 @@ class RecordingReadTransaction:
     def __init__(self, query_raw: AsyncMock, daily_rows_pruned_before: str | Exception | None = None) -> None:
         self.statements: tuple[str, ...] = ()
         self.query_raw: AsyncMock = query_raw
-        self.daily_rows_pruned_before: Final = daily_rows_pruned_before
+        self.daily_rows_pruned_before: str | Exception | None = daily_rows_pruned_before
         self.pruned_before_reads: int = 0
 
     async def execute_raw(self, sql: str) -> int:
@@ -83,8 +83,7 @@ def statement_timeout_error() -> DataError:
 
 
 class _DelegatingReadTransaction:
-    """``read_db.tx()`` of a hand-written prisma fake: raw reads go to the fake's ``db.query_raw``, except the read
-    of the day the daily spend rollups are pruned before, which finds none recorded."""
+    """``read_db.tx()`` of a hand-written prisma fake: raw reads go to the fake's ``db.query_raw``."""
 
     def __init__(self, db: object) -> None:
         self.db: Final = db

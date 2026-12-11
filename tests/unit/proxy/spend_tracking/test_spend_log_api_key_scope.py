@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from litellm.proxy.spend_tracking.spend_log_api_key_scope import (
+    SPEND_LOG_API_KEY_SCOPE_MAX_KEYS,
     spend_log_api_keys_for_teams,
     spend_log_api_keys_for_user,
 )
@@ -54,13 +55,10 @@ async def test_a_window_whose_daily_rows_are_all_kept_is_narrowed_to_the_owners_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner_keys", [_user_keys, _team_keys])
 @pytest.mark.parametrize("start", [_LOOKUP_READS_THE_LAST_PRUNED_DAY, date(2026, 1, 29), date(2025, 6, 1)])
-async def test_a_window_whose_lookup_would_read_a_pruned_day_is_not_narrowed_and_skips_the_lookup(
-    owner_keys: OwnerKeys, start: date
-):
-    prisma, lookup, _ = _owner_keys(_PRUNED_BEFORE)
+async def test_a_window_whose_lookup_reads_a_pruned_day_is_not_narrowed(owner_keys: OwnerKeys, start: date):
+    prisma, _, _ = _owner_keys(_PRUNED_BEFORE)
 
     assert await owner_keys(prisma, start) is None
-    assert lookup.await_count == 0
 
 
 @pytest.mark.asyncio
@@ -73,18 +71,45 @@ async def test_with_no_day_recorded_any_window_is_narrowed_by_the_one_lookup_it_
     prisma, lookup, transaction = _owner_keys(None)
 
     assert await owner_keys(prisma, date(2000, 1, 1)) == _NARROWED
-    assert [call.args[1:] for call in lookup.await_args_list] == [(owner, "1999-12-31", "2026-02-21", 5001)]
+    assert [call.args[1:] for call in lookup.await_args_list] == [
+        (owner, "1999-12-31", "2026-02-21", SPEND_LOG_API_KEY_SCOPE_MAX_KEYS + 1)
+    ]
     assert transaction.pruned_before_reads == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_keys", [_user_keys, _team_keys])
+async def test_an_owner_with_no_known_key_is_not_narrowed_without_reading_the_recorded_day(owner_keys: OwnerKeys):
+    prisma: Final = MagicMock()
+    transaction: Final = statement_timeout_reads(
+        prisma, AsyncMock(return_value=[]), daily_rows_pruned_before=RuntimeError("database is down")
+    )
+
+    assert await owner_keys(prisma, date(2026, 2, 1)) is None
+    assert transaction.pruned_before_reads == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_keys", [_user_keys, _team_keys])
+async def test_a_window_the_cleanup_prunes_while_its_keys_are_looked_up_is_not_narrowed(owner_keys: OwnerKeys):
+    prisma: Final = MagicMock()
+
+    async def lookup_then_cleanup(sql: str, *args: object) -> list[dict[str, str]]:
+        transaction.daily_rows_pruned_before = "2026-02-10"
+        return [{"api_key": "sk-live"}]
+
+    transaction: Final = statement_timeout_reads(prisma, AsyncMock(side_effect=lookup_then_cleanup))
+
+    assert await owner_keys(prisma, date(2026, 2, 1)) is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner_keys", [_user_keys, _team_keys])
 @pytest.mark.parametrize("failure", [RuntimeError("database is down"), statement_timeout_error()])
 async def test_a_window_is_not_narrowed_when_the_recorded_day_cannot_be_read(owner_keys: OwnerKeys, failure: Exception):
-    prisma, lookup, _ = _owner_keys(failure)
+    prisma, _, _ = _owner_keys(failure)
 
     assert await owner_keys(prisma, date(2026, 2, 1)) is None
-    assert lookup.await_count == 0
 
 
 @pytest.mark.asyncio
