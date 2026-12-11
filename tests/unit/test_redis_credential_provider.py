@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from redis.exceptions import AuthenticationError
 
 from litellm._logging import verbose_logger
 from litellm._redis_credential_provider import ElastiCacheIAMCredentialProvider, RefreshingPasswordCredentialProvider
@@ -338,7 +339,7 @@ def test_refreshing_password_provider_warns_once_per_outage_and_never_logs_the_p
 def test_refreshing_password_provider_fails_the_connection_when_no_password_was_ever_read():
     provider = _refreshing_provider(_Secret(None), _Clock())
 
-    with pytest.raises(RuntimeError, match="CACHE_PASSWORD"):
+    with pytest.raises(AuthenticationError, match="CACHE_PASSWORD"):
         provider.get_credentials()
 
 

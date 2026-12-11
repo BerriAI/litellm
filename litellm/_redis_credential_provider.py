@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from urllib.parse import urlencode
 
 from redis.credentials import CredentialProvider
+from redis.exceptions import AuthenticationError
 
 from litellm._logging import verbose_logger
 
@@ -210,14 +211,14 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
             self._read_is_failing = read is None
             password: Final = read if read is not None else (None if self._held is None else self._held[0])
             if password is None:
-                raise RuntimeError(f"Unable to read the Redis password from secret {self._secret_name}")
+                raise AuthenticationError(f"Unable to read the Redis password from secret {self._secret_name}")
             self._held = (password, self._clock() + self._refresh_seconds)
             return password
 
     def _run_read(self, reading: Future[str]) -> None:
         try:
             reading.set_result(self._kept(*self._read_outcome()))
-        except RuntimeError as error:
+        except AuthenticationError as error:
             reading.set_exception(error)
         finally:
             with self._lock:

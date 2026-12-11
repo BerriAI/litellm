@@ -211,6 +211,15 @@ fn is_true(text: &str) -> bool {
     matches!(text.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
 }
 
+/// Python's `_coerces_to_true` over a `password_refresh` string, after `get_secret` resolves an `os.environ/`
+/// reference the way `password_refresh_enabled` does.
+fn text_asks(text: &str, environment: &dyn Lookup) -> bool {
+    match text.strip_prefix("os.environ/") {
+        Some(name) => environment.get(name).is_some_and(|value| is_true(&value)),
+        None => is_true(text),
+    }
+}
+
 /// Whether the config or the environment turns on `password_refresh`, which the Python proxy reads to re-read a
 /// rotated Redis password and the gateway's own Redis clients do not support.
 fn asks_for_password_refresh(config: &Config, environment: &dyn Lookup) -> bool {
@@ -219,7 +228,10 @@ fn asks_for_password_refresh(config: &Config, environment: &dyn Lookup) -> bool 
             .and_then(|settings| settings.fields().get("password_refresh"))
             .is_some_and(|value| match value {
                 litellm_config::Value::Bool(on) => *on,
-                litellm_config::Value::String(text) => is_true(text),
+                litellm_config::Value::String(text) => text_asks(text, environment),
+                litellm_config::Value::Number(number) => {
+                    number.as_f64().is_some_and(|number| number != 0.0)
+                }
                 _ => false,
             })
     };
@@ -231,7 +243,10 @@ fn asks_for_password_refresh(config: &Config, environment: &dyn Lookup) -> bool 
         .and_then(|kwargs| kwargs.get("password_refresh"))
         .is_some_and(|value| match value {
             serde_json::Value::Bool(on) => *on,
-            serde_json::Value::String(text) => is_true(text),
+            serde_json::Value::String(text) => text_asks(text, environment),
+            serde_json::Value::Number(number) => {
+                number.as_f64().is_some_and(|number| number != 0.0)
+            }
             _ => false,
         });
     block_asks(redis_cache_params(config))
@@ -427,6 +442,16 @@ mod tests {
         true
     )]
     #[case::environment("model_list: []", &[("REDIS_PASSWORD_REFRESH", "yes")], true)]
+    #[case::reference(
+        "general_settings:\n  coordination_redis:\n    host: redis\n    password_refresh: os.environ/REFRESH_FLAG",
+        &[("REFRESH_FLAG", "true")],
+        true
+    )]
+    #[case::number(
+        "litellm_settings:\n  cache: true\n  cache_params:\n    type: redis\n    host: redis\n    password_refresh: 1",
+        &[],
+        true
+    )]
     #[case::off(
         "general_settings:\n  coordination_redis:\n    host: redis\n    password_refresh: false",
         &[("REDIS_PASSWORD_REFRESH", "false")],

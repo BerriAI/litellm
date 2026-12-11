@@ -5295,6 +5295,14 @@ def _router_settings_keeping_refreshed_reference(
     return _block_keeping_refreshed_reference(resolved, raw, kept)
 
 
+@lru_cache(maxsize=None)
+def _warn_password_refresh_unsupported(cache_type: str) -> None:
+    verbose_proxy_logger.warning(
+        "password_refresh only refreshes the redis cache type, so the %s cache keeps the password it read at startup",
+        cache_type,
+    )
+
+
 def _section_keeping_refreshed_password(section: str, settings: object, raw_settings: object, switch: object) -> object:
     resolved_settings: Final = _str_keyed(settings)
     raw: Final = _str_keyed(raw_settings)
@@ -5307,9 +5315,11 @@ def _section_keeping_refreshed_password(section: str, settings: object, raw_sett
     raw_block: Final = None if block_name is None else _str_keyed(raw.get(block_name))
     if block_name is None or resolved_block is None or raw_block is None:
         return settings
-    if section == "litellm_settings" and resolved_block.get("type", "redis") != "redis":
-        return settings
     setting: Final = raw_block.get("password_refresh")
+    if section == "litellm_settings" and resolved_block.get("type", "redis") != "redis":
+        if litellm._redis.password_refresh_enabled(setting if setting is not None else switch):
+            _warn_password_refresh_unsupported(str(resolved_block.get("type")))
+        return settings
     kept_block: Final = _block_keeping_refreshed_reference(
         resolved_block,
         raw_block,

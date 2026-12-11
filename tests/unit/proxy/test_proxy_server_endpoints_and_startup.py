@@ -14214,6 +14214,21 @@ def test_config_load_keeps_a_refreshed_redis_url_as_its_reference_when_it_holds_
     assert config["general_settings"]["coordination_redis"] == {"url": "resolved-url", "password": "resolved"}
 
 
+def test_config_load_says_once_that_a_semantic_cache_password_is_not_refreshed(caplog):
+    proxy_server_module._warn_password_refresh_unsupported.cache_clear()
+    block = {"type": "redis-semantic", "password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True}
+    raw = _redis_blocks_config(block, {})
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        for _ in range(2):
+            proxy_server_module.keeping_refreshed_redis_passwords(resolved=raw, raw=raw)
+
+    assert [record.getMessage() for record in caplog.records if "password_refresh only" in record.getMessage()] == [
+        "password_refresh only refreshes the redis cache type, so the redis-semantic cache keeps the password it "
+        "read at startup"
+    ]
+
+
 def test_config_load_leaves_a_config_with_non_string_keys_as_it_resolved():
     """YAML reads a bare `on` or `1` key as a bool or an int. Such a config has no Redis block to refresh by
     name, and it must load the way it did before the refresh existed."""

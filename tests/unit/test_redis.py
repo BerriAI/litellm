@@ -14,7 +14,7 @@ import redis
 import redis.asyncio as async_redis
 from redis.asyncio.connection import AbstractConnection
 from redis.credentials import CredentialProvider
-from redis.exceptions import RedisClusterException, RedisError
+from redis.exceptions import AuthenticationError, RedisClusterException, RedisError
 
 import litellm
 from litellm._redis import (
@@ -27,13 +27,13 @@ from litellm._redis import (
     _get_redis_kwargs,
     _get_redis_url_kwargs,
     _pretty_print_redis_config,
+    _sentinel_auth_kwargs,
     _uses_tls,
     get_redis_async_client,
     get_redis_client,
     get_redis_connection_pool,
     get_redis_url_from_environment,
     merge_redis_kwargs,
-    _sentinel_auth_kwargs,
     password_refresh_enabled,
     refreshed_reference_keys,
     resolve_secret_references,
@@ -3528,14 +3528,15 @@ def test_password_refresh_leaves_a_url_without_a_password_as_main_does(clean_red
     assert "password" not in redis_kwargs
 
 
-def test_password_refresh_prefers_the_username_setting_over_the_one_in_the_url(
+def test_password_refresh_logs_in_as_the_url_user_as_main_does_over_a_username_setting(
     clean_redis_environment, password_read_every_connection
 ):
+    """redis-py lets a url's credentials override the username keyword, so main logs in as the url's user."""
     with patch.dict(os.environ, {"CACHE_URL": _url_with_credentials("url%20user")}):
         redis_kwargs = _get_redis_client_logic(url="os.environ/CACHE_URL", username="acl-user", password_refresh=True)
         credentials = redis_kwargs["credential_provider"].get_credentials()
 
-    assert credentials == ("acl-user", _URL_PASSWORD)
+    assert credentials == ("url user", _URL_PASSWORD)
 
 
 def test_password_refresh_says_when_it_can_only_re_read_the_process_environment(
@@ -3725,7 +3726,7 @@ def test_password_refresh_is_armed_for_a_named_secret_that_has_no_value_yet(
         host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD_NOT_CREATED_YET", password_refresh=True
     )["credential_provider"]
 
-    with pytest.raises(RuntimeError, match="CACHE_PASSWORD_NOT_CREATED_YET"):
+    with pytest.raises(AuthenticationError, match="CACHE_PASSWORD_NOT_CREATED_YET"):
         provider.get_credentials()
     with patch.dict(os.environ, {"CACHE_PASSWORD_NOT_CREATED_YET": "created-later"}):
         assert provider.get_credentials() == ("created-later",)
