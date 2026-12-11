@@ -12,6 +12,7 @@ from pydantic import ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
+from litellm.cost.realtime.calculator import responses_ws_billable_payloads
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
 from litellm.cost.shared.utils import (
     generic_cost_per_token,
@@ -20,6 +21,7 @@ from litellm.cost.shared.utils import (
     google_maps_grounding_requests,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list
+from litellm.router_rust.surface.replay import operator_registries
 from litellm.types.llms.openai import (
     FileSearchTool,
     ResponsesAPIResponse,
@@ -54,8 +56,6 @@ def _first_set(values: Iterable[object]) -> object:
 
 
 def _operator_deployments() -> Iterable[Mapping[str, object]]:
-    from litellm.router_rust.surface.replay import operator_registries
-
     return itertools.chain.from_iterable(
         registry._core_model_list  # pyright: ignore[reportPrivateUsage]  # live operator deployments
         for registry in operator_registries()
@@ -507,8 +507,6 @@ class StandardBuiltInToolCostTracking:
     @staticmethod
     def _handle_image_generation_cost(response_object: object, custom_llm_provider: str | None) -> float:
         if isinstance(response_object, LiteLLMRealtimeStreamLoggingObject):
-            from litellm.cost.realtime.calculator import responses_ws_billable_payloads
-
             return sum(
                 StandardBuiltInToolCostTracking._image_generation_svg_authoring_cost(
                     StandardBuiltInToolCostTracking._completed_image_generation_items(
