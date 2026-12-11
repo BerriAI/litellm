@@ -1206,7 +1206,7 @@ async def _arealtime(
             litellm_metadata=session_litellm_metadata,
         )
     elif _custom_llm_provider == "zoom_ai":
-        await ZoomAIRealtime(think_provider=zoom_ai_think_provider(deployment_params)).async_realtime(
+        await ZoomAIRealtime(think_provider=zoom_ai_think_provider(model, deployment_params)).async_realtime(
             model=model,
             websocket=websocket,
             logging_obj=litellm_logging_obj,
@@ -1453,9 +1453,7 @@ async def realtime_health_check(
             api_base=resolved_api_base or "https://api.x.ai/v1", query_params={"model": model}
         )
     elif custom_llm_provider == "zoom_ai":
-        url = ZoomAIRealtime().construct_url(
-            api_base=resolved_api_base or ZOOM_AI_VOICE_AGENT_URL, query_params={"model": model}
-        )
+        return await ZoomAIRealtime().health_check(api_base=resolved_api_base, api_key=health_check_api_key)
     elif custom_llm_provider == "vertex_ai":
         if is_vertex_speech_to_text_model(model):
             raise ValueError(

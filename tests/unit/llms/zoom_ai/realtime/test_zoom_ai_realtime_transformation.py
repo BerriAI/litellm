@@ -297,15 +297,29 @@ async def test_zoom_beta_item_created_event_reaches_the_client_under_its_ga_name
     assert _JSON.validate_json(await backend.recv()) == {"type": "conversation.item.added", "item": {"id": "item_1"}}
 
 
-def test_a_deployment_without_byol_params_uses_zoom_built_in_llm() -> None:
-    assert zoom_ai_think_provider({"model": "zoom_ai/voice-agent", "api_key": "<ZOOM_KEY>"}) is None
+def test_a_voice_agent_deployment_uses_zoom_built_in_llm() -> None:
+    assert zoom_ai_think_provider("voice-agent", {"model": "zoom_ai/voice-agent", "api_key": "<ZOOM_KEY>"}) is None
+
+
+def test_byol_params_on_the_standard_voice_agent_are_refused_so_billing_matches_the_model() -> None:
+    with pytest.raises(ValueError, match="need model zoom_ai/voice-agent-byol") as rejection:
+        zoom_ai_think_provider("voice-agent", {"byol_api_key": "<BYOL_KEY>"})
+
+    assert "<BYOL_KEY>" not in str(rejection.value)
+
+
+def test_a_byol_deployment_without_its_llm_is_refused() -> None:
+    with pytest.raises(ValidationError):
+        zoom_ai_think_provider("voice-agent-byol", {"model": "zoom_ai/voice-agent-byol", "api_key": "<ZOOM_KEY>"})
 
 
 def test_a_rejected_byol_config_never_echoes_the_key() -> None:
     with pytest.raises(ValidationError) as rejection:
-        zoom_ai_think_provider({"byol_provider": "gemini", "byol_model": "gemini-3", "byol_api_key": "<BYOL_KEY>"})
+        zoom_ai_think_provider(
+            "voice-agent-byol", {"byol_provider": "gemini", "byol_model": "gemini-3", "byol_api_key": "<BYOL_KEY>"}
+        )
 
     assert "<BYOL_KEY>" not in str(rejection.value)
     assert "<BYOL_KEY>" not in repr(zoom_ai_think_provider(
-        {"byol_provider": "openai", "byol_model": "gpt-5.5", "byol_api_key": "<BYOL_KEY>"}
+        "voice-agent-byol", {"byol_provider": "openai", "byol_model": "gpt-5.5", "byol_api_key": "<BYOL_KEY>"}
     ))

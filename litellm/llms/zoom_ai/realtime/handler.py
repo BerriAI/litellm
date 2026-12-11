@@ -3,8 +3,9 @@
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
-from litellm.constants import ZOOM_AI_VOICE_AGENT_URL
+from litellm.constants import REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES, ZOOM_AI_VOICE_AGENT_URL
 from litellm.llms.base_llm.realtime.transformation import RealtimeBackend
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.realtime import RealtimeQueryParams
 
 from ...openai.realtime.handler import OpenAIRealtime
@@ -41,3 +42,16 @@ class ZoomAIRealtime(OpenAIRealtime):
 
     def _wrap_backend(self, backend: "ClientConnection", *, drop_params: bool) -> RealtimeBackend:
         return ZoomAIVoiceAgentBackend(backend, think_provider=self._think_provider, drop_params=drop_params)
+
+    async def health_check(self, api_base: str | None, api_key: str | None) -> bool:
+        import websockets
+
+        url: Final = self._construct_url(api_base or self._get_default_api_base(), {})
+        async with websockets.connect(
+            url,
+            additional_headers=self._get_additional_headers(api_key or get_secret_str("ZOOM_AI_API_KEY") or ""),
+            max_size=REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
+            ssl=self._get_ssl_config(url),
+            subprotocols=self._subprotocols(),
+        ):
+            return True

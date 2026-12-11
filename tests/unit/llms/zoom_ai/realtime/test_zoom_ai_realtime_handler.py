@@ -5,13 +5,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import TypeAdapter
-from websockets.asyncio.server import ServerConnection, serve
+from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.http11 import Request
 from websockets.typing import Subprotocol
 
+import litellm
 from litellm.llms.zoom_ai.common_utils import ZOOM_AI_TRACKING_ID_PREFIX
-from litellm.llms.zoom_ai.realtime.handler import ZoomAIRealtime
-from litellm.llms.zoom_ai.realtime.transformation import ZoomAIThinkProvider
+from litellm.realtime_api.main import realtime_health_check
 
 _JSON: Final = TypeAdapter(object)
 _ADDRESS: Final = TypeAdapter(tuple[str, int])
@@ -33,6 +33,20 @@ class _FakeVoiceAgent:
         )
         self.received.extend([_JSON.validate_json(await connection.recv()) for _ in range(2)])
 
+    def serve(self) -> "serve":
+        return serve(
+            self.handle,
+            "127.0.0.1",
+            0,
+            subprotocols=[Subprotocol("voice-agent.zoom.v1"), Subprotocol("voice-agent.zoom.v2")],
+            process_request=self.record_handshake,
+        )
+
+
+def _voice_agent_url(server: Server) -> str:
+    _, port = _ADDRESS.validate_python(next(iter(server.sockets)).getsockname())
+    return f"http://127.0.0.1:{port}/v2/ws/aiservices/voice-agent/live"
+
 
 @pytest.mark.asyncio
 async def test_a_session_opens_the_v2_voice_agent_and_starts_it_with_the_deployment_llm() -> None:
@@ -52,28 +66,23 @@ async def test_a_session_opens_the_v2_voice_agent_and_starts_it_with_the_deploym
         send_text=AsyncMock(side_effect=client_received.append),
         close=AsyncMock(),
     )
-    byol: Final = ZoomAIThinkProvider.model_validate(
-        {"type": "openai", "model": "gpt-5.5", "api_key": "<BYOL_KEY>"}
-    )
-
-    async with serve(
-        voice_agent.handle,
-        "127.0.0.1",
-        0,
-        subprotocols=[Subprotocol("voice-agent.zoom.v1"), Subprotocol("voice-agent.zoom.v2")],
-        process_request=voice_agent.record_handshake,
-    ) as server:
-        _, port = _ADDRESS.validate_python(next(iter(server.sockets)).getsockname())
-        await asyncio.wait_for(
-            ZoomAIRealtime(think_provider=byol).async_realtime(
-                model="voice-agent",
-                websocket=client,
-                logging_obj=MagicMock(dispatch_success_handlers=AsyncMock(), dispatch_failure_handlers=AsyncMock()),
-                api_base=f"http://127.0.0.1:{port}/v2/ws/aiservices/voice-agent/live",
-                api_key="<ZOOM_KEY>",
-            ),
-            timeout=10,
+    async with voice_agent.serve() as server:
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "zoom-byol",
+                    "litellm_params": {
+                        "model": "zoom_ai/voice-agent-byol",
+                        "api_base": _voice_agent_url(server),
+                        "api_key": "<ZOOM_KEY>",
+                        "byol_provider": "openai",
+                        "byol_model": "gpt-5.5",
+                        "byol_api_key": "<BYOL_KEY>",
+                    },
+                }
+            ]
         )
+        await asyncio.wait_for(router._arealtime(model="zoom-byol", websocket=client), timeout=10)
 
     assert voice_agent.handshakes[0].path == "/v2/ws/aiservices/voice-agent/live"
     assert voice_agent.handshakes[0].headers["Authorization"] == "Bearer <ZOOM_KEY>"
@@ -100,3 +109,22 @@ async def test_a_session_opens_the_v2_voice_agent_and_starts_it_with_the_deploym
             "audio": {"output": {"voice": "jenna"}},
         },
     }
+
+
+@pytest.mark.asyncio
+async def test_the_health_check_opens_the_v2_voice_agent_with_the_env_key_like_a_session_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZOOM_AI_API_KEY", "<ZOOM_ENV_KEY>")
+    voice_agent: Final = _FakeVoiceAgent()
+
+    async with voice_agent.serve() as server:
+        healthy: Final = await realtime_health_check(
+            model="voice-agent", custom_llm_provider="zoom_ai", api_key=None, api_base=_voice_agent_url(server)
+        )
+
+    assert healthy is True
+    assert voice_agent.handshakes[0].path == "/v2/ws/aiservices/voice-agent/live"
+    assert voice_agent.handshakes[0].headers["Authorization"] == "Bearer <ZOOM_ENV_KEY>"
+    assert voice_agent.handshakes[0].headers["x-zm-trackingid"].startswith(ZOOM_AI_TRACKING_ID_PREFIX)
+    assert voice_agent.subprotocols == ["voice-agent.zoom.v2"]

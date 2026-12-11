@@ -55,13 +55,17 @@ _THINK_PROVIDER_PARAMS: Final = MappingProxyType(
 )
 
 
-def zoom_ai_think_provider(litellm_params: Mapping[str, object]) -> ZoomAIThinkProvider | None:
-    """The deployment's own LLM, or None to let the Voice Agent run its built-in one"""
-    if all(litellm_params.get(param) is None for param in _THINK_PROVIDER_PARAMS.values()):
-        return None
-    return ZoomAIThinkProvider.model_validate(
-        {field: litellm_params.get(param) for field, param in _THINK_PROVIDER_PARAMS.items()}
-    )
+def zoom_ai_think_provider(model: str, litellm_params: Mapping[str, object]) -> ZoomAIThinkProvider | None:
+    """The deployment's own LLM on voice-agent-byol, or None to let voice-agent run its built-in one"""
+    byol_params: Final = {field: litellm_params.get(param) for field, param in _THINK_PROVIDER_PARAMS.items()}
+    if model == ZOOM_AI_VOICE_AGENT_BYOL_MODEL:
+        return ZoomAIThinkProvider.model_validate(byol_params)
+    if any(value is not None for value in byol_params.values()):
+        raise ValueError(
+            f"{', '.join(_THINK_PROVIDER_PARAMS.values())} need model zoom_ai/{ZOOM_AI_VOICE_AGENT_BYOL_MODEL},"
+            f" which Zoom bills at its bring-your-own-LLM rate, not zoom_ai/{model}"
+        )
+    return None
 
 
 def _present(fields: Iterable[tuple[str, object]]) -> Mapping[str, object]:
