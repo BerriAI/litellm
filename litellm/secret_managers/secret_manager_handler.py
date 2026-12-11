@@ -8,6 +8,7 @@ import asyncio
 import base64
 import os
 import threading
+import weakref
 from collections.abc import Mapping
 from typing import Final, Protocol
 
@@ -17,6 +18,19 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 _SYNC_SECRET_MANAGER_LOCK: Final = threading.Lock()
+_LOOP_SYNC_LOCKS: Final[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_loop_sync_lock() -> asyncio.Lock:
+    loop: Final = asyncio.get_running_loop()
+    existing: Final = _LOOP_SYNC_LOCKS.get(loop)
+    if existing is not None:
+        return existing
+    lock: Final = asyncio.Lock()
+    _LOOP_SYNC_LOCKS[loop] = lock
+    return lock
 
 
 class SecretNotFoundError(ValueError):
@@ -306,10 +320,11 @@ async def async_get_secret_from_manager(
     if key_manager == "local":
         return os.getenv(secret_name)
 
-    return await asyncio.to_thread(
-        _run_sync_get_secret_from_manager,
-        client=client,
-        key_manager=key_manager,
-        secret_name=secret_name,
-        key_management_settings=key_management_settings,
-    )
+    async with _get_loop_sync_lock():
+        return await asyncio.to_thread(
+            _run_sync_get_secret_from_manager,
+            client=client,
+            key_manager=key_manager,
+            secret_name=secret_name,
+            key_management_settings=key_management_settings,
+        )

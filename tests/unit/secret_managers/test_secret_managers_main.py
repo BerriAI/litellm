@@ -694,24 +694,19 @@ async def test_async_get_secret_str_with_env_fallback_serializes_vault_sync_read
 ) -> None:
     import asyncio
     import threading
-    import time
 
-    main_thread_id = threading.get_ident()
-    active_calls = 0
-    max_concurrent_calls = 0
-    seen_threads: list[int] = []
+    main_thread_id: Final = threading.get_ident()
+    first_entered: Final = threading.Event()
+    release_first: Final = threading.Event()
+    entered_calls: Final[list[int]] = []  # mutable-ok: records worker thread ids across serialized sync calls
 
     class _FakeHashicorpClient:
         def sync_read_secret(self, secret_name: str) -> str | None:
-            nonlocal active_calls, max_concurrent_calls
-            active_calls += 1
-            max_concurrent_calls = max(max_concurrent_calls, active_calls)
-            seen_threads.append(threading.get_ident())
-            try:
-                time.sleep(0.02)
-                return f"vault-{secret_name}"
-            finally:
-                active_calls -= 1
+            entered_calls.append(threading.get_ident())
+            if len(entered_calls) == 1:
+                first_entered.set()
+                assert release_first.wait(timeout=5.0)
+            return f"vault-{secret_name}"
 
     monkeypatch.setattr(litellm, "secret_manager_client", _FakeHashicorpClient())
     monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.HASHICORP_VAULT)
@@ -722,25 +717,30 @@ async def test_async_get_secret_str_with_env_fallback_serializes_vault_sync_read
     )
     monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
 
-    results = await asyncio.gather(
-        async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"),
-        async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"),
-        async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"),
-    )
-    assert results == [
-        "vault-MICROSOFT_CLIENT_SECRET",
-        "vault-MICROSOFT_CLIENT_SECRET",
-        "vault-MICROSOFT_CLIENT_SECRET",
-    ]
-    assert max_concurrent_calls == 1
-    assert all(tid != main_thread_id for tid in seen_threads)
+    first_task: Final = asyncio.create_task(async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"))
+    assert await asyncio.to_thread(first_entered.wait, 5.0)
+
+    second_task: Final = asyncio.create_task(async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET"))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert len(entered_calls) == 1
+
+    release_first.set()
+    results: Final = await asyncio.gather(first_task, second_task)
+    assert results == ["vault-MICROSOFT_CLIENT_SECRET", "vault-MICROSOFT_CLIENT_SECRET"]
+    assert len(entered_calls) == 2
+    assert all(tid != main_thread_id for tid in entered_calls)
 
 
 @pytest.mark.asyncio
-async def test_get_secret_str_with_env_fallback_raises_on_transient_manager_error_when_requested(
+async def test_resolve_secret_str_with_env_fallback_reports_transient_manager_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.secret_managers.main import SecretManagerLookupError
+    from litellm.secret_managers.main import (
+        SecretLookupResult,
+        async_resolve_secret_str_with_env_fallback,
+        resolve_secret_str_with_env_fallback,
+    )
 
     class _FailingSecretManager(CustomSecretManager):
         def sync_read_secret(
@@ -769,16 +769,13 @@ async def test_get_secret_str_with_env_fallback_raises_on_transient_manager_erro
     monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
 
     assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") is None
-    with pytest.raises(SecretManagerLookupError):
-        get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", raise_on_manager_error=True)
-    with pytest.raises(SecretManagerLookupError):
-        await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", raise_on_manager_error=True)
-
-    assert (
-        await async_get_secret_str_with_env_fallback(
-            "MICROSOFT_CLIENT_SECRET",
-            env={"MICROSOFT_CLIENT_SECRET": "env-fallback"},
-            raise_on_manager_error=True,
-        )
-        == "env-fallback"
+    assert resolve_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == SecretLookupResult(
+        value=None, lookup_failed=True
     )
+    assert await async_resolve_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == SecretLookupResult(
+        value=None, lookup_failed=True
+    )
+    assert await async_resolve_secret_str_with_env_fallback(
+        "MICROSOFT_CLIENT_SECRET",
+        env={"MICROSOFT_CLIENT_SECRET": "env-fallback"},
+    ) == SecretLookupResult(value="env-fallback", lookup_failed=False)
