@@ -190,21 +190,29 @@ async def test_azure_decisions_reuses_existing_azure_credential_resolution(
         )
 
 
-@pytest.mark.parametrize("key_source", ("api_key", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY"))
-async def test_azure_api_key_takes_precedence_over_entra(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, key_source: str
+async def test_explicit_azure_api_key_takes_precedence_over_entra(
+    respx_mock: respx.MockRouter,
 ) -> None:
-    provider = Mock(side_effect=AssertionError("API key must bypass Entra"))
-    credentials = {"azure_ad_token_provider": provider}
-    if key_source == "api_key":
-        credentials["api_key"] = "synthetic-key"
-    else:
-        monkeypatch.setenv(key_source, "synthetic-key")
+    provider = Mock(side_effect=AssertionError("Explicit API key must bypass Entra"))
+    credentials = {"azure_ad_token_provider": provider, "api_key": "synthetic-key"}
     route = respx_mock.post(_URL).respond(json=_RESPONSE)
     await call_decisions(True, False, credentials)
     assert route.calls.last.request.headers["api-key"] == "synthetic-key"
     assert "authorization" not in route.calls.last.request.headers
     provider.assert_not_called()
+
+
+@pytest.mark.parametrize("env_var", ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY"))
+async def test_deployment_entra_takes_precedence_over_ambient_azure_api_key(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, env_var: str
+) -> None:
+    provider = Mock(return_value="synthetic-entra")
+    monkeypatch.setenv(env_var, "synthetic-key")
+    route = respx_mock.post(_URL).respond(json=_RESPONSE)
+    await call_decisions(True, False, {"azure_ad_token_provider": provider})
+    assert route.calls.last.request.headers["authorization"] == "Bearer synthetic-entra"
+    assert "api-key" not in route.calls.last.request.headers
+    provider.assert_called_once()
 
 
 async def test_azure_credential_lookup_does_not_block_the_event_loop(

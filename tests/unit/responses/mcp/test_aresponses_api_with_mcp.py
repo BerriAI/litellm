@@ -2378,7 +2378,8 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
         by_name=False,
     )
     demo_server: Final = SimpleNamespace(
-        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None
+        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None,
+        uses_auth_profile=False, additional_auth=None, auth_profiles_unreadable=False,
     )
     monkeypatch.setitem(
         sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(proxy_logging_obj=None, prisma_client=None)
@@ -3194,6 +3195,44 @@ async def test_stream_auto_execute_answered_without_a_tool_call_logs_its_one_rou
 
     assert _output_types(_final_response(events).output) == ("message",)
     _assert_one_row_bills(recorder.logged, _ROUND_TWO_BODY)
+
+
+class _HeldRoundRecorder(_RoundRecorder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered: Final = asyncio.Event()
+        self.released: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.entered.set()
+        await self.released.wait()
+        await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_counts_its_success_log_as_in_flight_until_both_rounds_are_logged(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY)))
+    recorder: Final = _HeldRoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-success-log-in-flight")
+
+    try:
+        events: Final = await _stream_auto_execute(logging_obj)
+        await asyncio.wait_for(recorder.entered.wait(), timeout=5)
+        in_flight_while_it_runs: Final = logging_obj.stream_success_log_in_flight
+        recorder.released.set()
+        await asyncio.wait_for(logging_obj.stream_success_logged(), timeout=5)
+
+        assert in_flight_while_it_runs
+        _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events))
+        assert not logging_obj.stream_success_log_in_flight
+    finally:
+        recorder.released.set()
+        await _settle(lambda: True)
 
 
 @pytest.mark.asyncio

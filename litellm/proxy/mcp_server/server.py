@@ -592,6 +592,7 @@ if MCP_AVAILABLE:
     from mcp_types.methods import CLIENT_REQUESTS, SPEC_CLIENT_METHODS
 
     from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.auth_profile_selection import resolve_effective_servers
     from litellm.proxy.mcp_server.contracts import OperationContext
     from litellm.proxy.mcp_server.interactions import InteractionOperation
     from litellm.proxy.mcp_server.operations import (
@@ -1179,6 +1180,7 @@ if MCP_AVAILABLE:
         UnsubscribeRequestParams,
     )
 
+    from litellm.proxy.mcp_server.artifact_tools import artifact_settings, artifact_tool_definitions
     from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization
 
     subscriptions: Final = GatewaySubscriptions()
@@ -1232,6 +1234,13 @@ if MCP_AVAILABLE:
         async with subscriptions.initializing(ctx) as start:
             if start:
                 async with _subscription_authorization(ctx) as authorization:
+                    # A caller whose only tools are the gateway's own artifact tools has no upstream to listen to.
+                    if (
+                        artifact_settings() is not None
+                        and await artifact_tool_definitions((await authorization()).user_api_key_auth)
+                        and not await subscriptions.has_targets(authorization)
+                    ):
+                        return
                     await subscriptions.legacy_session(ctx, authorization)
 
     async def subscribe_resource(ctx: ServerRequestContext, params: SubscribeRequestParams) -> EmptyResult:
@@ -1296,11 +1305,25 @@ if MCP_AVAILABLE:
         client_ip: str | None,
         scoped_server_endpoint: bool = False,
         is_initialize: bool = False,
+        allow_unusable_profiles: bool = False,
     ) -> AsyncIterator[None]:
-        allowed: Final = await operations._get_allowed_mcp_servers(
-            user_api_key_auth=user_api_key_auth,
-            mcp_servers=mcp_servers,
-            client_ip=client_ip,
+        allowed: Final = (
+            (
+                await resolve_effective_servers(
+                    await operations._get_allowed_mcp_servers(
+                        user_api_key_auth=user_api_key_auth, mcp_servers=mcp_servers, client_ip=client_ip
+                    ),
+                    user_api_key_auth,
+                    preflight_token=False,
+                )
+            ).usable
+            if allow_unusable_profiles
+            else await operations.get_usable_mcp_servers(
+                user_api_key_auth=user_api_key_auth,
+                mcp_servers=mcp_servers,
+                client_ip=client_ip,
+                preflight_token=False,
+            )
         )
         if is_initialize:
             await operations._raise_if_initialize_grants_no_mcp_servers(
@@ -1314,7 +1337,7 @@ if MCP_AVAILABLE:
                 *[
                     operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(s)
                     for s in allowed
-                    if s is not None
+                    if s is not None and not s.uses_auth_profile
                 ],
                 return_exceptions=True,
             )
@@ -1919,7 +1942,7 @@ if MCP_AVAILABLE:
         Raises HTTPException(403) unless the principal holds toolset_id through one
         of its grant sources. Admins pass unless the key is bound to a real team.
         """
-        from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+        from litellm.proxy.mcp_server.auth.auth_profile_grants import toolset_scope_permission
         from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import has_team_unbound_mcp_admin_view
 
         # A key scoped to no MCP servers opts out of every MCP path. Enforce it
@@ -1969,11 +1992,7 @@ if MCP_AVAILABLE:
                 }
             )
         else:
-            updated_op = LiteLLM_ObjectPermissionTable(
-                object_permission_id="toolset-scope",
-                mcp_servers=server_ids,
-                mcp_tool_permissions=tool_permissions,
-            )
+            updated_op = await toolset_scope_permission(acting, server_ids, tool_permissions)
         return acting.model_copy(update={"object_permission": updated_op, "mcp_toolset_id": toolset_id})
 
     _apply_toolset_scope: Final = apply_toolset_scope
@@ -1984,6 +2003,42 @@ if MCP_AVAILABLE:
         )
 
     from litellm.proxy.mcp_server.catalog import catalog_operation
+
+    async def _usable_connect_targets(
+        mcp_servers: Sequence[str] | None,
+        user_api_key_auth: UserAPIKeyAuth | None,
+        client_ip: str | None,
+        allowed_server_ids: Set[str] | None,
+    ) -> Mapping[str, MCPServer]:
+        manager: Final = operations.global_mcp_server_manager
+        found: Final = ((name, manager.get_mcp_server_by_name(name, client_ip=client_ip)) for name in mcp_servers or ())
+        in_scope: Final = tuple(
+            (name, server)
+            for name, server in found
+            if server is not None and (allowed_server_ids is None or server.server_id in allowed_server_ids)
+        )
+        is_authenticated: Final = user_api_key_auth is not None and bool(
+            user_api_key_auth.api_key
+            or user_api_key_auth.user_id
+            or user_api_key_auth.team_id
+            or user_api_key_auth.agent_id
+        )
+        if not in_scope or not is_authenticated:
+            return types.MappingProxyType(dict(in_scope))
+        registered_ids: Final = frozenset(manager.get_registry())
+        authorized_ids: Final[Set[str]] = frozenset(await manager.get_allowed_mcp_servers(user_api_key_auth))
+        to_resolve: Final = tuple(
+            {
+                server.server_id: server
+                for _, server in in_scope
+                if server.server_id in authorized_ids or server.server_id not in registered_ids
+            }.values()
+        )
+        usable: Final = (await resolve_effective_servers(to_resolve, user_api_key_auth, preflight_token=False)).usable
+        by_id: Final = {server.server_id: server for server in usable}
+        return types.MappingProxyType(
+            {name: by_id[server.server_id] for name, server in in_scope if server.server_id in by_id}
+        )
 
     @catalog_operation(lambda: operations.global_mcp_server_manager)
     async def _raise_preemptive_401_for_unauthenticated_servers(
@@ -2007,13 +2062,9 @@ if MCP_AVAILABLE:
         excludes a passthrough server is not pushed into an OAuth flow for
         a server it will be 403'd on immediately after authentication.
         """
+        usable: Final = await _usable_connect_targets(mcp_servers, user_api_key_auth, client_ip, allowed_server_ids)
         for server_name in mcp_servers or []:
-            server = operations.global_mcp_server_manager.get_mcp_server_by_name(server_name, client_ip=client_ip)
-            if server is not None and allowed_server_ids is not None and server.server_id not in allowed_server_ids:
-                # Caller's narrowed scope excludes this server — skip the
-                # preemptive challenge and let downstream authorization
-                # return 403.
-                continue
+            server = usable.get(server_name)
             if server is not None and server.auth_type == MCPAuth.oauth2 and server.oauth2_flow == "client_credentials":
                 # Stamped M2M: the challenge decision below never reads discovered
                 # metadata, so deferred-discovery failures must not 503 this loop.
@@ -2329,11 +2380,17 @@ if MCP_AVAILABLE:
 
         # Use the authorized server set, not the raw user-supplied names, so that
         # a caller cannot force a probe to a server their key is not allowed to use.
-        allowed_servers: Final = await operations._get_allowed_mcp_servers(
-            user_api_key_auth=user_api_key_auth,
-            mcp_servers=mcp_servers,
-            client_ip=client_ip,
-        )
+        allowed_servers: Final = (
+            await resolve_effective_servers(
+                await operations._get_allowed_mcp_servers(
+                    user_api_key_auth=user_api_key_auth,
+                    mcp_servers=mcp_servers,
+                    client_ip=client_ip,
+                ),
+                user_api_key_auth,
+                preflight_token=False,
+            )
+        ).usable
         # A legacy delegate is probed only when the single requested name resolves to it the way admission
         # resolves it, so neither a multi-server connect nor an access group can be failed by one rejected
         # token; its challenge echoes the requested name, matching the tokenless challenge.
@@ -2433,7 +2490,7 @@ if MCP_AVAILABLE:
         ):
             return None
         try:
-            state: Final = operations.validate_continuation(operation, context)
+            state: Final = await operations.validate_continuation(operation, context)
         except MCPError as error:
             return JSONResponse(
                 status_code=400,
@@ -2915,6 +2972,8 @@ if MCP_AVAILABLE:
                         _client_ip,
                         scoped_server_endpoint=scoped_server_endpoint,
                         is_initialize=is_initialize,
+                        allow_unusable_profiles=_jsonrpc_text_method(body.decode("utf-8", errors="replace"))
+                        in {"tools/call", "tools/list"},
                     )
                 ):
                     if (
@@ -3510,3 +3569,17 @@ if MCP_AVAILABLE:
 
 else:
     app = FastAPI()
+
+
+def active_gateway_base_url() -> str:
+    """The gateway's public base URL as the MCP request being served reached it, for links handed back to clients."""
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server.oauth_utils import get_request_base_url
+    from litellm.proxy.middleware.per_request_root_path_middleware import get_request_root_path
+    from litellm.proxy.utils import get_proxy_base_url
+
+    request: Final[object] = getattr(get_active_mcp_request_ctx(), "request", None)
+    if isinstance(request, Request):
+        return get_request_base_url(request)
+    return get_proxy_base_url() or get_request_root_path()

@@ -173,16 +173,18 @@ class A2AStreamingIterator:
             result: Final = self._build_logging_result(usage)
 
             # Call success handlers - they will build standard_logging_object
-            spawn_logging_task(
-                asyncio.get_running_loop(),
-                self.logging_obj.dispatch_success_handlers(
-                    result,
-                    start_time=self.start_time,
-                    end_time=end_time,
-                    cache_hit=None,
-                    prefer_async_handlers=True,
-                ),
-                task_name="A2A stream success log",
+            self.logging_obj.track_stream_success_log(
+                spawn_logging_task(
+                    asyncio.get_running_loop(),
+                    self.logging_obj.dispatch_success_handlers(
+                        result,
+                        start_time=self.start_time,
+                        end_time=end_time,
+                        cache_hit=None,
+                        prefer_async_handlers=True,
+                    ),
+                    task_name="A2A stream success log",
+                )
             )
 
             verbose_logger.info(

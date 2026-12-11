@@ -1,9 +1,12 @@
 """Tests for litellm_core_utils.core_helpers module."""
 
 import datetime
+import functools
+import itertools
 import json
 import logging
 import operator
+import sys
 import threading
 from collections.abc import Callable, Container, Iterator, Mapping
 from types import MappingProxyType
@@ -13,7 +16,7 @@ import httpx
 import pytest
 from openai.types.chat import ChatCompletionChunk
 
-from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS
+from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.core_helpers import (
     _FINISH_REASON_MAP,
     RESPONSE_COST_HEADER,
@@ -62,6 +65,7 @@ from litellm.litellm_core_utils.core_helpers import (
     unbind_budget_reservation_from_callbacks,
     unpackable_mapping,
     without,
+    with_own_containers,
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.utils import (
@@ -1342,3 +1346,21 @@ class TestAgentAttributionSurvivesASecondMetadataBucket:
         resolved: Final = self._resolve(stamped, {"_panw_pre_call_scanned_c2": True})
 
         assert "agent_actor_chain" not in resolved
+
+
+def test_with_own_containers_copies_a_body_nested_past_the_recursion_limit_up_to_its_depth_cap() -> None:
+    original: Final[list[object]] = functools.reduce(
+        lambda inner, _: [inner], range(sys.getrecursionlimit() + DEFAULT_MAX_RECURSE_DEPTH), []
+    )
+
+    copied: Final = with_own_containers({"messages": original})["messages"]
+
+    def levels(top: object) -> tuple[object, ...]:
+        return tuple(
+            itertools.accumulate(range(DEFAULT_MAX_RECURSE_DEPTH), lambda level, _: level[0], initial=top)
+        )
+
+    copied_levels: Final = levels(copied)
+    original_levels: Final = levels(original)
+    assert all(own is not shared for own, shared in zip(copied_levels[:-1], original_levels[:-1], strict=True))
+    assert copied_levels[-1] is original_levels[-1]

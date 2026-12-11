@@ -66,6 +66,8 @@ _BASE64_INLINE_PATTERN: Final = re.compile(
     re.MULTILINE,
 )
 
+_TEXT_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"text", "input_text", "output_text"})
+
 
 class _TruncatedPayloadFields(TypedDict, total=False):
     error_str: ReadOnly[str]
@@ -83,6 +85,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     runs_on_no_log_requests: ClassVar[bool] = False
     """Proxy accounting hooks that must see every request, ``no-log`` ones included. A class named ``_PROXY_*``
     counts as one without setting this."""
+    failure_hook_waits_for_stream_success_log: ClassVar[bool] = False
 
     enforces_request_content: bool = False
     """
@@ -1192,7 +1195,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         if "file" in content:
             return False
         ctype: Final = content.get("type")
-        return not (isinstance(ctype, str) and ctype != "text")
+        return not (isinstance(ctype, str) and ctype not in _TEXT_CONTENT_TYPES)
 
     def _process_messages(
         self,

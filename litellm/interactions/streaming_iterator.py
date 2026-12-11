@@ -189,16 +189,18 @@ class InteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator):
 
         logging_response: Final = copy.deepcopy(self.completed_response)
 
-        spawn_logging_task(
-            asyncio.get_running_loop(),
-            self.logging_obj.dispatch_success_handlers(
-                logging_response,
-                start_time=self.start_time,
-                end_time=datetime.now(),
-                cache_hit=None,
-                prefer_async_handlers=True,
-            ),
-            task_name="Interactions API stream success logging",
+        self.logging_obj.track_stream_success_log(
+            spawn_logging_task(
+                asyncio.get_running_loop(),
+                self.logging_obj.dispatch_success_handlers(
+                    logging_response,
+                    start_time=self.start_time,
+                    end_time=datetime.now(),
+                    cache_hit=None,
+                    prefer_async_handlers=True,
+                ),
+                task_name="Interactions API stream success logging",
+            )
         )
 
 

@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.core_helpers import (
     stream_cost_injection_requested,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import tracked_stream_success_log
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
 from litellm.llms.custom_httpx.stream_close import cut_at_first_output_deadline
@@ -137,7 +138,9 @@ class PassThroughStreamingHandler:
         success_logging: Callable[[], Coroutine[None, None, None]],
     ) -> None:
         if error_event is None:
-            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=success_logging())
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+                async_coroutine=tracked_stream_success_log(litellm_logging_obj, success_logging())
+            )
             return
         error_type, message, status_code = error_event
         await PassThroughStreamingHandler.schedule_stream_failure_logging(

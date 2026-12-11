@@ -85,6 +85,7 @@ class CustomLoggerV2:
     subscriptions: ClassVar[Mapping[Hook, Subscription]] = MappingProxyType({})
     request_state: ClassVar[type | None] = None
     declared_hooks: ClassVar[frozenset[Hook]] = frozenset()
+    failure_hook_waits_for_stream_success_log: ClassVar[bool] = False
 
     selection: Selection | None = None
     enabled_hooks: frozenset[Hook] | None = None

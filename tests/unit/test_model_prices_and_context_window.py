@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator, Mapping
+from datetime import date
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -34,6 +35,25 @@ def prices() -> dict:
     return json.loads(PRICES_PATH.read_text())
 
 
+@pytest.mark.parametrize("context_tier", ("", "_above_200k_tokens"))
+def test_perplexity_grok_cache_writes_cost_the_same_as_uncached_input(prices: CostMap, context_tier: str) -> None:
+    row: Final = prices["perplexity/xai/grok-4.7"]
+
+    assert row[f"cache_creation_input_token_cost{context_tier}"] == row[f"input_cost_per_token{context_tier}"]
+
+
+@pytest.mark.parametrize("retired_model", ("deepseek-v4-flash", "deepseek-v4-flash-vision-exp"))
+def test_retired_deepseek_flash_names_point_to_the_live_model(prices: CostMap, retired_model: str) -> None:
+    bare: Final = _ShutdownRow.model_validate(prices[retired_model])
+    qualified: Final = _ShutdownRow.model_validate(prices[f"deepseek/{retired_model}"])
+    assert bare.deprecation_date is not None
+    assert date.fromisoformat(bare.deprecation_date).isoformat() == qualified.deprecation_date
+    assert bare.successor_model is not None
+    assert qualified.successor_model == f"deepseek/{bare.successor_model}"
+    assert _ShutdownRow.model_validate(prices[bare.successor_model]).deprecation_date is None
+    assert _ShutdownRow.model_validate(prices[qualified.successor_model]).deprecation_date is None
+
+
 @pytest.mark.parametrize(
     ("model", "provider", "mode"),
     (
@@ -60,6 +80,8 @@ def test_provider_model_info_resolves_in_its_published_mode(
     (
         ("openai/Qwen/Qwen3-ASR-1.7B", "audio_transcription", ("/v1/audio/transcriptions", "/v1/chat/completions")),
         ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
+        ("fal_ai/alibaba/happy-wan/prime/text-to-video", "video_generation", ("/v1/videos",)),
+        ("fal_ai/alibaba/happy-wan/prime/image-to-video", "video_generation", ("/v1/videos",)),
         ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
         ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
     ),

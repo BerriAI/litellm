@@ -1896,6 +1896,45 @@ async def test_stream_auto_execute_read_to_the_end_reports_the_logged_cost_of_bo
     assert stream._hidden_params["response_cost"] == pytest.approx(recorder.logged[0]["response_cost"])
 
 
+class _HeldChatRoundRecorder(_ChatRoundRecorder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered: Final = asyncio.Event()
+        self.released: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.entered.set()
+        await self.released.wait()
+        await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_read_to_the_end_counts_its_success_log_as_in_flight_until_both_rounds_are_logged(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
+    recorder: Final = _HeldChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-success-log-in-flight", stream=True)
+
+    try:
+        with _echo_tool_served():
+            chunks: Final = await _read_all(await _open_chat_echo_stream(logging_obj))
+        await asyncio.wait_for(recorder.entered.wait(), timeout=_NEVER_LOGGED_SECONDS)
+        in_flight_while_it_runs: Final = logging_obj.stream_success_log_in_flight
+        recorder.released.set()
+        await asyncio.wait_for(logging_obj.stream_success_logged(), timeout=_NEVER_LOGGED_SECONDS)
+
+        assert in_flight_while_it_runs
+        _assert_one_stream_row_bills_both_rounds_once(recorder.logged, chunks)
+        assert not logging_obj.stream_success_log_in_flight
+    finally:
+        recorder.released.set()
+        await _settled()
+
+
 @pytest.mark.asyncio
 async def test_stream_auto_execute_deferred_for_a_post_call_guardrail_logs_both_rounds_once_when_the_proxy_releases(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch

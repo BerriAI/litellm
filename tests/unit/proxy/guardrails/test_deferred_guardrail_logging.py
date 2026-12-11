@@ -1570,11 +1570,12 @@ class TestArmDeferredStreamDispatch:
         )
         assert logging_obj._on_deferred_stream_complete is not None
 
-        async def _logging_coroutine():
-            return None
+        logged = []
 
-        coro = _logging_coroutine()
-        logging_obj._deferred_stream_complete_args = (coro,)
+        async def _logging_coroutine():
+            logged.append(True)
+
+        logging_obj._deferred_stream_complete_args = (_logging_coroutine(),)
         with (
             patch.object(  # test-quality-ok: GLOBAL_LOGGING_WORKER is a process-global singleton with no injection seam
                 GLOBAL_LOGGING_WORKER, "ensure_initialized_and_enqueue"
@@ -1582,9 +1583,10 @@ class TestArmDeferredStreamDispatch:
         ):
             ProxyLogging._fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
             await asyncio.sleep(0)
-        mock_enqueue.assert_called_once_with(async_coroutine=coro)
+        mock_enqueue.assert_called_once()
+        await mock_enqueue.call_args.kwargs["async_coroutine"]
         assert recorded == {}
-        coro.close()
+        assert logged == [True]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("route_type", ["anthropic_messages", "aresponses"])

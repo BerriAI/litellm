@@ -215,6 +215,7 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     json_contains,
     require_attributes,
+    with_own_containers,
 )
 from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
@@ -226,6 +227,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     deployment_pricing_model_info,
     registered_model_info,
 )
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER, LoggingWorker
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
@@ -445,8 +447,8 @@ def _expires_slots(rows: Sequence[object] | None) -> Iterator[_ExpiresSlot]:
     return iter(())
 
 
-_ROOTED_STREAM_LOGGING_TASKS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong refs keep tasks alive
-_DETACHED_FAILURE_REPORTS: Final[set[Awaitable[object]]] = set()  # mutable-ok: strong refs
+_ROOTED_STREAM_LOGGING_TASKS: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: strong refs keep tasks alive
+_DETACHED_FAILURE_REPORTS: Final[set[asyncio.Future[HTTPException | None]]] = set()  # mutable-ok: strong refs
 _MAX_BACKGROUND_SERVED_OUTPUT_REBUILDS: Final = 64
 _VIEW_SETUP_POLL_INTERVAL_SECONDS: Final = 5.0
 _VIEW_SETUP_DEADLINE_SECONDS: Final = 15 * 60.0
@@ -2029,6 +2031,24 @@ def _proxy_only_failure_traceback(original_exception: Exception | None) -> str:
     return traceback.format_exc() if include_traceback else ""
 
 
+def _stream_success_log_to_wait_for(litellm_logging_obj: object) -> Logging | None:
+    if not isinstance(litellm_logging_obj, Logging) or litellm_logging_obj.stream_success_refused:
+        return None
+    return litellm_logging_obj if litellm_logging_obj.stream_success_log_in_flight else None
+
+
+async def _run_deferred_failure_log(deferred: Callable[[], Awaitable[object]]) -> None:
+    _ = await deferred()
+
+
+def _keys_replaced(before: Mapping[str, object], after: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(
+        key
+        for key in before.keys() | after.keys()
+        if key not in before or key not in after or before[key] is not after[key]
+    )
+
+
 def _is_refused_stream(litellm_logging_obj: object) -> bool:
     return isinstance(litellm_logging_obj, Logging) and (
         litellm_logging_obj.stream_success_refused or litellm_logging_obj.stream_success_claimed
@@ -2059,16 +2079,17 @@ def _stamp_deployment_attribution(
     if dispatched:
         return attribution
     litellm_params[PROXY_REJECTED_BEFORE_ROUTING_KEY] = True
-    if "model_info" not in attribution:
+    if "model_group" not in attribution:
         return attribution
     if litellm_params.get("metadata") is None:
         litellm_params["metadata"] = {}
     metadata: Final = litellm_params["metadata"]
     if not isinstance(metadata, dict):
         return attribution
-    metadata.setdefault("model_info", attribution["model_info"])
+    if "model_info" in attribution:
+        metadata.setdefault("model_info", attribution["model_info"])
     routing: Final = MappingProxyType(
-        {"deployment": attribution["deployment"], **({"model_group": model_group} if model_group else {})}
+        {key: attribution[key] for key in ("deployment", "model_group") if key in attribution}
     )
     metadata.update(routing)
     litellm_metadata: Final = litellm_params.get("litellm_metadata")
@@ -2080,7 +2101,8 @@ def _stamp_deployment_attribution(
 def _deployment_attribution_for_model_group(model_group: object, team_id: str | None) -> Mapping[str, object]:
     """Provider fields the router would have stamped had it reached a deployment:
     ``custom_llm_provider`` when every deployment in the group resolves to the same
-    provider, plus ``model_info`` and ``deployment`` when the group has exactly one.
+    provider, ``model_group`` whenever the group has a deployment, plus ``model_info`` and
+    ``deployment`` when the group has exactly one.
     ``team_id`` picks the key's team deployments over a global group of the same public name."""
     if not isinstance(model_group, str) or model_name_holds_a_newline(model_group):
         return _EMPTY_LIFT
@@ -2120,6 +2142,7 @@ def _deployment_attribution_for_model_group(model_group: object, team_id: str | 
     )
     return MappingProxyType(
         {
+            "model_group": model_group,
             **({"custom_llm_provider": shared_provider} if shared_provider is not None else {}),
             **(
                 {
@@ -2397,12 +2420,20 @@ def _attribution_to_the_fallback_that_answered_without_an_image(
     )
 
 
+def _logged_under_the_failed_call(payload: object, call_id: str | None) -> object:
+    logged: Final = _as_str_mapping(payload)
+    if call_id is None or logged.get("status") != "success":
+        return payload
+    return {**logged, "id": call_id}
+
+
 def _failure_fields_to_lift(
     request_data: Mapping[str, object],
     provider_billed: bool = False,
     dispatched_call_type: str | None = None,
     route_call_type: str | None = None,
     answered_without_an_image: bool = False,
+    success_logged: bool = False,
 ) -> Mapping[str, object]:
     """Failure-path callbacks run after ``litellm_logging_obj`` is popped from
     request_data (it is not serialisable), so the caller merges these fields
@@ -2419,7 +2450,9 @@ def _failure_fields_to_lift(
     _litellm_params: Final = getattr(_logging_obj, "litellm_params", None)
     _base_model: Final = get_base_model_from_metadata(model_call_details=_model_call_details)
     _deployment_id: Final = _logging_obj.get_router_model_id() if isinstance(_logging_obj, Logging) else None
-    _success_already_logged: Final = isinstance(_logging_obj, Logging) and _logging_obj.async_success_log_enqueued
+    _success_already_logged: Final = isinstance(_logging_obj, Logging) and (
+        success_logged or _logging_obj.async_success_log_enqueued
+    )
     _billed: Final = provider_billed and not _success_already_logged
     _client_seen: Final = _client_seen_record(_litellm_params)
     _row_pricing_details, _row_base_model = (
@@ -2456,7 +2489,13 @@ def _failure_fields_to_lift(
         ("call_type", _model_call_details.get("call_type")),
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
-        ("standard_logging_object", _model_call_details.get("standard_logging_object")),
+        (
+            "standard_logging_object",
+            _logged_under_the_failed_call(
+                _model_call_details.get("standard_logging_object"),
+                _logging_obj.litellm_call_id if isinstance(_logging_obj, Logging) else None,
+            ),
+        ),
         ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
         ("billed_failed_attempts", _earlier_attempts or None),
         ("_accounting_pricing_snapshot", _model_call_details.get("_accounting_pricing_snapshot")),
@@ -2694,6 +2733,10 @@ _NO_KWARGS: Final[Mapping[str, object]] = MappingProxyType({})
 _NO_KEYS: Final[Mapping[Field, str]] = MappingProxyType({})
 
 
+def _waits_for_stream_success_log(callback: object) -> bool:
+    return isinstance(callback, CustomLogger | CustomLoggerV2) and callback.failure_hook_waits_for_stream_success_log
+
+
 def _resolved_logger(callback: object) -> CustomLogger | None:
     resolved: Final = (
         litellm.litellm_core_utils.litellm_logging.get_custom_logger_compatible_class(
@@ -2765,8 +2808,10 @@ class ProxyLogging:
         user_api_key_cache: UserApiKeyCache,
         premium_user: bool = False,
         hook_cache: DualCache | None = None,
+        logging_worker: LoggingWorker = GLOBAL_LOGGING_WORKER,
     ):
         ## INITIALIZE  LITELLM CALLBACKS ##
+        self.logging_worker: Final = logging_worker
         self.call_details: dict = {}
         self.call_details["user_api_key_cache"] = user_api_key_cache
         self.hook_cache: Final = (
@@ -4936,7 +4981,12 @@ class ProxyLogging:
         """
 
         logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed to Logging below
-        if isinstance(logging_obj, Logging) and logging_obj.baseline_cache_context is not None:
+        in_flight_logging_obj: Final = _stream_success_log_to_wait_for(logging_obj)
+        if (
+            in_flight_logging_obj is None
+            and isinstance(logging_obj, Logging)
+            and logging_obj.baseline_cache_context is not None
+        ):
             await logging_obj.invalidate_baseline_cache_estimate("failed_request", completed=True)
 
         ### ALERTING ###
@@ -4961,13 +5011,16 @@ class ProxyLogging:
                 )
             )
 
+        failure_request: Final = ProxyLogging._failure_request(request_data, in_flight_logging_obj)
+        failure_logging_obj: Final = failure_request.get("litellm_logging_obj")
+
         # Auth and pass-through failure bodies are unstripped client input, and
         # the logging handler below flattens body keys into model_call_details,
         # so drop the key before it can masquerade as the built payload.
-        request_data.pop("standard_logging_object", None)
+        failure_request.pop("standard_logging_object", None)
 
         ### LOGGING ###
-        if isinstance(logging_obj, Logging) and logging_obj.prepared_cost is not None:
+        if in_flight_logging_obj is None and isinstance(logging_obj, Logging) and logging_obj.prepared_cost is not None:
             await self._dispatch_proxy_only_failure_handlers(logging_obj, original_exception)
         elif not reply_logs_success and self._is_proxy_only_llm_api_error(
             original_exception=original_exception,
@@ -4976,74 +5029,120 @@ class ProxyLogging:
             team_id=user_api_key_dict.team_id,
             stream_refused=_is_refused_stream(logging_obj),
         ):
-            log_failure: Final = partial(
-                self._handle_logging_proxy_only_error,
+            prepared: Final = await self._handle_logging_proxy_only_error(
+                request_data=failure_request,
                 user_api_key_dict=user_api_key_dict,
                 route=route,
                 original_exception=original_exception,
                 error_type=error_type,
                 dispatched_call_type=dispatched_call_type,
                 logging_safe_proxy_server_request=logging_safe_proxy_server_request,
+                deliver=in_flight_logging_obj is None,
             )
-            if isinstance(logging_obj, Logging) and logging_obj.stream_success_log_in_flight:
-                request_fields: Final = cast(  # cast-ok: request bodies are str-keyed JSON
-                    Mapping[str, object], request_data
+            if in_flight_logging_obj is not None:
+                self._defer_until_stream_success_logged(
+                    in_flight_logging_obj,
+                    partial(
+                        ProxyLogging._settle_failed_stream,
+                        in_flight_logging_obj,
+                        ProxyLogging._prepared_failure_delivery(prepared, original_exception),
+                    ),
                 )
-                request_snapshot: Final = {
-                    key: dict(value) if is_str_keyed_dict(value) else value for key, value in request_fields.items()
-                }
-                ProxyLogging._detach_failure_report(
-                    asyncio.ensure_future(
-                        ProxyLogging._log_failure_after_stream_success(
-                            logging_obj, log_failure(request_data=request_snapshot)
-                        )
-                    )
-                )
-                request_data["litellm_logging_obj"] = (  # rebind-ok: the failure row reads this copy, popped below
-                    logging_obj.attempt_scoped_copy()
-                )
-                await log_failure(request_data=request_data, deliver=False)
-            else:
-                await log_failure(request_data=request_data)
+        elif in_flight_logging_obj is not None:
+            self._defer_until_stream_success_logged(
+                in_flight_logging_obj, partial(ProxyLogging._settle_failed_stream, in_flight_logging_obj, None)
+            )
 
-        request_data.update(
-            await offload_token_count(_failure_fields_to_lift)(
-                request_data,
-                provider_billed=_provider_billed_the_failure(original_exception),
-                dispatched_call_type=dispatched_call_type,
-                route_call_type=_call_type_for_route(user_api_key_dict.request_route),
-                answered_without_an_image=is_answer_without_an_image(original_exception),
-            )
+        lift_failure_fields: Final = partial(
+            offload_token_count(_failure_fields_to_lift),
+            provider_billed=_provider_billed_the_failure(original_exception),
+            dispatched_call_type=dispatched_call_type,
+            route_call_type=_call_type_for_route(user_api_key_dict.request_route),
+            answered_without_an_image=is_answer_without_an_image(original_exception),
         )
+        lifted_at_failure: Final = await lift_failure_fields(failure_request)
+        failure_request.update(lifted_at_failure)
 
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)
+        failure_request.pop("litellm_logging_obj", None)
 
         redacted_traceback_str: Final = redact_string(traceback_str) if traceback_str is not None else None
+        run_callbacks: Final = partial(
+            self._run_post_call_failure_callbacks,
+            user_api_key_dict=user_api_key_dict,
+            original_exception=original_exception,
+            redacted_traceback_str=redacted_traceback_str,
+        )
 
         callbacks: Final = litellm.callbacks
+        waiting: Final = (
+            () if in_flight_logging_obj is None else tuple(filter(_waits_for_stream_success_log, callbacks))
+        )
+        if in_flight_logging_obj is None or not waiting:
+            return await run_callbacks(callbacks, failure_request, logging_obj=failure_logging_obj)
+
+        async def run_waiting_once_the_success_logged(
+            edited_request: Mapping[str, object], settled: frozenset[str]
+        ) -> HTTPException | None:
+            logged: Final = in_flight_logging_obj.isolated_copy()
+            lifted_after_success: Final = await lift_failure_fields(
+                {**edited_request, "litellm_logging_obj": logged}, success_logged=True
+            )
+            return await run_callbacks(
+                waiting,
+                {**edited_request, **{key: value for key, value in lifted_after_success.items() if key not in settled}},
+                logging_obj=logged,
+            )
+
+        lifted_request: Final = MappingProxyType(dict(failure_request))
+        try:
+            return await run_callbacks(
+                tuple(callback for callback in callbacks if not _waits_for_stream_success_log(callback)),
+                failure_request,
+                logging_obj=failure_logging_obj,
+            )
+        finally:
+            self._defer_until_stream_success_logged(
+                in_flight_logging_obj,
+                partial(
+                    run_waiting_once_the_success_logged,
+                    with_own_containers(failure_request),
+                    frozenset(lifted_at_failure) | _keys_replaced(lifted_request, failure_request),
+                ),
+            )
+
+    async def _run_post_call_failure_callbacks(
+        self,
+        callbacks: Sequence[object],
+        failure_request: dict[str, object],  # mutable-ok: the failure hooks edit their request in place
+        user_api_key_dict: UserAPIKeyAuth,
+        original_exception: Exception,
+        redacted_traceback_str: str | None,
+        logging_obj: object,
+    ) -> HTTPException | None:
         run: Final[HookRun[Exception]] = HookRun(response=original_exception)
         if not ProxyLogging.callback_capabilities().has_v2:
             for callback in callbacks:
                 await self._post_call_failure_one(
-                    run, request_data, user_api_key_dict, redacted_traceback_str, callback, request_data
+                    run, failure_request, user_api_key_dict, redacted_traceback_str, callback, failure_request
                 )
             return run.transformed
         await run_hook_subscribers(
             hook_subscribers(Hook.post_call_failure, callbacks, admit=Admit.every_entry),
             with_sources(
-                hook_fields(request_data, run, Field.error),
+                hook_fields(failure_request, run, Field.error),
                 DERIVED_POST_CALL_FAILURE_PROXY_FIELDS,
                 HookArgs(
                     auth=user_api_key_dict,
-                    request=request_data,  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
+                    request=failure_request,
                     result=original_exception,
                     traceback_str=redacted_traceback_str,
                 ),
             ),
-            partial(self._post_call_failure_one, run, request_data, user_api_key_dict, redacted_traceback_str),
+            partial(self._post_call_failure_one, run, failure_request, user_api_key_dict, redacted_traceback_str),
             on_abort=partial(_keep_v2_abort, run),
-            call=partial(post_call_facts, request_data, user_api_key_dict, logging_obj),
+            call=partial(post_call_facts, failure_request, user_api_key_dict, logging_obj),
         )
         return run.transformed
 
@@ -5130,11 +5229,12 @@ class ProxyLogging:
         logging_safe_proxy_server_request: Mapping[str, object] | None = None,
         *,
         deliver: bool = True,
-    ) -> None:
+    ) -> Logging | None:
         """
         Handle logging for proxy only errors by calling `litellm_logging_obj.async_failure_handler`
 
-        Is triggered when self._is_proxy_only_error() returns True
+        Is triggered when self._is_proxy_only_error() returns True. With deliver=False it stops before the failure
+        handlers and returns the logging object it prepared, for the caller to deliver later
         """
         litellm_logging_obj: Logging | None = request_data.get("litellm_logging_obj", None)
         set_up_by_request: Final = litellm_logging_obj is not None
@@ -5272,50 +5372,50 @@ class ProxyLogging:
                 if isinstance(litellm_logging_obj, Logging)
                 else None
             )
-            logged_input: Final = input if responses_text is None else responses_text
-            if not deliver:
-                if isinstance(litellm_logging_obj, Logging) and original_exception is not None:
-                    await ProxyLogging._build_proxy_only_failure_payload(
-                        litellm_logging_obj, logged_input, original_exception
-                    )
-                return
-            litellm_logging_obj.pre_call(input=logged_input, api_key="")
+            litellm_logging_obj.pre_call(input=input if responses_text is None else responses_text, api_key="")
             if isinstance(litellm_logging_obj, Logging) and _is_refused_stream(litellm_logging_obj):
                 await litellm_logging_obj.mask_refused_stream_failure_log()
+            if not deliver:
+                return litellm_logging_obj if isinstance(litellm_logging_obj, Logging) else None
 
             await self._dispatch_proxy_only_failure_handlers(
                 litellm_logging_obj=litellm_logging_obj,
                 original_exception=original_exception,
             )
+        return None
 
     @staticmethod
-    async def _build_proxy_only_failure_payload(
-        litellm_logging_obj: Logging, logged_input: object, original_exception: Exception
-    ) -> None:
-        litellm_logging_obj.record_call_input(logged_input, api_key="")
-        if _is_refused_stream(litellm_logging_obj):
-            await litellm_logging_obj.mask_refused_stream_failure_log()
-        litellm_logging_obj.build_failure_payload(original_exception, _proxy_only_failure_traceback(original_exception))
+    def _prepared_failure_delivery(
+        prepared: Logging | None, original_exception: Exception
+    ) -> Callable[[], Awaitable[None]] | None:
+        if prepared is None:
+            return None
+        traceback_str: Final = _proxy_only_failure_traceback(original_exception)
+        prepared.build_failure_payload(original_exception, traceback_str)
+        return partial(ProxyLogging._dispatch_proxy_only_failure_handlers, prepared, original_exception, traceback_str)
 
     @staticmethod
     async def _dispatch_proxy_only_failure_handlers(
         litellm_logging_obj: Logging,
         original_exception: Exception | None,
+        traceback_str: str | None = None,
     ) -> None:
         """Runs the async failure handler plus the threaded sync handler. Expected
         client (4xx) errors skip traceback formatting unless
         litellm.log_client_error_tracebacks is set."""
-        traceback_str: Final = _proxy_only_failure_traceback(original_exception)
+        resolved_traceback: Final = (
+            _proxy_only_failure_traceback(original_exception) if traceback_str is None else traceback_str
+        )
         await litellm_logging_obj.async_failure_handler(
             exception=original_exception,
-            traceback_exception=traceback_str,
+            traceback_exception=resolved_traceback,
         )
 
         threading.Thread(
             target=litellm_logging_obj.failure_handler,
             args=(
                 original_exception,
-                traceback_str,
+                resolved_traceback,
             ),
             kwargs={"for_async_request": True},
             daemon=True,
@@ -5987,11 +6087,7 @@ class ProxyLogging:
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
             ProxyLogging.fire_deferred_stream_logging(request_data)
             return
-        ProxyLogging._spawn_rooted(
-            ProxyLogging._log_served_stream(
-                request_data, served_chunks, ProxyLogging._take_deferred_stream_logging(request_data)
-            )
-        )
+        ProxyLogging._log_served_stream_in_background(request_data, served_chunks)
 
     async def async_post_call_event_stream_iterator_hook(
         self,
@@ -6254,6 +6350,15 @@ class ProxyLogging:
         record_served_output_texts(logging_obj.model_call_details, texts)
 
     @staticmethod
+    def _log_served_stream_in_background(request_data: Mapping[str, object], served_chunks: Sequence[object]) -> None:
+        deferred_logging: Final = ProxyLogging._take_deferred_stream_logging(request_data)
+        rooted: Final = ProxyLogging._spawn_rooted(
+            ProxyLogging._log_served_stream(request_data, served_chunks, deferred_logging)
+        )
+        if deferred_logging is not None:
+            ProxyLogging._track_stream_success_log(request_data, rooted)
+
+    @staticmethod
     async def _log_served_stream(
         request_data: Mapping[str, object],
         served_chunks: Sequence[object],
@@ -6266,10 +6371,17 @@ class ProxyLogging:
                 _ = await deferred_logging
 
     @staticmethod
-    def _spawn_rooted(work: Coroutine[object, object, None]) -> None:
-        task: Final = asyncio.create_task(work)
+    def _spawn_rooted(work: Coroutine[object, object, None]) -> asyncio.Task[object]:
+        task: Final[asyncio.Task[object]] = asyncio.create_task(work)
         _ROOTED_STREAM_LOGGING_TASKS.add(task)
         task.add_done_callback(_ROOTED_STREAM_LOGGING_TASKS.discard)
+        return task
+
+    @staticmethod
+    def _track_stream_success_log(request_data: Mapping[str, object], success_log: "asyncio.Future[object]") -> None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging):
+            logging_obj.track_stream_success_log(success_log)
 
     @staticmethod
     def _take_deferred_stream_logging(request_data: Mapping[str, object]) -> Coroutine[object, object, object] | None:
@@ -6298,7 +6410,12 @@ class ProxyLogging:
         """
         deferred_logging: Final = ProxyLogging._take_deferred_stream_logging(request_data)
         if deferred_logging is not None:
-            spawn_logging_task(asyncio.get_running_loop(), deferred_logging, task_name="Deferred stream success log")
+            ProxyLogging._track_stream_success_log(
+                request_data,
+                spawn_logging_task(
+                    asyncio.get_running_loop(), deferred_logging, task_name="Deferred stream success log"
+                ),
+            )
 
     _fire_deferred_stream_logging = fire_deferred_stream_logging
 
@@ -6530,7 +6647,7 @@ class ProxyLogging:
             raise
 
     @staticmethod
-    def _detach_failure_report(reported: "asyncio.Future[_T]") -> None:
+    def _detach_failure_report(reported: "asyncio.Future[HTTPException | None]") -> None:
         from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
         _DETACHED_FAILURE_REPORTS.add(reported)
@@ -6540,14 +6657,46 @@ class ProxyLogging:
         )
 
     @staticmethod
-    async def _finish_detached_failure_report(reported: "asyncio.Future[_T]") -> None:
+    async def _finish_detached_failure_report(reported: "asyncio.Future[HTTPException | None]") -> None:
         await asyncio.wait((reported,))
         reported.result()
 
     @staticmethod
-    async def _log_failure_after_stream_success(logging_obj: Logging, log_failure: Awaitable[None]) -> None:
+    def _failure_request(
+        request_data: dict[str, object],  # mutable-ok: returned as is when no success log is in flight
+        in_flight_logging_obj: Logging | None,
+    ) -> dict[str, object]:  # mutable-ok: the failure hooks edit their request in place
+        if in_flight_logging_obj is None:
+            return request_data
+        return {
+            **with_own_containers(
+                {key: value for key, value in request_data.items() if key != "litellm_logging_obj"},
+                shared=in_flight_logging_obj.span_dedupe_state(),
+            ),
+            "litellm_logging_obj": in_flight_logging_obj.isolated_copy(),
+        }
+
+    def _defer_until_stream_success_logged(
+        self, logging_obj: Logging, deferred: Callable[[], Awaitable[object]]
+    ) -> None:
+        _ = spawn_logging_task(
+            asyncio.get_running_loop(),
+            self._enqueue_once_stream_success_logged(logging_obj, deferred),
+            task_name="Failure log waiting for a stream success log",
+        )
+
+    async def _enqueue_once_stream_success_logged(
+        self, logging_obj: Logging, deferred: Callable[[], Awaitable[object]]
+    ) -> None:
         await logging_obj.stream_success_logged()
-        await log_failure
+        self.logging_worker.ensure_initialized_and_enqueue(async_coroutine=_run_deferred_failure_log(deferred))
+
+    @staticmethod
+    async def _settle_failed_stream(logging_obj: Logging, delivery: Callable[[], Awaitable[None]] | None) -> None:
+        if logging_obj.baseline_cache_context is not None:
+            await logging_obj.invalidate_baseline_cache_estimate("failed_request", completed=True)
+        if delivery is not None:
+            await delivery()
 
     async def arelease_max_parallel_requests(
         self,
@@ -11353,6 +11502,8 @@ async def get_available_models_for_user(
         List of model names available to the user
     """
     from litellm.proxy.auth.auth_checks import (
+        personal_key_owner_model_access_applies,
+        personal_key_owner_visible_models,
         personal_key_team_model_access_applies,
         personal_key_team_visible_models,
     )
@@ -11424,9 +11575,7 @@ async def get_available_models_for_user(
     )
 
     key_model_names: Final = cast("list[str]", user_api_key_dict.models)  # cast-ok: key models are a string array
-    key_model_check_skipped: Final = (
-        bool(user_api_key_dict.config) or SpecialModelNames.all_team_models.value in key_model_names
-    )
+    key_model_check_skipped: Final = SpecialModelNames.all_team_models.value in key_model_names
     granted_key_models: Final = (
         (
             *key_models,
@@ -11457,10 +11606,29 @@ async def get_available_models_for_user(
             team_id=effective_team_id,
         )
     )
+    owner_filtered_models: Final = (
+        list(
+            await personal_key_owner_visible_models(
+                models=complete_models,
+                user_api_key_dict=user_api_key_dict,
+                llm_router=llm_router,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+            )
+        )
+        if personal_key_owner_model_access_applies(
+            user_api_key_dict=user_api_key_dict,
+            requested_team_object=requested_team_object,
+            key_models=key_models,
+            team_models=team_models,
+        )
+        else complete_models
+    )
     all_models: Final = (
         list(
             await personal_key_team_visible_models(
-                models=complete_models,
+                models=owner_filtered_models,
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
                 prisma_client=prisma_client,
@@ -11472,7 +11640,7 @@ async def get_available_models_for_user(
             )
         )
         if personal_key_team_model_access_applies(user_api_key_dict)
-        else complete_models
+        else owner_filtered_models
     )
 
     agent_visible: Final = await _agent_access_group_visible_models(

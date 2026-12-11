@@ -66,6 +66,7 @@ IGNORE_FUNCTIONS = [
     "_delete_nested_value_custom",  # max depth set (bounded by number of path segments).
     "_filter_exceptions_from_params",  # max depth set (default 20) to prevent infinite recursion.
     "_without_null_schema_keywords",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values pass through unchanged.
+    "_with_own_containers",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper containers stay shared.
     "__getattr__",  # lazy loading pattern in litellm/__init__.py with proper caching to prevent infinite recursion.
     "_validate_inheritance_chain",  # max depth set (default 100) to prevent infinite recursion in policy inheritance validation.
     "_basic_json_schema_validate",  # max depth set.

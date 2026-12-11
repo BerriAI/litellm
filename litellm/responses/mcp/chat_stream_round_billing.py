@@ -276,7 +276,9 @@ class ChatStreamRoundBilling:
         if idle_reading_loop is not None:
             idle_reading_loop.run_until_complete(logged)
             return
-        spawn_logging_task(asyncio.get_running_loop(), logged, task_name="Chat completions MCP stream success log")
+        self._logging_obj.track_stream_success_log(
+            spawn_logging_task(asyncio.get_running_loop(), logged, task_name="Chat completions MCP stream success log")
+        )
 
     def _idle_reading_loop(self) -> asyncio.AbstractEventLoop | None:
         loop: Final = self._reading_loop

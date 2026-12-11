@@ -376,3 +376,45 @@ async def test_a_disconnect_while_the_end_of_stream_log_is_in_flight_waits_for_i
     await drain_logging_tasks()
 
     assert (success_event_dispatched, len(recorder.logged)) == (True, 1)
+
+
+class _HeldSuccessRecorder(_SuccessRecorder):
+    def __init__(self):
+        super().__init__()
+        self.entered: Final = asyncio.Event()
+        self.released: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.entered.set()
+        await self.released.wait()
+        await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+@pytest.mark.asyncio
+async def test_a_finished_stream_counts_its_success_log_as_in_flight_until_it_is_logged():
+    recorder: Final = _HeldSuccessRecorder()
+    logging_obj: Final = _logging_obj(recorder=recorder)
+    iterator: Final = AsyncGoogleGenAIGenerateContentStreamingIterator(
+        response=httpx.Response(200, content=(_gemini_event("Hel") + _gemini_event("lo", "STOP")).encode()),
+        model="gemini-3.1-flash",
+        logging_obj=logging_obj,
+        generate_content_provider_config=MagicMock(),
+        litellm_metadata={},
+        custom_llm_provider="gemini",
+    )
+
+    try:
+        _ = [chunk async for chunk in iterator]
+        await asyncio.wait_for(recorder.entered.wait(), timeout=5)
+        in_flight_while_it_runs: Final = logging_obj.stream_success_log_in_flight
+        recorder.released.set()
+        await asyncio.wait_for(logging_obj.stream_success_logged(), timeout=5)
+
+        assert in_flight_while_it_runs
+        assert len(recorder.logged) == 1
+        assert not logging_obj.stream_success_log_in_flight
+    finally:
+        recorder.released.set()
+        await drain_logging_tasks()

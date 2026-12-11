@@ -1,12 +1,13 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 import litellm
@@ -16,6 +17,8 @@ from litellm.cost.shared.finalization import FinalizedCost, finalize_cost
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.integrations.custom_logger_v2.rust import RustLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.anthropic.messages.native.streaming_iterator import BaseAnthropicMessagesStreamingIterator
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
@@ -36,6 +39,7 @@ from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spe
 from litellm.proxy.utils import BilledFailedAttempt, PrismaClient
 from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustSpendLogWriter, SpendCounters
 from litellm.types.integrations.custom_logger_v2 import Outcome
+from tests.unit.proxy.db.test_db_spend_update_writer import _by_role, _SuccessLogGate, _with_only_these_callbacks
 from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
 
 _SETTINGS: Final = TypeAdapter(Mapping[str, object])
@@ -218,6 +222,221 @@ async def test_a_failure_row_carries_the_callers_traceback(proxy: Proxy) -> None
     error_information: Final = _metadata(rows[0])["error_information"]
     assert isinstance(error_information, dict)
     assert str(error_information.get("traceback", "")).startswith("the caller's traceback")
+
+
+@pytest.mark.asyncio
+async def test_a_failure_while_a_streams_success_log_runs_queues_its_row_only_once_that_log_is_done(
+    proxy: Proxy,
+) -> None:
+    success_log_released: Final = asyncio.Event()
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="streamed",
+        function_id="streamed",
+    )
+    logging_obj.track_stream_success_log(asyncio.ensure_future(success_log_released.wait()))
+
+    _ = await ps.proxy_logging_obj.post_call_failure_hook(
+        request_data={"model": "gpt-4o", "metadata": {}, "litellm_logging_obj": logging_obj},
+        original_exception=ValueError("callback crashed after the last chunk"),
+        user_api_key_dict=_auth(),
+    )
+    queued_while_the_success_log_runs: Final = len(proxy.writer)
+    success_log_released.set()
+    rows: Final = await proxy.rows()
+
+    assert queued_while_the_success_log_runs == 0
+    assert [row["status"] for row in rows] == ["failure"]
+
+
+def _sse(name: str, payload: Mapping[str, object]) -> bytes:
+    return f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+_NATIVE_MESSAGE: Final = {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5"}
+_NATIVE_MESSAGES_STREAM: Final = (
+    _sse(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {**_NATIVE_MESSAGE, "content": [], "usage": {"input_tokens": 30, "output_tokens": 1}},
+        },
+    ),
+    _sse(
+        "content_block_start",
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    ),
+    _sse(
+        "content_block_delta",
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "1 2 3"}},
+    ),
+    _sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+    _sse(
+        "message_delta",
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 20}},
+    ),
+    _sse("message_stop", {"type": "message_stop"}),
+)
+
+
+async def _chat_rows_of_a_stream_a_hook_failed_after(
+    proxy: Proxy, monkeypatch: pytest.MonkeyPatch, original_exception: Exception, success_log_held: bool
+) -> list[object]:
+    gate: Final = _SuccessLogGate(success_log_held)
+    _with_only_these_callbacks(monkeypatch, [gate, proxy.logger])
+    response: Final = await litellm.acompletion(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="hello there",
+        stream=True,
+        metadata=dict(_KEYED),
+    )
+    streamed_ids: Final = {chunk.id async for chunk in response}
+    logging_obj: Final = response.logging_obj
+    if not success_log_held:
+        await logging_obj.stream_success_logged()
+    try:
+        _ = await ps.proxy_logging_obj.post_call_failure_hook(
+            request_data={"model": "gpt-4o", "metadata": dict(_KEYED), "litellm_logging_obj": logging_obj},
+            original_exception=original_exception,
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="hashed-key", user_id="user-1", team_id="team-1", request_route="/chat/completions"
+            ),
+        )
+    finally:
+        gate.released.set()
+    roles: Final = {
+        **{streamed_id: "<response id>" for streamed_id in streamed_ids},
+        logging_obj.litellm_call_id: "<call id>",
+        logging_obj.litellm_trace_id: "<trace id>",
+    }
+    return [_by_role(row, roles) for row in await proxy.rows(count=2)]
+
+
+@pytest.mark.parametrize(
+    "original_exception",
+    [HTTPException(status_code=400, detail={"error": "Violated content safety policy"}), RuntimeError("hook crashed")],
+    ids=["refused", "crashed"],
+)
+@pytest.mark.asyncio
+async def test_a_chat_stream_a_hook_fails_after_writes_the_same_failure_row_whether_its_success_log_finished_or_not(
+    proxy: Proxy, monkeypatch: pytest.MonkeyPatch, original_exception: Exception
+) -> None:
+    rows_while_the_success_log_runs: Final = await _chat_rows_of_a_stream_a_hook_failed_after(
+        proxy, monkeypatch, original_exception, success_log_held=True
+    )
+    rows_after_the_success_log: Final = await _chat_rows_of_a_stream_a_hook_failed_after(
+        proxy, monkeypatch, original_exception, success_log_held=False
+    )
+
+    assert rows_while_the_success_log_runs == rows_after_the_success_log
+    assert sorted(map(_status_and_charge, rows_after_the_success_log)) == [
+        ("<call id>", "failure", False),
+        ("<response id>", "success", True),
+    ]
+
+
+def _status_and_charge(logged: object) -> tuple[object, object, bool]:
+    row: Final = _SETTINGS.validate_python(logged)
+    spend: Final = _SETTINGS.validate_python(row["accounting_payload"])["spend"]
+    return row["request_id"], row["status"], isinstance(spend, float) and spend > 0
+
+
+class _CrashingAfterTheLastEvent(CustomLogger):
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+    ) -> AsyncIterator[object]:
+        async for frame in response:
+            yield frame
+        raise ValueError("callback crashed after the last event")
+
+
+async def _native_rows_of_a_stream_a_hook_crashed_after(
+    proxy: Proxy, monkeypatch: pytest.MonkeyPatch, success_log_held: bool
+) -> list[object]:
+    _with_only_these_callbacks(monkeypatch, [_CrashingAfterTheLastEvent(), proxy.logger])
+    monkeypatch.setattr(litellm, "_async_success_callback", [proxy.logger])
+    call_id: Final = f"crashed-native-stream-{'held' if success_log_held else 'finished'}"
+    logging_obj: Final = Logging(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "Repeat my phone number"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id=call_id,
+        function_id=call_id,
+    )
+    logging_obj.update_environment_variables(
+        model="claude-sonnet-4-5",
+        user="",
+        optional_params={},
+        litellm_params={
+            "api_base": "https://api.anthropic.com",
+            "custom_llm_provider": "anthropic",
+            "metadata": {**_KEYED, "model_group": "claude", "model_info": {"id": "claude-deployment"}, "tags": ["a"]},
+        },
+        custom_llm_provider="anthropic",
+    )
+    success_log_released: Final = asyncio.Event()
+
+    async def start_the_success_log_after_the_failure(logging_coroutine: Awaitable[None]) -> None:
+        await success_log_released.wait()
+        await logging_coroutine
+
+    if success_log_held:
+        logging_obj._on_deferred_stream_complete = start_the_success_log_after_the_failure
+
+    async def upstream() -> AsyncIterator[bytes]:
+        for frame in _NATIVE_MESSAGES_STREAM:
+            yield frame
+
+    served: Final = BaseAnthropicMessagesStreamingIterator(
+        litellm_logging_obj=logging_obj, request_body={"model": "claude-sonnet-4-5", "stream": True}
+    ).async_sse_wrapper(upstream())
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="hashed-key", user_id="user-1", team_id="team-1", request_route="/v1/messages"
+    )
+    request_data: Final = {"model": "claude", "metadata": dict(_KEYED), "litellm_logging_obj": logging_obj}
+    relayed: Final = ps.proxy_logging_obj.async_post_call_streaming_iterator_hook(
+        response=served, user_api_key_dict=user_api_key_dict, request_data=request_data
+    )
+    with pytest.raises(ValueError, match="callback crashed after the last event") as raised:
+        _ = [frame async for frame in relayed]
+    if not success_log_held:
+        await logging_obj.stream_success_logged()
+    try:
+        _ = await ps.proxy_logging_obj.post_call_failure_hook(
+            request_data=request_data, original_exception=raised.value, user_api_key_dict=user_api_key_dict
+        )
+    finally:
+        success_log_released.set()
+    roles: Final = {call_id: "<call id>", logging_obj.litellm_trace_id: "<trace id>"}
+    return [_by_role(row, roles) for row in await proxy.rows(count=2)]
+
+
+@pytest.mark.asyncio
+async def test_a_native_messages_stream_a_callback_crashes_after_files_its_failure_row_under_its_call_id(
+    proxy: Proxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows_while_the_success_log_runs: Final = await _native_rows_of_a_stream_a_hook_crashed_after(
+        proxy, monkeypatch, success_log_held=True
+    )
+    rows_after_the_success_log: Final = await _native_rows_of_a_stream_a_hook_crashed_after(
+        proxy, monkeypatch, success_log_held=False
+    )
+
+    assert rows_while_the_success_log_runs == rows_after_the_success_log
+    assert sorted(map(_status_and_charge, rows_after_the_success_log)) == [
+        ("<call id>", "failure", False),
+        ("msg_1", "success", True),
+    ]
+    failure, success = sorted(map(_SETTINGS.validate_python, rows_after_the_success_log), key=lambda row: row["status"])
+    attribution: Final = ("model", "model_id", "model_group", "api_base", "request_tags")
+    assert {key: failure[key] for key in attribution} == {key: success[key] for key in attribution}
 
 
 @pytest.mark.asyncio

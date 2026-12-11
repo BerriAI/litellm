@@ -208,6 +208,56 @@ async def test_oauth_stream_retains_billing_headers_through_reassembly_and_spend
     assert spend["spend"] == cost
 
 
+
+@pytest.mark.asyncio
+async def test_a_finished_messages_stream_counts_its_success_log_as_in_flight_until_it_is_logged() -> None:
+    model: Final = "claude-sonnet-5"
+    logger: Final = LiteLLMLoggingObj(
+        model=model,
+        messages=[],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="success-log-in-flight",
+        function_id="success-log-in-flight",
+    )
+    events: Final = (
+        {"type": "message_start", "message": {"id": "msg_in_flight", "usage": {"input_tokens": 10}}},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+        {"type": "message_stop"},
+    )
+    body: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+    started: Final = asyncio.Event()
+    released: Final = asyncio.Event()
+
+    async def held_success_log(**_: object) -> None:
+        started.set()
+        await released.wait()
+
+    _ = [
+        chunk
+        async for chunk in PassThroughStreamingHandler.chunk_processor(
+            response=httpx.Response(200, stream=httpx.ByteStream(body)),
+            request_body={"model": model, "stream": True},
+            litellm_logging_obj=logger,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime.now(),
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route="/v1/messages",
+            route_streaming_logging=held_success_log,
+        )
+    ]
+    in_flight_once_the_stream_ended: Final = logger.stream_success_log_in_flight
+    await asyncio.wait_for(started.wait(), timeout=2)
+    in_flight_while_it_runs: Final = logger.stream_success_log_in_flight
+    released.set()
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert in_flight_once_the_stream_ended
+    assert in_flight_while_it_runs
+    assert not logger.stream_success_log_in_flight
+
+
 def _chunks() -> list[str]:
     payload = {
         "candidates": [

@@ -23,10 +23,15 @@ from typing import (
 
 import httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, KUBERNETES_POD_ROUTING_KEY
+from litellm.constants import (
+    AGENT_ATTRIBUTION_METADATA_KEYS,
+    DEFAULT_MAX_RECURSE_DEPTH,
+    KUBERNETES_POD_ROUTING_KEY,
+)
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
@@ -1145,6 +1150,59 @@ def independent_snapshot(
         return copied_value
 
     return {key: _copied_value(key, value) for key, value in sanitized.items()}
+
+
+_NOT_COPIED: Final = object()
+
+
+def _is_plain_dict(
+    value: object,
+) -> TypeIs[dict[object, object]]:  # guard-ok: an exact dict, its keys and values stay object  # mutable-ok: copied
+    return type(value) is dict
+
+
+def _is_plain_list(
+    value: object,
+) -> TypeIs[list[object]]:  # guard-ok: an exact list, its items stay object  # mutable-ok: copied
+    return type(value) is list
+
+
+def _is_plain_tuple(value: object) -> TypeIs[tuple[object, ...]]:  # guard-ok: an exact tuple, its items stay object
+    return type(value) is tuple
+
+
+def with_own_containers(
+    fields: Mapping[str, object], shared: Iterable[object] = ()
+) -> dict[str, object]:  # mutable-ok: callers edit the copy
+    """``fields`` with every dict and list under it copied and every other object shared, keeping containers that
+    were shared within ``fields`` shared in the copy, and the containers in ``shared`` shared with ``fields``.
+    Containers nested deeper than DEFAULT_MAX_RECURSE_DEPTH stay shared."""
+    copies: Final[dict[int, object]] = {  # mutable-ok: maps each original container to its copy
+        id(container): container for container in shared
+    }
+
+    def _with_own_containers(value: object, depth_left: int) -> object:
+        copied: Final = copies.get(id(value), _NOT_COPIED)
+        if copied is not _NOT_COPIED:
+            return copied
+        if depth_left <= 0:
+            return value
+        if _is_plain_dict(value):
+            own_dict: Final[dict[object, object]] = {}  # mutable-ok: registered before its items so a cycle uses it
+            copies[id(value)] = own_dict
+            own_dict.update({key: _with_own_containers(item, depth_left - 1) for key, item in value.items()})
+            return own_dict
+        if _is_plain_list(value):
+            own_list: Final[list[object]] = []  # mutable-ok: registered before its items so a cycle uses it
+            copies[id(value)] = own_list
+            own_list.extend(_with_own_containers(item, depth_left - 1) for item in value)
+            return own_list
+        if not _is_plain_tuple(value):
+            return value
+        items: Final = tuple(_with_own_containers(item, depth_left - 1) for item in value)
+        return value if all(item is original for item, original in zip(items, value, strict=True)) else items
+
+    return {key: _with_own_containers(value, DEFAULT_MAX_RECURSE_DEPTH) for key, value in fields.items()}
 
 
 def filter_exceptions_from_params(data: object, max_depth: int = 20, keep_none: bool = False) -> object:

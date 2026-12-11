@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import inspect
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -384,7 +385,7 @@ def test_native_provider_exchange_window_is_recorded_like_the_timed_post() -> No
 
 
 @pytest.mark.asyncio
-async def test_a_retried_request_rewrites_the_logged_body_in_place_like_the_python_retry_loop() -> None:
+async def test_a_retried_request_preserves_the_logged_body_and_records_recovered_error() -> None:
     logger: Final = _messages_logger()
     metadata: Final = {"user_id": "u-1"}
     replayed: Final = [
@@ -403,23 +404,44 @@ async def test_a_retried_request_rewrites_the_logged_body_in_place_like_the_pyth
         "messages": [{"role": "user", "content": "again"}],
         "metadata": {"user_id": "u-1"},
     }
+    recovered: Final = {
+        "attempt": 1,
+        "status_code": 400,
+        "trigger": "thinking_strip",
+        "error_type": "invalid_request_error",
+        "error_message": "Invalid signature",
+    }
 
-    await legacy.retried_request(logger, logged, retried, ({"kind": "thinking_signature"},))
+    await legacy.retried_request(logger, logged, retried, ({"kind": "thinking_signature"},), recovered)
 
-    assert logged == retried
+    assert logged["messages"] == replayed
     assert logged["metadata"] is metadata
-    assert logger.model_call_details["messages"] == [{"role": "user", "content": "again"}]
+    assert logger.model_call_details["messages"] == replayed
     assert logger.model_call_details["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+    assert logger.model_call_details["retried_request_body"] == retried
+    assert logger.model_call_details["recovered_provider_errors"] == [recovered]
+    assert logger.recovered_provider_errors == [recovered]
 
 
 class _BaselineLogger:
     def __init__(self) -> None:
         self.baseline_cache_context: object = object()
         self.model_call_details: dict[str, object] = {}
+        self.recovered_provider_errors: object = None
         self.invalidated: list[str] = []
 
     async def invalidate_baseline_cache_estimate(self, reason: str) -> None:
         self.invalidated.append(reason)
+
+    def record_recovered_provider_errors(
+        self,
+        errors: object,
+        retried_request_body: object = None,
+    ) -> None:
+        self.recovered_provider_errors = errors
+        self.model_call_details["recovered_provider_errors"] = errors
+        if retried_request_body is not None:
+            self.model_call_details["retried_request_body"] = retried_request_body
 
 
 @pytest.mark.asyncio
@@ -554,6 +576,56 @@ async def test_a_proxy_stream_abandoned_mid_cancel_bills_after_the_disconnect_cl
     await asyncio.sleep(0)
 
     assert events == ["disconnect recorded", "billed"]
+
+
+@pytest.mark.asyncio
+async def test_a_finished_native_stream_counts_its_success_log_as_in_flight_until_it_is_logged() -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    class HeldSuccessLog(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started: Final = asyncio.Event()
+            self.released: Final = asyncio.Event()
+
+        async def async_log_success_event(
+            self, kwargs: object, response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            self.started.set()
+            await self.released.wait()
+
+    held: Final = HeldSuccessLog()
+    logger: Final = Logging(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="native-success-log-in-flight",
+        function_id="native-success-log-in-flight",
+        dynamic_async_success_callbacks=[held],
+    )
+    logger.update_environment_variables(
+        model="claude-sonnet-4-5", optional_params={}, litellm_params={}, custom_llm_provider="anthropic"
+    )
+    events: Final = (
+        {"type": "message_start", "message": {"id": "msg_native", "model": "claude-sonnet-4-5", "usage": {}}},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+        {"type": "message_stop"},
+    )
+    chunks: Final = [f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events]
+    now: Final = datetime.datetime.now()
+
+    legacy.stream_success(logger, "/v1/messages", "anthropic", {}, chunks, now, now, None, False)
+    in_flight_once_the_stream_ended: Final = logger.stream_success_log_in_flight
+    await asyncio.wait_for(held.started.wait(), timeout=2)
+    in_flight_while_it_runs: Final = logger.stream_success_log_in_flight
+    held.released.set()
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert in_flight_once_the_stream_ended
+    assert in_flight_while_it_runs
+    assert not logger.stream_success_log_in_flight
 
 
 @pytest.mark.parametrize(

@@ -1941,6 +1941,9 @@ class _FakeLoggingObj:
     def post_call(self, *, original_response: str, additional_args: Mapping[str, object]) -> None:
         pass
 
+    def track_stream_success_log(self, success_log: "asyncio.Future[object]") -> None:
+        pass
+
     # Signature alignment with Logging handlers
     async def dispatch_success_handlers(self, *args, **kwargs):
         kwargs.pop("prefer_async_handlers", None)
@@ -3405,6 +3408,23 @@ async def _stream_to_completion(logger: CustomLogger) -> None:
     )
     async for _ in iterator:
         pass
+
+
+@pytest.mark.asyncio
+async def test_a_completed_stream_counts_its_success_log_as_in_flight_until_it_is_logged() -> None:
+    logger: Final = _GatedLogger()
+    logging_obj: Final = _real_logging_obj(callbacks=(logger,))
+    iterator: Final = _make_iterator(sse_events=_COMPLETE_STREAM_EVENTS, logging_obj=logging_obj)
+
+    async for _ in iterator:
+        pass
+    await asyncio.wait_for(logger.entered.wait(), timeout=5)
+    in_flight_while_it_runs: Final = logging_obj.stream_success_log_in_flight
+    logger.release.set()
+    await _wait_until(lambda: logger.logged)
+    await _wait_until(lambda: not logging_obj.stream_success_log_in_flight)
+
+    assert in_flight_while_it_runs
 
 
 _WS_TERMINAL_EVENTS: Final = [
