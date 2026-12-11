@@ -361,8 +361,12 @@ def _pinned(item: object) -> bool:
 def _evict_subscribers(key: tuple[object, ...]) -> None:
     evicted: Final = _SUBSCRIBERS.pop(key, None)
     if evicted is not None:
-        for detach in evicted.detach_finalizers:
-            _ = detach()
+        _detach_finalizers(evicted)
+
+
+def _detach_finalizers(entry: _CachedSubscribers) -> None:
+    for detach in entry.detach_finalizers:
+        _ = detach()
 
 
 def _clear_subscribers() -> None:
@@ -373,14 +377,15 @@ def _clear_subscribers() -> None:
 def _cache_subscribers(key: tuple[object, ...], subscribers: HookSubscribers, callbacks: Sequence[object]) -> None:
     if len(_SUBSCRIBERS) >= SUBSCRIBERS_CACHE_SIZE:
         _clear_subscribers()
-    _evict_subscribers(key)
-    _SUBSCRIBERS[key] = _CachedSubscribers(
+    entry: Final = _CachedSubscribers(
         subscribers=subscribers,
         pinned=tuple(item for item in callbacks if _pinned(item)),
         detach_finalizers=tuple(
             weakref.finalize(item, _evict_subscribers, key).detach for item in callbacks if not _pinned(item)
         ),
     )
+    if _SUBSCRIBERS.setdefault(key, entry) is not entry:
+        _detach_finalizers(entry)
 
 
 def hook_subscribers(
