@@ -3,7 +3,7 @@ import base64
 import os
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol, TypeAlias, runtime_checkable
 
@@ -503,9 +503,9 @@ def get_secret(
                     key_manager = key_management_system.value
 
                 if key_management_settings is not None:
+                    hosted_keys: Final[Sequence[str] | None] = key_management_settings.hosted_keys
                     if (
-                        key_management_settings.hosted_keys is not None
-                        and secret_name not in key_management_settings.hosted_keys
+                        hosted_keys is not None and secret_name not in hosted_keys
                     ):  # allow user to specify which keys to check in hosted key manager
                         key_manager = "local"
 
