@@ -1877,3 +1877,41 @@ async def test_an_audience_sent_back_unchanged_does_not_undo_a_narrowing_that_la
 
     row = prisma.db.litellm_artifacttable.rows[published.artifact_id]
     assert (row.visibility, _invited_ids(prisma, published.artifact_id)) == ("private", ["mate"])
+
+
+@pytest.mark.asyncio
+async def test_a_page_whose_share_a_limit_stopped_is_not_found_and_the_next_offset_skips_past_it(monkeypatch):
+    monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
+    prisma = fake_prisma()
+    oldest, limited, newest = [await _publish(prisma, title=title, visibility="everyone") for title in ("a", "b", "c")]
+    published_minutes_apart(prisma, oldest.artifact_id, limited.artifact_id, newest.artifact_id)
+    await limits.set_limit(prisma, "artifact", limited.artifact_id, "users", "root")
+
+    first = await service.list_shared(prisma, OUTSIDER, OPEN)
+    second = await service.list_shared(prisma, OUTSIDER, OPEN, offset=first.next_offset)
+
+    assert [([a.title for a in page.artifacts], page.has_more, page.next_offset) for page in (first, second)] == [
+        (["c"], True, 2),
+        (["a"], False, None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_sharing_change_is_held_to_the_limit_on_its_page_and_can_always_narrow():
+    prisma = fake_prisma()
+    page = await _publish(prisma, share_with=["guest"])
+    await limits.set_limit(prisma, "gateway", None, "users", "root")
+
+    wider = await _share(prisma, page.artifact_id, visibility="team", add=["mate"])
+    invited = await _share(prisma, page.artifact_id, add=["mate"])
+    await limits.set_limit(prisma, "artifact", page.artifact_id, "none", "root")
+    no_new_invites = await _share(prisma, page.artifact_id, add=["out"])
+    removed = await _share(prisma, page.artifact_id, remove=["guest"])
+
+    assert [_refusal(wider), _refusal(no_new_invites)] == [
+        f"{ONLY_INVITED} The limit is set for the whole gateway.",
+        f"{SHARING_OFF} The limit is set for this page.",
+    ]
+    assert ([person.user_id for person in invited.shared_with], invited.max_audience) == (["guest", "mate"], "users")
+    assert ([person.user_id for person in removed.shared_with], removed.max_audience) == (["mate"], "none")
+    assert _invited_ids(prisma, page.artifact_id) == ["mate"]

@@ -972,7 +972,7 @@ async def list_shared(
             else {}
         ),
     }
-    return await _page_of(prisma_client, where, viewer, offset)
+    return await _page_of(prisma_client, where, viewer, offset, sharing)
 
 
 async def _visible_page(
@@ -1121,12 +1121,18 @@ async def prepare_sharing(
     existing: Final = await _found(prisma_client, artifact_id)
     if existing is None or not can_edit(existing, viewer):
         return NOT_FOUND
-    sharing: Final = await sharing_for(prisma_client, settings)
+    (sharing,) = await _within_limits(
+        prisma_client,
+        await sharing_for(prisma_client, settings),
+        ((existing.artifact_id, existing.user_id, existing.team_id),),
+    )
     change: Final = _visibility_change(visibility, existing)
     refused: Final = None if change is None else _visibility_refused(change, existing.team_id, sharing)
     if refused is not None:
         return refused
-    before: Final = _as_artifact(existing, viewer)
+    if add and not sharing.limit.allows("users"):
+        return _over_limit(sharing.limit)
+    before: Final = _as_artifact(existing, viewer, sharing)
     joining: Final = _named(
         add,
         await _in_directory(prisma_client, add, viewer, sharing) if add else (),
@@ -1156,7 +1162,7 @@ async def prepare_sharing(
             invites,
             expected_updated_at=None,
         )
-        return saved if isinstance(saved, Refused) else _as_artifact(saved.row, viewer)
+        return saved if isinstance(saved, Refused) else _as_artifact(saved.row, viewer, sharing)
 
     return PreparedSharing(
         before.model_copy(

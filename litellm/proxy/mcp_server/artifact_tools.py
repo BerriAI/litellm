@@ -496,7 +496,7 @@ async def _run(
                             for artifact in shared.artifacts
                         ),
                         has_more=shared.has_more,
-                        next_offset=call.offset + len(shared.artifacts) if shared.has_more else None,
+                        next_offset=shared.next_offset,
                     ).model_dump_json()
                 )
             )
