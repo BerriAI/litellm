@@ -1177,11 +1177,12 @@ async def test_a_download_with_a_byte_limit_stops_reading_once_its_compressed_bo
     monkeypatch, mode, encoding, compress
 ):
     rest_of_response: Final = repeat(bytes(64 * 1024), 64)
+    body: Final = compress(PNG_BODY)
     _serve_stream(
         monkeypatch,
         mode,
         {"content-type": "image/png", "content-encoding": encoding},
-        lambda: chain((compress(PNG_BODY),), rest_of_response),
+        lambda: chain((body,), rest_of_response),
     )
 
     assert await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY)) == (
