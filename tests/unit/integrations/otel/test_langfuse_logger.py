@@ -971,3 +971,34 @@ def test_release_and_version_never_push_an_attribute_off_a_root_span_at_its_limi
     stamped: Final = dict(exporter.get_finished_spans()[0].attributes or {})
     assert stamped.items() >= {**server, TRACE_NAME_ATTR: "checkout"}.items()
     assert ("langfuse.release" in stamped, "langfuse.version" in stamped) == (room == 2, room == 2)
+
+
+@pytest.mark.parametrize("stream", (False, True))
+@pytest.mark.parametrize(
+    ("root_messages", "capture", "suppress", "visible"),
+    (
+        (True, "span_only", False, True),
+        (False, "span_only", False, False),
+        (True, "no_content", False, False),
+        (True, "span_only", True, False),
+    ),
+)
+def test_generic_root_message_export_obeys_both_capture_settings_and_redaction(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, root_messages: bool, capture: str, suppress: bool, visible: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_CAPTURE_ROOT_MESSAGES", str(root_messages))
+    logger, exporter = _logger(capture=capture, mappers=("genai",), settings={"turn_off_message_logging": suppress})
+    data = dict(CHAT_DATA)
+    if stream:
+        chunks = (_chat_chunk("pong"), _chat_chunk(None, finish_reason="stop"))
+        assert _run_stream(logger, data, chunks) == list(chunks)
+    else:
+        response = ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))])
+        _run_request(logger, data, "acompletion", response)
+    attrs = _root_attrs(exporter)
+    if visible:
+        assert json.loads(attrs["gen_ai.input.messages"]) == data["messages"]
+        assert json.loads(attrs["gen_ai.output.messages"])[0]["content"] == "pong"
+    else:
+        assert "gen_ai.input.messages" not in attrs
+        assert "gen_ai.output.messages" not in attrs
