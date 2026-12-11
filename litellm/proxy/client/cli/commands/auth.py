@@ -927,22 +927,24 @@ def _guide_tool_setup(base_url: str, api_key: str, vault: SecretVault, *, renews
         return False
 
 
-def _later_commands_get(api_key: str, stored: SecretSave, vault: SecretVault) -> bool:
-    """A keychain that took the new key serves it over a token file still describing the earlier login, while a
-    first login with no file to pair with, or one whose file names another proxy, leaves later commands without it."""
+def _later_commands_get(record: CliTokenData, stored: SecretSave, vault: SecretVault) -> bool:
+    """A keychain that took the new secret pairs it with the token file it could not replace, which still holds the
+    earlier login's proxy, client and expiry. Later commands get this login only when that file already said the
+    same. The save may move the stamp past the earlier login's, so the stamp is left out."""
     match stored:
         case CredentialNotSaved():
             return False
         case CredentialNotRecorded():
-            login: Final = load_token(vault=vault)
-            return login is not None and login.get("key") == api_key
+            login: Final = load_cli_token(vault=vault)
+            expected: Final = CliTokenRecord.model_validate(record)
+            return login is not None and login.model_copy(update={"timestamp": expected.timestamp}) == expected
         case _:
             return True
 
 
 def _finish_login(
     base_url: str,
-    api_key: str,
+    record: CliTokenData,
     config_claude: bool,
     stored: SecretSave,
     *,
@@ -955,12 +957,13 @@ def _finish_login(
     key to be written into settings.json."""
     from litellm.proxy.client.cli.interface import show_commands
 
+    api_key: Final = record["key"]
     click.echo("\nLogin successful!")
     if not guided or not isinstance(stored, SecretStored):
         click.echo(storage_notice(stored))
     if config_claude:
         _configure_claude_code(base_url, _claude_credential(base_url, api_key, renews, stored), renews)
-    saved: Final = _later_commands_get(api_key, stored, vault)
+    saved: Final = _later_commands_get(record, stored, vault)
     launched: Final = guided and _guide_tool_setup(base_url, api_key, vault, renews=renews, saved=saved)
     if not saved and not launched:
         if config_claude:
@@ -998,8 +1001,9 @@ def _pkce_login(base_url: str, config_claude: bool, vault: SecretVault, *, guide
     credential: Final = run_pkce_login(base_url, http, echo=click.echo)
     if isinstance(credential, PkceFailure):
         raise click.ClickException(f"Authentication failed: {credential.reason}")
-    stored: Final = _replace_stored_token(pkce_token_record(base_url, credential), http, vault)
-    _finish_login(base_url, credential.access_token, config_claude, stored, renews=True, guided=guided, vault=vault)
+    record: Final = pkce_token_record(base_url, credential)
+    stored: Final = _replace_stored_token(record, http, vault)
+    _finish_login(base_url, record, config_claude, stored, renews=True, guided=guided, vault=vault)
 
 
 @click.command(name="login")
@@ -1082,21 +1086,18 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
         # Save token data. base_url is stored so we can verify origin
         # before reusing the key on a subsequent CLI invocation.
         vault: Final = context_secret_vault(ctx)
-        stored: Final = _replace_stored_token(
-            {
-                "base_url": base_url.rstrip("/"),
-                "key": api_key,
-                "user_id": auth_result["user_id"] or "cli-user",
-                "user_email": "unknown",
-                "user_role": "cli",
-                "auth_header_name": "Authorization",
-                "jwt_token": "",
-                "timestamp": time.time(),
-            },
-            requests.Session(),
-            vault,
-        )
-        _finish_login(base_url, api_key, config_claude, stored, renews=False, guided=guided, vault=vault)
+        record: Final[CliTokenData] = {
+            "base_url": base_url.rstrip("/"),
+            "key": api_key,
+            "user_id": auth_result["user_id"] or "cli-user",
+            "user_email": "unknown",
+            "user_role": "cli",
+            "auth_header_name": "Authorization",
+            "jwt_token": "",
+            "timestamp": time.time(),
+        }
+        stored: Final = _replace_stored_token(record, requests.Session(), vault)
+        _finish_login(base_url, record, config_claude, stored, renews=False, guided=guided, vault=vault)
 
     except KeyboardInterrupt:
         click.echo(err=True)

@@ -42,6 +42,7 @@ from litellm.proxy.client.cli.commands.auth import (
     logout,
     models_summary,
     print_token,
+    save_token,
     stored_pkce_key_provider,
     whoami,
 )
@@ -1364,7 +1365,7 @@ class TestKeychainBackedCommands:
     def setup_method(self):
         self.runner = CliRunner()
 
-    def _login(self, vault, base_url="https://test.example.com", key="sk-minted"):
+    def _login(self, vault, base_url="https://test.example.com", key="sk-minted", args=()):
         poll_response = Mock()
         poll_response.status_code = 200
         poll_response.json.return_value = {
@@ -1380,7 +1381,7 @@ class TestKeychainBackedCommands:
             patch("requests.get", return_value=poll_response),
             patch("litellm.proxy.client.cli.interface.show_commands"),
         ):
-            return self.runner.invoke(login, obj={"base_url": base_url, "secret_vault": vault})
+            return self.runner.invoke(login, list(args), obj={"base_url": base_url, "secret_vault": vault})
 
     def test_login_puts_the_secret_in_the_keychain_and_not_in_the_file(self, isolated_home, secret_vault_factory):
         vault = secret_vault_factory()
@@ -1443,11 +1444,26 @@ class TestKeychainBackedCommands:
     def _key_later_commands_get(self, vault):
         return self.runner.invoke(print_token, obj={"base_url": "https://test.example.com", "secret_vault": vault})
 
+    @pytest.mark.parametrize(
+        "earlier_stamp_offset", [-60, 3600], ids=["earlier-login-before-now", "clock-stepped-back-since-earlier-login"]
+    )
     def test_a_relogin_the_keychain_kept_succeeds_though_the_token_file_could_not_be_replaced(
-        self, isolated_home, secret_vault_factory
+        self, isolated_home, secret_vault_factory, earlier_stamp_offset
     ):
         vault = secret_vault_factory()
-        self._login(vault)
+        save_token(
+            {
+                "base_url": "https://test.example.com",
+                "key": "sk-minted",
+                "user_id": "test-user-123",
+                "user_email": "unknown",
+                "user_role": "cli",
+                "auth_header_name": "Authorization",
+                "jwt_token": "",
+                "timestamp": time.time() + earlier_stamp_offset,
+            },
+            vault=vault,
+        )
 
         result = self._login_whose_token_file_cannot_be_replaced(vault)
 
@@ -1472,6 +1488,26 @@ class TestKeychainBackedCommands:
         assert result.exit_code == 1, result.output
         assert "Error: The new login was not fully saved" in result.output
         assert "sk-relogin" not in self._key_later_commands_get(vault).stdout
+
+    @pytest.mark.parametrize("args", [["--pkce"], ["--no-pkce"]], ids=["pkce-relogin", "device-code-relogin"])
+    def test_a_relogin_over_a_pkce_login_fails_when_only_the_keychain_took_it(
+        self, isolated_home, secret_vault_factory, args
+    ):
+        vault = secret_vault_factory()
+        save_token(_pkce_record(client_id="llm_dcrc_earlier", expires_at=time.time() - 7200), vault=vault)
+
+        with (
+            patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
+            patch("litellm.proxy.client.cli.commands.auth.requests.Session", _FakeSession),
+            patch(
+                "litellm.litellm_core_utils.cli_token_utils.commit_staged_json",
+                side_effect=OSError(errno.EBUSY, "Device or resource busy"),
+            ),
+        ):
+            result = self._login(vault, base_url=PKCE_BASE_URL, args=args)
+
+        assert result.exit_code == 1, result.output
+        assert "Error: The new login was not fully saved" in result.output
 
     def test_whoami_and_print_token_read_through_the_keychain(self, isolated_home, secret_vault_factory):
         vault = secret_vault_factory()
