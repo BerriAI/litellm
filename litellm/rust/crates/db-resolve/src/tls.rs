@@ -5,8 +5,6 @@ use std::path::PathBuf;
 
 use litellm_db::SslMode;
 
-use crate::query::{Key, Query, SslModeText};
-
 /// How quaint checks the server's certificate, as `sslaccept` spells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString)]
 #[strum(serialize_all = "snake_case")]
@@ -73,7 +71,7 @@ pub(crate) enum Server {
 /// TLS a connection uses once any answer it waited on is in. Only `Requested::settling` and
 /// `Pending::answer` make one, so nothing projects a request that still waits on the server.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Settled(Tls);
+pub struct Settled(Tls);
 
 /// An `Ask` names the one TCP server whose answer settles this request.
 #[derive(Debug, PartialEq, Eq)]
@@ -109,36 +107,6 @@ impl Pending {
 }
 
 impl Requested {
-    pub(crate) fn read(query: &Query) -> Self {
-        let mode = query.ssl_mode();
-        let libpq_check = match mode {
-            SslModeText::VerifyCa => Some(Check::Chain),
-            SslModeText::VerifyFull => Some(Check::ChainAndHost),
-            SslModeText::Disable
-            | SslModeText::Prefer
-            | SslModeText::Require
-            | SslModeText::Unknown => None,
-        };
-        let libpq_root_cert = query.get(Key::Sslrootcert);
-        let strict = query.get(Key::Sslaccept).map_or(
-            libpq_check.is_some() || libpq_root_cert.is_some(),
-            |accept| accept.parse() == Ok(SslAccept::Strict),
-        );
-        let verify = strict.then(|| Verify {
-            check: libpq_check.unwrap_or(Check::ChainAndHost),
-            roots: query
-                .get(Key::Sslcert)
-                .or(libpq_root_cert)
-                .map_or(Roots::System, |path| Roots::File(CaFile(path.into()))),
-        });
-        match (mode, verify) {
-            (SslModeText::Disable, _) => Self::Tls(Tls::Off),
-            (SslModeText::Prefer, Some(verify)) => Self::QuaintVerifyIfOffered(verify),
-            (SslModeText::Prefer | SslModeText::Unknown, None) => Self::Tls(Tls::IfOffered),
-            (_, verify) => Self::Tls(Tls::Required(verify)),
-        }
-    }
-
     pub(crate) fn settling(self, server: Server) -> Settling {
         match self {
             Self::Tls(tls) => Settling::Settled(Settled(tls)),

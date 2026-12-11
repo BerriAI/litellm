@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use litellm_config::{Config, GeneralSettings};
 use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
 use litellm_db_resolve::{
-    Database, Error, Expected, Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL,
+    Database, Error, Expected, Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, Setting,
     interpret,
 };
 use litellm_secret_value::SecretValue;
@@ -635,8 +635,8 @@ fn budgeted_endpoint() -> ConnectOptions {
         ..budgeted_endpoint()
     }
 )]
-#[case::a_socket_url_may_leave_the_host_out(
-    "postgresql://u@/proxy?host=/run/postgresql",
+#[case::a_socket_url_names_a_host_as_prisma_needs(
+    "postgresql://u@localhost/proxy?host=/run/postgresql",
     ConnectOptions {
         host: "localhost".to_owned(),
         socket: Some(PathBuf::from("/run/postgresql")),
@@ -644,7 +644,7 @@ fn budgeted_endpoint() -> ConnectOptions {
     }
 )]
 #[case::a_socket_verifies_as_if_the_server_offered_tls(
-    "postgresql://u@/proxy?host=/run/postgresql&sslaccept=strict&sslcert=/ca.pem",
+    "postgresql://u@localhost/proxy?host=/run/postgresql&sslaccept=strict&sslcert=/ca.pem",
     ConnectOptions {
         host: "localhost".to_owned(),
         socket: Some(PathBuf::from("/run/postgresql")),
@@ -658,7 +658,9 @@ async fn a_final_url_is_read_under_what_the_host_sets(
     #[case] url: &str,
     #[case] expected: ConnectOptions,
 ) {
-    let (endpoint, ignored) = interpret(WRITER_URL, url, &budgeted(2)).await.unwrap();
+    let (endpoint, ignored) = interpret(Setting::DatabaseUrl, url, &budgeted(2))
+        .await
+        .unwrap();
 
     assert_eq!(endpoint, expected);
     assert_eq!(ignored, Vec::new());
@@ -683,7 +685,9 @@ async fn options_the_pool_cannot_send_are_reported_instead_of_failing(
         options.replace(' ', "%20")
     );
 
-    let (endpoint, ignored) = interpret(WRITER_URL, &url, &budgeted(2)).await.unwrap();
+    let (endpoint, ignored) = interpret(Setting::DatabaseUrl, &url, &budgeted(2))
+        .await
+        .unwrap();
 
     assert_eq!(
         endpoint.options,
@@ -703,9 +707,12 @@ async fn options_the_pool_cannot_send_are_reported_instead_of_failing(
 #[rstest]
 #[case::no_user("postgresql://db.internal/proxy")]
 #[case::no_host_and_no_socket("postgresql://u@/proxy")]
+#[case::a_socket_and_no_host_which_prisma_refuses("postgresql://u@/proxy?host=/run/postgresql")]
 #[tokio::test]
 async fn a_url_without_a_host_or_a_user_is_refused_by_name(#[case] url: &str) {
-    let refused = interpret(WRITER_URL, url, &budgeted(2)).await.unwrap_err();
+    let refused = interpret(Setting::DatabaseUrl, url, &budgeted(2))
+        .await
+        .unwrap_err();
 
     assert_eq!(
         refused.to_string(),
@@ -728,7 +735,7 @@ async fn a_hosts_client_identity_is_sent_only_over_tls(#[case] query: &str, #[ca
     };
 
     let (endpoint, ignored) = interpret(
-        WRITER_URL,
+        Setting::DatabaseUrl,
         &format!("postgresql://u@db/proxy{query}"),
         &overlay,
     )

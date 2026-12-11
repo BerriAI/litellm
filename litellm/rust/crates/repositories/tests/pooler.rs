@@ -7,7 +7,7 @@ use std::sync::Arc;
 use litellm_core_utils::billable_route::Category;
 use litellm_db::{Observer, Pools, QueryEvent};
 use litellm_db_resolve::{
-    Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL, interpret,
+    Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, Setting, interpret,
 };
 use litellm_db_testing::{MigratedPostgres, PoolMode, Pooler, PoolerImage};
 use litellm_repositories::TeamRepository;
@@ -59,7 +59,7 @@ async fn repositories(url: &str) -> Database {
 }
 
 async fn repositories_with_max_connections(url: &str, max_connections: u32) -> Database {
-    let (endpoint, _) = interpret(WRITER_URL, url, &host_overlay(max_connections))
+    let (endpoint, _) = interpret(Setting::DatabaseUrl, url, &host_overlay(max_connections))
         .await
         .unwrap();
     Database::new(
@@ -214,7 +214,7 @@ async fn config_reads_and_request_counts_follow_their_schema(#[case] server_conn
     let pooler = Pooler::pgbouncer(PoolMode::Transaction, &postgres, server_connections)
         .await
         .unwrap();
-    let (endpoint, _) = interpret(WRITER_URL, pooler.url(), &host_overlay(2))
+    let (endpoint, _) = interpret(Setting::DatabaseUrl, pooler.url(), &host_overlay(2))
         .await
         .unwrap();
     let observer_pool = endpoint.pool().unwrap();

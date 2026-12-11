@@ -2,8 +2,8 @@ mod endpoint;
 mod error;
 mod location;
 mod probe;
-mod query;
 mod settings;
+mod source;
 mod tls;
 
 use litellm_config::GeneralSettings;
@@ -13,10 +13,9 @@ use litellm_secrets::SecretResolver;
 
 pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
 pub use error::{Error, Expected};
-pub use location::{REPLICA_URL, WRITER_URL};
-
-use location::Location;
 use settings::PoolSettings;
+pub use source::{DatabaseUrl, Setting};
+pub use tls::Settled;
 
 const TOKEN_AUTH_FLAGS: [&str; 2] = ["IAM_TOKEN_DB_AUTH", "AZURE_POSTGRESQL_AUTH"];
 
@@ -48,8 +47,8 @@ pub async fn resolve(
 }
 
 struct ConfiguredDatabase {
-    writer: Location,
-    reader: Option<Location>,
+    writer: DatabaseUrl,
+    reader: Option<DatabaseUrl>,
     pool: PoolSettings,
 }
 
@@ -87,20 +86,24 @@ impl ConfiguredDatabase {
     }
 }
 
-/// The pool's endpoint for the final url a host connects with, named `source` in errors, under what the host
-/// sets on top. Both hosts share it, and it asks the server about TLS where it has to.
+/// The pool's endpoint for the final url a host connects with, named by `setting` in errors, under what the
+/// host sets on top. Both hosts share it.
 pub async fn interpret(
-    source: &'static str,
+    setting: Setting,
     url: &str,
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
-    resolve_endpoint(&Location::from_url(source, url)?, overlay).await
+    resolve_endpoint(&DatabaseUrl::parse(setting, url)?, overlay).await
+}
+
+/// The TLS a url's connection uses, asking the server once where the url's request depends on its answer.
+pub async fn settle(url: &DatabaseUrl) -> Settled {
+    probe::settle(url.tls.clone().settling(url.server())).await
 }
 
 async fn resolve_endpoint(
-    location: &Location,
+    url: &DatabaseUrl,
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
-    let tls = probe::settle(location.tls.clone().settling(location.server())).await;
-    endpoint::endpoint(location, overlay, tls)
+    endpoint::endpoint(url, overlay, settle(url).await)
 }

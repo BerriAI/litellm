@@ -15,7 +15,9 @@ pub(crate) enum SslModeText {
 
 /// Every query key this crate reads, spelled in snake case. A key is named through its variant, so an error
 /// or an ignored setting names it the way the url does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, strum::Display, strum::EnumString, strum::IntoStaticStr,
+)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum Key {
     Host,

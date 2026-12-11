@@ -1,9 +1,7 @@
 use std::{sync::Arc, time::UNIX_EPOCH};
 
 use litellm_db::{Call, ClientIdentity, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
-use litellm_db_resolve::{
-    Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, REPLICA_URL, Rule, WRITER_URL,
-};
+use litellm_db_resolve::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, Setting};
 use litellm_host_python::PythonContext;
 use litellm_secret_value::SecretValue;
 use pyo3::{exceptions::PyValueError, prelude::*};
@@ -90,7 +88,11 @@ impl DatabaseEndpoint {
             ClientIdentity,
         >,
     ) -> PyResult<Bound<'_, PyAny>> {
-        let source = if replica { REPLICA_URL } else { WRITER_URL };
+        let source = if replica {
+            Setting::DatabaseUrlReadReplica
+        } else {
+            Setting::DatabaseUrl
+        };
         let overlay = Overlay {
             limits: Limits {
                 max_connections: Rule::OverUrl(max_connections),

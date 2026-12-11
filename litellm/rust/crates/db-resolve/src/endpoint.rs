@@ -5,14 +5,14 @@ use litellm_python_compat::number;
 
 use crate::{
     Error, Expected, Ignored,
-    location::Location,
-    query::{Key, Query},
+    source::{DEFAULT_PORT, DatabaseUrl, Key, Query},
     tls::{Server, Settled},
 };
 
 const PRISMA_APPLICATION_NAME: &str = "litellm-prisma";
 const NATIVE_APPLICATION_NAME: &str = "litellm-native";
 const DEFAULT_STATEMENT_CACHE_SIZE: usize = 100;
+const DEFAULT_DATABASE: &str = "postgres";
 /// What Prisma's query engine waits for a new connection when nothing sets `connect_timeout`: "Connection
 /// timeout: `0` (no timeout) vs v6's `5s`", https://www.prisma.io/docs/orm/overview/databases/postgresql
 /// (read 2026-12-05).
@@ -47,10 +47,11 @@ pub struct Overlay {
 }
 
 pub(crate) fn endpoint(
-    location: &Location,
+    location: &DatabaseUrl,
     overlay: &Overlay,
     tls: Settled,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
+    let authority = &location.authority;
     let query = &location.query;
     let limits = &overlay.limits;
     let (ssl_mode, ssl_root_cert) = tls.ssl();
@@ -79,27 +80,30 @@ pub(crate) fn endpoint(
     let ssl_client = overlay.client_identity.clone().filter(|_| uses_tls);
     let pins_identity = query.get(Key::Sslidentity).is_some();
     let unsent_identity = (pins_identity && uses_tls && ssl_client.is_none()).then(|| Ignored {
-        setting: format!("{} ?{}", location.source, Key::Sslidentity),
+        setting: format!("{} ?{}", location.setting, Key::Sslidentity),
         consequence: "the native pool sends no client certificate, so a server that requires one refuses its connections",
     });
     let ignored = unsent
         .into_iter()
         .map(|token| Ignored {
-            setting: format!("{} {} {token}", location.source, Key::Options),
+            setting: format!("{} {} {token}", location.setting, Key::Options),
             consequence: "only -c name=value settings can be sent at startup",
         })
         .chain(unsent_identity)
         .collect();
     let endpoint = ConnectOptions {
-        host: location.host.clone(),
-        port: location.port,
+        host: authority.host.clone(),
+        port: authority.port.unwrap_or(DEFAULT_PORT),
         socket: match location.server() {
             Server::Socket(path) => Some(path),
             Server::Tcp { .. } => None,
         },
-        username: location.username.clone(),
-        password: location.password.clone(),
-        database: location.database.clone(),
+        username: authority.username.clone(),
+        password: authority.password.clone(),
+        database: authority
+            .database
+            .clone()
+            .unwrap_or_else(|| DEFAULT_DATABASE.to_owned()),
         ssl_mode,
         ssl_root_cert,
         ssl_client,
@@ -129,14 +133,18 @@ pub(crate) fn endpoint(
     Ok((endpoint, ignored))
 }
 
-fn invalid(location: &Location, key: Key, expected: Expected) -> Error {
+fn invalid(location: &DatabaseUrl, key: Key, expected: Expected) -> Error {
     Error::Invalid {
-        setting: format!("{} ?{key}", location.source),
+        setting: format!("{} ?{key}", location.setting),
         expected,
     }
 }
 
-fn seconds(location: &Location, key: Key, rule: Rule<Option<f64>>) -> Result<Option<f64>, Error> {
+fn seconds(
+    location: &DatabaseUrl,
+    key: Key,
+    rule: Rule<Option<f64>>,
+) -> Result<Option<f64>, Error> {
     let read = || {
         location
             .query
