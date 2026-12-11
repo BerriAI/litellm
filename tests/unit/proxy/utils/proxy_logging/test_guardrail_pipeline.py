@@ -4445,18 +4445,7 @@ async def test_guardrail_action_metric_records_masked_patterns_and_caller_aliase
         _guardrail_action_sample(
             guardrail_name="secret-redaction",
             action="masked",
-            pattern_name="aws_access_key",
-            team_alias="security-team",
-            api_key_alias="ci-key",
-            hook_type="pre_call",
-        )
-        == 1.0
-    )
-    assert (
-        _guardrail_action_sample(
-            guardrail_name="secret-redaction",
-            action="masked",
-            pattern_name="github_token",
+            pattern_name="aws_access_key,github_token",
             team_alias="security-team",
             api_key_alias="ci-key",
             hook_type="pre_call",
@@ -4808,18 +4797,7 @@ async def test_guardrail_action_metric_classifies_bedrock_masking_without_masked
         _guardrail_action_sample(
             guardrail_name="bedrock-pii",
             action="masked",
-            pattern_name="EMAIL",
-            team_alias="sec-team",
-            api_key_alias="sec-key",
-            hook_type="pre_call",
-        )
-        == 1.0
-    )
-    assert (
-        _guardrail_action_sample(
-            guardrail_name="bedrock-pii",
-            action="masked",
-            pattern_name="corp_token",
+            pattern_name="EMAIL,corp_token",
             team_alias="sec-team",
             api_key_alias="sec-key",
             hook_type="pre_call",
@@ -5116,3 +5094,246 @@ async def test_guardrail_action_metric_counts_non_raising_bedrock_streaming_bloc
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_guardrail_action_metric_emits_pre_mcp_call_and_during_mcp_call_hook_types(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    prom_logger = _fresh_prometheus_logger()
+
+    class McpGuardrail(CustomGuardrail):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            return data
+
+        async def async_moderation_hook(self, data, user_api_key_dict, call_type):
+            return data
+
+    pre_cb = McpGuardrail(
+        guardrail_name="mcp-pre-gr",
+        event_hook=GuardrailEventHooks.pre_mcp_call,
+        default_on=True,
+    )
+    during_cb = McpGuardrail(
+        guardrail_name="mcp-during-gr",
+        event_hook=GuardrailEventHooks.during_mcp_call,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, pre_cb, during_cb])
+
+    user_auth = make_user_api_key_auth(team_alias="mcp-team")
+    data: dict[str, object] = {"metadata": {}}
+    await proxy_logging._process_guardrail_callback(
+        callback=pre_cb,
+        data=data,
+        user_api_key_dict=user_auth,
+        call_type="call_mcp_tool",
+        event_type=GuardrailEventHooks.pre_call,
+    )
+    await proxy_logging._run_during_call_guardrail(
+        callback=during_cb,
+        data=data,
+        user_api_key_dict=user_auth,
+        user_api_key_auth_dict=user_auth,
+        call_type="call_mcp_tool",
+    )
+
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="mcp-pre-gr",
+            action="passed",
+            team_alias="mcp-team",
+            hook_type="pre_mcp_call",
+        )
+        == 1.0
+    )
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="mcp-during-gr",
+            action="passed",
+            team_alias="mcp-team",
+            hook_type="during_mcp_call",
+        )
+        == 1.0
+    )
+
+
+def test_guardrail_action_metric_classifies_modify_response_exception_as_blocked():
+    exc = ModifyResponseException(
+        message="Violated guardrail policy",
+        model="bedrock-guardrail",
+        request_data={},
+        guardrail_name="bedrock-custom-reply",
+    )
+    action, patterns = ProxyLogging._extract_guardrail_action_and_patterns(
+        guardrail_name="bedrock-custom-reply",
+        new_entries=(),
+        status="error",
+        exc=exc,
+    )
+    assert action == "blocked"
+    assert patterns == ("",)
+
+
+def test_guardrail_action_metric_extracts_presidio_and_bedrock_block_patterns():
+    from litellm.exceptions import BlockedPiiEntityError
+
+    presidio_exc = BlockedPiiEntityError(entity_type="US_SSN", guardrail_name="presidio-block")
+    presidio_action, presidio_patterns = ProxyLogging._extract_guardrail_action_and_patterns(
+        guardrail_name="presidio-block",
+        new_entries=(),
+        status="error",
+        exc=presidio_exc,
+    )
+    assert presidio_action == "blocked"
+    assert presidio_patterns == ("US_SSN",)
+
+    bedrock_entry = {
+        "guardrail_name": "bedrock-block",
+        "guardrail_status": "guardrail_intervened",
+        "guardrail_response": {
+            "action": "GUARDRAIL_INTERVENED",
+            "assessments": [
+                {
+                    "topicPolicy": {"topics": [{"name": "financial-advice", "action": "BLOCKED"}]},
+                    "contentPolicy": {"filters": [{"type": "HATE", "action": "BLOCKED"}]},
+                }
+            ],
+        },
+    }
+    bedrock_exc = ModifyResponseException(
+        message="Violated guardrail policy",
+        model="bedrock-guardrail",
+        request_data={},
+        guardrail_name="bedrock-block",
+    )
+    bedrock_action, bedrock_patterns = ProxyLogging._extract_guardrail_action_and_patterns(
+        guardrail_name="bedrock-block",
+        new_entries=(bedrock_entry,),
+        status="error",
+        exc=bedrock_exc,
+    )
+    assert bedrock_action == "blocked"
+    assert bedrock_patterns == ("financial-advice", "HATE")
+
+
+@pytest.mark.asyncio
+async def test_guardrail_action_metric_emits_for_logging_only_and_post_mcp_tool_call_hooks(monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from litellm.litellm_core_utils.litellm_logging import Logging, _LogHookRun, _McpToolCallRun
+    from litellm.types.mcp import MCPPostCallResponseObject
+
+    prom_logger = _fresh_prometheus_logger()
+
+    class LoggingOnlyMaskGuardrail(CustomGuardrail):
+        async def async_logging_hook(self, kwargs, result, call_type):
+            updated = dict(kwargs)
+            updated["messages"] = [{"role": "user", "content": "[REDACTED]"}]
+            return updated, result
+
+    class PostMcpHookGuardrail(CustomGuardrail):
+        async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
+            return MCPPostCallResponseObject(
+                mcp_tool_call_response=[SimpleNamespace(type="text", text="[MASKED]")],
+                hidden_params=response_obj.hidden_params,
+            )
+
+    logging_cb = LoggingOnlyMaskGuardrail(
+        guardrail_name="log-only-gr",
+        event_hook=GuardrailEventHooks.logging_only,
+        default_on=True,
+    )
+    mcp_cb = PostMcpHookGuardrail(
+        guardrail_name="mcp-tool-hook-gr",
+        event_hook=GuardrailEventHooks.post_mcp_call,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, logging_cb, mcp_cb])
+
+    logging_obj = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "secret"}],
+        stream=False,
+        call_type="completion",
+        start_time=datetime.now(timezone.utc),
+        litellm_call_id="call-logging-only",
+        function_id="fn-1",
+    )
+    logging_obj.model_call_details = {
+        "messages": [{"role": "user", "content": "secret"}],
+        "litellm_params": {"metadata": {"user_api_key_team_alias": "log-team"}},
+    }
+    await logging_obj._async_logging_hook(
+        prepared=_LogHookRun(details=logging_obj.model_call_details, result=None),
+        callback=logging_cb,
+    )
+
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="log-only-gr",
+            action="masked",
+            team_alias="log-team",
+            hook_type="logging_only",
+        )
+        == 1.0
+    )
+
+    mcp_run = _McpToolCallRun(
+        kwargs={"litellm_params": {"metadata": {"user_api_key_team_alias": "mcp-hook-team"}}},
+        response_obj=SimpleNamespace(content=[SimpleNamespace(type="text", text="raw-secret")]),
+        structured_result=SimpleNamespace(structured_content=None, is_error=False),
+        start_time=datetime.now(timezone.utc),
+        end_time=datetime.now(timezone.utc),
+        hidden_params={},
+    )
+    await logging_obj._post_mcp_tool_call_one(mcp_run, mcp_cb)
+
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="mcp-tool-hook-gr",
+            action="masked",
+            team_alias="mcp-hook-team",
+            hook_type="post_mcp_call",
+        )
+        == 1.0
+    )
+
+
+@pytest.mark.asyncio
+async def test_guardrail_action_metric_emits_for_per_chunk_streaming_hook_block(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    prom_logger = _fresh_prometheus_logger()
+
+    class ChunkBlockingGuardrail(CustomGuardrail):
+        async def async_post_call_streaming_hook(self, user_api_key_dict, response):
+            raise HTTPException(status_code=400, detail={"error": "Violated guardrail policy"})
+
+    cb = ChunkBlockingGuardrail(
+        guardrail_name="chunk-block-gr",
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger, cb])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None, raising=False)
+
+    chunk = litellm.ModelResponseStream(choices=[{"delta": {"content": "forbidden"}, "index": 0}])
+    with pytest.raises(HTTPException):
+        await proxy_logging.async_post_call_streaming_hook(
+            user_api_key_dict=make_user_api_key_auth(team_alias="chunk-team"),
+            response=chunk,
+            data={"metadata": {}},
+        )
+
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="chunk-block-gr",
+            action="blocked",
+            team_alias="chunk-team",
+            hook_type="post_call",
+        )
+        == 1.0
+    )
+

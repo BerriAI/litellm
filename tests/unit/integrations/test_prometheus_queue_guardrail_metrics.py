@@ -573,7 +573,7 @@ class TestPrometheusGuardrailMetrics:
         assert sample == 1.0
 
     def test_record_guardrail_action_metrics_opt_in_labels_and_validation(self, monkeypatch):
-        """Opting into pattern_name and api_key_alias exposes both labels and counts once per pattern."""
+        """Opting into pattern_name and api_key_alias exposes both labels and counts once per invocation."""
         from prometheus_client import REGISTRY
 
         import litellm
@@ -593,19 +593,26 @@ class TestPrometheusGuardrailMetrics:
             hook_type="pre_call",
         )
 
-        for pattern in ("aws_access_key", "github_token"):
-            sample = REGISTRY.get_sample_value(
-                "litellm_guardrail_actions_total",
-                {
-                    "guardrail_name": "secret-redaction",
-                    "action": "masked",
-                    "pattern_name": pattern,
-                    "team_alias": "platform-eng",
-                    "api_key_alias": "prod-key",
-                    "hook_type": "pre_call",
-                },
-            )
-            assert sample == 1.0
+        sample = REGISTRY.get_sample_value(
+            "litellm_guardrail_actions_total",
+            {
+                "guardrail_name": "secret-redaction",
+                "action": "masked",
+                "pattern_name": "aws_access_key,github_token",
+                "team_alias": "platform-eng",
+                "api_key_alias": "prod-key",
+                "hook_type": "pre_call",
+            },
+        )
+        assert sample == 1.0
+        total_across_patterns = sum(
+            s.value
+            for metric in REGISTRY.collect()
+            if metric.name == "litellm_guardrail_actions"
+            for s in metric.samples
+            if s.name == "litellm_guardrail_actions_total"
+        )
+        assert total_across_patterns == 1.0
 
         monkeypatch.setattr(litellm, "prometheus_guardrail_action_include_labels", ["not_a_label"])
         with pytest.raises(ValueError, match="Invalid prometheus_guardrail_action_include_labels"):

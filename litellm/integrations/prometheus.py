@@ -4286,18 +4286,17 @@ class PrometheusLogger(CustomLogger):
             "pattern_name" in self._guardrail_action_labelnames and "pattern_name" not in self.exclude_labels
         )
         include_api_key: Final = "api_key_alias" in self._guardrail_action_labelnames
-        pattern_values: Final[tuple[str, ...]] = (tuple(patterns) or ("",)) if include_pattern else ("",)
+        pattern_label: Final = ",".join(dict.fromkeys(p for p in patterns if p)) if include_pattern else ""
         try:
-            for pattern_name in pattern_values:
-                candidate_labels: Mapping[str, str] = {
-                    "guardrail_name": guardrail_name,
-                    "action": action,
-                    "team_alias": team_alias,
-                    "hook_type": hook_type,
-                    **({"pattern_name": pattern_name} if "pattern_name" in self._guardrail_action_labelnames else {}),
-                    **({"api_key_alias": api_key_alias} if include_api_key else {}),
-                }
-                self.litellm_guardrail_actions_total.labels(**candidate_labels).inc()
+            candidate_labels: Final[Mapping[str, str]] = {
+                "guardrail_name": guardrail_name,
+                "action": action,
+                "team_alias": team_alias,
+                "hook_type": hook_type,
+                **({"pattern_name": pattern_label} if "pattern_name" in self._guardrail_action_labelnames else {}),
+                **({"api_key_alias": api_key_alias} if include_api_key else {}),
+            }
+            self.litellm_guardrail_actions_total.labels(**candidate_labels).inc()
         except (ValueError, TypeError) as e:
             verbose_logger.debug("Error recording guardrail action metrics: %s", e)
 

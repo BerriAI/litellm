@@ -828,15 +828,31 @@ impl Ops<'_> {
     }
 
     fn guardrail_action(&self, facts: &GuardrailAction) -> OpResult {
-        let mut pairs: Vec<(&str, Value)> = Vec::with_capacity(6);
+        let Some(id) = self.store.family("litellm_guardrail_actions_total") else {
+            return Ok(());
+        };
+        let registered = self.store.labelnames(id);
+        let mut pairs: Vec<(&str, Value)> = Vec::with_capacity(registered.len());
         pairs.push(("guardrail_name", facts.guardrail_name.clone()));
         pairs.push(("action", facts.action.clone()));
-        if let Some(pattern_name) = &facts.pattern_name {
-            pairs.push(("pattern_name", pattern_name.clone()));
+        if registered.iter().any(|name| name == "pattern_name") {
+            pairs.push((
+                "pattern_name",
+                facts
+                    .pattern_name
+                    .clone()
+                    .unwrap_or_else(|| Value::String(String::new())),
+            ));
         }
         pairs.push(("team_alias", facts.team_alias.clone()));
-        if let Some(api_key_alias) = &facts.api_key_alias {
-            pairs.push(("api_key_alias", api_key_alias.clone()));
+        if registered.iter().any(|name| name == "api_key_alias") {
+            pairs.push((
+                "api_key_alias",
+                facts
+                    .api_key_alias
+                    .clone()
+                    .unwrap_or_else(|| Value::String(String::new())),
+            ));
         }
         pairs.push(("hook_type", facts.hook_type.clone()));
         self.record_named("litellm_guardrail_actions_total", &pairs, Op::Inc(1.0))
@@ -1308,7 +1324,12 @@ mod tests {
     }
 
     #[rstest]
-    fn a_guardrail_action_op_increments_with_default_labels() {
+    #[case::default_labels_only(None, None)]
+    #[case::populated_opt_in_labels(Some(json!("aws_access_key")), Some(json!("prod-key")))]
+    fn a_guardrail_action_op_increments_with_default_labels(
+        #[case] pattern_name: Option<Value>,
+        #[case] api_key_alias: Option<Value>,
+    ) {
         let store = crate::families::default_store(
             SeriesLimits::default(),
             Box::new(ManualClock::default()),
@@ -1319,9 +1340,9 @@ mod tests {
         let op = OpFacts::GuardrailAction(GuardrailAction {
             guardrail_name: json!("secret-redaction"),
             action: json!("masked"),
-            pattern_name: None,
+            pattern_name,
             team_alias: json!("platform-eng"),
-            api_key_alias: None,
+            api_key_alias,
             hook_type: json!("pre_call"),
         });
         assert_eq!(op.name(), OpName::GuardrailAction);
