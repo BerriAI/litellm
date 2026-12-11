@@ -168,9 +168,6 @@ from litellm.litellm_core_utils.prompt_templates import (  # noqa: E402  # same 
 from litellm.llms.custom_httpx.async_client_cleanup import (  # noqa: E402  # same import-time dependency
     close_litellm_async_clients,
 )
-from litellm.llms.gemini.chat import (
-    transformation as gemini_chat_transformation_module,  # noqa: E402  # same import-time dependency
-)
 from litellm.proxy.db import (
     tool_registry_writer as tool_registry_writer_module,  # noqa: E402  # same import-time dependency
 )
@@ -594,7 +591,7 @@ def async_only_image_fetch(monkeypatch: pytest.MonkeyPatch) -> AsyncOnlyImageFet
 
     monkeypatch.setattr(image_handling_module, "safe_get", forbid_sync_fetch)
     monkeypatch.setattr(image_handling_module, "async_safe_get", serve_png)
-    for module in (image_handling_module, prompt_factory_module, gemini_chat_transformation_module):
+    for module in (image_handling_module, prompt_factory_module):
         monkeypatch.setattr(module, "convert_url_to_base64", forbid_sync_convert)
     return fetch
 

@@ -23,6 +23,7 @@ from litellm.llms.vertex_ai.count_tokens.context import (
     vertex_gemini_count_context,
 )
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+from tests.unit.conftest import AsyncOnlyImageFetch
 
 _SCHEMA: Final[JsonValue] = {
     "type": "object",
@@ -286,6 +287,31 @@ async def test_openai_messages_keep_their_chat_conversion(custom_llm_provider: L
         {"role": "user", "parts": [{"text": "hello"}]},
         {"role": "model", "parts": [{"text": "hi"}]},
     ]
+
+
+@pytest.mark.parametrize("custom_llm_provider", ("vertex_ai", "gemini"))
+async def test_a_linked_image_google_can_fetch_is_counted_as_a_link(
+    async_only_image_fetch: AsyncOnlyImageFetch, custom_llm_provider: Literal["vertex_ai", "gemini"]
+) -> None:
+    image: Final = "https://img.example/chart.png"
+
+    contents: Final = await gemini_count_contents(
+        (
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Describe"}, {"type": "image_url", "image_url": {"url": image}}],
+            },
+        ),
+        "openai",
+        "gemini-3.8-flash",
+        custom_llm_provider,
+        {},
+    )
+
+    assert contents == [
+        {"role": "user", "parts": [{"text": "Describe"}, {"file_data": {"mime_type": "image/png", "file_uri": image}}]}
+    ]
+    assert async_only_image_fetch.fetched == []
 
 
 _PNG_BYTES: Final = base64.b64decode(
