@@ -21,6 +21,7 @@ from litellm.constants import (
     RESET_BUDGET_JOB_BATCH_SIZE,
     RESET_BUDGET_JOB_LOCK_TTL_SECONDS,
     RESET_BUDGET_JOB_NAME,
+    RESET_BUDGET_SPEND_COUNTER_RESET_MAX_ATTEMPTS,
 )
 from litellm.proxy._types import BudgetNewRequest, LiteLLM_BudgetTableFull, LiteLLM_VerificationToken, UserAPIKeyAuth
 from litellm.proxy.common_utils import reset_budget_job as reset_budget_job_module
@@ -31,12 +32,15 @@ from litellm.proxy.common_utils.reset_budget_job import (
     _WindowSource,
 )
 from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.budget_management_endpoints import update_budget
 from litellm.proxy.spend_tracking.budget_reservation import get_budget_window_start
 from litellm.proxy.utils import PrismaClient
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import SpendCounterStore, user_window_counter
 from litellm.repositories.budget_repository import BudgetRepository
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
+from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 
@@ -5461,6 +5465,191 @@ def test_reset_deletes_spend_counter_instead_of_seeding(reset_budget_job, mock_p
     assert "spend:user:carol" in counter_cache.deleted()
     assert counter_cache.memory == {}
     assert [command for command in counter_cache.commands if command.startswith("SET ")] == []
+
+
+# ---------------------------------------------------------------------------
+# Path 2 (#30460): resetting a key/user/team's own budget must also drop its
+# user_api_key_cache entry, not just the Redis spend counter, and that
+# invalidation must reach every pod, not only the one that ran the sweep.
+# ---------------------------------------------------------------------------
+
+
+def _direct_reset_fake_module(monkeypatch, user_api_key_cache, cache_invalidation=None):
+    fake_module = types.ModuleType("litellm.proxy.proxy_server")
+    fake_module.spend_counter_store = FakeSpendCounters(redis=None).store()
+    fake_module.user_api_key_cache = user_api_key_cache
+    fake_module.proxy_config = types.SimpleNamespace(cache_invalidation=cache_invalidation)
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_module)
+
+
+def test_reset_budget_for_keys_invalidates_user_api_key_cache(reset_budget_job, mock_prisma_client, monkeypatch):
+    """
+    A stale user_api_key_cache entry must not survive a key's own budget
+    reset, or auth keeps enforcing the cached object's pre-reset .spend until
+    its TTL (#30460 Path 2).
+    """
+    key = AuthObject.virtual_key("sk-abc")
+    user_api_key_cache = UserApiKeyCache()
+    user_api_key_cache.set_cache(key, UserAPIKeyAuth(token="sk-abc", spend=100.0, max_budget=50.0), model_type=UserAPIKeyAuth)
+    assert user_api_key_cache.get_cache(key, model_type=UserAPIKeyAuth) is not None
+    _direct_reset_fake_module(monkeypatch, user_api_key_cache)
+
+    now = datetime.now(timezone.utc)
+    mock_prisma_client.data["key"] = [
+        type(
+            "Key",
+            (),
+            {"spend": 100.0, "budget_duration": "30d", "budget_reset_at": now, "id": "key-1", "token": "sk-abc"},
+        )
+    ]
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_keys())
+
+    assert user_api_key_cache.get_cache(key, model_type=UserAPIKeyAuth) is None
+
+
+def test_reset_budget_for_users_invalidates_user_api_key_cache(reset_budget_job, mock_prisma_client, monkeypatch):
+    """Same Path 2 gap on the user-scoped reset chunk."""
+    from litellm.proxy._types import LiteLLM_UserTable
+
+    key = AuthObject.user("alice")
+    user_api_key_cache = UserApiKeyCache()
+    user_api_key_cache.set_cache(
+        key, LiteLLM_UserTable(user_id="alice", spend=50.0, max_budget=20.0), model_type=LiteLLM_UserTable
+    )
+    assert user_api_key_cache.get_cache(key, model_type=LiteLLM_UserTable) is not None
+    _direct_reset_fake_module(monkeypatch, user_api_key_cache)
+
+    now = datetime.now(timezone.utc)
+    mock_prisma_client.data["user"] = [
+        type(
+            "User",
+            (),
+            {"spend": 50.0, "budget_duration": "7d", "budget_reset_at": now, "id": "user-1", "user_id": "alice"},
+        )
+    ]
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_users())
+
+    assert user_api_key_cache.get_cache(key, model_type=LiteLLM_UserTable) is None
+
+
+def test_reset_budget_for_teams_invalidates_user_api_key_cache(reset_budget_job, mock_prisma_client, monkeypatch):
+    """Same Path 2 gap on the team-scoped reset chunk; teams cache under
+    ``team_id:{team_id}`` (``AuthObject.team``), not the bare id."""
+    from litellm.proxy._types import LiteLLM_TeamTable
+
+    key = AuthObject.team("team-x")
+    user_api_key_cache = UserApiKeyCache()
+    user_api_key_cache.set_cache(
+        key, LiteLLM_TeamTable(team_id="team-x", spend=200.0, max_budget=100.0), model_type=LiteLLM_TeamTable
+    )
+    assert user_api_key_cache.get_cache(key, model_type=LiteLLM_TeamTable) is not None
+    _direct_reset_fake_module(monkeypatch, user_api_key_cache)
+
+    now = datetime.now(timezone.utc)
+    mock_prisma_client.data["team"] = [
+        type(
+            "Team",
+            (),
+            {"spend": 200.0, "budget_duration": "1mo", "budget_reset_at": now, "id": "team-1", "team_id": "team-x"},
+        )
+    ]
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_teams())
+
+    assert user_api_key_cache.get_cache(key, model_type=LiteLLM_TeamTable) is None
+
+
+async def test_reset_budget_for_keys_broadcasts_cache_invalidation_to_other_pods(
+    reset_budget_job, mock_prisma_client, monkeypatch
+):
+    """
+    Only one pod runs the reset job per tick (_acquire_lease elects one
+    sweeper), so a local-only cache delete would leave every other pod's
+    user_api_key_cache serving the pre-reset spend until its TTL. This proves
+    the invalidation is broadcast (LIT-3803) to a second pod that never ran
+    the sweep, closing the multi-pod half of #30460 Path 2.
+    """
+    key = AuthObject.virtual_key("sk-abc")
+    leader_cache = UserApiKeyCache()
+    follower_cache = UserApiKeyCache()
+    for cache in (leader_cache, follower_cache):
+        cache.set_cache(key, UserAPIKeyAuth(token="sk-abc", spend=100.0, max_budget=50.0), model_type=UserAPIKeyAuth)
+
+    invalidation, fake_channel = channel(Worker(follower_cache))
+    _direct_reset_fake_module(monkeypatch, leader_cache, cache_invalidation=invalidation)
+
+    now = datetime.now(timezone.utc)
+    mock_prisma_client.data["key"] = [
+        type(
+            "Key",
+            (),
+            {"spend": 100.0, "budget_duration": "30d", "budget_reset_at": now, "id": "key-1", "token": "sk-abc"},
+        )
+    ]
+
+    await reset_budget_job.reset_budget_for_litellm_keys()
+
+    assert (key.key, None, None) in fake_channel.published
+    assert leader_cache.get_cache(key, model_type=UserAPIKeyAuth) is None
+    assert follower_cache.get_cache(key, model_type=UserAPIKeyAuth) is None
+
+
+# ---------------------------------------------------------------------------
+# Path 3 (#30460): a failed Redis delete on budget reset must not silently
+# leave the inflated pre-reset counter authoritative in Redis.
+# ---------------------------------------------------------------------------
+
+
+def _counters_with_failing_redis_delete(monkeypatch, failed_attempts: int) -> FakeSpendCounters:
+    """Redis deletes fail for the first ``failed_attempts`` calls, then succeed."""
+    counters = FakeSpendCounters(failing=frozenset({"delete"}) if failed_attempts else frozenset())
+
+    def _recover_after_failures(_counters: tuple[str, ...]) -> None:
+        if len(counters.deletes) > failed_attempts:
+            counters.failing = frozenset()
+
+    counters.on_delete = _recover_after_failures
+    fake_module = types.ModuleType("litellm.proxy.proxy_server")
+    fake_module.spend_counter_store = counters.store()
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_module)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    return counters
+
+
+def test_invalidate_spend_counter_retries_the_redis_delete_a_bounded_number_of_times(monkeypatch):
+    """Every delete fails: retried up to the configured limit, then given up on
+    without raising out of the reset job."""
+    counters = _counters_with_failing_redis_delete(monkeypatch, failed_attempts=10**6)
+    counters.redis = {"spend:key:sk-inflated": 100.0}
+
+    asyncio.run(ResetBudgetJob._invalidate_spend_counter("spend:key:sk-inflated"))
+
+    assert len(counters.deletes) == RESET_BUDGET_SPEND_COUNTER_RESET_MAX_ATTEMPTS
+    assert asyncio.sleep.await_count == RESET_BUDGET_SPEND_COUNTER_RESET_MAX_ATTEMPTS - 1
+    assert counters.redis == {"spend:key:sk-inflated": 100.0}
+
+
+def test_invalidate_spend_counter_recovers_after_a_transient_redis_failure(monkeypatch):
+    """A delete that fails once and then succeeds stops retrying."""
+    counters = _counters_with_failing_redis_delete(monkeypatch, failed_attempts=1)
+    counters.redis = {"spend:key:sk-recovered": 100.0}
+
+    asyncio.run(ResetBudgetJob._invalidate_spend_counter("spend:key:sk-recovered"))
+
+    assert len(counters.deletes) == 2
+    assert asyncio.sleep.await_count == 1
+    assert "spend:key:sk-recovered" not in counters.redis
+
+
+def test_invalidate_spend_counter_deletes_once_when_redis_is_healthy(monkeypatch):
+    counters = _counters_with_failing_redis_delete(monkeypatch, failed_attempts=0)
+
+    asyncio.run(ResetBudgetJob._invalidate_spend_counter("spend:key:sk-healthy"))
+
+    assert counters.deletes == [("spend:key:sk-healthy", "spend:committed:key:sk-healthy")]
+    asyncio.sleep.assert_not_awaited()
 
 
 @pytest.mark.asyncio
