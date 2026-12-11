@@ -1564,18 +1564,80 @@ def _configures_stateful(*configured: Mapping[str, object]) -> bool:
     )
 
 
-def _nested_json_values(
-    level: Sequence[JsonValue | Mapping[str, JsonValue]], _depth: int
-) -> tuple[JsonValue | Mapping[str, JsonValue], ...]:
-    return (
-        *chain.from_iterable(node.values() for node in level if isinstance(node, Mapping)),
-        *chain.from_iterable(node for node in level if isinstance(node, list)),
+_ShadowBodyKind: TypeAlias = Literal["body", "tools", "tool", "schema", "schema_map", "schema_list", "value"]
+_ShadowBodyNode: TypeAlias = tuple[JsonValue | Mapping[str, JsonValue], _ShadowBodyKind]
+_SCHEMA_MAP_KEYS: Final = frozenset(("properties", "patternProperties", "$defs", "definitions", "dependentSchemas"))
+_SCHEMA_LIST_KEYS: Final = frozenset(("allOf", "anyOf", "oneOf", "prefixItems"))
+_SCHEMA_KEY_BY_TOOL_TYPE: Final[Mapping[str | None, str]] = {
+    "function": "parameters",
+    "custom": "input_schema",
+    None: "input_schema",
+}
+_SHADOW_BODY_LIST_ITEM_KINDS: Final[Mapping[_ShadowBodyKind, _ShadowBodyKind]] = {
+    "tools": "tool",
+    "schema_list": "schema",
+}
+_SUBSCHEMA_KEYS: Final = frozenset(
+    (
+        "additionalItems",
+        "additionalProperties",
+        "contains",
+        "else",
+        "if",
+        "items",
+        "not",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
     )
+)
 
 
-def _has_shadow_body_override(value: JsonValue | Mapping[str, JsonValue]) -> bool:
-    levels: Final = takewhile(bool, accumulate(count(), _nested_json_values, initial=(value,)))
-    mappings: Final = (node for node in chain.from_iterable(levels) if isinstance(node, Mapping))
+def _shadow_body_child_kind(node: Mapping[str, JsonValue], kind: _ShadowBodyKind, key: str) -> _ShadowBodyKind:
+    if kind == "body" and key == "tools":
+        return "tools"
+    if kind == "tool":
+        tool_type: Final = node.get("type")
+        if tool_type == "namespace" and key == "tools":
+            return "tools"
+        if not isinstance(tool_type, str | None) or not isinstance(node.get("name"), str):
+            return "value"
+        if key == _SCHEMA_KEY_BY_TOOL_TYPE.get(tool_type):
+            return "schema"
+    if kind == "schema_map":
+        return "schema"
+    if kind == "schema":
+        if key in _SCHEMA_MAP_KEYS:
+            return "schema_map"
+        if key in _SCHEMA_LIST_KEYS or (key == "items" and isinstance(node[key], list)):
+            return "schema_list"
+        if key in _SUBSCHEMA_KEYS:
+            return "schema"
+    return "value"
+
+
+def _shadow_body_children(
+    node: JsonValue | Mapping[str, JsonValue], kind: _ShadowBodyKind
+) -> tuple[_ShadowBodyNode, ...]:
+    if isinstance(node, Mapping):
+        return tuple((value, _shadow_body_child_kind(node, kind, key)) for key, value in node.items())
+    if isinstance(node, list):
+        item_kind: Final[_ShadowBodyKind] = _SHADOW_BODY_LIST_ITEM_KINDS.get(kind) or "value"
+        return tuple((item, item_kind) for item in node)
+    return ()
+
+
+def _nested_shadow_body_nodes(level: tuple[_ShadowBodyNode, ...], _depth: int) -> tuple[_ShadowBodyNode, ...]:
+    return tuple(chain.from_iterable(_shadow_body_children(node, kind) for node, kind in level))
+
+
+def _has_shadow_body_override(value: Mapping[str, JsonValue]) -> bool:
+    root: Final[tuple[_ShadowBodyNode, ...]] = ((value, "body"),)
+    levels: Final = takewhile(bool, accumulate(count(), _nested_shadow_body_nodes, initial=root))
+    mappings: Final = (
+        node for node, kind in chain.from_iterable(levels) if kind != "schema_map" and isinstance(node, Mapping)
+    )
     return any(key.lower().replace("-", "_") in _GENERIC_MIRROR_BODY_OVERRIDES for key in chain.from_iterable(mappings))
 
 

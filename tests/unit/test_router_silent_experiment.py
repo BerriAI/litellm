@@ -866,6 +866,65 @@ def respx_provider_transport(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("respx_provider_transport")
 @pytest.mark.parametrize("surface", ["responses", "messages"])
+@pytest.mark.parametrize("body_overrides", [{}, {"model": "overridden-model"}], ids=["schema-only", "body-override"])
+async def test_generic_mirroring_distinguishes_tool_schema_names_from_body_overrides(
+    respx_mock: respx.MockRouter, surface: str, body_overrides: dict[str, object]
+) -> None:
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    provider_model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test{path}").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply(surface, name))
+        )
+        for name in ("primary", "shadow")
+    }
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": provider_model,
+                    "api_base": f"https://{name}.example.test/v1"
+                    if surface == "responses"
+                    else f"https://{name}.example.test",
+                    "api_key": "<API_KEY>",
+                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                },
+            }
+            for name in routes
+        ],
+        num_retries=0,
+    )
+    schema: Final = {
+        "type": "object",
+        "properties": {"model": {"type": "string"}, "nested": {"properties": {"password": {"type": "string"}}}},
+    }
+    tool: Final = (
+        {"type": "function", "name": "lookup", "parameters": schema}
+        if surface == "responses"
+        else {"name": "lookup", "input_schema": schema}
+    )
+    body: Final = {"tools": [tool], **body_overrides}
+    if surface == "responses":
+        _ = await router.aresponses(model="primary", input="hello", extra_body=body)
+    else:
+        _ = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, extra_body=body
+        )
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert {name: route.call_count for name, route in routes.items()} == {
+        "primary": 1,
+        "shadow": 0 if body_overrides else 1,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
 @pytest.mark.parametrize("retry", [False, True])
 async def test_generic_silent_model_mirrors_once_across_retries(
     respx_mock: respx.MockRouter, surface: str, retry: bool
