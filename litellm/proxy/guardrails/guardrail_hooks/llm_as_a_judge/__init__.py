@@ -1,12 +1,13 @@
 """LLM-as-a-Judge guardrail: uses an LLM to score requests or responses against weighted criteria."""
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Generic, Literal, Optional, TypeVar
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict, Unpack
 
 import litellm
@@ -178,6 +179,70 @@ def _build_judge_prompt(
     )
 
 
+def _finite_score(raw: object) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return None
+    try:
+        value: Final = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+class _JudgeVerdict(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    criterion_name: object = None
+    score: object = None
+
+
+_JUDGE_VERDICTS: Final = TypeAdapter(tuple[_JudgeVerdict, ...])
+
+
+def _criterion_key(name: object) -> str | None:
+    key: Final = " ".join(name.split()).casefold() if isinstance(name, str) else ""
+    return key or None
+
+
+def _keyed_number(name: object, raw: object) -> tuple[str, float] | None:
+    key: Final = _criterion_key(name)
+    number: Final = _finite_score(raw)
+    return None if key is None or number is None else (key, number)
+
+
+def _by_criterion(entries: Sequence[tuple[str, float] | None]) -> Mapping[str, float] | None:
+    keyed: Final = tuple(entry for entry in entries if entry is not None)
+    if len(keyed) != len(entries) or len(frozenset(key for key, _ in keyed)) != len(keyed):
+        return None
+    return MappingProxyType(dict(keyed))
+
+
+def _weighted_verdict_score(verdicts: object, criteria: Sequence[JudgeCriterion]) -> float | None:
+    """Weighted mean of the judge's per-criterion scores, using the configured weights.
+
+    Weights in the judge reply are ignored, so the reply cannot change the policy. Returns None
+    unless the verdicts score every configured criterion exactly once and name no other criterion.
+    """
+    try:
+        judged: Final = _JUDGE_VERDICTS.validate_python(verdicts)
+    except ValidationError:
+        return None
+    weights: Final = _by_criterion(tuple(_keyed_number(c.get("name"), c.get("weight", 0)) for c in criteria))
+    scores: Final = _by_criterion(tuple(_keyed_number(v.criterion_name, v.score) for v in judged))
+    if weights is None or scores is None or scores.keys() != weights.keys():
+        return None
+    total_weight: Final = sum(weights.values())
+    if total_weight <= 0:
+        return None
+    return sum(max(0.0, min(100.0, scores[key])) * weight for key, weight in weights.items()) / total_weight
+
+
+def _overall_score(judge_result: Mapping[str, object], criteria: Sequence[JudgeCriterion]) -> float | None:
+    score: Final = _finite_score(judge_result.get("overall_score"))
+    resolved: Final = score if score is not None else _weighted_verdict_score(judge_result.get("verdicts"), criteria)
+    return None if resolved is None else max(0.0, min(100.0, resolved))
+
+
 class _CustomGuardrailOptions(TypedDict, total=False):
     """The ``CustomGuardrail`` options this guardrail accepts and forwards untouched."""
 
@@ -291,10 +356,12 @@ class LLMAsAJudgeGuardrail(CustomGuardrail):
                 status = "guardrail_failed_to_respond"
                 return inputs
 
-            try:
-                overall_score: Final = max(0.0, min(100.0, float(judge_result.get("overall_score", 100))))
-            except (TypeError, ValueError):
-                verbose_logger.warning("llm_as_a_judge: invalid overall_score from judge, failing open")
+            overall_score: Final = _overall_score(judge_result, self.criteria)
+            if overall_score is None:
+                verbose_logger.warning(
+                    "llm_as_a_judge: judge returned no usable overall_score or verdict scores, failing open"
+                )
+                status = "guardrail_failed_to_respond"  # rebind-ok: per-outcome status read in finally
                 return inputs
 
             passed: Final = overall_score >= self.overall_threshold
