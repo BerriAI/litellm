@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     raise_if_mcp_tool_choice_forces_a_gateway_server,
 )
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_params
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.responses.mcp.litellm_proxy_mcp_handler import (
     LiteLLM_Proxy_MCP_Handler,
 )
@@ -493,6 +494,9 @@ async def acompletion_with_mcp(
                 # This ensures the patch works correctly in tests
                 import litellm
 
+                round_one_logging: Final[object | None] = getattr(initial_stream, "logging_obj", None)
+                if isinstance(round_one_logging, Logging):
+                    await round_one_logging.stream_success_logged()
                 follow_up_response: Final = await litellm.acompletion(**follow_up_call_args)
 
                 # Ensure follow-up response is a CustomStreamWrapper

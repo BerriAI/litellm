@@ -293,6 +293,8 @@ def _flat_tool_as_chat_tools(tool: Mapping[str, object]) -> tuple[Mapping[str, o
 
 
 def request_tools_for_prompt_count(logging_obj: object) -> tuple[ChatCompletionToolParam, ...]:
+    if getattr(logging_obj, "request_tools_sent_to_provider", True) is False:
+        return ()
     optional_params: Final = object_mapping(getattr(logging_obj, "optional_params", None))
     request_tools: Final = None if optional_params is None else optional_params.get("tools")
     tools: Final = filter(None, map(object_mapping, object_items(request_tools)))

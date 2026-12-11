@@ -5673,6 +5673,38 @@ async def test_a_bridged_tool_stream_cut_mid_answer_counts_the_request_tools_in_
 
 
 @pytest.mark.asyncio
+async def test_a_stream_cut_mid_answer_leaves_out_request_tools_its_provider_was_never_sent(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    prediction_url: Final = "https://api.replicate.com/v1/predictions/orchard-story"
+    create_prediction: Final = respx_mock.post(
+        "https://api.replicate.com/v1/models/meta/llama-3-70b-instruct/predictions"
+    ).mock(return_value=httpx.Response(200, json={"id": "orchard-story", "urls": {"get": prediction_url}}))
+    respx_mock.get(prediction_url).mock(
+        return_value=httpx.Response(200, json={"status": "succeeded", "output": ["Once upon a time"]})
+    )
+    messages: Final = [{"role": "user", "content": "Tell me a long story"}]
+    stream: Final = await litellm.acompletion(
+        model="replicate/meta/llama-3-70b-instruct",
+        api_key="<API_KEY>",
+        messages=messages,
+        tools=[_ORCHARD_FACT_TOOL],
+        stream=True,
+    )
+    async for chunk in stream:
+        if chunk.choices and chunk.choices[0].delta.content:
+            break
+
+    stream.record_streamed_usage_for_failure()
+
+    stashed: Final = stream.logging_obj.model_call_details["combined_usage_object"]
+    assert "orchard_fact" not in create_prediction.calls[0].request.content.decode()
+    assert stashed.prompt_tokens == litellm.token_counter(model="meta/llama-3-70b-instruct", messages=messages)
+
+
+@pytest.mark.asyncio
 async def test_a_refused_stream_records_its_usage_when_a_request_tool_schema_cannot_be_read():
     messages: Final = [{"role": "user", "content": "tell me a story"}]
     stream: Final = await litellm.acompletion(
