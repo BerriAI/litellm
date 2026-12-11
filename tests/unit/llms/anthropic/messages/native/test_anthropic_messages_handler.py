@@ -1530,6 +1530,148 @@ def test_gate_passthrough_forwards_cache_control_ttl_only_when_deployment_opts_i
     assert captured["config"].supports_cache_control_ttl() is expected_ttl_support
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declared_flags", "called_group", "thinking", "expected_thinking"),
+    [
+        ({"thinking_always_on": True}, "declared", {"type": "disabled"}, None),
+        (
+            {"thinking_always_on": True, "supports_between_tools_thinking": True},
+            "declared",
+            {"type": "disabled"},
+            {"type": "between_tools"},
+        ),
+        ({"thinking_always_on": False}, "declared", {"type": "disabled"}, {"type": "disabled"}),
+        ({"thinking_always_on": True}, "undeclared-twin", {"type": "disabled"}, {"type": "disabled"}),
+        (
+            {"thinking_always_on": True},
+            "declared",
+            {"type": "enabled", "budget_tokens": 1024},
+            {"type": "enabled", "budget_tokens": 1024},
+        ),
+    ],
+    ids=["always-on", "between-tools", "explicitly-optional", "undeclared-twin", "enabled-untouched"],
+)
+async def test_messages_passthrough_reads_always_on_thinking_from_the_called_provider_prefixed_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    declared_flags: dict[str, bool],
+    called_group: str,
+    thinking: dict[str, object],
+    expected_thinking: dict[str, object] | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    wire_model: Final = f"prefixed-thinking-{uuid.uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": f"openai/{wire_model}",
+                    "api_base": f"https://{group}.example.invalid/v1",
+                    "api_key": "test-api-key",
+                },
+                "model_info": {"supported_endpoints": ["/v1/messages"], **flags},
+            }
+            for group, flags in (("declared", declared_flags), ("undeclared-twin", {}))
+        ],
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        endpoint: Final = upstream.post(f"https://{called_group}.example.invalid/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_prefixed_thinking",
+                "type": "message",
+                "role": "assistant",
+                "model": wire_model,
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+        await router.aanthropic_messages(
+            model=called_group,
+            max_tokens=2048,
+            messages=[{"role": "user", "content": "hello"}],
+            thinking=thinking,
+        )
+
+    sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
+    assert sent == {
+        "model": wire_model,
+        "max_tokens": 2048,
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": False,
+        **({} if expected_thinking is None else {"thinking": expected_thinking}),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thinking_flags", "expected_thinking", "keeps_edit"),
+    [
+        pytest.param({"thinking_always_on": True}, None, True, id="always-on"),
+        pytest.param(
+            {"thinking_always_on": True, "supports_between_tools_thinking": True},
+            {"type": "between_tools"},
+            False,
+            id="between-tools",
+        ),
+        pytest.param({"thinking_always_on": False}, {"type": "disabled"}, False, id="optional"),
+    ],
+)
+async def test_messages_passthrough_keeps_clear_thinking_edits_for_an_always_on_deployment_that_drops_params(
+    monkeypatch: pytest.MonkeyPatch,
+    thinking_flags: dict[str, bool],
+    expected_thinking: dict[str, str] | None,
+    keeps_edit: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    wire_model: Final = f"prefixed-thinking-{uuid.uuid4().hex}"
+    context_management: Final = {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "thinking-group",
+                "litellm_params": {
+                    "model": f"openai/{wire_model}",
+                    "api_base": "https://messages.example.invalid/v1",
+                    "api_key": "test-api-key",
+                    "drop_params": True,
+                },
+                "model_info": {"supported_endpoints": ["/v1/messages"], **thinking_flags},
+            },
+        ],
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        endpoint: Final = upstream.post("https://messages.example.invalid/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_prefixed_thinking",
+                "type": "message",
+                "role": "assistant",
+                "model": wire_model,
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+        await router.aanthropic_messages(
+            model="thinking-group",
+            max_tokens=2048,
+            messages=[{"role": "user", "content": "hello"}],
+            thinking={"type": "disabled"},
+            context_management=context_management,
+        )
+
+    sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
+    assert (sent.get("thinking"), sent.get("context_management")) == (
+        expected_thinking,
+        context_management if keeps_edit else None,
+    )
+
+
 def test_first_party_claude_4_8_plus_cost_map_entries_carry_mid_conversation_system_flag():
     """Regional and provider-prefixed Claude 4.8+/5 entries carry
     ``supports_mid_conversation_system``, but the bare first-party keys

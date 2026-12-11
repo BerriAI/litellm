@@ -41,7 +41,11 @@ from litellm.secret_managers.main import str_to_bool
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.router import BaselineRouteStamp
-from litellm.types.utils import PROMPT_CARRYING_GUARDRAIL_FIELDS, StandardCallbackDynamicParams
+from litellm.types.utils import (
+    PROMPT_CARRYING_GUARDRAIL_FIELDS,
+    StandardCallbackDynamicParams,
+    StandardLoggingRecoveredProviderError,
+)
 from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS
 
 if TYPE_CHECKING:
@@ -117,11 +121,15 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
     optional_params: Final = _as_mapping(model_call_details.get("optional_params"))
     litellm_params: Final = _as_mapping(model_call_details.get("litellm_params"))
     standard_logging_object: Final = _as_mapping(model_call_details.get("standard_logging_object"))
+    recovered_errors: Final = _redacted_recovered_provider_errors(
+        model_call_details.get("recovered_provider_errors"), REDACTED_BY_LITELLM
+    )
     return {
         "messages": [{"role": "user", "content": REDACTED_BY_LITELLM}],
         "prompt": "",
         "input": "",
         **_request_field_redactions(model_call_details),
+        **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
         **({"optional_params": _with_redacted_request_fields(optional_params)} if optional_params is not None else {}),
         **({"litellm_params": redacted_litellm_params(litellm_params)} if litellm_params is not None else {}),
         **(
@@ -278,6 +286,7 @@ def _redact_choice_content(choice: object) -> None:
     """Helper to redact content in a choice (message or delta)."""
     if isinstance(choice, (litellm.Choices, litellm.utils.StreamingChoices, litellm.utils.TextChoices)):
         drop_token_ids(choice)
+        _drop_field_when_present(choice, "logprobs")
         _drop_prompt_derived_fields(choice)
         _redact_provider_specific_fields(choice)
     if isinstance(choice, litellm.Choices):
@@ -311,7 +320,6 @@ def _redact_choice_content(choice: object) -> None:
     elif isinstance(choice, litellm.utils.TextChoices):
         _redact_field_when_present(choice, "text")
         _redact_field_when_present(choice, "reasoning_content")
-        _drop_field_when_present(choice, "logprobs")
 
 
 def _as_mapping(value: object) -> Mapping[str, object] | None:
@@ -790,6 +798,7 @@ def _redact_responses_api_output(output_items: Iterable[object]) -> None:
         for content_part in stream_item_items(output_item, "content"):
             _redact_field_when_present(content_part, "text")
             _redact_field_when_present(content_part, "refusal")
+            _drop_field_when_present(content_part, "logprobs")
 
         if output_type == "reasoning":
             for summary_item in stream_item_items(output_item, "summary"):
@@ -815,7 +824,11 @@ _RESPONSE_ITEMS: Final = TypeAdapter(tuple[object, ...])
 def _redacted_responses_api_output_part(part: object, fields: tuple[str, ...], redacted_str: str) -> object:
     if (part_mapping := _as_mapping(part)) is None:
         return part
-    return {key: redacted_str if key in fields and value is not None else value for key, value in part_mapping.items()}
+    return {
+        key: redacted_str if key in fields and value is not None else value
+        for key, value in part_mapping.items()
+        if key != "logprobs"
+    }
 
 
 def _redacted_responses_api_output_item(item: object, redacted_str: str) -> object:
@@ -878,8 +891,32 @@ def _redact_responses_api_output_dict(output_items: Sequence[object], redacted_s
     return [_redacted_responses_api_output_item(item, redacted_str) for item in output_items]
 
 
-_REDACTED_REQUEST_FIELDS: Final = ("instructions", "query_image", "images", *RETRIEVAL_QUERY_PARAMS)
+_REDACTED_REQUEST_FIELDS: Final = (
+    "instructions",
+    "query_image",
+    "images",
+    "retried_request_body",
+    *RETRIEVAL_QUERY_PARAMS,
+)
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
+
+
+def _redacted_recovered_provider_errors(entries: object, redacted_str: str) -> Sequence[object] | None:
+    if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+        return None
+    items: Final = _RESPONSE_ITEMS.validate_python(entries)
+    return [
+        {**entry_map, "error_message": redacted_str} if (entry_map := _as_mapping(item)) is not None else item
+        for item in items
+    ]
+
+
+def recovered_provider_errors_for_logging(
+    errors: Sequence[StandardLoggingRecoveredProviderError], *, redact: bool
+) -> Sequence[StandardLoggingRecoveredProviderError]:
+    if not redact:
+        return errors
+    return [{**error, "error_message": REDACTED_BY_LITELLM} for error in errors]
 
 
 def _request_field_redactions(params: Mapping[str, object]) -> Mapping[str, object]:
@@ -935,6 +972,11 @@ def _redact_standard_logging_object(
     model_parameters: Final = _as_mapping(standard_logging_object.get("model_parameters"))
     if model_parameters is not None and redact_shared_fields:
         standard_logging_object["model_parameters"] = _with_redacted_request_fields(model_parameters)
+    recovered_errors: Final = _redacted_recovered_provider_errors(
+        standard_logging_object.get("recovered_provider_errors"), redacted_str
+    )
+    if recovered_errors is not None and redact_shared_fields:
+        standard_logging_object["recovered_provider_errors"] = recovered_errors
 
     response: Final = standard_logging_object.get("response")
     if response is not None:
@@ -975,8 +1017,9 @@ def _redact_model_response_dict_choices(choices: Iterable[object], redacted_str:
         if isinstance(choice, dict):
             _redact_provider_specific_fields_dict(choice)
             _drop_prompt_derived_fields(choice)
-            if choice.get("token_ids") is not None:
-                choice["token_ids"] = None
+            for field in ("token_ids", "logprobs"):
+                if choice.get(field) is not None:
+                    choice[field] = None
             if (
                 body := next((choice[key] for key in ("message", "delta") if isinstance(choice.get(key), dict)), None)
             ) is not None:
@@ -1069,11 +1112,15 @@ def perform_redaction(
     model_call_details["messages"] = [{"role": "user", "content": REDACTED_BY_LITELLM}]
     model_call_details["prompt"] = ""
     model_call_details["input"] = ""
+    recovered_errors: Final = _redacted_recovered_provider_errors(
+        model_call_details.get("recovered_provider_errors"), REDACTED_BY_LITELLM
+    )
     optional_params: Final = _as_mapping(model_call_details.get("optional_params"))
     if redact_streaming_responses:
         model_call_details.update(
             {
                 **_request_field_redactions(model_call_details),
+                **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
                 **({"optional_params": _with_redacted_request_fields(optional_params)} if optional_params else {}),
             }
         )

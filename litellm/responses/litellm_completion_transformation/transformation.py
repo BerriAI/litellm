@@ -178,7 +178,6 @@ from litellm.types.utils import (
     ChatCompletionAnnotation,
     ChatCompletionMessageToolCall,
     Choices,
-    Function,
     Message,
     ModelResponse,
     Usage,
@@ -2520,69 +2519,6 @@ class LiteLLMCompletionResponsesConfig:
         )
 
     @staticmethod
-    def _deduplicate_tool_call_output_messages(
-        tool_call_output_messages: list[
-            AllMessageValues
-            | GenericChatCompletionMessage
-            | ChatCompletionMessageToolCall
-            | ChatCompletionResponseMessage
-        ],
-        existing_tool_call_ids: set[str],
-    ) -> list[
-        AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
-    ]:
-        """Return tool call outputs after dropping assistant entries with duplicate call_ids."""
-        if not tool_call_output_messages:
-            return []
-
-        filtered_messages: list[
-            AllMessageValues
-            | GenericChatCompletionMessage
-            | ChatCompletionMessageToolCall
-            | ChatCompletionResponseMessage
-        ] = []
-        seen_tool_call_ids: Final[set[str]] = set(existing_tool_call_ids)
-
-        for tool_call_message in tool_call_output_messages:
-            if isinstance(tool_call_message, dict):
-                role = tool_call_message.get("role", "")
-            else:
-                role = getattr(tool_call_message, "role", "")
-            call_id = ""
-
-            if role == "assistant":
-                tool_calls: object = None
-                if isinstance(tool_call_message, dict):
-                    tool_calls = tool_call_message.get("tool_calls")
-                else:
-                    tool_calls = getattr(tool_call_message, "tool_calls", None)
-
-                if (
-                    isinstance(tool_calls, Sequence)
-                    and not isinstance(tool_calls, (str, bytes))
-                    and len(tool_calls) > 0
-                ):
-                    first_call = tool_calls[0]
-                    call_id_raw = None
-                    if isinstance(first_call, dict):
-                        call_id_raw = first_call.get("id")
-                    else:
-                        call_id_raw = getattr(first_call, "id", None)
-
-                    if call_id_raw:
-                        call_id = str(call_id_raw)
-
-            if call_id and call_id in seen_tool_call_ids and role == "assistant":
-                continue
-
-            if call_id and role == "assistant":
-                seen_tool_call_ids.add(call_id)
-
-            filtered_messages.append(tool_call_message)
-
-        return filtered_messages
-
-    @staticmethod
     def _ensure_tool_call_output_has_corresponding_tool_call(
         messages: list[AllMessageValues | GenericChatCompletionMessage],
     ) -> bool:
@@ -4497,49 +4433,6 @@ class LiteLLMCompletionResponsesConfig:
             else ()
         )
         return (*text_parts, *refusal_parts)
-
-    @staticmethod
-    def _transform_responses_api_outputs_to_chat_completion_messages(
-        responses_api_output: ResponsesAPIResponse,
-    ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall]:
-        messages: Final[list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall]] = []
-        output_items: Final = responses_api_output.output
-        for _output_item in output_items:
-            output_item: dict[str, object] = dict(_output_item)
-            if output_item.get("type") == "function_call":
-                # handle function call output
-                messages.append(
-                    LiteLLMCompletionResponsesConfig._transform_responses_output_tool_call_to_chat_completion_output_tool_call(
-                        tool_call=output_item
-                    )
-                )
-            else:
-                # transform as generic ResponseOutputItem
-                content = output_item.get("content")
-                # Skip if content is None (GenericChatCompletionMessage requires content)
-                if content is not None:
-                    messages.append(
-                        GenericChatCompletionMessage(
-                            role=str(output_item.get("role")) or "user",
-                            content=LiteLLMCompletionResponsesConfig._transform_responses_api_content_to_chat_completion_content(
-                                content
-                            ),
-                        )
-                    )
-        return messages
-
-    @staticmethod
-    def _transform_responses_output_tool_call_to_chat_completion_output_tool_call(
-        tool_call: dict,
-    ) -> ChatCompletionMessageToolCall:
-        return ChatCompletionMessageToolCall(
-            id=tool_call.get("id") or "",
-            type="function",
-            function=Function(
-                name=tool_call.get("name") or "",
-                arguments=serialize_tool_call_arguments(tool_call.get("arguments")),
-            ),
-        )
 
     @staticmethod
     def _transform_chat_message_to_response_output_text(
