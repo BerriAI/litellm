@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import logging
+import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -20,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import litellm
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.image_handling import content_bytes
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -2934,12 +2936,20 @@ async def test_a_reminder_inside_the_cached_prefix_stays_in_its_place_in_the_gem
 _SERVED_IMAGE: Final = b"\x89PNG\r\n\x1a\nserved"
 
 
-def _serve_images(monkeypatch: pytest.MonkeyPatch, status_code: int, content_type: str = "image/png") -> list[str]:
+def _serve_images(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, content_type: str = "image/png", content_encoding: str | None = None
+) -> list[str]:
     fetched: Final[list[str]] = []
 
     def serve(request: httpx.Request) -> httpx.Response:
         fetched.append(str(request.url))
-        return httpx.Response(status_code, content=_SERVED_IMAGE, headers={"content-type": content_type})
+        if content_encoding is None:
+            return httpx.Response(status_code, content=_SERVED_IMAGE, headers={"content-type": content_type})
+        return httpx.Response(
+            status_code,
+            headers={"content-type": content_type, "content-encoding": content_encoding},
+            stream=httpx.ByteStream(_SERVED_IMAGE),
+        )
 
     transport: Final = httpx.MockTransport(serve)
     monkeypatch.setattr(litellm, "user_url_validation", False)
@@ -3546,6 +3556,32 @@ async def test_a_web_video_the_proxy_cannot_fetch_leaves_the_link_to_vertex_and_
     assert [(cache["system_instruction"], cache["tools"]) for cache in created] == [
         ({"parts": [{"text": "house rules " * 3000}]}, tools)
     ]
+
+
+@pytest.mark.parametrize(("encoding", "packages"), [("br", ("brotli", "brotlicffi")), ("zstd", ("zstandard",))])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_video_sent_in_a_coding_no_installed_package_decodes_caches_the_system_prompt_alone(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    encoding: str,
+    packages: tuple[str, ...],
+    use_async: bool,
+) -> None:
+    for package in packages:
+        monkeypatch.setitem(sys.modules, package, None)
+    monkeypatch.setattr(image_handling, "_LAYER_DECODERS", image_handling._layer_decoders())
+    fetched: Final = _serve_images(monkeypatch, 200, "video/mp4", content_encoding=encoding)
+    video_url: Final = f"https://videos.example.com/{encoding}-{use_async}.mp4"
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    turns: Final = _conversation_cached_through_notes(*_video_link_opening(video_url))
+
+    (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", use_async)
+
+    created: Final = [json.loads(call.content) for call in calls if call.method == "POST"]
+    assert fetched == [video_url]
+    assert cache_name == "cachedContents/created"
+    assert uncached == turns
+    assert [cache["system_instruction"] for cache in created] == [{"parts": [{"text": "house rules " * 3000}]}]
 
 
 def _inline_image_turn(decoded_bytes: int) -> tuple[AllMessageValues, ...]:
