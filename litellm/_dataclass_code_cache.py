@@ -2,16 +2,16 @@
 
 import atexit
 import dataclasses
+import hashlib
 import marshal
 import os
 import sys
-from types import CodeType
 from typing import Final
 
 _PATH: Final = os.path.join(
-    os.path.dirname(__file__), "__pycache__", f"_dataclass_methods.{sys.implementation.cache_tag}.marshal"
+    os.path.dirname(__file__), "__pycache__", f"_dataclass_method_codes.{sys.implementation.cache_tag}.marshal"
 )
-_codes: dict[str, CodeType] = {}
+_codes: dict[bytes, bytes] = {}
 _loaded_count = 0
 
 
@@ -48,9 +48,13 @@ def _create_fn(name, args, body, *, globals=None, locals=None, return_type=datac
     joined_body: Final = "\n".join(f"  {line}" for line in body)
     inner: Final = f" def {name}({','.join(args)}){return_annotation}:\n{joined_body}"
     text: Final = f"def __create_fn__({', '.join(locals.keys())}):\n{inner}\n return {name}"
-    code = _codes.get(text)
-    if code is None:
-        code = _codes[text] = compile(text, "<string>", "exec")
+    key: Final = hashlib.blake2b(text.encode(), digest_size=16).digest()
+    cached: Final = _codes.get(key)
+    if cached is None:
+        code = compile(text, "<string>", "exec")
+        _codes[key] = marshal.dumps(code)
+    else:
+        code = marshal.loads(cached)
     namespace: Final[dict[str, object]] = {}
     exec(code, globals, namespace)  # noqa: S102
     return namespace["__create_fn__"](**locals)
