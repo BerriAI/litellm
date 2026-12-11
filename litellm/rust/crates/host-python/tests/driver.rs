@@ -23,7 +23,7 @@ use pyo3::{
 use rstest::rstest;
 use support::{
     HookScript, Interpreter, Log, MachineFactory, OpScript, Synthetic, binding, call_options,
-    draining_streaming_machine, failing_machine, handed, hooks, interpreter, lifecycle_module,
+    draining_streaming_machine, draining_streaming_machine_with_limit, failing_machine, handed, hooks, interpreter, lifecycle_module,
     open_stream, open_stream_from, read_all, run_composed, run_scripted, settled, success_machine,
     tailed_streaming_machine,
 };
@@ -473,21 +473,22 @@ fn a_draining_stream_reports_its_outcome_to_hooks_after_the_caller_closes(
 
 #[rstest]
 #[case::draining(
-    true,
+    Some(4),
     false,
     "cancelled",
     &["started", "begin", "opened", "delivered", "delivered", "delivered", "succeeded:None", "adapter.close"]
 )]
 #[case::drain_fails(
-    true,
+    Some(4),
     true,
     "cancelled",
     &["started", "begin", "opened", "delivered", "delivered", "failed:DetachedStream:classified: upstream stream failed", "adapter.close"]
 )]
-#[case::not_draining(false, false, "cancelled", &["started", "begin", "opened", "delivered", "adapter.close"])]
+#[case::not_draining(None, false, "cancelled", &["started", "begin", "opened", "delivered", "adapter.close"])]
+#[case::limit_zero(Some(0), false, "cancelled", &["started", "begin", "opened", "delivered", "adapter.close"])]
 fn a_caller_cancelled_mid_read_leaves_only_a_draining_stream_reading_on(
     #[from(interpreter)] _python: Interpreter,
-    #[case] drain: bool,
+    #[case] drain_limit: Option<usize>,
     #[case] fails: bool,
     #[case] outcome: &str,
     #[case] logged: &[&str],
@@ -499,8 +500,8 @@ fn a_caller_cancelled_mid_read_leaves_only_a_draining_stream_reading_on(
             run_call(
                 py,
                 move |_, _, request| {
-                    Ok(draining_streaming_machine(
-                        drain,
+                    Ok(draining_streaming_machine_with_limit(
+                        drain_limit,
                         std::time::Duration::from_millis(200),
                         fails,
                     )(request))

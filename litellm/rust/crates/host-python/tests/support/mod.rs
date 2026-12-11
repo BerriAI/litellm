@@ -686,6 +686,14 @@ pub fn draining_streaming_machine(
     delay: std::time::Duration,
     fails: bool,
 ) -> impl FnOnce(()) -> HostedMachine<Streaming> + Send + Sync {
+    draining_streaming_machine_with_limit(drain.then_some(4), delay, fails)
+}
+
+pub fn draining_streaming_machine_with_limit(
+    drain_limit: Option<usize>,
+    delay: std::time::Duration,
+    fails: bool,
+) -> impl FnOnce(()) -> HostedMachine<Streaming> + Send + Sync {
     move |()| {
         hosted_call((), None, move |(), _, _, _observations| async move {
             let second = futures_util::stream::once(async move {
@@ -698,9 +706,9 @@ pub fn draining_streaming_machine(
                 head: StreamingHead {
                     headers: Vec::new(),
                     tail: None,
-                    drain: drain.then_some(DetachedDrain {
+                    drain: drain_limit.map(|limit| DetachedDrain {
                         timeout: std::time::Duration::from_secs(5),
-                        limit: 4,
+                        limit,
                     }),
                 },
                 chunks: Box::pin(
