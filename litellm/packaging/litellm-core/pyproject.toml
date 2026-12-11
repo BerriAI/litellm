@@ -74,6 +74,8 @@ exclude = [
     "litellm/schema.prisma",
     "litellm/enterprise",
     "litellm/enterprise/**",
+    "litellm/proxy/discovery_endpoints/skill_scanner_adapter",
+    "litellm/proxy/discovery_endpoints/skill_scanner_adapter/**",
     "litellm/proxy-extras",
     "litellm/proxy-extras/**",
     "litellm/packaging",

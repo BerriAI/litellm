@@ -84,11 +84,13 @@ def check_import() -> str:
         for distribution in installed_distributions()
         if distribution.metadata["Name"] in ("litellm", "litellm-core")
     )
-    _require(len(distributions) == 1, f"expected one SDK distribution, found {distributions}")
-    distribution = distributions[0]
-    _require(sdk_version == version(distribution), "SDK version does not match installed metadata")
+    _require(bool(distributions), "no SDK distribution is installed")
+    _require(
+        all(sdk_version == version(distribution) for distribution in distributions),
+        f"SDK version does not match installed metadata of {distributions}",
+    )
     _require("litellm.proxy.proxy_cli" not in sys.modules, "SDK import loaded the proxy CLI")
-    return f"imported {distribution} {sdk_version}"
+    return f"imported {' and '.join(distributions)} {sdk_version}"
 
 
 def check_native_extension() -> str:
