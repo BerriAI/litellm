@@ -653,6 +653,15 @@ def test_fresh_api_key_reports_why_a_renewal_failed_unless_a_sibling_rotated_fir
     assert len(warnings) == 2
 
 
+def test_fresh_api_key_never_renews_outside_the_lock_when_the_key_goes_stale_after_the_freshness_check():
+    moments = iter([999_000.0])
+    http = _FakeHttp({("POST", f"{BASE}/token"): _FakeResponse(400, {"error": "invalid_grant"})})
+    saved = []
+    assert _fresh(STORED, saved.append, http, now=lambda: next(moments, 999_999.0)) == "sk-cli-old"
+    assert http.calls == []
+    assert saved == []
+
+
 def test_fresh_api_key_reloads_a_sibling_rotation_before_spending_the_old_refresh_token():
     rotated = {**STORED, "key": "sk-cli-sibling", "refresh_token": "llm_srefresh_sibling", "expires_at": 1_003_600.0}
     http = _FakeHttp({("POST", f"{BASE}/token"): _FakeResponse(400, {"error": "invalid_grant"})})

@@ -507,12 +507,13 @@ def fresh_api_key(
     The lock covers persistence, but cannot recover a lost token response or interrupted save.
     """
     expires_at: Final = token_data.get("expires_at")
+    checked_at: Final = now()
     if (
         not isinstance(expires_at, (int, float))
-        or now() < expires_at - CLI_TOKEN_FRESHNESS_BUFFER_SECONDS
+        or checked_at < expires_at - CLI_TOKEN_FRESHNESS_BUFFER_SECONDS
         or _refresh_inputs(token_data) is None
     ):
-        return _fresh_api_key(token_data, save, http, reload=reload, now=now, warn=warn)
+        return _fresh_api_key(token_data, save, http, reload=reload, now=lambda: checked_at, warn=warn)
     key: Final = token_data.get("key")
     try:
         lock: Final = cli_token_lock()
@@ -528,7 +529,7 @@ def fresh_api_key(
     try:
         current: Final = reload()
         still_valid: Final = key if isinstance(key, str) and now() < expires_at else None
-        if current is None or any(current.get(field) != token_data.get(field) for field in _CREDENTIAL_IDENTITY_FIELDS):
+        if current is None or not same_credential_scope(current, token_data):
             return still_valid
         if not isinstance(current.get("expires_at"), (int, float)):
             return still_valid
