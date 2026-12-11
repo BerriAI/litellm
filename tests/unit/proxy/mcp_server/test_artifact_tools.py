@@ -628,6 +628,28 @@ async def test_list_returns_only_what_the_caller_published_with_links(prisma):
     assert [item["title"] for item in for_other["artifacts"]] == ["shared by someone else"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["mine", "shared"])
+async def test_list_pages_through_all_results_using_the_offset_it_returns(prisma, monkeypatch, scope):
+    monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
+    pages = [await _publish(title=title, share_with=["guest"]) for title in ("a", "b", "c")]
+    published_minutes_apart(prisma, *[page["artifact_id"] for page in pages])
+    await limits.set_limit(prisma, "artifact", pages[1]["artifact_id"], "none", "root")
+
+    caller = OWNER_KEY if scope == "mine" else GUEST_KEY
+    first = json.loads(_text(await _call_gateway_tool("litellm_list_artifacts", {"scope": scope}, caller)))
+    second = json.loads(
+        _text(
+            await _call_gateway_tool("litellm_list_artifacts", {"scope": scope, "offset": first["next_offset"]}, caller)
+        )
+    )
+
+    assert [item["title"] for item in first["artifacts"]] == (["c", "b"] if scope == "mine" else ["c"])
+    assert first["next_offset"] == 2
+    assert [item["title"] for item in second["artifacts"]] == ["a"]
+    assert second["next_offset"] is None
+
+
 async def _found(key: UserAPIKeyAuth, **arguments: object) -> dict[str, object]:
     result = await _call_gateway_tool("litellm_find_artifacts", arguments, key)
     assert result.is_error is False, _text(result)

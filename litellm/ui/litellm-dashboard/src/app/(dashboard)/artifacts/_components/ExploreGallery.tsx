@@ -85,13 +85,16 @@ const previews: Record<OpenedArtifact["source"]["format"], ComponentType<Preview
   markdown: MarkdownPreview,
 };
 
+const previewCacheTime = 30_000;
+
 function ArtifactPreview({ artifact, scope, width }: { artifact: Artifact; scope: string; width: number }) {
   const { t } = useTranslation();
   const query = {
     queryKey: ["artifactPreview", scope, artifact.artifact_id, artifact.updated_at],
     queryFn: () => openArtifact(artifact.artifact_id, true),
     retry: false,
-    gcTime: 30_000,
+    staleTime: previewCacheTime,
+    gcTime: previewCacheTime,
   };
   const preview = useQuery(query);
   const page = preview.data;

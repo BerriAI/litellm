@@ -52,6 +52,12 @@ _TARGET_SCHEMA: Final = {
     "description": "The gateway's artifact store.",
 }
 
+_OFFSET_SCHEMA: Final = {
+    "type": "integer",
+    "minimum": 0,
+    "description": "To get the next page, pass the previous result's next_offset. Stop when it is null.",
+}
+
 _PUBLISH_DESCRIPTION: Final = (
     "Publish a Markdown document or HTML page and return its shareable browser link. Give it a title and pass "
     "the full file contents in content with its format. Use markdown for reports, notes, and guides. "
@@ -143,12 +149,7 @@ _ARTIFACT_TOOLS: Final = (
             "properties": {
                 _TARGET: _TARGET_SCHEMA,
                 "scope": {"type": "string", "enum": list(get_args(_ListScope)), "default": "mine"},
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Artifacts to skip. When a result has has_more true, call again with offset "
-                    "raised by the number of artifacts already returned.",
-                },
+                "offset": _OFFSET_SCHEMA,
             },
             "required": [_TARGET],
         },
@@ -179,11 +180,7 @@ _ARTIFACT_TOOLS: Final = (
                     "description": "Part of the email address or user ID of the person who published the page, "
                     "such as their first name.",
                 },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Artifacts to skip. When a result has a next_offset, call again with it.",
-                },
+                "offset": _OFFSET_SCHEMA,
             },
             "required": [_TARGET],
         },
@@ -283,6 +280,7 @@ class _ArtifactListing(BaseModel):
 
     artifacts: tuple[_ListedArtifact, ...]
     has_more: bool
+    next_offset: int | None
 
 
 class BuiltinArtifactsServer(MCPServer):
@@ -487,7 +485,9 @@ async def _run(
             return GatewayNativeToolRun(
                 _result(
                     _ArtifactListing(
-                        artifacts=tuple(_listed(artifact) for artifact in page.artifacts), has_more=page.has_more
+                        artifacts=tuple(_listed(artifact) for artifact in page.artifacts),
+                        has_more=page.has_more,
+                        next_offset=page.next_offset,
                     ).model_dump_json()
                 )
             )

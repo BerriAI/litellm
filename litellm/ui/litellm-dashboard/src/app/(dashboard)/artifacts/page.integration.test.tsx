@@ -1,7 +1,9 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import Explore from "./explore/page";
 import Artifacts from "./page";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 
@@ -96,14 +98,12 @@ const openShareDialog = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.click(await screen.findByRole("menuitem", { name: "Share" }));
 };
 
-const renderPage = () => {
-  useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole: "Internal User" });
-  return renderWithProviders(<Artifacts />);
-};
+const renderPage = () => renderWithProviders(<Artifacts />);
 
 describe("Artifacts page", () => {
   beforeEach(() => {
     testQueryClient.clear();
+    useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole: "Internal User" });
     vi.clearAllMocks();
     recorded.length = 0;
     pagedListing = false;
@@ -296,6 +296,47 @@ describe("Artifacts page", () => {
     await waitFor(() => expect(requests("GET").at(-1)?.path).toBe("/artifact/list?scope=shared"));
     expect(screen.getByRole("link", { name: "Explore" })).toHaveAttribute("href", "/ui/artifacts/explore");
     expect(screen.queryByRole("link", { name: "Manage all artifacts" })).not.toBeInTheDocument();
+  });
+
+  it("reuses the downloaded preview when a card scrolls back into view", async () => {
+    const artifact = { ...SHARED, in_explore: true };
+    const download = vi.fn(() => json({ ...artifact, source: { format: "markdown", content: "Preview text" } }));
+    vi.stubGlobal("fetch", (request: Request) =>
+      new URL(request.url).pathname === "/artifact/art-2"
+        ? download()
+        : json({ artifacts: [artifact], has_more: false, allow_sharing_with_everyone: true }),
+    );
+    let setVisible: (visible: boolean) => void;
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(notify: (entries: { isIntersecting: boolean }[]) => void) {
+          setVisible = (visible) => notify([{ isIntersecting: visible }]);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const client = new QueryClient();
+    const view = renderWithProviders(
+      <QueryClientProvider client={client}>
+        <Explore />
+      </QueryClientProvider>,
+    );
+    try {
+      await screen.findByRole("link", { name: "Roadmap" });
+      act(() => setVisible(true));
+      expect(await screen.findByText("Preview text")).toBeInTheDocument();
+      act(() => setVisible(false));
+      expect(screen.queryByText("Preview text")).not.toBeInTheDocument();
+      act(() => setVisible(true));
+      expect(await screen.findByText("Preview text")).toBeInTheDocument();
+      expect(download).toHaveBeenCalledTimes(1);
+    } finally {
+      view.unmount();
+      client.clear();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("loads the next page after the rows already shown", async () => {
