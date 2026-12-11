@@ -3,7 +3,10 @@ A2A Protocol Transformation for LiteLLM
 """
 
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import Context, ContextVar, copy_context
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 import httpx
@@ -26,12 +29,62 @@ from .streaming_iterator import A2AModelResponseIterator
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
+    from litellm.types.agents import AgentResponse
 
 
 _REGISTRY_PARAMS_KEPT_OUT_OF_OPTIONAL_PARAMS: Final = (
     frozenset({"api_key", "api_base", "headers", "model"}) | AZURE_ENTRA_LITELLM_PARAM_KEYS
 )
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+
+
+@dataclass(frozen=True)
+class CommittedA2AConfig:
+    model: str
+    url: str
+    card: Mapping[str, object]
+    params: Mapping[str, object]
+    static_headers: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class CheckedLegacyA2AAgent:
+    model: str
+    agent: "AgentResponse"
+
+
+@dataclass(frozen=True)
+class A2ARegistryAdmission:
+    load_legacy_agent: Callable[[str], Awaitable["AgentResponse | None"]]
+
+
+_A2A_REGISTRY_POLICY: Final = ContextVar[CommittedA2AConfig | CheckedLegacyA2AAgent | A2ARegistryAdmission | None](
+    "a2a_registry_policy", default=None
+)
+
+
+@contextmanager
+def a2a_registry_policy(
+    policy: CommittedA2AConfig | CheckedLegacyA2AAgent | A2ARegistryAdmission,
+) -> Generator[None]:
+    reset: Final = _A2A_REGISTRY_POLICY.set(policy)
+    try:
+        yield
+    finally:
+        _A2A_REGISTRY_POLICY.reset(reset)
+
+
+async def a2a_completion_context(model: str) -> Context:
+    """Admit the selected model before its synchronous dispatch runs on another thread."""
+    policy: Final = _A2A_REGISTRY_POLICY.get()
+    if not isinstance(policy, A2ARegistryAdmission):
+        return copy_context()
+    agent_name: Final = model.removeprefix("a2a/")
+    agent: Final = await policy.load_legacy_agent(agent_name)
+    if agent is None:
+        return copy_context()
+    with a2a_registry_policy(CheckedLegacyA2AAgent(agent_name, agent)):
+        return copy_context()
 
 
 def _card_declares_no_streaming(agent_card_params: Mapping[str, object]) -> bool:
@@ -60,6 +113,17 @@ def _registry_headers(agent_litellm_params: Mapping[str, object]) -> dict[str, o
         for name, value in stored_headers.items()
         if not (entra_owns_authorization and str(name).lower() == "authorization")
     }
+
+
+def _registry_agent(model: str) -> "AgentResponse | None":
+    policy: Final = _A2A_REGISTRY_POLICY.get()
+    if policy is not None:
+        return policy.agent if isinstance(policy, CheckedLegacyA2AAgent) and policy.model == model else None
+    try:
+        from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+    except ImportError:
+        return None
+    return global_agent_registry.get_agent_by_name(model)
 
 
 class A2AConfig(BaseConfig):
@@ -92,43 +156,49 @@ class A2AConfig(BaseConfig):
         Returns:
             Tuple of (api_base, api_key, headers) with registry values filled in
         """
+        committed: Final = _A2A_REGISTRY_POLICY.get()
+        if isinstance(committed, CommittedA2AConfig) and committed.model == agent_name:
+            optional_params.update(
+                {
+                    name: value
+                    for name, value in committed.params.items()
+                    if name not in _REGISTRY_PARAMS_KEPT_OUT_OF_OPTIONAL_PARAMS and name not in optional_params
+                }
+            )
+            if optional_params.get("stream") and _card_declares_no_streaming(committed.card):
+                optional_params.update({"stream": False, "fake_stream": True})
+            return (
+                committed.url,
+                _registry_api_key(committed.params),
+                {
+                    "Content-Type": "application/json",
+                    **(_registry_headers(committed.params) or {}),
+                    **committed.static_headers,
+                },
+            )
         if not agent_name or (api_base is not None and api_key is not None and headers):
             return api_base, api_key, headers
 
-        # Try registry lookup (only available in proxy context)
-        try:
-            from litellm.proxy.agent_endpoints.agent_registry import (
-                global_agent_registry,
+        agent: Final = _registry_agent(agent_name)
+        if agent is not None:
+            if api_base is None and agent.agent_card_params:
+                api_base = agent.agent_card_params.get("url")
+            if agent.litellm_params:
+                if api_key is None:
+                    api_key = _registry_api_key(agent.litellm_params)
+                if not headers:
+                    headers = _registry_headers(agent.litellm_params) or headers
+            registry_params: Final = tuple(
+                (key, value)
+                for key, value in (agent.litellm_params.items() if agent.litellm_params else ())
+                if key not in _REGISTRY_PARAMS_KEPT_OUT_OF_OPTIONAL_PARAMS and key not in optional_params
             )
-
-            agent: Final = global_agent_registry.get_agent_by_name(agent_name)
-            if agent:
-                # Get api_base from agent card URL
-                if api_base is None and agent.agent_card_params:
-                    api_base = agent.agent_card_params.get("url")
-
-                # Get api_key, headers, and other params from litellm_params
-                if agent.litellm_params:
-                    if api_key is None:
-                        api_key = _registry_api_key(agent.litellm_params)
-
-                    if not headers:
-                        headers = _registry_headers(agent.litellm_params) or headers
-
-                # Merge other litellm_params (timeout, max_retries, etc.)
-                registry_params: Final = tuple(
-                    (key, value)
-                    for key, value in (agent.litellm_params.items() if agent.litellm_params else ())
-                    if key not in _REGISTRY_PARAMS_KEPT_OUT_OF_OPTIONAL_PARAMS and key not in optional_params
-                )
-                streaming_fallback: Final = (
-                    (("stream", False), ("fake_stream", True))
-                    if optional_params.get("stream") and _card_declares_no_streaming(agent.agent_card_params)
-                    else ()
-                )
-                optional_params.update((*registry_params, *streaming_fallback))
-        except ImportError:
-            pass  # Registry not available (not running in proxy context)
+            streaming_fallback: Final = (
+                (("stream", False), ("fake_stream", True))
+                if optional_params.get("stream") and _card_declares_no_streaming(agent.agent_card_params)
+                else ()
+            )
+            optional_params.update((*registry_params, *streaming_fallback))
 
         return api_base, api_key, headers
 

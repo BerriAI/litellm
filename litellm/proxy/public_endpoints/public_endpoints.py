@@ -283,7 +283,7 @@ def _agent_create_fields() -> tuple[AgentCreateInfo, ...]:
     response_model=list[ModelGroupInfoProxy],
 )
 async def public_model_hub():
-    rows: Final = published_hub_rows()
+    rows: Final = await published_hub_rows()
     if isinstance(rows, NoModelsConfigured):
         raise HTTPException(status_code=400, detail=CommonProxyErrors.no_llm_router.value)
 
@@ -339,8 +339,9 @@ def _with_legacy_health(row: HubRow, health_checks_map: Mapping[str, Mapping[str
 async def get_agents(request: Request):
     import litellm
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+    from litellm.proxy.agent_endpoints.governed_access import agents_for_discovery
 
-    agents: Final = global_agent_registry.get_public_agent_list()
+    agents: Final = await agents_for_discovery(global_agent_registry.get_public_agent_list(), None)
 
     if litellm.public_agent_groups is None:
         return []
