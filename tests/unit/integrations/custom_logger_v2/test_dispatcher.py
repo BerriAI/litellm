@@ -20,10 +20,12 @@ from litellm.integrations.custom_logger_v2 import (
     Dispatcher,
     Field,
     Hook,
+    InvalidDeclarationError,
     Patch,
     RequestSelection,
     Reroute,
     Respond,
+    RetiredHook,
     Selection,
     UndeclaredReadError,
     build_manifest,
@@ -681,3 +683,71 @@ async def test_dispatching_a_hook_with_an_event_it_does_not_fire_is_refused(
 ) -> None:
     with pytest.raises(ValueError, match="does not fire with"):
         _ = await dispatcher().open_scope(RequestSelection()).run_hook(hook, {}, None, event)
+
+
+RELEASED_NAME_CASES = [
+    (Hook.post_call_success, Hook.post_call, CallOutcome.success, CallOutcome.failure),
+    (Hook.post_call_failure, Hook.post_call, CallOutcome.failure, CallOutcome.success),
+    (Hook.post_deployment_success, Hook.post_deployment_call, CallOutcome.success, CallOutcome.failure),
+    (Hook.post_deployment_failure, Hook.post_deployment_call, CallOutcome.failure, CallOutcome.success),
+    (Hook.provider_request_sent, Hook.lifecycle_event, LifecycleKind.provider_request_sent, LifecycleKind.call_ended),
+    (
+        Hook.provider_response_received,
+        Hook.lifecycle_event,
+        LifecycleKind.provider_response_received,
+        LifecycleKind.call_ended,
+    ),
+    (Hook.attempt_ended, Hook.lifecycle_event, LifecycleKind.attempt_ended, LifecycleKind.call_ended),
+    (Hook.call_ended, Hook.lifecycle_event, LifecycleKind.call_ended, LifecycleKind.attempt_ended),
+    (Hook.router_event, Hook.lifecycle_event, LifecycleKind.router_event, LifecycleKind.audit_event),
+    (Hook.audit_event, Hook.lifecycle_event, LifecycleKind.audit_event, LifecycleKind.router_event),
+]
+
+
+@pytest.mark.parametrize(("released", "hook", "event", "other_event"), RELEASED_NAME_CASES)
+async def test_a_callback_written_against_a_released_hook_name_runs_only_on_that_event(
+    released: RetiredHook,
+    hook: Hook,
+    event: CallOutcome | LifecycleKind,
+    other_event: CallOutcome | LifecycleKind,
+) -> None:
+    journal: list[str] = []
+
+    class Released(CustomLoggerV2):
+        enabled_hooks = frozenset({released})
+
+        @on(released, awaited=True)
+        async def handle(self, view: object, ctx: CallContext[object]) -> None:
+            journal.append(f"{ctx.event}")
+
+    scope = dispatcher(build_manifest(Released())).open_scope(RequestSelection())
+    _ = await scope.run_hook(hook, {}, None, other_event)
+    _ = await scope.run_hook(hook, {}, None, event)
+
+    assert journal == [f"{event}"]
+
+
+def test_every_released_hook_name_still_resolves() -> None:
+    assert {case[0] for case in RELEASED_NAME_CASES} == set(RetiredHook)
+
+
+def test_a_released_hook_name_already_carries_its_filter() -> None:
+    with pytest.raises(InvalidDeclarationError, match="implies its filter"):
+        _ = on(Hook.post_call_success, on=CallOutcome.failure)
+
+
+async def test_an_activation_override_keyed_by_a_released_hook_name_applies_to_its_hook() -> None:
+    class Auditor(CustomLoggerV2):
+        selection = Selection("auditor", activation=Activation.opt_in)
+        activation_overrides = MappingProxyType({Hook.call_ended: Activation.required})
+
+        @on(Hook.pre_call, may_abort=True)
+        async def check(self, view: object, ctx: CallContext[object]) -> None: ...
+
+        @on(Hook.call_ended, awaited=True)
+        async def record(self, view: object, ctx: CallContext[object]) -> None: ...
+
+    scope = dispatcher(build_manifest(Auditor())).open_scope(RequestSelection(admin_opt_outs=frozenset({"auditor"})))
+
+    assert scope.plan(Hook.pre_call).stages == ()
+    assert len(scope.plan(Hook.lifecycle_event, LifecycleKind.call_ended).awaited) == 1

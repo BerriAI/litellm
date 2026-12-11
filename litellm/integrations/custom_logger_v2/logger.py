@@ -5,7 +5,15 @@ from itertools import chain
 from types import MappingProxyType
 from typing import ClassVar, Final, TypeAlias, TypeVar
 
-from litellm.integrations.custom_logger_v2.enums import Activation, CallOutcome, Field, Hook, LifecycleKind
+from litellm.integrations.custom_logger_v2.enums import (
+    RETIRED_HOOKS,
+    Activation,
+    CallOutcome,
+    Field,
+    Hook,
+    LifecycleKind,
+    RetiredHook,
+)
 from litellm.integrations.custom_logger_v2.hooks import (
     Filter,
     InvalidDeclarationError,
@@ -27,8 +35,18 @@ def _filter(outcome: CallOutcome | None, kinds: Iterable[LifecycleKind] | None) 
     return outcome if kinds is None else frozenset(kinds)
 
 
+def _resolved_hook(
+    hook: Hook | RetiredHook, outcome: CallOutcome | None, kinds: Iterable[LifecycleKind] | None
+) -> tuple[Hook, Filter | None]:
+    if isinstance(hook, Hook):
+        return hook, _filter(outcome, kinds)
+    if outcome is not None or kinds is not None:
+        raise InvalidDeclarationError(f"{hook.value} already implies its filter, so it takes neither on nor kinds")
+    return RETIRED_HOOKS[hook]
+
+
 def on(
-    hook: Hook,
+    hook: Hook | RetiredHook,
     *,
     on: CallOutcome | None = None,
     kinds: Iterable[LifecycleKind] | None = None,
@@ -38,17 +56,17 @@ def on(
     parallel: bool | None = None,
     awaited: bool = False,
 ) -> Callable[[HandlerT], HandlerT]:
-    subscription_filter: Final = _filter(on, kinds)
+    resolved_hook, subscription_filter = _resolved_hook(hook, on, kinds)
 
     def decorate(handler: HandlerT) -> HandlerT:
         subscription: Final = Subscription(
-            hook=hook,
+            hook=resolved_hook,
             handler=handler.__name__,
             filter=subscription_filter,
             reads=frozenset(reads),
             writes=frozenset(writes),
             may_abort=may_abort,
-            parallel=(hook is Hook.during_call and may_abort) if parallel is None else parallel,
+            parallel=(resolved_hook is Hook.during_call and may_abort) if parallel is None else parallel,
             awaited=awaited,
         )
         setattr(handler, _SUBSCRIPTION_ATTR, subscription)
@@ -120,9 +138,9 @@ class CustomLoggerV2:
     declared_hooks: ClassVar[frozenset[Hook]] = frozenset()
 
     selection: Selection | None = None
-    enabled_hooks: frozenset[Hook] | None = None
+    enabled_hooks: frozenset[Hook | RetiredHook] | None = None
     parallel: bool = False
-    activation_overrides: Mapping[Hook, Activation] = MappingProxyType({})
+    activation_overrides: Mapping[Hook | RetiredHook, Activation] = MappingProxyType({})
 
     def __init_subclass__(cls) -> None:
         super().__init_subclass__()

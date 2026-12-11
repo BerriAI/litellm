@@ -94,6 +94,8 @@ A hook is a named point in a request's life. Request-path hooks run before the c
 
 `post_call` and `post_deployment_call` take `on=CallOutcome.success` or `on=CallOutcome.failure`, and `lifecycle_event` takes `kinds={...}` of `LifecycleKind`. A filter on any other hook fails when the class is defined. A handler runs only on the events its filter matches and sees the one that fired in `ctx.event`. Without a filter it runs on every event of its hook and may write and return only what all of them allow, so an unfiltered `post_call` handler may abort but writes nothing. One class may hold several handlers for one hook when their filters share no event, such as one on success and one on failure.
 
+The hook names from earlier releases, such as `Hook.post_call_success` or `Hook.call_ended`, still work in `on(...)`, `enabled_hooks`, and `activation_overrides`. Each one stands for its new hook with the matching filter, so it takes no `on=` or `kinds=` of its own.
+
 The table is `HOOK_SPECS` in `hooks.py`. Declaring a write the hook does not allow, or `may_abort=True` on a hook that allows no outcome, fails when the class is defined. Returning an outcome type the hook does not allow is caught only at runtime, by a dispatcher built with `enforce=True`.
 
 On `attempt_ended` and `post_call` failure a `budget_reservation` write settles the reservation the request holds. It stamps `finalized` and each entry's `applied_adjustment` in place and changes nothing else, so the proxy's later release sees the request as settled

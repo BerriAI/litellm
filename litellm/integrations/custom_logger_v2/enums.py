@@ -1,5 +1,28 @@
+from dataclasses import dataclass
 from enum import Enum, IntEnum
+from types import MappingProxyType
 from typing import Final
+
+
+class RetiredHook(str, Enum):
+    post_deployment_success = "post_deployment_success"
+    post_deployment_failure = "post_deployment_failure"
+    post_call_success = "post_call_success"
+    post_call_failure = "post_call_failure"
+    provider_request_sent = "provider_request_sent"
+    provider_response_received = "provider_response_received"
+    attempt_ended = "attempt_ended"
+    call_ended = "call_ended"
+    router_event = "router_event"
+    audit_event = "audit_event"
+
+
+@dataclass(frozen=True, slots=True)
+class _RetiredName:
+    retired: RetiredHook
+
+    def __get__(self, instance: object, owner: type | None = None) -> RetiredHook:
+        return self.retired
 
 
 class Hook(str, Enum):
@@ -17,6 +40,17 @@ class Hook(str, Enum):
     lifecycle_event = "lifecycle_event"
     list_models = "list_models"
     mcp_tool_result = "mcp_tool_result"
+
+    post_deployment_success = _RetiredName(RetiredHook.post_deployment_success)
+    post_deployment_failure = _RetiredName(RetiredHook.post_deployment_failure)
+    post_call_success = _RetiredName(RetiredHook.post_call_success)
+    post_call_failure = _RetiredName(RetiredHook.post_call_failure)
+    provider_request_sent = _RetiredName(RetiredHook.provider_request_sent)
+    provider_response_received = _RetiredName(RetiredHook.provider_response_received)
+    attempt_ended = _RetiredName(RetiredHook.attempt_ended)
+    call_ended = _RetiredName(RetiredHook.call_ended)
+    router_event = _RetiredName(RetiredHook.router_event)
+    audit_event = _RetiredName(RetiredHook.audit_event)
 
 
 class CallOutcome(str, Enum):
@@ -36,6 +70,27 @@ class LifecycleKind(str, Enum):
     customer_budget = "customer_budget"
     batch_line_items = "batch_line_items"
     model_group_rate_limit_error = "model_group_rate_limit_error"
+
+
+RETIRED_HOOKS: Final = MappingProxyType(
+    {
+        RetiredHook.post_deployment_success: (Hook.post_deployment_call, CallOutcome.success),
+        RetiredHook.post_deployment_failure: (Hook.post_deployment_call, CallOutcome.failure),
+        RetiredHook.post_call_success: (Hook.post_call, CallOutcome.success),
+        RetiredHook.post_call_failure: (Hook.post_call, CallOutcome.failure),
+        **{
+            retired: (Hook.lifecycle_event, frozenset({LifecycleKind(retired.value)}))
+            for retired in (
+                RetiredHook.provider_request_sent,
+                RetiredHook.provider_response_received,
+                RetiredHook.attempt_ended,
+                RetiredHook.call_ended,
+                RetiredHook.router_event,
+                RetiredHook.audit_event,
+            )
+        },
+    }
+)
 
 
 class FilterKind(str, Enum):

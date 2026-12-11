@@ -9,6 +9,7 @@ from litellm.integrations.custom_logger_v2.enums import (
     Hook,
     LifecycleKind,
     OptOutBy,
+    RetiredHook,
 )
 from litellm.integrations.custom_logger_v2.hooks import (
     HOOK_SPECS,
@@ -75,6 +76,7 @@ __all__ = [
     "RequestSelection",
     "Reroute",
     "Respond",
+    "RetiredHook",
     "Selection",
     "SetField",
     "Subscription",
