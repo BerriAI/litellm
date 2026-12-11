@@ -222,19 +222,30 @@ def _row_costs(
         yield (model, _row_price(model_info), is_cost_map_model_past_deprecation_date(model_info["key"]))
 
 
+_TOKEN_PRICE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
+_UNIT_PRICE_FIELDS: Final = (
+    "input_cost_per_query",
+    "input_cost_per_second",
+    "output_cost_per_second",
+    "input_cost_per_character",
+    "input_cost_per_image",
+    "ocr_cost_per_page",
+)
+_COST_MAP_ROW: Final = TypeAdapter(Mapping[str, object])
+
+
 def _row_price(model_info: "ModelInfo") -> float:
-    token_price: Final = (model_info.get("input_cost_per_token") or 0.0) + (
-        model_info.get("output_cost_per_token") or 0.0
+    token_price: Final = sum(model_info.get(field) or 0.0 for field in _TOKEN_PRICE_FIELDS)
+    unit_price: Final = sum(model_info.get(field) or 0.0 for field in _UNIT_PRICE_FIELDS)
+    listed_price: Final = token_price or unit_price
+    return listed_price if listed_price or _cost_map_row_lists_a_price(model_info["key"]) else math.inf
+
+
+def _cost_map_row_lists_a_price(cost_map_key: str) -> bool:
+    row: Final = _COST_MAP_ROW.validate_python(
+        litellm.model_cost.get(cost_map_key) or {}  # pyright: ignore[reportUnknownMemberType]  # untyped cost map JSON
     )
-    unit_price: Final = (
-        (model_info.get("input_cost_per_query") or 0.0)
-        + (model_info.get("input_cost_per_second") or 0.0)
-        + (model_info.get("output_cost_per_second") or 0.0)
-        + (model_info.get("input_cost_per_character") or 0.0)
-        + (model_info.get("input_cost_per_image") or 0.0)
-        + (model_info.get("ocr_cost_per_page") or 0.0)
-    )
-    return token_price or unit_price or math.inf
+    return any(field in row for field in (*_TOKEN_PRICE_FIELDS, *_UNIT_PRICE_FIELDS))
 
 
 def _route_rank(model: str, custom_llm_provider: str) -> int | None:

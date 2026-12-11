@@ -230,7 +230,7 @@ def test_pick_cheapest_chat_models_keeps_the_provider_listing_order_for_equal_pr
     assert pick_cheapest_chat_models_from_llm_provider(PICKER_PROVIDER, n=2) == list(listed_order)
 
 
-def test_pick_cheapest_chat_models_ranks_unpriced_chat_rows_after_every_priced_one(
+def test_pick_cheapest_chat_models_ranks_a_listed_zero_price_first_and_unpriced_rows_last(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rows: Final = {
@@ -244,10 +244,10 @@ def test_pick_cheapest_chat_models_ranks_unpriced_chat_rows_after_every_priced_o
     monkeypatch.setitem(litellm.models_by_provider, PICKER_PROVIDER, tuple(rows))
 
     assert pick_cheapest_chat_models_from_llm_provider(PICKER_PROVIDER, n=4) == [
+        "deepseek/fake-zero-priced-chat",
         "deepseek/fake-query-priced-chat",
         "deepseek/fake-token-priced-chat",
         "deepseek/fake-unpriced-chat",
-        "deepseek/fake-zero-priced-chat",
     ]
 
 
