@@ -131,7 +131,7 @@ describe("useClientUsage", () => {
     expect(result.current.loading).toBe(true);
   });
   it("should query team totals and narrow to a member with both filters", async () => {
-    vi.mocked(uiSpendLogsCall).mockResolvedValue(emptyPage);
+    vi.mocked(uiSpendLogsCall).mockResolvedValue([]);
     const initialProps: { userId: string | null } = { userId: null };
     const { result, rerender } = renderHook(
       ({ userId }: { userId: string | null }) => useClientUsage({ ...options, userId, teamId: "engineering" }),
@@ -140,9 +140,8 @@ describe("useClientUsage", () => {
     await waitFor(() => expect(result.current.loading).toBe(false));
     const teamParams = {
       team_id: "engineering",
-      sort_by: "startTime",
-      sort_order: "desc",
-      group_by_session: false,
+      client_usage: UsageClient.ClaudeDesktop,
+      client_usage_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     };
     expect(vi.mocked(uiSpendLogsCall).mock.calls[0][0].params).toEqual(teamParams);
     rerender({ userId: "user-1" });
@@ -156,7 +155,7 @@ describe("useClientUsage", () => {
     const first = new Promise<unknown>((resolve) => {
       resolveFirst = resolve;
     });
-    vi.mocked(uiSpendLogsCall).mockReturnValueOnce(first).mockResolvedValueOnce(emptyPage);
+    vi.mocked(uiSpendLogsCall).mockReturnValueOnce(first).mockResolvedValueOnce([]);
     const { result, rerender } = renderHook(({ teamId }) => useClientUsage({ ...options, teamId, userId: null }), {
       initialProps: { teamId: "engineering" },
     });
