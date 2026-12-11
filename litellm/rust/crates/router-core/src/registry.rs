@@ -1066,13 +1066,6 @@ impl Registry {
             .map_or(0, |(_, indices)| indices.len())
     }
 
-    /// The routing group a model group belongs to, if any.
-    pub fn routing_group_of(&self, model_name: &str) -> Option<&RoutingGroupSpec> {
-        self.routing_groups
-            .iter()
-            .find(|group| group.models.iter().any(|model| model == model_name))
-    }
-
     /// The strategy a routing group named `group_name` declares.
     pub fn resolve_routing_group_strategy(
         &self,
