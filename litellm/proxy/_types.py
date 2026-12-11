@@ -698,6 +698,7 @@ class LiteLLMRoutes(enum.Enum):
     team_service_account_key_routes = (
         KeyManagementRoutes.KEY_GENERATE.value,
         KeyManagementRoutes.KEY_UPDATE.value,
+        KeyManagementRoutes.KEY_DELETE.value,
     )
 
     management_routes = (
