@@ -48,8 +48,8 @@ from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
 
-def _process_all(events: list) -> list:
-    wrapper = AnthropicResponsesStreamWrapper(responses_stream=None, model="m")
+def _process_all(events: list, web_search_requested: bool = False) -> list:
+    wrapper = AnthropicResponsesStreamWrapper(responses_stream=None, model="m", web_search_requested=web_search_requested)
     for event in events:
         wrapper._process_event(event)
     return list(wrapper._chunk_queue)
@@ -1549,7 +1549,12 @@ def test_a_disconnect_right_after_the_search_blocks_keeps_each_search_in_the_par
     model_has_router_fallbacks: bool,
 ) -> None:
     searches: Final = tuple(
-        {"type": "web_search_call", "id": call_id, "status": "completed", "action": {"type": "search", "query": query}}
+        {
+            "type": "web_search_call",
+            "id": call_id,
+            "status": "completed",
+            "action": {"type": "search", "query": query, "sources": []},
+        }
         for call_id, query in (("ws_0abc", "latest Python release"), ("ws_0def", "Python 3.15 release date"))
     )
 
@@ -1569,7 +1574,9 @@ def test_a_disconnect_right_after_the_search_blocks_keeps_each_search_in_the_par
             if model_has_router_fallbacks
             else provider_stream
         )
-        sse: Final = AnthropicResponsesStreamWrapper(responses_stream=relayed, model="m").async_anthropic_sse_wrapper()
+        sse: Final = AnthropicResponsesStreamWrapper(
+            responses_stream=relayed, model="m", web_search_requested=True
+        ).async_anthropic_sse_wrapper()
         await _read_until_blocks_close(sse, 2 * len(searches))
         partial: Final = sse.partial_response_on_disconnect()
         await sse.aclose()
@@ -1642,7 +1649,7 @@ def test_a_search_relayed_from_the_chat_completions_bridge_comes_back_as_search_
 
     async def _relayed_events() -> tuple[Mapping[str, object], ...]:
         sse: Final = AnthropicResponsesStreamWrapper(
-            responses_stream=provider_stream, model="m"
+            responses_stream=provider_stream, model="m", web_search_requested=True
         ).async_anthropic_sse_wrapper()
         frames: Final = b"".join([frame async for frame in sse]).decode()
         return tuple(json.loads(line.removeprefix("data: ")) for line in frames.splitlines() if line.startswith("data: "))
@@ -1674,7 +1681,12 @@ _OPENAI_SEARCH_RESPONSE_CREATED: Final[Mapping[str, object]] = {
 
 
 def _search_that_ended(call_id: str, status: Literal["completed", "failed"]) -> Mapping[str, object]:
-    return {"type": "web_search_call", "id": call_id, "status": status, "action": {"type": "search", "query": call_id}}
+    return {
+        "type": "web_search_call",
+        "id": call_id,
+        "status": status,
+        "action": {"type": "search", "query": call_id, "sources": []},
+    }
 
 
 def _bill_on_disconnect_after(searches: tuple[Mapping[str, object], ...]) -> float | None:
@@ -1701,8 +1713,10 @@ def _bill_on_disconnect_after(searches: tuple[Mapping[str, object], ...]) -> flo
             request_data={"model": "gpt-5-mini", "input": "what is the latest Python release?"},
             custom_llm_provider="openai",
         )
-        sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
-        await _read_until_blocks_close(sse, 2 * len(searches))
+        sse: Final = AnthropicResponsesStreamWrapper(
+            responses_stream=upstream, model="m", web_search_requested=True
+        ).async_anthropic_sse_wrapper()
+        await _read_until_blocks_close(sse, 2 * sum("sources" in search["action"] for search in searches))
         partial: Final = sse.partial_response_on_disconnect()
         await sse.aclose()
         return partial.response.usage.cost if partial is not None and partial.response.usage else None
@@ -1732,6 +1746,22 @@ def test_a_disconnect_after_the_search_blocks_bills_one_search_fee_per_search_th
     assert one_and_a_failed == pytest.approx(one)
 
 
+def test_a_disconnect_bills_a_search_the_reply_did_not_show() -> None:
+    without_sources: Final = {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "action": {"type": "search", "query": "ws_1"},
+    }
+
+    hidden_then_shown: Final = _bill_on_disconnect_after((without_sources, _search_that_ended("ws_2", "completed")))
+    both_shown: Final = _bill_on_disconnect_after(
+        (_search_that_ended("ws_1", "completed"), _search_that_ended("ws_2", "completed"))
+    )
+
+    assert hidden_then_shown == pytest.approx(both_shown)
+
+
 def test_searches_from_the_mcp_tool_loop_stream_as_search_blocks_and_are_billed_on_disconnect() -> None:
     searches: Final = (_search_that_ended("ws_1", "completed"), _search_that_ended("ws_2", "completed"))
 
@@ -1745,7 +1775,9 @@ def test_searches_from_the_mcp_tool_loop_stream_as_search_blocks_and_are_billed_
             custom_llm_provider="openai",
         )
         upstream: Final = MCPEnhancedStreamingIterator(base_iterator=provider_stream, mcp_events=[], tool_server_map={})
-        sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+        sse: Final = AnthropicResponsesStreamWrapper(
+            responses_stream=upstream, model="m", web_search_requested=True
+        ).async_anthropic_sse_wrapper()
         await _read_until_blocks_close(sse, 2 * len(searches))
         partial: Final = sse.partial_response_on_disconnect()
         await sse.aclose()
@@ -2041,6 +2073,28 @@ def test_an_mcp_call_streams_as_its_tool_use_and_result_blocks_before_the_answer
     ]
 
 
+def test_a_search_that_came_back_without_its_sources_streams_only_the_answer() -> None:
+    search: Final = {
+        "type": "web_search_call",
+        "id": "ws_0abc",
+        "status": "completed",
+        "action": {"type": "search", "query": "latest Python release"},
+    }
+
+    chunks: Final = _process_all(
+        [
+            {"type": "response.output_item.added", "item": {"type": "web_search_call", "id": "ws_0abc"}},
+            {"type": "response.output_item.done", "item": search},
+            {"type": "response.output_item.added", "item": {"type": "message", "id": "msg_1"}},
+            {"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Python 3.15.3"},
+            {"type": "response.output_item.done", "item": {"type": "message", "id": "msg_1"}},
+        ],
+        web_search_requested=True,
+    )
+
+    assert [chunk["content_block"]["type"] for chunk in chunks if chunk["type"] == "content_block_start"] == ["text"]
+
+
 def test_each_web_search_streams_as_the_search_blocks_claude_code_counts() -> None:
     search: Final = {
         "type": "web_search_call",
@@ -2072,7 +2126,8 @@ def test_each_web_search_streams_as_the_search_blocks_claude_code_counts() -> No
             {"type": "response.output_item.added", "item": {"type": "message", "id": "msg_1"}},
             {"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Python 3.15.3"},
             {"type": "response.output_item.done", "item": {"type": "message", "id": "msg_1"}},
-        ]
+        ],
+        web_search_requested=True,
     )
 
     assert chunks == [

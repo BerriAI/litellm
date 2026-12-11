@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 import anyio
 from openai.types.responses import ResponseFunctionWebSearch
+from openai.types.responses.response_function_web_search import ActionSearch
 from pydantic import ConfigDict, field_validator
 
 from litellm import verbose_logger
@@ -40,6 +41,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from .transformation import (
     REASONING_SUMMARY_PART_SEPARATOR,
     LiteLLMAnthropicToResponsesAPIAdapter,
+    with_searches_run,
 )
 
 if TYPE_CHECKING:
@@ -185,9 +187,12 @@ class AnthropicResponsesStreamWrapper:
         safeguards_evaluator: "SafeguardsEvaluator | None" = None,
         applied_edits: Sequence[AppliedEdit] | None = None,
         tool_search_name: str | None = None,
+        web_search_requested: bool = False,
     ) -> None:
         self.responses_stream = responses_stream
         self._tool_search_name: Final = tool_search_name
+        self._web_search_requested: Final = web_search_requested
+        self._searches_run: int = 0
         self._applied_edits: Final = tuple(applied_edits or ())
         self.model = model
         self.litellm_logging_obj = litellm_logging_obj
@@ -551,12 +556,20 @@ class AnthropicResponsesStreamWrapper:
                 return
             if self._field(item, "type") == "web_search_call":
                 search_call: Final = LiteLLMAnthropicToResponsesAPIAdapter.web_search_call(item)
-                search_pair: Final = LiteLLMAnthropicToResponsesAPIAdapter.web_search_blocks_from_call(search_call)
-                if search_call is None or search_pair is None:
+                if search_call is None or not isinstance(search_call.action, ActionSearch):
                     return
-                self._emit_tool_pair(*search_pair)
                 if isinstance(self.responses_stream, _RecordsRelayedWebSearchCalls):
                     self.responses_stream.record_relayed_web_search_call(search_call)
+                search_pair: Final = (
+                    LiteLLMAnthropicToResponsesAPIAdapter.web_search_blocks_from_call(search_call)
+                    if self._web_search_requested
+                    else None
+                )
+                if search_pair is None:
+                    return
+                self._emit_tool_pair(*search_pair)
+                if search_call.status == "completed":
+                    self._searches_run += 1
                 return
             block_idx = self._item_id_to_block_index.get(item_id, -1) if item_id else self._current_block_index
             if block_idx < 0:
@@ -641,7 +654,7 @@ class AnthropicResponsesStreamWrapper:
                 {
                     "type": "message_delta",
                     "delta": message_delta_payload,
-                    "usage": dict(anthropic_usage),
+                    "usage": dict(with_searches_run(anthropic_usage, self._searches_run)),
                     **(
                         {"context_management": ContextManagementResponse(applied_edits=list(self._applied_edits))}
                         if self._applied_edits

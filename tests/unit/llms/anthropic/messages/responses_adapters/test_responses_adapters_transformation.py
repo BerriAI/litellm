@@ -3393,7 +3393,10 @@ PYTHON_PAGE_OPEN: Final = {
 @pytest.mark.parametrize(
     ("call", "result_content"),
     (
-        (PYTHON_SEARCH_CALL, []),
+        (
+            {**PYTHON_SEARCH_CALL, "action": {**cast(Dict[str, object], PYTHON_SEARCH_CALL["action"]), "sources": []}},
+            [],
+        ),
         (
             {
                 **PYTHON_SEARCH_CALL,
@@ -3457,7 +3460,7 @@ PYTHON_PAGE_OPEN: Final = {
             {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"},
         ),
     ),
-    ids=("no-sources", "sources", "api-and-url-sources", "unparseable-url-source", "failed", "cut-off-by-max-uses"),
+    ids=("no-results", "sources", "api-and-url-sources", "unparseable-url-source", "failed", "cut-off-by-max-uses"),
 )
 def test_each_web_search_comes_back_as_the_search_blocks_anthropic_returns(
     call: Mapping[str, object], result_content: object
@@ -3466,7 +3469,7 @@ def test_each_web_search_comes_back_as_the_search_blocks_anthropic_returns(
         output=[call, PYTHON_PAGE_OPEN, _make_output_message(["Python 3.15.3 is the latest."])]
     )
 
-    result: Final[Any] = _ADAPTER.translate_response(response)
+    result: Final[Any] = _ADAPTER.translate_response(response, web_search_requested=True)
 
     assert result["content"] == [
         {
@@ -3481,6 +3484,44 @@ def test_each_web_search_comes_back_as_the_search_blocks_anthropic_returns(
     assert result["stop_reason"] == "end_turn"
 
 
+def test_a_search_that_came_back_without_its_sources_shows_only_the_answer() -> None:
+    response: Final = _make_mock_response(
+        output=[PYTHON_SEARCH_CALL, _make_output_message(["Python 3.15.3 is the latest."])]
+    )
+
+    result: Final[Any] = _ADAPTER.translate_response(response, web_search_requested=True)
+
+    assert result["content"] == [{"type": "text", "text": "Python 3.15.3 is the latest."}]
+    assert "server_tool_use" not in result["usage"]
+
+
+def test_usage_counts_each_search_the_reply_shows() -> None:
+    def search(call_id: str, status: str) -> Mapping[str, object]:
+        return {
+            **PYTHON_SEARCH_CALL,
+            "id": call_id,
+            "status": status,
+            "action": {**cast(Dict[str, object], PYTHON_SEARCH_CALL["action"]), "sources": []},
+        }
+
+    response: Final = _make_mock_response(
+        output=[
+            search("ws_1", "completed"),
+            search("ws_2", "completed"),
+            search("ws_3", "failed"),
+            PYTHON_PAGE_OPEN,
+            _make_output_message(["Python 3.15.3 is the latest."]),
+        ]
+    )
+
+    shown: Final[Any] = _ADAPTER.translate_response(response, web_search_requested=True)
+    not_shown: Final[Any] = _ADAPTER.translate_response(response)
+
+    assert [block["type"] for block in shown["content"]].count("server_tool_use") == 3
+    assert shown["usage"]["server_tool_use"] == {"web_search_requests": 2}
+    assert "server_tool_use" not in not_shown["usage"]
+
+
 @pytest.mark.parametrize(
     "action",
     (
@@ -3488,8 +3529,13 @@ def test_each_web_search_comes_back_as_the_search_blocks_anthropic_returns(
             "type": "search",
             "query": "latest Python release",
             "queries": ["latest Python release", "latest Node.js release", "latest Go release"],
+            "sources": [],
         },
-        {"type": "search", "queries": ["latest Python release", "latest Node.js release", "latest Go release"]},
+        {
+            "type": "search",
+            "queries": ["latest Python release", "latest Node.js release", "latest Go release"],
+            "sources": [],
+        },
     ),
     ids=("deprecated-query-beside-queries", "queries-only"),
 )
@@ -3498,7 +3544,7 @@ def test_a_search_that_ran_several_queries_shows_every_query(action: Mapping[str
         output=[{**PYTHON_SEARCH_CALL, "action": action}, _make_output_message(["Python 3.15.3 is the latest."])]
     )
 
-    result: Final[Any] = _ADAPTER.translate_response(response)
+    result: Final[Any] = _ADAPTER.translate_response(response, web_search_requested=True)
 
     assert result["content"][0] == {
         "type": "server_tool_use",

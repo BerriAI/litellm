@@ -1326,6 +1326,117 @@ async def test_bridge_response_gets_no_results_without_both_the_setting_and_the_
         assert isinstance(response, dict) and "safeguard_results" not in response
 
 
+SEARCH_CALL_ITEM: Final = {
+    "type": "web_search_call",
+    "id": "ws_1",
+    "status": "completed",
+    "action": {
+        "type": "search",
+        "query": "latest Python release",
+        "sources": [{"type": "url", "url": "https://www.python.org/downloads/"}],
+    },
+}
+SEARCH_ANSWER_ITEM: Final = {
+    "type": "message",
+    "id": "msg_1",
+    "role": "assistant",
+    "status": "completed",
+    "content": [{"type": "output_text", "text": "Python 3.15.3", "annotations": []}],
+}
+SEARCH_RESPONSE: Final = {
+    **TOOL_CALL_RESPONSE,
+    "id": "resp_search",
+    "model": "gpt-5-mini",
+    "output": [SEARCH_CALL_ITEM, SEARCH_ANSWER_ITEM],
+}
+WEB_SEARCH_SERVER_TOOL: Final = {"type": "web_search_20250305", "name": "web_search"}
+CLIENT_WEB_SEARCH_FUNCTION: Final = {
+    "name": "web_search",
+    "description": "search the web",
+    "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+}
+
+
+def _search_sse_body() -> bytes:
+    events: Final = (
+        {"type": "response.created", "response": {**SEARCH_RESPONSE, "status": "in_progress", "output": []}},
+        {"type": "response.output_item.added", "output_index": 0, "item": {**SEARCH_CALL_ITEM, "status": "in_progress"}},
+        {"type": "response.output_item.done", "output_index": 0, "item": SEARCH_CALL_ITEM},
+        {
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": {**SEARCH_ANSWER_ITEM, "status": "in_progress", "content": []},
+        },
+        {
+            "type": "response.output_text.delta",
+            "output_index": 1,
+            "content_index": 0,
+            "item_id": "msg_1",
+            "delta": "Python 3.15.3",
+            "logprobs": [],
+        },
+        {"type": "response.output_item.done", "output_index": 1, "item": SEARCH_ANSWER_ITEM},
+        {"type": "response.completed", "response": SEARCH_RESPONSE},
+    )
+    return b"".join(
+        f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': n})}\n\n".encode()
+        for n, event in enumerate(events)
+    )
+
+
+async def _searched_reply(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, *, stream: bool, tool: Mapping[str, object]
+) -> tuple[tuple[str, ...], Mapping[str, object]]:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-search-test")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses")
+    if stream:
+        upstream.respond(status_code=200, headers={"Content-Type": "text/event-stream"}, content=_search_sse_body())
+    else:
+        upstream.respond(status_code=200, json=SEARCH_RESPONSE)
+    response: Final = await LiteLLMMessagesToResponsesAPIHandler.async_anthropic_messages_handler(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model="openai/gpt-5-mini",
+        tools=[dict(tool)],
+        stream=stream,
+        custom_llm_provider="openai",
+    )
+    if not stream:
+        assert isinstance(response, dict)
+        return tuple(block["type"] for block in response["content"]), response["usage"]
+    events: Final = [json.loads(chunk.decode().split("data: ", 1)[1]) async for chunk in response]
+    return (
+        tuple(event["content_block"]["type"] for event in events if event["type"] == "content_block_start"),
+        next(event["usage"] for event in events if event["type"] == "message_delta"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_web_search_server_tool_gets_the_search_blocks_and_the_search_counted_in_usage(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    block_types, usage = await _searched_reply(respx_mock, monkeypatch, stream=stream, tool=WEB_SEARCH_SERVER_TOOL)
+
+    assert block_types == ("server_tool_use", "web_search_tool_result", "text")
+    assert usage["server_tool_use"] == {"web_search_requests": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_client_function_named_web_search_gets_the_answer_without_search_blocks(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    block_types, usage = await _searched_reply(respx_mock, monkeypatch, stream=stream, tool=CLIENT_WEB_SEARCH_FUNCTION)
+
+    assert block_types == ("text",)
+    assert "server_tool_use" not in usage
+
+
 OPENAI_API: Final = {"custom_llm_provider": "openai", "api_base": "https://api.openai.com/v1"}
 OTHER_HOST: Final = {"custom_llm_provider": "openai", "api_base": "https://gateway.example/v1"}
 EPHEMERAL: Final = {"type": "ephemeral"}

@@ -84,7 +84,7 @@ from ..utils import (
     unset_reasoning_effort,
 )
 from .streaming_iterator import AnthropicResponsesStreamWrapper
-from .transformation import LiteLLMAnthropicToResponsesAPIAdapter
+from .transformation import LiteLLMAnthropicToResponsesAPIAdapter, requests_web_search
 
 AnthropicRequestMessages: TypeAlias = list[AllAnthropicMessageValues] | list[dict[str, object]]
 BlockRewrite: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
@@ -1001,6 +1001,7 @@ class LiteLLMMessagesToResponsesAPIHandler:
                 safeguards_evaluator=safeguards_evaluator,
                 applied_edits=polyfill_result.applied_edits_for_response() if polyfill_result else None,
                 tool_search_name=tool_search_name,
+                web_search_requested=requests_web_search(tools),
             )
             return wrapper.async_anthropic_sse_wrapper()
 
@@ -1008,7 +1009,9 @@ class LiteLLMMessagesToResponsesAPIHandler:
             raise ValueError(f"Expected ResponsesAPIResponse, got {type(result)}")
 
         served: Final = await with_safeguard_results(
-            _with_applied_edits(_ADAPTER.translate_response(result, tool_search_name), polyfill_result),
+            _with_applied_edits(
+                _ADAPTER.translate_response(result, tool_search_name, requests_web_search(tools)), polyfill_result
+            ),
             safeguards_evaluator,
         )
         _record_bridged_response(responses_kwargs, result)
@@ -1123,10 +1126,13 @@ class LiteLLMMessagesToResponsesAPIHandler:
                 litellm_logging_obj=litellm_logging_obj_from_kwargs(responses_kwargs),
                 applied_edits=polyfill_result.applied_edits_for_response() if polyfill_result else None,
                 tool_search_name=tool_search_name,
+                web_search_requested=requests_web_search(tools),
             )
             return wrapper.anthropic_sse_wrapper()
 
         if not isinstance(result, ResponsesAPIResponse):
             raise ValueError(f"Expected ResponsesAPIResponse, got {type(result)}")
 
-        return _with_applied_edits(_ADAPTER.translate_response(result, tool_search_name), polyfill_result)
+        return _with_applied_edits(
+            _ADAPTER.translate_response(result, tool_search_name, requests_web_search(tools)), polyfill_result
+        )

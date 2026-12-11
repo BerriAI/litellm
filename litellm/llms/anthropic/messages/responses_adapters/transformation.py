@@ -78,6 +78,7 @@ from litellm.types.llms.anthropic import (
     AnthropicResponseContentBlockText,
     AnthropicResponseContentBlockThinking,
     AnthropicResponseContentBlockToolUse,
+    ServerToolUsage,
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
@@ -452,6 +453,20 @@ def _web_search_result_block(
             return WebSearchTransformation.build_web_search_tool_result_error_block(tool_use_id, "max_uses_exceeded")
         case _:
             assert_never(call.status)
+
+
+def requests_web_search(tools: Iterable[Mapping[str, object]] | None) -> bool:
+    return any(map(is_anthropic_web_search_tool, tools or ()))
+
+
+def with_searches_run(usage: AnthropicUsage, searches_run: int) -> AnthropicUsage:
+    if searches_run == 0 or "server_tool_use" in usage:
+        return usage
+    return {**usage, "server_tool_use": ServerToolUsage(web_search_requests=searches_run)}
+
+
+def _is_search_result(block: Mapping[str, object]) -> bool:
+    return block.get("type") == "web_search_tool_result" and isinstance(block.get("content"), list)
 
 
 def _tool_input(arguments: object) -> object:
@@ -868,8 +883,11 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         call: ResponseFunctionWebSearch | None,
     ) -> tuple[dict[str, object], dict[str, object]] | None:  # mutable-ok: API payload
         """Each Responses search becomes the ``server_tool_use`` and ``web_search_tool_result`` pair Anthropic
-        returns per search, which is what clients count searches by."""
+        returns per search, which is what clients count searches by. A completed search that came back without
+        its sources has no results to show, so it gets no pair."""
         if call is None or not isinstance(call.action, ActionSearch):
+            return None
+        if call.status == "completed" and call.action.sources is None:
             return None
         tool_use_id: Final = f"{ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX}{call.id}"
         query: Final = "; ".join(call.action.queries) if call.action.queries else call.action.query
@@ -1484,6 +1502,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         self,
         response: ResponsesAPIResponse,
         tool_search_name: str | None = None,
+        web_search_requested: bool = False,
     ) -> AnthropicMessagesResponse:
         """
         Translate an OpenAI ResponsesAPIResponse to AnthropicMessagesResponse.
@@ -1532,7 +1551,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                 stop_reason = "tool_use"
             elif item_type == "mcp_call":
                 content.extend(self.mcp_blocks_from_call(item))
-            elif item_type == "web_search_call":
+            elif item_type == "web_search_call" and web_search_requested:
                 content.extend(self.web_search_blocks_from_call(self.web_search_call(item)) or ())
             elif item_type == "tool_search_call" and tool_search_name is not None:
                 content.append(
@@ -1551,7 +1570,9 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         elif refusal_text is not None:
             stop_reason = "refusal"
 
-        anthropic_usage: Final = self.translate_responses_api_usage_to_anthropic_usage(response.usage)
+        anthropic_usage: Final = with_searches_run(
+            self.translate_responses_api_usage_to_anthropic_usage(response.usage), sum(map(_is_search_result, content))
+        )
 
         return AnthropicMessagesResponse(
             id=response.id,
