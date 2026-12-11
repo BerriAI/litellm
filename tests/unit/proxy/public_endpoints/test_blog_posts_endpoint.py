@@ -284,7 +284,7 @@ async def test_disabling_on_another_worker_stops_the_fetch_before_its_cache_catc
 
     fetcher: Final = AsyncMock(return_value=b"<rss><channel /></rss>")
     primary: Final = _uisettings_table({"disable_blog_posts": True})
-    prisma: Final = SimpleNamespace(writer_db=primary, db=_uisettings_table({}))
+    prisma: Final = SimpleNamespace(writer_db=primary, db=_uisettings_table({"disable_blog_posts": True}))
     await proxy_server.ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value={})
     GetBlogPosts._cached_posts = None
     try:
@@ -296,8 +296,9 @@ async def test_disabling_on_another_worker_stops_the_fetch_before_its_cache_catc
             first: Final = await get_litellm_blog_posts()
             second: Final = await get_litellm_blog_posts()
         assert fetcher.await_count == 0
-        assert first.posts == second.posts == GetBlogPosts.load_local_blog_posts()
+        assert first.posts == second.posts == ()
         assert primary.litellm_uisettings.find_unique.await_count == 1
+        assert GetBlogPosts._cached_posts is None
     finally:
         await proxy_server.ui_settings_cache.async_delete_cache(key=UI_SETTINGS_CACHE_KEY)
         GetBlogPosts._cached_posts = None

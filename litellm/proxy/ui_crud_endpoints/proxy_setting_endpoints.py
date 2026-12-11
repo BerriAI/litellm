@@ -1967,6 +1967,12 @@ async def get_ui_settings_cached() -> dict[str, JsonValue]:
     return ui_settings
 
 
+async def forget_cached_ui_settings() -> None:
+    from litellm.proxy.proxy_server import ui_settings_cache
+
+    await ui_settings_cache.async_delete_cache(key=UI_SETTINGS_CACHE_KEY)
+
+
 _UI_SETTINGS_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 
 

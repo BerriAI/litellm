@@ -560,7 +560,7 @@ async def get_litellm_blog_posts() -> BlogPostsResponse:
     Falls back to the bundled local backup on any failure.
     Returns no posts and fetches nothing when the deployment sets ``disable_blog_posts``.
     """
-    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import blog_posts_disabled
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import blog_posts_disabled, forget_cached_ui_settings
 
     try:
         if await blog_posts_disabled():
@@ -568,6 +568,9 @@ async def get_litellm_blog_posts() -> BlogPostsResponse:
         return BlogPostsResponse(
             posts=await GetBlogPosts.aget_blog_posts(url=litellm.blog_posts_url, fetch=_fetch_feed_unless_disabled)
         )
+    except BlogPostsDisabledError:
+        await forget_cached_ui_settings()
+        return BlogPostsResponse(posts=())
     except Exception as e:
         verbose_logger.warning("LiteLLM: get_litellm_blog_posts endpoint fallback triggered: %s", str(e))
         return BlogPostsResponse(posts=GetBlogPosts.load_local_blog_posts())
@@ -584,7 +587,7 @@ def _load_bundled_autorouter_presets() -> Mapping[str, AutoRouterPresetRecord]:
     )
 
 
-class BlogPostsDisabledError(ValueError):
+class BlogPostsDisabledError(Exception):
     pass
 
 
