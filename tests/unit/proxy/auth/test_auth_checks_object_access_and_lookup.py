@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-from fastapi import Request, status
+from fastapi import HTTPException, Request, status
 from prisma.errors import DataError
 
 import litellm
@@ -6289,6 +6289,101 @@ async def test_personal_key_owner_teams_check_db_only_uses_fresh_membership_budg
     assert tuple(team.team_id for team in fresh_result.withheld) == (team_id,)
     store.reader.assert_not_awaited()
     store.writer.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner_error", "expected_unreadable"),
+    [
+        pytest.param(UserNotFoundError("owner missing"), False, id="missing-owner-is-readable"),
+        pytest.param(RuntimeError("db timeout"), True, id="owner-lookup-error-is-unreadable"),
+    ],
+)
+async def test_personal_key_owner_teams_with_status_distinguishes_missing_and_unreadable_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    owner_error: Exception,
+    expected_unreadable: bool,
+) -> None:
+    cache: Final = UserApiKeyCache()
+    logging_obj: Final = ProxyLogging(user_api_key_cache=cache)
+    prisma: Final = MagicMock()
+    monkeypatch.setattr(auth_checks, "get_user_object", AsyncMock(side_effect=owner_error))
+
+    result: Final = await personal_key_owner_teams_with_status(
+        valid_token=UserAPIKeyAuth(api_key="test-personal-key", user_id="user-1"),
+        prisma_client=prisma,
+        user_api_key_cache=cache,
+        proxy_logging_obj=logging_obj,
+    )
+
+    assert result.teams == ()
+    assert result.withheld == ()
+    assert result.unreadable is expected_unreadable
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("budget_error", "expected_unreadable"),
+    [
+        pytest.param(
+            litellm.BudgetExceededError(current_cost=10.0, max_budget=5.0),
+            False,
+            id="budget-exceeded-withholds-without-marking-unreadable",
+        ),
+        pytest.param(
+            HTTPException(status_code=403, detail="missing team membership"),
+            False,
+            id="membership-denial-4xx-withholds-without-marking-unreadable",
+        ),
+        pytest.param(
+            HTTPException(status_code=503, detail="budget store unavailable"),
+            True,
+            id="budget-5xx-marks-unreadable",
+        ),
+        pytest.param(
+            RuntimeError("membership db timeout"),
+            True,
+            id="budget-read-failure-marks-unreadable",
+        ),
+    ],
+)
+async def test_personal_key_owner_teams_with_status_distinguishes_budget_denial_and_read_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    budget_error: Exception,
+    expected_unreadable: bool,
+) -> None:
+    cache: Final = UserApiKeyCache()
+    logging_obj: Final = ProxyLogging(user_api_key_cache=cache)
+    prisma: Final = MagicMock()
+    owner: Final = LiteLLM_UserTable(user_id="user-1", teams=["t1", "t2"])
+    t1: Final = LiteLLM_TeamTable(team_id="t1")
+    t2: Final = LiteLLM_TeamTable(team_id="t2")
+
+    async def fake_team_load(**kwargs: object) -> LiteLLM_TeamTable:
+        return t1 if kwargs["team_id"] == "t1" else t2
+
+    async def fake_member_budget(**kwargs: object) -> None:
+        team_obj: Final = kwargs["team_object"]
+        if isinstance(team_obj, LiteLLM_TeamTable) and team_obj.team_id == "t2":
+            raise budget_error
+
+    monkeypatch.setattr(auth_checks, "get_user_object", AsyncMock(return_value=owner))
+    monkeypatch.setattr(auth_checks, "get_team_object", fake_team_load)
+    monkeypatch.setattr(auth_checks, "team_max_budget_check", AsyncMock(return_value=None))
+    monkeypatch.setattr(auth_checks, "_team_multi_budget_check", AsyncMock(return_value=None))
+    monkeypatch.setattr(auth_checks, "_check_team_member_budget", fake_member_budget)
+    monkeypatch.setattr(auth_checks, "organization_max_budget_check", AsyncMock(return_value=None))
+
+    result: Final = await personal_key_owner_teams_with_status(
+        valid_token=UserAPIKeyAuth(api_key="test-personal-key", user_id="user-1"),
+        prisma_client=prisma,
+        user_api_key_cache=cache,
+        proxy_logging_obj=logging_obj,
+    )
+
+    assert tuple(team.team_id for team in result.teams) == ("t1",)
+    assert tuple(team.team_id for team in result.withheld) == ("t2",)
+    assert result.unreadable is expected_unreadable
 
 
 @pytest.mark.parametrize(
