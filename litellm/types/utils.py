@@ -4504,6 +4504,8 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_server_side_fallback",
         "supports_pdf_input",
         "supports_continuation",
+        "supports_media_resolution",
+        "supports_global_media_resolution",
         "reasoning_modes",
         "reasoning_contexts",
     }

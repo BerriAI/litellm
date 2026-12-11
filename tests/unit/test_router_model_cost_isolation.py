@@ -1252,6 +1252,61 @@ def test_pdf_opt_out_on_one_deployment_does_not_block_its_sibling(respx_mock: re
         _restore_model_cost_entries(model_keys)
 
 
+def test_a_media_resolution_flag_on_one_gemini_deployment_leaves_its_sibling_on_the_price_map(
+    respx_mock: respx.MockRouter,
+) -> None:
+    backend_model: Final = "gemini/gemini-3.1-flash-image-preview"
+    route: Final = respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+            },
+        )
+    )
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("qa-image-flagged", "qa-image-plain", backend_model)
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "image-flagged",
+                    "litellm_params": {"model": backend_model, "api_key": "fake-key"},
+                    "model_info": {"id": "qa-image-flagged", "supports_media_resolution": True},
+                },
+                {
+                    "model_name": "image-plain",
+                    "litellm_params": {"model": backend_model, "api_key": "fake-key"},
+                    "model_info": {"id": "qa-image-plain"},
+                },
+            ],
+        )
+
+        router.completion(
+            model="image-plain",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What is in this image?"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "original"},
+                        },
+                    ],
+                }
+            ],
+        )
+
+        parts: Final = json.loads(route.calls.last.request.read())["contents"][0]["parts"]
+        assert len(parts) == 2
+        assert not any("media_resolution" in part for part in parts)
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
 @pytest.mark.parametrize(
     ("catalog_flag", "sibling_flag", "shared_flag"),
     ((True, False, True), (True, "true", True), (None, True, True)),
