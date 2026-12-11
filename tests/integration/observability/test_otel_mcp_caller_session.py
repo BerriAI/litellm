@@ -160,21 +160,19 @@ def _unzipped(body: bytes) -> bytes:
     return gzip.decompress(body) if body[:2] == b"\x1f\x8b" else body
 
 
+def _batch_runs(request: Request) -> tuple[Mapping[str, JsonValue], ...]:
+    if request.method != "POST" or not request.target.endswith("/runs/batch"):
+        return ()
+    return tuple(json.loads(_unzipped(request.body)).get("post", []))
+
+
 @dataclass
 class _LangsmithRuns:
     wire: Wire
     posted: tuple[Mapping[str, JsonValue], ...] = ()
 
     def mcp_runs(self, session: str) -> tuple[Mapping[str, JsonValue], ...]:
-        self.posted = (
-            *self.posted,
-            *(
-                run
-                for request in self.wire.drain()
-                if request.method == "POST" and request.target.endswith("/runs/batch")
-                for run in json.loads(_unzipped(request.body)).get("post", [])
-            ),
-        )
+        self.posted = sum((_batch_runs(request) for request in self.wire.drain()), self.posted)
         return tuple(
             run
             for run in self.posted
