@@ -964,12 +964,33 @@ class TestCLIKeyRegenerationFlow:
         assert "team_id=team-alpha" in mock_get.call_args_list[1][0][0]
         assert mock_save.call_args[0][0].key == "sk-team-alpha"
 
+    def test_login_fails_when_the_proxy_asks_for_a_team_but_sends_none(self):
+        team_selection = Mock(status_code=200)
+        team_selection.json.return_value = {
+            "status": "ready",
+            "requires_team_selection": True,
+            "user_id": "test-user-456",
+            "teams": [],
+        }
+
+        with (
+            patch("webbrowser.open"),
+            patch("requests.post", return_value=_mock_cli_sso_start_response()),
+            patch("requests.get", return_value=team_selection),
+            patch("litellm.proxy.client.cli.commands.auth.save_cli_token") as mock_save,
+        ):
+            result = self.runner.invoke(login, obj={"base_url": "https://test.example.com"})
+
+        assert result.exit_code == 1
+        assert "Error: The proxy asked you to pick a team but sent no teams to pick from." in result.output
+        mock_save.assert_not_called()
+
     @pytest.mark.parametrize(
         ("team_poll_body", "team_choice", "reason"),
         [
             ({"status": "ready", "user_id": "test-user-456"}, "2", "Error: The proxy sent no key for team team-beta."),
             ({"status": "pending"}, "2", "Error: Timed out waiting for the proxy to issue a key for team team-beta."),
-            ({"status": "pending"}, click.Abort(), "Error: No team was picked, so the proxy issued no key."),
+            ({"status": "pending"}, click.Abort(), "Error: Team selection was cancelled, so the proxy issued no key."),
         ],
     )
     def test_login_fails_with_the_team_reason_when_the_team_key_never_comes(
@@ -1739,16 +1760,19 @@ class TestLoginConfigClaude:
         assert "even though the CLI itself could not keep it" in result.output
         assert "You can now use the CLI without specifying --api-key" not in result.output
 
+    @pytest.mark.parametrize(
+        "stored",
+        [CredentialNotSaved("read-only ~/.litellm"), CredentialNotRecorded()],
+        ids=["nothing-kept-it", "keychain-took-it-file-refused"],
+    )
     def test_login_fails_when_the_cli_could_not_keep_the_credential_and_nothing_else_got_it(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, stored
     ):
-        result, _settings_path, _backup_path = self._run_login(
-            tmp_path, monkeypatch, [], stored=CredentialNotSaved("read-only ~/.litellm")
-        )
+        result, _settings_path, _backup_path = self._run_login(tmp_path, monkeypatch, [], stored=stored)
 
         assert result.exit_code == 1, result.output
-        assert "could not be saved" in result.output
-        assert "Error: The new login was not saved" in result.output
+        assert "Error: The new login was not fully saved" in result.output
+        assert "You can now use the CLI without specifying --api-key" not in result.output
 
     def _run_pkce_login(self, tmp_path, monkeypatch, path, stored):
         settings_path = tmp_path / "claude" / "settings.json"
@@ -2156,6 +2180,51 @@ class TestPkceLoginCommand:
         assert launch.call_args.args == (("agy",),)
         assert result.exit_code == exit_code, result.output
         assert "Authentication failed" not in result.output
+
+    @pytest.mark.parametrize(
+        ("stored", "choices", "exit_code"),
+        [
+            (CredentialNotSaved("read-only ~/.litellm"), ["skip"], 1),
+            (CredentialNotRecorded(), ["skip"], 1),
+            (CredentialNotSaved("read-only ~/.litellm"), [KeyboardInterrupt()], 1),
+            (SecretStored(), ["skip"], 0),
+            (CredentialNotSaved("read-only ~/.litellm"), ["antigravity", "gateway", "0"], 0),
+            (CredentialNotSaved("read-only ~/.litellm"), ["claude"], 0),
+        ],
+        ids=[
+            "unsaved-back-to-terminal",
+            "unrecorded-back-to-terminal",
+            "unsaved-ctrl-c-at-tool-menu",
+            "saved-back-to-terminal",
+            "unsaved-key-used-by-agy",
+            "unsaved-key-handed-to-claude-code",
+        ],
+    )
+    def test_terminal_login_fails_when_its_unsaved_key_goes_unused(
+        self, isolated_home, monkeypatch, stored, choices, exit_code
+    ):
+        from litellm.proxy.client.cli.commands import antigravity_setup
+        from litellm.proxy.client.cli.presentation import inquirer
+
+        monkeypatch.setenv("SHELL", "/bin/bash")
+        models_response = requests.Response()
+        models_response.status_code = 200
+        models_response._content = b'{"data":[{"id":"gemini-team"}]}'
+        with (
+            patch("litellm.proxy.client.cli.commands.auth.interactive_terminal", return_value=True),
+            patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
+            patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=stored),
+            patch.object(inquirer, "select") as picker,
+            patch.object(antigravity_setup.requests, "get", return_value=models_response),
+            patch.object(antigravity_setup.subprocess, "run") as launch,
+            patch("litellm.proxy.client.cli.commands.login_setup.run_agent"),
+        ):
+            picker.return_value.execute.side_effect = choices
+            launch.return_value.returncode = 0
+            result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL})
+
+        assert result.exit_code == exit_code, result.output
+        assert ("Error: The new login was not fully saved" in result.output) is bool(exit_code)
 
     def test_pkce_login_failure_is_reported_and_nothing_is_saved(self):
         from litellm.proxy.client.cli.commands.pkce_login import PkceFailure

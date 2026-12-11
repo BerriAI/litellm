@@ -157,13 +157,13 @@ class CliLoginFailure:
 
 LOGIN_TIMED_OUT: Final = CliLoginFailure(
     "Authentication timed out. The proxy never reported the browser sign-in as finished. "
-    "Finish the sign-in on the page lite opened, then run `lite login` again. "
-    "If that page or the lines above showed an error, check the proxy logs for details."
+    "Run `lite login` again and finish the sign-in in the browser within 5 minutes. "
+    "If the page or the lines above showed an error, check the proxy logs for details."
 )
 
 TEAM_NOT_PICKED: Final = CliLoginFailure(
-    "No team was picked, so the proxy issued no key. Run `lite login` again and enter a team's index number "
-    "or 'skip' at the team prompt."
+    "Team selection was cancelled, so the proxy issued no key. Run `lite login` again and enter a team's "
+    "index number or 'skip' at the team prompt."
 )
 
 
@@ -915,6 +915,17 @@ def _configure_claude_code(base_url: str, credential: ClaudeCredential, renews: 
     )
 
 
+def _guide_tool_setup(base_url: str, api_key: str, vault: SecretVault, *, renews: bool, saved: bool) -> bool:
+    from .login_setup import guide_login
+
+    try:
+        key_provider: Final = stored_pkce_key_provider(base_url, api_key, vault) if renews and saved else None
+        return guide_login(base_url, api_key, stored=saved, key_provider=key_provider)
+    except (KeyboardInterrupt, EOFError):
+        click.echo("\nSkipped tool setup.")
+        return False
+
+
 def _finish_login(
     base_url: str,
     api_key: str,
@@ -936,20 +947,13 @@ def _finish_login(
     if config_claude:
         _configure_claude_code(base_url, _claude_credential(base_url, api_key, renews, stored), renews)
     saved: Final = not isinstance(stored, (CredentialNotSaved, CredentialNotRecorded))
-    if guided:
-        from .login_setup import guide_login
-
-        try:
-            key_provider: Final = stored_pkce_key_provider(base_url, api_key, vault) if renews and saved else None
-            guide_login(base_url, api_key, stored=saved, key_provider=key_provider)
-        except (KeyboardInterrupt, EOFError):
-            click.echo("\nSkipped tool setup.")
-        return
-    if not saved:
+    launched: Final = guided and _guide_tool_setup(base_url, api_key, vault, renews=renews, saved=saved)
+    if not saved and not launched:
         if config_claude:
             click.echo("Claude Code was configured with this key even though the CLI itself could not keep it.")
-        elif isinstance(stored, CredentialNotSaved):
-            raise click.ClickException("The new login was not saved, so later lite commands will not use it.")
+            return
+        raise click.ClickException("The new login was not fully saved, so later lite commands will not use it.")
+    if guided:
         return
     click.echo("You can now use the CLI without specifying --api-key")
     click.echo("\n" + "=" * 60)
