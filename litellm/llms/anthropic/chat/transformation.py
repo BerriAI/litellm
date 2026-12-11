@@ -3349,9 +3349,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         two. A cache-free Anthropic payload falls through to the Responses API mapping,
         which is safe because both mappings agree whenever no cache tokens are present.
         """
-        if "prompt_tokens" in usage_object or "input_tokens" not in usage_object:
-            return False
-        return any(key in usage_object for key in ("cache_read_input_tokens", "cache_creation_input_tokens"))
+        from litellm.litellm_core_utils.claude_targets import is_anthropic_usage_object
+
+        return is_anthropic_usage_object(usage_object)
 
     @staticmethod
     def _aggregate_cache_creation_token_details(

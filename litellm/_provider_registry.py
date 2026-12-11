@@ -386,7 +386,7 @@ PROVIDER_ATTRIBUTES: dict[str, tuple[str, str, str]] = {'AI21ChatConfig': ('attr
                                               'litellm.llms.anthropic.common_utils',
                                               'is_claude_code_one_shot_subagent_request'),
  'is_claude_code_user_agent': ('attr', 'litellm.llms.anthropic.common_utils', 'is_claude_code_user_agent'),
- 'is_claude_tool_target': ('attr', 'litellm.llms.anthropic.common_utils', 'is_claude_tool_target'),
+ 'is_claude_tool_target': ('attr', 'litellm.litellm_core_utils.claude_targets', 'is_claude_tool_target'),
  'is_foundry_project_agent': ('attr', 'litellm.llms.azure_ai.common_utils', 'is_foundry_project_agent'),
  'is_foundry_v1_model_router': ('attr', 'litellm.llms.azure_ai.common_utils', 'is_foundry_v1_model_router'),
  'is_github_copilot_per_user_request': ('attr',

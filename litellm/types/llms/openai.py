@@ -23,7 +23,6 @@ from openai.types.chat.chat_completion_prediction_content_param import (
     ChatCompletionPredictionContentParam,
 )
 from openai.types.embedding import Embedding as OpenAIEmbedding
-from openai.types.fine_tuning.fine_tuning_job import FineTuningJob
 
 # Handle OpenAI SDK version compatibility for Text type
 
@@ -86,6 +85,10 @@ if TYPE_CHECKING:
 
 
 def __getattr__(name: str) -> builtins.object:
+    if name == "FineTuningJob":
+        from openai.types.fine_tuning.fine_tuning_job import FineTuningJob
+
+        return FineTuningJob
     if name in _RESPONSES_NAMES:
         from litellm.types.llms import openai_responses
 

@@ -1242,7 +1242,7 @@ def messages_without_foreign_thought_signatures(
     """Messages with Gemini thought signatures cut from tool call ids, or None when the call's target keeps them.
 
     Must run per LLM call with the deployment's model, never on the proxy's alias before routing."""
-    from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
+    from litellm.constants import THOUGHT_SIGNATURE_SEPARATOR
 
     if call_type not in _THOUGHT_SIGNATURE_CALL_TYPES or not isinstance(model, str):
         return None
@@ -6638,7 +6638,9 @@ def get_optional_params(
             drop_params=bool(drop_params),
             allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
-    elif litellm.VertexAIAnthropicConfig.is_supported_model(model=model, custom_llm_provider=custom_llm_provider):
+    elif custom_llm_provider in ("vertex_ai", "vertex_ai_beta") and litellm.VertexAIAnthropicConfig.is_supported_model(
+        model=model, custom_llm_provider=custom_llm_provider
+    ):
         optional_params = litellm.VertexAIAnthropicConfig().map_openai_params(
             model=model,
             non_default_params=non_default_params,
@@ -7096,6 +7098,12 @@ def header_auth_params(custom_llm_provider: str) -> frozenset[str]:
     return AZURE_ENTRA_CREDENTIAL_PARAM_KEYS
 
 
+def _lazy_json_provider_exists(custom_llm_provider: str) -> bool:
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+    return JSONProviderRegistry.exists(custom_llm_provider)
+
+
 def add_provider_specific_params_to_optional_params(
     optional_params: dict,
     passed_params: dict,
@@ -7106,15 +7114,13 @@ def add_provider_specific_params_to_optional_params(
     """
     Add provider specific params to optional_params
     """
-    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-
     calls_through_openai_sdk: Final = custom_llm_provider in [
         "openai",
         "azure",
         "text-completion-openai",
         "bigmodel",
         *litellm.openai_compatible_providers,
-    ] or JSONProviderRegistry.exists(custom_llm_provider)
+    ] or _lazy_json_provider_exists(custom_llm_provider)
     vector_store_params_withheld: Final = vector_store_params_withheld_from(custom_llm_provider)
     if calls_through_openai_sdk:
         # for openai, azure we should pass the extra/passed params within `extra_body` https://github.com/openai/openai-python/blob/ac33853ba10d13ac149b1fa3ca6dba7d613065c9/src/openai/resources/models.py#L46

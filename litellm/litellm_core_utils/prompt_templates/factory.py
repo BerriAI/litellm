@@ -118,7 +118,7 @@ BAD_MESSAGE_ERROR_STR: Final = "Invalid Message "
 
 # Separator used to embed Gemini thought signatures in tool call IDs
 # See: https://ai.google.dev/gemini-api/docs/thought-signatures
-THOUGHT_SIGNATURE_SEPARATOR: Final = "__thought__"
+from litellm.constants import THOUGHT_SIGNATURE_SEPARATOR as THOUGHT_SIGNATURE_SEPARATOR
 
 # used to interweave user messages, to ensure user/assistant alternating
 DEFAULT_USER_CONTINUE_MESSAGE: Final = {

@@ -4605,7 +4605,7 @@ class Logging(LiteLLMLoggingBaseClass):
             or isinstance(logging_result, TextCompletionResponse)
             or isinstance(logging_result, HttpxBinaryResponseContent)  # tts
             or isinstance(logging_result, RerankResponse)
-            or isinstance(logging_result, FineTuningJob)
+            or is_loaded_instance(logging_result, "openai.types.fine_tuning.fine_tuning_job", "FineTuningJob")
             or isinstance(logging_result, LiteLLMBatch)
             or is_loaded_instance(logging_result, "litellm.types.llms.openai_responses", "ResponsesAPIResponse")
             or isinstance(logging_result, OpenAIFileObject)

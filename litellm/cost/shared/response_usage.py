@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from typing_extensions import TypedDict, assert_never
 
 import litellm
+from litellm.litellm_core_utils.claude_targets import is_anthropic_usage_object
 from litellm import verbose_logger
 from litellm._lazy_exports import is_loaded_instance
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE as _ATTRIBUTE_VALUE
@@ -304,7 +305,7 @@ def _usage_as_mapping(usage_obj: object) -> Mapping[str, object]:
 
 
 def _chat_shaped_usage(usage: Mapping[str, object]) -> Mapping[str, object]:
-    if litellm.AnthropicConfig.is_anthropic_usage_object(usage):
+    if is_anthropic_usage_object(usage):
         return litellm.AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None).model_dump()
     if ResponseAPILoggingUtils.is_response_api_usage(usage):
         return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage).model_dump()
