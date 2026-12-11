@@ -137,6 +137,10 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _STREAMING_METHODS: Final = frozenset({"message/stream", "tasks/resubscribe"})
 
 
+def _without_client_stream_flag(body: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in body.items() if key != "stream"})
+
+
 def _httpx_url(url: object) -> str | httpx.URL:
     if isinstance(url, (str, httpx.URL)):
         return url
@@ -1005,7 +1009,9 @@ async def invoke_agent_a2a(
         )
 
         caller_identity: Final = _caller_identity_headers(user_api_key_dict)
-        request_data = guardrail_request_data_with_streaming(body, is_streaming=method in _STREAMING_METHODS)
+        request_data = guardrail_request_data_with_streaming(
+            _without_client_stream_flag(body), is_streaming=method in _STREAMING_METHODS
+        )
         processor: Final = ProxyBaseLLMRequestProcessing(data=request_data)
         data, logging_obj = await processor.common_processing_pre_call_logic(
             request=request,

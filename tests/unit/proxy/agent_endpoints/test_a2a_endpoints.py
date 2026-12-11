@@ -457,7 +457,12 @@ def _make_agent_mock(url: str = "http://backend-agent:10001") -> MagicMock:
     return agent
 
 
-def _make_request_mock(method: str, params: Mapping[str, object], request_id: object = "req-1") -> MagicMock:
+def _make_request_mock(
+    method: str,
+    params: Mapping[str, object],
+    request_id: object = "req-1",
+    extra_envelope: Mapping[str, object] = MappingProxyType({}),
+) -> MagicMock:
     req = MagicMock()
     req.headers = {}
     req.json = AsyncMock(
@@ -466,6 +471,7 @@ def _make_request_mock(method: str, params: Mapping[str, object], request_id: ob
             "id": request_id,
             "method": method,
             "params": params,
+            **extra_envelope,
         }
     )
     return req
@@ -706,14 +712,17 @@ async def test_message_stream_hands_guardrails_request_data_marked_as_streaming(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("method", "is_streaming"), [("message/send", False), ("message/stream", True)])
-async def test_pre_call_processing_sees_only_message_stream_as_streaming(method: str, is_streaming: bool):
+@pytest.mark.parametrize("client_envelope", [{}, {"stream": True}, {"stream": False}], ids=["none", "true", "false"])
+async def test_pre_call_processing_sees_only_message_stream_as_streaming(
+    method: str, is_streaming: bool, client_envelope: Mapping[str, object]
+):
     pre_call_inputs: Final[list[dict[str, object]]] = []
 
     async def capture_pre_call_input(data: dict[str, object], **kwargs: object) -> dict[str, object]:
         pre_call_inputs.append(dict(data))
         return await _add_proxy_data(data, **kwargs)
 
-    mock_request = _make_request_mock(method, _HELLO_MESSAGE_PARAMS)
+    mock_request = _make_request_mock(method, _HELLO_MESSAGE_PARAMS, extra_envelope=client_envelope)
     user_api_key_dict = UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1")
 
     _ = await _invoke_message_method(method, mock_request, user_api_key_dict, add_litellm_data=capture_pre_call_input)
