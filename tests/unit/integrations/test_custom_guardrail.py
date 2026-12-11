@@ -2317,7 +2317,6 @@ class TestEventTypeLogging:
                         inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
                     )
                 except asyncio.CancelledError:
-                    parent_call.uncancel()
                     raise GuardrailRaisedException(guardrail_name="child", message="scanner timed out") from None
 
         request_data = {"metadata": {}}
