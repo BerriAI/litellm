@@ -1,12 +1,13 @@
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeVar
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
+from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.text_to_speech.transformation import (
@@ -22,7 +23,21 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.llms.openai import HttpxBinaryResponseContent
 
+_HeaderValue = TypeVar("_HeaderValue")
+
 _CALLER_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_OPENROUTER_ONLY_FIELDS: Final = frozenset(
+    (
+        "input_references",
+        "output_delivery",
+        "provider",
+        "separate_tracks",
+        "session_id",
+        "stream_format",
+        "timestamp_granularities",
+        "trace",
+    )
+)
 _NOT_REQUEST_FIELDS: Final = frozenset(
     (
         "drop_params",
@@ -36,21 +51,32 @@ _NOT_REQUEST_FIELDS: Final = frozenset(
         "priority",
     )
 )
+_PROVIDER_SET_HEADERS: Final = frozenset(("authorization", "content-type"))
+
+
+def _extra_body_fields(extra_body: object) -> Mapping[str, object]:
+    if not isinstance(extra_body, Mapping):
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            key: value
+            for key, value in _CALLER_FIELDS.validate_python(extra_body).items()
+            if value is not None and key not in _NOT_REQUEST_FIELDS and not is_litellm_owned_kwarg(key)
+        }
+    )
 
 
 def _openrouter_request_fields(kwargs: Mapping[str, object] | None) -> Mapping[str, object]:
     caller_kwargs: Final = kwargs or {}
-    extra_body: Final = caller_kwargs.get("extra_body")
-    candidates: Final = {
-        **caller_kwargs,
-        **(_CALLER_FIELDS.validate_python(extra_body) if isinstance(extra_body, Mapping) else {}),
+    top_level: Final = {
+        key: value for key, value in caller_kwargs.items() if key in _OPENROUTER_ONLY_FIELDS and value is not None
     }
+    return MappingProxyType({**top_level, **_extra_body_fields(caller_kwargs.get("extra_body"))})
+
+
+def _without_provider_set_headers(headers: Mapping[str, _HeaderValue]) -> Mapping[str, _HeaderValue]:
     return MappingProxyType(
-        {
-            key: value
-            for key, value in candidates.items()
-            if value is not None and key not in _NOT_REQUEST_FIELDS and not is_litellm_owned_kwarg(key)
-        }
+        {name: value for name, value in headers.items() if name.lower() not in _PROVIDER_SET_HEADERS}
     )
 
 
@@ -79,10 +105,15 @@ class OpenRouterTextToSpeechConfig(BaseTextToSpeechConfig):
         drop_params: bool = False,
         kwargs: Mapping[str, object] | None = None,
     ) -> tuple[str | None, dict[str, object]]:  # mutable-ok: base class contract returns a plain dict
-        request_params: Final = {**_openrouter_request_fields(kwargs), **optional_params}
+        policy: Final = drop_policy(kwargs or {})
+        request_params: Final = dict(
+            delete_nested_values(
+                {**_openrouter_request_fields(kwargs), **optional_params}, policy.additional_drop_params
+            )
+        )
         if voice is None or isinstance(voice, str):
             return voice, request_params
-        if drop_params or drops_unsupported_params((kwargs or {}).get("drop_params")):
+        if drop_params or policy.drop_params:
             return None, request_params
         raise litellm.BadRequestError(
             message="OpenRouter TTS takes `voice` as a voice id string. Set drop_params to true to drop it.",
@@ -105,10 +136,13 @@ class OpenRouterTextToSpeechConfig(BaseTextToSpeechConfig):
             )
         return {
             **_attribution_headers(headers),
-            **headers,
+            **_without_provider_set_headers(headers),
             "Authorization": f"Bearer {resolved_key}",
             "Content-Type": "application/json",
         }
+
+    def transform_caller_headers(self, headers: Mapping[str, object]) -> Mapping[str, object]:
+        return _without_provider_set_headers(headers)
 
     def get_complete_url(
         self,
@@ -121,12 +155,18 @@ class OpenRouterTextToSpeechConfig(BaseTextToSpeechConfig):
     def transform_text_to_speech_request(
         self,
         model: str,
-        input: str,
+        input: object,
         voice: str | None,
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
         headers: Mapping[str, str],
     ) -> TextToSpeechRequestData:
+        if not isinstance(input, str):
+            raise litellm.BadRequestError(
+                message="OpenRouter TTS takes `input` as a string.",
+                model=model,
+                llm_provider="openrouter",
+            )
         return TextToSpeechRequestData(
             dict_body={
                 "model": model,

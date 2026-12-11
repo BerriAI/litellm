@@ -167,6 +167,80 @@ def test_speech_keeps_litellm_settings_out_of_the_openrouter_body():
     }
 
 
+def test_speech_leaves_the_deployment_additional_drop_params_out_of_the_openrouter_body():
+    with respx.mock:
+        route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
+
+        litellm.speech(
+            model=_MODEL,
+            input="Hello world",
+            voice="Kore",
+            speed=1.5,
+            provider={"only": ["google-vertex"], "allow_fallbacks": False},
+            api_key="deployment-key",
+            additional_drop_params=["speed", "provider.only"],
+        )
+
+    assert _sent_body(route) == {
+        "model": _UPSTREAM_MODEL,
+        "input": "Hello world",
+        "voice": "Kore",
+        "provider": {"allow_fallbacks": False},
+    }
+
+
+def test_speech_sends_only_documented_openrouter_fields_from_call_kwargs_and_everything_in_extra_body():
+    with respx.mock:
+        route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
+
+        litellm.speech(
+            model=_MODEL,
+            input="Hello world",
+            voice="Kore",
+            api_key="deployment-key",
+            session_id="session-1",
+            aws_role_name="speech-role",
+            custom_field="from-kwargs",
+            extra_body={"custom_field": "from-extra-body"},
+        )
+
+    assert _sent_body(route) == {
+        "model": _UPSTREAM_MODEL,
+        "input": "Hello world",
+        "voice": "Kore",
+        "session_id": "session-1",
+        "custom_field": "from-extra-body",
+    }
+
+
+@pytest.mark.asyncio
+async def test_speech_keeps_the_deployment_key_and_json_content_type_when_caller_headers_name_them():
+    caller_headers: Final = {
+        "authorization": "Bearer caller-key",
+        "Content-Type": "text/plain",
+        "X-Request-Tag": "tag-1",
+    }
+    with respx.mock:
+        route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
+
+        litellm.speech(
+            model=_MODEL, input="Hello world", voice="Kore", api_key="deployment-key", extra_headers=caller_headers
+        )
+        await litellm.aspeech(
+            model=_MODEL, input="Hello world", voice="Kore", api_key="deployment-key", extra_headers=caller_headers
+        )
+
+    sent: Final = tuple(
+        (
+            call.request.headers.get_list("authorization"),
+            call.request.headers.get_list("content-type"),
+            call.request.headers.get("x-request-tag"),
+        )
+        for call in route.calls
+    )
+    assert sent == ((["Bearer deployment-key"], ["application/json"], "tag-1"),) * 2
+
+
 def test_speech_sends_litellm_attribution_headers_by_default():
     with respx.mock:
         route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
@@ -241,6 +315,21 @@ def test_speech_rejects_a_structured_voice_before_calling_openrouter():
     assert not route.called
 
 
+def test_speech_rejects_a_list_of_speaker_turns_before_calling_openrouter():
+    speaker_turns: Final[object] = [{"text": "Hello world", "voice": "Kore"}]
+    with respx.mock:
+        route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
+
+        with pytest.raises(litellm.BadRequestError, match="input"):
+            litellm.speech(
+                model=_MODEL,
+                input=speaker_turns,  # pyright: ignore[reportArgumentType]  # proxy callers can send non-string JSON
+                api_key="deployment-key",
+            )
+
+    assert not route.called
+
+
 def test_speech_drops_a_structured_voice_when_the_deployment_drops_params():
     with respx.mock:
         route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
@@ -270,9 +359,7 @@ def test_speech_without_any_openrouter_key_fails_before_calling_openrouter():
     ("status_code", "exception_class"),
     [(400, litellm.BadRequestError), (401, litellm.AuthenticationError), (429, litellm.RateLimitError)],
 )
-def test_speech_maps_openrouter_errors_to_litellm_exceptions(
-    status_code: int, exception_class: type[Exception]
-):
+def test_speech_maps_openrouter_errors_to_litellm_exceptions(status_code: int, exception_class: type[Exception]):
     error_body: Final = {"error": {"code": status_code, "message": "voice Nope is not available"}}
     with respx.mock:
         respx.post(_URL).mock(return_value=httpx.Response(status_code, json=error_body))
