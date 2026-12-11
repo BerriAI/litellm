@@ -37,6 +37,15 @@ describe("ChatComposer", () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
+  it("should not submit on the legacy IME Process key", () => {
+    const onSubmit = vi.fn();
+    renderComposer({ onSubmit });
+
+    fireEvent.keyDown(screen.getByTestId("chat-composer-input"), { key: "Enter", keyCode: 229 });
+
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
   it("should not submit on Enter or click when submitDisabled", () => {
     const onSubmit = vi.fn();
     renderComposer({ onSubmit, submitDisabled: true });

@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { MessageInput } from "./MessageInput";
@@ -91,5 +91,14 @@ describe("MessageInput", () => {
 
     await user.keyboard("{Enter}");
     expect(onSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not send Enter while an IME composition is active", () => {
+    const onSend = vi.fn();
+    render(<MessageInput value="你好" onChange={vi.fn()} onSend={onSend} />);
+
+    fireEvent.keyDown(screen.getByPlaceholderText(PLACEHOLDER), { key: "Enter", isComposing: true });
+
+    expect(onSend).not.toHaveBeenCalled();
   });
 });
