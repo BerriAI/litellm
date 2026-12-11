@@ -37,7 +37,6 @@ import functools
 import os
 import re
 import secrets
-import shlex
 import shutil
 import signal
 import socket
@@ -50,7 +49,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from types import MappingProxyType
 from typing import Final
 
 from pydantic import Field
@@ -83,17 +81,6 @@ PGBOUNCER_TOKEN_REFRESH_BUFFER_SECONDS: Final = 180.0
 PGBOUNCER_TOKEN_FALLBACK_REFRESH_SECONDS: Final = 600.0
 PGBOUNCER_TOKEN_RETRY_SECONDS: Final = 30.0
 
-# Prisma's client-side TLS params describe the hop to Postgres, which becomes
-# PgBouncer's server side. They move into ``server_tls_*`` and must not stay on
-# the loopback URL: the listener speaks plain TCP and Prisma would refuse it
-# under ``sslmode=require`` or ``channel_binding=require``.
-PRISMA_TLS_PARAM_KEYS: Final[frozenset[str]] = frozenset(
-    {"sslmode", "sslcert", "sslaccept", "sslidentity", "sslpassword", "channel_binding", "gssencmode"}
-)
-POOLED_URL_DROPPED_KEYS: Final[frozenset[str]] = PRISMA_TLS_PARAM_KEYS | frozenset(
-    ("libpq_sslmode", "options", "pgbouncer")
-)
-
 
 class PgBouncerSettings(BaseSettings):
     """``LITELLM_PGBOUNCER_*`` env vars, read once in the supervisor."""
@@ -113,81 +100,21 @@ class PgBouncerSettings(BaseSettings):
 class PgBouncerPlan:
     ini: str
     pooled_url: str
+    upstream_pooled_url: str
     upstream_user: str
     upstream_password: str | None
     pool_password: str
     ca_source: str | None = None
 
     def userlist(self, upstream_password: str) -> str:
-        return "".join(
-            f"{_userlist_quote(user)} {_userlist_quote(password)}\n"
-            for user, password in ((self.upstream_user, upstream_password), (PGBOUNCER_POOL_USER, self.pool_password))
-        )
+        from litellm.rust_bridge._rust import pgbouncer_userlist
+
+        return pgbouncer_userlist(self.upstream_user, upstream_password, self.pool_password)
 
 
 @dataclass(frozen=True, slots=True)
 class PgBouncerError:
     reason: str
-
-
-def _single_quoted(value: str) -> str:
-    """Quote for SQL and for PgBouncer's ``[databases]`` connection string: both double a literal ``'``."""
-    return "'" + value.replace("'", "''") + "'"
-
-
-def _userlist_quote(value: str) -> str:
-    return '"' + value.replace('"', '""') + '"'
-
-
-def fold_libpq_option_tokens(tokens: Sequence[str]) -> tuple[str, ...]:
-    """The tokens of a libpq ``options`` string with each detached ``-c`` folded into the token after it."""
-    return tuple(
-        f"-c{tokens[index + 1]}" if token == "-c" and index + 1 < len(tokens) else token
-        for index, token in enumerate(tokens)
-        if index == 0 or tokens[index - 1] != "-c"
-    )
-
-
-def libpq_option_setting(token: str) -> str | None:
-    """The ``name=value`` setting a folded ``-cname=value`` or ``--name=value`` token carries, or None."""
-    return token[2:] if token.startswith(("-c", "--")) and "=" in token[2:] else None
-
-
-def libpq_option_settings(tokens: Sequence[str]) -> tuple[str, ...] | None:
-    """The ``name=value`` settings in a libpq ``options`` string, or None if it holds anything else.
-
-    Accepts ``-c name=value``, ``-cname=value`` and ``--name=value``.
-    """
-    settings: Final = tuple(libpq_option_setting(token) for token in fold_libpq_option_tokens(tokens))
-    return None if None in settings else tuple(setting for setting in settings if setting is not None)
-
-
-def _connect_query(options: str) -> str | PgBouncerError:
-    """Turn Prisma's ``options=-c name=value ...`` startup param into ``SET`` statements.
-
-    PgBouncer rejects any ``-c`` setting in ``options`` that is not one of the
-    handful it tracks (``statement_timeout`` and ``lock_timeout`` are not), so
-    the settings are applied to each new server connection instead. Every
-    client shares them, which is what the single ``DATABASE_URL`` gave anyway.
-    """
-    settings: Final = libpq_option_settings(tuple(shlex.split(options)))
-    if settings is None:
-        return PgBouncerError(f"cannot translate the DATABASE_URL options {options!r} into PgBouncer settings")
-    return "; ".join(
-        f"SET {name.strip()} TO {_single_quoted(value.strip())}"
-        for name, value in (setting.split("=", 1) for setting in settings)
-    )
-
-
-def _server_tls_settings(upstream_url: str, ca_path: Path) -> tuple[str, ...] | PgBouncerError:
-    """``server_tls_*`` lines naming ``ca_path``, the runtime-dir copy of the bundle: the original (or the
-    0600 root pinned by ``pin_bundle_root``) is often unreadable for the user PgBouncer drops to."""
-    from litellm.rust_bridge._rust import pgbouncer_tls_ini
-
-    try:
-        return tuple(pgbouncer_tls_ini(upstream_url, str(ca_path)).split("\n", 1))
-    except ValueError as error:
-        return PgBouncerError(str(error))
 
 
 def plan_pgbouncer(
@@ -198,83 +125,32 @@ def plan_pgbouncer(
 ) -> PgBouncerPlan | PgBouncerError:
     """Render the PgBouncer config for ``upstream_url`` and the loopback URL Prisma uses instead.
 
-    Params describing Prisma's own pool (``connection_limit``, ``pool_timeout``,
-    ...) stay on the pooled URL; the TLS params and ``options`` describe the hop
-    to Postgres and move into the PgBouncer config. The upstream password is
-    left out of the config on purpose: PgBouncer then takes it from the auth
-    file, which can be rewritten while it runs. ``run_as_user`` is the
-    unprivileged user PgBouncer drops to when the proxy runs as root, which
-    PgBouncer itself refuses to do.
+    Rust reads the URL and renders both. ``run_as_user`` is the unprivileged user PgBouncer drops to when
+    the proxy runs as root, which PgBouncer itself refuses to do.
     """
-    parsed: Final = urllib.parse.urlsplit(upstream_url)
-    params: Final[Mapping[str, str]] = MappingProxyType(
-        dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
-    )
-    dbname: Final = urllib.parse.unquote(parsed.path.lstrip("/"))
-    username: Final = urllib.parse.unquote(parsed.username or "")
-    password: Final = None if parsed.password is None else urllib.parse.unquote(parsed.password)
-    if not parsed.hostname or not username or not dbname:
-        return PgBouncerError("DATABASE_URL must carry a host, user and database name for the in-container PgBouncer")
-    if username == PGBOUNCER_POOL_USER:
-        return PgBouncerError(
-            f"the database user cannot be named {PGBOUNCER_POOL_USER!r}: that is the user the workers log in to the "
-            "in-container PgBouncer as, and PgBouncer keeps one password per user"
-        )
-    if "sslidentity" in params:
-        return PgBouncerError("client certificates (sslidentity) are not supported with the in-container PgBouncer")
-    tls: Final = _server_tls_settings(upstream_url, runtime_dir / PGBOUNCER_CA_NAME)
-    if isinstance(tls, PgBouncerError):
-        return tls
-    connect_query: Final = _connect_query(params["options"]) if params.get("options") else ""
-    if isinstance(connect_query, PgBouncerError):
-        return connect_query
-    upstream: Final = " ".join(
-        (
-            f"host={_single_quoted(parsed.hostname)}",
-            f"port={parsed.port or 5432}",
-            f"dbname={_single_quoted(dbname)}",
-            f"user={_single_quoted(username)}",
-            *((f"connect_query={_single_quoted(connect_query)}",) if connect_query else ()),
-        )
-    )
-    ini: Final = "\n".join(
-        (
-            "[databases]",
-            f"{dbname} = {upstream}",
-            "",
-            "[pgbouncer]",
-            f"listen_addr = {PGBOUNCER_LISTEN_ADDR}",
-            f"listen_port = {settings.port}",
-            f"unix_socket_dir = {runtime_dir}",
-            f"auth_file = {runtime_dir / PGBOUNCER_USERLIST_NAME}",
-            "auth_type = scram-sha-256",
-            f"stats_users = {PGBOUNCER_POOL_USER}",
-            "pool_mode = transaction",
-            f"max_client_conn = {settings.max_client_conn}",
-            f"default_pool_size = {settings.max_db_connections}",
-            f"max_db_connections = {settings.max_db_connections}",
-            "ignore_startup_parameters = extra_float_digits",
-            *tls,
-            *((f"user = {run_as_user}",) if run_as_user else ()),
-            "",
-        )
-    )
-    pooled_query: Final = urllib.parse.urlencode(
-        (*((key, value) for key, value in params.items() if key not in POOLED_URL_DROPPED_KEYS), ("pgbouncer", "true"))
-    )
+    from litellm.rust_bridge._rust import pgbouncer_config
+
     pool_password: Final = secrets.token_urlsafe(32)
-    pooled_url: Final = urllib.parse.urlunsplit(
-        parsed._replace(
-            netloc=f"{PGBOUNCER_POOL_USER}:{pool_password}@{PGBOUNCER_LISTEN_ADDR}:{settings.port}", query=pooled_query
+    try:
+        config: Final = pgbouncer_config(
+            upstream_url,
+            port=settings.port,
+            max_db_connections=settings.max_db_connections,
+            max_client_conn=settings.max_client_conn,
+            runtime_dir=str(runtime_dir),
+            run_as_user=run_as_user,
+            pool_password=pool_password,
         )
-    )
+    except ValueError as error:
+        return PgBouncerError(str(error))
     return PgBouncerPlan(
-        ini=ini,
-        pooled_url=pooled_url,
-        upstream_user=username,
-        upstream_password=password,
+        ini=config.ini,
+        pooled_url=config.pooled_url,
+        upstream_pooled_url=config.upstream_pooled_url,
+        upstream_user=config.upstream_user,
+        upstream_password=config.upstream_password,
         pool_password=pool_password,
-        ca_source=params.get("sslcert") or None,
+        ca_source=config.ca_source,
     )
 
 
@@ -287,11 +163,7 @@ def pooled_database_url(upstream_url: str, settings: PgBouncerSettings) -> str |
     plan: Final = plan_pgbouncer(upstream_url, settings, runtime_dir=Path("/nonexistent"), run_as_user=None)
     if isinstance(plan, PgBouncerError):
         return plan
-    password: Final = urllib.parse.urlsplit(upstream_url).password or ""
-    credentials: Final = f"{urllib.parse.quote(plan.upstream_user, safe='')}:{password}"
-    return urllib.parse.urlunsplit(
-        urllib.parse.urlsplit(plan.pooled_url)._replace(netloc=f"{credentials}@{PGBOUNCER_LISTEN_ADDR}:{settings.port}")
-    )
+    return plan.upstream_pooled_url
 
 
 def _write_private(path: Path, content: str, run_as_user: str | None) -> None:

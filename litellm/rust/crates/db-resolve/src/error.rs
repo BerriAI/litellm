@@ -10,12 +10,6 @@ pub enum Error {
     Incomplete { setting: Setting },
     #[error("invalid database setting {setting}: expected {expected}")]
     Invalid { setting: String, expected: Expected },
-    #[error("unsupported sslmode {0} on DATABASE_URL")]
-    PgBouncerMode(String),
-    #[error(
-        "DATABASE_URL asks for a verified TLS connection but names no CA bundle; add sslcert=<ca.pem> (or sslrootcert=) so the in-container PgBouncer can verify Postgres"
-    )]
-    PgBouncerCaFile,
     #[error("{variable} asks for a minted database token, which the Rust gateway cannot mint yet")]
     TokenAuth { variable: &'static str },
 }
@@ -32,4 +26,27 @@ pub enum Expected {
     Boolean,
     #[strum(serialize = "a port number")]
     Port,
+}
+
+/// Why the in-container PgBouncer cannot serve a database URL.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PgBouncerRefusal {
+    #[error("unsupported sslmode {0} on DATABASE_URL")]
+    Mode(String),
+    #[error(
+        "DATABASE_URL asks for a verified TLS connection but names no CA bundle; add sslcert=<ca.pem> (or sslrootcert=) so the in-container PgBouncer can verify Postgres"
+    )]
+    CaFile,
+    #[error(
+        "DATABASE_URL must carry a host, user and database name for the in-container PgBouncer"
+    )]
+    Incomplete,
+    #[error(
+        "the database user cannot be named 'litellm_pgbouncer': that is the user the workers log in to the in-container PgBouncer as, and PgBouncer keeps one password per user"
+    )]
+    PoolUser,
+    #[error("client certificates (sslidentity) are not supported with the in-container PgBouncer")]
+    ClientIdentity,
+    #[error("cannot translate the DATABASE_URL options {0} into PgBouncer settings")]
+    Options(String),
 }

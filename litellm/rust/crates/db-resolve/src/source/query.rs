@@ -99,6 +99,15 @@ impl Key {
     }
 }
 
+impl Key {
+    /// The pooled url keeps Prisma's own pool and session settings, while PgBouncer's ini carries the hop to
+    /// Postgres. `options` becomes PgBouncer's `connect_query`, and PgBouncer's planner writes `pgbouncer`.
+    pub(crate) const fn kept_on_pooled_url(self) -> bool {
+        matches!(self.class(), Class::Pool | Class::Session)
+            && !matches!(self, Self::Options | Self::Pgbouncer)
+    }
+}
+
 impl Class {
     /// libpq refuses a url with a key it does not know, so its url keeps only these.
     pub(crate) const fn read_by_libpq(self) -> bool {

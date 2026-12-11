@@ -16,7 +16,7 @@ use litellm_env::Lookup;
 use litellm_secrets::SecretResolver;
 
 pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
-pub use error::{Error, Expected};
+pub use error::{Error, Expected, PgBouncerRefusal};
 use settings::PoolSettings;
 pub use source::{DatabaseUrl, Setting};
 pub use tls::Settled;
