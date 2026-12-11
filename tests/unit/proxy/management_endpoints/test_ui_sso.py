@@ -45,6 +45,7 @@ from litellm.proxy.management_endpoints.ui_sso import (
     _complete_cli_sso_callback_session,
     _insert_sso_user_or_find_concurrent_insert,
     _setup_team_mappings,
+    _sync_admitted_cli_sso_user,
     _sync_user_role_from_jwt_role_map,
     cli_sso_callback,
     insert_sso_user,
@@ -10640,6 +10641,25 @@ async def test_cli_membership_only_callback_returns_503_when_account_lookup_fail
 
     assert (error.value.status_code, error.value.detail) == (503, "User membership is temporarily unavailable")
     assert "session_data" not in flow
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("linked_subject", ["idp-subject", "other-subject"])
+async def test_cli_admitted_first_sign_in_retries_only_if_the_same_subject_won_the_link(linked_subject: str) -> None:
+    before: Final = LiteLLM_UserTable(user_id="member", user_role="proxy_admin")
+    table: Final = UserTable(before.model_copy(update={"sso_user_id": linked_subject}))
+    claims: Final = CustomOpenID(id="idp-subject", team_ids=[], user_role=LitellmUserRoles.INTERNAL_USER)
+    prisma: Final = prisma_over(table)
+
+    if linked_subject == "idp-subject":
+        synced: Final = await _sync_admitted_cli_sso_user(prisma, claims, before, "idp-subject", None, "company-team")
+        assert (synced.sso_user_id, synced.user_role) == ("idp-subject", "internal_user")
+        assert table.row("member").user_role == "internal_user"
+    else:
+        with pytest.raises(HTTPException) as error:
+            await _sync_admitted_cli_sso_user(prisma, claims, before, "idp-subject", None, "company-team")
+        assert error.value.status_code == 403
+        assert (table.row("member").sso_user_id, table.row("member").user_role) == ("other-subject", "proxy_admin")
 
 
 @pytest.mark.asyncio

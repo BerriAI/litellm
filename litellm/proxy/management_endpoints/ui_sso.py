@@ -2319,7 +2319,16 @@ async def _sync_admitted_cli_sso_user(
             where={"user_id": user_id, "sso_user_id": stored_sso_id},
             data={**update_data, "sso_user_id": sso_user_id} if stored_sso_id is None else update_data,
         )
-        updated_user: Final = await repository.find_by_id(user_id) if changed else None
+        current: Final = await repository.find_by_id(user_id) if changed == 0 and stored_sso_id is None else None
+        retried: Final = (
+            await repository.table.update_many(
+                where={"user_id": user_id, "sso_user_id": sso_user_id},
+                data=update_data,
+            )
+            if current is not None and current.sso_user_id == sso_user_id
+            else 0
+        )
+        updated_user: Final = await repository.find_by_id(user_id) if changed or retried else None
     except Exception as error:
         if is_unique_violation(error):
             raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id)) from error
