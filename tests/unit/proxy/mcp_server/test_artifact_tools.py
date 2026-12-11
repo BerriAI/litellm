@@ -8,7 +8,7 @@ from mcp.types import CallToolResult, TextContent
 
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.artifacts import service
+from litellm.proxy.artifacts import limits, service
 from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions, dispatch_artifact_tool
 from tests.unit.proxy.artifacts.fakes import fake_prisma, published_minutes_apart, stored_pages
 
@@ -477,6 +477,8 @@ async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma)
         "shared_with": [{"user_id": "guest", "user_email": "Guest@Example.com"}],
         "updated_at": published["updated_at"],
         "can_edit": True,
+        "max_audience": None,
+        "organization_id": None,
         "url": f"https://gateway.example/ui/artifact?id={published['artifact_id']}",
     }
 
@@ -1213,3 +1215,50 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
     assert prompts == ListPromptsResult(prompts=[])
     assert resources == ListResourcesResult(resources=[])
     assert templates == ListResourceTemplatesResult(resource_templates=[])
+
+
+@pytest.mark.asyncio
+async def test_find_leaves_out_a_page_a_limit_closed_and_pages_past_it(prisma, monkeypatch):
+    monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
+    published = [await _publish(title=title, visibility="everyone") for title in ("a", "b", "c")]
+    published_minutes_apart(prisma, *[artifact["artifact_id"] for artifact in published])
+    await limits.set_limit(prisma, "artifact", published[1]["artifact_id"], "users", "root")
+
+    first = await _found(OTHER_KEY)
+    second = await _found(OTHER_KEY, offset=first["next_offset"])
+
+    assert [
+        ([item["title"] for item in page["artifacts"]], page["has_more"], page["next_offset"])
+        for page in (first, second)
+    ] == [(["c"], True, 2), (["a"], False, None)]
+
+
+@pytest.mark.asyncio
+async def test_share_is_refused_in_the_limits_words_when_it_asks_for_more_than_the_page_may_have(prisma):
+    published = await _publish()
+    await limits.set_limit(prisma, "gateway", None, "users", "root")
+
+    wider = await _share(OWNER_KEY, published["artifact_id"], visibility="everyone")
+    invited = await _share(OWNER_KEY, published["artifact_id"], add_users=["guest@example.com"])
+
+    assert (wider.is_error, _text(wider)) == (
+        True,
+        "An admin allows this page to be shared with invited people only. The limit is set for the whole gateway.",
+    )
+    assert (invited.is_error, json.loads(_text(invited))["max_audience"]) == (False, "users")
+    assert _invited(prisma, published["artifact_id"]) == ["guest"]
+
+
+@pytest.mark.asyncio
+async def test_list_shows_the_owner_the_limit_on_each_of_their_pages(prisma):
+    unlimited = await _publish(title="unlimited")
+    limited = await _publish(title="limited")
+    published_minutes_apart(prisma, unlimited["artifact_id"], limited["artifact_id"])
+    await limits.set_limit(prisma, "artifact", limited["artifact_id"], "users", "root")
+
+    listed = json.loads(_text(await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)))
+
+    assert [(artifact["title"], artifact["max_audience"]) for artifact in listed["artifacts"]] == [
+        ("limited", "users"),
+        ("unlimited", None),
+    ]
