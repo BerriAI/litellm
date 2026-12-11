@@ -96,9 +96,15 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
     "helpfully if the request is legitimate, or decline if it is not."
 )
 
-_guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
-    "litellm_guardrail_self_recorded", default=False
+_guardrail_self_recorded: Final[contextvars.ContextVar[GuardrailStatus | None]] = contextvars.ContextVar(
+    "litellm_guardrail_self_recorded", default=None
 )
+
+
+def _mark_guardrail_self_recorded(guardrail_status: GuardrailStatus) -> None:
+    if guardrail_status != "success" or _guardrail_self_recorded.get() is None:
+        _guardrail_self_recorded.set(guardrail_status)
+
 
 _guardrail_being_logged: Final[contextvars.ContextVar[object]] = contextvars.ContextVar(
     "litellm_guardrail_being_logged", default=None
@@ -1749,7 +1755,7 @@ class CustomGuardrail(CustomLogger):
         _append_guardrail_info(metadata_bucket)
         _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"))
 
-        _guardrail_self_recorded.set(True)
+        _mark_guardrail_self_recorded(guardrail_status)
 
         # Emit the otel guardrail span here, where every guardrail execution lands,
         # rather than relying on a post-call hook that does not fire on every path
@@ -2218,7 +2224,7 @@ def log_guardrail_information(func):
 
         logging_obj: Final = kwargs.get("logging_obj") or request_data.get("litellm_logging_obj")
         being_logged_token: Final = _guardrail_being_logged.set(self)
-        self_recorded_token: Final = _guardrail_self_recorded.set(False)
+        self_recorded_token: Final = _guardrail_self_recorded.set(None)
         try:
             response: Final = await func(*args, **kwargs)
             if self.records_own_guardrail_information or _guardrail_self_recorded.get():
@@ -2233,7 +2239,7 @@ def log_guardrail_information(func):
                 original_inputs=original_inputs,
             )
         except Exception as e:
-            if _guardrail_self_recorded.get():
+            if _guardrail_self_recorded.get() not in (None, "success"):
                 raise
             return self._process_error(
                 e=e,
@@ -2266,7 +2272,7 @@ def log_guardrail_information(func):
 
         logging_obj: Final = kwargs.get("logging_obj") or request_data.get("litellm_logging_obj")
         being_logged_token: Final = _guardrail_being_logged.set(self)
-        self_recorded_token: Final = _guardrail_self_recorded.set(False)
+        self_recorded_token: Final = _guardrail_self_recorded.set(None)
         try:
             response: Final = func(*args, **kwargs)
             if self.records_own_guardrail_information or _guardrail_self_recorded.get():
@@ -2279,7 +2285,7 @@ def log_guardrail_information(func):
                 original_inputs=original_inputs,
             )
         except Exception as e:
-            if _guardrail_self_recorded.get():
+            if _guardrail_self_recorded.get() not in (None, "success"):
                 raise
             return self._process_error(
                 e=e,
