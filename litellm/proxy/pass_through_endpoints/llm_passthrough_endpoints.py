@@ -4687,16 +4687,23 @@ def _deployment_id(deployment: Mapping[str, object]) -> str | None:
 
 
 def _hold_failed_connect_against_deployment(
-    llm_router: Router, deployment_id: str, provider_model: str, error: Exception
+    llm_router: Router, deployment: Mapping[str, object], provider_model: str, error: Exception
 ) -> None:
-    _ = llm_router.health().record_failure(
-        deployment_id,
-        litellm.ServiceUnavailableError(
-            message=f"Gnani TTS WebSocket did not connect: {error}",
-            llm_provider=LlmProviders.GNANI.value,
-            model=provider_model,
-        ),
-        503,
+    _ = llm_router.deployment_callback_on_failure(
+        {
+            "exception": litellm.ServiceUnavailableError(
+                message=f"Gnani TTS WebSocket did not connect: {error}",
+                llm_provider=LlmProviders.GNANI.value,
+                model=provider_model,
+            ),
+            "litellm_params": {
+                **(as_str_mapping(deployment.get("litellm_params")) or {}),
+                "model_info": deployment.get("model_info"),
+            },
+        },
+        None,
+        None,
+        None,
     )
 
 
@@ -4747,8 +4754,6 @@ async def gnani_tts_websocket_route(
     if api_key is None:
         await websocket.close(code=1011, reason=_GNANI_WS_MISSING_KEY_REASON)
         return
-    deployment_id: Final = _deployment_id(deployment)
-
     await relay(
         websocket=websocket,
         target=gnani_tts_websocket_target(_str_param(litellm_params, "api_base")),
@@ -4763,10 +4768,8 @@ async def gnani_tts_websocket_route(
         model_group=model_group,
         logs_upstream_frame=logs_gnani_tts_frame,
         idle_close_seconds=_GNANI_WS_IDLE_CLOSE_SECONDS,
-        on_upstream_connect_failure=(
-            None
-            if deployment_id is None
-            else partial(_hold_failed_connect_against_deployment, llm_router, deployment_id, provider_model)
+        on_upstream_connect_failure=partial(
+            _hold_failed_connect_against_deployment, llm_router, deployment, provider_model
         ),
     )
 

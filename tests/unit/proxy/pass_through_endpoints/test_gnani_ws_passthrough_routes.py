@@ -352,14 +352,14 @@ async def test_gnani_tts_spreads_sessions_across_the_alias_deployments():
 
 
 @pytest.mark.asyncio
-async def test_gnani_tts_stops_picking_a_deployment_whose_upstream_never_connects():
+async def test_gnani_tts_stops_picking_a_deployment_whose_upstream_never_connects_for_its_own_cooldown():
     llm_router: Final = litellm.Router(
         model_list=[
-            dict(_gnani_deployment(api_key="gnani-unreachable-key")),
+            dict(_gnani_deployment(api_key="gnani-unreachable-key", cooldown_time=300)),
             dict(_gnani_deployment(api_key="gnani-working-key")),
         ],
         allowed_fails=1,
-        cooldown_time=300,
+        cooldown_time=0.1,
     )
     failed_connects = 0
     while failed_connects < 2:
@@ -368,6 +368,7 @@ async def test_gnani_tts_stops_picking_a_deployment_whose_upstream_never_connect
             assert call.on_upstream_connect_failure is not None
             call.on_upstream_connect_failure(ConnectionRefusedError(111, "Connect call failed"))
             failed_connects += 1
+    await asyncio.sleep(0.5)
 
     relays: Final = [(await _serve(f"model={ALIAS}", llm_router))[1] for _ in range(16)]
 
